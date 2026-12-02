@@ -23,8 +23,11 @@ export function validateUploadFileNames(fileNames: string[]): string | null {
 
   const seen = new Set<string>();
   for (const fileName of fileNames) {
-    if (!fileName || fileName === "." || fileName === ".." || fileName.includes("\0")) {
+    if (!fileName || fileName === "." || fileName === ".." || /[\x00-\x1f]/.test(fileName)) {
       return `Invalid file name: ${fileName || "(empty)"}`;
+    }
+    if (/[.\s]$/.test(fileName) || /[<>:"|?*]/.test(fileName)) {
+      return `Invalid file name: ${fileName}`;
     }
     if (fileName.includes("/") || fileName.includes("\\") || path.basename(fileName) !== fileName) {
       return `File names must not contain a path: ${fileName}`;
