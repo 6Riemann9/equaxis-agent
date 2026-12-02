@@ -15,10 +15,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Verify scripts/equaxis.mjs executable git mode
+        run: |
+          node -e "import { execFileSync } from 'node:child_process'; const out = execFileSync('git', ['ls-files', '--stage', 'scripts/equaxis.mjs'], { encoding: 'utf8' }).trim(); console.log(out); if (!out.startsWith('100755 ')) { console.error('ERROR: scripts/equaxis.mjs must have git mode 100755'); process.exit(1); }"
+
       - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            pi-web/package-lock.json
 
       - uses: actions/setup-python@v6
         with:
@@ -27,6 +34,9 @@ jobs:
 
       - name: Install Node dependencies
         run: npm ci
+
+      - name: Install pi-web dependencies
+        run: npm --prefix pi-web ci
 
       - name: Install Python memory core
         run: python -m pip install -e ./vendor/agent-memory
@@ -37,8 +47,14 @@ jobs:
       - name: Type check
         run: npm run check
 
+      - name: pi-web type check
+        run: node ./pi-web/node_modules/typescript/bin/tsc -p pi-web/tsconfig.json --noEmit
+
       - name: Node test suite
         run: npm test
+
+      - name: pi-web test suite
+        run: npm --prefix pi-web test
 
       - name: Protocol regression
         run: npm run test:protocols
