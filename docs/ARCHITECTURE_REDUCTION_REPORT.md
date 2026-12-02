@@ -1,16 +1,16 @@
 # Equaxis 架构减负收官与模块化拆分报告
 
-> 分支：`track/arch-reduction`
-> 依据规范：[ARCHITECTURE_REDUCTION_DIRECTIVE.md](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md)
+> 分支：`feat/equaxis-v0.5-ultimate-upgrade`
+> 依据规范：[ARCHITECTURE_REDUCTION_DIRECTIVE.md](ARCHITECTURE_REDUCTION_DIRECTIVE.md)
 
 ## 一、改造摘要
 
-本次工作围绕 [ARCHITECTURE_REDUCTION_DIRECTIVE.md](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md) 第十节剩余未勾选项完成全部收官改造，核心目标在不改变任何安全边界、Trace 审计、Checkpoint 回滚与外部兼容导出的前提下达成以下四项结果：
+本次工作围绕 [ARCHITECTURE_REDUCTION_DIRECTIVE.md](ARCHITECTURE_REDUCTION_DIRECTIVE.md) 第十节剩余未勾选项完成全部收官改造，核心目标在不改变任何安全边界、Trace 审计、Checkpoint 回滚与外部兼容导出的前提下达成以下四项结果：
 
-1. **统一惰性生命周期原语落地**：新增 [src/lazy-lifecycle.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/src/lazy-lifecycle.mjs)，将 `web-crawler.ts`、`tool-catalog.ts`、`tool-scheduler.ts`、`protocol-tools.ts` 四个可选扩展改造为注册阶段零重模块导入、保持 `idle`、首次调用单飞初始化、失败可降级且可 `reset()` 恢复。
-2. **统一工具执行契约（P4 收官）**：增强 [src/tool-contract.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/src/tool-contract.mjs)，建立 `descriptor -> invocation -> execute -> optional resultContract -> outcome` 单一权威管线，并将 [src/tool-executor.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/src/tool-executor.mjs)、[src/result-middleware.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/src/result-middleware.mjs)、[src/protocol-adapters.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/src/protocol-adapters.mjs) 接入同一契约。
+1. **统一惰性生命周期原语落地**：新增 [src/lazy-lifecycle.mjs](../src/lazy-lifecycle.mjs)，将 `web-crawler.ts`、`tool-catalog.ts`、`tool-scheduler.ts`、`protocol-tools.ts` 四个可选扩展改造为注册阶段零重模块导入、保持 `idle`、首次调用单飞初始化、失败可降级且可 `reset()` 恢复。
+2. **统一工具执行契约（P4 收官）**：增强 [src/tool-contract.mjs](../src/tool-contract.mjs)，建立 `descriptor -> invocation -> execute -> optional resultContract -> outcome` 单一权威管线，并将 [src/tool-executor.mjs](../src/tool-executor.mjs)、[src/result-middleware.mjs](../src/result-middleware.mjs)、[src/protocol-adapters.mjs](../src/protocol-adapters.mjs) 接入同一契约。
 3. **超大巨石文件拆分**：将 `.pi/extensions/reliability-harness.ts` 拆分为 `src/harness/` 下的独立职责模块（入口精简至 338 行 ≤ 350 行）；将 `src/equaxis-config.mjs` 拆分为 `src/config/{defaults,merge,validate}.mjs` 并保持原门面 100% 向后兼容。
-4. **基线隔离测试与修复**：修复 [tests/runtime-root.test.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/tests/runtime-root.test.mjs) 硬编码包目录名 `"src"` 的基线失败问题，并新增 [tests/architecture-reduction-baseline.test.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/tests/architecture-reduction-baseline.test.mjs) 对启动隔离、惰性状态机、契约单飞与脱敏落盘进行实测。
+4. **基线隔离测试与修复**：修复 [tests/runtime-root.test.mjs](../tests/runtime-root.test.mjs) 硬编码包目录名 `"src"` 的基线失败问题，并新增 [tests/architecture-reduction-baseline.test.mjs](../tests/architecture-reduction-baseline.test.mjs) 对启动隔离、惰性状态机、契约单飞与脱敏落盘进行实测。
 
 ---
 
@@ -87,7 +87,7 @@ ToolDescriptor 校验与风险元数据
 
 ### 3.3 基线测试修复与安全性验证
 
-- **修复 [tests/runtime-root.test.mjs](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/tests/runtime-root.test.mjs#L60-L68)**：原第 62 行硬编码期待 `path.basename(pkgRoot) === "src"`，导致在 `equaxis-agent` / `equaxis-wt-arch` 等仓库目录名下必败；已改为读取并断言 `package.json` 的 `name === "equaxis-agent"`，并验证 `src`、`.pi/extensions`、`scripts` 关键目录及 `hasRuntimeMarkers(pkgRoot)` 存在。
+- **修复 [tests/runtime-root.test.mjs](../tests/runtime-root.test.mjs#L60-L68)**：原第 62 行硬编码期待 `path.basename(pkgRoot) === "src"`，导致在 `equaxis-agent` 等非 `"src"` 命名目录中必败；已改为读取并断言 `package.json` 的 `name === "equaxis-agent"`，并验证 `src`、`.pi/extensions`、`scripts` 关键目录及 `hasRuntimeMarkers(pkgRoot)` 存在。
 - **Trace 脱敏落盘验证**：`src/harness/trace-recorder.mjs` 在记录前主动剥离 `write`/`edit` 工具参数中的 `content`、`oldText`、`newText`、`edits` 正文，并对全部载荷执行 `redactTraceValue`，实测确认写入 `traces.jsonl` 的内容不包含源码正文与 `sk-*` / `api_key=` / `Bearer` 凭证。
 
 ---
@@ -108,6 +108,6 @@ ToolDescriptor 校验与风险元数据
 
 ## 五、剩余边界与回滚说明
 
-- **未删除既有入口与别名**：按 [ARCHITECTURE_REDUCTION_DIRECTIVE.md](file:///C:/Users/EDY/.gemini/antigravity/scratch/equaxis-wt-arch/docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md) P6 原则，保留了 `src/config.mjs`、`src/memory-config.mjs`、`src/equaxis-config.mjs` 等门面导出，保证所有现有脚本、测试与 `pi-web` 调用零破坏。
+- **未删除既有入口与别名**：按 [ARCHITECTURE_REDUCTION_DIRECTIVE.md](ARCHITECTURE_REDUCTION_DIRECTIVE.md) P6 原则，保留了 `src/config.mjs`、`src/memory-config.mjs`、`src/equaxis-config.mjs` 等门面导出，保证所有现有脚本、测试与 `pi-web` 调用零破坏。
 - **扩展清单与边界**：本轮严格未改动 `.pi/extensions/contracts.json`、`src/policy.mjs`、`src/companion-*.mjs`、`pi-web/**`、`README*`、`CHANGELOG.md`；4 个可选扩展的工具/命令注册契约与原有声明完全一致。
-- **回滚方式**：本轮改动全部位于 `track/arch-reduction` 分支单次或阶段提交内，如需回退可通过 `git revert <commit>` 或切换回基线提交即可无损恢复，不影响离线评测与已有 Trace 存储格式。
+- **回滚方式**：本轮改动全部位于 `track/arch-reduction` 阶段提交内，如需回退可通过 `git revert <commit>` 或切换回基线提交即可无损恢复，不影响离线评测与已有 Trace 存储格式。
