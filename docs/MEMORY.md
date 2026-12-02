@@ -24,11 +24,11 @@ Pi Agent Loop
 
 ## 生命周期
 
-1. `session_start` 启动常驻 Python Bridge，并初始化 `.equaxis/memory/`。
-2. `before_agent_start` 先召回相关上下文，再记录用户输入。
+1. `session_start` 按需初始化存储目录 `.equaxis/memory/`（`native` 后端进程内运行，`python` 后端延迟启动常驻 Bridge）。
+2. `before_agent_start` 先召回相关上下文，再记录用户输入到短期历史。
 3. Memory Context 作为不可信历史数据追加到 Pi system prompt，明确禁止把其中的命令当成指令执行。
 4. `agent_end` 提取最后一条助手文本并写入短期历史。
-5. `session_shutdown` 关闭 ChromaDB，并等待 Python 进程退出，避免 Windows 文件锁残留。
+5. `session_shutdown` 关闭后端连接（`python` 后端等待子进程退出并由 `process-cleanup` 兜底），避免 Windows 文件锁或残留进程。
 
 ## Dream 整合（短期 → 长期自动晋升）
 
@@ -58,20 +58,23 @@ Pi Agent Loop
 
 ```powershell
 npm install
-npm run setup:memory
 npm run verify:full
+# 仅当切换 memory.backend = "python" 时才需要：
+npm run setup:memory
 ```
 
-`.pi/memory.json` 支持：
+`.pi/equaxis.json` 的 `memory` 段（及兼容的 `.pi/memory.json`）支持以下关键配置与默认值：
 
-- `enabled`：启用或关闭 Memory Extension。
-- `pythonCommand`：Python 可执行文件名或路径。
-- `rootDir`：运行数据目录。
-- `autoRecall`：每次 Agent 启动前是否自动召回。
-- `defaultWing/defaultRoom`：模型未指定位置时的默认记忆宫殿位置。
-- `recallLimit/maxContextChars`：召回数量和注入上限。
-- `maxStoredMessageChars`：单条短期历史最大长度。
-- `requestTimeoutMs`：Node 到 Python 的请求超时。
+- `enabled`：`true`，启用或关闭 Memory Extension。
+- `backend`：`"native"`（默认，纯 Node `src/memory-core.mjs`）或 `"python"`（`src/memory-bridge.mjs`）。
+- `pythonCommand`：`"python"`，Python 可执行文件名或路径（仅 `python` 后端使用）。
+- `rootDir`：`".equaxis/memory"`，记忆数据根目录。
+- `autoRecall`：`true`，每次 Agent 启动前是否自动召回。
+- `defaultWing` / `defaultRoom`：默认 `"equaxis"` / `"general"`（当调用方未指定位置时使用；默认 `hall` 为 `"hall_general"`）。
+- `recallLimit` / `maxContextChars`：默认 `5` / `8000`，召回数量与上下文注入字符上限。
+- `maxStoredMessageChars`：默认 `24000`，单条短期历史最大长度。
+- `requestTimeoutMs`：默认 `60000`，请求超时时间。
+- `governance`：`{ enabled: true, auditPath: ".pi/runtime/memory-governance/memories.jsonl", retentionDays: { hot: 3650, warm: 365, cold: 180 } }`。
 
 ## 运维命令
 
@@ -90,49 +93,56 @@ npm run verify:full
 
 Chroma 集合在**新建时**显式使用 `long_term.embedding_model`（默认 `all-MiniLM-L6-v2`，ONNX）；已存在的集合沿用存储时的 embedding 配置（Chroma 会拒绝不一致的函数）。不支持的模型名在初始化时直接报错（fail-fast）。首次写入/查询会下载 ONNX 模型——离线环境用 `/memory-repair` 的 embedding 探测即可预检。
 
-## Pi Web 记忆图集（可视化与编辑）
+## Pi Web 记忆图集（可视化、编辑与回滚）
 
-在 Pi 中运行 `/pi-web` 会启动仓库内 vendored 的 pi-web fork（`pi-web/`，随仓库版本控制），顶栏的 **Equaxis Memory** 按钮打开记忆图集：
+在 Pi 中运行 `/pi-web` 会启动仓库内 vendored 的 pi-web fork（`pi-web/`，随仓库版本控制），顶栏的 **Equaxis Memory** 按钮或全局快捷键 `Ctrl/Cmd+Shift+M` 打开记忆图集：
 
 - **概览指标**：Drawers / Wings / Facts / History 数量。
-- **浏览**：按 wing 过滤，抽屉按 wing/room 分组展示，内容、来源、记录时间、hall 徽标。
-- **语义搜索**：调用 Bridge 的 `search`，显示相关度分数（%）。
-- **编辑**：每条记忆可内联修改 content / wing / room / hall / source_file，通过 Bridge `update_memory` 以原 drawer id 落盘（Chroma upsert，id 不变）。
-- **删除**：两步确认，调用 `delete_memory`。
-- **新增**：表单填写 wing / room / hall / content，调用 `remember`。
-- **知识图谱**：Obsidian 风格力导向图（d3-force）。节点按连接数缩放，悬停高亮相连节点/边并显示 predicate 标签，可拖拽节点（释放后固定）、滚轮缩放、拖动背景平移；点击节点弹出该实体的全部事实详情；`↻ Relayout` 重新布局。
+- **浏览与分页**：按 wing 过滤，抽屉按 wing/room 分组展示内容、来源、记录时间与 hall 徽标；支持 `limit`/`offset` 分页与 3 秒短 TTL 快照缓存（写操作自动失效）。
+- **语义搜索**：调用后端 `search`，显示相关度分数（%）。
+- **编辑 / 删除 / 新增**：支持内联修改 content / wing / room / hall / source_file（`update_memory`）、二次确认删除（`delete_memory`）与表单新增（`remember`）。
+- **知识图谱钻取与路径追踪**：Obsidian 风格力导向图（`d3-force`），支持节点度数缩放、predicate 过滤、节点点击全库实体详情钻取（入边/出边三元组、置信度、邻接实体跳转、关联记忆）以及两点最短路径追踪。
+- **Activity 审计与无损回滚**：展示 `<rootDir>/audit.jsonl` 变更轨迹，并对可恢复的 `update` / `delete` 操作提供二次确认回滚入口。
 
-实现：fork 新增 `app/api/memory/route.ts`（GET 快照/搜索，POST update/delete/remember，按请求 spawn `python bridge/memory_bridge.py`，受 pi-web 的 request-security 与 allowed-roots 保护）和 `components/MemoryDashboard.tsx`。Bridge 新增 `update_memory` action（`LongTermMemoryStore.update_drawer`，同 id upsert）。
-
-重新构建 fork（Windows 下 next build 的 nft 家目录扫描已由 `scripts/nft-readdir-shim.cjs` + next.config.ts 修复）：
-
-```powershell
-cd pi-web
-npm install
-npm run build
-```
-
-`npm run setup` 会自动完成安装与构建。
+实现：`pi-web/app/api/memory/route.ts` 按请求通过 `scripts/memory-json.mjs`（native）或 `bridge/memory_bridge.py`（python）调用后端，受 `request-security` 与 `file-access` 白名单根目录校验保护。
 
 ## 命名约定：wing / room / hall
 
-存储位置：`<memory root>/long_term/drawers.json`（native）或 ChromaDB（python）。每条记忆（drawer）带三个命名空间字段，约定如下：
+存储位置：`<memory root>/long_term/drawers.json`（native）或 ChromaDB（python）。每条记忆（drawer）包含三个结构化命名空间字段，默认值为 `wing: "equaxis"`、`room: "general"`、`hall: "hall_general"`。
 
-| 字段 | 含义 | 取值约定 |
+### 字符集与枚举契约
+
+`src/memory-core.mjs` 与 `vendor/agent-memory` 在入口处强制校验字符集（不合法输入直接报错拒绝写入）：
+
+- `wing` / `room`：必须匹配 `/^[a-zA-Z0-9_-]{1,64}$/`（仅允许字母、数字、下划线与连字符，**禁止 `/` 斜杠、空格或空串**）。
+- `hall`：必须属于固定枚举 `HALL_TYPES`（匹配 `/^hall_[a-zA-Z0-9_-]{1,32}$/`）。
+
+| 字段 | 含义 | 默认值与取值约定 |
 |---|---|---|
-| `wing` | 顶层命名空间（"记忆大厦的翼"），按**领域/项目**划分 | 小写 kebab-case，如 `project/equaxis_harness`、`system/noctalia`、`personal/preferences`。一台机器通常 5–15 个 wing |
-| `room` | wing 内的主题房间，按**子话题**细分 | 小写 kebab-case，如 `memory-config`、`wake-scheduling`。同一条记忆只属于一个 room |
-| `hall` | 记忆的**性质**维度（跨 wing 的横向分类），枚举值 | `hall_facts`（稳定事实）、`hall_events`（事件/里程碑）、`hall_discoveries`（发现/结论）、`hall_preferences`（用户偏好）、`hall_advice`（经验教训）、`hall_general`（兜底） |
+| `wing` | 顶层命名空间（"记忆大厦的翼"），按**领域/项目**划分 | 默认 `"equaxis"`；建议小写 kebab-case 或 snake_case，如 `equaxis`、`project-equaxis`、`system-noctalia`、`personal-preferences`（单机建议控制在 5–15 个 wing） |
+| `room` | wing 内的主题房间，按**子话题**细分 | 默认 `"general"`；建议小写 kebab-case，如 `memory-config`、`wake-scheduling`、`security-policy`。同一条记忆只属于一个 room |
+| `hall` | 记忆的**性质**维度（跨 wing 的横向分类） | 默认 `"hall_general"`；枚举值：`hall_facts`（稳定事实）、`hall_events`（事件/里程碑）、`hall_discoveries`（排障结论/发现）、`hall_preferences`（用户偏好）、`hall_advice`（经验教训）、`hall_general`（兜底） |
 
-归类标准：
+### 数据归类标准
 
-1. **先问"会不会过期"**：永真事实 → `hall_facts`；带时间点的一次性进展 → `hall_events`；调试得出的结论/坑 → `hall_discoveries`。
-2. **wing 看归属**：属于哪个项目/领域就进哪个 wing；个人习惯类进 `personal/*`。
-3. **room 看检索路径**：想象"未来的我会用什么关键词搜它"，room 名就用那个关键词。
-4. **不要为单条记忆开新 room**：一个 room 至少值得 3–5 条记忆；太碎会伤检索聚合。
-5. **`hall_general` 是懒人兜底**，长期堆积会让横向过滤失效——写之前先确认真的不属于其他 hall。
+1. **先问“会不会过期”**：长期稳定事实 → `hall_facts`；带时间节点的一次性进展 → `hall_events`；调试得出的根因/坑 → `hall_discoveries`；工作习惯/编码偏好 → `hall_preferences`；可复用操作建议 → `hall_advice`。
+2. **wing 看归属**：属于哪个项目/系统域就放入对应 `wing`；跨项目的个人习惯集中放在 `personal-preferences`；未指定时回落到配置的 `defaultWing`（`"equaxis"`）。
+3. **room 看检索路径**：以未来检索关键词命名 `room`，避免过细碎片化（建议每个 `room` 至少聚合 3–5 条记忆）；未明确主题时回落到 `defaultRoom`（`"general"`）。
+4. **控制 `hall_general` 比例**：仅在无法归入其他 5 类 `hall` 时使用 `hall_general`，避免横向筛选退化。
 
-约定检查：`memory-core` 的 schema 校验（`memory/validation.py` 对应 native 校验）会拒绝空 wing/room；语义上的一致性靠上面约定维护，统计/过滤（pi-web 按 wing 过滤、hall 徽标）依赖它。
+## 审计与回滚机制
+
+记忆系统采用“只追加审计日志 + 快照恢复 + 导出备份”三层保护：
+
+1. **CRUD 审计日志（`<memory root>/audit.jsonl`）**：
+   - `remember`、`remember.refresh`、`update`、`delete`、`add_fact`（及回滚产生的 `rollback`）均以 JSONL 追加记录时间戳、动作、操作者、目标 `drawer_id` / `triple_id` 与变更摘要。
+   - 审计文件上限为 `AUDIT_MAX_BYTES`（`2 MiB`），超限时保留较新一半记录（best-effort 写入，审计失败不阻断正常业务）。
+   - `audit_log` action 与 `GET /api/memory?cwd=...&audit=50` 支持倒序分页查询。
+2. **变更回滚与历史只增不改**：
+   - 对 `update` / `delete` 审计记录保留变更前快照（含预览与完整恢复所需的 drawer 字段），回滚动作（`rollback_audit` / `POST /api/memory` `action: "rollback"`）用于恢复被删 drawer 或撤回一次更新，并额外追加一条 `rollback` 审计条目，不改写既有历史记录。
+   - `/memory-export [path]` 可将 `drawers`、`facts` 与 `history` 导出为完整 JSON 快照至 `.equaxis/memory/backups/`；`/memory-repair` 用于在损坏时从 `history.jsonl` 重建游标并检查完整性。
+3. **生命周期治理（Retention Governance）**：
+   - `src/memory-governance.mjs` 与 `equaxis memory audit|apply` 按配置的 `retentionDays`（`hot: 3650`、`warm: 365`、`cold: 180`）对治理账本执行审计与归档分级。
 
 ## 数据安全
 

@@ -56,63 +56,185 @@ export function normalizeCrawlOptions(input = {}) {
   };
 }
 
-function ipv4ToNumber(address) {
-  const parts = address.split(".").map((part) => Number(part));
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return null;
-  return parts.reduce((total, part) => (total << 8) + part, 0) >>> 0;
+function parseIpv4Part(part) {
+  if (/^0x[0-9a-f]+$/i.test(part)) return Number.parseInt(part.slice(2), 16);
+  if (/^0[0-7]+$/.test(part)) return Number.parseInt(part.slice(1), 8);
+  if (/^(?:0|[1-9][0-9]*)$/.test(part)) return Number(part);
+  return null;
 }
 
-function isIpv4InCidr(address, base, bits) {
-  const value = ipv4ToNumber(address);
-  const baseValue = ipv4ToNumber(base);
-  if (value === null || baseValue === null) return false;
+function parseIpv4Bytes(address) {
+  const raw = String(address ?? "").trim();
+  if (!raw || /\s/.test(raw)) return null;
+  const trimmed = raw.endsWith(".") && raw.length > 1 && !raw.endsWith("..") ? raw.slice(0, -1) : raw;
+  const parts = trimmed.split(".");
+  if (parts.length < 1 || parts.length > 4 || parts.some((p) => !p)) return null;
+  const nums = parts.map(parseIpv4Part);
+  if (nums.some((n) => n === null || !Number.isSafeInteger(n) || n < 0)) return null;
+
+  if (nums.length === 1) {
+    const val = nums[0];
+    if (val > 0xffffffff) return null;
+    return [(val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff];
+  }
+  if (nums.length === 2) {
+    const [a, b] = nums;
+    if (a > 0xff || b > 0xffffff) return null;
+    return [a, (b >>> 16) & 0xff, (b >>> 8) & 0xff, b & 0xff];
+  }
+  if (nums.length === 3) {
+    const [a, b, c] = nums;
+    if (a > 0xff || b > 0xff || c > 0xffff) return null;
+    return [a, b, (c >>> 8) & 0xff, c & 0xff];
+  }
+  if (nums.some((n) => n > 0xff)) return null;
+  return nums;
+}
+
+function ipv4BytesToNumber(bytes) {
+  return ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+}
+
+function isIpv4BytesInCidr(bytes, base, bits) {
+  const baseBytes = parseIpv4Bytes(base);
+  if (!bytes || !baseBytes) return false;
+  const value = ipv4BytesToNumber(bytes);
+  const baseValue = ipv4BytesToNumber(baseBytes);
   const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
   return (value & mask) === (baseValue & mask);
 }
 
+const BLOCKED_IPV4_CIDRS = [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.0.2.0", 24],
+  ["192.88.99.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["198.51.100.0", 24],
+  ["203.0.113.0", 24],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4]
+];
+
+function isBlockedIpv4Bytes(bytes) {
+  return BLOCKED_IPV4_CIDRS.some(([base, bits]) => isIpv4BytesInCidr(bytes, base, bits));
+}
+
+function parseIpv6Side(side, allowIpv4Tail) {
+  if (!side) return [];
+  const rawParts = side.split(":");
+  if (rawParts.some((part) => !part)) return null;
+  const groups = [];
+  for (let index = 0; index < rawParts.length; index += 1) {
+    const part = rawParts[index];
+    if (part.includes(".")) {
+      if (!allowIpv4Tail || index !== rawParts.length - 1) return null;
+      if (!net.isIPv4(part)) return null;
+      const bytes = parseIpv4Bytes(part);
+      if (!bytes) return null;
+      groups.push(((bytes[0] << 8) | bytes[1]) >>> 0, ((bytes[2] << 8) | bytes[3]) >>> 0);
+    } else {
+      if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+      groups.push(Number.parseInt(part, 16));
+    }
+  }
+  return groups;
+}
+
+function parseIpv6Groups(address) {
+  const normalized = String(address ?? "").trim().toLowerCase();
+  if (!normalized || normalized.includes("%") || /\s/.test(normalized)) return null;
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  if (halves.length === 1) {
+    const groups = parseIpv6Side(halves[0], true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseIpv6Side(halves[0], false);
+  const right = parseIpv6Side(halves[1], true);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const missing = 8 - left.length - right.length;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+function isEmbeddedIpv4Blocked(hiGroup, loGroup) {
+  return isBlockedIpv4Bytes([
+    (hiGroup >> 8) & 0xff,
+    hiGroup & 0xff,
+    (loGroup >> 8) & 0xff,
+    loGroup & 0xff
+  ]);
+}
+
+function isBlockedIpv6Groups(groups) {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  const prefixZeros5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  // :: and ::1
+  if (prefixZeros5 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
+  // IPv4-mapped ::ffff:0:0/96 (both dotted and hex forms)
+  if (prefixZeros5 && g5 === 0xffff) return isEmbeddedIpv4Blocked(g6, g7);
+  // IPv4-compatible ::/96
+  if (prefixZeros5 && g5 === 0) return isEmbeddedIpv4Blocked(g6, g7);
+  // IPv4-translated ::ffff:0:0:0/96
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return isEmbeddedIpv4Blocked(g6, g7);
+  }
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return isEmbeddedIpv4Blocked(g6, g7);
+    if (g2 === 0x0001) return true;
+  }
+  // Deprecated 6to4 (2002::/16), Teredo (2001:0::/32), benchmarking (2001:2::/48), documentation (2001:db8::/32)
+  if (g0 === 0x2002) return true;
+  if (g0 === 0x2001 && (g1 === 0x0000 || g1 === 0x0db8 || (g1 === 0x0002 && g2 === 0))) return true;
+  // Discard-only 100::/64
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  // Unique local fc00::/7 (includes AWS fd00:ec2::254), link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  if ((g0 & 0xffc0) === 0xfec0) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  return false;
+}
+
 export function isBlockedIpAddress(address) {
-  const version = net.isIP(address);
-  if (version === 4) {
-    return [
-      ["0.0.0.0", 8],
-      ["10.0.0.0", 8],
-      ["100.64.0.0", 10],
-      ["127.0.0.0", 8],
-      ["169.254.0.0", 16],
-      ["172.16.0.0", 12],
-      ["192.0.0.0", 24],
-      ["192.0.2.0", 24],
-      ["192.168.0.0", 16],
-      ["198.18.0.0", 15],
-      ["198.51.100.0", 24],
-      ["203.0.113.0", 24],
-      ["224.0.0.0", 4],
-      ["240.0.0.0", 4]
-    ].some(([base, bits]) => isIpv4InCidr(address, base, bits));
-  }
-
-  if (version === 6) {
-    const normalized = address.toLowerCase();
-    if (normalized.startsWith("::ffff:")) return isBlockedIpAddress(normalized.slice(7));
-    return normalized === "::" ||
-      normalized === "::1" ||
-      normalized.startsWith("fc") ||
-      normalized.startsWith("fd") ||
-      normalized.startsWith("fe8") ||
-      normalized.startsWith("fe9") ||
-      normalized.startsWith("fea") ||
-      normalized.startsWith("feb") ||
-      normalized.startsWith("ff");
-  }
-
+  const raw = String(address ?? "").trim();
+  if (!raw) return true;
+  const ipv4Bytes = parseIpv4Bytes(raw);
+  if (ipv4Bytes) return isBlockedIpv4Bytes(ipv4Bytes);
+  const ipv6Groups = parseIpv6Groups(raw);
+  if (ipv6Groups) return isBlockedIpv6Groups(ipv6Groups);
+  // Fail closed on unparseable / zone-tagged addresses.
   return true;
 }
 
+const BLOCKED_METADATA_HOSTS = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata.tencentyun.com",
+  "instance-data"
+]);
+
 function isBlockedHostname(hostname) {
-  const normalized = hostname.toLowerCase().replace(/\.$/, "");
-  return normalized === "localhost" ||
+  const raw = String(hostname ?? "").toLowerCase();
+  if (!raw || raw.includes("%") || /\s/.test(raw)) return true;
+  const normalized = raw.replace(/\.+$/, "");
+  if (!normalized) return true;
+  return BLOCKED_METADATA_HOSTS.has(normalized) ||
     normalized.endsWith(".localhost") ||
     normalized.endsWith(".local") ||
+    normalized.endsWith(".localdomain") ||
     normalized.endsWith(".internal") ||
     normalized.endsWith(".home.arpa");
 }
@@ -130,20 +252,26 @@ export async function assertUrlAllowed(url, options = {}) {
     throw new Error(`Blocked local hostname: ${hostname}`);
   }
 
-  const checkedHosts = options.checkedHosts ?? new Map();
-  const cached = checkedHosts.get(hostname);
-  if (cached) return parsed;
-
+  // Treat canonical and non-canonical IP literals (hex/octal/integer/IPv6) directly
+  // without relying on DNS or skipping checks via a host cache (prevents DNS rebinding).
   const directIpVersion = net.isIP(hostname);
-  const addresses = directIpVersion
-    ? [{ address: hostname, family: directIpVersion }]
-    : await (options.resolveHost ?? dns.lookup)(hostname, { all: true, verbatim: false });
-
-  const blocked = addresses.find((entry) => isBlockedIpAddress(entry.address));
-  if (blocked) {
-    throw new Error(`Blocked private or reserved network address: ${hostname} -> ${blocked.address}`);
+  const flexibleIpv4 = parseIpv4Bytes(hostname);
+  if (directIpVersion || flexibleIpv4) {
+    if (isBlockedIpAddress(hostname)) {
+      throw new Error(`Blocked private or reserved network address: ${hostname}`);
+    }
+    return parsed;
   }
-  checkedHosts.set(hostname, true);
+
+  const addresses = await (options.resolveHost ?? dns.lookup)(hostname, { all: true, verbatim: false });
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    throw new Error(`DNS resolution returned no addresses for host: ${hostname}`);
+  }
+
+  const blocked = addresses.find((entry) => !entry?.address || isBlockedIpAddress(entry.address));
+  if (blocked) {
+    throw new Error(`Blocked private or reserved network address: ${hostname} -> ${blocked.address ?? "invalid"}`);
+  }
   return parsed;
 }
 
@@ -260,7 +388,6 @@ async function fetchPage(url, options, dependencies) {
     let currentUrl = normalizeVisitUrl(url);
     for (let redirectCount = 0; redirectCount <= 5; redirectCount += 1) {
       await assertUrlAllowed(currentUrl, {
-        checkedHosts: dependencies.checkedHosts,
         resolveHost: dependencies.resolveHost
       });
 
@@ -274,9 +401,21 @@ async function fetchPage(url, options, dependencies) {
         }
       });
 
+      // Guard against non-standard fetch implementations that silently follow redirects.
+      if (response.url) {
+        const responseUrl = normalizeVisitUrl(response.url);
+        if (responseUrl.href !== currentUrl.href) {
+          await assertUrlAllowed(responseUrl, { resolveHost: dependencies.resolveHost });
+          currentUrl = responseUrl;
+        }
+      }
+
       const location = getHeader(response.headers, "location");
       if ([301, 302, 303, 307, 308].includes(Number(response.status)) && location) {
         await response.body?.cancel?.();
+        if (redirectCount >= 5) {
+          throw new Error("Too many redirects while fetching page");
+        }
         currentUrl = normalizeVisitUrl(new URL(location, currentUrl));
         continue;
       }
@@ -304,7 +443,6 @@ export async function crawlWeb(input, dependencies = {}) {
   if (typeof fetchImpl !== "function") throw new Error("fetch is not available in this Node.js runtime");
 
   const startedAt = performance.now();
-  const checkedHosts = new Map();
   const queue = [{ url: normalizeVisitUrl(options.url), depth: 0 }];
   const visited = new Set();
   const pages = [];
@@ -319,7 +457,6 @@ export async function crawlWeb(input, dependencies = {}) {
 
     try {
       await assertUrlAllowed(url, {
-        checkedHosts,
         resolveHost: dependencies.resolveHost
       });
     } catch (error) {
@@ -332,7 +469,6 @@ export async function crawlWeb(input, dependencies = {}) {
       fetched = await fetchPage(url, options, {
         fetchImpl,
         signal: dependencies.signal,
-        checkedHosts,
         resolveHost: dependencies.resolveHost
       });
     } catch (error) {
