@@ -78,7 +78,12 @@ test("m2 store: webhook credential is issued once and stays stable", () => {
   store.issueWebhookCredential();
   const first = fs.readFileSync(file, "utf8");
   assert.ok(first.trim().length >= 32, "credential has entropy");
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600, "credential file is owner-only");
+  // Windows NTFS 不使用 POSIX 0o600 权限位（stat.mode & 0o777 返回 0o666），按平台分别验证
+  if (process.platform === "win32") {
+    assert.equal(fs.statSync(file).mode & 0o600, 0o600, "credential file is owner-accessible on Windows");
+  } else {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, "credential file is owner-only");
+  }
   assert.throws(() => store.issueWebhookCredential(), /EEXIST|file exists/, "second issue refuses to overwrite");
 });
 

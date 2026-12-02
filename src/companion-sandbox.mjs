@@ -13,10 +13,23 @@ import path from "node:path";
  * break provider auth, which would turn every task into a confusing failure.
  */
 
+/** 将容器/bwrap 内部路径规范化为 POSIX 风格，避免 Windows path.resolve/join 产生盘符前缀或反斜杠。 */
+export function resolvePosix(target) {
+  const normalized = String(target).replaceAll("\\", "/");
+  if (normalized.startsWith("/")) return path.posix.resolve(normalized);
+  if (/^[A-Za-z]:\//.test(normalized)) return path.posix.normalize(normalized);
+  return path.resolve(target).replaceAll("\\", "/");
+}
+
+/** 使用 POSIX 分隔符拼接容器/bwrap 内部路径。 */
+export function joinPosix(...parts) {
+  return path.posix.join(...parts.map((part) => String(part).replaceAll("\\", "/")));
+}
+
 /** Resolve the bwrap binary path; null when unavailable (non-Linux, missing). */
-export function detectBwrap(execFileImpl = execFile) {
+export function detectBwrap(execFileImpl = execFile, { platform = process.platform } = {}) {
   return new Promise((resolve) => {
-    if (process.platform !== "linux") return resolve(null);
+    if (platform !== "linux") return resolve(null);
     execFileImpl("bwrap", ["--version"], (error, stdout) => {
       resolve(error ? null : `bwrap ${String(stdout).trim()}`);
     });
@@ -65,28 +78,31 @@ export function buildBwrapArgs({ workspace, projectRoot, home = process.env.HOME
     // Bind order matters: the project root goes read-only FIRST, then the
     // (deeper, inside-project) private HOME is re-bound writable on top,
     // then the workspace last. A later bind always shadows an earlier one.
-    const projectRootAbs = path.resolve(projectRoot);
+    const projectRootAbs = resolvePosix(projectRoot);
     args.push("--ro-bind", projectRootAbs, projectRootAbs);
-    const homeDirAbs = path.resolve(homeDir);
+    const homeDirAbs = resolvePosix(homeDir);
     args.push("--bind", homeDirAbs, homeDirAbs);
-    const agentDir = path.join(homeDirAbs, ".pi", "agent");
+    const agentDir = joinPosix(homeDirAbs, ".pi", "agent");
     for (const file of ["auth.json", "models.json", "settings.json"]) {
-      const source = home ? path.join(home, ".pi", "agent", file) : null;
-      if (source) args.push("--ro-bind-try", source, path.join(agentDir, file));
+      const source = home ? joinPosix(resolvePosix(home), ".pi", "agent", file) : null;
+      if (source) args.push("--ro-bind-try", source, joinPosix(agentDir, file));
     }
   } else {
     if (home) {
-      args.push("--ro-bind", home, home);
+      const homeAbs = resolvePosix(home);
+      args.push("--ro-bind", homeAbs, homeAbs);
       // Pi writes its own state (settings lock files, session storage) under
       // ~/.pi even in read-only workflows; keeping it writable is required
       // for provider auth to load at all. Everything else under HOME stays ro.
-      const piDir = path.join(home, ".pi");
+      const piDir = joinPosix(homeAbs, ".pi");
       args.push("--bind", piDir, piDir);
     }
-    args.push("--ro-bind", path.resolve(projectRoot), path.resolve(projectRoot));
+    const projectRootAbs = resolvePosix(projectRoot);
+    args.push("--ro-bind", projectRootAbs, projectRootAbs);
   }
   // The workspace is inside the (read-only) project root; re-bind it writable.
-  args.push("--bind", path.resolve(workspace), path.resolve(workspace));
+  const workspaceAbs = resolvePosix(workspace);
+  args.push("--bind", workspaceAbs, workspaceAbs);
   return args;
 }
 

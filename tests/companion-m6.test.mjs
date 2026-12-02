@@ -34,6 +34,15 @@ function fakeExecFile({ present = [], versions = {}, daemon = null }) {
   };
 }
 
+const LINUX_PROBE = {
+  platform: "linux",
+  existsSyncImpl: (targetPath) => targetPath === "/dev/kvm" || fs.existsSync(targetPath)
+};
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // ---- detection ----
 
 test("m6 backends: directory is always available and is the only isolation-free tier", async () => {
@@ -45,44 +54,56 @@ test("m6 backends: directory is always available and is the only isolation-free 
 });
 
 test("m6 backends: bwrap detection reports missing binary and version honestly", async () => {
-  const missing = await detectBackend("bwrap", { execFileImpl: fakeExecFile({ present: [] }) });
+  const missing = await detectBackend("bwrap", { ...LINUX_PROBE, execFileImpl: fakeExecFile({ present: [] }) });
   assert.equal(missing.available, false);
   assert.match(missing.detail, /not found on PATH/);
 
   const present = await detectBackend("bwrap", {
+    ...LINUX_PROBE,
     execFileImpl: fakeExecFile({ present: ["bwrap"], versions: { bwrap: "bubblewrap 0.13.0" } })
   });
   assert.equal(present.available, true);
   assert.equal(present.detail, "bubblewrap 0.13.0");
+
+  const nonLinux = await detectBackend("bwrap", { platform: "win32", execFileImpl: fakeExecFile({ present: ["bwrap"] }) });
+  assert.equal(nonLinux.available, false);
+  assert.match(nonLinux.detail, /Linux-only/);
 });
 
 test("m6 backends: container requires a reachable daemon, not just a binary", async () => {
-  const noEngine = await detectBackend("container", { execFileImpl: fakeExecFile({ present: [] }) });
+  const noEngine = await detectBackend("container", { ...LINUX_PROBE, execFileImpl: fakeExecFile({ present: [] }) });
   assert.equal(noEngine.available, false);
   assert.match(noEngine.detail, /neither docker nor podman/);
 
   const binaryOnly = await detectBackend("container", {
+    ...LINUX_PROBE,
     execFileImpl: fakeExecFile({ present: ["docker"], daemon: null })
   });
   assert.equal(binaryOnly.available, false);
   assert.match(binaryOnly.detail, /daemon is not reachable/);
 
   const reachable = await detectBackend("container", {
+    ...LINUX_PROBE,
     execFileImpl: fakeExecFile({ present: ["docker"], daemon: "29.8.1" })
   });
   assert.equal(reachable.available, true);
   assert.equal(reachable.engine, "docker");
   assert.match(reachable.detail, /docker 29\.8\.1/);
+
+  const nonLinux = await detectBackend("container", { platform: "win32", execFileImpl: fakeExecFile({ present: ["docker"], daemon: "29.8.1" }) });
+  assert.equal(nonLinux.available, false);
+  assert.match(nonLinux.detail, /Linux-only/);
 });
 
 test("m6 backends: microvm is reported unavailable with a reason, never faked", async () => {
-  const noBinary = await detectBackend("microvm", { execFileImpl: fakeExecFile({ present: [] }) });
+  const noBinary = await detectBackend("microvm", { ...LINUX_PROBE, execFileImpl: fakeExecFile({ present: [] }) });
   assert.equal(noBinary.available, false);
   assert.match(noBinary.detail, /no hypervisor binary found/);
 
   // M10 added the runner; a hypervisor alone still must not claim availability —
   // bootable images are part of the prerequisite set.
   const binaryWithoutImages = await detectBackend("microvm", {
+    ...LINUX_PROBE,
     execFileImpl: fakeExecFile({ present: ["cloud-hypervisor"], versions: { "cloud-hypervisor": "v44" } })
   });
   assert.equal(binaryWithoutImages.available, false, "a hypervisor alone must not claim availability");
@@ -97,7 +118,7 @@ test("m6 backends: unknown backend ids are rejected", async () => {
 // ---- resolution ----
 
 test("m6 backends: explicit unavailable request is an error, auto degrades and says why", async () => {
-  const noBwrap = { execFileImpl: fakeExecFile({ present: [] }) };
+  const noBwrap = { ...LINUX_PROBE, execFileImpl: fakeExecFile({ present: [] }) };
 
   await assert.rejects(
     () => resolveBackend("bwrap", noBwrap),
@@ -108,10 +129,15 @@ test("m6 backends: explicit unavailable request is an error, auto degrades and s
   assert.equal(auto.backend.id, "directory");
   assert.equal(auto.fallbackFrom, "bwrap");
   assert.match(auto.reason, /bwrap: bwrap not found on PATH/);
+
+  const winAuto = await resolveBackend("auto", { platform: "win32", execFileImpl: fakeExecFile({ present: ["bwrap"] }) });
+  assert.equal(winAuto.backend.id, "directory");
+  assert.equal(winAuto.fallbackFrom, "bwrap");
+  assert.match(winAuto.reason, /Linux-only/);
 });
 
 test("m6 backends: auto respects the ceiling (never silently starts a container)", async () => {
-  const dockerOnly = { execFileImpl: fakeExecFile({ present: ["docker"], daemon: "29.8.1" }) };
+  const dockerOnly = { ...LINUX_PROBE, execFileImpl: fakeExecFile({ present: ["docker"], daemon: "29.8.1" }) };
   const capped = await resolveBackend("auto", dockerOnly);
   assert.equal(capped.backend.id, "directory", "default ceiling is bwrap");
 
@@ -119,13 +145,13 @@ test("m6 backends: auto respects the ceiling (never silently starts a container)
   assert.equal(raised.backend.id, "container");
   assert.equal(raised.fallbackFrom, null, "picking the ceiling itself is not a degradation");
 
-  const both = { execFileImpl: fakeExecFile({ present: ["bwrap", "docker"], daemon: "29.8.1" }) };
+  const both = { ...LINUX_PROBE, execFileImpl: fakeExecFile({ present: ["bwrap", "docker"], daemon: "29.8.1" }) };
   assert.equal((await resolveBackend("auto", both)).backend.id, "bwrap", "bwrap wins over container at the same ceiling");
   assert.equal((await resolveBackend("auto", { ...both, ceiling: "container" })).backend.id, "container");
 });
 
 test("m6 backends: formatBackendChoice marks degraded choices", async () => {
-  const choice = await resolveBackend("auto", { execFileImpl: fakeExecFile({ present: [] }) });
+  const choice = await resolveBackend("auto", { ...LINUX_PROBE, execFileImpl: fakeExecFile({ present: [] }) });
   const text = formatBackendChoice(choice);
   assert.match(text, /degraded from bwrap → directory/);
 });
@@ -185,7 +211,7 @@ test("m6 container: isolated HOME is writable and credentials are seeded read-on
   assert.match(joined, new RegExp(`--volume ${homeDir}:${homeDir}:rw`));
   assert.match(joined, new RegExp(`--env HOME=${homeDir}`));
   for (const file of ["auth.json", "models.json", "settings.json"]) {
-    assert.match(joined, new RegExp(`${path.join(home, ".pi", "agent", file)}:${homeDir}/\\.pi/agent/${file}:ro`));
+    assert.match(joined, new RegExp(`${escapeRegExp(path.join(home, ".pi", "agent", file))}:${escapeRegExp(homeDir)}/\\.pi/agent/${file}:ro`));
   }
 });
 
