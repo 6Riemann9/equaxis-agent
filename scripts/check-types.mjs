@@ -25,9 +25,18 @@ if (!fs.existsSync(config)) {
   process.exit(0);
 }
 
-const localTsc = path.join(root, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
-const command = fs.existsSync(localTsc) ? localTsc : "tsc";
-const result = spawnSync(command, ["-p", "tsconfig.extensions.json", "--noEmit"], { cwd: root, stdio: "inherit" });
+const localTscJs = path.join(root, "node_modules", "typescript", "bin", "tsc");
+const localTscBin = path.join(root, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+const tscArgs = ["-p", "tsconfig.extensions.json", "--noEmit"];
+
+// 在 Windows Node 24 下直接 spawn `.cmd` 会触发 EINVAL；优先通过 node 执行 typescript JS 入口，避免 shell 注入与跨平台失败
+const result = fs.existsSync(localTscJs)
+  ? spawnSync(process.execPath, [localTscJs, ...tscArgs], { cwd: root, stdio: "inherit" })
+  : spawnSync(fs.existsSync(localTscBin) ? localTscBin : "tsc", tscArgs, {
+      cwd: root,
+      stdio: "inherit",
+      shell: process.platform === "win32"
+    });
 
 if (result.error) {
   console.error(`check: failed to run tsc (${result.error.message})`);

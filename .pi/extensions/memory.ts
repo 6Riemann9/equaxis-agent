@@ -534,7 +534,7 @@ ${context || "No relevant stored memory was retrieved."}
     // Automatic fallback: an unavailable configured model (provider removed
     // from models.json, typo'd id, missing credentials) must not kill
     // consolidation — fall back to the session/main model instead.
-    const tryModel = async (candidateProvider, candidateId) => {
+    const tryModel = async (candidateProvider: string | undefined, candidateId: string | undefined) => {
       if (!candidateProvider || !candidateId) return null;
       const candidate = ctx.modelRegistry.find(candidateProvider, candidateId);
       if (!candidate) return null;
@@ -565,7 +565,8 @@ ${context || "No relevant stored memory was retrieved."}
       segmentation: config.segmentation,
       complete: async (prompt: string) => {
         const response = await completeSimple(
-          model,
+          // 兼容根目录 @earendil-works/pi-ai 与 pi-coding-agent 内嵌 pi-ai 的双版本 Model 类型定义差异
+          model as Parameters<typeof completeSimple>[0],
           {
             systemPrompt: MEMORY_EXTRACTION_SYSTEM_PROMPT,
             messages: [{ role: "user", content: prompt, timestamp: Date.now() }]
