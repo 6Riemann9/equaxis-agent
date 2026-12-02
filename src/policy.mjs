@@ -161,7 +161,8 @@ function redirectFileTargets(command) {
     }
 
     let pos = opStart + 1;
-    if (text[pos] === ">") pos += 1;
+    // 支持追加 `>>` 与 POSIX noclobber 强制覆写 `>|`
+    if (text[pos] === ">" || text[pos] === "|") pos += 1;
     if (text[pos] === "(") {
       i = pos + 1;
       continue;
@@ -169,6 +170,10 @@ function redirectFileTargets(command) {
     while (pos < text.length && /\s/.test(text[pos])) pos += 1;
 
     let target = "";
+    // 处理 ANSI-C `$'...'` 或 `$"..."` 引用目标
+    if (text[pos] === "$" && (text[pos + 1] === "'" || text[pos + 1] === '"')) {
+      pos += 1;
+    }
     const targetQuote = text[pos];
     if (targetQuote === '"' || targetQuote === "'") {
       pos += 1;

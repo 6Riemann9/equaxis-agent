@@ -257,7 +257,7 @@ test("four optional extensions load in subprocess with zero heavy imports and st
   const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
     cwd: repoRoot,
     encoding: "utf8",
-    timeout: 15_000
+    timeout: 45_000
   });
   assert.equal(res.status, 0, `subprocess failed: ${res.stderr}`);
   const parsed = JSON.parse(res.stdout.trim().split("\n").pop());

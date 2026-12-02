@@ -672,3 +672,38 @@ test("m20 cli & extension: companion CLI topology/budget and extension tools exe
   assert.equal(revertRes.details.restored, 1);
   assert.equal(fs.readFileSync(path.join(ws, "note.md"), "utf8"), "v1\n");
 });
+
+test("m20 review fixes: updateTeammate preserves budgetUsd/hiredBy on undefined patch & SSE stream closes cleanly when task already finished", async () => {
+  const root = tmpRoot();
+  const store = CompanionStore.open(root);
+  store.createTeammate({ name: "architect", persona: "system architect", budgetUsd: 4.5, hiredBy: "lead" });
+
+  // patch 中包含显式 undefined 不应抹除已持久化的 budgetUsd / hiredBy
+  const updated = store.updateTeammate("architect", {
+    persona: "senior system architect",
+    budgetUsd: undefined,
+    hiredBy: undefined
+  });
+  assert.equal(updated.budgetUsd, 4.5);
+  assert.equal(updated.hiredBy, "lead");
+
+  // 显式传 null 仍应允许清除预算上限
+  const cleared = store.updateTeammate("architect", { budgetUsd: null });
+  assert.equal(cleared.budgetUsd, null);
+  assert.equal(cleared.hiredBy, "lead");
+
+  // 任务已进入终态时请求 /progress/<id>/stream 不得遗留悬挂定时器阻塞关闭
+  const task = store.enqueue("architect", "already completed");
+  store.complete(task.id, "all done");
+
+  const webhook = await startCompanionWebhook({ store, credential: ADMIN, port: 0, ssePollMs: 50 });
+  try {
+    const base = `http://${webhook.host}:${webhook.port}`;
+    const res = await fetch(`${base}/progress/${task.id}/stream`, { headers: authHeaders() });
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.match(body, /event:\s*done/);
+  } finally {
+    await webhook.close();
+  }
+});

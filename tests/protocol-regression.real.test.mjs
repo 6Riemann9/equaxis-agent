@@ -131,11 +131,33 @@ test("real debugpy adapter (TCP) initializes and launches a fixture", { skip: da
       resolve();
     }, 500));
   });
-  // Give the adapter a moment to bind; probing with a throwaway connection
-  // makes debugpy treat it as the session client and reset the real one.
-  await new Promise((resolve) => setTimeout(resolve, 1200));
+  // 仅在内核尚未 listen 返回 ECONNREFUSED 时重试同一真实客户端连接，绝不发一次性探测连接以免 debugpy 误判重置会话
+  async function connectWithRetry(timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const candidate = connectProtocolSocket("127.0.0.1", port);
+      const outcome = await new Promise((resolve) => {
+        const onConnect = () => {
+          candidate.socket.off("error", onError);
+          resolve({ ok: true, candidate });
+        };
+        const onError = (err) => {
+          candidate.socket.off("connect", onConnect);
+          candidate.close();
+          resolve({ ok: false, error: err });
+        };
+        candidate.socket.once("connect", onConnect);
+        candidate.socket.once("error", onError);
+      });
+      if (outcome.ok) return outcome.candidate;
+      if (outcome.error?.code !== "ECONNREFUSED" || Date.now() >= deadline) {
+        throw outcome.error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
   try {
-    handle = connectProtocolSocket("127.0.0.1", port);
+    handle = await connectWithRetry();
     const init = await request(handle.transport, "initialize", {
       adapterID: "python", clientID: "equaxis-test", clientName: "equaxis-test",
       pathFormat: "path", linesStartAt1: true, columnsStartAt1: true

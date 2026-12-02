@@ -91,9 +91,9 @@ function sanitizeTeammate(input, existing = null) {
   if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) {
     throw new Error(`teammate name must be kebab-case (letters, digits, -, _): got "${name}"`);
   }
-  const hasBudget = input && Object.prototype.hasOwnProperty.call(input, "budgetUsd");
+  const hasBudget = input && Object.prototype.hasOwnProperty.call(input, "budgetUsd") && input.budgetUsd !== undefined;
   const rawBudget = hasBudget ? input.budgetUsd : existing?.budgetUsd;
-  const hasHiredBy = input && Object.prototype.hasOwnProperty.call(input, "hiredBy");
+  const hasHiredBy = input && Object.prototype.hasOwnProperty.call(input, "hiredBy") && input.hiredBy !== undefined;
   const rawHiredBy = hasHiredBy ? input.hiredBy : existing?.hiredBy;
   const hiredBy = typeof rawHiredBy === "string" && rawHiredBy.trim() ? rawHiredBy.trim() : null;
   return {

@@ -325,6 +325,9 @@ export function startCompanionWebhook({
     heartbeat.unref?.();
 
     const client = {
+      isClosed() {
+        return cleaned || closed || res.destroyed || res.writableEnded;
+      },
       write(chunk) {
         if (cleaned || closed || res.destroyed || res.writableEnded) return;
         try {
@@ -641,6 +644,7 @@ export function startCompanionWebhook({
 
         let lastPayloadStr = "";
         const pushSnapshot = () => {
+          if (client.isClosed()) return false;
           const latest = store.getTask(initialTask.id);
           if (!latest) {
             client.write(formatSseFrame("done", {
@@ -652,7 +656,7 @@ export function startCompanionWebhook({
               settled: true
             }));
             client.close();
-            return;
+            return false;
           }
           const payload = buildProgressPayload(latest);
           const encoded = JSON.stringify(payload);
@@ -668,11 +672,13 @@ export function startCompanionWebhook({
               error: latest.error ?? null
             }));
             client.close();
+            return false;
           }
+          return true;
         };
 
-        pushSnapshot();
-        if (!TERMINAL_TASK_STATUSES.has(initialTask.status)) {
+        const open = pushSnapshot();
+        if (open && !client.isClosed() && !TERMINAL_TASK_STATUSES.has(initialTask.status)) {
           streamTimer = setInterval(pushSnapshot, pollIntervalMs);
           streamTimer.unref?.();
         }
