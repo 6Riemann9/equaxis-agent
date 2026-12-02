@@ -39,18 +39,22 @@ const HAS_KVM = fs.existsSync("/dev/kvm");
 // ---- prerequisite gating: "available" must mean "can actually run" ----
 
 test("m10 microvm: a hypervisor alone is not enough — images and KVM are required", async () => {
-  const bare = await detectBackend("microvm", { execFileImpl: fakeExecFile({ present: [] }) });
+  const withKvm = (targetPath) => targetPath === "/dev/kvm" || fs.existsSync(targetPath);
+
+  const bare = await detectBackend("microvm", { execFileImpl: fakeExecFile({ present: [] }), existsSyncImpl: withKvm });
   assert.equal(bare.available, false);
   assert.match(bare.detail, /no hypervisor binary found/);
 
   const noImages = await detectBackend("microvm", {
-    execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] })
+    execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] }),
+    existsSyncImpl: withKvm
   });
   assert.equal(noImages.available, false);
   assert.match(noImages.detail, /kernel image not configured/);
 
   const onlyKernel = await detectBackend("microvm", {
     execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] }),
+    existsSyncImpl: withKvm,
     microvm: { kernel: images().kernel }
   });
   assert.equal(onlyKernel.available, false);
@@ -70,6 +74,15 @@ test("m10 microvm: configured hypervisor + kernel + rootfs still needs /dev/kvm"
     assert.equal(entry.available, false);
     assert.match(entry.detail, /\/dev\/kvm is missing/);
   }
+
+  // 即使在无 KVM 的宿主机上，通过注入探测也可覆盖“镜像齐全但缺少 /dev/kvm”与“KVM 就绪”双分支
+  const noKvm = await detectBackend("microvm", {
+    execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] }),
+    existsSyncImpl: (targetPath) => targetPath !== "/dev/kvm" && fs.existsSync(targetPath),
+    microvm: { kernel, rootfs }
+  });
+  assert.equal(noKvm.available, false);
+  assert.match(noKvm.detail, /\/dev\/kvm is missing/);
 });
 
 test("m10 microvm: an explicit request for an unavailable tier is still an error", async () => {

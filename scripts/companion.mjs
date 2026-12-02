@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { CompanionStore } from "../src/companion-store.mjs";
 import { createNotifier } from "../src/companion-notify.mjs";
-import { runCompanionWorker, parsePiJsonReply, parsePiUsage } from "../src/companion-runtime.mjs";
+import { createDefaultContextEnricher, runCompanionWorker, parsePiJsonReply, parsePiUsage } from "../src/companion-runtime.mjs";
 import { createPiJsonExecutor } from "../src/subagent-executor.mjs";
 import { resolveRuntimeRoot, ownPackageRoot } from "../src/runtime-root.mjs";
 import { BACKEND_ORDER, createBackendSpawnWrapper, formatBackendChoice, listBackends, resolveBackend } from "../src/companion-backends.mjs";
@@ -108,10 +108,26 @@ function parseArgs(argv) {
 function printTeammate(teammate) {
   console.log(`@${teammate.name}${teammate.model ? ` (${teammate.model})` : ""}`);
   if (teammate.persona) console.log(`  persona: ${teammate.persona}`);
+  if (teammate.hiredBy) console.log(`  hiredBy: @${teammate.hiredBy}`);
   console.log(`  workspace: ${teammate.workspace}`);
   console.log(`  tasks: ${teammate.stats.completed} done, ${teammate.stats.failed} failed`);
   console.log(`  context: ${teammate.sessionId ? `continuous (session ${teammate.sessionId.slice(0, 8)})` : "cold start per task"}`);
-  if (teammate.stats.totalCostUsd) console.log(`  spend: $${teammate.stats.totalCostUsd.toFixed(4)} / ${teammate.stats.totalTokens} tokens`);
+  if (teammate.stats.totalCostUsd || teammate.budgetUsd !== null) {
+    const cap = teammate.budgetUsd !== null ? ` / cap $${Number(teammate.budgetUsd).toFixed(4)}` : "";
+    console.log(`  spend: $${Number(teammate.stats.totalCostUsd ?? 0).toFixed(4)}${cap} / ${teammate.stats.totalTokens} tokens`);
+  }
+}
+
+function parseBudgetFlag(raw) {
+  const normalized = String(raw ?? "").trim().toLowerCase();
+  if (!normalized || normalized === "off" || normalized === "none" || normalized === "null" || normalized === "clear") {
+    return null;
+  }
+  const value = Number(normalized);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`invalid budget "${raw}" (use a non-negative USD number or "off")`);
+  }
+  return value;
 }
 
 function printTask(task, store) {
@@ -133,7 +149,8 @@ async function main() {
   if (!command || command === "help" || command === "--help") {
     console.log(`Companion CLI — persistent AI teammates (Equaxis M0)
 
-  create <name> [--persona "..."] [--workspace dir] [--model id]   create/update a teammate
+  create <name> [--persona "..."] [--workspace dir] [--model id] [--budget usd]
+                                                                   create/update a teammate
   list                                                             list teammates
   show <name>                                                      show one teammate
   task <name> "<instruction>"                                      submit a task (queued FIFO)
@@ -150,6 +167,9 @@ async function main() {
   logs <task-id> [--lines 100]                                     stream log of a task (works while running)
   patch <task-id> [--out file.patch]                               unified diff of what the task changed (git apply-able)
   revert <task-id> [--force]                                       undo a task in its workspace (refuses if later work touched it)
+  topology [--json]                                                show teammate collaboration graph (hires, delegations, messages)
+  budget [team <usd|off> | <name> <usd|off>] [--team <usd|off>] [--teammate <name> --limit <usd|off>] [--json]
+                                                                   inspect or configure team/teammate USD cost caps
   reset <name>                                                     forget the teammate's conversation (next task starts cold)
   worker [--once] [--poll <ms>] [--concurrency 2] [--context per-teammate|per-task]
          [--sandbox auto|directory|bwrap|container|microvm|off] [--home isolated|shared]
@@ -178,7 +198,21 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
           return fail(`--model ${flags.model}: ${error.message}`);
         }
       }
-      const input = { name, persona: flags.persona, workspace: flags.workspace, model: flags.model };
+      let budgetUsd;
+      if (flags.budget !== undefined) {
+        try {
+          budgetUsd = parseBudgetFlag(flags.budget);
+        } catch (error) {
+          return fail(error.message);
+        }
+      }
+      const input = {
+        name,
+        persona: flags.persona,
+        workspace: flags.workspace,
+        model: flags.model,
+        ...(flags.budget !== undefined ? { budgetUsd } : {})
+      };
       const existing = store.getTeammate(name);
       const teammate = existing ? store.updateTeammate(name, input) : store.createTeammate(input);
       console.log(existing ? `updated` : `created`);
@@ -384,6 +418,54 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
       if (!result.ok) return fail(result.error);
       console.log(`reverted ${task.id.slice(0, 8)}: restored ${result.restored.length}, removed ${result.removed.length}${result.forced ? " (forced)" : ""}`);
       for (const entry of result.skipped) console.log(`  could not revert ${entry.path} — ${entry.reason}`);
+      return;
+    }
+    case "topology": {
+      const topo = store.buildCollaborationTopology();
+      if (flags.json === true) {
+        console.log(JSON.stringify(topo, null, 2));
+        return;
+      }
+      console.log(`topology: ${topo.nodes.length} teammate(s), ${topo.edges.length} edge(s) (delegations: ${topo.summary.delegations}, hires: ${topo.summary.hires}, messages: ${topo.summary.messages})`);
+      if (topo.budget.teamBudgetUsd !== null) {
+        console.log(`team budget: $${topo.budget.teamSpendUsd.toFixed(4)} / $${topo.budget.teamBudgetUsd.toFixed(4)}${topo.budget.teamExceeded ? " [EXCEEDED]" : ""}`);
+      }
+      for (const node of topo.nodes) {
+        const cap = node.budgetUsd !== null ? ` / cap $${node.budgetUsd.toFixed(4)}` : "";
+        const hired = node.hiredBy ? ` (hired by @${node.hiredBy})` : "";
+        console.log(`  @${node.name}${hired} — $${node.spendUsd.toFixed(4)}${cap}, active ${node.activeTasks}, pending ${node.pendingTasks}`);
+      }
+      for (const edge of topo.edges) {
+        console.log(`  @${edge.from} -> @${edge.to} [${edge.kind} x${edge.count}]`);
+      }
+      return;
+    }
+    case "budget": {
+      try {
+        const patch = {};
+        if (flags.team !== undefined) patch.teamBudgetUsd = parseBudgetFlag(flags.team);
+        if (typeof flags.teammate === "string" && flags.limit !== undefined) {
+          patch.teammate = flags.teammate;
+          patch.budgetUsd = parseBudgetFlag(flags.limit);
+        }
+        if (positional[0] === "team" && positional[1] !== undefined) {
+          patch.teamBudgetUsd = parseBudgetFlag(positional[1]);
+        } else if (positional[0] && positional[0] !== "show" && positional[1] !== undefined) {
+          patch.teammate = positional[0];
+          patch.budgetUsd = parseBudgetFlag(positional[1]);
+        }
+        const cfg = Object.keys(patch).length ? store.setBudgetConfig(patch) : store.getBudgetConfig();
+        if (flags.json === true) {
+          console.log(JSON.stringify(cfg, null, 2));
+          return;
+        }
+        console.log(`team budget: $${cfg.teamSpendUsd.toFixed(4)} / ${cfg.teamBudgetUsd !== null ? `$${cfg.teamBudgetUsd.toFixed(4)}` : "unlimited"}${cfg.teamExceeded ? " [EXCEEDED]" : ""}`);
+        for (const t of cfg.teammates) {
+          console.log(`  @${t.name.padEnd(16)} $${t.spendUsd.toFixed(4)} / ${t.budgetUsd !== null ? `$${t.budgetUsd.toFixed(4)}` : "unlimited"}${t.exceeded ? " [EXCEEDED]" : ""}`);
+        }
+      } catch (error) {
+        return fail(error.message);
+      }
       return;
     }
     case "logs": {
@@ -648,6 +730,7 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
       const summary = await runCompanionWorker({
         store,
         concurrency: Number(flags.concurrency ?? 2),
+        contextEnricher: flags["no-context"] === true ? null : createDefaultContextEnricher({ projectRoot }),
         onTaskStart: ({ task }) => currentTaskByTeammate.set(task.teammateId, task.id),
         onTaskEnd: ({ task }) => {
           if (currentTaskByTeammate.get(task.teammateId) === task.id) currentTaskByTeammate.delete(task.teammateId);
