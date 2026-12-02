@@ -1,6 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { scheduleTools } from "../../src/tool-scheduler.mjs";
+import { createLazyService } from "../../src/lazy-lifecycle.mjs";
+
+interface ToolSchedulerExtensionOptions {
+  loadScheduler?: () => Promise<typeof import("../../src/tool-scheduler.mjs")>;
+}
 
 const TASK = Type.Object({
   id: Type.String({ minLength: 1 }),
@@ -12,7 +16,14 @@ const TASK = Type.Object({
   estimatedMs: Type.Optional(Type.Number({ minimum: 0 }))
 });
 
-export default function toolSchedulerExtension(pi: ExtensionAPI): void {
+export default function toolSchedulerExtension(pi: ExtensionAPI, options: ToolSchedulerExtensionOptions = {}): void {
+  // 注册阶段保持 idle，首次提交 tool_schedule 时才动态加载调度器模块
+  const schedulerService = createLazyService({
+    name: "tool-scheduler",
+    owner: pi,
+    load: options.loadScheduler ?? (() => import("../../src/tool-scheduler.mjs"))
+  });
+
   pi.registerTool({
     name: "tool_schedule",
     label: "Tool Schedule",
@@ -27,8 +38,25 @@ export default function toolSchedulerExtension(pi: ExtensionAPI): void {
       maxConcurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, default: 4 }))
     }),
     async execute(_toolCallId, params) {
+      const init = await schedulerService.tryEnsure();
+      if (!init.ok) {
+        return {
+          content: [{ type: "text", text: `Tool scheduler unavailable (${init.status}): ${init.reason}` }],
+          details: {
+            waves: [],
+            waveCount: 0,
+            maxParallelism: 0,
+            estimatedCriticalPathMs: 0,
+            ok: false,
+            degraded: true,
+            service: schedulerService.name,
+            status: init.status,
+            reason: init.reason
+          }
+        };
+      }
       try {
-        const schedule = scheduleTools(params.tasks, params);
+        const schedule = init.value.scheduleTools(params.tasks, params);
         return {
           content: [{ type: "text", text: JSON.stringify(schedule, null, 2) }],
           details: schedule
@@ -40,5 +68,9 @@ export default function toolSchedulerExtension(pi: ExtensionAPI): void {
         };
       }
     }
+  });
+
+  pi.on("session_shutdown", async () => {
+    await schedulerService.dispose();
   });
 }

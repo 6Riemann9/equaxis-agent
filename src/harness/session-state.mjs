@@ -1,0 +1,316 @@
+import fs from "node:fs";
+import path from "node:path";
+import { checkpointIdFor, createCheckpoint as persistCheckpoint, listCheckpoints, restoreCheckpoint } from "../checkpoint-store.mjs";
+import { RISK, containsSecretLikeInput } from "../policy.mjs";
+import { handleBudgetCommand } from "./budget-guard.mjs";
+import { buildEvalSnapshot, redactConfigForDump } from "./trace-recorder.mjs";
+
+export const STATE_ENTRY = "equaxis-reliability-state";
+
+export function isHarnessMode(value) {
+  return value === "enforce" || value === "audit" || value === "off";
+}
+
+export function initialHarnessState(mode) {
+  return {
+    mode,
+    phase: "idle",
+    turnCount: 0,
+    toolCalls: 0,
+    blockedCalls: 0,
+    approvedCalls: 0,
+    failedCalls: 0,
+    toolCallsThisTurn: 0,
+    highRiskCallsThisTurn: 0,
+    lastRisk: RISK.LOW,
+    mission: { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" },
+    failedCallsAtTurnStart: 0,
+    batchApprovedTurn: false,
+    costBrakeTriggered: false,
+    costWarned: false
+  };
+}
+
+export function persistedHarnessState(state) {
+  return {
+    mode: state.mode,
+    phase: state.phase,
+    turnCount: state.turnCount,
+    toolCalls: state.toolCalls,
+    blockedCalls: state.blockedCalls,
+    approvedCalls: state.approvedCalls,
+    failedCalls: state.failedCalls,
+    lastRisk: state.lastRisk,
+    mission: state.mission,
+    costBrakeTriggered: state.costBrakeTriggered,
+    costWarned: state.costWarned
+  };
+}
+
+export function restoreHarnessState(ctx, configuredMode) {
+  const latest = ctx.sessionManager
+    .getBranch()
+    .filter((entry) => entry.type === "custom" && entry.customType === STATE_ENTRY)
+    .pop();
+
+  const fallbackMode = isHarnessMode(configuredMode) ? configuredMode : "enforce";
+  const base = initialHarnessState(fallbackMode);
+  if (!latest?.data) return base;
+
+  const restoredMode = isHarnessMode(latest.data.mode) ? latest.data.mode : fallbackMode;
+  return {
+    ...base,
+    ...latest.data,
+    mode: restoredMode,
+    phase: "idle",
+    toolCallsThisTurn: 0,
+    highRiskCallsThisTurn: 0,
+    failedCallsAtTurnStart: 0,
+    batchApprovedTurn: false,
+    costBrakeTriggered: latest.data.costBrakeTriggered ?? false,
+    costWarned: latest.data.costWarned ?? false,
+    mission: latest.data.mission ?? { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" }
+  };
+}
+
+export function currentModelFromContext(ctx) {
+  const model = ctx?.model;
+  return {
+    provider: model?.provider ?? "unknown",
+    id: model?.id ?? "unknown"
+  };
+}
+
+export function updateMissionFromPrompt(state, promptText) {
+  if (containsSecretLikeInput({ content: promptText })) return;
+  const objective = String(promptText ?? "").trim().slice(0, 160);
+  if (objective && objective !== state.mission.objective) {
+    state.mission.objective = objective;
+    state.mission.startedAt = new Date().toISOString();
+    state.mission.status = "active";
+  }
+}
+
+export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot, trace }) {
+  try {
+    if ((event.toolName === "write" || event.toolName === "edit") && config.checkpoints?.enabled !== false) {
+      const rawPath = event.input?.path;
+      if (typeof rawPath === "string" && rawPath.trim()) {
+        const target = path.resolve(ctx.cwd, rawPath);
+        persistCheckpoint({
+          projectRoot,
+          id: checkpointIdFor(event.toolCallId),
+          files: [target],
+          traceDir: config.traceDir,
+          reason: `${event.toolName} on ${path.relative(projectRoot, target)}`,
+          summary: state.mission?.objective ? `goal: ${state.mission.objective.slice(0, 120)}` : ""
+        });
+        trace(ctx, "checkpoint_created", { toolCallId: event.toolCallId, file: path.relative(projectRoot, target) });
+      }
+    }
+  } catch {
+    trace(ctx, "checkpoint_failed", { toolName: event.toolName });
+  }
+}
+
+export function registerHarnessCommands(pi, deps) {
+  const { getState, getConfig, getTraceFile, getWorkspace, saveState, trace, updateStatus } = deps;
+
+  pi.registerCommand("equaxis", {
+    description: "Show Equaxis governance status",
+    handler: async (_args, ctx) => {
+      const state = getState();
+      ctx.ui.notify(
+        `Equaxis ${state.mode}; phase=${state.phase}; turns=${state.turnCount}; tools=${state.toolCalls}; blocked=${state.blockedCalls}; failed=${state.failedCalls}`,
+        "info"
+      );
+    }
+  });
+
+  pi.registerCommand("equaxis-mode", {
+    description: "Set Equaxis mode: enforce, audit, or off",
+    getArgumentCompletions: (prefix) => ["enforce", "audit", "off"]
+      .filter((mode) => mode.startsWith(prefix.trim().toLowerCase()))
+      .map((mode) => ({ value: mode, label: mode })),
+    handler: async (args, ctx) => {
+      const nextMode = args.trim().toLowerCase();
+      if (!isHarnessMode(nextMode)) {
+        ctx.ui.notify("Usage: /equaxis-mode enforce|audit|off", "warning");
+        return;
+      }
+      const state = getState();
+      state.mode = nextMode;
+      state.phase = "idle";
+      saveState();
+      trace(ctx, "mode_changed", { mode: nextMode });
+      updateStatus(ctx);
+      ctx.ui.notify(`Equaxis mode: ${nextMode}`, "info");
+    }
+  });
+
+  pi.registerCommand("equaxis-policy", {
+    description: "Show active Equaxis policy",
+    handler: async (_args, ctx) => {
+      const state = getState();
+      const config = getConfig();
+      ctx.ui.notify(
+        `Mode=${state.mode}; protected=${config.protectPaths.join(", ")}; maxTools/turn=${config.limits.maxToolCallsPerTurn}; maxHighRisk/turn=${config.limits.maxHighRiskCallsPerTurn}`,
+        "info"
+      );
+    }
+  });
+
+  pi.registerCommand("equaxis-model", {
+    description: "Feature model slots: [list] | set <slot> <provider> <model> | main <provider> <model> | unset <slot>",
+    handler: async (args, ctx) => {
+      const cwd = getWorkspace();
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      const { loadEquaxisConfigLayers } = await import("../equaxis-config.mjs");
+      const { applyModelSlot, describeProviderModels, hasCredentials, listModelSlots, loadModelCatalog } = await import("../model-slots.mjs");
+      try {
+        const layers = loadEquaxisConfigLayers(cwd);
+        let piSettings = {};
+        try { piSettings = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "settings.json"), "utf8")); } catch { /* empty */ }
+        const catalog = loadModelCatalog();
+        if (tokens.length === 0 || tokens[0] === "list") {
+          const lines = listModelSlots({ effective: layers.effective, piSettings, catalog }).map((slot) => {
+            const status = !slot.configured ? "— follows the session model" : slot.error ? `BROKEN: ${slot.error}` : "ok";
+            return `${slot.slot.padEnd(8)} ${slot.resolved ?? "-"}  ${status}\n         ${slot.label}; fallback: ${slot.fallback}`;
+          });
+          ctx.ui.notify(`Model slots (${cwd}):\n${lines.join("\n")}`, "info");
+          return;
+        }
+        if (tokens[0] === "catalog") {
+          const providerName = tokens[1];
+          if (!providerName) {
+            const providers = [...catalog.entries()]
+              .map(([name, models]) => ({ name, count: models.size, creds: hasCredentials(name) }))
+              .sort((a, b) => (Number(b.creds.ok) - Number(a.creds.ok)) || a.name.localeCompare(b.name));
+            ctx.ui.notify(
+              `Providers (usable first, \u2713 = local key):\n${providers.map((p) => `  ${p.name.padEnd(24)} ${p.count} models  ${p.creds.ok ? "\u2713 " + p.creds.source : "no local key"}`).join("\n")}`,
+              "info"
+            );
+            return;
+          }
+          const models = describeProviderModels(catalog, providerName);
+          if (!models) { ctx.ui.notify(`unknown provider "${providerName}" — /equaxis-model catalog`, "error"); return; }
+          const creds = hasCredentials(providerName);
+          ctx.ui.notify(
+            `${providerName} — ${models.length} models  ${creds.ok ? "\u2713 key via " + creds.source : "no local key (env vars may still apply)"}\n${models.map((m) => `  ${m.id.padEnd(36)} ${m.name ?? ""}`).join("\n")}`,
+            "info"
+          );
+          return;
+        }
+        let result;
+        if (tokens[0] === "set" && tokens.length === 4) result = applyModelSlot({ slotId: tokens[1], provider: tokens[2], model: tokens[3], cwd, layers });
+        else if (tokens[0] === "main" && tokens.length === 3) result = applyModelSlot({ slotId: "main", provider: tokens[1], model: tokens[2], cwd, layers });
+        else if (tokens[0] === "unset" && tokens.length === 2) result = applyModelSlot({ slotId: tokens[1], clear: true, cwd, layers });
+        else {
+          ctx.ui.notify("usage: /equaxis-model [list] | set <slot> <provider> <model> | main <provider> <model> | unset <slot> | catalog [provider]  (slots: main, dream, advisor)", "error");
+          return;
+        }
+        trace(ctx, "model_slot_updated", { slot: result.slot, provider: result.provider, model: result.model });
+        const target = path.relative(cwd, result.file) || result.file;
+        ctx.ui.notify(result.provider ? `${result.slot}: ${result.provider}/${result.model} → ${target}` : `${result.slot}: cleared → follows the session model (${target})`, "info");
+      } catch (error) {
+        ctx.ui.notify(`equaxis-model: ${String(error?.message ?? error)}`, "error");
+      }
+    }
+  });
+
+  pi.registerCommand("equaxis-trace", {
+    description: "Show the JSONL audit trace path",
+    handler: async (_args, ctx) => ctx.ui.notify(getTraceFile(), "info")
+  });
+
+  pi.registerCommand("equaxis-config", {
+    description: "Dump the merged runtime configuration as JSON (DSH --dump-config style audit)",
+    handler: async (args, ctx) => {
+      const text = JSON.stringify(redactConfigForDump(getConfig()), null, 2);
+      if (args.trim() === "--json") {
+        trace(ctx, "config_dumped", { bytes: text.length });
+        ctx.ui.notify(`<json>${text}</json>`);
+        return;
+      }
+      const lines = text.split("\n").slice(0, 120);
+      ctx.ui.notify(lines.join("\n") + (lines.length < text.split("\n").length ? "\n… (truncated; use --json for full)" : ""));
+    }
+  });
+
+  pi.registerCommand("equaxis-checkpoint", {
+    description: "List or restore tool checkpoints: list | restore <id> | latest",
+    handler: async (args, ctx) => {
+      const config = getConfig();
+      const root = getWorkspace();
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      const action = tokens[0] ?? "list";
+      if (action === "list") {
+        const items = listCheckpoints(root, config.traceDir);
+        if (!items.length) { ctx.ui.notify("No checkpoints yet (write/edit calls create them)."); return; }
+        const lines = items.map((item) => `${item.id}  ${item.createdAt.slice(0, 19)}  ${item.files.length} file(s)  ${item.reason}${item.summary ? `  [${item.summary}]` : ""}`);
+        ctx.ui.notify(`Checkpoints (${items.length}):\n${lines.join("\n")}`);
+        return;
+      }
+      const id = tokens[1] ?? "latest";
+      const target = id === "latest" ? listCheckpoints(root, config.traceDir)[0]?.id : id;
+      if (!target) { ctx.ui.notify("No checkpoint to restore."); return; }
+      try {
+        const result = restoreCheckpoint({ projectRoot: root, id: target, traceDir: config.traceDir });
+        trace(ctx, "checkpoint_restored", { id: target, files: result.restored });
+        ctx.ui.notify(`Restored checkpoint ${target}: ${result.restored.length} file(s) rewound.`);
+      } catch (error) {
+        ctx.ui.notify(`Restore failed: ${String(error?.message ?? error)}`, "error");
+      }
+    }
+  });
+
+  pi.registerCommand("equaxis-eval", {
+    description: "Show the current reliability evaluation snapshot",
+    handler: async (_args, ctx) => ctx.ui.notify(JSON.stringify({ reliability: buildEvalSnapshot(getState()) }), "info")
+  });
+
+  pi.registerCommand("equaxis-mission", {
+    description: "Show the current mission objective and progress",
+    handler: async (_args, ctx) => {
+      const mission = getState().mission;
+      if (!mission?.objective) { ctx.ui.notify("No mission tracked yet; start a new task to record one.", "info"); return; }
+      ctx.ui.notify(`Mission: ${mission.objective}\nstatus=${mission.status}; turns=${mission.turns}; lastOutcome=${mission.lastOutcome}; startedAt=${mission.startedAt}`, "info");
+    }
+  });
+
+  pi.registerCommand("goal", {
+    description: "Set or show the session goal: /goal <text> | /goal status | /goal clear (persists across restarts)",
+    handler: async (args, ctx) => {
+      const state = getState();
+      const text = args.trim();
+      if (text === "status" || text === "") {
+        const mission = state.mission;
+        if (!mission?.objective) { ctx.ui.notify("No goal set. Use /goal <text> to set one.", "info"); return; }
+        ctx.ui.notify(`Goal: ${mission.objective}\nstatus=${mission.status}; turns=${mission.turns}; startedAt=${mission.startedAt}`, "info");
+        return;
+      }
+      if (text === "clear") {
+        state.mission = { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" };
+        saveState();
+        trace(ctx, "goal_cleared", {});
+        ctx.ui.notify("Goal cleared.", "info");
+        return;
+      }
+      if (containsSecretLikeInput({ content: text })) {
+        ctx.ui.notify("Goal looks like it contains a secret; not setting it.", "warning");
+        return;
+      }
+      state.mission.objective = text.slice(0, 160);
+      state.mission.startedAt = new Date().toISOString();
+      state.mission.status = "active";
+      saveState();
+      trace(ctx, "goal_set", { objective: state.mission.objective });
+      ctx.ui.notify(`Goal set: ${state.mission.objective}`, "info");
+    }
+  });
+
+  pi.registerCommand("equaxis-budget", {
+    description: "Show the session cost budget and reset the brake",
+    handler: async (args, ctx) => handleBudgetCommand({ args, ctx, state: getState(), config: getConfig(), saveState, trace })
+  });
+}

@@ -363,12 +363,12 @@ ToolOutcome
 - [x] 为现有启动入口标注 `raw`、`minimal`、`standard`、`full` 归属（`src/runtime-profiles.mjs`）。
 - [x] 加入 Profile 解析和启动元数据 Trace（`scripts/equaxis.mjs` 选扩展、banner 显示、`session_start` trace 携带 profile、doctor 报告）。
 - [x] 让 Memory Bridge 改为首次使用时启动（`session_start` 不再启动；autoRecall 或首次工具/命令才拉起）。
-- [ ] 让 Web、Catalog、Scheduler、MCP 改为按需初始化。（Catalog/Scheduler 已归入 `standard`/`full` 选择，但尚无运行时惰性生命周期）
-- [x] 将 Reliability Harness 的职责限制在策略、审批、审计、预算和停止条件（EvalLoop 已移出）。
-- [ ] 定义统一 `ToolDescriptor`、`ToolInvocation`、`ToolOutcome` 契约。
+- [x] 让 Web、Catalog、Scheduler、MCP 改为按需初始化。（已通过 `src/lazy-lifecycle.mjs` 改造 `web-crawler.ts`、`tool-catalog.ts`、`tool-scheduler.ts`、`protocol-tools.ts`，注册阶段零重模块导入、保持 `idle`，失败降级可 `reset()` 恢复）
+- [x] 将 Reliability Harness 的职责限制在策略、审批、审计、预算和停止条件（EvalLoop 已移出，核心逻辑拆分至 `src/harness/`，入口 `.pi/extensions/reliability-harness.ts` 精简至 338 行）。
+- [x] 定义统一 `ToolDescriptor`、`ToolInvocation`、`ToolOutcome` 契约。（`src/tool-contract.mjs` 提供完整校验与 `wrapToolExecution` 单一权威管线，已接入 `tool-executor.mjs`、`result-middleware.mjs`、`protocol-adapters.mjs`）
 - [x] 将评测导入和运行时启动彻底分离（harness 只写 trace 事实，评测/导出离线从 trace 恢复）。
-- [ ] 建立最小模式的启动、故障隔离和回归测试。（profile 选择已有单测；启动副作用基线测试待补）
-- [ ] 输出减负前后对比报告，再决定是否删除旧实现。
+- [x] 建立最小模式的启动、故障隔离和回归测试。（新增 `tests/architecture-reduction-baseline.test.mjs`，并修复 `tests/runtime-root.test.mjs`）
+- [x] 输出减负前后对比报告，再决定是否删除旧实现。（详见 `docs/ARCHITECTURE_REDUCTION_REPORT.md`）
 
 ## 十一、完成定义
 

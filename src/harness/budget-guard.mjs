@@ -1,0 +1,106 @@
+import { RISK, shouldBlockForLimits } from "../policy.mjs";
+
+/**
+ * 统计当前会话分支中助手消息的累计用量成本（USD）。
+ */
+export function sessionCost(ctx) {
+  let cost = 0;
+  try {
+    for (const entry of ctx?.sessionManager?.getBranch?.() ?? []) {
+      if (entry.type === "message" && entry.message?.role === "assistant") {
+        cost += Number(entry.message.usage?.cost?.total ?? 0);
+      }
+    }
+  } catch {
+    // best-effort：统计失败不阻断工具调用
+  }
+  return cost;
+}
+
+/**
+ * 检查单轮工具调用上限与高风险调用上限，并更新单轮计数器。
+ */
+export function checkTurnToolLimits(state, config, classification) {
+  const limitReason = shouldBlockForLimits(state, config, classification);
+  state.toolCallsThisTurn += 1;
+  if (classification.risk === RISK.HIGH) {
+    state.highRiskCallsThisTurn += 1;
+  }
+  return limitReason;
+}
+
+/**
+ * 工具调用前的成本熔断校验（防止单轮内烧穿预算后继续放行高风险操作）。
+ */
+export function checkCostBrakeBeforeCall({ state, config, ctx, classification }) {
+  if (state.mode === "enforce" && !state.costBrakeTriggered && config.costBrake?.enabled) {
+    try {
+      const spent = sessionCost(ctx);
+      if (spent >= Number(config.costBrake.maxSessionCostUsd ?? 0)) {
+        state.costBrakeTriggered = true;
+      }
+    } catch {
+      // best-effort
+    }
+  }
+  if (state.costBrakeTriggered && classification.risk === RISK.HIGH && state.mode === "enforce") {
+    return {
+      blocked: true,
+      traceReason: "session cost budget exhausted",
+      reason: `Reliability Harness: session cost budget reached (${config.costBrake?.maxSessionCostUsd} USD); run /equaxis-budget reset to resume`
+    };
+  }
+  return { blocked: false, traceReason: null, reason: null };
+}
+
+/**
+ * turn_end 阶段的成本预警与熔断锁存。
+ */
+export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace }) {
+  const brake = config.costBrake;
+  if (!brake?.enabled || state.mode === "off") return { warned: false, triggered: false, costUsd: 0 };
+  const cost = sessionCost(ctx);
+  const limit = brake.maxSessionCostUsd;
+  if (state.costBrakeTriggered) return { warned: state.costWarned, triggered: true, costUsd: cost };
+
+  let warned = false;
+  let triggered = false;
+  if (!state.costWarned && limit > 0 && cost >= limit * brake.warnAtFraction) {
+    state.costWarned = true;
+    warned = true;
+    trace(ctx, "cost_brake_warning", { costUsd: Number(cost.toFixed(4)), limitUsd: limit });
+    if (ctx?.hasUI) {
+      ctx.ui.notify(`Session cost ${cost.toFixed(4)} USD approaching the ${limit} USD budget.`, "warning");
+    }
+  }
+  if (limit > 0 && cost >= limit) {
+    state.costBrakeTriggered = true;
+    triggered = true;
+    trace(ctx, "cost_brake_triggered", { costUsd: Number(cost.toFixed(4)), limitUsd: limit });
+    if (ctx?.hasUI) {
+      ctx.ui.notify(
+        `Session cost ${cost.toFixed(4)} USD reached the ${limit} USD budget. High-risk calls are now blocked; run /equaxis-budget reset to resume.`,
+        "error"
+      );
+    }
+  }
+  return { warned, triggered, costUsd: cost };
+}
+
+export function handleBudgetCommand({ args, ctx, state, config, saveState, trace }) {
+  const brake = config.costBrake;
+  const cost = sessionCost(ctx);
+  const action = String(args ?? "").trim().toLowerCase();
+  if (action === "reset") {
+    state.costBrakeTriggered = false;
+    state.costWarned = false;
+    saveState();
+    trace(ctx, "cost_brake_reset", { costUsd: Number(cost.toFixed(4)), limitUsd: brake?.maxSessionCostUsd });
+    ctx.ui.notify(`Cost brake reset. Session cost ${cost.toFixed(4)} USD.`, "info");
+    return;
+  }
+  ctx.ui.notify(
+    `Session cost: ${cost.toFixed(4)} USD${brake?.enabled ? ` of ${brake.maxSessionCostUsd} USD budget` : " (brake disabled)"}${state.costBrakeTriggered ? "; brake ACTIVE" : ""}`,
+    "info"
+  );
+}
