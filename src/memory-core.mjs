@@ -15,7 +15,7 @@
  */
 
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -24,10 +24,35 @@ export const EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
 export const HALL_TYPES = ["hall_general", "hall_facts", "hall_events", "hall_discoveries", "hall_preferences", "hall_advice"];
 
 const AUDIT_MAX_BYTES = 2 * 1024 * 1024;
+export const AUDIT_FULL_CONTENT_MAX_BYTES = 24 * 1024;
+const AUDIT_METADATA_MAX_BYTES = 4 * 1024;
 
 function previewOf(value, max = 160) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function truncateUtf8(value, maxBytes) {
+  const text = String(value ?? "");
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  // Back off from UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function sanitizeAuditMetadata(metadata) {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return {};
+  try {
+    const serialized = JSON.stringify(metadata);
+    if (Buffer.byteLength(serialized, "utf8") <= AUDIT_METADATA_MAX_BYTES) {
+      return JSON.parse(serialized);
+    }
+    return { _truncated: true, _original_bytes: Buffer.byteLength(serialized, "utf8") };
+  } catch {
+    return {};
+  }
 }
 
 // Charset validation matching the Python bridge's validate_wing_room.
@@ -145,14 +170,45 @@ export class NativeMemoryCore {
    * swallowed. Bounded at AUDIT_MAX_BYTES by keeping the newest half. */
   #audit(action, details) {
     try {
-      const entry = JSON.stringify({ ts: nowIso(), action, ...details });
+      const id = `aud_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const entry = JSON.stringify({ id, ts: nowIso(), action, ...details });
       fs.appendFileSync(this.auditPath, `${entry}\n`, "utf8");
       const stat = fs.statSync(this.auditPath);
       if (stat.size > AUDIT_MAX_BYTES) {
         const lines = fs.readFileSync(this.auditPath, "utf8").split(/\r?\n/).filter(Boolean);
         fs.writeFileSync(this.auditPath, `${lines.slice(Math.floor(lines.length / 2)).join("\n")}\n`, "utf8");
       }
+      return id;
     } catch { /* audit is best-effort */ }
+    return null;
+  }
+
+  #buildAuditBeforeFull(drawer) {
+    const content = String(drawer.content ?? "");
+    const rawBytes = Buffer.byteLength(content, "utf8");
+    const contentTruncated = rawBytes > AUDIT_FULL_CONTENT_MAX_BYTES;
+    const boundedContent = contentTruncated ? truncateUtf8(content, AUDIT_FULL_CONTENT_MAX_BYTES) : content;
+    return {
+      drawer_id: drawer.id,
+      wing: drawer.wing,
+      room: drawer.room,
+      hall: drawer.hall,
+      content: boundedContent,
+      source_file: drawer.source_file ?? "equaxis",
+      filed_at: drawer.filed_at ?? null,
+      metadata: sanitizeAuditMetadata(drawer.metadata),
+      ...(contentTruncated ? { content_truncated: true, original_bytes: rawBytes } : {}),
+    };
+  }
+
+  #readAuditEntries() {
+    try {
+      return fs.readFileSync(this.auditPath, "utf8").split(/\r?\n/).filter(Boolean)
+        .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
   }
 
   auditLog({ limit = 50, offset = 0 } = {}) {
@@ -160,12 +216,7 @@ export class NativeMemoryCore {
     const pageSize = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 500) : 50;
     const rawOffset = Number(offset);
     const pageOffset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
-    let entries = [];
-    try {
-      entries = fs.readFileSync(this.auditPath, "utf8").split(/\r?\n/).filter(Boolean)
-        .map((line) => { try { return JSON.parse(line); } catch { return null; } })
-        .filter(Boolean);
-    } catch { /* no audit file yet */ }
+    const entries = this.#readAuditEntries();
     entries.reverse(); // newest first
     const total = entries.length;
     return { entries: entries.slice(pageOffset, pageOffset + pageSize), total, limit: pageSize, offset: pageOffset };
@@ -562,6 +613,318 @@ export class NativeMemoryCore {
     }
   }
 
+  /**
+   * Full-store entity drill-down over the SQLite knowledge graph and all
+   * persisted drawers: outgoing/incoming triples (including timestamps,
+   * confidence, metadata, and active-triple conflict flags), adjacent entities,
+   * and associated drawers.
+   */
+  entityDetail(nameOrOptions, maybeOptions = {}) {
+    const options = typeof nameOrOptions === "string"
+      ? { ...maybeOptions, name: nameOrOptions }
+      : (nameOrOptions ?? {});
+    const entity = normalizeEntity(options.name ?? options.entity ?? "");
+    if (!entity) throw new Error("entity name is required");
+    const rawDrawerLimit = Number(options.drawer_limit ?? options.drawerLimit);
+    const drawerLimit = Number.isFinite(rawDrawerLimit) && rawDrawerLimit > 0
+      ? Math.min(Math.floor(rawDrawerLimit), 200)
+      : 50;
+
+    const db = this.#kg();
+    try {
+      this.#kgInitialize(db);
+      const entityRow = db.prepare("SELECT id, name, type, properties, created_at FROM entities WHERE id = ?").get(entity);
+      const rows = db.prepare(
+        "SELECT id, subject, predicate, object, valid_from, valid_to, confidence, metadata, extracted_at " +
+        "FROM triples WHERE subject = ? OR object = ? ORDER BY extracted_at DESC, id ASC"
+      ).all(entity, entity);
+
+      // Detect active conflicts across the full KG for any (subject, predicate) pair touching this entity.
+      const conflictingPairs = new Set();
+      const conflictRows = db.prepare(
+        "SELECT subject, predicate FROM triples " +
+        "WHERE valid_to IS NULL AND subject IN (SELECT DISTINCT subject FROM triples WHERE subject = ? OR object = ?) " +
+        "GROUP BY subject, predicate HAVING COUNT(DISTINCT object) > 1"
+      ).all(entity, entity);
+      for (const pair of conflictRows) {
+        conflictingPairs.add(`${pair.subject}\u0000${pair.predicate}`);
+      }
+
+      const outgoing = [];
+      const incoming = [];
+      const neighborAgg = new Map();
+      let conflictCount = 0;
+
+      const touchNeighbor = (neighborName, direction, triple) => {
+        if (!neighborName) return;
+        let agg = neighborAgg.get(neighborName);
+        if (!agg) {
+          agg = {
+            name: neighborName,
+            type: null,
+            outgoing_count: 0,
+            incoming_count: 0,
+            edge_count: 0,
+            predicates: new Set(),
+            max_confidence: 0,
+            has_conflict: false,
+          };
+          neighborAgg.set(neighborName, agg);
+        }
+        if (direction === "outgoing") agg.outgoing_count += 1;
+        else agg.incoming_count += 1;
+        agg.edge_count += 1;
+        agg.predicates.add(triple.predicate);
+        agg.max_confidence = Math.max(agg.max_confidence, Number(triple.confidence) || 0);
+        if (triple.conflict) agg.has_conflict = true;
+      };
+
+      for (const row of rows) {
+        const meta = safeJson(row.metadata);
+        const pairKey = `${row.subject}\u0000${row.predicate}`;
+        const activeConflict = row.valid_to == null && conflictingPairs.has(pairKey);
+        const metadataConflict = Boolean(meta && meta.conflict);
+        const conflict = activeConflict || metadataConflict;
+        if (conflict) conflictCount += 1;
+        const formatted = {
+          id: row.id,
+          subject: row.subject,
+          predicate: row.predicate,
+          object: row.object,
+          valid_from: row.valid_from,
+          valid_to: row.valid_to,
+          confidence: row.confidence,
+          metadata: meta,
+          extracted_at: row.extracted_at,
+          conflict,
+          ...(activeConflict ? { conflict_reason: "multiple_active_objects" } : metadataConflict ? { conflict_reason: "metadata_flag" } : {}),
+        };
+        if (row.subject === entity) {
+          outgoing.push({ ...formatted, direction: "outgoing" });
+          touchNeighbor(row.object, "outgoing", formatted);
+        }
+        if (row.object === entity) {
+          incoming.push({ ...formatted, direction: "incoming" });
+          if (row.subject !== entity) touchNeighbor(row.subject, "incoming", formatted);
+        }
+      }
+
+      if (neighborAgg.size > 0) {
+        const neighborEntities = db.prepare(
+          "SELECT id, type FROM entities WHERE id IN (" +
+          "SELECT object FROM triples WHERE subject = ? UNION SELECT subject FROM triples WHERE object = ?" +
+          ")"
+        ).all(entity, entity);
+        for (const item of neighborEntities) {
+          const agg = neighborAgg.get(item.id);
+          if (agg) agg.type = item.type ?? null;
+        }
+      }
+
+      const neighbors = [...neighborAgg.values()]
+        .map((agg) => ({
+          name: agg.name,
+          type: agg.type,
+          outgoing_count: agg.outgoing_count,
+          incoming_count: agg.incoming_count,
+          edge_count: agg.edge_count,
+          predicates: [...agg.predicates].sort(),
+          max_confidence: agg.max_confidence,
+          has_conflict: agg.has_conflict,
+        }))
+        .sort((left, right) => right.edge_count - left.edge_count || left.name.localeCompare(right.name));
+
+      const matchedDrawers = [];
+      for (const drawer of this.drawers) {
+        const contentLower = String(drawer.content ?? "").toLowerCase();
+        const metaString = JSON.stringify(drawer.metadata ?? {}).toLowerCase();
+        const sourceLower = String(drawer.source_file ?? "").toLowerCase();
+        const contentMatch = contentLower.includes(entity);
+        const metadataMatch = metaString.includes(entity);
+        const sourceMatch = sourceLower.includes(entity);
+        if (!contentMatch && !metadataMatch && !sourceMatch) continue;
+        matchedDrawers.push({
+          id: drawer.id,
+          wing: drawer.wing,
+          room: drawer.room,
+          hall: drawer.hall,
+          content: drawer.content,
+          preview: previewOf(drawer.content, 200),
+          source_file: drawer.source_file,
+          filed_at: drawer.filed_at,
+          metadata: drawer.metadata,
+          match_kind: metadataMatch ? "metadata" : contentMatch ? "content" : "source",
+        });
+      }
+      matchedDrawers.sort((left, right) => {
+        if (left.match_kind !== right.match_kind) {
+          if (left.match_kind === "metadata") return -1;
+          if (right.match_kind === "metadata") return 1;
+        }
+        return String(right.filed_at ?? "").localeCompare(String(left.filed_at ?? ""));
+      });
+
+      return {
+        entity,
+        exists: Boolean(entityRow) || outgoing.length > 0 || incoming.length > 0,
+        type: entityRow?.type ?? null,
+        properties: entityRow ? safeJson(entityRow.properties) : {},
+        created_at: entityRow?.created_at ?? null,
+        outgoing,
+        incoming,
+        neighbors,
+        drawers: matchedDrawers.slice(0, drawerLimit),
+        stats: {
+          outgoing_count: outgoing.length,
+          incoming_count: incoming.length,
+          neighbor_count: neighbors.length,
+          drawer_count: matchedDrawers.length,
+          conflict_count: conflictCount,
+        },
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Full-store BFS shortest path query between two entities in the SQLite KG.
+   * Supports optional predicate filtering and maxHops bounding, returning
+   * the node sequence and per-hop edge metadata.
+   */
+  graphPath({ from, to, maxHops = 5, max_hops, predicate = null, predicates = null, include_expired: includeExpired = false } = {}) {
+    const start = normalizeEntity(from);
+    const target = normalizeEntity(to);
+    const rawMax = max_hops ?? maxHops;
+    const parsedMax = Number(rawMax);
+    const effectiveMaxHops = Number.isFinite(parsedMax) ? Math.max(0, Math.min(Math.floor(parsedMax), 10)) : 5;
+
+    const predicateList = Array.isArray(predicates)
+      ? predicates.map((item) => String(item ?? "").trim()).filter(Boolean)
+      : typeof predicate === "string" && predicate.trim()
+        ? [predicate.trim()]
+        : null;
+    const predicateSet = predicateList && predicateList.length > 0 ? new Set(predicateList) : null;
+    const predicateLabel = predicateSet ? (predicateList.length === 1 ? predicateList[0] : predicateList) : null;
+
+    if (!start || !target) {
+      return { found: false, from: start, to: target, hops: 0, nodes: [], edges: [], maxHops: effectiveMaxHops, predicate: predicateLabel };
+    }
+
+    const db = this.#kg();
+    try {
+      this.#kgInitialize(db);
+      if (start === target) {
+        const hasNode = Boolean(
+          db.prepare("SELECT 1 FROM entities WHERE id = ? LIMIT 1").get(start) ||
+          db.prepare("SELECT 1 FROM triples WHERE subject = ? OR object = ? LIMIT 1").get(start, start)
+        );
+        return {
+          found: hasNode,
+          from: start,
+          to: target,
+          hops: 0,
+          nodes: hasNode ? [start] : [],
+          edges: [],
+          maxHops: effectiveMaxHops,
+          predicate: predicateLabel,
+        };
+      }
+
+      if (effectiveMaxHops === 0) {
+        return { found: false, from: start, to: target, hops: 0, nodes: [], edges: [], maxHops: effectiveMaxHops, predicate: predicateLabel };
+      }
+
+      const sql = includeExpired
+        ? "SELECT id, subject, predicate, object, valid_from, valid_to, confidence, metadata, extracted_at FROM triples ORDER BY confidence DESC, extracted_at DESC, id ASC"
+        : "SELECT id, subject, predicate, object, valid_from, valid_to, confidence, metadata, extracted_at FROM triples WHERE valid_to IS NULL ORDER BY confidence DESC, extracted_at DESC, id ASC";
+      const rows = db.prepare(sql).all();
+
+      const adjacency = new Map();
+      const pushEdge = (node, neighbor, row) => {
+        let list = adjacency.get(node);
+        if (!list) {
+          list = [];
+          adjacency.set(node, list);
+        }
+        list.push({ neighbor, row });
+      };
+
+      for (const row of rows) {
+        if (predicateSet && !predicateSet.has(row.predicate)) continue;
+        pushEdge(row.subject, row.object, row);
+        if (row.subject !== row.object) pushEdge(row.object, row.subject, row);
+      }
+
+      const visited = new Set([start]);
+      const parentByNode = new Map();
+      const queue = [{ node: start, depth: 0 }];
+      let found = false;
+
+      while (queue.length > 0) {
+        const { node, depth } = queue.shift();
+        if (depth >= effectiveMaxHops) continue;
+        for (const { neighbor, row } of adjacency.get(node) ?? []) {
+          if (visited.has(neighbor)) continue;
+          visited.add(neighbor);
+          parentByNode.set(neighbor, { prev: node, row });
+          if (neighbor === target) {
+            found = true;
+            break;
+          }
+          queue.push({ node: neighbor, depth: depth + 1 });
+        }
+        if (found) break;
+      }
+
+      if (!found) {
+        return { found: false, from: start, to: target, hops: 0, nodes: [], edges: [], maxHops: effectiveMaxHops, predicate: predicateLabel };
+      }
+
+      const nodes = [];
+      const rawSteps = [];
+      let cursor = target;
+      while (cursor !== start) {
+        nodes.push(cursor);
+        const step = parentByNode.get(cursor);
+        rawSteps.push({ from: step.prev, to: cursor, row: step.row });
+        cursor = step.prev;
+      }
+      nodes.push(start);
+      nodes.reverse();
+      rawSteps.reverse();
+
+      const edges = rawSteps.map((step, index) => ({
+        hop: index + 1,
+        from: step.from,
+        to: step.to,
+        direction: step.row.subject === step.from ? "outgoing" : "incoming",
+        id: step.row.id,
+        subject: step.row.subject,
+        predicate: step.row.predicate,
+        object: step.row.object,
+        confidence: step.row.confidence,
+        valid_from: step.row.valid_from,
+        valid_to: step.row.valid_to,
+        extracted_at: step.row.extracted_at,
+        metadata: safeJson(step.row.metadata),
+      }));
+
+      return {
+        found: true,
+        from: start,
+        to: target,
+        hops: edges.length,
+        nodes,
+        edges,
+        maxHops: effectiveMaxHops,
+        predicate: predicateLabel,
+      };
+    } finally {
+      db.close();
+    }
+  }
+
   deleteMemory(drawerId) {
     const index = this.drawers.findIndex((drawer) => drawer.id === drawerId);
     if (index < 0) throw new Error(`Unknown drawer: ${drawerId}`);
@@ -570,7 +933,10 @@ export class NativeMemoryCore {
     this.#audit("delete", {
       actor: removed.source_file,
       drawer_id: drawerId,
-      before: { wing: removed.wing, room: removed.room, hall: removed.hall, preview: previewOf(removed.content) }
+      wing: removed.wing,
+      room: removed.room,
+      before: { wing: removed.wing, room: removed.room, hall: removed.hall, preview: previewOf(removed.content) },
+      before_full: this.#buildAuditBeforeFull(removed),
     });
     return { deleted: true, drawer_id: drawerId };
   }
@@ -584,6 +950,7 @@ export class NativeMemoryCore {
     const nextRoom = room === undefined || room === null ? undefined : validateSection(room, "room");
     const nextHall = hall === undefined || hall === null ? undefined : validateHall(hall);
     const before = { wing: drawer.wing, room: drawer.room, hall: drawer.hall, preview: previewOf(drawer.content) };
+    const beforeFull = this.#buildAuditBeforeFull(drawer);
     drawer.content = content ?? drawer.content;
     if (nextWing !== undefined) drawer.wing = nextWing;
     if (nextRoom !== undefined) drawer.room = nextRoom;
@@ -593,10 +960,90 @@ export class NativeMemoryCore {
     this.#audit("update", {
       actor: source_file ?? drawer.source_file,
       drawer_id,
+      wing: drawer.wing,
+      room: drawer.room,
       before,
+      before_full: beforeFull,
       after: { wing: drawer.wing, room: drawer.room, hall: drawer.hall, preview: previewOf(drawer.content) }
     });
     return { updated: true, record: this.#publicDrawer(drawer) };
+  }
+
+  /**
+   * Losslessly restore a deleted drawer or revert an update using the bounded
+   * `before_full` snapshot stored on the target audit entry, appending a new
+   * `rollback` audit entry without mutating historical audit entries.
+   */
+  async rollbackAudit(auditIdOrOptions) {
+    const auditId = typeof auditIdOrOptions === "string"
+      ? auditIdOrOptions.trim()
+      : String(auditIdOrOptions?.audit_id ?? auditIdOrOptions?.id ?? "").trim();
+    if (!auditId) throw new Error("audit_id is required");
+
+    const entries = this.#readAuditEntries();
+    const target = entries.find((entry) => entry.id === auditId);
+    if (!target) throw new Error(`Unknown audit entry: ${auditId}`);
+    if (target.action !== "delete" && target.action !== "update") {
+      throw new Error(`Audit entry ${auditId} (${target.action}) cannot be rolled back`);
+    }
+    const snap = target.before_full;
+    if (!snap || typeof snap !== "object" || typeof snap.content !== "string") {
+      throw new Error(`Audit entry ${auditId} has no restorable snapshot`);
+    }
+    if (snap.content_truncated) {
+      throw new Error(`Audit entry ${auditId} snapshot exceeded ${AUDIT_FULL_CONTENT_MAX_BYTES} bytes and cannot be losslessly rolled back`);
+    }
+
+    const wing = validateSection(snap.wing, "wing");
+    const room = validateSection(snap.room, "room");
+    const hall = validateHall(snap.hall ?? "hall_general");
+    const targetDrawerId = String(snap.drawer_id ?? target.drawer_id ?? "").trim();
+    if (!targetDrawerId) throw new Error(`Audit entry ${auditId} is missing drawer_id`);
+
+    const existingIndex = this.drawers.findIndex((entry) => entry.id === targetDrawerId);
+    const existingDrawer = existingIndex >= 0 ? this.drawers[existingIndex] : null;
+    const currentBefore = existingDrawer
+      ? { wing: existingDrawer.wing, room: existingDrawer.room, hall: existingDrawer.hall, preview: previewOf(existingDrawer.content) }
+      : undefined;
+    const embedding = await this.#embed(snap.content);
+    const restored = {
+      id: targetDrawerId,
+      wing,
+      room,
+      hall,
+      content: snap.content,
+      source_file: snap.source_file ?? "equaxis",
+      chunk_index: 0,
+      added_by: existingDrawer?.added_by ?? "equaxis-rollback",
+      filed_at: snap.filed_at ?? existingDrawer?.filed_at ?? nowIso(),
+      metadata: snap.metadata && typeof snap.metadata === "object" && !Array.isArray(snap.metadata) ? snap.metadata : {},
+      embedding,
+    };
+
+    if (existingIndex >= 0) this.drawers[existingIndex] = restored;
+    else this.drawers.push(restored);
+    this.#persistDrawers();
+
+    const rollbackAuditId = this.#audit("rollback", {
+      actor: restored.source_file,
+      target_audit_id: target.id,
+      target_action: target.action,
+      drawer_id: restored.id,
+      wing: restored.wing,
+      room: restored.room,
+      hall: restored.hall,
+      preview: previewOf(restored.content),
+      ...(currentBefore ? { before: currentBefore } : {}),
+      after: { wing: restored.wing, room: restored.room, hall: restored.hall, preview: previewOf(restored.content) },
+    });
+
+    return {
+      rolled_back: true,
+      audit_id: rollbackAuditId,
+      target_audit_id: target.id,
+      target_action: target.action,
+      record: this.#publicDrawer(restored),
+    };
   }
 
   visualize({ limit = 500, offset = 0 } = {}) {
@@ -776,8 +1223,11 @@ export async function dispatchMemoryAction(core, action, payload = {}) {
     case "recall": return core.recall(payload);
     case "add_fact": return core.addFact(payload);
     case "query_entity": return core.queryEntity(payload.name);
+    case "entity_detail": return core.entityDetail(payload);
+    case "graph_path": return core.graphPath(payload);
     case "delete_memory": return core.deleteMemory(payload.drawer_id);
     case "update_memory": return core.updateMemory(payload);
+    case "rollback_audit": return core.rollbackAudit(payload);
     case "visualize": return core.visualize(payload);
     case "audit_log": return core.auditLog(payload);
     case "export": return core.exportMemory(payload);

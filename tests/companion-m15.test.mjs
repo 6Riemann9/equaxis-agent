@@ -33,7 +33,11 @@ test("m15 extension: exposes every companion capability, not just M0", () => {
     "companion_credentials",
     "companion_approvals",
     "companion_backends",
-    "companion_template"
+    "companion_template",
+    // M19–M20 capabilities
+    "companion_patch",
+    "companion_revert",
+    "companion_topology"
   ];
   const missing = required.filter((name) => !names.has(name));
   assert.deepEqual(missing, [], `missing tools: ${missing.join(", ")}`);
@@ -41,7 +45,7 @@ test("m15 extension: exposes every companion capability, not just M0", () => {
 
 test("m15 extension: every tool has a description and a schema", () => {
   const blocks = source.split("pi.registerTool({").slice(1);
-  assert.ok(blocks.length >= 12, `expected at least 12 tools, found ${blocks.length}`);
+  assert.ok(blocks.length >= 15, `expected at least 15 tools, found ${blocks.length}`);
   for (const block of blocks) {
     const name = block.match(/name: "([a-z_]+)"/)?.[1] ?? "(unnamed)";
     assert.match(block, /description: "/, `${name} must describe itself`);
@@ -52,7 +56,7 @@ test("m15 extension: every tool has a description and a schema", () => {
 
 test("m15 extension: /companion covers the new subcommands", () => {
   const command = source.match(/pi\.registerCommand\("companion",[\s\S]*?\n  \}\);/)?.[0] ?? "";
-  for (const subcommand of ["logs", "files", "routines", "creds", "approvals", "backends", "export", "reset"]) {
+  for (const subcommand of ["logs", "files", "patch", "revert", "topology", "budget", "routines", "creds", "approvals", "backends", "export", "reset"]) {
     assert.match(command, new RegExp(`case "${subcommand}"`), `/companion must handle ${subcommand}`);
   }
 });

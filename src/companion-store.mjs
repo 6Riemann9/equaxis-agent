@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 
 /**
  * Companion store: persistent AI teammates + a crash-safe FIFO task queue.
@@ -69,12 +69,33 @@ function readJson(file, fallback) {
   }
 }
 
+function parseOptionalBudgetUsd(raw, label = "budgetUsd") {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative number (got "${raw}")`);
+  }
+  return Number(value.toFixed(6));
+}
+
+function sanitizeBudget(input) {
+  return {
+    teamBudgetUsd: parseOptionalBudgetUsd(input?.teamBudgetUsd, "teamBudgetUsd"),
+    updatedAt: typeof input?.updatedAt === "string" && input.updatedAt ? input.updatedAt : null
+  };
+}
+
 function sanitizeTeammate(input, existing = null) {
   const name = String(input?.name ?? existing?.name ?? "").trim();
   if (!name) throw new Error("teammate name is required");
   if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) {
     throw new Error(`teammate name must be kebab-case (letters, digits, -, _): got "${name}"`);
   }
+  const hasBudget = input && Object.prototype.hasOwnProperty.call(input, "budgetUsd") && input.budgetUsd !== undefined;
+  const rawBudget = hasBudget ? input.budgetUsd : existing?.budgetUsd;
+  const hasHiredBy = input && Object.prototype.hasOwnProperty.call(input, "hiredBy") && input.hiredBy !== undefined;
+  const rawHiredBy = hasHiredBy ? input.hiredBy : existing?.hiredBy;
+  const hiredBy = typeof rawHiredBy === "string" && rawHiredBy.trim() ? rawHiredBy.trim() : null;
   return {
     // Preserve the id across reloads (input.id from disk); only a genuinely
     // new teammate gets a fresh UUID.
@@ -83,6 +104,8 @@ function sanitizeTeammate(input, existing = null) {
     persona: String(input?.persona ?? existing?.persona ?? "").trim(),
     workspace: String(input?.workspace ?? existing?.workspace ?? name).trim(),
     model: input?.model ?? existing?.model ?? null,
+    budgetUsd: parseOptionalBudgetUsd(rawBudget, "teammate budgetUsd"),
+    hiredBy,
     // Stable Pi session id: the same value on every run gives the teammate a
     // continuous conversation instead of a cold start per task. Generated
     // lazily (ensureTeammateSession) so importing a template never reuses
@@ -163,6 +186,8 @@ function sanitizeTask(input) {
     // A delegated task carries the delegator's working set so the handoff is
     // lossless and the result can be routed back (see companion-team.mjs).
     ...(input?.handoff ? { handoff: input.handoff } : {}),
+    ...(typeof input?.parentTaskId === "string" && input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
+    ...(typeof input?.delegatedFrom === "string" && input.delegatedFrom ? { delegatedFrom: input.delegatedFrom } : {}),
     ...(input?.artifacts ? { artifacts: input.artifacts } : {}),
     ...(input?.cancelRequestedAt ? { cancelRequestedAt: input.cancelRequestedAt } : {})
   };
@@ -177,11 +202,13 @@ export class CompanionStore {
     this.queueFile = path.join(this.rootDir, "queue.json");
     this.messagesFile = path.join(this.rootDir, "messages.json");
     this.routinesFile = path.join(this.rootDir, "routines.json");
+    this.budgetFile = path.join(this.rootDir, "budget.json");
     this.feedFile = path.join(this.rootDir, "feed.jsonl");
     this.teammates = null;
     this.queue = null;
     this.messages = null;
     this.routines = null;
+    this.budget = { teamBudgetUsd: null, updatedAt: null };
     this.recoveredOnOpen = [];
   }
 
@@ -201,10 +228,12 @@ export class CompanionStore {
     const queueState = readJson(this.queueFile, { tasks: [] });
     const messagesState = readJson(this.messagesFile, { messages: [] });
     const routinesState = readJson(this.routinesFile, { routines: [] });
+    const budgetState = readJson(this.budgetFile, { teamBudgetUsd: null, updatedAt: null });
     this.teammates = (teammatesState.teammates ?? []).map((t) => sanitizeTeammate(t));
     this.queue = (queueState.tasks ?? []).map((t) => sanitizeTask(t));
     this.messages = (messagesState.messages ?? []).map((m) => sanitizeMessage(m));
     this.routines = (routinesState.routines ?? []).map((r) => sanitizeRoutine(r, this.teammates));
+    this.budget = sanitizeBudget(budgetState);
 
     this.recoveredOnOpen = [];
     for (const task of this.queue) {
@@ -242,6 +271,11 @@ export class CompanionStore {
     atomicWriteJson(this.routinesFile, { routines: this.routines });
   }
 
+  flushBudget() {
+    atomicWriteJson(this.budgetFile, this.budget);
+    this.#stamps.budget = fileStamp(this.budgetFile);
+  }
+
   /**
    * Cross-process freshness.
    *
@@ -269,6 +303,10 @@ export class CompanionStore {
       ["routines", this.routinesFile, () => {
         const state = readJson(this.routinesFile, { routines: [] });
         this.routines = (state.routines ?? []).map((entry) => sanitizeRoutine(entry, this.teammates));
+      }],
+      ["budget", this.budgetFile, () => {
+        const state = readJson(this.budgetFile, { teamBudgetUsd: null, updatedAt: null });
+        this.budget = sanitizeBudget(state);
       }]
     ];
     for (const [key, file, reload] of files) {
@@ -292,7 +330,8 @@ export class CompanionStore {
       ["teammates", this.teammatesFile],
       ["queue", this.queueFile],
       ["messages", this.messagesFile],
-      ["routines", this.routinesFile]
+      ["routines", this.routinesFile],
+      ["budget", this.budgetFile]
     ]) {
       this.#stamps[key] = fileStamp(file);
     }
@@ -581,8 +620,16 @@ export class CompanionStore {
   /** Resolve a presented bearer value to a live credential record (or null). */
   resolveCredential(presentedValue) {
     if (typeof presentedValue !== "string" || !presentedValue.startsWith(CREDENTIAL_PREFIX)) return null;
-    const digest = digestOf(presentedValue);
-    const record = this.#loadCredentials().find((entry) => entry.digest === digest && !entry.revokedAt);
+    const digestBuf = createHash("sha256").update(presentedValue).digest();
+    const record = this.#loadCredentials().find((entry) => {
+      if (entry.revokedAt || typeof entry.digest !== "string") return false;
+      try {
+        const entryBuf = Buffer.from(entry.digest, "hex");
+        return entryBuf.length === digestBuf.length && timingSafeEqual(entryBuf, digestBuf);
+      } catch {
+        return false;
+      }
+    });
     if (!record) return null;
     // Expiry is enforced on use, not only displayed: an expired integration
     // must fail closed even if nobody ran the rotation CLI.
@@ -612,7 +659,9 @@ export class CompanionStore {
       instruction,
       runSource: options.runSource ?? "user",
       priority: options.priority,
-      handoff: options.handoff
+      handoff: options.handoff,
+      parentTaskId: options.parentTaskId ?? options.handoff?.fromTaskId ?? null,
+      delegatedFrom: options.delegatedFrom ?? options.handoff?.from ?? null
     });
     this.queue.push(task);
     this.flush();
@@ -816,6 +865,204 @@ export class CompanionStore {
     routine.lastTaskId = taskId;
     this.flushRoutines();
     return routine;
+  }
+
+  // ---- budgets ----
+
+  /** 读取团队级与每位队友的成本预算配置及当前消耗汇总。 */
+  getBudgetConfig() {
+    this.sync();
+    const teamBudgetUsd = this.budget?.teamBudgetUsd ?? null;
+    const teamSpendUsd = Number(
+      this.teammates.reduce((sum, entry) => sum + (Number(entry.stats?.totalCostUsd) || 0), 0).toFixed(6)
+    );
+    return {
+      teamBudgetUsd,
+      teamSpendUsd,
+      teamRemainingUsd: teamBudgetUsd !== null ? Number(Math.max(0, teamBudgetUsd - teamSpendUsd).toFixed(6)) : null,
+      teamExceeded: teamBudgetUsd !== null && teamSpendUsd >= teamBudgetUsd,
+      updatedAt: this.budget?.updatedAt ?? null,
+      teammates: this.teammates.map((entry) => {
+        const spendUsd = Number((Number(entry.stats?.totalCostUsd) || 0).toFixed(6));
+        const limit = entry.budgetUsd ?? null;
+        return {
+          name: entry.name,
+          budgetUsd: limit,
+          spendUsd,
+          remainingUsd: limit !== null ? Number(Math.max(0, limit - spendUsd).toFixed(6)) : null,
+          exceeded: limit !== null && spendUsd >= limit
+        };
+      })
+    };
+  }
+
+  /** 更新团队级或队友级预算上限并持久化到磁盘。 */
+  setBudgetConfig(patch = {}) {
+    this.sync();
+    let changedBudget = false;
+    let changedTeammates = false;
+
+    if (Object.prototype.hasOwnProperty.call(patch, "teamBudgetUsd")) {
+      this.budget = sanitizeBudget({
+        teamBudgetUsd: patch.teamBudgetUsd,
+        updatedAt: nowIso()
+      });
+      changedBudget = true;
+    }
+
+    const teammateUpdates = [];
+    if (typeof patch.teammate === "string" && patch.teammate.trim()) {
+      teammateUpdates.push([patch.teammate.trim(), patch.budgetUsd ?? null]);
+    }
+    if (patch.teammates && typeof patch.teammates === "object" && !Array.isArray(patch.teammates)) {
+      for (const [name, limit] of Object.entries(patch.teammates)) {
+        teammateUpdates.push([name, limit]);
+      }
+    }
+    for (const [name, limit] of teammateUpdates) {
+      const idx = this.teammates.findIndex((entry) => entry.name === name);
+      if (idx === -1) throw new Error(`teammate "${name}" not found`);
+      this.teammates[idx] = sanitizeTeammate({ ...this.teammates[idx], budgetUsd: limit }, this.teammates[idx]);
+      changedTeammates = true;
+    }
+
+    if (changedBudget) this.flushBudget();
+    if (changedTeammates) this.flush();
+    return this.getBudgetConfig();
+  }
+
+  /** 在任务启动前校验队友预算与团队预算，超限时返回阻断原因。 */
+  checkBudget(teammateOrName) {
+    this.sync();
+    const teammate = typeof teammateOrName === "string"
+      ? this.teammates.find((entry) => entry.name === teammateOrName)
+      : this.teammates.find((entry) => entry.id === teammateOrName?.id || entry.name === teammateOrName?.name);
+    if (teammate && teammate.budgetUsd !== null && teammate.budgetUsd !== undefined) {
+      const spendUsd = Number((Number(teammate.stats?.totalCostUsd) || 0).toFixed(6));
+      if (spendUsd >= teammate.budgetUsd) {
+        return {
+          allowed: false,
+          scope: "teammate",
+          limitUsd: teammate.budgetUsd,
+          spendUsd,
+          reason: `teammate @${teammate.name} budget exceeded ($${spendUsd.toFixed(4)} >= $${teammate.budgetUsd.toFixed(4)})`
+        };
+      }
+    }
+    const teamLimit = this.budget?.teamBudgetUsd ?? null;
+    if (teamLimit !== null && teamLimit !== undefined) {
+      const teamSpendUsd = Number(
+        this.teammates.reduce((sum, entry) => sum + (Number(entry.stats?.totalCostUsd) || 0), 0).toFixed(6)
+      );
+      if (teamSpendUsd >= teamLimit) {
+        return {
+          allowed: false,
+          scope: "team",
+          limitUsd: teamLimit,
+          spendUsd: teamSpendUsd,
+          reason: `team budget exceeded ($${teamSpendUsd.toFixed(4)} >= $${teamLimit.toFixed(4)})`
+        };
+      }
+    }
+    return { allowed: true, scope: null, limitUsd: null, spendUsd: 0, reason: null };
+  }
+
+  // ---- collaboration topology ----
+
+  /** 构建持久化队友间的协作拓扑（节点、雇用/委派/消息/回报有向边与任务谱系）。 */
+  buildCollaborationTopology() {
+    this.sync();
+    const byId = new Map(this.teammates.map((t) => [t.id, t]));
+    const tasksByTeammate = new Map();
+    for (const task of this.queue) {
+      if (!tasksByTeammate.has(task.teammateId)) tasksByTeammate.set(task.teammateId, []);
+      tasksByTeammate.get(task.teammateId).push(task);
+    }
+
+    const nodes = this.teammates.map((t) => {
+      const mine = tasksByTeammate.get(t.id) ?? [];
+      return {
+        id: t.id,
+        name: t.name,
+        persona: t.persona,
+        model: t.model ?? null,
+        hiredBy: t.hiredBy ?? null,
+        budgetUsd: t.budgetUsd ?? null,
+        spendUsd: Number((Number(t.stats?.totalCostUsd) || 0).toFixed(6)),
+        stats: { ...t.stats },
+        activeTasks: mine.filter((task) => task.status === "running" || task.status === "cancelling").length,
+        pendingTasks: mine.filter((task) => task.status === "pending").length
+      };
+    });
+
+    const edgeMap = new Map();
+    const bumpEdge = (from, to, kind, at) => {
+      if (!from || !to) return;
+      const key = `${from}->${to}:${kind}`;
+      const current = edgeMap.get(key) ?? { from, to, kind, count: 0, lastAt: null };
+      current.count += 1;
+      if (at && (!current.lastAt || String(at) > String(current.lastAt))) current.lastAt = at;
+      edgeMap.set(key, current);
+    };
+
+    for (const teammate of this.teammates) {
+      if (teammate.hiredBy) bumpEdge(teammate.hiredBy, teammate.name, "hire", teammate.createdAt);
+    }
+
+    const chains = [];
+    for (const task of this.queue) {
+      const target = byId.get(task.teammateId)?.name ?? null;
+      if (!target) continue;
+      const runSource = String(task.runSource ?? "");
+      const delegator = task.delegatedFrom
+        ?? task.handoff?.from
+        ?? (runSource.startsWith("delegated:") ? runSource.slice("delegated:".length) : null);
+      if (delegator) {
+        bumpEdge(delegator, target, "delegate", task.createdAt);
+        chains.push({
+          taskId: task.id,
+          from: delegator,
+          to: target,
+          parentTaskId: task.parentTaskId ?? task.handoff?.fromTaskId ?? null,
+          status: task.status,
+          depth: Number(task.handoff?.depth) || 1,
+          createdAt: task.createdAt
+        });
+      } else if (runSource.startsWith("report:")) {
+        bumpEdge(runSource.slice("report:".length), target, "report", task.createdAt);
+      }
+    }
+
+    for (const message of this.messages) {
+      if (message.from && message.from !== "human") {
+        bumpEdge(message.from, message.to, "message", message.at);
+      }
+    }
+
+    const edges = [...edgeMap.values()].sort(
+      (a, b) => b.count - a.count || a.from.localeCompare(b.from) || a.to.localeCompare(b.to) || a.kind.localeCompare(b.kind)
+    );
+    const budget = this.getBudgetConfig();
+
+    return {
+      generatedAt: nowIso(),
+      nodes,
+      edges,
+      chains: chains.slice(-50),
+      budget: {
+        teamBudgetUsd: budget.teamBudgetUsd,
+        teamSpendUsd: budget.teamSpendUsd,
+        teamExceeded: budget.teamExceeded
+      },
+      summary: {
+        teammates: nodes.length,
+        edges: edges.length,
+        hires: edges.filter((e) => e.kind === "hire").reduce((s, e) => s + e.count, 0),
+        delegations: edges.filter((e) => e.kind === "delegate").reduce((s, e) => s + e.count, 0),
+        messages: edges.filter((e) => e.kind === "message").reduce((s, e) => s + e.count, 0),
+        reports: edges.filter((e) => e.kind === "report").reduce((s, e) => s + e.count, 0)
+      }
+    };
   }
 }
 

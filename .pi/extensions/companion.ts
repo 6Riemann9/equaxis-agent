@@ -9,7 +9,7 @@ import { parseDurationMs } from "../../src/duration.mjs";
 import { applyTemplate, buildTemplate, formatTemplateReport, parseTemplate } from "../../src/companion-templates.mjs";
 import { listBackends } from "../../src/companion-backends.mjs";
 import { listPendingApprovals, writeApprovalDecision } from "../../src/approval-queue.mjs";
-import { artifactDiff, readManifest } from "../../src/companion-artifacts.mjs";
+import { artifactDiff, buildTaskPatch, readManifest, revertTask } from "../../src/companion-artifacts.mjs";
 import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
 
 /**
@@ -42,6 +42,8 @@ interface TeammateSummary {
   persona: string;
   workspace: string;
   model: string | null;
+  budgetUsd: number | null;
+  hiredBy: string | null;
   stats: { completed: number; failed: number };
 }
 
@@ -50,6 +52,8 @@ function summarize(teammate: {
   persona: string;
   workspace: string;
   model: string | null;
+  budgetUsd?: number | null;
+  hiredBy?: string | null;
   stats: { completed: number; failed: number };
 }): TeammateSummary {
   return {
@@ -57,6 +61,8 @@ function summarize(teammate: {
     persona: teammate.persona,
     workspace: teammate.workspace,
     model: teammate.model,
+    budgetUsd: teammate.budgetUsd ?? null,
+    hiredBy: teammate.hiredBy ?? null,
     stats: teammate.stats
   };
 }
@@ -68,6 +74,30 @@ function credDetails(patch: Partial<{ ok: boolean; credentialId: string | null; 
 
 function approvalDetails(patch: Partial<{ ok: boolean; requestId: string | null; pending: number }>) {
   return { ok: false, requestId: null, pending: 0, ...patch };
+}
+
+function patchDetails(patch: Partial<{ ok: boolean; taskId: string | null; skipped: number; patchChars: number }>) {
+  return { ok: false, taskId: null as string | null, skipped: 0, patchChars: 0, ...patch };
+}
+
+function revertDetails(patch: Partial<{ ok: boolean; conflict: boolean; taskId: string | null; restored: number; removed: number; skipped: number }>) {
+  return { ok: false, conflict: false, taskId: null as string | null, restored: 0, removed: 0, skipped: 0, ...patch };
+}
+
+function topologyDetails(patch: Partial<{ ok: boolean; nodes: number; edges: number; delegations: number; hires: number }>) {
+  return { ok: false, nodes: 0, edges: 0, delegations: 0, hires: 0, ...patch };
+}
+
+function parseBudgetInput(raw: string): number | null {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized === "off" || normalized === "none" || normalized === "null" || normalized === "clear") {
+    return null;
+  }
+  const value = Number(normalized);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`invalid budget "${raw}" (use a non-negative USD number or "off")`);
+  }
+  return value;
 }
 
 export default function companionExtension(pi: ExtensionAPI): void {
@@ -88,7 +118,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
       name: Type.String({ minLength: 1, description: "Kebab-case teammate name" }),
       persona: Type.Optional(Type.String({ description: "Who this teammate is and how it should work" })),
       workspace: Type.Optional(Type.String({ description: "Workspace directory name (project-relative, default: the teammate name)" })),
-      model: Type.Optional(Type.String({ description: "Optional model id the worker should use" }))
+      model: Type.Optional(Type.String({ description: "Optional model id the worker should use" })),
+      budgetUsd: Type.Optional(Type.Number({ minimum: 0, description: "Optional USD spend budget cap for this teammate" }))
     }),
     async execute(_toolCallId, params) {
       const store = openStore(process.cwd());
@@ -447,8 +478,131 @@ ${tail.lines.join("\n")}` }],
     }
   });
 
+  pi.registerTool({
+    name: "companion_patch",
+    label: "Task Patch",
+    description: "Build a unified git-apply-able patch of the changes a companion task made in its workspace.",
+    promptSnippet: "Generate a patch from a teammate task",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" })
+    }),
+    async execute(_toolCallId, params) {
+      const store = openStore(process.cwd());
+      const task = store.getTask(params.taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(params.taskId));
+      if (!task) {
+        return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: patchDetails({ ok: false }) };
+      }
+      const root = findProjectRoot(process.cwd());
+      const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+      const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
+      const result = buildTaskPatch({ rootDir: store.rootDir, taskId: task.id, workspace });
+      if (!result.ok) {
+        return {
+          content: [{ type: "text", text: `Cannot build patch for ${task.id.slice(0, 8)}: ${result.error}` }],
+          details: patchDetails({ ok: false, taskId: task.id })
+        };
+      }
+      const skippedNote = result.skipped.length
+        ? `\n\nSkipped (${result.skipped.length}):\n${result.skipped.map((entry: { path: string; reason: string }) => `- ${entry.path}: ${entry.reason}`).join("\n")}`
+        : "";
+      const body = result.patch || "No applicable text changes.";
+      return {
+        content: [{ type: "text", text: `${body}${skippedNote}` }],
+        details: patchDetails({
+          ok: true,
+          taskId: task.id,
+          skipped: result.skipped.length,
+          patchChars: result.patch.length
+        })
+      };
+    }
+  });
+
+  pi.registerTool({
+    name: "companion_revert",
+    label: "Revert Task Changes",
+    description: "Undo a companion task's workspace edits (restores modified/deleted files and removes added files). Refuses when a later task touched the same paths unless force=true.",
+    promptSnippet: "Revert a teammate task's workspace changes",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" }),
+      force: Type.Optional(Type.Boolean({ description: "Force revert even when later tasks touched the same files" }))
+    }),
+    async execute(_toolCallId, params) {
+      const store = openStore(process.cwd());
+      const task = store.getTask(params.taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(params.taskId));
+      if (!task) {
+        return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: revertDetails({ ok: false }) };
+      }
+      const root = findProjectRoot(process.cwd());
+      const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+      const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
+      const result = revertTask({
+        rootDir: store.rootDir,
+        taskId: task.id,
+        workspace,
+        tasks: store.listTasks({}),
+        force: params.force === true
+      });
+      if (!result.ok) {
+        return {
+          content: [{ type: "text", text: `Revert refused for ${task.id.slice(0, 8)}: ${result.error}` }],
+          details: revertDetails({ ok: false, conflict: Boolean(result.conflict), taskId: task.id })
+        };
+      }
+      const skipped = result.skipped ?? [];
+      const text = `Reverted ${task.id.slice(0, 8)}: restored ${result.restored.length}, removed ${result.removed.length}${result.forced ? " (forced)" : ""}${skipped.length ? `\nSkipped: ${skipped.map((entry: { path: string; reason: string }) => `${entry.path} (${entry.reason})`).join(", ")}` : ""}`;
+      return {
+        content: [{ type: "text", text }],
+        details: revertDetails({
+          ok: true,
+          conflict: false,
+          taskId: task.id,
+          restored: result.restored.length,
+          removed: result.removed.length,
+          skipped: skipped.length
+        })
+      };
+    }
+  });
+
+  pi.registerTool({
+    name: "companion_topology",
+    label: "Collaboration Topology",
+    description: "Inspect the persistent teammate collaboration topology (nodes, hire/delegation/message edges, and budget totals).",
+    promptSnippet: "Inspect teammate collaboration topology",
+    parameters: Type.Object({}),
+    async execute() {
+      const store = openStore(process.cwd());
+      const topo = store.buildCollaborationTopology();
+      const lines: string[] = [
+        `Topology: ${topo.nodes.length} teammate(s), ${topo.edges.length} edge(s) (delegations: ${topo.summary.delegations}, hires: ${topo.summary.hires}, messages: ${topo.summary.messages})`
+      ];
+      if (topo.budget.teamBudgetUsd !== null) {
+        lines.push(`Team budget: $${topo.budget.teamSpendUsd.toFixed(4)} / $${topo.budget.teamBudgetUsd.toFixed(4)}${topo.budget.teamExceeded ? " [EXCEEDED]" : ""}`);
+      }
+      for (const node of topo.nodes) {
+        const cap = node.budgetUsd !== null ? ` / cap $${node.budgetUsd.toFixed(4)}` : "";
+        const origin = node.hiredBy ? ` (hired by @${node.hiredBy})` : "";
+        lines.push(`  @${node.name}${origin} — $${node.spendUsd.toFixed(4)}${cap}, active ${node.activeTasks}, pending ${node.pendingTasks}`);
+      }
+      for (const edge of topo.edges) {
+        lines.push(`  @${edge.from} -> @${edge.to} [${edge.kind} x${edge.count}]`);
+      }
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        details: topologyDetails({
+          ok: true,
+          nodes: topo.nodes.length,
+          edges: topo.edges.length,
+          delegations: topo.summary.delegations,
+          hires: topo.summary.hires
+        })
+      };
+    }
+  });
+
   pi.registerCommand("companion", {
-    description: "Persistent AI teammates: list | show <name> | status | feed [n] | logs <task> | files <task> [path] | routines [add <name> <every> <instr> | remove <id>] | creds [issue <name> [ttl] | rotate <id> [ttl] | revoke <id>] | approvals [approve|deny <id>] | backends | export [names] | reset <name>.",
+    description: "Persistent AI teammates: list | show <name> | status | feed [n] | logs <task> | files <task> [path] | patch <task> | revert <task> [--force] | topology | budget [team <usd|off> | <name> <usd|off>] | routines [add <name> <every> <instr> | remove <id>] | creds [issue <name> [ttl] | rotate <id> [ttl] | revoke <id>] | approvals [approve|deny <id>] | backends | export [names] | reset <name>.",
     handler: async (args, ctx) => {
       const [subcommand, ...rest] = args.trim().split(/\s+/);
       const store = openStore(ctx.cwd ?? process.cwd());
@@ -582,6 +736,72 @@ ${tail.lines.join("\n")}` }],
             notify(ctx, previous ? `@${rest[0]} conversation cleared.` : `@${rest[0]} had no conversation.`);
             return;
           }
+          case "patch": {
+            const taskId = rest[0] ?? "";
+            const task = store.getTask(taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(taskId));
+            if (!task) { notify(ctx, `No task matches "${taskId}".`); return; }
+            const root = findProjectRoot(ctx.cwd ?? process.cwd());
+            const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+            const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
+            const result = buildTaskPatch({ rootDir: store.rootDir, taskId: task.id, workspace });
+            if (!result.ok) { notify(ctx, `Cannot build patch: ${result.error}`); return; }
+            notify(ctx, result.patch || "No applicable text changes.");
+            return;
+          }
+          case "revert": {
+            const taskId = rest.find((arg) => !arg.startsWith("--")) ?? "";
+            const force = rest.includes("--force");
+            const task = store.getTask(taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(taskId));
+            if (!task) { notify(ctx, `No task matches "${taskId}".`); return; }
+            const root = findProjectRoot(ctx.cwd ?? process.cwd());
+            const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+            const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
+            const result = revertTask({
+              rootDir: store.rootDir,
+              taskId: task.id,
+              workspace,
+              tasks: store.listTasks({}),
+              force
+            });
+            if (!result.ok) { notify(ctx, `Revert refused: ${result.error}`); return; }
+            notify(ctx, `Reverted ${task.id.slice(0, 8)}: restored ${result.restored.length}, removed ${result.removed.length}${result.forced ? " (forced)" : ""}`);
+            return;
+          }
+          case "topology": {
+            const topo = store.buildCollaborationTopology();
+            const lines = [
+              `Topology: ${topo.nodes.length} teammate(s), ${topo.edges.length} edge(s)`,
+              ...topo.nodes.map((n) => `  @${n.name}${n.hiredBy ? ` (hired by @${n.hiredBy})` : ""} $${n.spendUsd.toFixed(4)}`),
+              ...topo.edges.map((e) => `  @${e.from} -> @${e.to} [${e.kind} x${e.count}]`)
+            ];
+            notify(ctx, lines.join("\n"));
+            return;
+          }
+          case "budget": {
+            if (!rest.length || rest[0] === "show") {
+              const cfg = store.getBudgetConfig();
+              const teamLine = `Team: $${cfg.teamSpendUsd.toFixed(4)} / ${cfg.teamBudgetUsd !== null ? `$${cfg.teamBudgetUsd.toFixed(4)}` : "unlimited"}${cfg.teamExceeded ? " [EXCEEDED]" : ""}`;
+              const lines = [
+                teamLine,
+                ...cfg.teammates.map((t) => `  @${t.name}: $${t.spendUsd.toFixed(4)} / ${t.budgetUsd !== null ? `$${t.budgetUsd.toFixed(4)}` : "unlimited"}${t.exceeded ? " [EXCEEDED]" : ""}`)
+              ];
+              notify(ctx, lines.join("\n"));
+              return;
+            }
+            if (rest[0] === "team" && rest[1] !== undefined) {
+              const cfg = store.setBudgetConfig({ teamBudgetUsd: parseBudgetInput(rest[1]) });
+              notify(ctx, `Team budget: ${cfg.teamBudgetUsd !== null ? `$${cfg.teamBudgetUsd.toFixed(4)}` : "unlimited"}`);
+              return;
+            }
+            if (rest[0] && rest[1] !== undefined) {
+              const limit = parseBudgetInput(rest[1]);
+              store.setBudgetConfig({ teammate: rest[0], budgetUsd: limit });
+              notify(ctx, `@${rest[0]} budget: ${limit !== null ? `$${limit.toFixed(4)}` : "unlimited"}`);
+              return;
+            }
+            notify(ctx, "Usage: /companion budget [team <usd|off> | <name> <usd|off>]");
+            return;
+          }
           case "feed": {
             const entries = store.readFeed(Number(rest[0] ?? 10));
             notify(ctx, entries.length
@@ -590,7 +810,7 @@ ${tail.lines.join("\n")}` }],
             return;
           }
           default:
-            notify(ctx, "Usage: /companion list | show <name> | status | feed [n]");
+            notify(ctx, "Usage: /companion list | show <name> | status | feed [n] | patch <task> | revert <task> | topology | budget");
         }
       } catch (error) {
         notify(ctx, `companion: ${(error as Error).message}`);

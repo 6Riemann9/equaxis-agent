@@ -57,20 +57,21 @@ test("skillRawUrl builds deterministic raw URLs and rejects bare refs", () => {
 });
 
 test("fetchSkillMarkdown enforces status, size caps and timeout", async () => {
+  const validRawUrl = "https://raw.githubusercontent.com/a/b/main/p/SKILL.md";
   const ok = async (url) => new Response("# Skill\n\nbody", { status: 200, headers: { "content-length": "12" } });
-  assert.equal(await fetchSkillMarkdown("https://x/SKILL.md", { fetchImpl: ok }), "# Skill\n\nbody");
+  assert.equal(await fetchSkillMarkdown(validRawUrl, { fetchImpl: ok }), "# Skill\n\nbody");
 
   const notFound = async () => new Response("nope", { status: 404 });
-  await assert.rejects(() => fetchSkillMarkdown("https://x/SKILL.md", { fetchImpl: notFound }), /HTTP 404/);
+  await assert.rejects(() => fetchSkillMarkdown(validRawUrl, { fetchImpl: notFound }), /HTTP 404/);
 
   const oversize = async () => new Response("x".repeat(1000), { status: 200, headers: { "content-length": "1000" } });
-  await assert.rejects(() => fetchSkillMarkdown("https://x/SKILL.md", { fetchImpl: oversize, maxBytes: 100 }), /too large/);
+  await assert.rejects(() => fetchSkillMarkdown(validRawUrl, { fetchImpl: oversize, maxBytes: 100 }), /too large/);
 
   const throws = async () => { throw new Error("network down"); };
-  await assert.rejects(() => fetchSkillMarkdown("https://x/SKILL.md", { fetchImpl: throws }), /skill fetch failed/);
+  await assert.rejects(() => fetchSkillMarkdown(validRawUrl, { fetchImpl: throws }), /skill fetch failed/);
 
   const empty = async () => new Response("   ", { status: 200 });
-  await assert.rejects(() => fetchSkillMarkdown("https://x/SKILL.md", { fetchImpl: empty }), /empty content/);
+  await assert.rejects(() => fetchSkillMarkdown(validRawUrl, { fetchImpl: empty }), /empty content/);
 });
 
 test("buildInstallSkill normalizes metadata and provenance", () => {

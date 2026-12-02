@@ -1,5 +1,7 @@
-import { MAX_DELEGATION_DEPTH, buildHandoff, buildIntegrationRequest, delegationDepth, formatHandoff, formatRoster, routeTeammate, validateHire } from "./companion-team.mjs";
+import { MAX_DELEGATION_DEPTH, buildHandoff, buildIntegrationRequest, delegationDepth, formatHandoff, formatRoster, routeTeammate, tokenizeForRouting, validateHire } from "./companion-team.mjs";
 import { captureBaseline, captureResult, formatArtifactSummary } from "./companion-artifacts.mjs";
+import { NativeMemoryCore } from "./memory-core.mjs";
+import { codeIndexPath, loadCodeIndex } from "./code-index.mjs";
 /**
  * Companion runtime: the worker loop that drains the task queue.
  *
@@ -12,6 +14,81 @@ import { captureBaseline, captureResult, formatArtifactSummary } from "./compani
  */
 
 import fs from "node:fs";
+import path from "node:path";
+
+export const MAX_ENRICHED_CONTEXT_CHARS = 2000;
+
+/**
+ * 构建轻量级默认上下文桥接器：从已有 memory-core drawers 与 code-index 符号索引中
+ * 按指令关键词抓取少量提示，严格 fail-open 且总长度不超过 2000 字符。
+ */
+export function createDefaultContextEnricher({
+  projectRoot = process.cwd(),
+  memoryRoot = null,
+  codeGraphRoot = ".pi/runtime/code-graph",
+  maxChars = MAX_ENRICHED_CONTEXT_CHARS
+} = {}) {
+  const cap = Math.max(0, Math.min(MAX_ENRICHED_CONTEXT_CHARS, Number(maxChars) || MAX_ENRICHED_CONTEXT_CHARS));
+  return async function defaultContextEnricher(task) {
+    if (!cap || !task?.instruction) return "";
+    const sections = [];
+
+    // 1. 仅在长期记忆文件已存在时做只读检索，避免在临时目录创建空存储
+    try {
+      const memDir = memoryRoot
+        ? path.resolve(memoryRoot)
+        : path.join(path.resolve(projectRoot), ".equaxis", "memory");
+      if (fs.existsSync(path.join(memDir, "long_term", "drawers.json"))) {
+        const core = new NativeMemoryCore({ rootDir: memDir });
+        const { matches } = core.search({ query: task.instruction, limit: 3 });
+        const relevant = (matches ?? []).filter((entry) => entry.score > 0 && entry.content);
+        if (relevant.length) {
+          sections.push(
+            "Memory hints:\n" + relevant
+              .map((entry) => `- [${entry.metadata?.wing ?? "memory"}/${entry.metadata?.room ?? "general"}] ${String(entry.content).replace(/\s+/g, " ").slice(0, 220)}`)
+              .join("\n")
+          );
+        }
+      }
+    } catch {
+      // fail-open：记忆读取异常绝不能阻断任务执行
+    }
+
+    // 2. 仅在代码索引已持久化时做轻量符号匹配，不主动触发全仓 TypeScript AST 扫描
+    try {
+      const indexFile = codeIndexPath(projectRoot, codeGraphRoot);
+      const index = loadCodeIndex(indexFile);
+      if (index?.symbols?.length) {
+        const tokens = new Set(tokenizeForRouting(task.instruction));
+        if (tokens.size) {
+          const scored = [];
+          for (const symbol of index.symbols) {
+            const hay = `${symbol.name ?? ""} ${symbol.qualifiedName ?? ""} ${symbol.file ?? ""} ${symbol.doc ?? ""}`.toLowerCase();
+            let hits = 0;
+            for (const token of tokens) {
+              if (hay.includes(token)) hits += 1;
+            }
+            if (hits > 0) scored.push({ symbol, hits });
+          }
+          scored.sort((a, b) => b.hits - a.hits || (a.symbol.file ?? "").localeCompare(b.symbol.file ?? ""));
+          const top = scored.slice(0, 5);
+          if (top.length) {
+            sections.push(
+              "CodeGraph symbols:\n" + top
+                .map(({ symbol }) => `- ${symbol.file}:${symbol.startLine ?? 1} ${symbol.kind ?? "symbol"} ${symbol.qualifiedName ?? symbol.name}`)
+                .join("\n")
+            );
+          }
+        }
+      }
+    } catch {
+      // fail-open：代码索引异常绝不能阻断任务执行
+    }
+
+    if (!sections.length) return "";
+    return sections.join("\n\n").slice(0, cap);
+  };
+}
 
 /**
  * Build the prompt for one teammate turn.
@@ -43,14 +120,19 @@ export function buildTeammatePrompt(teammate, task, context = {}) {
     }
     lines.push("");
   }
-  lines.push("You collaborate with other teammates through your reply. On their own lines, you may emit:");
-  lines.push("  DELEGATE @<teammate>: <one instruction for them to run as a task>");
-  lines.push("  MESSAGE @<teammate>: <informational note for their next task>");
+  if (context.enrichedContext) {
+    const snippet = String(context.enrichedContext).trim().slice(0, MAX_ENRICHED_CONTEXT_CHARS);
+    if (snippet) {
+      lines.push("Project context (auto-retrieved, bounded):");
+      lines.push(snippet);
+      lines.push("");
+    }
+  }
   lines.push("Collaboration directives (one per line, at the end of your reply):");
-  lines.push("  DELEGATE @name: instruction   — hand a piece of work to a named teammate");
-  lines.push("  DELEGATE: instruction         — hand it to whoever is best matched; the worker picks");
-  lines.push("  HIRE @name: persona           — when nobody in the team fits, grow the team (bounded, and the human is told)");
-  lines.push("  MESSAGE @name: text           — leave a note in their inbox");
+  lines.push("  DELEGATE @<teammate>: <instruction>  — hand a piece of work to a named teammate");
+  lines.push("  DELEGATE: instruction                — hand it to whoever is best matched; the worker picks");
+  lines.push("  HIRE @name: persona                  — when nobody in the team fits, grow the team (bounded, and the human is told)");
+  lines.push("  MESSAGE @<teammate>: <text>          — leave an informational note in their inbox for their next task");
   lines.push("A delegated task carries your task, your findings and the files you produced, so the other teammate does not start blind. When they finish, their result is delivered back to you automatically and you get a turn to integrate it — do not wait for them in the same turn, and do not delegate this task away entirely.");
   lines.push("");
   lines.push("When you finish, end your reply with a section titled 'RESULT:' containing a concise summary (at most 20 lines) of what you did, decided, or found. That summary is delivered to your human as the task result.");
@@ -118,8 +200,9 @@ export function parseDirectives(reply) {
       hires.push({ name: hire[1].trim().toLowerCase(), persona: hire[2].trim() });
       continue;
     }
-    const message = line.match(/^\s*MESSAGE\s+@([a-z0-9][a-z0-9_-]*)\s*:\s*(.+)$/i);
-    if (message) messages.push({ to: message[1].toLowerCase(), text: message[2].trim() });
+    // MESSAGE 与 DELEGATE / HIRE 保持一致的宽松捕获，非法收件人由 applyDirectives 显式拒绝并记录日志
+    const message = line.match(/^\s*MESSAGE\s+@([^:\n]+):\s*(.+)$/i);
+    if (message) messages.push({ to: message[1].trim().toLowerCase(), text: message[2].trim() });
   }
   return { delegations, messages, hires };
 }
@@ -261,14 +344,35 @@ export async function runCompanionWorker(options) {
     routines = true,
     concurrency = 1,
     onTaskStart = null,
-    onTaskEnd = null
+    onTaskEnd = null,
+    contextEnricher = null,
+    enrichContext = false
   } = options ?? {};
   if (!store) throw new Error("runCompanionWorker: store is required");
   if (typeof executor !== "function") throw new Error("runCompanionWorker: executor is required");
   const log = (...args) => logger?.(...args);
   const slots = Math.max(1, Math.floor(Number(concurrency) || 1));
+  const projectRoot = options.projectRoot ?? process.cwd();
+  const enricher = typeof contextEnricher === "function"
+    ? contextEnricher
+    : (enrichContext ? createDefaultContextEnricher({ projectRoot }) : null);
 
-  const summary = { processed: 0, completed: 0, failed: 0, cancelled: 0, delegated: 0, reported: 0, routingMissed: 0, routingDeferred: 0, loopsStopped: 0, hired: 0, hiresRefused: 0, stoppedBy: "drained" };
+  const summary = {
+    processed: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    budgetExceeded: 0,
+    delegated: 0,
+    reported: 0,
+    routingMissed: 0,
+    routingDeferred: 0,
+    loopsStopped: 0,
+    hired: 0,
+    hiresRefused: 0,
+    messagesRefused: 0,
+    stoppedBy: "drained"
+  };
   /** taskId -> AbortController for the in-flight run. */
   const running = new Map();
 
@@ -282,20 +386,77 @@ export async function runCompanionWorker(options) {
       summary.processed += 1;
       summary.failed += 1;
       log(`companion: ${error.message}`);
+      finish(task.id);
       return;
     }
 
-    const workspacePath = store.teammateDirectory(teammate, options.projectRoot ?? process.cwd());
+    // 成本预算熔断：先于收件箱消费、基线快照与子进程启动检查预算上限
+    const budgetCheck = typeof store.checkBudget === "function"
+      ? store.checkBudget(teammate)
+      : { allowed: true };
+    if (!budgetCheck.allowed) {
+      const reason = budgetCheck.reason || "budget exceeded";
+      store.fail(task.id, reason);
+      deliverDelegationReport(store, store.getTask(task.id), { log, summary });
+      summary.processed += 1;
+      summary.failed += 1;
+      summary.budgetExceeded += 1;
+      log(`companion: task ${task.id} blocked by budget: ${reason}`);
+      try {
+        store.appendFeed({
+          at: new Date().toISOString(),
+          kind: "budget_exceeded",
+          teammate: teammate.name,
+          taskId: task.id,
+          scope: budgetCheck.scope ?? null,
+          limitUsd: budgetCheck.limitUsd ?? null,
+          spendUsd: budgetCheck.spendUsd ?? null,
+          text: `@${teammate.name} task ${task.id.slice(0, 8)} blocked: ${reason}`
+        });
+      } catch (feedError) {
+        log(`companion: budget feed append failed: ${feedError?.message ?? feedError}`);
+      }
+      if (notify) {
+        try {
+          await notify({
+            kind: "budget_exceeded",
+            teammate,
+            task: store.getTask(task.id),
+            budget: budgetCheck,
+            skipFeed: true
+          });
+        } catch (notifyError) {
+          log(`companion: notify failed: ${notifyError?.message ?? notifyError}`);
+        }
+      }
+      finish(task.id);
+      return;
+    }
+
+    const workspacePath = store.teammateDirectory(teammate, projectRoot);
     try {
       fs.mkdirSync(workspacePath, { recursive: true });
     } catch (error) {
       log(`companion: workspace mkdir failed for ${teammate.name}: ${error?.message ?? error}`);
     }
 
+    let enrichedContext = "";
+    if (enricher) {
+      try {
+        const rawContext = await enricher(task, { teammate, workspacePath, projectRoot });
+        if (typeof rawContext === "string" && rawContext.trim()) {
+          enrichedContext = rawContext.trim().slice(0, MAX_ENRICHED_CONTEXT_CHARS);
+        }
+      } catch (enrichError) {
+        log(`companion: context enricher failed (fail-open): ${enrichError?.message ?? enrichError}`);
+      }
+    }
+
     const prompt = buildTeammatePrompt(teammate, task, {
       workspacePath,
       inbox: store.drainInbox(teammate.name),
-      roster: store.listTeammates()
+      roster: store.listTeammates(),
+      enrichedContext
     });
     log(`companion: running task ${task.id} for @${teammate.name} (attempt ${task.attempts})`);
     // Artifacts: snapshot the workspace before the run, compare after. A
@@ -489,7 +650,10 @@ function deliverDelegationReport(store, finishedTask, { log, summary } = {}) {
     return;
   }
   try {
-    const followUp = store.enqueue(delegator.name, request.instruction, { runSource: request.runSource });
+    const followUp = store.enqueue(delegator.name, request.instruction, {
+      runSource: request.runSource,
+      parentTaskId: finishedTask.id
+    });
     summary.reported = (summary.reported ?? 0) + 1;
     log(`companion: queued integration task ${followUp.id.slice(0, 8)} for @${delegator.name}`);
   } catch (error) {
@@ -514,7 +678,12 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
       continue;
     }
     try {
-      store.createTeammate({ name: verdict.name, persona: verdict.persona, model: fromTeammate.model ?? null });
+      store.createTeammate({
+        name: verdict.name,
+        persona: verdict.persona,
+        model: fromTeammate.model ?? null,
+        hiredBy: fromTeammate.name
+      });
       store.sendMessage({
         from: fromTeammate.name,
         to: verdict.name,
@@ -524,6 +693,7 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
         at: new Date().toISOString(),
         kind: "teammate_hired",
         teammate: verdict.name,
+        hiredBy: fromTeammate.name,
         text: `@${fromTeammate.name} hired @${verdict.name} — ${verdict.persona}`
       });
       summary.hired = (summary.hired ?? 0) + 1;
@@ -558,7 +728,7 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
             "Look at your team roster and name the teammate explicitly: re-issue it as",
             `  DELEGATE @name: ${delegation.instruction}`,
             "If nobody fits, say so and do it yourself."
-          ].join("\n"), { runSource: "routing:retry" });
+          ].join("\n"), { runSource: "routing:retry", parentTaskId: sourceTask?.id ?? null });
           summary.routingDeferred = (summary.routingDeferred ?? 0) + 1;
         } catch (error) {
           log(`companion: could not ask @${fromTeammate.name} to name a teammate: ${error?.message ?? error}`);
@@ -572,7 +742,9 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
       const handoff = buildHandoff({ from: fromTeammate, task: sourceTask, result, artifacts, depth });
       const task = store.enqueue(target, delegation.instruction, {
         runSource: `delegated:${fromTeammate.name}`,
-        handoff
+        handoff,
+        parentTaskId: sourceTask?.id ?? null,
+        delegatedFrom: fromTeammate.name
       });
       summary.delegated = (summary.delegated ?? 0) + 1;
       log(`companion: @${fromTeammate.name} delegated task ${task.id.slice(0, 8)} to @${target} (depth ${handoff.depth})`);
@@ -581,10 +753,16 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
     }
   }
   for (const message of messages) {
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(message.to)) {
+      log(`companion: message to @${message.to} rejected: invalid teammate name`);
+      summary.messagesRefused = (summary.messagesRefused ?? 0) + 1;
+      continue;
+    }
     try {
       store.sendMessage({ from: fromTeammate.name, to: message.to, text: message.text });
     } catch (error) {
       log(`companion: message to @${message.to} rejected: ${error?.message ?? error}`);
+      summary.messagesRefused = (summary.messagesRefused ?? 0) + 1;
     }
   }
 }

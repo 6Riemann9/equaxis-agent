@@ -408,12 +408,22 @@
         "tool:companion_submit_task",
         "tool:companion_send_message",
         "tool:companion_task_status",
+        "tool:companion_logs",
+        "tool:companion_artifacts",
+        "tool:companion_routines",
+        "tool:companion_credentials",
+        "tool:companion_approvals",
+        "tool:companion_backends",
+        "tool:companion_template",
+        "tool:companion_patch",
+        "tool:companion_revert",
+        "tool:companion_topology",
         "command:companion"
       ],
       "promptImpact": {
         "systemPromptChars": 0,
-        "tools": 5,
-        "notes": "M1 companion 数据平面: 队友档案 + FIFO 队列 + 收件箱 + routine; 执行在 headless worker (scripts/companion.mjs), bwrap 写隔离"
+        "tools": 15,
+        "notes": "M0–M20+ companion 数据与协作面: 队友档案 + FIFO 队列 + 收件箱 + routine + 制品/补丁/回退 + 预算/拓扑 + 跨平台后端; 执行在 headless worker (scripts/companion.mjs)"
       }
     },
     {

@@ -24,7 +24,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildBwrapArgs } from "./companion-sandbox.mjs";
+import { buildBwrapArgs, joinPosix, resolvePosix } from "./companion-sandbox.mjs";
 
 /** Ordered weakest → strongest. */
 export const BACKEND_ORDER = ["directory", "bwrap", "container", "microvm"];
@@ -58,7 +58,12 @@ function versionOf(binary, execFileImpl) {
  * Detection never throws: an unusable environment is a normal outcome.
  */
 export async function detectBackend(id, options = {}) {
-  const { execFileImpl = execFile, env = process.env } = options;
+  const {
+    execFileImpl = execFile,
+    env = process.env,
+    platform = process.platform,
+    existsSyncImpl = fs.existsSync
+  } = options;
   const base = BACKEND_LABELS[id];
   if (!base) throw new Error(`unknown backend "${id}" (available: ${BACKEND_ORDER.join(", ")})`);
 
@@ -67,7 +72,7 @@ export async function detectBackend(id, options = {}) {
   }
 
   if (id === "bwrap") {
-    if (process.platform !== "linux") {
+    if (platform !== "linux") {
       return { id, ...base, available: false, binary: null, detail: "bubblewrap is Linux-only" };
     }
     const binary = await which("bwrap", execFileImpl);
@@ -77,7 +82,7 @@ export async function detectBackend(id, options = {}) {
   }
 
   if (id === "container") {
-    if (process.platform !== "linux") {
+    if (platform !== "linux") {
       return { id, ...base, available: false, binary: null, detail: "container backend is Linux-only" };
     }
     for (const engine of ["docker", "podman"]) {
@@ -120,11 +125,11 @@ export async function detectBackend(id, options = {}) {
   }
   if (!binary) {
     problems.push(`no hypervisor binary found (looked for ${MICROVM_BINARIES.join(", ")})`);
-  } else if (!fs.existsSync("/dev/kvm")) {
+  } else if (!existsSyncImpl("/dev/kvm")) {
     problems.push(`${runtime} present, but /dev/kvm is missing`);
-  } else if (!microvm.kernel || !fs.existsSync(microvm.kernel)) {
+  } else if (!microvm.kernel || !existsSyncImpl(microvm.kernel)) {
     problems.push("kernel image not configured (--microvm-kernel <vmlinuz>)");
-  } else if (!microvm.rootfs || !fs.existsSync(microvm.rootfs)) {
+  } else if (!microvm.rootfs || !existsSyncImpl(microvm.rootfs)) {
     problems.push("root filesystem image not configured (--microvm-rootfs <disk.img>)");
   }
   if (problems.length) {
@@ -224,8 +229,8 @@ export function buildContainerArgs({
   if (!image) throw new Error("buildContainerArgs: image is required");
   if (!workspace) throw new Error("buildContainerArgs: workspace is required");
   if (!projectRoot) throw new Error("buildContainerArgs: projectRoot is required");
-  const workspaceAbs = path.resolve(workspace);
-  const projectAbs = path.resolve(projectRoot);
+  const workspaceAbs = resolvePosix(workspace);
+  const projectAbs = resolvePosix(projectRoot);
   const argv = [
     "run",
     "--rm",
@@ -243,18 +248,20 @@ export function buildContainerArgs({
     "--volume", `${workspaceAbs}:${workspaceAbs}:rw`
   ];
   if (homeDir) {
-    const homeAbs = path.resolve(homeDir);
+    const homeAbs = resolvePosix(homeDir);
     argv.push("--volume", `${homeAbs}:${homeAbs}:rw`);
     argv.push("--env", `HOME=${homeAbs}`);
     for (const file of ["auth.json", "models.json", "settings.json"]) {
       const source = home ? path.join(home, ".pi", "agent", file) : null;
       if (source && fs.existsSync(source)) {
-        argv.push("--volume", `${source}:${path.join(homeAbs, ".pi", "agent", file)}:ro`);
+        argv.push("--volume", `${source}:${joinPosix(homeAbs, ".pi", "agent", file)}:ro`);
       }
     }
   } else if (home) {
-    argv.push("--volume", `${path.join(home, ".pi")}:${path.join(home, ".pi")}:rw`);
-    argv.push("--env", `HOME=${home}`);
+    const homeAbs = resolvePosix(home);
+    const piPosix = joinPosix(homeAbs, ".pi");
+    argv.push("--volume", `${piPosix}:${piPosix}:rw`);
+    argv.push("--env", `HOME=${homeAbs}`);
   }
   argv.push("--entrypoint", command, image, ...args);
   return argv;

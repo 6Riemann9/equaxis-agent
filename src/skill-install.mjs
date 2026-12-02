@@ -14,76 +14,179 @@
  * skills/<category>/<skill-name>/SKILL.md).
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { createSkillCandidate, applySkillCandidateGuarded } from "./skill-lifecycle.mjs";
 import { parseSkillFile } from "./skill-store.mjs";
 
 const RAW_BASE = "https://raw.githubusercontent.com";
-const GITHUB_WEB_RE = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/[^/]+)?(?:\/(.+))?$/i;
+const ALLOWED_RAW_ORIGINS = Object.freeze([RAW_BASE]);
+const GITHUB_WEB_RE = /^https:\/\/github\.com\/([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/([^/]+))?(?:\/(.+))?$/i;
 const MAX_DEFAULT_BYTES = 512 * 1024;
 const TIMEOUT_DEFAULT_MS = 15000;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const OWNER_OR_REPO_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/;
+const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+
+function hasUnsafeRefChars(value) {
+  const text = String(value ?? "");
+  return !text ||
+    CONTROL_CHARS_RE.test(text) ||
+    text.includes("\\") ||
+    text.includes("?") ||
+    text.includes("#") ||
+    text.includes("%");
+}
+
+function validateIdentifier(value, pattern, label) {
+  const text = String(value ?? "");
+  if (hasUnsafeRefChars(text) || text.startsWith("-") || text.startsWith(".") || text.includes("..") || !pattern.test(text)) {
+    throw new Error(`invalid ${label}: ${value}`);
+  }
+  return text;
+}
+
+function normalizeSafeSkillPath(rawPath) {
+  const trimmed = String(rawPath ?? "").replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return null;
+  if (hasUnsafeRefChars(trimmed)) {
+    throw new Error(`invalid skill path: ${rawPath}`);
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("..") || seg.startsWith("-"))) {
+    throw new Error(`unsafe skill path segment: ${rawPath}`);
+  }
+  return segments.join("/");
+}
 
 /**
  * Parse a skill install ref into { owner, repo, path }.
- * Accepts `owner/repo`, `owner/repo/path/to/skill`, and github.com URLs.
- * Returns null for anything malformed.
+ * Accepts `owner/repo`, `owner/repo/path/to/skill`, and https://github.com URLs.
+ * Rejects `-`-prefixed option injection, traversal, backslashes, URL encodings,
+ * and control characters. Returns null for anything malformed.
  */
 export function parseGitHubSkillRef(ref) {
   const raw = String(ref ?? "").trim();
-  if (!raw) return null;
-  const webMatch = GITHUB_WEB_RE.exec(raw);
-  if (webMatch) {
-    const owner = webMatch[1];
-    const repo = webMatch[2].replace(/\.git$/, "");
-    const skillPath = (webMatch[3] ?? "").replace(/^\/+|\/+$/g, "");
-    if (!owner || !repo) return null;
-    return { owner, repo, path: skillPath || null };
+  if (!raw || CONTROL_CHARS_RE.test(raw) || raw.includes("\\") || raw.includes("?") || raw.includes("#") || raw.includes("%")) {
+    return null;
   }
-  const parts = raw.split("/").filter(Boolean);
-  if (parts.length < 2) return null;
-  if (parts.some((part) => part === "." || part === "..")) return null;
-  const [owner, repo, ...rest] = parts;
-  if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) return null;
-  return { owner, repo, path: rest.length ? rest.join("/") : null };
+  try {
+    const webMatch = GITHUB_WEB_RE.exec(raw);
+    if (webMatch) {
+      const owner = validateIdentifier(webMatch[1], OWNER_OR_REPO_RE, "owner");
+      const repo = validateIdentifier(webMatch[2].replace(/\.git$/i, ""), OWNER_OR_REPO_RE, "repo");
+      if (webMatch[3] !== undefined) validateIdentifier(webMatch[3], BRANCH_RE, "branch");
+      const skillPath = normalizeSafeSkillPath(webMatch[4] ?? "");
+      return { owner, repo, path: skillPath };
+    }
+    if (/^https?:/i.test(raw) || raw.includes("://")) return null;
+    const parts = raw.split("/").filter(Boolean);
+    if (parts.length < 2) return null;
+    const [rawOwner, rawRepo, ...rest] = parts;
+    const owner = validateIdentifier(rawOwner, OWNER_OR_REPO_RE, "owner");
+    const repo = validateIdentifier(rawRepo, OWNER_OR_REPO_RE, "repo");
+    const skillPath = rest.length ? normalizeSafeSkillPath(rest.join("/")) : null;
+    return { owner, repo, path: skillPath };
+  } catch {
+    return null;
+  }
 }
 
 /** raw.githubusercontent URL for <path>/SKILL.md on the given branch. */
 export function skillRawUrl({ owner, repo, path: skillPath, branch = "main" }) {
   if (!owner || !repo) throw new Error("owner and repo are required");
   if (!skillPath) throw new Error("a skill directory path is required (ref form: owner/repo/path/to/skill)");
-  const safePath = String(skillPath).replace(/^\/+|\/+$/g, "");
-  const safeBranch = String(branch).replace(/[^A-Za-z0-9._-]/g, "");
-  return `${RAW_BASE}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(safeBranch)}/${safePath.split("/").map(encodeURIComponent).join("/")}/SKILL.md`;
+  const safeOwner = validateIdentifier(owner, OWNER_OR_REPO_RE, "owner");
+  const safeRepo = validateIdentifier(repo, OWNER_OR_REPO_RE, "repo");
+  const safeBranch = validateIdentifier(branch, BRANCH_RE, "branch");
+  const safePath = normalizeSafeSkillPath(skillPath);
+  if (!safePath) throw new Error("a skill directory path is required (ref form: owner/repo/path/to/skill)");
+  return `${RAW_BASE}/${encodeURIComponent(safeOwner)}/${encodeURIComponent(safeRepo)}/${encodeURIComponent(safeBranch)}/${safePath.split("/").map(encodeURIComponent).join("/")}/SKILL.md`;
+}
+
+function assertAllowedSkillSourceUrl(rawUrl, allowedOrigins = ALLOWED_RAW_ORIGINS) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl));
+  } catch {
+    throw new Error(`invalid skill URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`skill URL must use HTTPS: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("skill URL must not include embedded credentials");
+  }
+  if (Array.isArray(allowedOrigins) && !allowedOrigins.includes(parsed.origin)) {
+    throw new Error(`skill URL origin is not allowed: ${parsed.origin}`);
+  }
+  return parsed;
 }
 
 /**
- * Fetch a SKILL.md over HTTP with timeout and size caps. Injectable
- * fetchImpl for tests; returns the response text or throws.
+ * Fetch a SKILL.md over HTTPS from raw.githubusercontent.com with timeout,
+ * size caps, and redirect blocking. Injectable fetchImpl for tests.
  */
-export async function fetchSkillMarkdown(url, { fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS, maxBytes = MAX_DEFAULT_BYTES } = {}) {
+export async function fetchSkillMarkdown(url, { fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS, maxBytes = MAX_DEFAULT_BYTES, allowedOrigins = ALLOWED_RAW_ORIGINS } = {}) {
+  const parsedUrl = assertAllowedSkillSourceUrl(url, allowedOrigins);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let response;
   try {
-    response = await fetchImpl(url, { signal: controller.signal, redirect: "follow" });
+    response = await fetchImpl(parsedUrl.href, { signal: controller.signal, redirect: "manual" });
   } catch (error) {
     throw new Error(`skill fetch failed: ${String(error?.message ?? error)}`);
   } finally {
     clearTimeout(timer);
   }
+  if ([301, 302, 303, 307, 308].includes(Number(response.status)) || response.redirected) {
+    await response.body?.cancel?.();
+    throw new Error(`skill fetch refused redirect from ${parsedUrl.href}`);
+  }
+  if (response.url) {
+    assertAllowedSkillSourceUrl(response.url, allowedOrigins);
+  }
   if (!response.ok) {
-    throw new Error(`skill fetch failed: HTTP ${response.status} for ${url}`);
+    const error = new Error(`skill fetch failed: HTTP ${response.status} for ${parsedUrl.href}`);
+    error.status = Number(response.status);
+    throw error;
   }
   const declared = Number(response.headers?.get?.("content-length") ?? 0);
   if (declared > maxBytes) throw new Error(`skill too large: ${declared} bytes > ${maxBytes}`);
   const text = await response.text();
   if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error(`skill too large: ${Buffer.byteLength(text, "utf8")} bytes > ${maxBytes}`);
-  if (!text.trim()) throw new Error(`skill fetch returned empty content for ${url}`);
+  if (!text.trim()) throw new Error(`skill fetch returned empty content for ${parsedUrl.href}`);
   return text;
 }
 
-function safeSkillName(value) {
-  return String(value ?? "skill").replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase().replace(/^\.+$/, "skill") || "skill";
+export function safeSkillName(value) {
+  const cleaned = String(value ?? "skill")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned.includes("..") || /[\\/\0]/.test(cleaned)) {
+    return "skill";
+  }
+  return cleaned;
+}
+
+function assertPathStrictlyInside(parentDir, targetPath, label) {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedParent, resolvedTarget);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`${label} escapes target directory: ${rel}`);
+  }
+  const realParent = fs.existsSync(resolvedParent) ? fs.realpathSync.native(resolvedParent) : resolvedParent;
+  if (fs.existsSync(resolvedTarget)) {
+    const realTarget = fs.realpathSync.native(resolvedTarget);
+    const realRel = path.relative(realParent, realTarget);
+    if (!realRel || realRel === "." || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      throw new Error(`${label} escapes target directory via symlink: ${realRel}`);
+    }
+  }
+  return resolvedTarget;
 }
 
 /**
@@ -92,9 +195,14 @@ function safeSkillName(value) {
  * sanitized to the on-disk convention, and provenance pins the source repo.
  */
 export function buildInstallSkill({ raw, ref }) {
+  if (hasUnsafeRefChars(ref) || String(ref).includes("..")) {
+    throw new Error(`unsafe skill ref: ${ref}`);
+  }
   const parsed = parseSkillFile(raw, "remote/SKILL.md");
   const name = safeSkillName(parsed.name);
-  if (!name) throw new Error("remote SKILL.md has no usable name");
+  if (!name || name === "." || name === ".." || name.includes("..") || /[\\/\0]/.test(name)) {
+    throw new Error("remote SKILL.md has no usable name");
+  }
   return {
     name,
     description: String(parsed.description ?? ""),
@@ -114,6 +222,12 @@ export function buildInstallSkill({ raw, ref }) {
  * Returns the applied artifact plus the fetched URL.
  */
 export async function installSkillFromGithub({ projectRoot, skillsDir = ".pi/skills", ref, branch = "main", fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS }) {
+  if (!projectRoot || String(projectRoot).includes("\0") || !skillsDir || String(skillsDir).includes("\0")) {
+    throw new Error("projectRoot and skillsDir must be valid paths");
+  }
+  const resolvedRoot = path.resolve(projectRoot);
+  const resolvedSkillsDir = assertPathStrictlyInside(resolvedRoot, path.resolve(resolvedRoot, skillsDir), "skillsDir");
+
   const parsed = parseGitHubSkillRef(ref);
   if (!parsed) throw new Error(`invalid skill ref: ${ref} (expected owner/repo/path/to/skill)`);
   const url = skillRawUrl({ ...parsed, branch });
@@ -121,8 +235,8 @@ export async function installSkillFromGithub({ projectRoot, skillsDir = ".pi/ski
   try {
     raw = await fetchSkillMarkdown(url, { fetchImpl, timeoutMs });
   } catch (error) {
-    // main → master fallback for repos whose default branch differs
-    if (branch !== "master") {
+    // main → master fallback only when the default branch yields HTTP 404
+    if (branch !== "master" && error?.status === 404) {
       const masterUrl = skillRawUrl({ ...parsed, branch: "master" });
       raw = await fetchSkillMarkdown(masterUrl, { fetchImpl, timeoutMs });
       return finish(parsed, raw, masterUrl);
@@ -132,16 +246,19 @@ export async function installSkillFromGithub({ projectRoot, skillsDir = ".pi/ski
   return finish(parsed, raw, url);
 
   function finish(refParts, markdown, sourceUrl) {
+    assertAllowedSkillSourceUrl(sourceUrl, ALLOWED_RAW_ORIGINS);
     const skill = buildInstallSkill({ raw: markdown, ref: `${refParts.owner}/${refParts.repo}/${refParts.path}` });
+    const targetSkillDir = assertPathStrictlyInside(resolvedSkillsDir, path.join(resolvedSkillsDir, skill.name), "skill directory");
+    const skillPath = assertPathStrictlyInside(targetSkillDir, path.join(targetSkillDir, "SKILL.md"), "SKILL.md");
+
     const candidate = createSkillCandidate({
-      projectRoot,
+      projectRoot: resolvedRoot,
       skillsDir,
       skill,
       provenance: { source: skill.source },
       evidence: [sourceUrl]
     });
-    const applied = applySkillCandidateGuarded({ projectRoot, skillsDir, id: candidate.id });
-    const skillPath = path.join(path.resolve(projectRoot), skillsDir, skill.name, "SKILL.md");
+    const applied = applySkillCandidateGuarded({ projectRoot: resolvedRoot, skillsDir, id: candidate.id });
     return { name: skill.name, candidateId: candidate.id, status: applied.status, path: skillPath, sourceUrl };
   }
 }

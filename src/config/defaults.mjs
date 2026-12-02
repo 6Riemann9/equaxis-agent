@@ -1,0 +1,204 @@
+import os from "node:os";
+import path from "node:path";
+
+export const UNIFIED_CONFIG_FILE = ".pi/equaxis.json";
+export const LEGACY_RELIABILITY_FILE = ".pi/reliability.json";
+export const LEGACY_MEMORY_FILE = ".pi/memory.json";
+
+export const EQUAXIS_CONFIG_SCHEMA_VERSION = 1;
+
+export function configError(configPath, field, message) {
+  return new Error(`Invalid Equaxis config ${configPath}: ${field} ${message}`);
+}
+
+export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
+  schemaVersion: EQUAXIS_CONFIG_SCHEMA_VERSION,
+  providers: {
+    default: "deepseek",
+    fallback: ["openai", "anthropic"],
+    deepseek: { apiKey: "", model: "deepseek-v4-flash" },
+    openai: { apiKey: "", model: "gpt-4o" },
+    anthropic: { apiKey: "", model: "claude-sonnet-4-5" },
+    thinking: {
+      defaultLevel: "high",
+      budgets: {
+        minimal: 1024,
+        low: 2048,
+        medium: 8192,
+        high: 16384,
+        xhigh: 32768,
+        max: 32768
+      }
+    }
+  },
+  runtime: {
+    profile: "standard",
+    services: { config: true, diagnostics: true, trace: true, status: true },
+    gates: {
+      enabled: true,
+      minBenchmarkPassRate: 0.8,
+      maxReliabilityRegression: 0.02,
+      maxUnitCostUsd: 0.05,
+      maxLatencyMs: 30000,
+      minImprovementDelta: 0.01
+    }
+  },
+  extensions: {
+    manifest: ".pi/extensions/contracts.json",
+    enabled: [],
+    disabled: []
+  },
+  reliability: {
+    mode: "enforce",
+    traceDir: ".pi/runtime",
+    checkpoints: { enabled: true },
+    trace: { maxFileBytes: 5 * 1024 * 1024, maxFiles: 3 },
+    protectPaths: [".env", ".git/", "node_modules/", "*.pem", "*.key", ".pi/runtime/approvals/"],
+    eval: {
+      cohort: "",
+      versionId: ""
+    },
+    approval: {
+      highRiskBash: true,
+      writesOutsideWorkspace: true,
+      externalEditPolicy: "prompt",
+      externalEditRoots: [],
+      sessionFork: false,
+      webQueue: { enabled: true, timeoutMs: 60000 },
+      denyRephrase: true,
+      batchPerTurn: true
+    },
+    limits: { maxToolCallsPerTurn: 30, maxHighRiskCallsPerTurn: 3, maxRepairAttemptsPerError: 2, maxRepeatedCalls: 3 },
+    toolRouting: { enabled: true, maxCandidates: 5 },
+    costBrake: { enabled: true, maxSessionCostUsd: 2.0, warnAtFraction: 0.8 },
+    commandAllowlist: { enabled: true, extraCommands: [] }
+  },
+  advisor: {
+    enabled: false,
+    provider: "",
+    model: "",
+    mode: "recommend",
+    triggers: ["high_risk_tool", "complex_plan", "result_review"],
+    complexPlanStepThreshold: 4
+  },
+  memory: {
+    enabled: true,
+    backend: "native",
+    pythonCommand: "python",
+    rootDir: ".equaxis/memory",
+    autoRecall: true,
+    defaultWing: "equaxis",
+    defaultRoom: "general",
+    recallLimit: 5,
+    maxContextChars: 8000,
+    maxStoredMessageChars: 24000,
+    requestTimeoutMs: 60000,
+    governance: {
+      enabled: true,
+      auditPath: ".pi/runtime/memory-governance/memories.jsonl",
+      retentionDays: { hot: 3650, warm: 365, cold: 180 }
+    },
+    dream: {
+      enabled: true,
+      onShutdown: false,
+      maxEntries: 200,
+      provider: "",
+      model: ""
+    },
+    segmentation: {
+      enabled: true,
+      threshold: 0.75,
+      maxSegmentChars: 3000
+    }
+  },
+  compaction: {
+    enabled: true,
+    strategy: "snapcompact",
+    thresholdPercent: 80,
+    reserveTokens: 16384,
+    keepRecentTokens: 20000,
+    midTurnEnabled: true,
+    autoContinue: true
+  },
+  skills: {
+    enabled: true,
+    rootDir: ".pi/skills",
+    autoInject: true,
+    maxContextTokens: 3000,
+    requiredNames: []
+  },
+  codeGraph: {
+    enabled: true,
+    rootDir: ".pi/runtime/code-graph",
+    includeDirs: ["src"],
+    maxFiles: 2000,
+    rebuildIfStaleMs: 6 * 3600 * 1000
+  },
+  goalState: {
+    enabled: true,
+    rootDir: ".pi/runtime/goals",
+    defaultQuota: { tokenBudget: 200000, windowHours: 24 },
+    autoWake: { enabled: false, intervalMinutes: 30, provider: "", model: "" }
+  },
+  refine: {
+    enabled: true,
+    rootDir: ".pi/runtime/refine"
+  },
+  wiki: {
+    enabled: true,
+    rootDir: ".pi/runtime/wiki",
+    includeDirs: ["docs"],
+    extensions: [".md", ".markdown", ".mdx"],
+    maxFiles: 2000
+  },
+  intentGate: {
+    enabled: true,
+    patterns: []
+  },
+  protocols: {
+    lsp: { command: "", args: [], cwd: "", requestTimeoutMs: 15_000, allowCommandOverride: false },
+    dap: { command: "", args: [], cwd: "", requestTimeoutMs: 15_000, allowCommandOverride: false }
+  },
+  evaluation: {
+    enabled: true,
+    rootDir: ".pi/runtime/eval-loop",
+    minSamples: 5,
+    minSuccessRateDelta: 0.02,
+    maxLatencyRegression: 0.1,
+    maxCostRegression: 0.15,
+    confidenceZ: 1.96
+  },
+  subagents: {
+    enabled: true,
+    maxConcurrent: 2,
+    piEntry: "",
+    jsonArgs: [],
+    budgets: {
+      timeoutMs: 60000,
+      maxRetries: 1
+    },
+    persistence: {
+      enabled: true,
+      rootDir: ".pi/runtime/subagents"
+    },
+    isolation: {
+      enabled: true,
+      scrubEnv: true,
+      outputRoot: ".pi/runtime/isolated",
+      extraEnvAllowlist: [],
+      worktree: false
+    },
+    evidence: {
+      enabled: true
+    }
+  }
+});
+
+/** User-level config layer: ~/.equaxis/config.json (applies to every project). */
+export function globalEquaxisConfigPath() {
+  return path.join(os.homedir(), ".equaxis", "config.json");
+}
+
+export function unifiedConfigPath(cwd) {
+  return path.join(cwd, UNIFIED_CONFIG_FILE);
+}

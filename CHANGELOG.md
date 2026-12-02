@@ -2,6 +2,37 @@
 
 All notable changes to Equaxis are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow [SemVer](https://semver.org/).
 
+## [Unreleased] — Equaxis v0.5 究极优化与功能升级
+
+### Companion M20+（持久 AI 队友实时化、预算与拓扑）
+- **SSE 实时事件流**：新增 `GET /events` 全局流与 `GET /progress/<taskId>/stream` 单任务流（15s 心跳、连接上限保护、`close()` 主动销毁与终态竞态防泄漏）；PWA 改为 `fetch` + `ReadableStream` 携带 `Authorization: Bearer` 消费（失败自动降级 1.2s 轮询）。
+- **预算熔断、协作拓扑与上下文桥接**：`CompanionStore` 新增 `budgetUsd` / `teamBudgetUsd`、`hiredBy`、`parentTaskId`、`delegatedFrom`（显式持久化防重启与 `undefined` 覆写清零），`buildCollaborationTopology()` 汇总雇佣/委派/消息图谱与消费，新增 `GET /topology`、`GET /budget`、`POST /budget`；任务运行前触发预算超限熔断并记录 `budget_exceeded`；新增有界 fail-open 的 `contextEnricher` 桥接 `memory-core.mjs` / `code-index.mjs`；清理 `buildTeammatePrompt` 重复指令文案并统一 `MESSAGE` 捕获拒绝日志。
+- **In-Session 与 CLI 对齐**：`.pi/extensions/companion.ts` 新增 `companion_patch`、`companion_revert`、`companion_topology`（同步 `contracts.json` 全部 15 个工具）与 `/companion patch|revert|topology|budget`；`scripts/companion.mjs` 新增 `topology`、`budget` 与 `create --budget`。
+- **跨平台通知与零构建 PWA 模块化**：`src/companion-notify.mjs` 支持 Linux `notify-send`、macOS `osascript`、Windows PowerShell 转义通知与 `COMPANION_WEBHOOK_URL`；`src/companion-pwa.mjs` 拆分为 `src/companion-pwa/{styles,html,client,sw}.mjs` 并新增 SVG 拓扑与预算 UI。
+- **安全与 Windows 修复**：`authenticate()` 改用 SHA-256 + `crypto.timingSafeEqual`；`companion-artifacts.mjs` 加固 `fs.realpathSync` 符号链接与 UNC/盘符边界；修复 Windows 下 `companion-m1/m2/m6/m10/m19` 15 项基线兼容性问题。
+
+### 架构减负收官与巨石文件拆分
+- **统一惰性生命周期（`src/lazy-lifecycle.mjs`）**：`createLazyService` 实现 `idle -> initializing -> ready | degraded` 状态机与单飞并发去重，将 `web-crawler.ts`、`tool-catalog.ts`、`tool-scheduler.ts`、`protocol-tools.ts` 改造为注册期零重模块加载、失败自动降级与可恢复。
+- **P4 统一工具执行契约**：增强 `src/tool-contract.mjs`（`validateToolDescriptor/Invocation/Outcome`、`normalizeToolError`、`wrapToolExecution`）并接入 `tool-executor.mjs`、`result-middleware.mjs`、`protocol-adapters.mjs`，保证单次调用仅经过单一权威管线。
+- **巨石文件拆分（100% 向后兼容）**：`.pi/extensions/reliability-harness.ts`（1087 → 338 行）拆分为 `src/harness/{approval-flow,budget-guard,loop-guard,trace-recorder,session-state}.mjs`；`src/equaxis-config.mjs`（731 → 95 行）拆分为 `src/config/{defaults,merge,validate}.mjs` 重导出门面。
+- **基线修复与减负报告**：修复 `tests/runtime-root.test.mjs` 目录名硬编码问题；新增 `tests/architecture-reduction-baseline.test.mjs`；勾选完成 `docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md` 全部清单并输出 [ARCHITECTURE_REDUCTION_REPORT.md](docs/ARCHITECTURE_REDUCTION_REPORT.md)。
+
+### Memory / Knowledge Graph & `pi-web` 升级
+- **测试基线清零**：修复 Windows 下 `jiti` 模块键差异导致的 `I18nProvider` 报错与 `directory-browser.test.mjs` symlink `EPERM`，`pi-web` 单测由 26 项失败清零为 `555 pass / 0 fail / 3 skipped`。
+- **路径安全边界**：`pi-web/lib/path-security.ts` 等拦截 UNC/设备路径、驱动器相对路径（`C:foo`）、ADS（`::$DATA`）、控制字符与尾部点/空格欺骗。
+- **全库图谱钻取、路径追踪与无损回滚**：`src/memory-core.mjs` `#audit` 为变更记录保留唯一 `id` 与有界 `before_full` 快照，新增 `entity_detail`、`graph_path`（全库 BFS 最短路径）与 `rollback_audit`（只增不改审计历史）；打通 `/api/memory`、`KnowledgeGraph.tsx`、`MemoryDashboard.tsx` 与 `AppShell.tsx`（`Ctrl/Cmd+Shift+M` 与空 `cwd` 引导）。
+- **Smoke 链路修复**：修复 `scripts/smoke-piweb.mjs` 的 `os.homedir()`、JSON 判定优先级、进程树清理与审计探测并新增 `tests/pi-web-smoke.test.mjs`（12/12 PASS）。
+
+### 全仓安全审计、构建修复、CI 门禁与文档对齐
+- **Windows / TypeScript 构建修复**：`scripts/check-types.mjs` 改由 `node` 直接执行 `typescript/bin/tsc` 消除 Windows Node 24 `EINVAL`；`.pi/extensions/memory.ts` 兼容双版本 `@earendil-works/pi-ai` 类型分裂。
+- **安全深度加固**：加固 `src/web-crawler.mjs`（多形态 IPv4/128-bit IPv6 SSRF 解析与重定向每跳 DNS 复检）、`src/policy.mjs` & `src/shell-allowlist.mjs`（引号状态机识别无空格与 `>|` noclobber 重定向、`$()`/反引号、PowerShell 编码/`iex`/`Start-Process`、CMD 链式写入与 Windows 路径规范化）、`src/skill-install.mjs`（`-` 参数注入、穿越、仅 `raw.githubusercontent.com` 且禁用自动重定向）、`src/process-cleanup.mjs`（PID<=1/自身保护与超时隔离）；新增 `tests/security-hardening.test.mjs` 并输出 [SECURITY_AUDIT_REPORT.md](docs/SECURITY_AUDIT_REPORT.md)。
+- **CI 与文档**：`.github/workflows/verify.yml` 新增 `scripts/equaxis.mjs` `100755` 校验与 `pi-web` `ci`/`tsc`/`test` 门禁；全面同步 `README.md`、`README.zh-CN.md`（Pi `1.3.0`、Companion M0–M20+、4 Profile、KG 钻取/回滚、安全护栏）、`docs/COMPANION.md`、`docs/MEMORY.md` 与 `docs/EQUAXIS_OPTIMIZATION_PLAN.md`。
+
+### 实测全量验证结果（Windows 11 · Node v24.21.0 · Python 3.12.10）
+- `npm run verify:full`：退出码 `0`（`check` 0 错误；`npm test` 726 项：723 pass / 0 fail / 3 skipped；`test:protocols` 38/38 pass；`test:memory` 150 passed；`test:eval` 9/9 OK）
+- `npm run doctor`：`READY`（23/23 PASS）
+- `pi-web`：`tsc --noEmit` 0 错误；`npm --prefix pi-web test` 558 项（555 pass / 0 fail / 3 skipped）；`npm --prefix pi-web run build` 成功；`npm run smoke:web` 12/12 PASS
+
 ## [Unreleased] — companion/grok-bot-m0 (M17: Claude-style visual design)
 
 ### Changed (M17: the look)

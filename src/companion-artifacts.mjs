@@ -189,24 +189,111 @@ export function readBaselineDir(rootDir, taskId) {
   return path.join(artifactDir(rootDir, taskId), "before");
 }
 
+function isUncPath(value) {
+  return /^(\\\\|\/\/)/.test(String(value ?? ""));
+}
+
+function hasWindowsDrive(value) {
+  return /^[A-Za-z]:/.test(String(value ?? ""));
+}
+
+function normalizeForCompare(targetPath) {
+  const resolved = path.resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isWithinRoot(rootPath, targetPath) {
+  const rootCmp = normalizeForCompare(rootPath);
+  const targetCmp = normalizeForCompare(targetPath);
+  if (targetCmp === rootCmp) return true;
+  const prefix = rootCmp.endsWith(path.sep) ? rootCmp : `${rootCmp}${path.sep}`;
+  return targetCmp.startsWith(prefix);
+}
+
+function isSafeRelPath(relPath) {
+  if (typeof relPath !== "string" || !relPath || relPath.includes("\0")) return false;
+  if (isUncPath(relPath) || hasWindowsDrive(relPath)) return false;
+  if (relPath.startsWith("/") || relPath.startsWith("\\")) return false;
+  if (path.isAbsolute(relPath) || path.win32.isAbsolute(relPath)) return false;
+  const segments = relPath.split(/[\\/]+/);
+  return !segments.some((seg) => !seg || seg === "." || seg === "..");
+}
+
+/**
+ * 校验并解析位于 baseDir 内的受控路径：
+ * 拦截 UNC 路径、盘符越权、.. 穿越、悬空或逃逸符号链接，并在 Windows 下对盘符与路径做大小写不敏感比对。
+ */
+function resolveContainedPath(baseDir, relPath, { mustExist = false } = {}) {
+  if (!baseDir || typeof baseDir !== "string" || isUncPath(baseDir)) return null;
+  if (!isSafeRelPath(relPath)) return null;
+  const root = path.resolve(baseDir);
+  if (isUncPath(root)) return null;
+  const absolute = path.resolve(root, relPath);
+  if (isUncPath(absolute) || !isWithinRoot(root, absolute)) return null;
+
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return mustExist ? null : absolute;
+  }
+  if (isUncPath(realRoot)) return null;
+
+  let lstat = null;
+  try {
+    lstat = fs.lstatSync(absolute);
+  } catch (error) {
+    if (error?.code !== "ENOENT") return null;
+  }
+
+  if (lstat) {
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(absolute);
+    } catch {
+      // 悬空符号链接可能指向工作区外目标，直接拒绝
+      return null;
+    }
+    if (isUncPath(realTarget) || !isWithinRoot(realRoot, realTarget)) return null;
+    return absolute;
+  }
+
+  if (mustExist) return null;
+
+  // 目标尚不存在时，校验最近存在的祖先目录仍被限制在 realRoot 内
+  let ancestor = path.dirname(absolute);
+  while (ancestor && isWithinRoot(root, ancestor)) {
+    try {
+      const realAncestor = fs.realpathSync(ancestor);
+      if (isUncPath(realAncestor) || !isWithinRoot(realRoot, realAncestor)) return null;
+      return absolute;
+    } catch (error) {
+      if (error?.code !== "ENOENT") return null;
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) break;
+      ancestor = parent;
+    }
+  }
+  return null;
+}
+
 /**
  * Resolve an artifact path for reading: it must be inside the workspace and
  * must appear in the manifest. Returns the absolute path or null.
  */
 export function resolveArtifactFile({ rootDir, taskId, workspace, relPath }) {
+  if (!isSafeRelPath(relPath)) return null;
   const manifest = readManifest(rootDir, taskId);
   if (!manifest) return null;
-  const listed = [...manifest.added, ...manifest.modified, ...manifest.deleted].some((entry) => entry.path === relPath);
+  const listed = [...(manifest.added ?? []), ...(manifest.modified ?? []), ...(manifest.deleted ?? [])]
+    .some((entry) => entry.path === relPath);
   if (!listed) return null;
   // The manifest records the workspace the worker actually used at capture
   // time; a caller's guess (derived from config today) may have drifted, so
   // the recorded path wins. Falling back to the caller keeps old manifests
   // readable.
-  const root = path.resolve(manifest.workspace ?? workspace);
-  const absolute = path.resolve(root, relPath);
-  // Defense in depth: never serve something outside the workspace.
-  if (absolute !== root && !absolute.startsWith(`${root}${path.sep}`)) return null;
-  return absolute;
+  const baseDir = manifest.workspace ?? workspace;
+  return resolveContainedPath(baseDir, relPath);
 }
 
 /** Longest-common-subsequence line diff, bounded and dependency-free. */
@@ -259,10 +346,10 @@ export function artifactDiff({ rootDir, taskId, workspace, relPath }) {
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error) };
   }
-  const baselinePath = path.join(readBaselineDir(rootDir, taskId), relPath);
+  const baselinePath = resolveContainedPath(readBaselineDir(rootDir, taskId), relPath);
   let beforeText = "";
   let mode = "added";
-  if (fs.existsSync(baselinePath)) {
+  if (baselinePath && fs.existsSync(baselinePath)) {
     try {
       beforeText = fs.readFileSync(baselinePath, "utf8");
       mode = "modified";
@@ -306,7 +393,7 @@ export function toUnifiedPatch({ relPath, beforeText, afterText, context = 3, gi
     if (afterText !== null) fs.writeFileSync(afterFile, afterText, "utf8");
     const beforeArg = beforeText === null ? "/dev/null" : path.join("before", name);
     const afterArg = afterText === null ? "/dev/null" : path.join("after", name);
-    const probe = spawnSync(gitCommand, ["diff", "--no-index", "--no-color", `--unified=${context}`, beforeArg, afterArg], {
+    const probe = spawnSync(gitCommand, ["-c", "core.autocrlf=false", "diff", "--no-index", "--no-color", `--unified=${context}`, beforeArg, afterArg], {
       cwd: dir,
       encoding: "utf8",
       windowsHide: true
@@ -378,7 +465,8 @@ export function buildTaskPatch({ rootDir, taskId, workspace }) {
       skipped.push({ path: entry.path, reason: "not captured as text (binary or oversized)" });
       continue;
     }
-    const after = read(path.join(root, entry.path));
+    const target = resolveContainedPath(root, entry.path, { mustExist: true });
+    const after = target ? read(target) : null;
     if (after === null) {
       skipped.push({ path: entry.path, reason: "no longer readable" });
       continue;
@@ -391,8 +479,10 @@ export function buildTaskPatch({ rootDir, taskId, workspace }) {
       skipped.push({ path: entry.path, reason: "not captured as text (binary or oversized)" });
       continue;
     }
-    const before = read(path.join(baseline, entry.path));
-    const after = read(path.join(root, entry.path));
+    const beforeTarget = resolveContainedPath(baseline, entry.path, { mustExist: true });
+    const afterTarget = resolveContainedPath(root, entry.path, { mustExist: true });
+    const before = beforeTarget ? read(beforeTarget) : null;
+    const after = afterTarget ? read(afterTarget) : null;
     if (before === null || after === null) {
       skipped.push({ path: entry.path, reason: "baseline or current content is missing" });
       continue;
@@ -401,7 +491,8 @@ export function buildTaskPatch({ rootDir, taskId, workspace }) {
     if (patch) parts.push(patch);
   }
   for (const entry of manifest.deleted ?? []) {
-    const before = read(path.join(baseline, entry.path));
+    const beforeTarget = resolveContainedPath(baseline, entry.path, { mustExist: true });
+    const before = beforeTarget ? read(beforeTarget) : null;
     if (before === null) {
       skipped.push({ path: entry.path, reason: "deleted file was not captured as text" });
       continue;
@@ -465,10 +556,10 @@ export function revertTask({ rootDir, taskId, workspace, tasks = [], force = fal
   const skipped = [];
 
   for (const entry of manifest.modified ?? []) {
-    const from = path.join(baseline, entry.path);
-    const to = path.join(root, entry.path);
-    if (!fs.existsSync(from)) {
-      skipped.push({ path: entry.path, reason: "baseline copy not available" });
+    const from = resolveContainedPath(baseline, entry.path, { mustExist: true });
+    const to = resolveContainedPath(root, entry.path);
+    if (!from || !to) {
+      skipped.push({ path: entry.path, reason: "baseline copy not available or unsafe path" });
       continue;
     }
     try {
@@ -480,17 +571,22 @@ export function revertTask({ rootDir, taskId, workspace, tasks = [], force = fal
     }
   }
   for (const entry of manifest.added ?? []) {
+    const to = resolveContainedPath(root, entry.path);
+    if (!to) {
+      skipped.push({ path: entry.path, reason: "unsafe path" });
+      continue;
+    }
     try {
-      fs.rmSync(path.join(root, entry.path), { force: true });
+      fs.rmSync(to, { force: true });
       removed.push(entry.path);
     } catch (error) {
       skipped.push({ path: entry.path, reason: String(error?.message ?? error) });
     }
   }
   for (const entry of manifest.deleted ?? []) {
-    const from = path.join(baseline, entry.path);
-    const to = path.join(root, entry.path);
-    if (!fs.existsSync(from)) {
+    const from = resolveContainedPath(baseline, entry.path, { mustExist: true });
+    const to = resolveContainedPath(root, entry.path);
+    if (!from || !to) {
       skipped.push({ path: entry.path, reason: "deleted file was not captured as text" });
       continue;
     }

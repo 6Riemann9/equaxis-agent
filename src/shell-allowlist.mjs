@@ -34,24 +34,77 @@ function isReadOnlyGit(command) {
   return false;
 }
 
-/** `find` is read-only unless it uses -delete, -exec, -execdir, -ok, -okdir, -fprint*, or output redirects. */
+/** `find` is read-only unless it uses -delete, -exec, -execdir, -ok, -okdir, -fprint*, -fls, or output redirects. */
 function isReadOnlyFind(command) {
   const args = String(command ?? "").trim();
-  return !/-delete\b|-exec\b|-execdir\b|-ok\b|-okdir\b|-fprint\b/.test(args);
+  return !/-delete\b|-exec\b|-execdir\b|-ok\b|-okdir\b|-fprint(?:0|f)?\b|-fls\b/i.test(args);
 }
 
 /** `sort` is read-only unless -o/--output is present (which writes to a file). */
 function isReadOnlySort(command) {
   const args = String(command ?? "").trim();
-  return !/(?:^|\s)-(?:o\b|-output\b)/.test(args);
+  return !/(?:^|\s)(?:-o|--output(?:=|\s|$))/i.test(args);
+}
+
+/**
+ * Strip single/double quoted string literals to inspect unquoted shell
+ * operators while preserving raw detection of command substitutions.
+ * Returns null if quotes are unbalanced (caller must treat as unsafe).
+ */
+function stripQuotedLiterals(command) {
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += " ";
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      out += command[i + 1];
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return quote ? null : out;
 }
 
 /**
  * Detect shell metacharacters that imply execution of arbitrary sub-commands
  * or output redirection, making the command unsafe to classify as read-only.
- * Covers: &&, ||, ;, |, newline, backtick, $(), <(), >, >>
+ * Covers: &, &&, ||, ;, |, newlines/CR, backtick, $(), <(), >(), >, >>, &>
+ * while permitting harmless `2>/dev/null` and fd duplication like `2>&1`.
  */
-const CHAIN_OR_REDIRECT_RE = /&&|\|\||[;|]|\n|`|\$\(|<\(|[^0-9&]>>(?!&)|[^0-9&]>(?!&)/;
+const RAW_SUBSTITUTION_RE = /[\r\n\0]|`|\$\(|<\(|>\(/;
+const UNQUOTED_CHAIN_RE = /&&|\|\||[;|]|(?<![<>])&|&>|>&(?![0-9-])/;
+
+function hasUnsafeOutputRedirect(unquoted) {
+  // Remove harmless `2>/dev/null` and fd duplications (`2>&1`, `1>&2`, `>&1`)
+  // before checking whether any file output redirection remains.
+  const sanitized = unquoted
+    .replace(/(?:^|\s)2>\/dev\/null(?=$|\s)/gi, " ")
+    .replace(/(?:^|\s)[0-2]?[<>]&(?:[0-9]+|-)(?=$|\s)/g, " ");
+  return /(?:^|[^<])>>?/.test(sanitized);
+}
+
+function hasUnsafeShellSyntax(command) {
+  const text = String(command ?? "");
+  if (RAW_SUBSTITUTION_RE.test(text)) return true;
+  const unquoted = stripQuotedLiterals(text);
+  if (unquoted === null) return true;
+  if (UNQUOTED_CHAIN_RE.test(unquoted)) return true;
+  return hasUnsafeOutputRedirect(unquoted);
+}
 
 /**
  * Extract the leading executable token, normalized to a bare command name.
@@ -74,7 +127,7 @@ export function isAllowlistedCommand(command, extraCommands = []) {
   // Chained commands, redirects, and shell metacharacters are not auto-allowlisted:
   // a safe prefix could hide an unsafe suffix or write to a file. They default to
   // MEDIUM and are audited.
-  if (CHAIN_OR_REDIRECT_RE.test(String(command ?? ""))) return false;
+  if (hasUnsafeShellSyntax(command)) return false;
   const token = leadingCommandToken(command);
   if (!token) return false;
   if (READ_COMMANDS.has(token)) return true;
@@ -86,6 +139,7 @@ export function isAllowlistedCommand(command, extraCommands = []) {
   if (token === "env" && String(command ?? "").trim().split(/\s+/).length <= 1) return true;
   if (Array.isArray(extraCommands) && extraCommands.some((name) => String(name).toLowerCase() === token)) return true;
   if (token === "git") {
+    if (/--output(?:=|\s|$)/i.test(String(command ?? ""))) return false;
     const parts = String(command ?? "").trim().split(/\s+/);
     const sub = (parts[1] ?? "").replace(/^["']|["']$/g, "").toLowerCase();
     // bare `git` prints help; only read-only subcommands are safe (`git stash` alone

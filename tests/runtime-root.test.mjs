@@ -59,5 +59,10 @@ test("project layer overrides bundled and global layers", () => {
 
 test("ownPackageRoot resolves the package containing the runtime modules", () => {
   const pkgRoot = ownPackageRoot(import.meta.url);
-  assert.equal(path.basename(pkgRoot), "src"); // tests run from the package dir named src in dev
+  const pkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
+  assert.equal(pkg.name, "equaxis-agent");
+  assert.equal(fs.existsSync(path.join(pkgRoot, "src")), true);
+  assert.equal(fs.existsSync(path.join(pkgRoot, ".pi", "extensions")), true);
+  assert.equal(fs.existsSync(path.join(pkgRoot, "scripts")), true);
+  assert.equal(hasRuntimeMarkers(pkgRoot), true);
 });

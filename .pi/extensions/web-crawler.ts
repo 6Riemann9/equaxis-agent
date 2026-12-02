@@ -1,6 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { crawlWeb, formatCrawlResult } from "../../src/web-crawler.mjs";
+import { createLazyService } from "../../src/lazy-lifecycle.mjs";
+
+interface WebCrawlerExtensionOptions {
+  loadCrawler?: () => Promise<typeof import("../../src/web-crawler.mjs")>;
+}
 
 const WEB_CRAWL_PARAMS = Type.Object({
   url: Type.String({ description: "HTTP or HTTPS URL to fetch" }),
@@ -12,7 +16,14 @@ const WEB_CRAWL_PARAMS = Type.Object({
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 10000, description: "Per-page timeout in milliseconds" }))
 });
 
-export default function webCrawlerExtension(pi: ExtensionAPI): void {
+export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawlerExtensionOptions = {}): void {
+  // 注册阶段仅声明惰性服务（状态保持 idle），首次执行 web_crawl 或 /web-fetch 时才动态加载爬虫模块
+  const crawlerService = createLazyService({
+    name: "web-crawler",
+    owner: pi,
+    load: options.loadCrawler ?? (() => import("../../src/web-crawler.mjs"))
+  });
+
   pi.registerTool({
     name: "web_crawl",
     label: "Web Crawl",
@@ -25,6 +36,14 @@ export default function webCrawlerExtension(pi: ExtensionAPI): void {
     parameters: WEB_CRAWL_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate) {
       onUpdate?.({ content: [{ type: "text", text: `Fetching ${params.url}` }], details: undefined });
+      const init = await crawlerService.tryEnsure();
+      if (!init.ok) {
+        return {
+          content: [{ type: "text", text: `Web crawler unavailable (${init.status}): ${init.reason}` }],
+          details: { ok: false, degraded: true, service: crawlerService.name, status: init.status, reason: init.reason }
+        };
+      }
+      const { crawlWeb, formatCrawlResult } = init.value;
       const result = await crawlWeb(params, { signal });
       return {
         content: [{ type: "text", text: formatCrawlResult(result, { includeLinks: params.includeLinks }) }],
@@ -41,7 +60,13 @@ export default function webCrawlerExtension(pi: ExtensionAPI): void {
         ctx.ui.notify("Usage: /web-fetch <url>", "warning");
         return;
       }
+      const init = await crawlerService.tryEnsure();
+      if (!init.ok) {
+        ctx.ui.notify(`Web crawler unavailable (${init.status}): ${init.reason}`, "warning");
+        return;
+      }
       try {
+        const { crawlWeb, formatCrawlResult } = init.value;
         const result = await crawlWeb({
           url,
           maxPages: 1,
@@ -55,5 +80,9 @@ export default function webCrawlerExtension(pi: ExtensionAPI): void {
         ctx.ui.notify(`Web fetch failed: ${String(error)}`, "error");
       }
     }
+  });
+
+  pi.on("session_shutdown", async () => {
+    await crawlerService.dispose();
   });
 }

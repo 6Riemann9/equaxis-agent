@@ -82,12 +82,13 @@ test("m19 patch: the output is a patch git can actually apply", () => {
   write(repo, "change.md", "one\ntwo\nthree\n");
   write(repo, "gone.md", "was here\n");
   execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repo });
   execFileSync("git", ["add", "-A"], { cwd: repo });
   execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"], { cwd: repo });
 
   fs.writeFileSync(path.join(repo, "task.patch"), patch, "utf8");
-  execFileSync("git", ["apply", "--check", "task.patch"], { cwd: repo });
-  execFileSync("git", ["apply", "task.patch"], { cwd: repo });
+  execFileSync("git", ["-c", "core.autocrlf=false", "apply", "--check", "task.patch"], { cwd: repo });
+  execFileSync("git", ["-c", "core.autocrlf=false", "apply", "task.patch"], { cwd: repo });
 
   assert.equal(readOrNull(repo, "change.md"), readOrNull(ws, "change.md"), "modified file matches");
   assert.equal(readOrNull(repo, "new.md"), readOrNull(ws, "new.md"), "added file matches");
@@ -104,8 +105,9 @@ test("m19 patch: multi-hunk changes stay apply-able", () => {
   const repo = tmpRoot();
   write(repo, "big.txt", before);
   execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "p.patch"), patch, "utf8");
-  execFileSync("git", ["apply", "p.patch"], { cwd: repo });
+  execFileSync("git", ["-c", "core.autocrlf=false", "apply", "p.patch"], { cwd: repo });
   assert.equal(fs.readFileSync(path.join(repo, "big.txt"), "utf8"), after);
 });
 
@@ -248,8 +250,9 @@ test("m19 http: the patch route serves a git-apply-able diff and the revert rout
     const repo = tmpRoot();
     write(repo, "made.md", "version one\n");
     execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repo });
     fs.writeFileSync(path.join(repo, "p.patch"), patch, "utf8");
-    execFileSync("git", ["apply", "p.patch"], { cwd: repo });
+    execFileSync("git", ["-c", "core.autocrlf=false", "apply", "p.patch"], { cwd: repo });
     assert.equal(readOrNull(repo, "made.md"), "version two\n");
 
     // Auth is required on both routes.

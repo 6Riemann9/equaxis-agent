@@ -446,6 +446,15 @@ export async function GET(
     }
 
     const existingAuthorizationPath = stat ? filePath : path.dirname(filePath);
+    if (!stat && type === "watch") {
+      try {
+        if (fs.lstatSync(filePath).isSymbolicLink()) {
+          return NextResponse.json({ error: "Access denied" }, { status: 403 });
+        }
+      } catch {
+        // File truly does not exist yet; fall through to parent directory check.
+      }
+    }
     if (
       !allowedBySessionReference
       && !isExistingFilePathAllowed(existingAuthorizationPath, allowedRoots)

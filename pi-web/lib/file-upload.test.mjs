@@ -16,6 +16,10 @@ test("validates upload names without accepting paths or duplicates", async () =>
   assert.match(validateUploadFileNames(["folder\\secret.txt"]), /must not contain a path/);
   assert.match(validateUploadFileNames(["same.txt", "same.txt"]), /Duplicate/);
   assert.match(validateUploadFileNames([]), /No files/);
+  assert.match(validateUploadFileNames(["secret.txt."]), /Invalid file name/);
+  assert.match(validateUploadFileNames(["secret.txt "]), /Invalid file name/);
+  assert.match(validateUploadFileNames(["secret.txt:stream"]), /Invalid file name/);
+  assert.match(validateUploadFileNames(["secret\0.txt"]), /Invalid file name/);
 });
 
 test("finds conflicts and prevents replacing directories", async (t) => {

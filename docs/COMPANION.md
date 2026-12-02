@@ -23,12 +23,16 @@ you ──task/message/routine──▶ CompanionStore (.pi/companion/)
 ## CLI (`npm run companion`)
 
 ```bash
-companion create researcher --persona "a meticulous researcher" --model sonnet
+companion create researcher --persona "a meticulous researcher" --model sonnet [--budget 5]
 companion list
 companion task researcher "survey how config is loaded"    # queue a task
 companion message researcher "prioritize the config issue" # inbox message
 companion routine add researcher --every 30m "check for regressions"
 companion status [--all] | feed [n] | logs <task-id> [--lines 100]
+companion patch <task-id> [--out f]   # unified diff for the task
+companion revert <task-id> [--force]  # undo task workspace changes
+companion topology                    # delegation, hire and spend graph
+companion budget [team <usd|off> | <name> <usd|off>]
 companion reset <name>                # forget the teammate's conversation
 companion worker [--once] [--poll 2000] [--concurrency 2] [--context per-teammate|per-task]
                 [--sandbox auto|directory|bwrap|container|off]
@@ -46,12 +50,17 @@ tools — `companion_create_teammate`, `companion_list_teammates`,
 `companion_submit_task`, `companion_send_message`, `companion_task_status`,
 `companion_logs`, `companion_artifacts`, `companion_routines`,
 `companion_credentials`, `companion_approvals`, `companion_backends`,
-`companion_template` — plus a `/companion` command:
+`companion_template`, `companion_patch`, `companion_revert`,
+`companion_topology` — plus a `/companion` command:
 
 ```
 /companion list | show <name> | status | feed [n]
 /companion logs <task> [lines]        # stream log, works while running
 /companion files <task> [path]        # what changed, or a file's diff
+/companion patch <task>               # unified diff for the task
+/companion revert <task> [--force]    # undo task workspace changes
+/companion topology                   # delegation, hire and spend graph
+/companion budget [team <usd|off> | <name> <usd|off>]
 /companion routines [add <name> <30m> <instr> | remove <id>]
 /companion creds [issue <name> [ttl] | rotate <id> [ttl] | revoke <id>]
 /companion approvals [approve|deny <id>]
@@ -208,28 +217,36 @@ curl -H "authorization: Bearer $CRED" "http://127.0.0.1:7890/feed?n=20"
 Routes: `GET /` serves the mobile dashboard (below); `POST /task/<name>`
 enqueues (`runSource: webhook`, `dashboard` for same-origin requests, or
 `credential:<name>` for a scoped credential); `POST /cancel/<taskId>` cancels
-a pending task (409 otherwise); `POST /routine` creates a schedule and
+a pending or running task; `POST /routine` creates a schedule and
 `POST /routine/<id>/remove` deletes one; `GET /status` returns queue counts,
-`teammateDetails` (with `pendingTasks`, `spend`) and `routineDetails` (with a
-computed `nextRunAt`); `GET /thread/<teammate>?n=` returns recent turns with
-their results and usage; `GET /approvals` lists parked high-risk requests and
+`teammateDetails` (with `pendingTasks`, `spend`, `budgetUsd`, `budgetExceeded`)
+and `routineDetails` (with a computed `nextRunAt`); `GET /thread/<teammate>?n=`
+returns recent turns with their results and usage; `GET /topology` returns the
+delegation/hire/message graph and budget rollup; `GET /budget` and
+`POST /budget` inspect or configure team/teammate USD caps (admin only);
+`GET /events` streams global SSE updates (`: ping` heartbeats, bounded active
+connections, closed on shutdown); `GET /progress/<taskId>/stream` streams live
+per-task progress via SSE (with `GET /progress/<taskId>` retained for polling
+fallback); `GET /approvals` lists parked high-risk requests and
 `POST /approval/<requestId>` decides one; `GET /artifacts/<taskId>` returns the
 workspace change manifest and `GET /artifact/<taskId>/{diff,raw}?path=` serves
-one file; `GET /log/<taskId>?lines=` tails a task's stream
-log; `GET /feed?n=` returns recent feed entries (1–200);
+one file; `GET /patch/<taskId>` serves a `git diff --no-index` patch and
+`POST /revert/<taskId>` undoes a task cleanly; `GET /log/<taskId>?lines=` tails
+a task's stream log; `GET /feed?n=` returns recent feed entries (1–200);
 `GET /healthz` is the only unauthenticated route.
 
-Discipline (mirrors the automation server): loopback by default; bearer
-credential on every data route; a request carrying an `Origin` header is
-accepted only when it is same-origin (the dashboard itself) — any foreign
-web page is refused before auth; Host headers outside the allowlist
-(loopback + explicitly declared hosts) are refused the same way (DNS
-rebinding); bodies capped at 32 KB and must be JSON.
+Discipline (mirrors the automation server): loopback by default; constant-time
+SHA-256 comparison (`crypto.timingSafeEqual`) for the admin bearer credential;
+per-teammate scoped credentials on `POST /task/<own-name>`; requests carrying an
+`Origin` header are accepted only when same-origin — foreign web pages are
+refused before auth (CSRF); `Host` headers outside the allowlist are refused
+(DNS rebinding); bodies capped at 32 KB and must be JSON.
 
 ## Web app (`companion serve`)
 
-`companion serve` serves a chat application on the same port — zero build
-step, three strings in `src/companion-pwa.mjs`, no asset directory:
+`companion serve` serves a zero-build chat application on the same port — split
+into clean ES modules under `src/companion-pwa/` (`styles.mjs`, `html.mjs`,
+`client.mjs`, `sw.mjs`) and re-exported by `src/companion-pwa.mjs`:
 
 ```bash
 npm run companion -- serve --port 7890                     # http://localhost:7890/
@@ -238,19 +255,21 @@ npm run companion -- serve --port 7890 --listen 0.0.0.0   # reachable from a pho
 
 Layout:
 
-- **sidebar** — every teammate with a live status dot, spend and the current
-  or last activity; footer buttons for approvals (with a pending badge),
-  routines and connection settings;
+- **sidebar** — every teammate with a live status dot, spend/budget bar and the
+  current or last activity; footer buttons for topology, approvals (with a
+  pending badge), routines and connection settings;
 - **chat pane** — the selected teammate's conversation as bubbles. A running
-  task shows what it is doing *while it runs*: `GET /progress/<taskId>` is
-  derived from the teammate's own stream log, so the bubble shows the live
-  text, the reasoning summary and the tool calls it is making, refreshed every
-  1.2 s. Pending turns get a cancel button, running ones a stop button;
+  task streams live updates via `fetch` + `ReadableStream` SSE
+  (`GET /progress/<taskId>/stream`, carrying the `Authorization: Bearer` header
+  rather than URL query strings, automatically falling back to 1.2 s polling
+  when SSE is unavailable). Pending turns get a cancel button, running ones a
+  stop button;
 - **files** — a turn that changed files shows a chip; opening it lists each
-  path with a per-file diff and a download link;
-- **panels** — approvals (approve/deny), routines (create/remove), connection
-  (the bearer token, kept in localStorage after being pasted once) and the raw
-  task log.
+  path with a per-file diff, a download link, a `patch` link and `revert task`;
+- **panels** — collaboration topology (zero-dependency SVG graph of hires,
+  delegations, messages and budget usage), approvals (approve/deny), routines
+  (create/remove), connection (the bearer token, kept in localStorage after
+  being pasted once) and the raw task log.
 
 On a phone the sidebar is the entry view and opening a teammate takes over
 the screen with a back button. The service worker caches only the shell —
@@ -420,11 +439,23 @@ buttons; the section is hidden when there is nothing to decide.
 
 ## Notifications
 
-Every task completion/failure appends to `.pi/companion/feed.jsonl` (always),
-then tries, in order, whichever is configured: Telegram
-(`COMPANION_TELEGRAM_TOKEN` + `COMPANION_TELEGRAM_CHAT_ID`), ntfy
-(`COMPANION_NTFY_URL`), desktop (`notify-send`). A channel failure never
-fails a task.
+Every task completion, failure, hire or budget-exceeded event appends to
+`.pi/companion/feed.jsonl` (always), then tries, in order, whichever is
+configured: Telegram (`COMPANION_TELEGRAM_TOKEN` + `COMPANION_TELEGRAM_CHAT_ID`),
+ntfy (`COMPANION_NTFY_URL`), generic JSON webhook (`COMPANION_WEBHOOK_URL`), and
+desktop notification (Linux `notify-send`, macOS `osascript`, Windows PowerShell
+Toast/Balloon with escaped payload). A channel failure never fails a task.
+
+## Budget breaker & Equaxis context bridge
+
+- **Budget caps**: configure per-teammate `budgetUsd` or a `teamBudgetUsd` cap
+  (`companion budget`, `/companion budget`, `POST /budget`). Before spawning a
+  subprocess, the worker checks accumulated spend and fails closed (`budget exceeded`)
+  if the limit is reached, emitting a `budget_exceeded` feed event and notification.
+- **Equaxis context bridge**: `runCompanionWorker` accepts an optional bounded
+  (<= 2000 chars) `contextEnricher` (with fail-open integration to `memory-core.mjs`
+  and `code-index.mjs`) so teammates receive relevant memory/symbol context
+  without ever blocking or crashing task execution if unavailable.
 
 ## Crash safety
 

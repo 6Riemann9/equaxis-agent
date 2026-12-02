@@ -45,7 +45,7 @@ function dispatch(request) {
         // Wait for in-flight actions (e.g. first embedding load) to settle
         // before exiting, so a piped batch receives every response.
         const timer = setInterval(() => {
-          if (pending <= 1) {
+          if (pending <= 0) {
             clearInterval(timer);
             process.exit(0);
           }

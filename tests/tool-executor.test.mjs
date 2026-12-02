@@ -71,3 +71,22 @@ test("does not treat transport success as usable business output", async () => {
   assert.equal(result.status, "failed");
   assert.match(result.failed[0].error, /RESULT_INCOMPLETE/);
 });
+
+test("executes tasks through unified ToolOutcome contract and enforces declarative resultContract", async () => {
+  const okPlan = await executeToolPlan(
+    [{ id: "read-1", toolName: "read", args: { path: "a.txt" } }],
+    async () => "file-body"
+  );
+  assert.equal(okPlan.status, "completed");
+  assert.equal(okPlan.completed[0].result, "file-body");
+  assert.equal(okPlan.completed[0].outcome.ok, true);
+  assert.equal(okPlan.completed[0].outcome.toolName, "read");
+
+  const contractPlan = await executeToolPlan(
+    [{ id: "search-1", toolName: "search", resultContract: { required: ["data.items"] } }],
+    async () => ({ ok: true, data: {} })
+  );
+  assert.equal(contractPlan.status, "failed");
+  assert.equal(contractPlan.failed[0].outcome.ok, false);
+  assert.match(contractPlan.failed[0].error, /RESULT_INCOMPLETE/);
+});

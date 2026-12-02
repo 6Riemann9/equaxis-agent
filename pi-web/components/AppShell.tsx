@@ -281,11 +281,17 @@ export function AppShell() {
     setActiveTopPanel("session");
   }, [isMobile]);
 
-  // Alt+M opens the Equaxis Memory dashboard from anywhere (not while typing).
+  // Ctrl/Cmd+Shift+M toggles the Equaxis Memory Atlas globally; Alt+M opens it outside inputs.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.repeat) return;
       if (event.key !== "m" && event.key !== "M") return;
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        setMemoryDashboardOpen((open) => !open);
+        return;
+      }
+      if (!event.altKey || event.ctrlKey || event.metaKey) return;
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
       event.preventDefault();
@@ -955,8 +961,9 @@ export function AppShell() {
           },
           {
             label: translate("common.memory"),
+            title: activeCwd ? translate("memory.shortcutHint") : translate("memory.openProjectFirst"),
             onClick: () => setMemoryDashboardOpen(true),
-            disabled: !activeCwd,
+            disabled: false,
             icon: (
               MEMORY_SIDEBAR_ICON
             ),
@@ -986,12 +993,12 @@ export function AppShell() {
               </svg>
             ),
           },
-        ] as { label: string; onClick: () => void; disabled: boolean; icon: React.ReactNode }[]).map(({ label, onClick, disabled, icon }) => (
+        ] as { label: string; title?: string; onClick: () => void; disabled: boolean; icon: React.ReactNode }[]).map(({ label, title, onClick, disabled, icon }) => (
           <button
             key={label}
             onClick={onClick}
             disabled={disabled}
-            title={label}
+            title={title ?? label}
             style={{
               flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
               height: 32, padding: 0, background: "none", border: "none",
@@ -1814,7 +1821,7 @@ export function AppShell() {
             <>
               {renderThemeButton(false)}
               {renderLanguageButton(false)}
-              <button type="button" onClick={() => setMemoryDashboardOpen(true)} disabled={!activeCwd} title={activeCwd ? translate("memory.shortcutHint") : translate("memory.openProjectFirst")} aria-label={translate("memory.shortcutHint")} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: TOP_BAR_ICON_BUTTON_SIZE, height: TOP_BAR_ICON_BUTTON_SIZE, padding: 0, background: memoryDashboardOpen ? "var(--bg-selected)" : "none", border: "none", borderRight: "1px solid var(--border)", color: activeCwd ? "var(--text-muted)" : "var(--text-dim)", cursor: activeCwd ? "pointer" : "not-allowed", flexShrink: 0 }}>
+              <button type="button" onClick={() => setMemoryDashboardOpen(true)} title={activeCwd ? translate("memory.shortcutHint") : translate("memory.openProjectFirst")} aria-label={translate("memory.shortcutHint")} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: TOP_BAR_ICON_BUTTON_SIZE, height: TOP_BAR_ICON_BUTTON_SIZE, padding: 0, background: memoryDashboardOpen ? "var(--bg-selected)" : "none", border: "none", borderRight: "1px solid var(--border)", color: activeCwd ? "var(--text-muted)" : "var(--text-dim)", cursor: "pointer", flexShrink: 0 }}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3a4 4 0 0 0-4 4v1a3 3 0 0 0-2 5.2A4 4 0 0 0 9 20h3" /><path d="M12 3a4 4 0 0 1 4 4v1a3 3 0 0 1 2 5.2A4 4 0 0 1 15 20h-3" /><path d="M12 3v17M8 9h4M12 14h5" /></svg>
               </button>
               <button type="button" onClick={() => setHarnessDashboardOpen(true)} disabled={!activeCwd} title="Equaxis Harness" aria-label="Equaxis Harness" style={{ display: "flex", alignItems: "center", justifyContent: "center", width: TOP_BAR_ICON_BUTTON_SIZE, height: TOP_BAR_ICON_BUTTON_SIZE, padding: 0, background: harnessDashboardOpen ? "var(--bg-selected)" : "none", border: "none", borderRight: "1px solid var(--border)", color: activeCwd ? "var(--text-muted)" : "var(--text-dim)", cursor: activeCwd ? "pointer" : "not-allowed", flexShrink: 0 }}>

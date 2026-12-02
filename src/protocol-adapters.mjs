@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
+import { toolDescriptor, wrapToolExecution } from "./tool-contract.mjs";
 
 function asArray(value) {
   return Array.isArray(value) ? value.map(String) : [];
@@ -68,4 +69,44 @@ export function discoverProtocolAdapters(config = {}, options = {}) {
 
 export function summarizeProtocolAdapters(discovery) {
   return [discovery.lsp, discovery.dap].map((item) => `${item.kind}=${item.status}${item.reason ? ` (${item.reason})` : ""}`).join("; ");
+}
+
+/**
+ * 为协议适配器（LSP / DAP / MCP / CLI / HTTP）生成统一 ToolDescriptor，
+ * 适配器仅负责传输与协议转换，风险元数据供 Policy 统一读取。
+ */
+export function protocolToolDescriptor(input = {}) {
+  const kind = String(input.kind ?? input.namespace ?? "protocol").toLowerCase();
+  const mode = String(input.mode ?? "memory");
+  const defaultRisk = input.risk ?? (mode === "process" ? "high" : "low");
+  const defaultSideEffect = input.sideEffect ?? (mode === "process" ? "side-effect" : "read");
+  return toolDescriptor({
+    name: String(input.name ?? `${kind}_probe`),
+    namespace: input.namespace ?? `protocol:${kind}`,
+    inputSchema: input.inputSchema ?? null,
+    risk: defaultRisk,
+    sideEffect: defaultSideEffect,
+    resultContract: input.resultContract ?? null
+  });
+}
+
+/**
+ * 将协议适配器调用接入统一工具执行契约管线（P4）：
+ *   descriptor -> invocation 校验 -> 协议传输转换 -> resultContract（可选）-> ToolOutcome
+ */
+export function createProtocolAdapterExecutor({
+  descriptor,
+  transport,
+  mapRequest = (args) => args,
+  mapResponse = (response) => response
+} = {}) {
+  if (typeof transport !== "function") {
+    throw new TypeError("createProtocolAdapterExecutor requires a transport function");
+  }
+  const normalizedDescriptor = protocolToolDescriptor(descriptor);
+  return wrapToolExecution(normalizedDescriptor, async (invocation, context) => {
+    const requestPayload = await mapRequest(invocation.arguments, { invocation, descriptor: context.descriptor });
+    const rawResponse = await transport(requestPayload, context);
+    return mapResponse(rawResponse, { invocation, descriptor: context.descriptor });
+  });
 }

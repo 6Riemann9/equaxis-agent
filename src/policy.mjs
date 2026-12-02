@@ -36,11 +36,12 @@ const HIGH_RISK_BASH = [
   { pattern: /\b(git\s+reset\s+--hard|git\s+clean\s+(?:-[a-z]*f|--force)|git\s+(?:checkout\s+--\s+\S+|restore\s+\S+))/i, reason: "destructive git operation" },
   { pattern: /\b(format|mkfs|diskpart)\b/i, reason: "disk modification" },
   { pattern: /\b(shutdown|reboot|Stop-Computer|Restart-Computer)\b/i, reason: "system shutdown" },
-  { pattern: /\b(sudo|runas)\b/i, reason: "privilege escalation" },
+  { pattern: /\b(sudo|runas)\b|\bStart-Process\b[\s\S]*-Verb\s+["']?RunAs\b/i, reason: "privilege escalation" },
   { pattern: /\b(chmod|chown)\b.*\b777\b/i, reason: "unsafe permissions" },
-  { pattern: /\b(curl|wget|Invoke-WebRequest)\b.*\|\s*(sh|bash|pwsh|powershell)/i, reason: "remote script execution" },
-  { pattern: /\b(?:powershell|pwsh)\b[^\r\n]*(?:-e(?:nc(?:odedcommand)?)?)\b/i, reason: "encoded shell command" },
-  { pattern: /\b(?:bash|sh|pwsh|powershell)\b[^\r\n]*(?:<\(|\$\()[^\r\n]*\b(?:curl|wget|Invoke-WebRequest)\b/i, reason: "remote script execution" }
+  { pattern: /\b(?:curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b[\s\S]*\|\s*(?:sh|bash|zsh|pwsh(?:\.exe)?|powershell(?:\.exe)?|iex|Invoke-Expression)\b/i, reason: "remote script execution" },
+  { pattern: /\b(?:powershell|pwsh)(?:\.exe)?\b[\s\S]*?(?:^|[\s"'`])[-/](?:e|en|enc|enco|encod|encode|encoded(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)(?=$|[\s"'`=:])/i, reason: "encoded shell command" },
+  { pattern: /\b(?:bash|sh|zsh|pwsh(?:\.exe)?|powershell(?:\.exe)?)\b[\s\S]*(?:<\(|\$\()[\s\S]*\b(?:curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b/i, reason: "remote script execution" },
+  { pattern: /\bInvoke-Expression\b|(?:^|[;|&(`{\n\r]\s*|\b(?:powershell|pwsh)(?:\.exe)?\b[\s\S]*?(?:^|[\s"'`;&|(]))iex(?=$|[\s;|&)`}"'\n\r(])/i, reason: "dynamic shell evaluation" }
 ];
 
 const MEDIUM_RISK_BASH = [
@@ -66,13 +67,41 @@ export function normalizeForPolicy(value) {
   return String(value ?? "").replaceAll("\\", "/").toLowerCase();
 }
 
+function canonicalizeSegmentsForPolicy(value) {
+  const normalized = normalizeForPolicy(value).replace(/\/+/g, "/");
+  const stack = [];
+  for (const rawPart of normalized.split("/")) {
+    if (!rawPart) continue;
+    // Strip Windows drive prefixes (`C:.env`), NTFS alternate data streams (`file::$DATA`),
+    // and trailing spaces/dots on non-dot segments before collapsing `.` and `..`.
+    const trimmed = rawPart.replace(/^[a-z]:/, "").replace(/:.*$/, "").replace(/ +$/, "");
+    if (!trimmed || trimmed === ".") continue;
+    if (trimmed === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") stack.pop();
+      else stack.push("..");
+      continue;
+    }
+    const part = trimmed.replace(/\.+$/, "");
+    if (part) stack.push(part);
+  }
+  return stack;
+}
+
 export function matchesProtectedPath(targetPath, patterns) {
-  const normalized = normalizeForPolicy(targetPath).replace(/^\.\//, "");
-  const parts = normalized.split("/").filter(Boolean);
+  if (!targetPath || !Array.isArray(patterns)) return null;
+  if (String(targetPath).includes("\0")) return patterns[0] ?? "null-byte";
+  const parts = canonicalizeSegmentsForPolicy(targetPath);
+  if (parts.length === 0) return null;
+  const normalized = parts.join("/");
   return patterns.find((rawPattern) => {
     const pattern = normalizeForPolicy(rawPattern).replace(/^\.\//, "");
-    if (pattern.startsWith("*.")) return parts.some((part) => part.endsWith(pattern.slice(1)));
-    const literal = pattern.replace(/^\/+|\/+$/g, "");
+    if (pattern.startsWith("*.")) {
+      const ext = pattern.slice(1);
+      return parts.some((part) => part !== "." && part !== ".." && part.endsWith(ext));
+    }
+    const literalParts = canonicalizeSegmentsForPolicy(pattern);
+    const literal = literalParts.join("/");
+    if (!literal) return false;
     if (literal === ".env") return parts.some((part) => part === ".env" || part.startsWith(".env."));
     if (literal.includes("/")) {
       return normalized === literal || normalized.startsWith(`${literal}/`) || normalized.includes(`/${literal}/`) || normalized.endsWith(`/${literal}`);
@@ -82,17 +111,83 @@ export function matchesProtectedPath(targetPath, patterns) {
 }
 
 /**
- * Extract file targets of output redirections (`>`, `>>`, `2>`, `&>`, ...).
- * fd-duplication (`>&1`, `2>&2`) and /dev/null are not file writes, so a
- * read-only command like `cat pkg.json 2>/dev/null` yields no write target.
- * Process substitution (`>(...)`) is not matched.
+ * Extract file targets of output redirections (`>`, `>>`, `2>`, `&>`, `*>`, ...).
+ * Ignores redirection characters inside quoted grep/literal arguments,
+ * fd-duplication (`>&1`, `2>&2`), process substitution (`>(...)`), and /dev/null.
  */
 function redirectFileTargets(command) {
+  const text = String(command ?? "");
   const targets = [];
-  const re = /(?:^|[\s|;&])(?:\d+|&)?>>?(?!\()\s*(?:"([^"]+)"|'([^']+)'|([^\s|;&>]+))/g;
-  let match;
-  while ((match = re.exec(String(command))) !== null) {
-    const target = match[1] ?? match[2] ?? match[3] ?? "";
+  let quote = null;
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+
+    // Match optional fd/stream prefix (`2>`, `&>`, `*>`) followed by `>` or `>>`,
+    // ignoring heredocs (`<<`), arrows (`->`, `=>`), comparisons (`>=`), and process substitution (`>(`).
+    let opStart = -1;
+    if ((ch === "&" || ch === "*" || (ch >= "0" && ch <= "9")) && text[i + 1] === ">") {
+      opStart = i + 1;
+    } else if (ch === ">") {
+      const prev = i > 0 ? text[i - 1] : "";
+      const next = text[i + 1] ?? "";
+      if (prev !== "<" && prev !== "-" && prev !== "=" && next !== "=") {
+        opStart = i;
+      }
+    }
+
+    if (opStart === -1) {
+      i += 1;
+      continue;
+    }
+
+    let pos = opStart + 1;
+    // 支持追加 `>>` 与 POSIX noclobber 强制覆写 `>|`
+    if (text[pos] === ">" || text[pos] === "|") pos += 1;
+    if (text[pos] === "(") {
+      i = pos + 1;
+      continue;
+    }
+    while (pos < text.length && /\s/.test(text[pos])) pos += 1;
+
+    let target = "";
+    // 处理 ANSI-C `$'...'` 或 `$"..."` 引用目标
+    if (text[pos] === "$" && (text[pos + 1] === "'" || text[pos + 1] === '"')) {
+      pos += 1;
+    }
+    const targetQuote = text[pos];
+    if (targetQuote === '"' || targetQuote === "'") {
+      pos += 1;
+      const start = pos;
+      while (pos < text.length && text[pos] !== targetQuote) pos += 1;
+      target = text.slice(start, pos);
+      if (text[pos] === targetQuote) pos += 1;
+    } else {
+      const start = pos;
+      while (pos < text.length && !/[\s|;&<>()"'`]/.test(text[pos])) pos += 1;
+      target = text.slice(start, pos);
+    }
+
+    i = pos;
     if (!target || target.startsWith("&") || /^\/dev\/null$/i.test(target)) continue;
     targets.push(target);
   }
@@ -102,31 +197,46 @@ function redirectFileTargets(command) {
 /** Commands that mutate file contents without a redirection operator. The
  * destination argument position varies (cp/mv/tee/sed -i/find -delete/dd),
  * so these keep the conservative whole-command protected-path scan. */
-const WRITE_COMMAND_RE = /\b(?:cp|mv|copy|move|tee|dd)\b|\bsed\b[^\r\n]*\s-i\b|\bfind\b[^\r\n]*-delete\b|\b(?:Set|Add)-Content\b|\bOut-File\b|\b(?:New-Item|ni)\b/i;
+const WRITE_COMMAND_RE = /\b(?:cp|mv|copy|move|xcopy|robocopy|mklink|ren|rename|del|erase|rm|rmdir|rd|touch|truncate|shred|ln|install|chmod|chown|rsync|tee|dd)\b|\bsed\b[\s\S]*?\s-i\b|\bfind\b[\s\S]*?-(?:delete|fprint(?:0|f)?|fls)\b|\bsort\b[\s\S]*?(?:\s-o|\s--output(?:=|\s|$))|\b(?:Set|Add|Clear)-Content\b|\bOut-File\b|\b(?:New|Copy|Move|Remove|Rename|Set)-Item\b|\bExport-(?:Csv|Clixml)\b|\bStart-Process\b/i;
 
-/** Interpreters invoked with inline code (node -e, python -c) can write any
- * file without a redirection or a mutating command, so they keep the
- * conservative whole-command scan. Upstream added this detection; it is
- * merged into the precise implementation rather than replacing it. */
-const INLINE_INTERPRETER_RE = /\b(?:node|python[3]?|ruby|perl)\b[^\r\n]*-[ec]\b/i;
+/** Interpreters and nested shell invocations with inline code or dynamic evaluation
+ * can write any file without a visible top-level redirection, so they keep the
+ * conservative whole-command scan. */
+const INLINE_INTERPRETER_RE = /\b(?:node|python[3]?|ruby|perl)\b[\s\S]*?(?:-[ec]\b|--eval\b)|\b(?:powershell|pwsh)(?:\.exe)?\b|\bcmd(?:\.exe)?\b[\s\S]*?\/[ckr]\b|\b(?:bash|sh|zsh|dash)\b[\s\S]*?\s-[a-zA-Z]*c\b|\bInvoke-Expression\b|(?:^|[;|&(`{\n\r]\s*)iex(?=$|[\s;|&)`}"'\n\r(])/i;
+
+/** Command substitution (`$(...)`, backticks) can execute arbitrary writes or
+ * redirections even inside double-quoted strings. */
+const COMMAND_SUBSTITUTION_RE = /\$\(|`/;
+
+/** Variable assignment combined with redirection or command chaining can smuggle a
+ * protected target across `%VAR%` / `$VAR`, so fall back to whole-command scan. */
+const VAR_INDIRECTION_RE = /(?:^|[;&|\r\n]\s*)(?:set\s+(?:\/[ap]\s+)?["']?[A-Za-z_][A-Za-z0-9_]*=|(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=|\$[A-Za-z_][A-Za-z0-9_]*\s*=)/i;
+const CHAIN_OR_WRITE_OP_RE = /[&|;\r\n]|>/;
 
 /** Return the protected pattern a shell command would WRITE to, or null.
  * Redirection targets are checked precisely (read sources mentioning a
  * protected path no longer trigger a block); mutating commands without
  * explicit targets keep the conservative whole-command scan. */
 export function protectedShellWriteTarget(command, patterns) {
-  for (const target of redirectFileTargets(command)) {
+  const text = String(command ?? "");
+  for (const target of redirectFileTargets(text)) {
     const hit = matchesProtectedPath(target, patterns);
     if (hit) return hit;
   }
-  if (WRITE_COMMAND_RE.test(command) || INLINE_INTERPRETER_RE.test(command)) {
-    const pathLike = String(command).replace(/[\s"'`=<>|;&]+/g, "/");
+  if (
+    WRITE_COMMAND_RE.test(text) ||
+    INLINE_INTERPRETER_RE.test(text) ||
+    COMMAND_SUBSTITUTION_RE.test(text) ||
+    (VAR_INDIRECTION_RE.test(text) && CHAIN_OR_WRITE_OP_RE.test(text))
+  ) {
+    const pathLike = text.replace(/[\s"'`=<>|;&(),{}]+/g, "/");
     return matchesProtectedPath(pathLike, patterns);
   }
   return null;
 }
 
 const PORTABLE_ABSOLUTE_RE = /^([A-Za-z]:[\\/]|[\\/]{2})/;
+const DRIVE_RELATIVE_RE = /^[A-Za-z]:(?![\\/])/;
 
 /** Drive-letter / UNC paths are absolute on Windows; treat them the same on
  * POSIX so workspace guards behave identically across platforms (matches the
@@ -143,6 +253,9 @@ function resolvePortable(base, target) {
 }
 
 export function isOutsideWorkspace(targetPath, cwd) {
+  if (typeof targetPath !== "string" || targetPath.includes("\0") || DRIVE_RELATIVE_RE.test(targetPath)) {
+    return true;
+  }
   const workspace = realPathWithExistingParent(path.resolve(cwd));
   const resolved = realPathWithExistingParent(resolvePortable(cwd, targetPath));
   const relative = path.relative(workspace, resolved);
@@ -150,6 +263,9 @@ export function isOutsideWorkspace(targetPath, cwd) {
 }
 
 export function isWithinConfiguredRoot(targetPath, cwd, roots = []) {
+  if (typeof targetPath !== "string" || targetPath.includes("\0") || DRIVE_RELATIVE_RE.test(targetPath)) {
+    return false;
+  }
   const resolvedTarget = realPathWithExistingParent(resolvePortable(cwd, targetPath));
   return roots.some((root) => {
     // "<workspace>" is a portable token that resolves to the current project
@@ -207,6 +323,9 @@ export function validateToolInput(toolName, input) {
     if (typeof input[field] !== "string" || input[field].trim().length === 0) {
       return { code: "MISSING_ARGUMENT", field, message: `${field} must be a non-empty string`, retryable: true };
     }
+  }
+  if (typeof input.path === "string" && input.path.includes("\0")) {
+    return { code: "INVALID_PATH", field: "path", message: "path must not contain null bytes", retryable: false };
   }
   if (toolName === "web_crawl") {
     let url;

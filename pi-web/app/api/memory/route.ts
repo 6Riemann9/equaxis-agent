@@ -44,6 +44,7 @@ function invalidateSnapshotsForRoot(root: string): void {
 }
 
 function parsePageParam(raw: string | null, fallback: number, max: number): number {
+  if (raw === null || raw.trim() === "") return fallback;
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) return fallback;
   return Math.min(Math.floor(parsed), max);
@@ -157,8 +158,11 @@ function requestBridge(
   return promise;
 }
 
-// GET /api/memory?cwd=<root>            -> visualization snapshot
-// GET /api/memory?cwd=<root>&q=<query>  -> semantic search
+// GET /api/memory?cwd=<root>                                    -> visualization snapshot
+// GET /api/memory?cwd=<root>&q=<query>                          -> semantic search
+// GET /api/memory?cwd=<root>&audit=<limit>[&auditOffset=<n>]    -> CRUD audit log
+// GET /api/memory?cwd=<root>&entity=<name>                      -> full KG entity drilldown
+// GET /api/memory?cwd=<root>&from=<a>&to=<b>[&maxHops=5][&predicate=<p>] -> full KG shortest path
 export async function GET(request: Request) {
   if (!isApiRequestAllowed(request)) {
     return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
@@ -166,9 +170,15 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const cwd = url.searchParams.get("cwd")?.trim() ?? "";
   const query = url.searchParams.get("q")?.trim() ?? "";
+  const entity = url.searchParams.get("entity")?.trim() ?? "";
+  const from = url.searchParams.get("from")?.trim() ?? "";
+  const to = url.searchParams.get("to")?.trim() ?? "";
 
   if (!cwd || !isAbsolute(cwd)) {
     return NextResponse.json({ error: "cwd required" }, { status: 400 });
+  }
+  if ((from && !to) || (!from && to)) {
+    return NextResponse.json({ error: "both from and to are required" }, { status: 400 });
   }
   const root = findEquaxisRoot(cwd);
   if (!root) {
@@ -183,6 +193,23 @@ export async function GET(request: Request) {
     if (query) {
       const result = await requestBridge(root, "search", { query, limit: 20 }) as { matches?: unknown[] };
       return NextResponse.json({ matches: result.matches ?? [] });
+    }
+    if (entity) {
+      const detail = await requestBridge(root, "entity_detail", { name: entity });
+      return NextResponse.json(detail);
+    }
+    if (from && to) {
+      const rawMaxHops = url.searchParams.get("maxHops");
+      const maxHops = rawMaxHops === null ? 5 : parsePageParam(rawMaxHops, 5, 10);
+      const predicates = url.searchParams.getAll("predicate").map((item) => item.trim()).filter(Boolean);
+      const pathResult = await requestBridge(root, "graph_path", {
+        from,
+        to,
+        maxHops,
+        predicate: predicates.length === 1 ? predicates[0] : null,
+        predicates: predicates.length > 1 ? predicates : null,
+      });
+      return NextResponse.json(pathResult);
     }
     // CRUD audit trail: /api/memory?cwd=<root>&audit=<limit>[&auditOffset=<n>]
     const auditParam = url.searchParams.get("audit");
@@ -207,7 +234,7 @@ export async function GET(request: Request) {
   }
 }
 
-// POST /api/memory body: { cwd, action: "update" | "delete" | "remember", ... }
+// POST /api/memory body: { cwd, action: "update" | "delete" | "remember" | "rollback", ... }
 export async function POST(request: Request) {
   if (!isApiRequestAllowed(request)) {
     return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
@@ -221,6 +248,7 @@ export async function POST(request: Request) {
       cwd?: unknown;
       action?: unknown;
       drawer_id?: unknown;
+      audit_id?: unknown;
       content?: unknown;
       wing?: unknown;
       room?: unknown;
@@ -234,8 +262,8 @@ export async function POST(request: Request) {
     if (!cwd || !isAbsolute(cwd)) {
       return NextResponse.json({ error: "cwd required" }, { status: 400 });
     }
-    if (action !== "update" && action !== "delete" && action !== "remember") {
-      return NextResponse.json({ error: "action must be update, delete or remember" }, { status: 400 });
+    if (action !== "update" && action !== "delete" && action !== "remember" && action !== "rollback") {
+      return NextResponse.json({ error: "action must be update, delete, remember or rollback" }, { status: 400 });
     }
 
     const root = findEquaxisRoot(cwd);
@@ -245,6 +273,16 @@ export async function POST(request: Request) {
     const allowedRoots = await getAllowedFileRoots();
     if (!isExistingFilePathAllowed(root, allowedRoots)) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    }
+
+    if (action === "rollback") {
+      const auditId = typeof body.audit_id === "string" ? body.audit_id.trim() : "";
+      if (!auditId) {
+        return NextResponse.json({ error: "audit_id required" }, { status: 400 });
+      }
+      const result = await requestBridge(root, "rollback_audit", { audit_id: auditId });
+      invalidateSnapshotsForRoot(root);
+      return NextResponse.json(result);
     }
 
     if (action === "delete") {

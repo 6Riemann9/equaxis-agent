@@ -341,10 +341,28 @@ test("completion claims are evidence-checked without gating the run", async () =
 });
 
 test("per-model concurrency buckets let other models run while one is saturated", async () => {
+  let activeTotal = 0;
+  let maxActiveTotal = 0;
+  let activeA = 0;
+  let maxActiveA = 0;
   const runtime = new SubagentRuntime({
     maxConcurrent: 4,
     modelConcurrency: { "model-a": 1, "model-b": 1 },
-    executor: async (task) => { await sleep(60); return { ok: true, model: task.modelKey }; }
+    executor: async (task) => {
+      activeTotal += 1;
+      maxActiveTotal = Math.max(maxActiveTotal, activeTotal);
+      if (task.id.startsWith("a")) {
+        activeA += 1;
+        maxActiveA = Math.max(maxActiveA, activeA);
+      }
+      try {
+        await sleep(60);
+        return { ok: true, model: task.modelKey };
+      } finally {
+        if (task.id.startsWith("a")) activeA -= 1;
+        activeTotal -= 1;
+      }
+    }
   });
   // 桶 a 限 1:三个 a 任务应串行;桶 b 限 1:一个 b 任务应与 a 并行
   const t0 = Date.now();
@@ -354,8 +372,10 @@ test("per-model concurrency buckets let other models run while one is saturated"
   runtime.spawn({ id: "b1", prompt: "b1", model: "model-b" });
   const all = await runtime.waitAll(["a1", "a2", "a3", "b1"]);
   const elapsed = Date.now() - t0;
-  // a 串行(3×60ms)+ b 并行 → 总耗时 < 4×60(全串行),> 60(全并行)
-  assert.ok(elapsed < 220, `expected near-parallel execution, took ${elapsed}ms`);
+  // 直接验证并发行为（a 串行上限为 1，跨桶并行总并发 >= 2）并留合理调度余量
+  assert.equal(maxActiveA, 1, "model-a bucket must stay strictly serialized");
+  assert.ok(maxActiveTotal >= 2, `expected cross-bucket concurrency >= 2, got ${maxActiveTotal}`);
+  assert.ok(elapsed < 350, `expected near-parallel execution without 4-way serialization, took ${elapsed}ms`);
   assert.ok(elapsed >= 160, `expected 3 serial a-runs to dominate, took ${elapsed}ms`);
   assert.ok(all.every((s) => s.status === "completed"));
   assert.equal(all.find((s) => s.id === "a1").modelKey, "model-a");
