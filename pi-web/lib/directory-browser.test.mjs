@@ -5,15 +5,31 @@ import path from "node:path";
 import test from "node:test";
 
 async function loadSubject() {
-  return import("./directory-browser.ts");
+  const { createJiti } = await import("jiti");
+  return createJiti(import.meta.url, { tsconfigPaths: true }).import("./directory-browser.ts");
 }
 
-test("lists directories and directory symlinks without returning files", async () => {
+test("lists directories and directory symlinks without returning files", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "pi-web-browse-"));
   try {
     await mkdir(path.join(root, "project"));
     await writeFile(path.join(root, "notes.txt"), "test", "utf8");
-    await symlink(path.join(root, "project"), path.join(root, "linked-project"));
+    const target = path.join(root, "project");
+    const linkPath = path.join(root, "linked-project");
+    try {
+      await symlink(target, linkPath, process.platform === "win32" ? "dir" : undefined);
+    } catch (error) {
+      if (process.platform !== "win32" || error?.code !== "EPERM") throw error;
+      try {
+        await symlink(target, linkPath, "junction");
+      } catch (junctionError) {
+        if (junctionError?.code === "EPERM") {
+          t.skip("requires Windows symlink privilege");
+          return;
+        }
+        throw junctionError;
+      }
+    }
 
     const { listDirectories } = await loadSubject();
     const directories = await listDirectories(root);
@@ -57,4 +73,15 @@ test("finds parent directories across POSIX and Windows paths", async () => {
   assert.equal(getParentDirectory("/"), null);
   assert.equal(getParentDirectory("C:\\Users\\Alex\\project"), "C:\\Users\\Alex");
   assert.equal(getParentDirectory("C:\\"), null);
+});
+
+test("rejects UNC, drive-relative, NUL-byte, and trailing dot/space directory inputs", async () => {
+  const { normalizeDirectory } = await loadSubject();
+
+  assert.throws(() => normalizeDirectory("\\\\server\\share\\repo"), /UNC|Unsupported/);
+  assert.throws(() => normalizeDirectory("//server/share/repo"), /UNC|Unsupported/);
+  assert.throws(() => normalizeDirectory("C:foo"), /drive-relative|Unsupported/);
+  assert.throws(() => normalizeDirectory("C:\\repo\0"), /Invalid directory/);
+  assert.throws(() => normalizeDirectory("C:\\repo\\sub."), /Invalid directory/);
+  assert.throws(() => normalizeDirectory("C:\\repo\\sub "), /Invalid directory/);
 });

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { statSync, type Stats } from "fs";
 import { homedir } from "os";
 import { isAbsolute, resolve } from "path";
-import { allowFileRoot } from "@/lib/file-access";
+import { allowFileRoot, hasUnsafePathInput, isDriveRelativePath, isUncPath } from "@/lib/file-access";
 
 function normalizeCwd(cwd: string): string {
   if (cwd === "~") return homedir();
@@ -20,8 +20,14 @@ export async function POST(req: Request) {
     if (!cwd) {
       return NextResponse.json({ error: "Path is required" }, { status: 400 });
     }
+    if (/[\x00-\x1f]/.test(cwd) || isUncPath(cwd) || isDriveRelativePath(cwd)) {
+      return NextResponse.json({ error: "Invalid workspace path" }, { status: 400 });
+    }
 
     const normalizedCwd = normalizeCwd(cwd);
+    if (hasUnsafePathInput(normalizedCwd)) {
+      return NextResponse.json({ error: "Invalid workspace path" }, { status: 400 });
+    }
     let stat: Stats;
     try {
       stat = statSync(normalizedCwd);

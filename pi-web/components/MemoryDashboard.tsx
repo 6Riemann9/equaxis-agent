@@ -25,6 +25,7 @@ type Snapshot = {
 };
 type SearchMatch = { id: string; content: string; metadata: Record<string, unknown>; score: number };
 type AuditEntry = {
+  id?: string;
   ts: string;
   action: string;
   actor?: string;
@@ -33,10 +34,31 @@ type AuditEntry = {
   room?: string;
   subject?: string;
   predicate?: string;
+  target_audit_id?: string;
+  target_action?: string;
   preview?: string;
   before?: { wing?: string; room?: string; hall?: string; preview?: string };
   after?: { wing?: string; room?: string; hall?: string; preview?: string };
+  before_full?: {
+    drawer_id?: string;
+    wing?: string;
+    room?: string;
+    hall?: string;
+    content?: string;
+    source_file?: string;
+    content_truncated?: boolean;
+  };
 };
+
+export function isAuditRollbackable(entry: AuditEntry): boolean {
+  return Boolean(
+    entry.id
+    && (entry.action === "delete" || entry.action === "update")
+    && entry.before_full
+    && typeof entry.before_full.content === "string"
+    && !entry.before_full.content_truncated,
+  );
+}
 
 const hallNames: Record<string, string> = {
   hall_facts: "Facts", hall_events: "Events", hall_discoveries: "Discoveries",
@@ -74,6 +96,7 @@ export function MemoryDashboard({ cwd, onClose }: { cwd: string | null; onClose:
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<Drawer | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [confirmingRollbackId, setConfirmingRollbackId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [addDraft, setAddDraft] = useState({ wing: "equaxis", room: "general", hall: "hall_general", content: "" });
 
@@ -121,10 +144,8 @@ export function MemoryDashboard({ cwd, onClose }: { cwd: string | null; onClose:
       .finally(() => setLoadingMore(false));
   }, [cwd, snapshot?.page, loadingMore]);
 
-  useEffect(() => { load(); }, [cwd, load]);
-
-  useEffect(() => {
-    if (view !== "activity" || !cwd) return;
+  const loadAudit = useCallback(() => {
+    if (!cwd) return;
     setAuditLoading(true);
     fetch(`/api/memory?cwd=${encodeURIComponent(cwd)}&audit=100`, { cache: "no-store" })
       .then(async (response) => {
@@ -134,7 +155,14 @@ export function MemoryDashboard({ cwd, onClose }: { cwd: string | null; onClose:
       })
       .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)))
       .finally(() => setAuditLoading(false));
-  }, [view, cwd, snapshot?.generated_at]);
+  }, [cwd]);
+
+  useEffect(() => { load(); }, [cwd, load]);
+
+  useEffect(() => {
+    if (view !== "activity" || !cwd) return;
+    loadAudit();
+  }, [view, cwd, snapshot?.generated_at, loadAudit]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -196,6 +224,22 @@ export function MemoryDashboard({ cwd, onClose }: { cwd: string | null; onClose:
       setBusy(false);
     }
   }, [post, load, showNotice]);
+
+  const rollbackAudit = useCallback(async (auditId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await post("rollback", { audit_id: auditId });
+      setConfirmingRollbackId(null);
+      showNotice("Memory rolled back");
+      load();
+      loadAudit();
+    } catch (reason: unknown) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }, [post, load, loadAudit, showNotice]);
 
   const addMemory = useCallback(async () => {
     const content = addDraft.content.trim();
@@ -273,7 +317,20 @@ export function MemoryDashboard({ cwd, onClose }: { cwd: string | null; onClose:
           </div>
         </header>
         <div className="memory-dashboard-body">
-          {error ? <div className="memory-error">{error}<button onClick={load}>Retry</button></div> : !snapshot ? <div className="memory-empty">{loading ? "Loading memory..." : "Select an Equaxis workspace to inspect memory."}</div> : <>
+          {!cwd ? (
+            <div className="memory-guide">
+              <h2>Select a workspace to inspect Memory Atlas</h2>
+              <p>Memory Atlas explores long-term drawers, SQLite knowledge graph entities &amp; paths, and reversible CRUD history for an Equaxis project.</p>
+              <ol>
+                <li>Pick an Equaxis project directory from the left sidebar (or open a custom folder containing <code>.pi/equaxis.json</code>).</li>
+                <li>Use <strong>Memories</strong> to search and edit drawers, <strong>Knowledge graph</strong> for full-store entity drill-down &amp; shortest-path tracing, and <strong>Activity</strong> to audit or roll back changes.</li>
+                <li>Press <code>Ctrl/Cmd+Shift+M</code> or <code>Alt+M</code> anytime to toggle Memory Atlas.</li>
+              </ol>
+              <div className="memory-actions">
+                <button className="memory-action-btn primary" onClick={onClose}>Choose workspace in sidebar</button>
+              </div>
+            </div>
+          ) : error ? <div className="memory-error">{error}<button onClick={load}>Retry</button></div> : !snapshot ? <div className="memory-empty">{loading ? "Loading memory..." : "Select an Equaxis workspace to inspect memory."}</div> : <>
             <section className="memory-metrics">
               <div><span>Drawers</span><strong>{total}</strong><small>long-term entries</small></div>
               <div><span>Wings</span><strong>{wings.length}</strong><small>memory namespaces</small></div>
@@ -376,23 +433,58 @@ export function MemoryDashboard({ cwd, onClose }: { cwd: string | null; onClose:
                   </div>
                 )}
               </div>
-            </div> : view === "graph" ? <KnowledgeGraph facts={facts} drawers={snapshot?.drawers ?? []} /> : (
+            </div> : view === "graph" ? <KnowledgeGraph facts={facts} drawers={snapshot?.drawers ?? []} cwd={cwd} /> : (
               <div className="memory-activity">
                 {auditLoading && <div className="memory-empty">Loading activity…</div>}
                 {!auditLoading && (audit?.entries.length ?? 0) === 0 && <div className="memory-empty">No recorded changes yet.</div>}
-                {(audit?.entries ?? []).map((entry, index) => (
-                  <article className="memory-entry" key={`${entry.ts}-${index}`}>
-                    <div className="memory-entry-meta">
-                      <span>{entry.action}{entry.wing ? ` · ${entry.wing}/${entry.room}` : ""}{entry.subject ? ` · ${entry.subject} ${entry.predicate ?? ""}` : ""}</span>
-                      <em>{entry.actor || "equaxis"}{entry.ts ? ` · ${new Date(entry.ts).toLocaleString()}` : ""}</em>
-                    </div>
-                    {entry.action === "update" && entry.before ? (
-                      <p><s>{entry.before.preview}</s><br />{entry.after?.preview}</p>
-                    ) : (
-                      <p>{entry.preview ?? entry.before?.preview ?? ""}</p>
-                    )}
-                  </article>
-                ))}
+                {(audit?.entries ?? []).map((entry, index) => {
+                  const canRollback = isAuditRollbackable(entry);
+                  const isConfirming = Boolean(entry.id && confirmingRollbackId === entry.id);
+                  return (
+                    <article className="memory-entry" key={entry.id ?? `${entry.ts}-${index}`}>
+                      <div className="memory-entry-meta">
+                        <span>
+                          {entry.action}
+                          {entry.target_action ? ` (${entry.target_action})` : ""}
+                          {entry.wing ? ` · ${entry.wing}/${entry.room}` : ""}
+                          {entry.subject ? ` · ${entry.subject} ${entry.predicate ?? ""}` : ""}
+                        </span>
+                        <em>{entry.actor || "equaxis"}{entry.ts ? ` · ${new Date(entry.ts).toLocaleString()}` : ""}</em>
+                      </div>
+                      {entry.action === "update" && entry.before ? (
+                        <p><s>{entry.before.preview}</s><br />{entry.after?.preview}</p>
+                      ) : entry.action === "rollback" ? (
+                        <p>{entry.after?.preview ?? entry.preview ?? ""}</p>
+                      ) : (
+                        <p>{entry.preview ?? entry.before?.preview ?? ""}</p>
+                      )}
+                      {(canRollback || entry.before_full?.content_truncated) && (
+                        <div className="memory-actions">
+                          {entry.before_full?.content_truncated ? (
+                            <small>Snapshot &gt;24KB (truncated)</small>
+                          ) : (
+                            <button
+                              className={isConfirming ? "memory-action-btn warn active" : "memory-action-btn warn"}
+                              disabled={busy}
+                              onClick={() => {
+                                if (!entry.id) return;
+                                if (isConfirming) {
+                                  void rollbackAudit(entry.id);
+                                } else {
+                                  const targetId = entry.id;
+                                  setConfirmingRollbackId(targetId);
+                                  window.setTimeout(() => setConfirmingRollbackId((id) => (id === targetId ? null : id)), 3000);
+                                }
+                              }}
+                            >
+                              {isConfirming ? "Confirm rollback?" : "Rollback"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
                 {(audit?.total ?? 0) > (audit?.entries.length ?? 0) && (
                   <div className="memory-more"><span className="memory-empty">Showing latest {audit?.entries.length} of {audit?.total} changes</span></div>
                 )}

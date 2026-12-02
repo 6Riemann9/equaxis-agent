@@ -1,6 +1,7 @@
 import { readdir, realpath, stat } from "fs/promises";
 import { homedir } from "os";
 import path from "path";
+import { hasUnsafePathInput, isDriveRelativePath, isUncPath } from "./path-security";
 
 export interface BrowsableDirectory {
   name: string;
@@ -39,9 +40,19 @@ export async function listWindowsDrives(): Promise<BrowsableDirectory[]> {
 }
 
 export function normalizeDirectory(directory: string): string {
+  if (!directory || /[\x00-\x1f]/.test(directory)) {
+    throw new Error("Invalid directory path");
+  }
+  if (isUncPath(directory) || isDriveRelativePath(directory)) {
+    throw new Error("Unsupported Windows UNC or drive-relative directory path");
+  }
   if (directory === "~") return homedir();
   if (directory.startsWith("~/")) return path.resolve(homedir(), directory.slice(2));
-  return path.resolve(directory);
+  const resolved = path.resolve(directory);
+  if (hasUnsafePathInput(resolved)) {
+    throw new Error("Invalid directory path");
+  }
+  return resolved;
 }
 
 export function getParentDirectory(directory: string): string | null {

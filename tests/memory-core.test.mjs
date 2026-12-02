@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -203,4 +204,124 @@ test("associative_search expands along source edges with anchor priority", async
   const graphViaDispatch = await dispatchMemoryAction(core, "graph_search", { seeds: ["a"], max_hops: 1 });
   assert.equal(graphViaDispatch.visited, 1);
   assert.equal(graphViaDispatch.nodes[0].name, "a");
+});
+
+test("entityDetail returns full-store incoming/outgoing triples, conflicts, neighbors, and drawers", async (t) => {
+  const root = tempRoot(t);
+  const core = new NativeMemoryCore({ rootDir: root });
+  // Seed >500 drawers so an entity mention past page 1 is still discovered by entityDetail.
+  core.importExport({
+    drawers: Array.from({ length: 504 }, (_, i) => ({
+      id: `drawer_equaxis_bulk_${i}`,
+      wing: "equaxis",
+      room: "bulk",
+      hall: "hall_general",
+      content: `filler memory entry ${i}`,
+      source_file: "bulk",
+    })),
+  });
+  await core.remember({
+    wing: "equaxis",
+    room: "bulk",
+    content: "Equaxis uses sqlite for persistent knowledge graph",
+    source_file: "docs/kg.md",
+  });
+  core.addFact({ subject: "Equaxis", predicate: "uses", object: "SQLite", metadata: { source: "arch" } });
+  core.addFact({ subject: "Equaxis", predicate: "uses", object: "ChromaDB", metadata: { source: "legacy" } });
+  core.addFact({ subject: "PiWeb", predicate: "visualizes", object: "Equaxis", metadata: { source: "ui" } });
+
+  const detail = await dispatchMemoryAction(core, "entity_detail", { name: "Equaxis" });
+  assert.equal(detail.entity, "equaxis");
+  assert.equal(detail.exists, true);
+  assert.equal(detail.outgoing.length, 2);
+  assert.equal(detail.incoming.length, 1);
+  assert.equal(detail.incoming[0].subject, "piweb");
+  assert.equal(detail.incoming[0].predicate, "visualizes");
+  assert.equal(detail.outgoing.every((edge) => edge.conflict === true), true, "divergent active objects flagged as conflict");
+  assert.equal(detail.incoming[0].conflict, false);
+  assert.equal(detail.stats.conflict_count, 2);
+  assert.equal(detail.neighbors.length, 3);
+  assert.ok(detail.neighbors.some((n) => n.name === "sqlite" && n.has_conflict === true));
+  assert.ok(detail.neighbors.some((n) => n.name === "piweb" && n.incoming_count === 1));
+  assert.equal(detail.drawers.length, 1);
+  assert.match(detail.drawers[0].content, /persistent knowledge graph/);
+});
+
+test("graphPath traces shortest BFS path across full KG with predicate filter and maxHops", async (t) => {
+  const root = tempRoot(t);
+  const core = new NativeMemoryCore({ rootDir: root });
+  core.addFact({ subject: "alpha", predicate: "calls", object: "beta" });
+  core.addFact({ subject: "beta", predicate: "calls", object: "gamma" });
+  core.addFact({ subject: "gamma", predicate: "stores", object: "delta" });
+  core.addFact({ subject: "alpha", predicate: "links", object: "shortcut" });
+  core.addFact({ subject: "shortcut", predicate: "links", object: "delta" });
+
+  // Shortest unfiltered path is 2 hops: alpha -> shortcut -> delta
+  const shortest = await dispatchMemoryAction(core, "graph_path", { from: "ALPHA", to: "Delta", maxHops: 5 });
+  assert.equal(shortest.found, true);
+  assert.equal(shortest.hops, 2);
+  assert.deepEqual(shortest.nodes, ["alpha", "shortcut", "delta"]);
+  assert.equal(shortest.edges.length, 2);
+  assert.equal(shortest.edges[0].predicate, "links");
+
+  // Predicate filter forces the longer path (3 hops) and respects maxHops
+  const tooShort = core.graphPath({ from: "alpha", to: "gamma", maxHops: 1, predicate: "calls" });
+  assert.equal(tooShort.found, false);
+
+  const filtered = core.graphPath({ from: "alpha", to: "gamma", maxHops: 3, predicate: "calls" });
+  assert.equal(filtered.found, true);
+  assert.equal(filtered.hops, 2);
+  assert.deepEqual(filtered.nodes, ["alpha", "beta", "gamma"]);
+  assert.deepEqual(filtered.edges.map((e) => `${e.from}-${e.predicate}->${e.to}`), [
+    "alpha-calls->beta",
+    "beta-calls->gamma",
+  ]);
+
+  // Same entity path
+  const selfPath = core.graphPath({ from: "alpha", to: "alpha" });
+  assert.equal(selfPath.found, true);
+  assert.equal(selfPath.hops, 0);
+  assert.deepEqual(selfPath.nodes, ["alpha"]);
+});
+
+test("scripts/memory-json.mjs dispatches entity_detail, graph_path, and rollback_audit over stdio", async (t) => {
+  const root = tempRoot(t);
+  const core = new NativeMemoryCore({ rootDir: root });
+  const created = await core.remember({ wing: "w", room: "r", content: "bridge entity alpha note" });
+  core.addFact({ subject: "alpha", predicate: "connects", object: "omega" });
+  core.deleteMemory(created.record.drawer_id);
+  const deleteEntry = core.auditLog({ limit: 5 }).entries.find((entry) => entry.action === "delete");
+
+  const bridgePath = path.resolve("scripts", "memory-json.mjs");
+  const child = spawn(process.execPath, [bridgePath, "--root", root], { stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+
+  const requests = [
+    { id: "1", action: "entity_detail", payload: { name: "alpha" } },
+    { id: "2", action: "graph_path", payload: { from: "alpha", to: "omega", maxHops: 3 } },
+    { id: "3", action: "rollback_audit", payload: { audit_id: deleteEntry.id } },
+    { id: "4", action: "close", payload: {} },
+  ];
+  for (const req of requests) child.stdin.write(`${JSON.stringify(req)}\n`);
+  child.stdin.end();
+
+  const exitCode = await new Promise((resolve) => child.once("exit", resolve));
+  assert.equal(exitCode, 0, `bridge stderr: ${stderr}`);
+  const responses = stdout
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("__EQUAXIS_MEMORY__"))
+    .map((line) => JSON.parse(line.slice("__EQUAXIS_MEMORY__".length)));
+  const byId = Object.fromEntries(responses.map((res) => [res.id, res]));
+  assert.equal(byId["1"].ok, true);
+  assert.equal(byId["1"].result.outgoing[0].object, "omega");
+  assert.equal(byId["2"].ok, true);
+  assert.deepEqual(byId["2"].result.nodes, ["alpha", "omega"]);
+  assert.equal(byId["3"].ok, true);
+  assert.equal(byId["3"].result.rolled_back, true);
+  assert.equal(byId["3"].result.record.drawer_id, created.record.drawer_id);
 });

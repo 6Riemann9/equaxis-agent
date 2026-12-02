@@ -16,6 +16,97 @@ export interface GraphEdge {
   predicate: string;
   object: string;
   confidence?: number;
+  valid_from?: string | null;
+  valid_to?: string | null;
+  extracted_at?: string;
+  metadata?: Record<string, unknown>;
+  conflict?: boolean;
+}
+
+export interface GraphDrawer {
+  id: string;
+  content: string;
+  wing?: string;
+  room?: string;
+  hall?: string;
+  source_file?: string;
+  filed_at?: string;
+}
+
+export interface EntityDetailTriple {
+  id: string;
+  subject: string;
+  predicate: string;
+  object: string;
+  direction?: "outgoing" | "incoming";
+  valid_from?: string | null;
+  valid_to?: string | null;
+  confidence: number;
+  metadata?: Record<string, unknown>;
+  extracted_at?: string;
+  conflict?: boolean;
+  conflict_reason?: string;
+}
+
+export interface EntityNeighborSummary {
+  name: string;
+  type?: string | null;
+  outgoing_count: number;
+  incoming_count: number;
+  edge_count: number;
+  predicates: string[];
+  max_confidence: number;
+  has_conflict?: boolean;
+}
+
+export interface EntityDrawerSummary {
+  id: string;
+  wing: string;
+  room: string;
+  hall?: string;
+  preview: string;
+  source_file?: string;
+  filed_at?: string;
+}
+
+export interface EntityDetailResult {
+  entity: string;
+  exists: boolean;
+  type?: string | null;
+  outgoing: EntityDetailTriple[];
+  incoming: EntityDetailTriple[];
+  neighbors: EntityNeighborSummary[];
+  drawers: EntityDrawerSummary[];
+  stats?: {
+    outgoing_count: number;
+    incoming_count: number;
+    neighbor_count: number;
+    drawer_count: number;
+    conflict_count: number;
+  };
+  source?: "full" | "page";
+}
+
+export interface GraphPathHop {
+  hop: number;
+  from: string;
+  to: string;
+  direction?: "outgoing" | "incoming";
+  id: string;
+  subject: string;
+  predicate: string;
+  object: string;
+  confidence?: number;
+}
+
+export interface GraphPathResult {
+  found: boolean;
+  from: string;
+  to: string;
+  hops: number;
+  nodes: string[];
+  edges: GraphPathHop[];
+  source?: "full" | "page";
 }
 
 interface GraphNode {
@@ -43,7 +134,251 @@ function nodeRadius(degree: number): number {
   return 6 + Math.min(degree, 6) * 2.2;
 }
 
-export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[]; drawers?: Array<{ id: string; content: string; wing?: string; room?: string }>; height?: number }) {
+function formatConfidence(value: number | undefined): string {
+  const num = typeof value === "number" && Number.isFinite(value) ? value : 1;
+  return `${Math.round(Math.max(0, Math.min(1, num)) * 100)}%`;
+}
+
+function formatShortTime(value: string | undefined): string {
+  if (!value) return "";
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? "" : parsed.toLocaleDateString();
+}
+
+/** Local fallback entity drill-down over the currently loaded snapshot page. */
+export function buildLocalEntityDetail(
+  entityName: string,
+  facts: GraphEdge[],
+  drawers: GraphDrawer[] = [],
+): EntityDetailResult {
+  const needle = entityName.trim().toLowerCase();
+  const activeObjectsByPair = new Map<string, Set<string>>();
+  for (const fact of facts) {
+    if (fact.valid_to) continue;
+    const key = `${fact.subject.toLowerCase()}\u0000${fact.predicate}`;
+    if (!activeObjectsByPair.has(key)) activeObjectsByPair.set(key, new Set());
+    activeObjectsByPair.get(key)!.add(fact.object.toLowerCase());
+  }
+
+  const outgoing: EntityDetailTriple[] = [];
+  const incoming: EntityDetailTriple[] = [];
+  const neighborMap = new Map<string, {
+    name: string;
+    outgoing_count: number;
+    incoming_count: number;
+    edge_count: number;
+    predicates: Set<string>;
+    max_confidence: number;
+    has_conflict: boolean;
+  }>();
+  let conflictCount = 0;
+
+  const touchNeighbor = (name: string, direction: "outgoing" | "incoming", triple: EntityDetailTriple) => {
+    const key = name.toLowerCase();
+    let agg = neighborMap.get(key);
+    if (!agg) {
+      agg = {
+        name,
+        outgoing_count: 0,
+        incoming_count: 0,
+        edge_count: 0,
+        predicates: new Set(),
+        max_confidence: 0,
+        has_conflict: false,
+      };
+      neighborMap.set(key, agg);
+    }
+    if (direction === "outgoing") agg.outgoing_count += 1;
+    else agg.incoming_count += 1;
+    agg.edge_count += 1;
+    agg.predicates.add(triple.predicate);
+    agg.max_confidence = Math.max(agg.max_confidence, triple.confidence);
+    if (triple.conflict) agg.has_conflict = true;
+  };
+
+  for (const fact of facts) {
+    const subLower = fact.subject.toLowerCase();
+    const objLower = fact.object.toLowerCase();
+    if (subLower !== needle && objLower !== needle) continue;
+    const pairKey = `${subLower}\u0000${fact.predicate}`;
+    const conflict = Boolean(fact.conflict) || (!fact.valid_to && (activeObjectsByPair.get(pairKey)?.size ?? 0) > 1);
+    if (conflict) conflictCount += 1;
+    const formatted: EntityDetailTriple = {
+      id: fact.id,
+      subject: fact.subject,
+      predicate: fact.predicate,
+      object: fact.object,
+      valid_from: fact.valid_from,
+      valid_to: fact.valid_to,
+      confidence: fact.confidence ?? 1,
+      metadata: fact.metadata,
+      extracted_at: fact.extracted_at,
+      conflict,
+    };
+    if (subLower === needle) {
+      outgoing.push({ ...formatted, direction: "outgoing" });
+      touchNeighbor(fact.object, "outgoing", formatted);
+    }
+    if (objLower === needle) {
+      incoming.push({ ...formatted, direction: "incoming" });
+      if (subLower !== needle) touchNeighbor(fact.subject, "incoming", formatted);
+    }
+  }
+
+  const neighbors: EntityNeighborSummary[] = [...neighborMap.values()]
+    .map((agg) => ({
+      name: agg.name,
+      outgoing_count: agg.outgoing_count,
+      incoming_count: agg.incoming_count,
+      edge_count: agg.edge_count,
+      predicates: [...agg.predicates].sort(),
+      max_confidence: agg.max_confidence,
+      has_conflict: agg.has_conflict,
+    }))
+    .sort((a, b) => b.edge_count - a.edge_count || a.name.localeCompare(b.name));
+
+  const matchedDrawers: EntityDrawerSummary[] = drawers
+    .filter((drawer) => (drawer.content ?? "").toLowerCase().includes(needle))
+    .slice(0, 8)
+    .map((drawer) => ({
+      id: drawer.id,
+      wing: drawer.wing ?? "",
+      room: drawer.room ?? "",
+      hall: drawer.hall,
+      source_file: drawer.source_file,
+      filed_at: drawer.filed_at,
+      preview: (drawer.content ?? "").replace(/\s+/g, " ").slice(0, 140),
+    }));
+
+  return {
+    entity: entityName,
+    exists: outgoing.length > 0 || incoming.length > 0,
+    outgoing,
+    incoming,
+    neighbors,
+    drawers: matchedDrawers,
+    stats: {
+      outgoing_count: outgoing.length,
+      incoming_count: incoming.length,
+      neighbor_count: neighbors.length,
+      drawer_count: matchedDrawers.length,
+      conflict_count: conflictCount,
+    },
+    source: "page",
+  };
+}
+
+/** Local fallback BFS shortest path over the visible fact edges. */
+export function findLocalGraphPath(
+  from: string,
+  to: string,
+  visibleFacts: GraphEdge[],
+  maxHops = 5,
+): GraphPathResult {
+  const start = from.trim();
+  const target = to.trim();
+  if (!start || !target) {
+    return { found: false, from: start, to: target, hops: 0, nodes: [], edges: [], source: "page" };
+  }
+  if (start.toLowerCase() === target.toLowerCase()) {
+    return { found: true, from: start, to: target, hops: 0, nodes: [start], edges: [], source: "page" };
+  }
+
+  const adjacency = new Map<string, Array<{ neighbor: string; fact: GraphEdge }>>();
+  const canonicalName = new Map<string, string>();
+  const addAdjacency = (node: string, neighbor: string, fact: GraphEdge) => {
+    const key = node.toLowerCase();
+    if (!canonicalName.has(key)) canonicalName.set(key, node);
+    if (!adjacency.has(key)) adjacency.set(key, []);
+    adjacency.get(key)!.push({ neighbor, fact });
+  };
+
+  for (const fact of visibleFacts) {
+    addAdjacency(fact.subject, fact.object, fact);
+    if (fact.subject.toLowerCase() !== fact.object.toLowerCase()) {
+      addAdjacency(fact.object, fact.subject, fact);
+    }
+  }
+
+  const startKey = start.toLowerCase();
+  const targetKey = target.toLowerCase();
+  const visited = new Set<string>([startKey]);
+  const parent = new Map<string, { prevKey: string; prevName: string; toName: string; fact: GraphEdge }>();
+  const queue: Array<{ key: string; name: string; depth: number }> = [
+    { key: startKey, name: canonicalName.get(startKey) ?? start, depth: 0 },
+  ];
+
+  let found = false;
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current.depth >= maxHops) continue;
+    for (const { neighbor, fact } of adjacency.get(current.key) ?? []) {
+      const nextKey = neighbor.toLowerCase();
+      if (visited.has(nextKey)) continue;
+      visited.add(nextKey);
+      parent.set(nextKey, { prevKey: current.key, prevName: current.name, toName: neighbor, fact });
+      if (nextKey === targetKey) {
+        found = true;
+        break;
+      }
+      queue.push({ key: nextKey, name: neighbor, depth: current.depth + 1 });
+    }
+    if (found) break;
+  }
+
+  if (!found) {
+    return { found: false, from: start, to: target, hops: 0, nodes: [], edges: [], source: "page" };
+  }
+
+  const nodes: string[] = [];
+  const rawSteps: Array<{ from: string; to: string; fact: GraphEdge }> = [];
+  let cursorKey = targetKey;
+  let cursorName = parent.get(targetKey)?.toName ?? target;
+  while (cursorKey !== startKey) {
+    nodes.push(cursorName);
+    const step = parent.get(cursorKey)!;
+    rawSteps.push({ from: step.prevName, to: cursorName, fact: step.fact });
+    cursorKey = step.prevKey;
+    cursorName = step.prevName;
+  }
+  nodes.push(canonicalName.get(startKey) ?? start);
+  nodes.reverse();
+  rawSteps.reverse();
+
+  const edges: GraphPathHop[] = rawSteps.map((step, index) => ({
+    hop: index + 1,
+    from: step.from,
+    to: step.to,
+    direction: step.fact.subject.toLowerCase() === step.from.toLowerCase() ? "outgoing" : "incoming",
+    id: step.fact.id,
+    subject: step.fact.subject,
+    predicate: step.fact.predicate,
+    object: step.fact.object,
+    confidence: step.fact.confidence,
+  }));
+
+  return {
+    found: true,
+    from: nodes[0],
+    to: nodes[nodes.length - 1],
+    hops: edges.length,
+    nodes,
+    edges,
+    source: "page",
+  };
+}
+
+export function KnowledgeGraph({
+  facts,
+  drawers,
+  cwd,
+  height,
+}: {
+  facts: GraphEdge[];
+  drawers?: GraphDrawer[];
+  cwd?: string | null;
+  height?: number;
+}) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [transform, setTransform] = useState({ x: 0, y: 0, k: 1 });
   const [hovered, setHovered] = useState<string | null>(null);
@@ -56,13 +391,17 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
   // Path tracing: traceFrom marks the start entity; clicking another node
   // while set computes and shows the shortest path between them.
   const [traceFrom, setTraceFrom] = useState<string | null>(null);
-  const [tracePath, setTracePath] = useState<string[] | null>(null);
+  const [traceResult, setTraceResult] = useState<GraphPathResult | null>(null);
+  const [traceLoading, setTraceLoading] = useState(false);
+
+  // Full-store entity detail loaded on demand when cwd is provided.
+  const [remoteDetail, setRemoteDetail] = useState<EntityDetailResult | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+
   const simulationRef = useRef<Simulation<GraphNode, GraphLink> | null>(null);
   const transformRef = useRef(transform);
   transformRef.current = transform;
 
-  // Predicate filter state derives from the full fact set; the simulation and
-  // path tracing consume the filtered view.
   const allPredicates = useMemo(() => {
     const counts = new Map<string, number>();
     for (const fact of facts) counts.set(fact.predicate, (counts.get(fact.predicate) ?? 0) + 1);
@@ -85,6 +424,25 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
     }
     return { nodeMap: map };
   }, [visibleFacts]);
+
+  const fitToNodes = useCallback((nodeList: GraphNode[]) => {
+    if (nodeList.length === 0) return;
+    const xs = nodeList.map((node) => node.x);
+    const ys = nodeList.map((node) => node.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const pad = 90;
+    const width = Math.max(maxX - minX, 60);
+    const heightBox = Math.max(maxY - minY, 60);
+    const k = Math.min((VIEW_W - pad * 2) / width, (VIEW_H - pad * 2) / heightBox, 1.6);
+    setTransform({
+      k,
+      x: VIEW_W / 2 - ((minX + maxX) / 2) * k,
+      y: VIEW_H / 2 - ((minY + maxY) / 2) * k,
+    });
+  }, []);
 
   const startSimulation = useCallback(() => {
     const initialNodes = [...nodeMap.values()].map((node) => ({
@@ -121,26 +479,7 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
     simulationRef.current?.stop();
     simulationRef.current = simulation;
     setFitted(false);
-  }, [nodeMap, visibleFacts]);
-
-  const fitToNodes = useCallback((nodeList: GraphNode[]) => {
-    if (nodeList.length === 0) return;
-    const xs = nodeList.map((node) => node.x);
-    const ys = nodeList.map((node) => node.y);
-    const minX = Math.min(...xs);
-    const maxX = Math.max(...xs);
-    const minY = Math.min(...ys);
-    const maxY = Math.max(...ys);
-    const pad = 90;
-    const width = Math.max(maxX - minX, 60);
-    const height = Math.max(maxY - minY, 60);
-    const k = Math.min((VIEW_W - pad * 2) / width, (VIEW_H - pad * 2) / height, 1.6);
-    setTransform({
-      k,
-      x: VIEW_W / 2 - ((minX + maxX) / 2) * k,
-      y: VIEW_H / 2 - ((minY + maxY) / 2) * k,
-    });
-  }, []);
+  }, [nodeMap, visibleFacts, fitted, fitToNodes]);
 
   useEffect(() => {
     startSimulation();
@@ -149,6 +488,35 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
       simulationRef.current = null;
     };
   }, [startSimulation]);
+
+  // Fetch full-store entity_detail when cwd is set and a node/entity is selected.
+  useEffect(() => {
+    if (!selected || !cwd) {
+      setRemoteDetail(null);
+      setDetailLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setDetailLoading(true);
+    setRemoteDetail(null);
+    fetch(`/api/memory?cwd=${encodeURIComponent(cwd)}&entity=${encodeURIComponent(selected)}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json() as EntityDetailResult;
+        setRemoteDetail({ ...data, source: "full" });
+      })
+      .catch(() => {
+        // Offline/error fallback: keep local snapshot page view smoothly.
+        if (!controller.signal.aborted) setRemoteDetail(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setDetailLoading(false);
+      });
+    return () => controller.abort();
+  }, [selected, cwd]);
 
   const worldFromScreen = useCallback((screenX: number, screenY: number) => {
     const rect = svgRef.current?.getBoundingClientRect();
@@ -237,77 +605,90 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
     return ids;
   }, [hovered, selected, links]);
 
-  const selectedFacts = useMemo(() => {
-    if (!selected) return [];
-    return facts.filter((fact) => fact.subject === selected || fact.object === selected);
-  }, [selected, facts]);
+  const localDetail = useMemo(() => {
+    if (!selected) return null;
+    return buildLocalEntityDetail(selected, facts, drawers ?? []);
+  }, [selected, facts, drawers]);
 
-  // Memories that mention the selected entity: cheap containment check over
-  // the loaded drawer page (the snapshot carries up to 500).
-  const mentionedDrawers = useMemo(() => {
-    if (!selected || !drawers?.length) return [];
-    const needle = selected.toLowerCase();
-    return drawers
-      .filter((drawer) => (drawer.content ?? "").toLowerCase().includes(needle))
-      .slice(0, 5)
-      .map((drawer) => ({
-        id: drawer.id,
-        wing: drawer.wing ?? "",
-        room: drawer.room ?? "",
-        preview: (drawer.content ?? "").replace(/\s+/g, " ").slice(0, 120)
-      }));
-  }, [selected, drawers]);
+  const activeDetail = useMemo(() => {
+    if (!selected) return null;
+    if (remoteDetail && remoteDetail.entity.toLowerCase() === selected.toLowerCase()) {
+      return remoteDetail;
+    }
+    return localDetail;
+  }, [selected, remoteDetail, localDetail]);
 
-  /** BFS shortest path (entity names) over the visible fact edges. */
-  const findPath = useCallback(
-    (from: string, to: string): string[] | null => {
-      const adjacency = new Map<string, string[]>();
-      for (const fact of visibleFacts) {
-        if (!adjacency.has(fact.subject)) adjacency.set(fact.subject, []);
-        if (!adjacency.has(fact.object)) adjacency.set(fact.object, []);
-        adjacency.get(fact.subject)!.push(fact.object);
-        adjacency.get(fact.object)!.push(fact.subject);
-      }
-      const queue: Array<{ node: string; path: string[] }> = [{ node: from, path: [from] }];
-      const visited = new Set([from]);
-      while (queue.length) {
-        const current = queue.shift()!;
-        if (current.node === to) return current.path;
-        for (const next of adjacency.get(current.node) ?? []) {
-          if (visited.has(next)) continue;
-          visited.add(next);
-          queue.push({ node: next, path: [...current.path, next] });
-        }
-      }
-      return null;
-    },
-    [visibleFacts]
-  );
+  const traceAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { traceAbortRef.current?.abort(); }, []);
 
-  const traceNodeSet = useMemo(() => new Set(tracePath ?? []), [tracePath]);
+  const runPathTrace = useCallback((fromEntity: string, toEntity: string) => {
+    traceAbortRef.current?.abort();
+    const fallback = findLocalGraphPath(fromEntity, toEntity, visibleFacts, 5);
+    setTraceResult(fallback);
+    if (!cwd) return;
+    if (predicates !== null && predicates.length === 0) {
+      setTraceResult({ found: false, from: fromEntity, to: toEntity, hops: 0, nodes: [], edges: [], source: "full" });
+      return;
+    }
+
+    const controller = new AbortController();
+    traceAbortRef.current = controller;
+    setTraceLoading(true);
+
+    const params = new URLSearchParams({
+      cwd,
+      from: fromEntity,
+      to: toEntity,
+      maxHops: "5",
+    });
+    if (predicates !== null) {
+      for (const predicate of predicates) params.append("predicate", predicate);
+    }
+
+    fetch(`/api/memory?${params.toString()}`, { cache: "no-store", signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json() as GraphPathResult;
+        setTraceResult({ ...data, source: "full" });
+      })
+      .catch(() => {
+        // Keep local fallback smoothly if offline/unconfigured.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setTraceLoading(false);
+      });
+  }, [cwd, visibleFacts, predicates]);
 
   // Adjacent pairs along the traced path, for edge highlighting.
   const tracePairs = useMemo(() => {
     const pairs = new Set<string>();
-    if (tracePath) {
-      for (let i = 0; i < tracePath.length - 1; i += 1) {
-        pairs.add(`${tracePath[i]}\u0000${tracePath[i + 1]}`);
-        pairs.add(`${tracePath[i + 1]}\u0000${tracePath[i]}`);
-      }
+    const pathNodes = traceResult?.found ? traceResult.nodes : [];
+    for (let i = 0; i < pathNodes.length - 1; i += 1) {
+      pairs.add(`${pathNodes[i].toLowerCase()}\u0000${pathNodes[i + 1].toLowerCase()}`);
+      pairs.add(`${pathNodes[i + 1].toLowerCase()}\u0000${pathNodes[i].toLowerCase()}`);
     }
     return pairs;
-  }, [tracePath]);
+  }, [traceResult]);
 
-  const handleNodeClick = useCallback(
+  const traceNodeSet = useMemo(() => {
+    const set = new Set<string>();
+    if (traceResult?.found) {
+      for (const node of traceResult.nodes) set.add(node.toLowerCase());
+    }
+    return set;
+  }, [traceResult]);
+
+  const handleSelectEntity = useCallback(
     (nodeId: string) => {
       setSelected(nodeId);
-      if (traceFrom && traceFrom !== nodeId) {
-        setTracePath(findPath(traceFrom, nodeId));
+      if (traceFrom && traceFrom.toLowerCase() !== nodeId.toLowerCase()) {
+        runPathTrace(traceFrom, nodeId);
       } else {
-        setTracePath(null);
+        traceAbortRef.current?.abort();
+        setTraceResult(null);
       }
     },
-    [traceFrom, findPath]
+    [traceFrom, runPathTrace]
   );
 
   if (facts.length === 0) {
@@ -367,7 +748,8 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
             {links.map((link) => {
               const source = link.source as GraphNode;
               const target = link.target as GraphNode;
-              const active = connectedIds.has(source.id) && connectedIds.has(target.id);
+              const onTrace = tracePairs.has(`${source.id.toLowerCase()}\u0000${target.id.toLowerCase()}`);
+              const active = onTrace || (connectedIds.has(source.id) && connectedIds.has(target.id));
               const dim = (hovered || selected) && !active;
               const midX = (source.x + target.x) / 2;
               const midY = (source.y + target.y) / 2;
@@ -375,9 +757,9 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
                 <g key={link.id}>
                   <line
                     x1={source.x} y1={source.y} x2={target.x} y2={target.y}
-                    stroke={tracePairs.has(`${source.id}\u0000${target.id}`) ? "var(--warn)" : active ? "var(--accent)" : "var(--text-dim)"}
+                    stroke={onTrace ? "var(--warn)" : active ? "var(--accent)" : "var(--text-dim)"}
                     strokeOpacity={dim ? 0.12 : active ? 0.9 : 0.45}
-                    strokeWidth={tracePairs.has(`${source.id}\u0000${target.id}`) ? 2.6 : active ? 1.8 : 1}
+                    strokeWidth={onTrace ? 2.6 : active ? 1.8 : 1}
                     markerEnd={active ? "url(#memory-arrow)" : undefined}
                     onMouseEnter={() => setHovered(source.id)}
                     onMouseLeave={() => setHovered(null)}
@@ -387,7 +769,7 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
                       x={midX} y={midY - 6}
                       textAnchor="middle"
                       fontSize={12}
-                      fill="var(--accent)"
+                      fill={onTrace ? "var(--warn)" : "var(--accent)"}
                       style={{ pointerEvents: "none", fontFamily: "var(--font-mono)" }}
                     >
                       {link.predicate}
@@ -398,8 +780,9 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
             })}
             {nodes.map((node) => {
               const isHovered = hovered === node.id;
-              const isSelected = selected === node.id;
-              const dim = (hovered || selected) && !connectedIds.has(node.id);
+              const isSelected = selected?.toLowerCase() === node.id.toLowerCase();
+              const onTrace = traceNodeSet.has(node.id.toLowerCase());
+              const dim = (hovered || selected) && !connectedIds.has(node.id) && !onTrace;
               const radius = nodeRadius(node.degree);
               return (
                 <g
@@ -408,16 +791,16 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
                   onPointerDown={(event) => handleNodePointerDown(event, node)}
                   onPointerMove={handleNodePointerMove}
                   onPointerUp={handleNodePointerUp}
-                  onClick={(event) => { event.stopPropagation(); handleNodeClick(node.id); }}
+                  onClick={(event) => { event.stopPropagation(); handleSelectEntity(node.id); }}
                   onMouseEnter={() => setHovered(node.id)}
                   onMouseLeave={() => setHovered(null)}
                   style={{ cursor: "grab", opacity: dim ? 0.15 : 1 }}
                 >
                   <circle
                     r={radius}
-                    fill={traceFrom === node.id ? "var(--warn)" : isSelected || isHovered ? "var(--accent)" : "var(--bg-panel)"}
-                    stroke={traceFrom === node.id ? "var(--warn)" : isSelected || isHovered ? "var(--accent)" : "var(--text-muted)"}
-                    strokeWidth={isSelected || isHovered || traceFrom === node.id ? 2 : 1.2}
+                    fill={traceFrom?.toLowerCase() === node.id.toLowerCase() || onTrace ? "var(--warn)" : isSelected || isHovered ? "var(--accent)" : "var(--bg-panel)"}
+                    stroke={traceFrom?.toLowerCase() === node.id.toLowerCase() || onTrace ? "var(--warn)" : isSelected || isHovered ? "var(--accent)" : "var(--text-muted)"}
+                    strokeWidth={isSelected || isHovered || traceFrom?.toLowerCase() === node.id.toLowerCase() || onTrace ? 2 : 1.2}
                   />
                   <text
                     y={radius + 13}
@@ -433,40 +816,134 @@ export function KnowledgeGraph({ facts, drawers, height }: { facts: GraphEdge[];
             })}
           </g>
         </svg>
-        {selected && (
+        {selected && activeDetail && (
           <div className="memory-graph-detail">
             <div className="memory-graph-detail-title">
-              <strong>{selected}</strong>
-              <button
-                className={`memory-action-btn${traceFrom === selected ? " active" : ""}`}
-                onClick={() => { setTraceFrom(traceFrom === selected ? null : selected); setTracePath(null); }}
-                title={traceFrom === selected ? "Cancel path tracing from this entity" : "Trace shortest path from this entity, then click another node"}
-              >
-                {traceFrom === selected ? "tracing from here..." : "trace path"}
-              </button>
-              <button onClick={() => { setSelected(null); setTracePath(null); }}>×</button>
+              <div className="memory-graph-detail-heading">
+                <strong>{activeDetail.entity}</strong>
+                {activeDetail.type && activeDetail.type !== "unknown" && (
+                  <span className="memory-graph-badge">{activeDetail.type}</span>
+                )}
+              </div>
+              <div className="memory-graph-detail-actions">
+                <button
+                  className={`memory-action-btn${traceFrom === selected ? " active" : ""}`}
+                  onClick={() => {
+                    setTraceFrom(traceFrom === selected ? null : selected);
+                    setTraceResult(null);
+                  }}
+                  title={traceFrom === selected ? "Cancel path tracing from this entity" : "Trace shortest path from this entity, then click another node"}
+                >
+                  {traceFrom === selected ? "tracing from here..." : "trace path"}
+                </button>
+                <button aria-label="Close entity details" onClick={() => { setSelected(null); setTraceResult(null); }}>×</button>
+              </div>
             </div>
-            {tracePath && tracePath.length > 1 && (
+
+            <div className="memory-graph-meta-row">
+              <span>{activeDetail.source === "full" ? "full store" : "current page"}{detailLoading ? " · syncing…" : ""}</span>
+              <span>
+                {activeDetail.outgoing.length} out · {activeDetail.incoming.length} in · {activeDetail.neighbors.length} neighbors
+                {(activeDetail.stats?.conflict_count ?? 0) > 0 && (
+                  <strong className="memory-graph-conflict"> · {activeDetail.stats!.conflict_count} conflict</strong>
+                )}
+              </span>
+            </div>
+
+            {traceResult && (
               <div className="memory-graph-trace">
-                <em>path: {tracePath.length - 1} hops</em>
-                <span>{tracePath.join(" → ")}</span>
+                {traceLoading && <em>tracing full KG…</em>}
+                {traceResult.found ? (
+                  <>
+                    <em>path: {traceResult.hops} hop{traceResult.hops === 1 ? "" : "s"} ({traceResult.source === "full" ? "full store" : "current page"})</em>
+                    {traceResult.edges.length > 0 ? (
+                      <div className="memory-graph-hops">
+                        {traceResult.edges.map((hop) => (
+                          <div key={`${hop.id}-${hop.hop}`} className="memory-graph-hop">
+                            <button type="button" className="memory-graph-entity-link" onClick={() => handleSelectEntity(hop.from)}>{hop.from}</button>
+                            <span className="memory-graph-hop-pred">{hop.direction === "incoming" ? `← ${hop.predicate} —` : `— ${hop.predicate} →`}</span>
+                            <button type="button" className="memory-graph-entity-link" onClick={() => handleSelectEntity(hop.to)}>{hop.to}</button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <span>{traceResult.nodes.join(" → ")}</span>
+                    )}
+                  </>
+                ) : (
+                  <em>{traceResult.source === "full" ? "no path found in full KG (max 5 hops)" : "no path found within the current page"}</em>
+                )}
               </div>
             )}
-            {tracePath && tracePath.length <= 1 && (
-              <div className="memory-graph-trace"><em>no path found within the current page</em></div>
-            )}
-            {selectedFacts.length === 0 && <div className="memory-graph-empty">No facts on the current page involve this entity.</div>}
-            {selectedFacts.map((fact) => (
-              <div key={fact.id} className="memory-fact">
-                <b>{fact.subject}</b>
-                <span>{fact.predicate}</span>
-                <b>{fact.object}</b>
+
+            {activeDetail.neighbors.length > 0 && (
+              <div className="memory-graph-section">
+                <em>adjacent entities ({activeDetail.neighbors.length})</em>
+                <div className="memory-graph-neighbors">
+                  {activeDetail.neighbors.slice(0, 12).map((neighbor) => (
+                    <button
+                      key={neighbor.name}
+                      type="button"
+                      className={`memory-graph-neighbor${neighbor.has_conflict ? " conflict" : ""}`}
+                      onClick={() => handleSelectEntity(neighbor.name)}
+                      title={`${neighbor.predicates.join(", ")} · max confidence ${formatConfidence(neighbor.max_confidence)}`}
+                    >
+                      <span>{neighbor.name}</span>
+                      <b>{neighbor.edge_count}</b>
+                    </button>
+                  ))}
+                </div>
               </div>
-            ))}
-            {mentionedDrawers.length > 0 && (
+            )}
+
+            {activeDetail.outgoing.length === 0 && activeDetail.incoming.length === 0 && (
+              <div className="memory-graph-empty">No facts involve this entity.</div>
+            )}
+
+            {activeDetail.outgoing.length > 0 && (
+              <div className="memory-graph-section">
+                <em>outgoing ({activeDetail.outgoing.length})</em>
+                {activeDetail.outgoing.map((fact) => (
+                  <div key={`out-${fact.id}`} className={`memory-fact${fact.conflict ? " conflict" : ""}`}>
+                    <div className="memory-fact-main">
+                      <b>{fact.subject}</b>
+                      <span>{fact.predicate}</span>
+                      <button type="button" className="memory-graph-entity-link" onClick={() => handleSelectEntity(fact.object)}>{fact.object}</button>
+                    </div>
+                    <div className="memory-fact-meta">
+                      <span>{formatConfidence(fact.confidence)}</span>
+                      {fact.extracted_at && <span>{formatShortTime(fact.extracted_at)}</span>}
+                      {fact.conflict && <strong className="memory-graph-conflict">conflict</strong>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {activeDetail.incoming.length > 0 && (
+              <div className="memory-graph-section">
+                <em>incoming ({activeDetail.incoming.length})</em>
+                {activeDetail.incoming.map((fact) => (
+                  <div key={`in-${fact.id}`} className={`memory-fact${fact.conflict ? " conflict" : ""}`}>
+                    <div className="memory-fact-main">
+                      <button type="button" className="memory-graph-entity-link" onClick={() => handleSelectEntity(fact.subject)}>{fact.subject}</button>
+                      <span>{fact.predicate}</span>
+                      <b>{fact.object}</b>
+                    </div>
+                    <div className="memory-fact-meta">
+                      <span>{formatConfidence(fact.confidence)}</span>
+                      {fact.extracted_at && <span>{formatShortTime(fact.extracted_at)}</span>}
+                      {fact.conflict && <strong className="memory-graph-conflict">conflict</strong>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {activeDetail.drawers.length > 0 && (
               <div className="memory-graph-mentions">
-                <em>mentioned in {mentionedDrawers.length} memor{mentionedDrawers.length === 1 ? "y" : "ies"}</em>
-                {mentionedDrawers.map((drawer) => (
+                <em>associated memories ({activeDetail.stats?.drawer_count ?? activeDetail.drawers.length})</em>
+                {activeDetail.drawers.map((drawer) => (
                   <div key={drawer.id} className="memory-graph-mention" title={drawer.preview}>
                     <b>{drawer.wing}/{drawer.room}</b>
                     <span>{drawer.preview}</span>
