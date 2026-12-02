@@ -1,4 +1,9 @@
 import crypto from "node:crypto";
+import {
+  normalizeToolError,
+  toolDescriptor,
+  wrapToolExecution
+} from "./tool-contract.mjs";
 
 function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
@@ -44,7 +49,15 @@ function linkAbort(parentSignal, controller) {
 async function runOne(task, executor, options) {
   const key = idempotencyKey(task);
   const cached = options.idempotency.get(key);
-  if (cached?.status === "completed") return { task, status: "deduplicated", key, result: cached.result };
+  if (cached?.status === "completed") {
+    return {
+      task,
+      status: "deduplicated",
+      key,
+      result: cached.result,
+      ...(cached.outcome ? { outcome: cached.outcome } : {})
+    };
+  }
 
   const controller = new AbortController();
   const unlink = linkAbort(options.signal, controller);
@@ -52,20 +65,54 @@ async function runOne(task, executor, options) {
     ? setTimeout(() => controller.abort(`task timeout after ${options.timeoutMs}ms`), options.timeoutMs)
     : undefined;
   options.controllers.add(controller);
-  try {
+
+  const descriptor = task.descriptor ?? toolDescriptor({
+    name: task.toolName,
+    namespace: task.namespace ?? null,
+    risk: task.risk ?? "medium",
+    sideEffect: task.readOnly === false ? "write" : "read",
+    resultContract: task.resultContract ?? options.resultContracts?.[task.toolName] ?? null
+  });
+
+  const wrapped = wrapToolExecution(descriptor, async (_invocation, contractContext) => {
     if (controller.signal.aborted) throw abortError(controller.signal.reason);
     const rawResult = await executor({ ...task, idempotencyKey: key }, {
-      signal: controller.signal,
-      idempotencyKey: key
+      signal: contractContext.signal,
+      idempotencyKey: key,
+      invocation: contractContext.invocation,
+      descriptor: contractContext.descriptor
     });
-    const result = options.resultMiddleware
-      ? await options.resultMiddleware(task, rawResult)
-      : rawResult;
-    options.idempotency.set(key, { status: "completed", result });
-    return { task, status: "completed", key, result };
+    // 单一结果校验所有权：若 descriptor 已声明 resultContract，由 wrapToolExecution 统一校验，
+    // 不再叠加第二套结果中间件；否则交由可选 resultMiddleware 单次校验。
+    if (options.resultMiddleware && !descriptor.resultContract) {
+      return options.resultMiddleware(task, rawResult, contractContext);
+    }
+    return rawResult;
+  });
+
+  try {
+    const outcome = await wrapped({
+      invocationId: task.invocationId ?? String(task.id ?? key),
+      toolName: task.toolName,
+      arguments: task.args ?? task.arguments ?? {},
+      source: task.source ?? "scheduler",
+      risk: task.risk ?? descriptor.risk,
+      reason: task.reason ?? null,
+      traceRef: key
+    }, { signal: controller.signal });
+
+    if (!outcome.ok) {
+      const normalized = normalizeToolError(outcome.error, { aborted: controller.signal.aborted });
+      const cancelled = controller.signal.aborted || normalized.cancelled;
+      return { task, status: cancelled ? "cancelled" : "failed", key, error: outcome.error, outcome };
+    }
+
+    options.idempotency.set(key, { status: "completed", result: outcome.result, outcome });
+    return { task, status: "completed", key, result: outcome.result, outcome };
   } catch (error) {
-    const cancelled = controller.signal.aborted || error?.code === "ABORT_ERR";
-    return { task, status: cancelled ? "cancelled" : "failed", key, error: String(error) };
+    const normalized = normalizeToolError(error, { aborted: controller.signal.aborted });
+    const cancelled = controller.signal.aborted || normalized.cancelled;
+    return { task, status: cancelled ? "cancelled" : "failed", key, error: normalized.message };
   } finally {
     if (timeout) clearTimeout(timeout);
     unlink();
@@ -104,6 +151,7 @@ export async function executeToolPlan(initialTasks, executor, options = {}) {
     idempotency: options.idempotency ?? new IdempotencyStore(),
     controllers: new Set(),
     resultMiddleware: options.resultMiddleware,
+    resultContracts: options.resultContracts,
     compensateOnFailure: options.compensateOnFailure !== false,
     compensators: options.compensators ?? {}
   };

@@ -1,10 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { buildAdvisorRequest } from "../../src/advisor.mjs";
-import { DapClient, createMemoryDapTransport } from "../../src/dap-client.mjs";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
-import { LspClient, createMemoryLspTransport } from "../../src/lsp-client.mjs";
-import { spawnProtocolProcess } from "../../src/protocol-transport.mjs";
+import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 interface ToolContextState {
   ctx?: ExtensionContext;
@@ -34,6 +31,13 @@ interface ProtocolProcessParams {
   timeoutMs?: number;
 }
 
+interface ProtocolToolsExtensionOptions {
+  loadAdvisor?: () => Promise<typeof import("../../src/advisor.mjs")>;
+  loadLsp?: () => Promise<Record<string, any>>;
+  loadDap?: () => Promise<Record<string, any>>;
+  loadMcp?: () => Promise<Record<string, any>>;
+}
+
 const PositionSchema = Type.Object({
   line: Type.Integer({ minimum: 0 }),
   character: Type.Integer({ minimum: 0 })
@@ -54,6 +58,24 @@ function formatJson(value: unknown): string {
 function evidenceFromText(text: string | undefined): Record<string, unknown> {
   const trimmed = String(text ?? "").trim();
   return trimmed ? { summary: trimmed } : {};
+}
+
+function degradedResponse(serviceName: string, status: string, reason: string, extra: Record<string, unknown> = {}): {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+} {
+  const payload: Record<string, unknown> = {
+    ok: false,
+    degraded: true,
+    service: serviceName,
+    status,
+    reason,
+    ...extra
+  };
+  return {
+    content: [{ type: "text", text: `${serviceName} unavailable (${status}): ${reason}` }],
+    details: payload
+  };
 }
 
 function resolveProtocolProcessParams(
@@ -85,20 +107,27 @@ function dapResponse(request: DapProbeMessage, body: Record<string, unknown> = {
   return { seq: 10_000 + request.seq, type: "response", request_seq: request.seq, command: request.command, success: true, body };
 }
 
-async function runLspProbe(params: ProtocolProcessParams & {
-  rootPath?: string;
-  documentPath?: string;
-  text?: string;
-  languageId?: string;
-  position?: { line: number; character: number };
-  includeDiagnostics?: boolean;
-}) {
+async function runLspProbe(
+  deps: Record<string, any>,
+  activeHandles: Set<{ close: () => void }>,
+  params: ProtocolProcessParams & {
+    rootPath?: string;
+    documentPath?: string;
+    text?: string;
+    languageId?: string;
+    position?: { line: number; character: number };
+    includeDiagnostics?: boolean;
+  }
+) {
+  const { LspClient, createMemoryLspTransport, spawnProtocolProcess } = deps;
   if (params.mode === "process" && !String(params.command ?? "").trim()) {
     throw new Error("LSP process command is required");
   }
   const processHandle = params.mode === "process"
     ? spawnProtocolProcess(String(params.command ?? ""), params.args ?? [], { cwd: params.cwd ?? params.rootPath ?? process.cwd() })
     : undefined;
+  if (processHandle) activeHandles.add(processHandle);
+
   const memoryTransport = processHandle ? undefined : createMemoryLspTransport({ name: "equaxis-memory-lsp" });
   const transport = processHandle?.transport ?? memoryTransport!.client;
   const documentPath = params.documentPath ?? "probe.js";
@@ -162,20 +191,25 @@ async function runLspProbe(params: ProtocolProcessParams & {
       transportErrors
     };
   } finally {
+    if (processHandle) activeHandles.delete(processHandle);
     processHandle?.close();
   }
 }
 
-
-async function runDapProbe(params: ProtocolProcessParams & {
-  source?: string;
-  breakpoints?: Array<{ line: number; column?: number; condition?: string; hitCondition?: string; logMessage?: string }>;
-  expression?: string;
-  request?: "launch" | "attach";
-  program?: string;
-  host?: string;
-  port?: number;
-}) {
+async function runDapProbe(
+  deps: Record<string, any>,
+  activeHandles: Set<{ close: () => void }>,
+  params: ProtocolProcessParams & {
+    source?: string;
+    breakpoints?: Array<{ line: number; column?: number; condition?: string; hitCondition?: string; logMessage?: string }>;
+    expression?: string;
+    request?: "launch" | "attach";
+    program?: string;
+    host?: string;
+    port?: number;
+  }
+) {
+  const { DapClient, createMemoryDapTransport, spawnProtocolProcess } = deps;
   const request = params.request ?? "launch";
   if (params.mode === "process" && !String(params.command ?? "").trim()) {
     throw new Error("DAP process command is required");
@@ -189,6 +223,8 @@ async function runDapProbe(params: ProtocolProcessParams & {
   const processHandle = params.mode === "process"
     ? spawnProtocolProcess(String(params.command ?? ""), params.args ?? [], { cwd: params.cwd ?? process.cwd() })
     : undefined;
+  if (processHandle) activeHandles.add(processHandle);
+
   const memoryTransport = processHandle ? undefined : createMemoryDapTransport();
   const transport = processHandle?.transport ?? memoryTransport!.client;
   const source = params.source ?? "probe.js";
@@ -288,38 +324,111 @@ async function runDapProbe(params: ProtocolProcessParams & {
       transportErrors
     };
   } finally {
+    if (processHandle) activeHandles.delete(processHandle);
     processHandle?.close();
   }
 }
 
-export default function protocolToolsExtension(pi: ExtensionAPI): void {
+export default function protocolToolsExtension(pi: ExtensionAPI, options: ProtocolToolsExtensionOptions = {}): void {
   const state: ToolContextState = {};
-  const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "protocol-tools", pi });
+  let services: ReturnType<typeof createExtensionRuntimeServices> | undefined;
+  const activeHandles = new Set<{ close: () => void }>();
+
+  function getServices() {
+    services ??= createExtensionRuntimeServices({ cwd: state.ctx?.cwd ?? process.cwd(), extensionId: "protocol-tools", pi });
+    return services;
+  }
+
+  // 扩展加载阶段零进程、零连接、零重模块导入；LSP/DAP/MCP/Advisor 全部包裹在惰性生命周期中
+  const advisorService = createLazyService({
+    name: "protocol-advisor",
+    owner: pi,
+    load: options.loadAdvisor ?? (() => import("../../src/advisor.mjs"))
+  });
+
+  const lspService = createLazyService({
+    name: "protocol-lsp",
+    owner: pi,
+    load: options.loadLsp ?? (async () => ({
+      ...(await import("../../src/lsp-client.mjs")),
+      ...(await import("../../src/protocol-transport.mjs")),
+      ...(await import("../../src/protocol-adapters.mjs")),
+      ...(await import("../../src/tool-contract.mjs"))
+    })),
+    dispose: async () => {
+      for (const handle of activeHandles) {
+        try { handle.close(); } catch { /* best effort */ }
+      }
+      activeHandles.clear();
+    }
+  });
+
+  const dapService = createLazyService({
+    name: "protocol-dap",
+    owner: pi,
+    load: options.loadDap ?? (async () => ({
+      ...(await import("../../src/dap-client.mjs")),
+      ...(await import("../../src/protocol-transport.mjs")),
+      ...(await import("../../src/protocol-adapters.mjs")),
+      ...(await import("../../src/tool-contract.mjs"))
+    })),
+    dispose: async () => {
+      for (const handle of activeHandles) {
+        try { handle.close(); } catch { /* best effort */ }
+      }
+      activeHandles.clear();
+    }
+  });
+
+  const mcpService = createLazyService({
+    name: "protocol-mcp",
+    owner: pi,
+    load: options.loadMcp ?? (async () => ({
+      ...(await import("../../src/mcp-result-adapter.mjs")),
+      ...(await import("../../src/cross-protocol-registry.mjs")),
+      ...(await import("../../src/protocol-adapters.mjs")),
+      ...(await import("../../src/tool-contract.mjs"))
+    }))
+  });
 
   function trace(event: string, data: Record<string, unknown> = {}): void {
     if (!state.ctx) return;
-    services.trace.record(state.ctx, event, data);
+    getServices().trace.record(state.ctx, event, data);
   }
 
   function updateStatus(ctx: ExtensionContext): void {
-    services.status.set(ctx, "equaxis-protocol", "Protocols ready");
+    const statuses = [advisorService.status, lspService.status, dapService.status, mcpService.status];
+    const summary = statuses.includes("degraded")
+      ? "Protocols degraded"
+      : statuses.includes("ready")
+        ? "Protocols ready"
+        : "Protocols idle";
+    getServices().status.set(ctx, "equaxis-protocol", summary);
   }
 
-  pi.registerTool({
+  const AdvisorParamsSchema = Type.Object({
+    kind: Type.Union([Type.Literal("tool_call"), Type.Literal("plan"), Type.Literal("result")], { description: "Decision type to review" }),
+    question: Type.Optional(Type.String({ description: "Question for the advisor" })),
+    risk: Type.Optional(Type.String({ description: "Risk level such as high, medium, or low" })),
+    steps: Type.Optional(Type.Integer({ minimum: 0, maximum: 100, description: "Number of plan steps" })),
+    needsReview: Type.Optional(Type.Boolean({ description: "Whether result review is explicitly requested" })),
+    evidence: Type.Optional(Type.String({ description: "Concise evidence summary; do not include credentials" }))
+  });
+
+  pi.registerTool<typeof AdvisorParamsSchema, Record<string, unknown>>({
     name: "advisor_consult",
     label: "Advisor Consult",
     description: "Build a redacted recommendation-only advisor request for high-risk tools, complex plans, or result reviews. Does not execute tools or approve actions.",
-    parameters: Type.Object({
-      kind: Type.Union([Type.Literal("tool_call"), Type.Literal("plan"), Type.Literal("result")], { description: "Decision type to review" }),
-      question: Type.Optional(Type.String({ description: "Question for the advisor" })),
-      risk: Type.Optional(Type.String({ description: "Risk level such as high, medium, or low" })),
-      steps: Type.Optional(Type.Integer({ minimum: 0, maximum: 100, description: "Number of plan steps" })),
-      needsReview: Type.Optional(Type.Boolean({ description: "Whether result review is explicitly requested" })),
-      evidence: Type.Optional(Type.String({ description: "Concise evidence summary; do not include credentials" }))
-    }),
+    parameters: AdvisorParamsSchema,
     async execute(_toolCallId, params) {
-      const config = services.config;
-      const request = buildAdvisorRequest({
+      const init = await advisorService.tryEnsure();
+      if (state.ctx) updateStatus(state.ctx);
+      if (!init.ok) {
+        trace("advisor_consult_degraded", { reason: init.reason });
+        return degradedResponse(advisorService.name, init.status, init.reason);
+      }
+      const config = getServices().config;
+      const request = init.value.buildAdvisorRequest({
         kind: params.kind,
         question: params.question,
         risk: params.risk,
@@ -340,73 +449,134 @@ export default function protocolToolsExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.registerTool({
+  const LspParamsSchema = Type.Object({
+    mode: Type.Optional(Type.Union([Type.Literal("memory"), Type.Literal("process")], { default: "memory" })),
+    command: Type.Optional(Type.String({ description: "External language server command; only used with mode=process" })),
+    args: Type.Optional(Type.Array(Type.String(), { maxItems: 32, description: "Arguments for the external language server" })),
+    cwd: Type.Optional(Type.String({ description: "Working directory for the external language server" })),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000, default: 15000, description: "Maximum wait per LSP request" })),
+    rootPath: Type.Optional(Type.String({ description: "Workspace root for the probe" })),
+    documentPath: Type.Optional(Type.String({ description: "Document path used in the probe" })),
+    text: Type.Optional(Type.String({ description: "Document text; TODO produces a sample diagnostic" })),
+    languageId: Type.Optional(Type.String({ description: "LSP language id" })),
+    position: Type.Optional(PositionSchema),
+    includeDiagnostics: Type.Optional(Type.Boolean({ default: true }))
+  });
+
+  pi.registerTool<typeof LspParamsSchema, Record<string, unknown>>({
     name: "lsp_probe",
     label: "LSP Probe",
     description: "Run an in-memory Language Server Protocol probe or connect to a configured external language server over stdio.",
-    parameters: Type.Object({
-      mode: Type.Optional(Type.Union([Type.Literal("memory"), Type.Literal("process")], { default: "memory" })),
-      command: Type.Optional(Type.String({ description: "External language server command; only used with mode=process" })),
-      args: Type.Optional(Type.Array(Type.String(), { maxItems: 32, description: "Arguments for the external language server" })),
-      cwd: Type.Optional(Type.String({ description: "Working directory for the external language server" })),
-      timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000, default: 15000, description: "Maximum wait per LSP request" })),
-      rootPath: Type.Optional(Type.String({ description: "Workspace root for the probe" })),
-      documentPath: Type.Optional(Type.String({ description: "Document path used in the probe" })),
-      text: Type.Optional(Type.String({ description: "Document text; TODO produces a sample diagnostic" })),
-      languageId: Type.Optional(Type.String({ description: "LSP language id" })),
-      position: Type.Optional(PositionSchema),
-      includeDiagnostics: Type.Optional(Type.Boolean({ default: true }))
-    }),
+    parameters: LspParamsSchema,
     async execute(_toolCallId, params) {
-      const result = await runLspProbe(resolveProtocolProcessParams(
-        params,
-        services.config.protocols.lsp,
-        "LSP"
-      ));
-      trace("lsp_probe", { mode: result.mode, diagnostics: result.diagnostics.length, definition: Boolean(result.definition) });
-      return {
-        content: [{ type: "text", text: formatJson(result) }],
-        details: result
-      };
+      const init = await lspService.tryEnsure();
+      if (state.ctx) updateStatus(state.ctx);
+      if (!init.ok) {
+        trace("lsp_probe_degraded", { reason: init.reason });
+        return degradedResponse(lspService.name, init.status, init.reason, { mode: params.mode ?? "memory" });
+      }
+      try {
+        const resolved = resolveProtocolProcessParams(params, getServices().config.protocols.lsp, "LSP");
+        let result;
+        if (typeof init.value.createProtocolAdapterExecutor === "function") {
+          const executeLsp = init.value.createProtocolAdapterExecutor({
+            descriptor: { name: "lsp_probe", kind: "lsp", mode: resolved.mode ?? "memory" },
+            transport: (args: Record<string, unknown>) => runLspProbe(init.value, activeHandles, args)
+          });
+          const outcome = await executeLsp({ toolName: "lsp_probe", arguments: resolved });
+          if (!outcome.ok) {
+            trace("lsp_probe_degraded", { reason: outcome.error, mode: params.mode ?? "memory" });
+            return degradedResponse(lspService.name, "degraded", outcome.error ?? "LSP probe failed", { mode: params.mode ?? "memory" });
+          }
+          result = outcome.result;
+        } else {
+          result = await runLspProbe(init.value, activeHandles, resolved);
+        }
+        trace("lsp_probe", { mode: result.mode, diagnostics: result.diagnostics.length, definition: Boolean(result.definition) });
+        return {
+          content: [{ type: "text", text: formatJson(result) }],
+          details: result
+        };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        trace("lsp_probe_degraded", { reason, mode: params.mode ?? "memory" });
+        return degradedResponse(lspService.name, "degraded", reason, { mode: params.mode ?? "memory" });
+      }
     }
   });
 
-  pi.registerTool({
+  const DapParamsSchema = Type.Object({
+    mode: Type.Optional(Type.Union([Type.Literal("memory"), Type.Literal("process")], { default: "memory" })),
+    command: Type.Optional(Type.String({ description: "External debug adapter command; only used with mode=process" })),
+    args: Type.Optional(Type.Array(Type.String(), { maxItems: 32, description: "Arguments for the external debug adapter" })),
+    cwd: Type.Optional(Type.String({ description: "Working directory for the external debug adapter" })),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000, default: 15000, description: "Maximum wait per DAP request" })),
+    request: Type.Optional(Type.Union([Type.Literal("launch"), Type.Literal("attach")], { default: "launch", description: "Start a configured program or attach to a debugpy server" })),
+    source: Type.Optional(Type.String({ description: "Source path or URI for breakpoint and stack-frame requests" })),
+    breakpoints: Type.Optional(Type.Array(BreakpointSchema, { maxItems: 20 })),
+    expression: Type.Optional(Type.String({ description: "Expression for the evaluate request" })),
+    program: Type.Optional(Type.String({ description: "Program passed to a DAP launch request" })),
+    host: Type.Optional(Type.String({ description: "Debug server host for attach requests" })),
+    port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535, description: "Debug server port for attach requests" }))
+  });
+
+  pi.registerTool<typeof DapParamsSchema, Record<string, unknown>>({
     name: "dap_probe",
     label: "DAP Probe",
     description: "Run an in-memory Debug Adapter Protocol probe or connect to an external debug adapter over stdio.",
-    parameters: Type.Object({
-      mode: Type.Optional(Type.Union([Type.Literal("memory"), Type.Literal("process")], { default: "memory" })),
-      command: Type.Optional(Type.String({ description: "External debug adapter command; only used with mode=process" })),
-      args: Type.Optional(Type.Array(Type.String(), { maxItems: 32, description: "Arguments for the external debug adapter" })),
-      cwd: Type.Optional(Type.String({ description: "Working directory for the external debug adapter" })),
-      timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 120000, default: 15000, description: "Maximum wait per DAP request" })),
-      request: Type.Optional(Type.Union([Type.Literal("launch"), Type.Literal("attach")], { default: "launch", description: "Start a configured program or attach to a debugpy server" })),
-      source: Type.Optional(Type.String({ description: "Source path or URI for breakpoint and stack-frame requests" })),
-      breakpoints: Type.Optional(Type.Array(BreakpointSchema, { maxItems: 20 })),
-      expression: Type.Optional(Type.String({ description: "Expression for the evaluate request" })),
-      program: Type.Optional(Type.String({ description: "Program passed to a DAP launch request" })),
-      host: Type.Optional(Type.String({ description: "Debug server host for attach requests" })),
-      port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535, description: "Debug server port for attach requests" }))
-    }),
+    parameters: DapParamsSchema,
     async execute(_toolCallId, params) {
-      const result = await runDapProbe(resolveProtocolProcessParams(
-        params,
-        services.config.protocols.dap,
-        "DAP"
-      ));
-      trace("dap_probe", { mode: result.mode, request: result.request, phase: result.session.phase, breakpoints: result.breakpoints.length, threads: result.threads.length });
-      return {
-        content: [{ type: "text", text: formatJson(result) }],
-        details: result
-      };
+      const init = await dapService.tryEnsure();
+      if (state.ctx) updateStatus(state.ctx);
+      if (!init.ok) {
+        trace("dap_probe_degraded", { reason: init.reason });
+        return degradedResponse(dapService.name, init.status, init.reason, { mode: params.mode ?? "memory" });
+      }
+      try {
+        const resolved = resolveProtocolProcessParams(params, getServices().config.protocols.dap, "DAP");
+        let result;
+        if (typeof init.value.createProtocolAdapterExecutor === "function") {
+          const executeDap = init.value.createProtocolAdapterExecutor({
+            descriptor: { name: "dap_probe", kind: "dap", mode: resolved.mode ?? "memory" },
+            transport: (args: Record<string, unknown>) => runDapProbe(init.value, activeHandles, args)
+          });
+          const outcome = await executeDap({ toolName: "dap_probe", arguments: resolved });
+          if (!outcome.ok) {
+            trace("dap_probe_degraded", { reason: outcome.error, mode: params.mode ?? "memory" });
+            return degradedResponse(dapService.name, "degraded", outcome.error ?? "DAP probe failed", { mode: params.mode ?? "memory" });
+          }
+          result = outcome.result;
+        } else {
+          result = await runDapProbe(init.value, activeHandles, resolved);
+        }
+        trace("dap_probe", { mode: result.mode, request: result.request, phase: result.session.phase, breakpoints: result.breakpoints.length, threads: result.threads.length });
+        return {
+          content: [{ type: "text", text: formatJson(result) }],
+          details: result
+        };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        trace("dap_probe_degraded", { reason, mode: params.mode ?? "memory" });
+        return degradedResponse(dapService.name, "degraded", reason, { mode: params.mode ?? "memory" });
+      }
     }
   });
 
   pi.on("session_start", async (_event, ctx) => {
     state.ctx = ctx;
-    services.configure(ctx.cwd);
+    const active = getServices();
+    active.configure(ctx.cwd);
     updateStatus(ctx);
-    trace("protocol_tools_started", { advisorEnabled: Boolean(services.config.advisor?.enabled) });
+    trace("protocol_tools_started", { advisorEnabled: Boolean(active.config.advisor?.enabled), lazy: true });
+  });
+
+  pi.on("session_shutdown", async () => {
+    await Promise.all([
+      advisorService.dispose(),
+      lspService.dispose(),
+      dapService.dispose(),
+      mcpService.dispose()
+    ]);
+    state.ctx = undefined;
   });
 }
