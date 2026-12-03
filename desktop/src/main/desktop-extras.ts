@@ -1053,7 +1053,7 @@ async function runPiEphemeralCli(
   return await new Promise<string | null>((resolve) => {
     const child = spawn(process.execPath, options.args, {
       cwd: options.cwd,
-      env: { ...process.env, NO_COLOR: "1" },
+      env: { ...process.env, NO_COLOR: "1", ELECTRON_RUN_AS_NODE: "1" },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
     });

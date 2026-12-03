@@ -36,6 +36,7 @@ export async function loadMainModule(name) {
     buildPromise = (async () => {
       fs.mkdirSync(cacheDir, { recursive: true });
       const entries = [
+        "paths.ts",
         "permission-modes.ts",
         "native-client.ts",
         "preview-manager.ts",
