@@ -185,7 +185,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
           {menuOpen ? (
             <div
               data-testid="preview-globe-menu"
-              className="absolute left-0 top-8 z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-xl"
+              style={{ boxShadow: "var(--shadow-popover)" }}
+              className="eq-modal-enter absolute left-0 top-8 z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
             >
               {scripts.length > 0 ? (
                 <>
@@ -304,9 +305,9 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
               isRunning
                 ? "bg-[var(--accent-primary)]"
                 : isStarting
-                  ? "animate-pulse bg-amber-400"
+                  ? "animate-pulse bg-[var(--status-warn)]"
                   : status === "error"
-                    ? "bg-rose-400"
+                    ? "bg-[var(--status-danger)]"
                     : "bg-[var(--text-muted)]/50"
             }`}
           />
@@ -332,7 +333,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
               type="button"
               onClick={() => void stopPreview()}
               title={isZh ? "停止预览服务" : "Stop dev server"}
-              className="flex h-7 items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/20"
+              className="flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition hover:bg-[var(--status-danger)]/20"
             >
               <Square className="h-3 w-3 fill-current" />
               <span className="hidden sm:inline">{isZh ? "停止" : "Stop"}</span>
@@ -413,7 +414,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
           </div>
         ) : (
           <div className="mx-auto flex max-w-sm flex-col items-center text-center">
-            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-sm">
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)]">
               <Globe className="h-5 w-5" />
             </div>
             <h3 className="text-sm font-semibold text-[var(--text-primary)]">
@@ -424,7 +425,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
             </p>
 
             {status === "error" && previewState?.error ? (
-              <div className="mt-3 w-full rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-left text-[11px] text-rose-300">
+              <div className="mt-3 w-full rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3 py-2 text-left text-[11px] text-[var(--status-danger)]">
                 <div className="font-medium">{previewState.error}</div>
                 {rawLogs.length > 0 && !showLogs ? (
                   <button
@@ -443,7 +444,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
                 <button
                   type="button"
                   onClick={() => void handleStart()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-hover)]"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)]"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
                   <span>{isZh ? `启动 ${selectedScript}` : `Start ${selectedScript}`}</span>
@@ -510,7 +511,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
                   key={entry.id}
                   className={
                     entry.stream === "stderr"
-                      ? "text-rose-400"
+                      ? "text-[var(--status-danger)]"
                       : entry.stream === "system"
                         ? "text-[var(--accent-primary)]"
                         : "text-[var(--text-secondary)]"

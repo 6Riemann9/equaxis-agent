@@ -58,9 +58,9 @@ function sourceBadgeStyle(source: ScheduledTaskItem["source"]): string {
     case "desktop":
       return "border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] text-[var(--accent-primary)]";
     case "goal":
-      return "border-amber-500/35 bg-amber-500/12 text-amber-300";
+      return "border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
     case "routine":
-      return "border-emerald-500/35 bg-emerald-500/12 text-emerald-300";
+      return "border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] text-[var(--status-ok)]";
     default:
       return "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]";
   }
@@ -285,7 +285,7 @@ export const ScheduledTasksView: React.FC = () => {
             <button
               type="button"
               onClick={() => (formOpen && !editingId ? setFormOpen(false) : openNewForm())}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-4 w-4" />
               <span>{isZh ? "新建定时任务" : "New task"}</span>
@@ -294,12 +294,12 @@ export const ScheduledTasksView: React.FC = () => {
         </div>
 
         {errorMsg && (
-          <div className="flex items-center justify-between rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-[12.5px] text-rose-300">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-2.5 text-[12.5px] text-[var(--status-danger)]">
             <span>{errorMsg}</span>
             <button
               type="button"
               onClick={() => setErrorMsg(null)}
-              className="rounded p-1 hover:bg-rose-500/20"
+              className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -310,7 +310,7 @@ export const ScheduledTasksView: React.FC = () => {
         {formOpen && (
           <form
             onSubmit={(e) => void handleSave(e)}
-            className="rounded-2xl border border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] p-5 shadow-sm"
+            className="rounded-2xl border border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] p-5"
           >
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
@@ -468,8 +468,10 @@ export const ScheduledTasksView: React.FC = () => {
                     }`}
                   >
                     <span
-                      className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                        isolatedWorktree ? "translate-x-4" : "translate-x-0"
+                      className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full transition-transform ${
+                        isolatedWorktree
+                          ? "translate-x-4 bg-[var(--accent-ink)]"
+                          : "translate-x-0 bg-[var(--bg-surface)]"
                       }`}
                     />
                   </button>
@@ -507,7 +509,7 @@ export const ScheduledTasksView: React.FC = () => {
               <button
                 type="submit"
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
                 {saving ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -579,7 +581,7 @@ export const ScheduledTasksView: React.FC = () => {
               <button
                 type="button"
                 onClick={openNewForm}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 <Plus className="h-4 w-4" />
                 <span>{isZh ? "新建定时任务" : "New task"}</span>
@@ -626,10 +628,10 @@ export const ScheduledTasksView: React.FC = () => {
                           <span
                             className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium ${
                               task.lastStatus === "ok"
-                                ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
+                                ? "border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                                 : task.lastStatus === "error"
-                                  ? "border-rose-500/35 bg-rose-500/12 text-rose-300"
-                                  : "border-amber-500/35 bg-amber-500/12 text-amber-300"
+                                  ? "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                                  : "border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
                             }`}
                           >
                             {task.lastStatus === "ok"
@@ -652,7 +654,7 @@ export const ScheduledTasksView: React.FC = () => {
                       </p>
 
                       {task.lastError && (
-                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] break-all text-rose-300">
+                        <div className="rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2.5 py-1.5 font-mono text-[11px] break-all text-[var(--status-danger)]">
                           {task.lastError}
                         </div>
                       )}
@@ -701,8 +703,10 @@ export const ScheduledTasksView: React.FC = () => {
                         }`}
                       >
                         <span
-                          className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                            task.enabled ? "translate-x-4" : "translate-x-0"
+                          className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full transition-transform ${
+                            task.enabled
+                              ? "translate-x-4 bg-[var(--accent-ink)]"
+                              : "translate-x-0 bg-[var(--bg-surface)]"
                           }`}
                         />
                       </button>
@@ -737,7 +741,7 @@ export const ScheduledTasksView: React.FC = () => {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleDelete(task.id)}
-                            className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-500"
+                            className="rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2 py-1 text-[11px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20"
                           >
                             {isZh ? "确认删除" : "Delete"}
                           </button>
@@ -754,7 +758,7 @@ export const ScheduledTasksView: React.FC = () => {
                           type="button"
                           onClick={() => setConfirmDeleteId(task.id)}
                           title={isZh ? "删除定时任务" : "Delete"}
-                          className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] transition-colors hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-400"
+                          className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>

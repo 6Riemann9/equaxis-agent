@@ -34,6 +34,7 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   const settingsFile = path.join(tempDir, "desktop-settings.json");
   const initial = readDesktopSettings(settingsFile);
   assert.equal(initial.appearance.theme, "dark");
+  assert.equal(initial.appearance.brandTheme, "obsidian");
   assert.equal(initial.appearance.accentColor, "teal");
   assert.equal(initial.code.allowBypassInSandbox, false);
   assert.equal(initial.code.codeFontSize, 13);
@@ -41,7 +42,7 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   const updated = updateDesktopSettings(
     {
       profile: { displayName: "  Ada  ", avatar: "AE", workRole: "architecture" },
-      appearance: { theme: "system", accentColor: "cobalt", motion: "reduced" },
+      appearance: { theme: "system", brandTheme: "celadon", accentColor: "cobalt", motion: "reduced" },
       code: { codeFontSize: 99, darkCodeTheme: "tokyo-night", allowBypassInSandbox: true },
       system: { quickEntryShortcut: "Ctrl+Shift+E", systemTray: false }
     },
@@ -51,6 +52,7 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   assert.equal(updated.profile.displayName, "Ada");
   assert.equal(updated.profile.avatar, "AE");
   assert.equal(updated.appearance.theme, "system");
+  assert.equal(updated.appearance.brandTheme, "celadon");
   assert.equal(updated.appearance.accentColor, "cobalt");
   assert.equal(updated.appearance.motion, "reduced");
   assert.equal(updated.code.codeFontSize, 18); // 越界自动钳位到 18
@@ -62,11 +64,12 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   // 非法值写回时保持原值不被污染
   const afterBad = updateDesktopSettings(
     {
-      appearance: { theme: "bogus", accentColor: "neon-pink" }
+      appearance: { theme: "bogus", brandTheme: "neon", accentColor: "neon-pink" }
     },
     settingsFile
   );
   assert.equal(afterBad.appearance.theme, "system");
+  assert.equal(afterBad.appearance.brandTheme, "celadon");
   assert.equal(afterBad.appearance.accentColor, "cobalt");
 });
 

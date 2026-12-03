@@ -4,6 +4,7 @@ import {
   type AgentStreamEvent,
   type ApprovalItem,
   type BootstrapPayload,
+  type BrandThemeId,
   type ChatMessage,
   type CompanionOverviewData,
   type CompanionTaskSummary,
@@ -139,6 +140,7 @@ function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
 }
 
 const THEME_STORAGE_KEY = "equaxis.desktop.theme";
+const BRAND_THEME_STORAGE_KEY = "equaxis.desktop.brandTheme";
 const LOCALE_STORAGE_KEY = "equaxis.desktop.locale";
 const VERBOSITY_STORAGE_KEY = "equaxis.desktop.verbosity";
 
@@ -150,6 +152,16 @@ function readInitialThemePreference(): ThemePreference {
     // ignore
   }
   return "dark";
+}
+
+function readInitialBrandTheme(): BrandThemeId {
+  try {
+    const saved = localStorage.getItem(BRAND_THEME_STORAGE_KEY);
+    if (saved === "obsidian" || saved === "celadon" || saved === "atelier") return saved;
+  } catch {
+    // ignore
+  }
+  return "obsidian";
 }
 
 function readInitialLocale(): Locale {
@@ -182,10 +194,11 @@ const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
   },
   appearance: {
     theme: readInitialThemePreference(),
+    brandTheme: readInitialBrandTheme(),
     accentColor: "teal",
     locale: readInitialLocale(),
     interfaceFont: "sans",
-    responseFont: "serif",
+    responseFont: "sans",
     transcriptTextSize: "medium",
     motion: "system"
   },
@@ -227,15 +240,15 @@ const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
 };
 
 const INTERFACE_FONT_STACKS = {
-  sans: '"Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   system: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
   serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif'
 } as const;
 
 const RESPONSE_FONT_STACKS = {
   serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif',
-  sans: '"Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-  mono: '"JetBrains Mono", "Cascadia Code", ui-monospace, monospace'
+  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  mono: '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, monospace'
 } as const;
 
 const TRANSCRIPT_SIZE_VALUES = {
@@ -245,7 +258,7 @@ const TRANSCRIPT_SIZE_VALUES = {
 } as const;
 
 const DEFAULT_CODE_FONT_STACK =
-  '"JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
 export function buildCodeFontStack(customFont: string): string {
   const safe = customFont.replace(/["\\;{}]/g, "").trim();
@@ -267,12 +280,26 @@ export function resolveThemePreference(pref: ThemePreference): ThemeMode {
   return "dark";
 }
 
-function applyThemeToDom(theme: ThemeMode) {
+export function resolveBrandTheme(
+  appearance: DesktopSettings["appearance"],
+  resolvedTheme: ThemeMode
+): BrandThemeId {
+  if (resolvedTheme === "dark") return "obsidian";
+  return appearance.brandTheme === "atelier" ? "atelier" : "celadon";
+}
+
+function applyThemeToDom(theme: ThemeMode, brandTheme: BrandThemeId) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
+  const bgMap: Record<BrandThemeId, string> = {
+    obsidian: "#0C0D10",
+    celadon: "#F2F6F8",
+    atelier: "#F7F5EF"
+  };
   root.classList.remove("dark", "light");
   root.classList.add(theme);
-  root.style.backgroundColor = theme === "dark" ? "#111418" : "#F6F8FA";
+  root.dataset.brand = brandTheme;
+  root.style.backgroundColor = bgMap[brandTheme] ?? "#0C0D10";
 }
 
 function applyLocaleToDom(locale: Locale) {
@@ -280,9 +307,13 @@ function applyLocaleToDom(locale: Locale) {
   document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
 }
 
-function applySettingsToDom(settings: DesktopSettings): ThemeMode {
+function applySettingsToDom(settings: DesktopSettings): {
+  theme: ThemeMode;
+  brandTheme: BrandThemeId;
+} {
   const resolved = resolveThemePreference(settings.appearance.theme);
-  applyThemeToDom(resolved);
+  const brandTheme = resolveBrandTheme(settings.appearance, resolved);
+  applyThemeToDom(resolved, brandTheme);
   applyLocaleToDom(settings.appearance.locale);
   if (typeof document !== "undefined") {
     const root = document.documentElement;
@@ -307,7 +338,7 @@ function applySettingsToDom(settings: DesktopSettings): ThemeMode {
     const codePx = Math.max(11, Math.min(18, Math.round(settings.code.codeFontSize || 13)));
     root.style.setProperty("--font-code-size", `${codePx}px`);
   }
-  return resolved;
+  return { theme: resolved, brandTheme };
 }
 
 function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch): DesktopSettings {
@@ -362,6 +393,7 @@ export interface DesktopState {
   // Preferences & Unified Settings
   settings: DesktopSettings;
   theme: ThemeMode;
+  brandTheme: BrandThemeId;
   themePreference: ThemePreference;
   locale: Locale;
   verbosity: VerbosityMode;
@@ -456,6 +488,7 @@ export interface DesktopState {
   // Preferences & Settings actions
   updateSettings: (patch: DesktopSettingsPatch) => Promise<void>;
   setTheme: (theme: ThemeMode) => void;
+  setBrandTheme: (brandTheme: BrandThemeId) => void;
   toggleTheme: () => void;
   setLocale: (locale: Locale) => void;
   toggleLocale: () => void;
@@ -577,7 +610,7 @@ export interface DesktopState {
 }
 
 const initialThemePref = DEFAULT_CLIENT_SETTINGS.appearance.theme;
-const initialTheme = applySettingsToDom(DEFAULT_CLIENT_SETTINGS);
+const initialDomVisuals = applySettingsToDom(DEFAULT_CLIENT_SETTINGS);
 const initialLocale = DEFAULT_CLIENT_SETTINGS.appearance.locale;
 const initialVerbosity = readInitialVerbosity();
 const initialPaneLayout = readInitialPaneLayout();
@@ -596,7 +629,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   commandPaletteOpen: false,
 
   settings: DEFAULT_CLIENT_SETTINGS,
-  theme: initialTheme,
+  theme: initialDomVisuals.theme,
+  brandTheme: initialDomVisuals.brandTheme,
   themePreference: initialThemePref,
   locale: initialLocale,
   verbosity: initialVerbosity,
@@ -734,13 +768,15 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         const resolved = applySettingsToDom(serverSettings);
         try {
           localStorage.setItem(THEME_STORAGE_KEY, serverSettings.appearance.theme);
+          localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
           localStorage.setItem(LOCALE_STORAGE_KEY, serverSettings.appearance.locale);
         } catch {
           // ignore
         }
         set({
           settings: serverSettings,
-          theme: resolved,
+          theme: resolved.theme,
+          brandTheme: resolved.brandTheme,
           themePreference: serverSettings.appearance.theme,
           locale: serverSettings.appearance.locale
         });
@@ -751,8 +787,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         mediaQuery.addEventListener?.("change", () => {
           const cur = get().settings;
           if (cur.appearance.theme === "system") {
-            const nextTheme = applySettingsToDom(cur);
-            set({ theme: nextTheme });
+            const nextVisuals = applySettingsToDom(cur);
+            set({ theme: nextVisuals.theme, brandTheme: nextVisuals.brandTheme });
           }
         });
       }
@@ -852,16 +888,18 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
   updateSettings: async (patch) => {
     const optimistic = mergeSettingsPatch(get().settings, patch);
-    const resolvedTheme = applySettingsToDom(optimistic);
+    const resolved = applySettingsToDom(optimistic);
     try {
       localStorage.setItem(THEME_STORAGE_KEY, optimistic.appearance.theme);
+      localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
       localStorage.setItem(LOCALE_STORAGE_KEY, optimistic.appearance.locale);
     } catch {
       // ignore
     }
     set({
       settings: optimistic,
-      theme: resolvedTheme,
+      theme: resolved.theme,
+      brandTheme: resolved.brandTheme,
       themePreference: optimistic.appearance.theme,
       locale: optimistic.appearance.locale
     });
@@ -871,7 +909,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       const savedResolved = applySettingsToDom(saved);
       set({
         settings: saved,
-        theme: savedResolved,
+        theme: savedResolved.theme,
+        brandTheme: savedResolved.brandTheme,
         themePreference: saved.appearance.theme,
         locale: saved.appearance.locale
       });
@@ -884,9 +923,16 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     void get().updateSettings({ appearance: { theme } });
   },
 
+  setBrandTheme: (brandTheme) => {
+    const theme: ThemePreference = brandTheme === "obsidian" ? "dark" : "light";
+    void get().updateSettings({ appearance: { brandTheme, theme } });
+  },
+
   toggleTheme: () => {
-    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
-    void get().updateSettings({ appearance: { theme: next } });
+    const order: BrandThemeId[] = ["obsidian", "celadon", "atelier"];
+    const idx = order.indexOf(get().brandTheme);
+    const next = order[(idx + 1) % order.length];
+    get().setBrandTheme(next);
   },
 
   setLocale: (locale) => {

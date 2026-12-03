@@ -1,13 +1,14 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN" class="dark" data-brand="obsidian">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Equaxis Desktop</title>
+    <link rel="stylesheet" href="./fonts/fonts.css" />
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='6' fill='%23111418'/%3E%3Cpath d='M12 5v14M6 8.5h12M6 15.5h12' stroke='%2322B8A6' stroke-width='1.8' stroke-linecap='round'/%3E%3Cpath d='M12 9.2L14.8 12 12 14.8 9.2 12z' fill='%23E6EDF5'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='6' fill='%230C0D10'/%3E%3Cpath d='M4.5 4.2H7.4V19.8H4.5Z' fill='%23F3F5F9'/%3E%3Cpath d='M4.5 4.2H13.4V7.0H4.5Z' fill='%23F3F5F9'/%3E%3Cpath d='M4.5 10.6H17.4L15.6 13.4H4.5Z' fill='%23F3F5F9'/%3E%3Cpath d='M4.5 17.0H19.5V19.8H4.5Z' fill='%23F3F5F9'/%3E%3Ccircle cx='17.6' cy='6.2' r='2.2' fill='%23E5484D'/%3E%3C/svg%3E"
     />
     <style>
       html,
@@ -17,15 +18,21 @@
         padding: 0;
         width: 100%;
         height: 100%;
-        background-color: #111418;
-        color: #e6edf5;
+        background-color: #0c0d10;
+        color: #f3f5f9;
         overflow: hidden;
       }
-      html.light,
-      html.light body,
-      html.light #root {
-        background-color: #f6f8fa;
-        color: #0f172a;
+      html[data-brand="celadon"],
+      html[data-brand="celadon"] body,
+      html[data-brand="celadon"] #root {
+        background-color: #f2f6f8;
+        color: #16222e;
+      }
+      html[data-brand="atelier"],
+      html[data-brand="atelier"] body,
+      html[data-brand="atelier"] #root {
+        background-color: #f7f5ef;
+        color: #1b1916;
       }
     </style>
   </head>

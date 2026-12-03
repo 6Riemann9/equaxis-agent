@@ -260,7 +260,7 @@ const MessageRow: React.FC<{
       {/* Direct-on-canvas Equaxis prose layout */}
       <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
-          <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+          <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--text-primary)]">
             <EquaxisMark className="h-3.5 w-3.5" />
           </span>
           <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
@@ -353,7 +353,7 @@ const MessageRow: React.FC<{
                 <button
                   type="button"
                   onClick={onExecuteAuto}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
                 >
                   <Play className="h-3 w-3" />
                   {translate(locale, "planExecAuto")}
@@ -508,7 +508,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             </div>
           ) : (
             <div className={`mx-auto flex min-h-full ${widthClass} flex-col items-center justify-center py-8`}>
-              <div className="mb-3.5 flex items-center justify-center text-[var(--accent-primary)]">
+              <div className="mb-3.5 flex items-center justify-center text-[var(--text-primary)]">
                 <EquaxisMark className="h-10 w-10" />
               </div>
 
@@ -597,7 +597,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               setStickToBottom(true);
               virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
             }}
-            className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] shadow-lg hover:border-[var(--accent-primary)]"
+            style={{ boxShadow: "var(--shadow-popover)" }}
+            className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
           >
             <ArrowDown className="h-3 w-3 text-[var(--accent-primary)]" />
             {translate(locale, "jumpBottom")}
@@ -636,7 +637,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                 <button
                   type="button"
                   onClick={() => void resolveApproval(item.id, "approve")}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--status-ok)] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18"
                 >
                   <Check className="h-3 w-3" />
                   {locale === "zh" ? "批准" : "Approve"}

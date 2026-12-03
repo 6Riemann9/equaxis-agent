@@ -1,5 +1,7 @@
-import React from "react";
+import React, { useRef } from "react";
 import { ChevronDown } from "lucide-react";
+import { useSpringIndicator } from "../../lib/spring";
+import { useDesktopStore } from "../../store/useDesktopStore";
 
 export const SettingSection: React.FC<{
   title: string;
@@ -69,8 +71,10 @@ export const ToggleSwitch: React.FC<{
     }`}
   >
     <span
-      className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
-        checked ? "translate-x-5" : "translate-x-0.5"
+      className={`pointer-events-none inline-block h-4 w-4 rounded-full transition-transform ${
+        checked
+          ? "translate-x-5 bg-[var(--accent-ink)]"
+          : "translate-x-0.5 bg-[var(--bg-surface)]"
       }`}
     />
   </button>
@@ -93,20 +97,41 @@ export function SegmentedControl<T extends string>({
   onChange: (next: T) => void;
   disabled?: boolean;
 }) {
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
+  const locale = useDesktopStore((s) => s.locale);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const pillRef = useSpringIndicator<T>({
+    containerRef,
+    activeKey: value,
+    itemSelector: (val) => `[data-seg-val="${val}"]`,
+    axis: "x",
+    brandTheme,
+    layoutDeps: [locale, options.length]
+  });
+
   return (
-    <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+    <div
+      ref={containerRef}
+      className="relative inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]"
+    >
+      <div
+        ref={pillRef}
+        aria-hidden="true"
+        className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150"
+      />
       {options.map((opt) => {
         const active = value === opt.value;
         return (
           <button
             key={opt.value}
             type="button"
+            data-seg-val={opt.value}
             disabled={disabled}
             title={opt.title}
             onClick={() => onChange(opt.value)}
-            className={`inline-flex items-center justify-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors disabled:opacity-50 ${
+            className={`relative z-10 inline-flex items-center justify-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors active:scale-[0.97] disabled:opacity-50 ${
               active
-                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
+                ? "font-semibold text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
@@ -142,7 +167,7 @@ export function SelectControl<T extends string>({
         value={value}
         disabled={disabled}
         onChange={(e) => onChange(e.target.value as T)}
-        className="h-8 w-full appearance-none rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] pr-8 pl-2.5 text-[12px] font-medium text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent-primary)]/60 focus:border-[var(--accent-primary)] disabled:opacity-50"
+        className="h-8 w-full appearance-none rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] pr-8 pl-2.5 text-[12px] font-medium text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent-primary)]/60 focus:border-[var(--accent-primary)] disabled:opacity-50"
       >
         {options.map((opt) => (
           <option key={opt.value} value={opt.value}>

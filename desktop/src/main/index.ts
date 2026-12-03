@@ -9,20 +9,41 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   powerSaveBlocker,
   protocol,
   shell,
   Tray
 } from "electron";
-import type { DesktopSettings } from "../shared/protocol.js";
+import type { BrandThemeId, DesktopSettings } from "../shared/protocol.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
 
 const APP_SCHEME = "equaxis";
-const EQUAXIS_OBSIDIAN_BG = "#111418";
-const EQUAXIS_TOPBAR_BG = "#0C0F13";
-const EQUAXIS_SYMBOL_COLOR = "#98A6B8";
+
+const BRAND_WINDOW_CHROME: Record<
+  BrandThemeId,
+  { bg: string; topbar: string; symbol: string }
+> = {
+  obsidian: { bg: "#0C0D10", topbar: "#0F1115", symbol: "#959CB0" },
+  celadon: { bg: "#F2F6F8", topbar: "#E9EFF3", symbol: "#4C6073" },
+  atelier: { bg: "#F7F5EF", topbar: "#EFECE4", symbol: "#645D53" }
+};
+
+function resolveWindowChrome(settings: DesktopSettings) {
+  const pref = settings.appearance.theme;
+  const isDark =
+    pref === "dark"
+      ? true
+      : pref === "light"
+        ? false
+        : nativeTheme.shouldUseDarkColors;
+  if (isDark) return BRAND_WINDOW_CHROME.obsidian;
+  return settings.appearance.brandTheme === "atelier"
+    ? BRAND_WINDOW_CHROME.atelier
+    : BRAND_WINDOW_CHROME.celadon;
+}
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -51,13 +72,16 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 function createTrayIcon() {
-  // 16x16 Equaxis Obsidian + 玉青平衡坐标轴几何 SVG 托盘图标
+  // 16x16 Equaxis 实心游标 E + 徕卡朱红信号锚点 SVG 托盘图标
   const svg = [
-    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">',
-    '<rect width="16" height="16" rx="4" fill="#111418"/>',
-    '<rect x="0.8" y="0.8" width="14.4" height="14.4" rx="3.4" fill="none" stroke="#22B8A6" stroke-opacity="0.45" stroke-width="1"/>',
-    '<path d="M8 3.2v9.6M3.5 5.8h9M3.5 10.2h9" stroke="#22B8A6" stroke-width="1.35" stroke-linecap="round"/>',
-    '<polygon points="8,6.2 9.8,8 8,9.8 6.2,8" fill="#E6EDF5"/>',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">',
+    '<rect width="24" height="24" rx="6" fill="#0C0D10"/>',
+    '<rect x="0.8" y="0.8" width="22.4" height="22.4" rx="5.4" fill="none" stroke="#E2E8F0" stroke-opacity="0.24" stroke-width="1"/>',
+    '<path d="M4.5 4.2H7.4V19.8H4.5Z" fill="#F3F5F9"/>',
+    '<path d="M4.5 4.2H13.4V7.0H4.5Z" fill="#F3F5F9"/>',
+    '<path d="M4.5 10.6H17.4L15.6 13.4H4.5Z" fill="#F3F5F9"/>',
+    '<path d="M4.5 17.0H19.5V19.8H4.5Z" fill="#F3F5F9"/>',
+    '<circle cx="17.6" cy="6.2" r="2.2" fill="#E5484D"/>',
     "</svg>"
   ].join("");
   const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
@@ -376,6 +400,22 @@ async function bootstrapElectronApp(): Promise<void> {
       tray = null;
     }
 
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const chrome = resolveWindowChrome(settings);
+      try {
+        mainWindow.setBackgroundColor(chrome.bg);
+        if (process.platform === "win32" || process.platform === "linux") {
+          mainWindow.setTitleBarOverlay({
+            color: chrome.topbar,
+            symbolColor: chrome.symbol,
+            height: 38
+          });
+        }
+      } catch {
+        // 忽略不支持动态覆写窗口标题栏外观的平台异常
+      }
+    }
+
     syncPowerSaveBlocker();
   };
 
@@ -421,19 +461,20 @@ async function bootstrapElectronApp(): Promise<void> {
   );
 
   const createMainWindow = async (): Promise<BrowserWindow> => {
+    const initialChrome = resolveWindowChrome(currentSettings);
     const win = new BrowserWindow({
       width: 1440,
       height: 920,
       minWidth: 1024,
       minHeight: 680,
       show: false,
-      backgroundColor: EQUAXIS_OBSIDIAN_BG,
+      backgroundColor: initialChrome.bg,
       titleBarStyle: "hidden",
       ...(process.platform === "win32" || process.platform === "linux"
         ? {
             titleBarOverlay: {
-              color: EQUAXIS_TOPBAR_BG,
-              symbolColor: EQUAXIS_SYMBOL_COLOR,
+              color: initialChrome.topbar,
+              symbolColor: initialChrome.symbol,
               height: 38
             }
           }

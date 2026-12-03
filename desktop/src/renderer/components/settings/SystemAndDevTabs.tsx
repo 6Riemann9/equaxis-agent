@@ -448,7 +448,7 @@ export const SshRemoteTab: React.FC = () => {
                     }}
                     className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
                       active
-                        ? "bg-[var(--accent-primary)] text-white"
+                        ? "bg-[var(--accent-primary)] text-[var(--accent-ink)]"
                         : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
@@ -622,7 +622,7 @@ export const DeveloperTab: React.FC = () => {
             <button
               type="button"
               onClick={() => setAddingServer((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1.5 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>{isZh ? "新增服务" : "Add server"}</span>
@@ -706,7 +706,7 @@ export const DeveloperTab: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {isZh ? "添加并保存" : "Save server"}
               </button>
@@ -847,7 +847,7 @@ export const DeveloperTab: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void handleSaveRawJson()}
-                className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {isZh ? "校验并保存" : "Validate & Save"}
               </button>

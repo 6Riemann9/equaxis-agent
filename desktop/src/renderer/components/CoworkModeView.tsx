@@ -251,7 +251,7 @@ export const CoworkModeView: React.FC = () => {
             <button
               type="button"
               onClick={() => void handleLaunchIsolatedCowork()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>{isZh ? "新建隔离协同任务" : "New Isolated Task"}</span>
@@ -269,12 +269,12 @@ export const CoworkModeView: React.FC = () => {
         </div>
 
         {actionError && (
-          <div className="flex items-center justify-between rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-[12.5px] text-rose-300">
+          <div className="flex items-center justify-between rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-2.5 text-[12.5px] text-[var(--status-danger)]">
             <span>{actionError}</span>
             <button
               type="button"
               onClick={() => setActionError(null)}
-              className="rounded p-1 hover:bg-rose-500/20"
+              className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -288,7 +288,7 @@ export const CoworkModeView: React.FC = () => {
               <span>{isZh ? "待处理审批队列" : "Approval Queue"}</span>
               <ShieldAlert
                 className={`h-4 w-4 ${
-                  approvals.length > 0 ? "text-[var(--accent-primary)]" : "text-emerald-400"
+                  approvals.length > 0 ? "text-[var(--accent-primary)]" : "text-[var(--status-ok)]"
                 }`}
               />
             </div>
@@ -347,7 +347,7 @@ export const CoworkModeView: React.FC = () => {
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
               <span>{isZh ? "成本守卫与策略" : "Cost & Policy Guard"}</span>
-              <DollarSign className="h-4 w-4 text-emerald-400" />
+              <DollarSign className="h-4 w-4 text-[var(--status-ok)]" />
             </div>
             <div className="tabular-nums mt-2 text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
               {typeof harnessSnapshot?.runtime?.costUsd === "number"
@@ -381,7 +381,7 @@ export const CoworkModeView: React.FC = () => {
 
               {approvals.length === 0 ? (
                 <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-10 text-center">
-                  <ShieldCheck className="mb-2.5 h-8 w-8 text-emerald-400/90" />
+                  <ShieldCheck className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/90" />
                   <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
                     {isZh ? "暂无待审批项" : "No pending requests"}
                   </p>
@@ -400,7 +400,7 @@ export const CoworkModeView: React.FC = () => {
                             <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[12px] font-semibold text-[var(--accent-primary)]">
                               {item.toolName}
                             </span>
-                            <span className="rounded-md border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] uppercase text-amber-300">
+                            <span className="rounded-md border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--status-warn)]">
                               {item.risk}
                             </span>
                           </div>
@@ -422,7 +422,7 @@ export const CoworkModeView: React.FC = () => {
                               type="button"
                               disabled={busy}
                               onClick={() => void handleResolve(item, "deny")}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/8 px-3 py-1.5 text-[12px] font-medium text-rose-300 transition-colors hover:bg-rose-500/18 disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/18 disabled:opacity-50"
                             >
                               <X className="h-3.5 w-3.5" />
                               <span>{isZh ? "拒绝" : "Deny"}</span>
@@ -431,7 +431,7 @@ export const CoworkModeView: React.FC = () => {
                               type="button"
                               disabled={busy}
                               onClick={() => void handleResolve(item, "approve")}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                             >
                               {busy ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -464,8 +464,8 @@ export const CoworkModeView: React.FC = () => {
                           <span
                             className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-[10px] font-semibold ${
                               entry.decision === "approve"
-                                ? "bg-emerald-500/15 text-emerald-400"
-                                : "bg-rose-500/15 text-rose-400"
+                                ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                                : "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
                             }`}
                           >
                             {entry.decision === "approve"
@@ -529,7 +529,7 @@ export const CoworkModeView: React.FC = () => {
                   <div className="text-[11px] text-[var(--text-muted)]">
                     {isZh ? "Doctor 健康度" : "Doctor Health"}
                   </div>
-                  <div className="tabular-nums mt-1 font-mono text-[13px] font-semibold text-emerald-400">
+                  <div className="tabular-nums mt-1 font-mono text-[13px] font-semibold text-[var(--status-ok)]">
                     {doctorPassed.passed}/{doctorPassed.total || 23} PASS
                   </div>
                 </div>
@@ -627,7 +627,7 @@ export const CoworkModeView: React.FC = () => {
                     <button
                       type="submit"
                       disabled={submittingTask || !companionInstruction.trim()}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
                     >
                       {submittingTask ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -667,7 +667,7 @@ export const CoworkModeView: React.FC = () => {
                                 {task.instruction}
                               </div>
                               {task.error && (
-                                <div className="mt-1 truncate font-mono text-[10.5px] text-rose-400">
+                                <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--status-danger)]">
                                   {task.error}
                                 </div>
                               )}
@@ -769,7 +769,7 @@ export const CoworkModeView: React.FC = () => {
                             type="button"
                             onClick={() => void handleAbortSession(s.id)}
                             title={isZh ? "中止执行" : "Abort"}
-                            className="rounded-lg border border-rose-500/30 p-1.5 text-rose-400 hover:bg-rose-500/15"
+                            className="rounded-lg border border-[var(--status-danger)]/30 p-1.5 text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
                           >
                             <Square className="h-3 w-3 fill-current" />
                           </button>
@@ -807,7 +807,7 @@ export const CoworkModeView: React.FC = () => {
                       >
                         <span
                           className={`h-1.5 w-1.5 rounded-full ${
-                            wt.dirty ? "bg-[var(--accent-primary)]" : "bg-emerald-400"
+                            wt.dirty ? "bg-[var(--accent-primary)]" : "bg-[var(--status-ok)]"
                           }`}
                         />
                         <span className="max-w-[140px] truncate">{wt.branch}</span>
@@ -891,8 +891,10 @@ export const CoworkModeView: React.FC = () => {
                         }`}
                       >
                         <span
-                          className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                            task.enabled ? "translate-x-4" : "translate-x-0"
+                          className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full transition-transform ${
+                            task.enabled
+                              ? "translate-x-4 bg-[var(--accent-ink)]"
+                              : "translate-x-0 bg-[var(--bg-surface)]"
                           }`}
                         />
                       </button>

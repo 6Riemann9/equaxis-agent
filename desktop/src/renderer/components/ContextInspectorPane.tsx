@@ -175,15 +175,15 @@ export const ContextInspectorPane: React.FC = () => {
         id: "mcp",
         label: isZh ? `MCP 工具元数据 (${enabledMcpServers.length})` : `MCP schemas (${enabledMcpServers.length})`,
         tokens: mcpToolTokens,
-        colorClass: "bg-amber-400",
-        dotClass: "bg-amber-400"
+        colorClass: "bg-[var(--status-warn)]",
+        dotClass: "bg-[var(--status-warn)]"
       },
       {
         id: "skills",
         label: isZh ? `技能与斜杠命令 (${slashCommands.length})` : `Skills & commands (${slashCommands.length})`,
         tokens: skillCommandTokens,
-        colorClass: "bg-emerald-400",
-        dotClass: "bg-emerald-400"
+        colorClass: "bg-[var(--status-ok)]",
+        dotClass: "bg-[var(--status-ok)]"
       },
       {
         id: "memory",
@@ -350,7 +350,7 @@ export const ContextInspectorPane: React.FC = () => {
                         </span>
                       ) : null}
                       {wt.dirty ? (
-                        <span className="font-mono text-[10px] text-amber-400">
+                        <span className="font-mono text-[10px] text-[var(--status-warn)]">
                           ~{wt.changedCount}
                         </span>
                       ) : (
@@ -475,7 +475,7 @@ export const ContextInspectorPane: React.FC = () => {
           </div>
 
           {connectorsError ? (
-            <div className="mb-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10.5px] text-amber-300">
+            <div className="mb-2 rounded-md border border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-2 py-1 text-[10.5px] text-[var(--status-warn)]">
               {connectorsError}
             </div>
           ) : null}
@@ -534,8 +534,8 @@ export const ContextInspectorPane: React.FC = () => {
                   <span
                     className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
                       decision === "allow"
-                        ? "bg-emerald-500/15 text-emerald-400"
-                        : "bg-amber-500/15 text-amber-400"
+                        ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                        : "bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
                     }`}
                   >
                     <ShieldCheck className="h-2.5 w-2.5" />
@@ -587,12 +587,12 @@ export const ContextInspectorPane: React.FC = () => {
                         : "M";
                 const statusColor =
                   statusLetter === "A"
-                    ? "text-emerald-400"
+                    ? "text-[var(--status-ok)]"
                     : statusLetter === "D"
-                      ? "text-rose-400"
+                      ? "text-[var(--status-danger)]"
                       : statusLetter === "R"
-                        ? "text-sky-400"
-                        : "text-amber-400";
+                        ? "text-[var(--accent-primary)]"
+                        : "text-[var(--status-warn)]";
 
                 return (
                   <button
@@ -610,8 +610,8 @@ export const ContextInspectorPane: React.FC = () => {
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px]">
-                      {item.added > 0 ? <span className="text-emerald-400">+{item.added}</span> : null}
-                      {item.removed > 0 ? <span className="text-rose-400">-{item.removed}</span> : null}
+                      {item.added > 0 ? <span className="text-[var(--status-ok)]">+{item.added}</span> : null}
+                      {item.removed > 0 ? <span className="text-[var(--status-danger)]">-{item.removed}</span> : null}
                       <ChevronRight className="h-3 w-3 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100" />
                     </div>
                   </button>

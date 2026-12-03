@@ -20,8 +20,16 @@ import {
   Users,
   X
 } from "lucide-react";
-import type { DesktopSessionInfo } from "@shared/protocol";
+import type { BrandThemeId, DesktopSessionInfo } from "@shared/protocol";
 import { translate } from "../lib/i18n";
+import {
+  BRAND_THEME_META,
+  BRAND_THEME_ORDER,
+  createSpring,
+  isReducedMotionActive,
+  useSpringIndicator,
+  type SpringController
+} from "../lib/spring";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 type SessionSortBy = "updated" | "created" | "name";
@@ -66,6 +74,7 @@ export const SessionSidebar: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
   const topMode = useDesktopStore((s) => s.topMode);
   const sidebarView = useDesktopStore((s) => s.sidebarView);
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const splitSessionId = useDesktopStore((s) => s.splitSessionId);
@@ -77,6 +86,7 @@ export const SessionSidebar: React.FC = () => {
 
   const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarView = useDesktopStore((s) => s.setSidebarView);
+  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const createSession = useDesktopStore((s) => s.createSession);
   const selectSession = useDesktopStore((s) => s.selectSession);
   const setSessionFilter = useDesktopStore((s) => s.setSessionFilter);
@@ -92,6 +102,80 @@ export const SessionSidebar: React.FC = () => {
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  const modeBarRef = useRef<HTMLDivElement>(null);
+  const modePillRef = useSpringIndicator<"chat" | "code">({
+    containerRef: modeBarRef,
+    activeKey: topMode,
+    itemSelector: (id) => `[data-nav-mode="${id}"]`,
+    axis: "x",
+    brandTheme,
+    enabled: sidebarView === "sessions",
+    layoutDeps: [locale]
+  });
+
+  const brandBarRef = useRef<HTMLDivElement>(null);
+  const brandPillRef = useSpringIndicator<BrandThemeId>({
+    containerRef: brandBarRef,
+    activeKey: brandTheme,
+    itemSelector: (id) => `[data-brand-switch="${id}"]`,
+    axis: "x",
+    brandTheme,
+    layoutDeps: [locale]
+  });
+
+  // 水银悬停背板同源零 padding 舞台
+  const mercuryStageRef = useRef<HTMLDivElement>(null);
+  const mercuryPlateRef = useRef<HTMLDivElement>(null);
+  const mercurySpringRef = useRef<SpringController | null>(null);
+  const mercuryVisibleRef = useRef(false);
+
+  if (!mercurySpringRef.current) {
+    mercurySpringRef.current = createSpring((y) => {
+      const plate = mercuryPlateRef.current;
+      if (plate) {
+        plate.style.transform = `translate3d(0, ${y.toFixed(2)}px, 0)`;
+      }
+    }, BRAND_THEME_META[brandTheme]?.springs.flow);
+  }
+
+  useEffect(() => {
+    const meta = BRAND_THEME_META[brandTheme] ?? BRAND_THEME_META.obsidian;
+    mercurySpringRef.current?.config(meta.springs.flow);
+  }, [brandTheme]);
+
+  useEffect(() => {
+    return () => {
+      mercurySpringRef.current?.destroy();
+    };
+  }, []);
+
+  const hideMercuryPlate = () => {
+    mercuryVisibleRef.current = false;
+    if (mercuryPlateRef.current) {
+      mercuryPlateRef.current.style.opacity = "0";
+    }
+  };
+
+  const trackMercuryPlate = (el: HTMLElement, isActive: boolean) => {
+    const plate = mercuryPlateRef.current;
+    const stage = mercuryStageRef.current;
+    if (!plate) return;
+    if (isActive || isReducedMotionActive()) {
+      hideMercuryPlate();
+      return;
+    }
+    const y = stage
+      ? el.getBoundingClientRect().top - stage.getBoundingClientRect().top
+      : el.offsetTop;
+    const h = el.offsetHeight;
+    if (h <= 0) return;
+    plate.style.height = `${h}px`;
+    const firstShow = !mercuryVisibleRef.current;
+    mercuryVisibleRef.current = true;
+    plate.style.opacity = "1";
+    mercurySpringRef.current?.to(y, firstShow);
+  };
 
   const [viewMenuPos, setViewMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [viewSubmenu, setViewSubmenu] = useState<ViewSubmenu>(null);
@@ -262,13 +346,19 @@ export const SessionSidebar: React.FC = () => {
 
   return (
     <aside className="flex h-full w-full flex-col overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
-      {/* Top Mode Switcher: [ Chat | Code ] */}
+      {/* Top Mode Switcher: [ Chat | Code ] (10px/6px 同心物理弹簧胶囊) */}
       <div className="border-b border-[var(--border-subtle)] px-2.5 pt-2.5 pb-2">
         <div
+          ref={modeBarRef}
           role="tablist"
           aria-label="Workspace mode"
-          className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-0.5"
+          className="relative grid grid-cols-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]"
         >
+          <div
+            ref={modePillRef}
+            aria-hidden="true"
+            className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150"
+          />
           {(
             [
               { id: "chat" as const, labelKey: "navChat" as const, icon: MessageSquare },
@@ -282,12 +372,13 @@ export const SessionSidebar: React.FC = () => {
                 key={item.id}
                 type="button"
                 role="tab"
+                data-nav-mode={item.id}
                 aria-selected={active}
                 onClick={() => setTopMode(item.id)}
-                className={`flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-all ${
+                className={`relative z-10 flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-colors active:scale-[0.96] ${
                   active
-                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.22)] ring-1 ring-[var(--border-strong)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)]"
+                    ? "font-semibold text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <Icon
@@ -308,7 +399,7 @@ export const SessionSidebar: React.FC = () => {
           type="button"
           onClick={() => void handleNewSession()}
           disabled={creating}
-          className="flex h-8 w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] disabled:opacity-60"
+          className="flex h-8 w-full items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60"
         >
           <span className="flex items-center gap-2">
             <span className="flex h-4.5 w-4.5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]">
@@ -325,9 +416,9 @@ export const SessionSidebar: React.FC = () => {
           <button
             type="button"
             onClick={() => setSidebarView(sidebarView === "cowork" ? "sessions" : "cowork")}
-            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[12.5px] transition-colors ${
+            className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
               sidebarView === "cowork"
-                ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
@@ -351,9 +442,9 @@ export const SessionSidebar: React.FC = () => {
           <button
             type="button"
             onClick={() => setSidebarView(sidebarView === "scheduled" ? "sessions" : "scheduled")}
-            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[12.5px] transition-colors ${
+            className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
               sidebarView === "scheduled"
-                ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
@@ -377,9 +468,9 @@ export const SessionSidebar: React.FC = () => {
           <button
             type="button"
             onClick={() => setSidebarView(sidebarView === "customize" ? "sessions" : "customize")}
-            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[12.5px] transition-colors ${
+            className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
               sidebarView === "customize"
-                ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
@@ -424,126 +515,137 @@ export const SessionSidebar: React.FC = () => {
         </div>
       )}
 
-      {/* Compact Single-Line Grouped Session List */}
+      {/* Compact Single-Line Grouped Session List with Zero-Padding 水银悬停舞台 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-        <div className="space-y-2.5">
-          {groupedSessions.map((group, groupIdx) => {
-            const isCollapsed = Boolean(collapsedGroups[group.key]);
-            return (
-              <div key={group.key} className="space-y-0.5">
-                {/* Group Header Row: Folder/Group dropdown on left; Filter & + on right (first group) */}
-                <div className="flex h-7 items-center justify-between gap-1 rounded-md px-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCollapsedGroups((prev) => ({
-                        ...prev,
-                        [group.key]: !prev[group.key]
-                      }))
-                    }
-                    className="flex min-w-0 flex-1 items-center gap-1 text-left font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  >
-                    <span className="truncate">{group.label}</span>
-                    {isCollapsed ? (
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-65" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-65" />
-                    )}
-                  </button>
+        <div
+          ref={mercuryStageRef}
+          onPointerLeave={hideMercuryPlate}
+          className="relative"
+        >
+          <div
+            ref={mercuryPlateRef}
+            aria-hidden="true"
+            className="eq-mercury-plate pointer-events-none absolute top-0 right-0 left-0 rounded-md opacity-0 transition-opacity duration-150"
+          />
+          <div className="space-y-2.5">
+            {groupedSessions.map((group, groupIdx) => {
+              const isCollapsed = Boolean(collapsedGroups[group.key]);
+              return (
+                <div key={group.key} className="space-y-0.5">
+                  {/* Group Header Row: Folder/Group dropdown on left; Filter & + on right (first group) */}
+                  <div className="relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedGroups((prev) => ({
+                          ...prev,
+                          [group.key]: !prev[group.key]
+                        }))
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-1 text-left font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      <span className="truncate">{group.label}</span>
+                      {isCollapsed ? (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-65" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-65" />
+                      )}
+                    </button>
 
-                  {groupIdx === 0 && (
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      <button
-                        type="button"
-                        data-testid="session-view-menu-btn"
-                        aria-haspopup="menu"
-                        aria-expanded={Boolean(viewMenuPos)}
-                        title={isZh ? "分组与排序选项" : "View & filter options"}
-                        onClick={(e) => {
-                          if (viewMenuPos) {
-                            setViewMenuPos(null);
-                            setViewSubmenu(null);
-                            return;
-                          }
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          setRowMenu(null);
-                          setViewSubmenu(null);
-                          setViewMenuPos(clampPopoverPosition(rect, 232, 260, true));
-                        }}
-                        className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                          viewMenuPos || sessionFilter === "archived" || showSearch
-                            ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                            : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <ListFilter className="h-3.5 w-3.5" />
-                      </button>
-
-                      <button
-                        type="button"
-                        data-testid="session-quick-new-btn"
-                        disabled={creating}
-                        title={translate(locale, "newSession")}
-                        onClick={() => void handleNewSession(group.groupCwd)}
-                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Single-line session rows */}
-                {!isCollapsed &&
-                  (group.items.length === 0 ? (
-                    <div className="px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
-                      {sessions.length === 0
-                        ? translate(locale, "noSessions")
-                        : translate(locale, "noSessionsFiltered")}
-                    </div>
-                  ) : (
-                    group.items.map((session) => {
-                      const meta = sessionMeta[session.id];
-                      const isPinned = Boolean(meta?.pinned);
-                      const isActive =
-                        sidebarView === "sessions" && session.id === activeSessionId;
-                      const isSplit = session.id === splitSessionId;
-                      const title = getSessionTitle(session);
-                      const isEditing = editingSessionId === session.id;
-                      const isRowMenuOpen = rowMenu?.session.id === session.id;
-
-                      return (
-                        <div
-                          key={session.id}
-                          data-testid={`session-row-${session.id}`}
-                          role="button"
-                          tabIndex={0}
+                    {groupIdx === 0 && (
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          data-testid="session-view-menu-btn"
+                          aria-haspopup="menu"
+                          aria-expanded={Boolean(viewMenuPos)}
+                          title={isZh ? "分组与排序选项" : "View & filter options"}
                           onClick={(e) => {
-                            if (isEditing) return;
-                            const isSplitClick = e.ctrlKey || e.metaKey;
-                            void selectSession(
-                              session,
-                              isSplitClick ? { split: true } : undefined
-                            );
-                          }}
-                          onKeyDown={(e) => {
-                            if (isEditing) return;
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              void selectSession(
-                                session,
-                                e.ctrlKey || e.metaKey ? { split: true } : undefined
-                              );
+                            if (viewMenuPos) {
+                              setViewMenuPos(null);
+                              setViewSubmenu(null);
+                              return;
                             }
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setRowMenu(null);
+                            setViewSubmenu(null);
+                            setViewMenuPos(clampPopoverPosition(rect, 232, 260, true));
                           }}
-                          className={`group flex h-8 cursor-pointer items-center justify-between gap-1.5 rounded-lg px-2.5 text-[12.5px] transition-colors ${
-                            isActive
-                              ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                              : isSplit
-                                ? "bg-[var(--status-warn-soft)] font-medium text-[var(--text-primary)]"
-                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                            viewMenuPos || sessionFilter === "archived" || showSearch
+                              ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                              : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           }`}
                         >
+                          <ListFilter className="h-3.5 w-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="session-quick-new-btn"
+                          disabled={creating}
+                          title={translate(locale, "newSession")}
+                          onClick={() => void handleNewSession(group.groupCwd)}
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Single-line session rows */}
+                  {!isCollapsed &&
+                    (group.items.length === 0 ? (
+                      <div className="relative z-10 px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+                        {sessions.length === 0
+                          ? translate(locale, "noSessions")
+                          : translate(locale, "noSessionsFiltered")}
+                      </div>
+                    ) : (
+                      group.items.map((session) => {
+                        const meta = sessionMeta[session.id];
+                        const isPinned = Boolean(meta?.pinned);
+                        const isActive =
+                          sidebarView === "sessions" && session.id === activeSessionId;
+                        const isSplit = session.id === splitSessionId;
+                        const title = getSessionTitle(session);
+                        const isEditing = editingSessionId === session.id;
+                        const isRowMenuOpen = rowMenu?.session.id === session.id;
+
+                        return (
+                          <div
+                            key={session.id}
+                            data-testid={`session-row-${session.id}`}
+                            role="button"
+                            tabIndex={0}
+                            onPointerEnter={(e) => trackMercuryPlate(e.currentTarget, isActive)}
+                            onClick={(e) => {
+                              if (isEditing) return;
+                              const isSplitClick = e.ctrlKey || e.metaKey;
+                              void selectSession(
+                                session,
+                                isSplitClick ? { split: true } : undefined
+                              );
+                            }}
+                            onKeyDown={(e) => {
+                              if (isEditing) return;
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                void selectSession(
+                                  session,
+                                  e.ctrlKey || e.metaKey ? { split: true } : undefined
+                                );
+                              }
+                            }}
+                            className={`group relative z-10 flex h-8 cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
+                              isActive
+                                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                                : isSplit
+                                  ? "bg-[var(--status-warn-soft)] font-medium text-[var(--text-primary)]"
+                                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
                           <div className="flex min-w-0 flex-1 items-center gap-1.5">
                             {session.isRunning && (
                               <span
@@ -617,6 +719,7 @@ export const SessionSidebar: React.FC = () => {
               </div>
             );
           })}
+          </div>
         </div>
       </div>
 
@@ -626,8 +729,12 @@ export const SessionSidebar: React.FC = () => {
           ref={viewMenuRef}
           data-testid="session-view-menu"
           role="menu"
-          style={{ top: viewMenuPos.top, left: viewMenuPos.left }}
-          className="fixed z-50 w-58 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)] shadow-xl"
+          style={{
+            top: viewMenuPos.top,
+            left: viewMenuPos.left,
+            boxShadow: "var(--shadow-popover)"
+          }}
+          className="eq-modal-enter fixed z-50 w-58 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
         >
           {/* Group by */}
           <button
@@ -824,8 +931,12 @@ export const SessionSidebar: React.FC = () => {
           ref={rowMenuRef}
           data-testid="session-row-menu"
           role="menu"
-          style={{ top: rowMenu.top, left: rowMenu.left }}
-          className="fixed z-50 w-42 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)] shadow-xl"
+          style={{
+            top: rowMenu.top,
+            left: rowMenu.left,
+            boxShadow: "var(--shadow-popover)"
+          }}
+          className="eq-modal-enter fixed z-50 w-42 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
         >
           <button
             type="button"
@@ -897,12 +1008,51 @@ export const SessionSidebar: React.FC = () => {
         </div>
       )}
 
-      {/* Bottom Bar: Settings trigger */}
-      <div className="border-t border-[var(--border-subtle)] p-2">
+      {/* 紧凑 10px/6px 主题气质胶囊 + Bottom Bar: Settings trigger */}
+      <div className="space-y-1.5 border-t border-[var(--border-subtle)] p-2">
+        <div
+          ref={brandBarRef}
+          role="tablist"
+          aria-label={isZh ? "桌面主题气质切换" : "Theme switcher"}
+          className="relative grid grid-cols-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]"
+        >
+          <div
+            ref={brandPillRef}
+            aria-hidden="true"
+            className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150"
+          />
+          {BRAND_THEME_ORDER.map((id) => {
+            const meta = BRAND_THEME_META[id];
+            const active = brandTheme === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-brand-switch={id}
+                onClick={() => setBrandTheme(id)}
+                className={`relative z-10 inline-flex h-6 items-center justify-center gap-1 rounded-md text-[11px] font-medium transition-colors active:scale-[0.96] ${
+                  active
+                    ? "font-semibold text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: meta.swatchHex }}
+                />
+                <span>{isZh ? meta.shortZh : meta.shortEn}</span>
+              </button>
+            );
+          })}
+        </div>
+
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"
         >
           <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           <span>{translate(locale, "settingsLabel")}</span>

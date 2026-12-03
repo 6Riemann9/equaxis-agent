@@ -3,94 +3,208 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Equaxis Obsidian (Dark) × Equaxis Porcelain (Light) 原创配色与动态排版令牌 */
-:root,
-html.dark {
-  color-scheme: dark;
-  --bg-canvas: #111418;
-  --bg-sidebar: #0C0F13;
-  --bg-chrome: #0C0F13;
-  --bg-surface: #171C22;
-  --bg-elevated: #1E252D;
-  --bg-input: #141920;
-  --bg-hover: rgba(230, 237, 245, 0.055);
-  --bg-active: rgba(34, 184, 166, 0.14);
-  --border-subtle: rgba(230, 237, 245, 0.08);
-  --border-strong: rgba(230, 237, 245, 0.16);
-  --text-primary: #E6EDF5;
-  --text-secondary: #98A6B8;
-  --text-muted: #637286;
-  --accent-primary: #22B8A6;
-  --accent-hover: #1CA191;
-  --accent-soft: rgba(34, 184, 166, 0.15);
-  --status-ok: #34D399;
-  --status-ok-soft: rgba(52, 211, 153, 0.14);
-  --status-warn: #F59E0B;
-  --status-warn-soft: rgba(245, 158, 11, 0.14);
-  --status-danger: #F87171;
-  --status-danger-soft: rgba(248, 113, 113, 0.14);
-  --diff-add-bg: rgba(52, 211, 153, 0.11);
-  --diff-add-gutter: rgba(52, 211, 153, 0.18);
-  --diff-add-text: #6EE7B7;
-  --diff-del-bg: rgba(248, 113, 113, 0.12);
-  --diff-del-gutter: rgba(248, 113, 113, 0.20);
-  --diff-del-text: #FCA5A5;
-  --scrollbar-thumb: rgba(152, 166, 184, 0.18);
-  --scrollbar-thumb-hover: rgba(152, 166, 184, 0.34);
-  --shadow-popover: 0 22px 54px -12px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(230, 237, 245, 0.09);
+/* 严格双圆角锁定：全站所有矩形控件与微件统一 6px，容器与卡片统一 10px */
+@theme {
+  --radius: 6px;
+  --radius-xs: 6px;
+  --radius-sm: 6px;
+  --radius-md: 6px;
+  --radius-lg: 6px;
+  --radius-xl: 10px;
+  --radius-2xl: 10px;
+  --radius-3xl: 10px;
+  --radius-4xl: 10px;
+}
 
-  --font-ui: "Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-response: "Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-code: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+/* ==========================================================================
+   Equaxis 个人桌面设计系统三主题闭环令牌
+   01 曜石光学 (Obsidian Optic · 暗色)
+   02 汝窑瓷青 (Ru Celadon · 青白釉浅色)
+   03 宣纸墨石 (Atelier Stone · 暖棉纸浅色)
+   ========================================================================== */
+
+:root,
+html.dark,
+html[data-brand="obsidian"] {
+  color-scheme: dark;
+
+  --bg-canvas: #0C0D10;
+  --bg-sidebar: #0F1115;
+  --bg-chrome: #0F1115;
+  --bg-surface: #13151B;
+  --bg-elevated: #1A1D25;
+  --bg-input: #13151B;
+  --bg-hover: rgba(255, 255, 255, 0.048);
+  --bg-active: rgba(226, 232, 240, 0.10);
+  --glass-bg: rgba(19, 21, 27, 0.84);
+
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-focus: rgba(226, 232, 240, 0.56);
+  --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.11);
+
+  --text-primary: #F3F5F9;
+  --text-secondary: #959CB0;
+  --text-muted: #7E8599;
+
+  --accent-primary: #E2E8F0;
+  --accent-hover: #F8FAFC;
+  --accent-ink: #090A0D;
+  --accent-soft: rgba(226, 232, 240, 0.11);
+  --signal-dot: #E5484D;
+
+  --status-ok: #30A46C;
+  --status-ok-soft: rgba(48, 164, 108, 0.12);
+  --status-warn: #F5A623;
+  --status-warn-soft: rgba(245, 166, 35, 0.12);
+  --status-danger: #F06A6E;
+  --status-danger-soft: rgba(229, 72, 77, 0.12);
+
+  --diff-add-bg: rgba(48, 164, 108, 0.11);
+  --diff-add-gutter: rgba(48, 164, 108, 0.18);
+  --diff-add-text: #6EE7B7;
+  --diff-del-bg: rgba(229, 72, 77, 0.12);
+  --diff-del-gutter: rgba(229, 72, 77, 0.20);
+  --diff-del-text: #FCA5A5;
+
+  --scrollbar-thumb: rgba(149, 156, 176, 0.22);
+  --scrollbar-thumb-hover: rgba(149, 156, 176, 0.38);
+  --shadow-popover:
+    0 20px 54px -12px rgba(0, 0, 0, 0.78),
+    0 0 0 1px rgba(255, 255, 255, 0.12),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.14);
+
+  --noise-opacity: 0;
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --swatch-obsidian: #E2E8F0;
+  --swatch-celadon: #2E6485;
+  --swatch-atelier: #C85A32;
+
+  --font-ui: "IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-response: "IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-code: "IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-transcript-size: 14px;
   --font-code-size: 12.5px;
 }
 
-html.light {
+html.light,
+html[data-brand="celadon"],
+html.light[data-brand="celadon"] {
   color-scheme: light;
-  --bg-canvas: #F6F8FA;
-  --bg-sidebar: #EEF2F6;
-  --bg-chrome: #EEF2F6;
-  --bg-surface: #FFFFFF;
-  --bg-elevated: #F1F5F9;
-  --bg-input: #FFFFFF;
-  --bg-hover: rgba(15, 23, 42, 0.045);
-  --bg-active: rgba(13, 148, 136, 0.11);
-  --border-subtle: #E2E8F0;
-  --border-strong: #CBD5E1;
-  --text-primary: #0F172A;
-  --text-secondary: #475569;
-  --text-muted: #7C8B9E;
-  --accent-primary: #0D9488;
-  --accent-hover: #0F766E;
-  --accent-soft: rgba(13, 148, 136, 0.12);
-  --status-ok: #059669;
-  --status-ok-soft: rgba(5, 150, 105, 0.11);
-  --status-warn: #D97706;
-  --status-warn-soft: rgba(217, 119, 6, 0.11);
-  --status-danger: #DC2626;
-  --status-danger-soft: rgba(220, 38, 38, 0.11);
-  --diff-add-bg: rgba(5, 150, 105, 0.09);
-  --diff-add-gutter: rgba(5, 150, 105, 0.16);
-  --diff-add-text: #047857;
-  --diff-del-bg: rgba(220, 38, 38, 0.09);
-  --diff-del-gutter: rgba(220, 38, 38, 0.16);
-  --diff-del-text: #B91C1C;
-  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
-  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.30);
-  --shadow-popover: 0 20px 48px -12px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.08);
+
+  --bg-canvas: #F2F6F8;
+  --bg-sidebar: #E9EFF3;
+  --bg-chrome: #E9EFF3;
+  --bg-surface: #FAFDFE;
+  --bg-elevated: #FFFFFF;
+  --bg-input: #FAFDFE;
+  --bg-hover: rgba(22, 34, 46, 0.045);
+  --bg-active: rgba(46, 100, 133, 0.095);
+  --glass-bg: rgba(248, 251, 253, 0.88);
+
+  --border-subtle: rgba(22, 34, 46, 0.085);
+  --border-strong: rgba(22, 34, 46, 0.165);
+  --border-focus: rgba(46, 100, 133, 0.55);
+  --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.92);
+
+  --text-primary: #16222E;
+  --text-secondary: #4C6073;
+  --text-muted: #5E7284;
+
+  --accent-primary: #2E6485;
+  --accent-hover: #24526E;
+  --accent-ink: #F8FBFC;
+  --accent-soft: rgba(46, 100, 133, 0.095);
+  --signal-dot: #C44536;
+
+  --status-ok: #2B7A62;
+  --status-ok-soft: rgba(43, 122, 98, 0.10);
+  --status-warn: #9E6514;
+  --status-warn-soft: rgba(158, 101, 20, 0.10);
+  --status-danger: #B83B2D;
+  --status-danger-soft: rgba(196, 69, 54, 0.10);
+
+  --diff-add-bg: rgba(43, 122, 98, 0.09);
+  --diff-add-gutter: rgba(43, 122, 98, 0.16);
+  --diff-add-text: #226651;
+  --diff-del-bg: rgba(196, 69, 54, 0.09);
+  --diff-del-gutter: rgba(196, 69, 54, 0.16);
+  --diff-del-text: #9E2E21;
+
+  --scrollbar-thumb: rgba(22, 34, 46, 0.16);
+  --scrollbar-thumb-hover: rgba(22, 34, 46, 0.30);
+  --shadow-popover:
+    0 20px 50px -12px rgba(18, 32, 46, 0.20),
+    0 0 0 1px rgba(22, 34, 46, 0.10);
+
+  --noise-opacity: 0.016;
 }
 
-/* 可切换品牌强调色预设（默认 teal） */
+html[data-brand="atelier"],
+html.light[data-brand="atelier"] {
+  color-scheme: light;
+
+  --bg-canvas: #F7F5EF;
+  --bg-sidebar: #EFECE4;
+  --bg-chrome: #EFECE4;
+  --bg-surface: #FCFBF8;
+  --bg-elevated: #FFFFFF;
+  --bg-input: #FCFBF8;
+  --bg-hover: rgba(27, 25, 22, 0.045);
+  --bg-active: rgba(200, 90, 50, 0.10);
+  --glass-bg: rgba(252, 251, 248, 0.88);
+
+  --border-subtle: rgba(28, 24, 18, 0.085);
+  --border-strong: rgba(28, 24, 18, 0.16);
+  --border-focus: rgba(200, 90, 50, 0.56);
+  --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.85);
+
+  --text-primary: #1B1916;
+  --text-secondary: #645D53;
+  --text-muted: #766E63;
+
+  --accent-primary: #C85A32;
+  --accent-hover: #B44D27;
+  --accent-ink: #FCFBF8;
+  --accent-soft: rgba(200, 90, 50, 0.11);
+  --signal-dot: #C85A32;
+
+  --status-ok: #2E7D5B;
+  --status-ok-soft: rgba(46, 125, 91, 0.11);
+  --status-warn: #9C5B0A;
+  --status-warn-soft: rgba(156, 91, 10, 0.11);
+  --status-danger: #B94227;
+  --status-danger-soft: rgba(185, 66, 39, 0.11);
+
+  --diff-add-bg: rgba(46, 125, 91, 0.09);
+  --diff-add-gutter: rgba(46, 125, 91, 0.16);
+  --diff-add-text: #226045;
+  --diff-del-bg: rgba(185, 66, 39, 0.09);
+  --diff-del-gutter: rgba(185, 66, 39, 0.16);
+  --diff-del-text: #9E341D;
+
+  --scrollbar-thumb: rgba(28, 24, 18, 0.18);
+  --scrollbar-thumb-hover: rgba(28, 24, 18, 0.34);
+  --shadow-popover:
+    0 20px 50px -12px rgba(32, 26, 16, 0.22),
+    0 0 0 1px rgba(28, 24, 18, 0.10);
+
+  --noise-opacity: 0.036;
+}
+
+/* 可选自定义品牌强调色覆盖（默认 "teal" 保留当前主题原配主色，不覆盖） */
 html.dark[data-accent="cobalt"] {
   --accent-primary: #3B82F6;
   --accent-hover: #2563EB;
+  --accent-ink: #FFFFFF;
   --accent-soft: rgba(59, 130, 246, 0.16);
   --bg-active: rgba(59, 130, 246, 0.15);
 }
 html.light[data-accent="cobalt"] {
   --accent-primary: #2563EB;
   --accent-hover: #1D4ED8;
+  --accent-ink: #FFFFFF;
   --accent-soft: rgba(37, 99, 235, 0.12);
   --bg-active: rgba(37, 99, 235, 0.11);
 }
@@ -98,12 +212,14 @@ html.light[data-accent="cobalt"] {
 html.dark[data-accent="emerald"] {
   --accent-primary: #10B981;
   --accent-hover: #059669;
+  --accent-ink: #FFFFFF;
   --accent-soft: rgba(16, 185, 129, 0.16);
   --bg-active: rgba(16, 185, 129, 0.15);
 }
 html.light[data-accent="emerald"] {
   --accent-primary: #059669;
   --accent-hover: #047857;
+  --accent-ink: #FFFFFF;
   --accent-soft: rgba(5, 150, 105, 0.12);
   --bg-active: rgba(5, 150, 105, 0.11);
 }
@@ -111,12 +227,14 @@ html.light[data-accent="emerald"] {
 html.dark[data-accent="amber"] {
   --accent-primary: #F59E0B;
   --accent-hover: #D97706;
+  --accent-ink: #111418;
   --accent-soft: rgba(245, 158, 11, 0.16);
   --bg-active: rgba(245, 158, 11, 0.14);
 }
 html.light[data-accent="amber"] {
   --accent-primary: #D97706;
   --accent-hover: #B45309;
+  --accent-ink: #FFFFFF;
   --accent-soft: rgba(217, 119, 6, 0.12);
   --bg-active: rgba(217, 119, 6, 0.11);
 }
@@ -138,12 +256,126 @@ html.light[data-accent="amber"] {
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: var(--font-ui);
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    transition: background-color 220ms ease, color 180ms ease;
   }
 }
 
+/* ==========================================================================
+   120fps GPU 合成白名单动效与平嵌几何视觉原语
+   ========================================================================== */
+
+@keyframes eqViewEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--view-enter-y, 8px), 0) scale(0.995);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes eqModalEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes eqBackdropEnter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.eq-view-enter {
+  animation: eqViewEnter 220ms var(--ease-out-quint) both;
+  will-change: transform, opacity;
+}
+
+.eq-modal-enter {
+  animation: eqModalEnter 180ms var(--ease-out-quint) both;
+  will-change: transform, opacity;
+}
+
+.eq-backdrop-enter {
+  animation: eqBackdropEnter 160ms ease both;
+}
+
+/* 平嵌激活项左侧 2px 垂直强调锚线（贴面零浮空阴影） */
+.eq-active-anchor {
+  position: relative;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.eq-active-anchor::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 9999px;
+  background-color: var(--accent-primary);
+  pointer-events: none;
+}
+
+/* 共享弹簧滑块：纯平嵌微边线，零浮空投影 */
+.eq-spring-pill {
+  background-color: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* 水银悬停背板：平嵌极轻高亮基底 */
+.eq-mercury-plate {
+  background-color: var(--bg-hover);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* 宣纸与青瓷温润弱感知微肌理层 */
+.eq-paper-noise {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  opacity: var(--noise-opacity, 0);
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  transition: opacity 220ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eq-view-enter,
+  .eq-modal-enter,
+  .eq-backdrop-enter,
+  .animate-equaxis-pulse {
+    animation: none !important;
+  }
+
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+html[data-motion="reduced"] .eq-view-enter,
+html[data-motion="reduced"] .eq-modal-enter,
+html[data-motion="reduced"] .eq-backdrop-enter,
+html[data-motion="reduced"] .animate-equaxis-pulse,
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,
 html[data-motion="reduced"] *::after {

@@ -303,7 +303,7 @@ export const ChangesPane: React.FC = () => {
               <button
                 type="submit"
                 disabled={!commentBody.trim()}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-40"
               >
                 <MessageSquarePlus className="h-3 w-3" />
                 {translate(locale, "diffCommentSave")}
@@ -380,7 +380,7 @@ export const ChangesPane: React.FC = () => {
                         setConfirmDiscardPath(null);
                         void discardGitFile(file.path);
                       }}
-                      className="rounded bg-[var(--status-danger)] px-1 py-0.5 text-[9.5px] font-medium text-white"
+                      className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20"
                     >
                       {translate(locale, "diffDiscard")}
                     </button>
@@ -708,7 +708,7 @@ export const ChangesPane: React.FC = () => {
                   : "Please update the code according to these line-level review comments:"
               )
             }
-            className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+            className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
           >
             <Send className="h-3 w-3" />
             {translate(locale, "diffSendCommentsNow", { count: reviewComments.length })}

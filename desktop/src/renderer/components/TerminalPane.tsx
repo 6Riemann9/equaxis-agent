@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Check, ChevronRight, Eraser, MoreHorizontal, Plus, Send, X } from "lucide-react";
+import type { BrandThemeId } from "@shared/protocol";
 import {
   decodeBase64ToUint8Array,
   encodeUtf8ToBase64,
@@ -62,53 +63,83 @@ function writeTerminalPrefs(prefs: TerminalPrefs): void {
   }
 }
 
-const DARK_XTERM_THEME = {
-  background: "#111418",
-  foreground: "#E6EDF5",
-  cursor: "#22B8A6",
-  cursorAccent: "#111418",
-  selectionBackground: "rgba(34, 184, 166, 0.28)",
-  black: "#171C22",
-  red: "#F87171",
-  green: "#34D399",
-  yellow: "#F59E0B",
-  blue: "#3B82F6",
+const OBSIDIAN_XTERM_THEME = {
+  background: "#0C0D10",
+  foreground: "#F3F5F9",
+  cursor: "#E2E8F0",
+  cursorAccent: "#0C0D10",
+  selectionBackground: "rgba(226, 232, 240, 0.22)",
+  black: "#13151B",
+  red: "#F06A6E",
+  green: "#30A46C",
+  yellow: "#F5A623",
+  blue: "#7DA8D6",
   magenta: "#C084FC",
-  cyan: "#22B8A6",
-  white: "#E6EDF5",
-  brightBlack: "#637286",
+  cyan: "#60A5FA",
+  white: "#F3F5F9",
+  brightBlack: "#7E8599",
   brightRed: "#FCA5A5",
   brightGreen: "#6EE7B7",
   brightYellow: "#FCD34D",
-  brightBlue: "#60A5FA",
+  brightBlue: "#93C5FD",
   brightMagenta: "#D8B4FE",
-  brightCyan: "#5EEAD4",
-  brightWhite: "#F8FAFC"
-};
-
-const LIGHT_XTERM_THEME = {
-  background: "#F6F8FA",
-  foreground: "#0F172A",
-  cursor: "#0D9488",
-  cursorAccent: "#F6F8FA",
-  selectionBackground: "rgba(13, 148, 136, 0.20)",
-  black: "#1E293B",
-  red: "#DC2626",
-  green: "#059669",
-  yellow: "#D97706",
-  blue: "#2563EB",
-  magenta: "#9333EA",
-  cyan: "#0D9488",
-  white: "#E2E8F0",
-  brightBlack: "#64748B",
-  brightRed: "#EF4444",
-  brightGreen: "#10B981",
-  brightYellow: "#F59E0B",
-  brightBlue: "#3B82F6",
-  brightMagenta: "#A855F7",
-  brightCyan: "#14B8A6",
+  brightCyan: "#93C5FD",
   brightWhite: "#FFFFFF"
 };
+
+const CELADON_XTERM_THEME = {
+  background: "#F2F6F8",
+  foreground: "#16222E",
+  cursor: "#2E6485",
+  cursorAccent: "#F2F6F8",
+  selectionBackground: "rgba(46, 100, 133, 0.20)",
+  black: "#16222E",
+  red: "#B83B2D",
+  green: "#2B7A62",
+  yellow: "#9E6514",
+  blue: "#2E6485",
+  magenta: "#7C3AED",
+  cyan: "#3A6E8C",
+  white: "#E5ECF0",
+  brightBlack: "#5E7284",
+  brightRed: "#C44536",
+  brightGreen: "#30A46C",
+  brightYellow: "#B45309",
+  brightBlue: "#24526E",
+  brightMagenta: "#9333EA",
+  brightCyan: "#2E6485",
+  brightWhite: "#FFFFFF"
+};
+
+const ATELIER_XTERM_THEME = {
+  background: "#F7F5EF",
+  foreground: "#1B1916",
+  cursor: "#C85A32",
+  cursorAccent: "#F7F5EF",
+  selectionBackground: "rgba(200, 90, 50, 0.18)",
+  black: "#1B1916",
+  red: "#B94227",
+  green: "#2E7D5B",
+  yellow: "#9C5B0A",
+  blue: "#376D96",
+  magenta: "#8B5CF6",
+  cyan: "#376D96",
+  white: "#EBE8E0",
+  brightBlack: "#766E63",
+  brightRed: "#C85A32",
+  brightGreen: "#2E7D5B",
+  brightYellow: "#B45309",
+  brightBlue: "#2E6485",
+  brightMagenta: "#9333EA",
+  brightCyan: "#2E7D5B",
+  brightWhite: "#FCFBF8"
+};
+
+function getXtermTheme(brandTheme: BrandThemeId) {
+  if (brandTheme === "celadon") return CELADON_XTERM_THEME;
+  if (brandTheme === "atelier") return ATELIER_XTERM_THEME;
+  return OBSIDIAN_XTERM_THEME;
+}
 
 // 防止跨组件切换或 StrictMode 重复创建 PTY
 const pendingPtySpawns = new Set<string>();
@@ -130,7 +161,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   prefs,
   registerClearHandler
 }) => {
-  const theme = useDesktopStore((s) => s.theme);
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
   const codeFont = useDesktopStore((s) => s.settings.code.codeFont);
   const codeFontSize = useDesktopStore((s) => s.settings.code.codeFontSize);
   const setTerminalTabPty = useDesktopStore((s) => s.setTerminalTabPty);
@@ -164,7 +195,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       fontSize: effectiveFontSize,
       lineHeight: compact ? 1.32 : 1.4,
       fontFamily: buildCodeFontStack(codeFont),
-      theme: theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
+      theme: getXtermTheme(brandTheme),
       scrollback: initialPrefs.scrollback,
       allowProposedApi: true
     });
@@ -354,9 +385,9 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   // Sync theme, font family, font size and terminal options dynamically
   useEffect(() => {
     if (termRef.current) {
-      termRef.current.options.theme = theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME;
+      termRef.current.options.theme = getXtermTheme(brandTheme);
     }
-  }, [theme]);
+  }, [brandTheme]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -724,7 +755,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false }) =
             <button
               type="button"
               onClick={() => addTerminalTab(cwd)}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>{translate(locale, "terminalNewTab")}</span>

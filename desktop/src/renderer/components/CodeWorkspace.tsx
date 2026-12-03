@@ -708,7 +708,10 @@ export const CodeWorkspace: React.FC = () => {
                   />
                 </div>
                 {resizeDrag?.active && resizeDrag.splitId === "split-compare" && (
-                  <div className="pointer-events-none absolute top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)] shadow-md">
+                  <div
+                    style={{ boxShadow: "var(--shadow-popover)" }}
+                    className="pointer-events-none absolute top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]"
+                  >
                     {Math.round(resizeDrag.currentRatio * 100)}% / {100 - Math.round(resizeDrag.currentRatio * 100)}%
                   </div>
                 )}
@@ -868,7 +871,7 @@ export const CodeWorkspace: React.FC = () => {
           isDockMenuOpen ? "z-30 overflow-visible" : "overflow-hidden"
         } ${
           isCardShell
-            ? "rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 shadow-sm"
+            ? "rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85"
             : ""
         } ${isSourceDragging ? "opacity-55" : ""}`}
       >
@@ -1197,7 +1200,10 @@ export const CodeWorkspace: React.FC = () => {
           </div>
 
           {isActivelyResizing && (
-            <div className="pointer-events-none absolute top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)] shadow-md">
+            <div
+              style={{ boxShadow: "var(--shadow-popover)" }}
+              className="pointer-events-none absolute top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]"
+            >
               {leftPct}% / {100 - leftPct}%
             </div>
           )}
@@ -1525,7 +1531,10 @@ export const CodeWorkspace: React.FC = () => {
             }}
             className="pointer-events-none absolute z-30 flex items-center justify-center rounded-xl border-2 border-[var(--accent-primary)] bg-[var(--accent-primary)]/14 backdrop-blur-[1px] transition-all duration-75"
           >
-            <span className="rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)]/95 px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] shadow-lg">
+            <span
+              style={{ boxShadow: "var(--shadow-popover)" }}
+              className="rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)]/95 px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)]"
+            >
               {getZoneLabel(dropTarget.zone, locale)}
             </span>
           </div>

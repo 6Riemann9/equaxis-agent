@@ -371,7 +371,7 @@ export const FilesEditorPane: React.FC = () => {
                 onClick={() => void handleSave()}
                 disabled={!isDirty || editorSaving || isBinary || isTruncated}
                 title="Ctrl+S"
-                className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[10.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[10.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {justSaved ? (
                   <>

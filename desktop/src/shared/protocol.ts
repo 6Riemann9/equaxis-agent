@@ -570,6 +570,7 @@ export interface PreviewServerState {
 }
 
 export type ThemePreference = "system" | "light" | "dark";
+export type BrandThemeId = "obsidian" | "celadon" | "atelier";
 export type AccentColorOption = "teal" | "cobalt" | "emerald" | "amber";
 export type InterfaceFontOption = "sans" | "system" | "serif";
 export type ResponseFontOption = "serif" | "sans" | "mono";
@@ -602,6 +603,7 @@ export interface DesktopProfileSettings {
 
 export interface DesktopAppearanceSettings {
   theme: ThemePreference;
+  brandTheme?: BrandThemeId;
   accentColor: AccentColorOption;
   locale: "zh" | "en";
   interfaceFont: InterfaceFontOption;

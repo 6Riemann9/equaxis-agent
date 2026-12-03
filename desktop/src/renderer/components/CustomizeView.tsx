@@ -493,7 +493,7 @@ export const CustomizeView: React.FC = () => {
               </div>
 
               {policyError && (
-                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2 text-[12px] text-rose-300">
+                <div className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-2 text-[12px] text-[var(--status-danger)]">
                   {policyError}
                 </div>
               )}
@@ -505,11 +505,11 @@ export const CustomizeView: React.FC = () => {
                     defaultDecisionForConnector(conn.id, permissionMode);
                   const statusColor =
                     conn.status === "connected"
-                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                      ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)] border-[var(--status-ok)]/30"
                       : conn.status === "configured"
                         ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)]/30"
                         : conn.status === "degraded"
-                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          ? "bg-[var(--status-warn-soft)] text-[var(--status-warn)] border-[var(--status-warn)]/30"
                           : "bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border-subtle)]";
 
                   return (
@@ -562,7 +562,7 @@ export const CustomizeView: React.FC = () => {
                                 val: "allow",
                                 labelZh: "放行",
                                 labelEn: "Allow",
-                                activeCls: "bg-emerald-500/20 text-emerald-300"
+                                activeCls: "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                               },
                               {
                                 val: "ask",
@@ -574,7 +574,7 @@ export const CustomizeView: React.FC = () => {
                                 val: "block",
                                 labelZh: "拦截",
                                 labelEn: "Block",
-                                activeCls: "bg-rose-500/20 text-rose-300"
+                                activeCls: "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
                               }
                             ] as const
                           ).map((opt) => (
@@ -676,7 +676,7 @@ export const CustomizeView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleTryCommand(cmd, false)}
-                          className="inline-flex items-center justify-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+                          className="inline-flex items-center justify-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
                         >
                           <ArrowRight className="h-3 w-3" />
                           <span>{isZh ? "一键试用" : "Try"}</span>
@@ -729,7 +729,7 @@ export const CustomizeView: React.FC = () => {
                     >
                       {copiedPolicy ? (
                         <>
-                          <Check className="h-3 w-3 text-emerald-400" />
+                          <Check className="h-3 w-3 text-[var(--status-ok)]" />
                           <span>{isZh ? "已复制" : "Copied"}</span>
                         </>
                       ) : (
@@ -768,7 +768,7 @@ export const CustomizeView: React.FC = () => {
                   <div className="text-[11.5px] text-[var(--text-muted)]">
                     {isZh ? "Eval 闭环统计" : "Eval Statistics"}
                   </div>
-                  <div className="tabular-nums mt-1.5 font-mono text-[15px] font-semibold text-emerald-400">
+                  <div className="tabular-nums mt-1.5 font-mono text-[15px] font-semibold text-[var(--status-ok)]">
                     {typeof harnessSnapshot?.eval?.successRate === "number"
                       ? `${Math.round(harnessSnapshot.eval.successRate * 100)}%`
                       : "N/A"}
@@ -795,8 +795,8 @@ export const CustomizeView: React.FC = () => {
                     <span
                       className={`rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-semibold ${
                         harnessSnapshot?.doctor?.ok
-                          ? "bg-emerald-500/15 text-emerald-400"
-                          : "bg-amber-500/15 text-amber-300"
+                          ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                          : "bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
                       }`}
                     >
                       {harnessSnapshot?.doctor?.ok ? "READY" : "ATTENTION"}
@@ -820,7 +820,7 @@ export const CustomizeView: React.FC = () => {
                       onClick={() => setDoctorFilter("fail")}
                       className={`rounded-lg px-2.5 py-1 text-[11.5px] ${
                         doctorFilter === "fail"
-                          ? "bg-rose-500/15 text-rose-300"
+                          ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       }`}
                     >
@@ -853,9 +853,9 @@ export const CustomizeView: React.FC = () => {
                             #{String(idx + 1).padStart(2, "0")}
                           </span>
                           {chk.ok ? (
-                            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                            <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-ok)]" />
                           ) : (
-                            <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                            <XCircle className="h-4 w-4 shrink-0 text-[var(--status-danger)]" />
                           )}
                           <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                             {chk.label}
@@ -918,7 +918,7 @@ export const CustomizeView: React.FC = () => {
                   <button
                     type="submit"
                     disabled={searchingMem || !memQuery.trim()}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                   >
                     <span>{searchingMem ? (isZh ? "检索中..." : "Searching...") : isZh ? "检索" : "Search"}</span>
                   </button>

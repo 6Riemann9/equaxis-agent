@@ -3,6 +3,24 @@ import { createRoot } from "react-dom/client";
 import "./styles/globals.css";
 import { App } from "./App";
 
+// 挂载前按 localStorage 预置主题与画布底色，避免首屏闪烁且遵守 strict script-src CSP
+try {
+  const pref = localStorage.getItem("equaxis.desktop.theme") || "dark";
+  const savedBrand = localStorage.getItem("equaxis.desktop.brandTheme") || "obsidian";
+  const isDark =
+    pref === "dark" ||
+    (pref === "system" && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+  const brand = isDark ? "obsidian" : savedBrand === "atelier" ? "atelier" : "celadon";
+  const root = document.documentElement;
+  root.classList.remove("dark", "light");
+  root.classList.add(isDark ? "dark" : "light");
+  root.dataset.brand = brand;
+  root.style.backgroundColor =
+    brand === "obsidian" ? "#0C0D10" : brand === "atelier" ? "#F7F5EF" : "#F2F6F8";
+} catch {
+  // ignore
+}
+
 interface ErrorBoundaryState {
   error: Error | null;
 }
@@ -31,7 +49,7 @@ class DesktopErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="mt-4 rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+              className="mt-4 rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
               Reload Window
             </button>

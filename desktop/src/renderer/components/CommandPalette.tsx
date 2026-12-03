@@ -20,6 +20,7 @@ export const CommandPalette: React.FC = () => {
   const sidebarOpen = useDesktopStore((s) => s.sidebarOpen);
 
   const toggleTheme = useDesktopStore((s) => s.toggleTheme);
+  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const toggleLocale = useDesktopStore((s) => s.toggleLocale);
   const createSession = useDesktopStore((s) => s.createSession);
   const setSidebarOpen = useDesktopStore((s) => s.setSidebarOpen);
@@ -167,6 +168,21 @@ export const CommandPalette: React.FC = () => {
         run: () => toggleTheme()
       },
       {
+        id: "theme-obsidian",
+        label: locale === "zh" ? "切换主题：01 曜石光学 (Obsidian Optic)" : "Theme: 01 Obsidian Optic (Dark)",
+        run: () => setBrandTheme("obsidian")
+      },
+      {
+        id: "theme-celadon",
+        label: locale === "zh" ? "切换主题：02 汝窑瓷青 (Ru Celadon)" : "Theme: 02 Ru Celadon (Light)",
+        run: () => setBrandTheme("celadon")
+      },
+      {
+        id: "theme-atelier",
+        label: locale === "zh" ? "切换主题：03 宣纸墨石 (Atelier Stone)" : "Theme: 03 Atelier Stone (Paper)",
+        run: () => setBrandTheme("atelier")
+      },
+      {
         id: "switch-locale",
         label: translate(locale, "cmdSwitchLocale"),
         run: () => toggleLocale()
@@ -179,6 +195,7 @@ export const CommandPalette: React.FC = () => {
       cycleVerbosity,
       locale,
       sendPrompt,
+      setBrandTheme,
       setSettingsOpen,
       setSidebarOpen,
       setSidebarView,
@@ -285,13 +302,13 @@ export const CommandPalette: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-[12vh] backdrop-blur-[2px]"
+      className="eq-backdrop-enter fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-[12vh] backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
     >
       <div
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+        className="eq-modal-enter w-full max-w-2xl overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--glass-bg)] backdrop-blur-[18px]"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
@@ -332,9 +349,9 @@ export const CommandPalette: React.FC = () => {
                     type="button"
                     onMouseEnter={() => setSelectedIdx(idx)}
                     onClick={() => void executeEntry({ kind: "file", match: m })}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left font-mono text-[12px] transition-colors ${
+                    className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left font-mono text-[12px] transition-colors ${
                       selected
-                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                        ? "eq-active-anchor bg-[var(--bg-active)] text-[var(--text-primary)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                     }`}
                   >
@@ -368,9 +385,9 @@ export const CommandPalette: React.FC = () => {
                     type="button"
                     onMouseEnter={() => setSelectedIdx(flatIndex)}
                     onClick={() => void executeEntry({ kind: "cmd", cmd })}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors ${
+                    className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[12.5px] transition-colors ${
                       selected
-                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                        ? "eq-active-anchor bg-[var(--bg-active)] text-[var(--text-primary)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                     }`}
                   >

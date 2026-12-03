@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type {
   AccentColorOption,
+  BrandThemeId,
   CodeThemeDark,
   CodeThemeLight,
   ConnectorPolicyMap,
@@ -49,6 +50,7 @@ import type { EquaxisServices } from "./equaxis-services.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 
 const VALID_THEMES = new Set<ThemePreference>(["system", "light", "dark"]);
+const VALID_BRAND_THEMES = new Set<BrandThemeId>(["obsidian", "celadon", "atelier"]);
 const VALID_ACCENTS = new Set<AccentColorOption>(["teal", "cobalt", "emerald", "amber"]);
 const VALID_LOCALES = new Set<"zh" | "en">(["zh", "en"]);
 const VALID_INTERFACE_FONTS = new Set<InterfaceFontOption>(["sans", "system", "serif"]);
@@ -118,10 +120,11 @@ export function createDefaultDesktopSettings(): DesktopSettings {
     },
     appearance: {
       theme: "dark",
+      brandTheme: "obsidian",
       accentColor: "teal",
       locale: "zh",
       interfaceFont: "sans",
-      responseFont: "serif",
+      responseFont: "sans",
       transcriptTextSize: "medium",
       motion: "system"
     },
@@ -228,6 +231,7 @@ function sanitizeSettingsWithBase(
   if (raw.appearance && typeof raw.appearance === "object" && !Array.isArray(raw.appearance)) {
     const a = raw.appearance as Record<string, unknown>;
     if (isEnumValue(VALID_THEMES, a.theme)) out.appearance.theme = a.theme;
+    if (isEnumValue(VALID_BRAND_THEMES, a.brandTheme)) out.appearance.brandTheme = a.brandTheme;
     if (isEnumValue(VALID_ACCENTS, a.accentColor)) out.appearance.accentColor = a.accentColor;
     if (isEnumValue(VALID_LOCALES, a.locale)) out.appearance.locale = a.locale;
     if (isEnumValue(VALID_INTERFACE_FONTS, a.interfaceFont)) out.appearance.interfaceFont = a.interfaceFont;

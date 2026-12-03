@@ -245,7 +245,7 @@ export const SettingsModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-[2px] sm:p-5"
+      className="eq-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
@@ -254,13 +254,13 @@ export const SettingsModal: React.FC = () => {
         role="dialog"
         aria-modal="true"
         aria-label={translate(locale, "settingsTitle")}
-        className="flex h-[680px] max-h-[88vh] w-full max-w-[960px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+        className="eq-modal-enter flex h-[680px] max-h-[88vh] w-full max-w-[960px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-5 py-3">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--text-primary)]">
               <EquaxisMark className="h-4.5 w-4.5" />
             </span>
             <h2 className="font-display-equaxis text-[15.5px] font-semibold text-[var(--text-primary)]">
@@ -321,9 +321,9 @@ export const SettingsModal: React.FC = () => {
                         onClick={() => {
                           setSettingsActiveTab(item.id);
                         }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] transition-all active:scale-[0.985] ${
                           active
-                            ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                            ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
                             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         }`}
                       >
@@ -411,7 +411,9 @@ export const SettingsModal: React.FC = () => {
               </div>
             </div>
 
-            {renderTabContent()}
+            <div key={activeTab} className="eq-view-enter">
+              {renderTabContent()}
+            </div>
           </div>
         </div>
       </div>

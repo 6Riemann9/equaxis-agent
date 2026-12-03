@@ -8,12 +8,10 @@ import {
   FolderPlus,
   Lock,
   Monitor,
-  Moon,
   RefreshCw,
   Shield,
   ShieldAlert,
   ShieldCheck,
-  Sun,
   Table2,
   Trash2,
   Upload,
@@ -33,7 +31,6 @@ import {
   type PrivacyOverviewData,
   type ResponseFontOption,
   type SettingsExportBundle,
-  type ThemePreference,
   type TranscriptTextSize,
   type TranscriptWidthOption,
   type UsageModeBreakdown,
@@ -43,6 +40,7 @@ import {
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
 import { highlightCodeToHtml } from "../../lib/shiki";
+import { BRAND_THEME_META, BRAND_THEME_ORDER } from "../../lib/spring";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   SegmentedControl,
@@ -56,9 +54,9 @@ const ACCENT_PRESETS: Array<{
   id: AccentColorOption;
   labelZh: string;
   labelEn: string;
-  swatch: string;
+  swatch?: string;
 }> = [
-  { id: "teal", labelZh: "玉青 (默认)", labelEn: "Mineral Teal", swatch: "#22B8A6" },
+  { id: "teal", labelZh: "主题原色 (默认)", labelEn: "Theme Native" },
   { id: "cobalt", labelZh: "钴蓝", labelEn: "Cobalt Blue", swatch: "#3B82F6" },
   { id: "emerald", labelZh: "翡翠绿", labelEn: "Emerald", swatch: "#10B981" },
   { id: "amber", labelZh: "琥珀金", labelEn: "Amber", swatch: "#F59E0B" }
@@ -107,6 +105,8 @@ function formatTokenCount(n: number): string {
 
 export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   const settings = useDesktopStore((s) => s.settings);
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
+  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const isZh = settings.appearance.locale === "zh";
 
@@ -215,7 +215,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
               <button
                 type="button"
                 onClick={() => void commitProfilePatch({ globalInstructions })}
-                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {isZh ? "保存指令" : "Save"}
               </button>
@@ -241,58 +241,106 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
       </SettingSection>
 
       <SettingSection title={isZh ? "外观与排版" : "Appearance"}>
-        <SettingRow
-          title={isZh ? "主题模式" : "Theme"}
-          control={
-            <SegmentedControl<ThemePreference>
-              value={settings.appearance.theme}
-              onChange={(theme) => void updateSettings({ appearance: { theme } })}
-              options={[
-                {
-                  value: "system",
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      <Monitor className="h-3.5 w-3.5" />
-                      <span>{isZh ? "系统" : "System"}</span>
-                    </span>
-                  )
-                },
-                {
-                  value: "light",
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      <Sun className="h-3.5 w-3.5" />
-                      <span>{isZh ? "浅色" : "Light"}</span>
-                    </span>
-                  )
-                },
-                {
-                  value: "dark",
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      <Moon className="h-3.5 w-3.5" />
-                      <span>{isZh ? "深色" : "Dark"}</span>
-                    </span>
-                  )
-                }
-              ]}
-            />
-          }
-        />
+        <div className="space-y-3 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              {isZh ? "桌面主题气质" : "Theme"}
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void updateSettings({
+                  appearance: {
+                    theme:
+                      settings.appearance.theme === "system"
+                        ? brandTheme === "obsidian"
+                          ? "dark"
+                          : "light"
+                        : "system"
+                  }
+                })
+              }
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11.5px] font-medium transition-colors ${
+                settings.appearance.theme === "system"
+                  ? "border-[var(--accent-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+              }`}
+            >
+              <Monitor className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <span>{isZh ? "跟随系统" : "Follow OS"}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {BRAND_THEME_ORDER.map((id) => {
+              const meta = BRAND_THEME_META[id];
+              const active = brandTheme === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setBrandTheme(id)}
+                  className={`group flex flex-col gap-2.5 rounded-xl border p-3 text-left transition-all active:scale-[0.985] ${
+                    active
+                      ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                  }`}
+                >
+                  <div
+                    className="flex h-11 w-full items-center justify-between rounded-md border px-2.5"
+                    style={{
+                      backgroundColor: meta.bgHex,
+                      borderColor: meta.isDark ? "rgba(255,255,255,0.10)" : "rgba(22,34,46,0.12)"
+                    }}
+                  >
+                    <div
+                      className="flex h-6 flex-1 items-center justify-between rounded-md px-2"
+                      style={{ backgroundColor: meta.cardHex }}
+                    >
+                      <span
+                        className="h-1.5 w-8 rounded-full"
+                        style={{ backgroundColor: meta.accentHex }}
+                      />
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: meta.signalHex }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-1.5">
+                    <div className="min-w-0">
+                      <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        {isZh ? meta.nameZh : meta.nameEn}
+                      </div>
+                      <div className="mt-0.5 line-clamp-1 text-[10.5px] text-[var(--text-muted)]">
+                        {isZh ? meta.descZh : meta.descEn}
+                      </div>
+                    </div>
+                    {active && (
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         <SettingRow
           title={isZh ? "强调色" : "Accent color"}
           control={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {ACCENT_PRESETS.map((preset) => {
                 const active = settings.appearance.accentColor === preset.id;
+                const swatchColor = preset.swatch ?? BRAND_THEME_META[brandTheme].swatchHex;
                 return (
                   <button
                     key={preset.id}
                     type="button"
                     title={isZh ? preset.labelZh : preset.labelEn}
                     onClick={() => void updateSettings({ appearance: { accentColor: preset.id } })}
-                    className={`flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                    className={`flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
                       active
                         ? "border-[var(--accent-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]"
                         : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
@@ -300,9 +348,9 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                   >
                     <span
                       className="h-2.5 w-2.5 rounded-full"
-                      style={{ backgroundColor: preset.swatch }}
+                      style={{ backgroundColor: swatchColor }}
                     />
-                    <span>{isZh ? preset.labelZh.split(" ")[0] : preset.labelEn.split(" ")[0]}</span>
+                    <span>{isZh ? preset.labelZh.split(" ")[0] : preset.labelEn}</span>
                   </button>
                 );
               })}
@@ -331,7 +379,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
               value={settings.appearance.interfaceFont}
               onChange={(interfaceFont) => void updateSettings({ appearance: { interfaceFont } })}
               options={[
-                { value: "sans", label: "Inter Sans" },
+                { value: "sans", label: "IBM Plex Sans (默认)" },
                 { value: "system", label: isZh ? "系统默认" : "System UI" },
                 { value: "serif", label: isZh ? "衬线体" : "Serif" }
               ]}
@@ -346,9 +394,9 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
               value={settings.appearance.responseFont}
               onChange={(responseFont) => void updateSettings({ appearance: { responseFont } })}
               options={[
+                { value: "sans", label: "IBM Plex Sans (默认)" },
                 { value: "serif", label: isZh ? "衬线体" : "Serif" },
-                { value: "sans", label: isZh ? "无衬线" : "Sans" },
-                { value: "mono", label: isZh ? "等宽体" : "Mono" }
+                { value: "mono", label: "IBM Plex Mono" }
               ]}
             />
           }
@@ -827,7 +875,7 @@ export const UsageTab: React.FC = () => {
                         textAnchor="end"
                         fill="var(--text-muted)"
                         fontSize="9"
-                        fontFamily="JetBrains Mono, monospace"
+                        fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
                       >
                         {ratio === 0 ? "0" : formatTokenCount(maxDailyTotal * ratio)}
                       </text>
@@ -901,7 +949,7 @@ export const UsageTab: React.FC = () => {
                 {/* Start / Mid / End Date Labels */}
                 {daily.length > 0 && (
                   <>
-                    <text x="48" y="168" fill="var(--text-muted)" fontSize="9.5" fontFamily="JetBrains Mono, monospace">
+                    <text x="48" y="168" fill="var(--text-muted)" fontSize="9.5" fontFamily="IBM Plex Mono, JetBrains Mono, monospace">
                       {daily[0].date.slice(5)}
                     </text>
                     <text
@@ -910,7 +958,7 @@ export const UsageTab: React.FC = () => {
                       textAnchor="middle"
                       fill="var(--text-muted)"
                       fontSize="9.5"
-                      fontFamily="JetBrains Mono, monospace"
+                      fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
                     >
                       {daily[Math.floor(daily.length / 2)].date.slice(5)}
                     </text>
@@ -920,7 +968,7 @@ export const UsageTab: React.FC = () => {
                       textAnchor="end"
                       fill="var(--text-muted)"
                       fontSize="9.5"
-                      fontFamily="JetBrains Mono, monospace"
+                      fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
                     >
                       {daily[daily.length - 1].date.slice(5)}
                     </text>
@@ -1520,7 +1568,7 @@ export const CoworkTab: React.FC = () => {
                   setSavedFlag(true);
                   window.setTimeout(() => setSavedFlag(false), 1500);
                 }}
-                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {isZh ? "保存" : "Save"}
               </button>
@@ -1678,7 +1726,7 @@ export const ImportExportTab: React.FC = () => {
               type="button"
               disabled={busy}
               onClick={() => void handleExport()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <Download className="h-3.5 w-3.5" />
               <span>{isZh ? "导出 JSON..." : "Export..."}</span>
@@ -1714,7 +1762,7 @@ export const ImportExportTab: React.FC = () => {
                   type="button"
                   disabled={busy}
                   onClick={() => void handleConfirmImport()}
-                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
                 >
                   {isZh ? "确认应用" : "Apply"}
                 </button>

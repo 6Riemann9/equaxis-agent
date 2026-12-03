@@ -194,7 +194,7 @@ export const SkillsTab: React.FC = () => {
           <button
             type="button"
             onClick={openCreateForm}
-            className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)]"
+            className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
           >
             <span>+ {isZh ? "新建 Skill" : "Add"}</span>
           </button>
@@ -287,7 +287,7 @@ export const SkillsTab: React.FC = () => {
             </button>
             <button
               type="submit"
-              className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+              className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
               {isZh ? "写入 SKILL.md" : "Save SKILL.md"}
             </button>
@@ -361,7 +361,7 @@ export const SkillsTab: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => void handleDeleteSkill(item.filePath)}
-                          className="rounded bg-[var(--status-danger)] px-2 py-0.5 text-[10.5px] font-medium text-white"
+                          className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20"
                         >
                           {isZh ? "确认删除" : "Delete"}
                         </button>
