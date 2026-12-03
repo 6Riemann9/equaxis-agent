@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: verify-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: verify-v2-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
