@@ -421,7 +421,8 @@ export type WorkspacePaneId =
   | "files"
   | "terminal"
   | "preview"
-  | "sidechat";
+  | "sidechat"
+  | "inspector";
 
 export type VerbosityMode = "normal" | "verbose" | "summary";
 

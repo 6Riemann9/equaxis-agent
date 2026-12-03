@@ -84,7 +84,8 @@ const VALID_SECONDARY_PANES = new Set<string>([
   "files",
   "terminal",
   "preview",
-  "sidechat"
+  "sidechat",
+  "inspector"
 ]);
 
 function readInitialPaneLayout(): SplitLayoutNode {

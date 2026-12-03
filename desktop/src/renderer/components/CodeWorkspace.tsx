@@ -8,6 +8,7 @@ import {
   Globe,
   GripVertical,
   LayoutGrid,
+  Layers,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -32,6 +33,7 @@ import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore"
 import { AppPreviewPane } from "./AppPreviewPane";
 import { ChangesPane } from "./ChangesPane";
 import { ChatThreadPane } from "./ChatThreadPane";
+import { ContextInspectorPane } from "./ContextInspectorPane";
 import { FilesEditorPane } from "./FilesEditorPane";
 import { SideChatPane } from "./SideChatPane";
 import { TerminalPane } from "./TerminalPane";
@@ -140,6 +142,11 @@ function getPaneMeta(
       return {
         title: "Side chat",
         icon: <StickyNote className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+      };
+    case "inspector":
+      return {
+        title: "Context",
+        icon: <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "chat":
       return {
@@ -651,7 +658,8 @@ export const CodeWorkspace: React.FC = () => {
       label: "Side chat",
       icon: <StickyNote className="h-3.5 w-3.5" />,
       shortcut: "Ctrl+;"
-    }
+    },
+    { id: "inspector", label: "Context", icon: <Layers className="h-3.5 w-3.5" /> }
   ];
 
   const renderPaneContent = (pane: WorkspacePaneId) => {
@@ -730,6 +738,8 @@ export const CodeWorkspace: React.FC = () => {
         return <AppPreviewPane />;
       case "sidechat":
         return <SideChatPane />;
+      case "inspector":
+        return <ContextInspectorPane />;
     }
   };
 
@@ -799,17 +809,7 @@ export const CodeWorkspace: React.FC = () => {
         );
       }
       case "preview":
-        return (
-          <div className="flex h-full flex-col items-center justify-center p-3 text-center">
-            <Globe className="mb-1.5 h-5 w-5 text-[var(--accent-primary)]" />
-            <div className="max-w-full truncate font-mono text-[11px] text-[var(--text-primary)]">
-              {previewState?.url || (isZh ? "尚未启动预览服务" : "No preview running")}
-            </div>
-            <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">
-              {previewState?.status ?? "idle"}
-            </div>
-          </div>
-        );
+        return <AppPreviewPane compact />;
       case "sidechat": {
         const latest = sideChatMessages[sideChatMessages.length - 1];
         return (
@@ -823,6 +823,30 @@ export const CodeWorkspace: React.FC = () => {
           </div>
         );
       }
+      case "inspector":
+        return (
+          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <span>{isZh ? "环境与上下文预算" : "Environment & Context"}</span>
+              </div>
+              <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                {gitStatus?.branch
+                  ? `${gitStatus.branch} · ${cwd.split(/[/\\]/).filter(Boolean).pop() || cwd}`
+                  : cwd}
+              </div>
+            </div>
+            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+              <span>
+                {isZh
+                  ? `工作区产出 ${gitDiff?.files?.length ?? gitStatus?.files?.length ?? 0} 项`
+                  : `${gitDiff?.files?.length ?? gitStatus?.files?.length ?? 0} outputs`}
+              </span>
+              <span>{isZh ? "点击 ⤢ 展开" : "Restore"}</span>
+            </div>
+          </div>
+        );
     }
   };
 

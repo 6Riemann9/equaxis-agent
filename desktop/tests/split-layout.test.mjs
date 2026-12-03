@@ -222,4 +222,14 @@ test("getPaneDockSide resolves direct parent split side accurately", async () =>
   const rootBottom = m.movePane(threePanes, "terminal", null, "root-bottom");
   assert.equal(m.getPaneDockSide(rootBottom, "terminal"), "bottom");
   assert.equal(m.getPaneDockSide(rootBottom, "files"), null);
+
+  const withInspector = m.insertPane(rootBottom, "inspector");
+  assert.deepEqual(m.collectPanes(withInspector), ["chat", "diff", "inspector", "terminal"]);
+  const afterClose = m.removePane(withInspector, "inspector");
+  assert.deepEqual(m.collectPanes(afterClose), ["chat", "diff", "terminal"]);
+
+  const sanitized = m.validateAndNormalizeLayout(withInspector);
+  assert.equal(sanitized.type === "split" && m.collectPanes(sanitized).includes("inspector"), true);
+  const resetWithInspector = m.resetPaneLayout(["inspector", "chat"]);
+  assert.deepEqual(m.collectPanes(resetWithInspector), ["chat", "inspector"]);
 });
