@@ -4,9 +4,18 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
+    name: Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -16,8 +25,17 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Verify scripts/equaxis.mjs executable git mode
+        shell: bash
         run: |
-          node -e "import { execFileSync } from 'node:child_process'; const out = execFileSync('git', ['ls-files', '--stage', 'scripts/equaxis.mjs'], { encoding: 'utf8' }).trim(); console.log(out); if (!out.startsWith('100755 ')) { console.error('ERROR: scripts/equaxis.mjs must have git mode 100755'); process.exit(1); }"
+          out=$(git ls-files --stage scripts/equaxis.mjs)
+          echo "$out"
+          case "$out" in
+            100755\ *) ;;
+            *)
+              echo "ERROR: scripts/equaxis.mjs must have git mode 100755" >&2
+              exit 1
+              ;;
+          esac
 
       - uses: actions/setup-node@v5
         with:
@@ -30,7 +48,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/equaxis-native -> target
 
       - name: Install Node dependencies
         run: npm ci
@@ -44,7 +65,7 @@ jobs:
       - name: Type check & architecture dependency gates
         run: npm run check
 
-      - name: Shared Rust native core tests & build
+      - name: Shared Rust native core tests & release build
         run: |
           cargo test --manifest-path crates/equaxis-native/Cargo.toml
           cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
@@ -52,11 +73,17 @@ jobs:
       - name: Desktop type check
         run: npm --prefix desktop run typecheck
 
-      - name: Node test suite
+      - name: Root Node test suite
         run: npm test
+
+      - name: Vendored extensions test suite
+        run: npm --prefix .pi/extensions/vendor/my-pi-setup test
 
       - name: Desktop test suite
         run: npm --prefix desktop test
+
+      - name: Offline eval benchmark suite
+        run: npm run eval:bench -- --json
 
       - name: Desktop build
         run: npm --prefix desktop run build
@@ -66,3 +93,35 @@ jobs:
 
       - name: Protocol regression
         run: npm run test:protocols
+
+      - name: Verify npm pack manifest and hygiene
+        shell: bash
+        run: |
+          npm pack --dry-run --json > "${RUNNER_TEMP}/pack.json"
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const pack = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, "pack.json"), "utf8"))[0];
+          const paths = new Set((pack.files ?? []).map((f) => f.path));
+
+          if (pack.version !== pkg.version) {
+            throw new Error(`Pack version mismatch: ${pack.version} !== ${pkg.version}`);
+          }
+          if (paths.has("scripts/setup-python.mjs")) {
+            throw new Error("Removed dead script scripts/setup-python.mjs leaked into package");
+          }
+          for (const legacyDir of ["subagents", "background-terminals", "file-search", "git-info"]) {
+            const prefix = `.pi/extensions/vendor/my-pi-setup/extensions/${legacyDir}/`;
+            for (const p of paths) {
+              if (p.startsWith(prefix)) {
+                throw new Error(`Removed vendored extension ${p} leaked into package`);
+              }
+            }
+          }
+          if (!paths.has("scripts/eval-benchmark.mjs")) {
+            throw new Error("Missing scripts/eval-benchmark.mjs in npm pack");
+          }
+          console.log(`npm pack hygiene OK: ${pack.id} (${pack.entryCount} files, ${pack.unpackedSize} bytes)`);
+          EOF

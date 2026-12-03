@@ -1,0 +1,257 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to verify and attach assets to (e.g. v0.6.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || 'auto' }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-pack:
+    name: Verify manifests & pack tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Node dependencies & debugpy
+        run: |
+          npm ci
+          python -m pip install debugpy
+
+      - name: Verify tri-manifest version alignment against tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+
+          const rootPkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const deskPkg = JSON.parse(fs.readFileSync("desktop/package.json", "utf8"));
+          const cargoToml = fs.readFileSync("crates/equaxis-native/Cargo.toml", "utf8");
+          const cargoMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+          const cargoVer = cargoMatch?.[1] ?? "";
+
+          if (rootPkg.version !== deskPkg.version || rootPkg.version !== cargoVer) {
+            throw new Error(`Manifest version mismatch: root=${rootPkg.version}, desktop=${deskPkg.version}, cargo=${cargoVer}`);
+          }
+          const rawTag = (
+            process.env.INPUT_TAG ||
+            (String(process.env.GITHUB_REF || "").startsWith("refs/tags/") ? process.env.GITHUB_REF_NAME : "") ||
+            ""
+          ).trim();
+          if (rawTag) {
+            const expected = rawTag.replace(/^v/, "");
+            if (expected !== rootPkg.version) {
+              throw new Error(`Tag version (${rawTag}) does not match manifest version (${rootPkg.version})`);
+            }
+          }
+          console.log(`Version alignment OK: ${rootPkg.version} (tag=${rawTag || "<none>"})`);
+          EOF
+
+      - name: Run release verification gates
+        run: |
+          npm run check
+          npm test
+          npm run eval:bench -- --json
+          npm run test:protocols
+
+      - name: Build npm release tarball
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          tarball=$(npm pack --pack-destination release-assets | tail -n 1)
+          echo "Packed tarball: release-assets/$tarball"
+          ls -lh release-assets
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-npm-tarball
+          path: release-assets/*.tgz
+          if-no-files-found: error
+
+  build-native:
+    name: Build equaxis-native (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: equaxis-native-linux-x64
+            bin: equaxis-native
+          - os: windows-latest
+            asset: equaxis-native-windows-x64.exe
+            bin: equaxis-native.exe
+          - os: macos-latest
+            asset: equaxis-native-macos-arm64
+            bin: equaxis-native
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/equaxis-native -> target
+
+      - name: Test & build native release binary
+        run: |
+          cargo test --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
+
+      - name: Stage native binary artifact
+        shell: bash
+        env:
+          BIN_NAME: ${{ matrix.bin }}
+          ASSET_NAME: ${{ matrix.asset }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const src = path.join("crates", "equaxis-native", "target", "release", process.env.BIN_NAME);
+          const dstDir = "release-assets";
+          const dst = path.join(dstDir, process.env.ASSET_NAME);
+          if (!fs.existsSync(src)) {
+            throw new Error(`Built binary not found: ${src}`);
+          }
+          fs.mkdirSync(dstDir, { recursive: true });
+          fs.copyFileSync(src, dst);
+          if (process.platform !== "win32") {
+            fs.chmodSync(dst, 0o755);
+          }
+          console.log(`Staged ${dst} (${fs.statSync(dst).size} bytes)`);
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: release-assets/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release assets
+    needs: [verify-and-pack, build-native]
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & extract release notes
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          node --input-type=module <<'EOF'
+          import crypto from "node:crypto";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const dir = "release-assets";
+          const files = fs.readdirSync(dir)
+            .filter((name) => name !== "SHA256SUMS.txt" && fs.statSync(path.join(dir, name)).isFile())
+            .sort();
+          if (files.length === 0) {
+            throw new Error("No downloaded release assets found");
+          }
+          const lines = files.map((name) => {
+            const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
+            return `${hash}  ${name}`;
+          });
+          fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${lines.join("\n")}\n`, "utf8");
+          console.log(lines.join("\n"));
+
+          const tag = process.env.TAG.trim();
+          const ver = tag.replace(/^v/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+          const match = changelog.match(new RegExp(`(?:^|\\n)## \\[${ver}\\][^\\n]*\\r?\\n([\\s\\S]*?)(?=\\r?\\n## \\[|$)`));
+          if (match) {
+            fs.writeFileSync("/tmp/release-notes.md", `## [${tag.replace(/^v/, "")}]\n${match[1].trim()}\n`, "utf8");
+            console.log(`Extracted CHANGELOG section for ${tag}`);
+          }
+          EOF
+
+      - name: Upload assets to existing or new GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading/updating assets..."
+            gh release upload "$TAG" release-assets/* --clobber
+          elif [ -s /tmp/release-notes.md ]; then
+            echo "Creating Release $TAG from CHANGELOG notes..."
+            gh release create "$TAG" release-assets/* --title "Equaxis $TAG" --notes-file /tmp/release-notes.md
+          else
+            echo "Creating Release $TAG with generated notes..."
+            gh release create "$TAG" release-assets/* --title "Equaxis $TAG" --generate-notes
+          fi
+
+  publish-npm:
+    name: Publish npm package (optional on NPM_TOKEN)
+    needs: [verify-and-pack, publish-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-npm-tarball
+          path: release-assets
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish tarball to npm when NPM_TOKEN is configured
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish cleanly."
+            exit 0
+          fi
+          npm publish release-assets/equaxis-agent-*.tgz --provenance --access public
