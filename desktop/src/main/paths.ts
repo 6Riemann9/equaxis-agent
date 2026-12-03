@@ -48,12 +48,28 @@ export function resolveDesktopRoot(fromUrl: string = import.meta.url): string {
 }
 
 /**
- * 解析 equaxis-agent 根仓目录（包含 .pi/equaxis.json 与 scripts/equaxis.mjs）。
+ * 解析 equaxis-agent 根仓目录（包含 .pi/equaxis.json 与 scripts/equaxis.mjs），
+ * 并优先支持 electron-builder 打包后的 resources/runtime 自包含目录。
  */
-export function resolveRepoRoot(fromUrl: string = import.meta.url): string {
+export function resolveRepoRoot(
+  fromUrl: string = import.meta.url,
+  options: { resourcesPath?: string } = {}
+): string {
   const envRoot = process.env.EQUAXIS_REPO_ROOT?.trim();
   if (envRoot && fs.existsSync(envRoot)) {
     return path.resolve(envRoot);
+  }
+
+  const resourcesPath =
+    options.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) {
+    const packagedRuntime = path.join(resourcesPath, "runtime");
+    if (
+      fs.existsSync(path.join(packagedRuntime, "scripts", "equaxis.mjs")) &&
+      fs.existsSync(path.join(packagedRuntime, "packages", "protocol", "index.mjs"))
+    ) {
+      return path.resolve(packagedRuntime);
+    }
   }
 
   const starts = [resolveDesktopRoot(fromUrl), process.cwd()];

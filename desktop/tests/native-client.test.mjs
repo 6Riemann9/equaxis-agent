@@ -7,6 +7,20 @@ import test from "node:test";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 
 const { NativeClient, resolveNativeBinaryPath } = await loadMainModule("native-client");
+const { resolveRepoRoot } = await loadMainModule("paths");
+
+test("resolveRepoRoot detects packaged resources/runtime before cwd fallback", (t) => {
+  const fakeResources = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-packaged-res-"));
+  const fakeRuntime = path.join(fakeResources, "runtime");
+  fs.mkdirSync(path.join(fakeRuntime, "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(fakeRuntime, "packages", "protocol"), { recursive: true });
+  fs.writeFileSync(path.join(fakeRuntime, "scripts", "equaxis.mjs"), "// staged\n", "utf8");
+  fs.writeFileSync(path.join(fakeRuntime, "packages", "protocol", "index.mjs"), "// protocol\n", "utf8");
+  t.after(() => fs.rmSync(fakeResources, { recursive: true, force: true }));
+
+  const resolved = resolveRepoRoot(import.meta.url, { resourcesPath: fakeResources });
+  assert.equal(path.resolve(resolved), path.resolve(fakeRuntime));
+});
 
 test("NativeClient degrades gracefully when equaxis-native binary is missing", async (t) => {
   const client = new NativeClient({

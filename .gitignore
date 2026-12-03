@@ -4,6 +4,7 @@ desktop/node_modules/
 desktop/dist/
 desktop/out/
 desktop/release/
+desktop/build-resources/
 crates/equaxis-native/target/
 *.tgz
 __pycache__/
