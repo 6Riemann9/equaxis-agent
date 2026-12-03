@@ -157,7 +157,7 @@ export const SettingsModal: React.FC = () => {
 
   const navGroups: Array<{ groupZh: string; groupEn: string; items: NavItem[] }> = [
     {
-      groupZh: "Preferences · 偏好",
+      groupZh: "偏好",
       groupEn: "Preferences",
       items: [
         { id: "general", labelKey: "settingsTabGeneral", icon: <Settings className="h-3.5 w-3.5" /> },
@@ -169,7 +169,7 @@ export const SettingsModal: React.FC = () => {
       ]
     },
     {
-      groupZh: "This computer · 本机",
+      groupZh: "本机",
       groupEn: "This computer",
       items: [
         { id: "system", labelKey: "settingsTabSystem", icon: <Monitor className="h-3.5 w-3.5" /> },
@@ -178,7 +178,7 @@ export const SettingsModal: React.FC = () => {
       ]
     },
     {
-      groupZh: "Customize · 定制",
+      groupZh: "定制",
       groupEn: "Customize",
       items: [
         { id: "skills", labelKey: "settingsTabSkills", icon: <FileCode2 className="h-3.5 w-3.5" /> },
@@ -263,14 +263,9 @@ export const SettingsModal: React.FC = () => {
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)]">
               <EquaxisMark className="h-4.5 w-4.5" />
             </span>
-            <div>
-              <h2 className="font-display-equaxis text-[15.5px] font-semibold text-[var(--text-primary)]">
-                {translate(locale, "settingsTitle")}
-              </h2>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                {translate(locale, "settingsSubtitle")}
-              </p>
-            </div>
+            <h2 className="font-display-equaxis text-[15.5px] font-semibold text-[var(--text-primary)]">
+              {translate(locale, "settingsTitle")}
+            </h2>
           </div>
           <button
             type="button"

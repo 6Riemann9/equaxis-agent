@@ -110,15 +110,15 @@ export const SystemTab: React.FC = () => {
   };
 
   const shortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
-    { keys: "Ctrl/Cmd + K", descZh: "打开全局命令面板与 Rust 极速文件搜索", descEn: "Open Command Palette & Rust file search" },
-    { keys: "Ctrl/Cmd + B", descZh: "展开 / 收起左侧会话侧栏", descEn: "Toggle session sidebar" },
-    { keys: "Shift + Tab", descZh: "循环切换 6 档权限模式", descEn: "Cycle 6-tier permission mode" },
-    { keys: "Ctrl/Cmd + `", descZh: "展开 / 关闭集成终端窗格 (Rust ConPTY)", descEn: "Toggle integrated terminal pane" },
-    { keys: "Ctrl/Cmd + ;", descZh: "展开 / 关闭独立 Side chat 便签侧聊", descEn: "Toggle independent Side chat pane" },
-    { keys: "Ctrl/Cmd + O", descZh: "切换消息详略模式 (Normal / Verbose / Summary)", descEn: "Cycle verbosity (Normal / Verbose / Summary)" },
-    { keys: "Ctrl/Cmd + S", descZh: "保存 Files 编辑器当前修改文件", descEn: "Save active file in Files editor" },
-    { keys: "Ctrl/Cmd + Click", descZh: "在侧栏点击会话开启并排分屏对比", descEn: "Open session in side-by-side split comparison" },
-    { keys: "Enter / Shift+Enter", descZh: "发送消息 / 插入换行", descEn: "Send prompt / Insert newline" }
+    { keys: "Ctrl/Cmd + K", descZh: "打开命令面板与文件搜索", descEn: "Open Command Palette & file search" },
+    { keys: "Ctrl/Cmd + B", descZh: "展开 / 收起侧栏", descEn: "Toggle sidebar" },
+    { keys: "Shift + Tab", descZh: "切换权限模式", descEn: "Cycle permission mode" },
+    { keys: "Ctrl/Cmd + `", descZh: "展开 / 关闭集成终端", descEn: "Toggle terminal pane" },
+    { keys: "Ctrl/Cmd + ;", descZh: "展开 / 关闭 Side chat", descEn: "Toggle Side chat pane" },
+    { keys: "Ctrl/Cmd + O", descZh: "切换消息详略模式", descEn: "Cycle verbosity" },
+    { keys: "Ctrl/Cmd + S", descZh: "保存当前文件", descEn: "Save active file" },
+    { keys: "Ctrl/Cmd + Click", descZh: "分屏对比会话", descEn: "Compare session side-by-side" },
+    { keys: "Enter / Shift+Enter", descZh: "发送 / 换行", descEn: "Send / Newline" }
   ];
 
   return (
@@ -143,11 +143,6 @@ export const SystemTab: React.FC = () => {
 
         <SettingRow
           title={isZh ? "开机时自动启动" : "Run on startup"}
-          description={
-            isZh
-              ? "登录操作系统后自动启动 Equaxis Desktop（打包安装版生效）"
-              : "Automatically start Equaxis when you log in to your computer (packaged builds)"
-          }
           control={
             <ToggleSwitch
               checked={settings.system.runOnStartup}
@@ -159,11 +154,6 @@ export const SystemTab: React.FC = () => {
 
         <SettingRow
           title={isZh ? "Quick Entry 全局唤起快捷键" : "Quick Entry keyboard shortcut"}
-          description={
-            isZh
-              ? "点击输入框按下新组合键即可实时录制全局窗口唤起热键"
-              : "Quickly open Equaxis window from anywhere on this computer"
-          }
           control={
             <div className="flex items-center gap-1.5">
               <button
@@ -209,11 +199,6 @@ export const SystemTab: React.FC = () => {
 
         <SettingRow
           title={isZh ? "保留在系统托盘" : "System tray"}
-          description={
-            isZh
-              ? "开启后关闭主窗口会最小化至系统托盘继续运行定时调度器"
-              : "Keep Equaxis running in the system tray when closing the main window"
-          }
           control={
             <ToggleSwitch
               checked={settings.system.systemTray}
@@ -225,11 +210,6 @@ export const SystemTab: React.FC = () => {
 
         <SettingRow
           title={isZh ? "阻止系统空闲休眠" : "Keep computer awake"}
-          description={
-            isZh
-              ? "在应用打开期间始终保持系统唤醒，保障 Scheduled 定时任务如期执行（屏幕可正常息屏）"
-              : "Prevent your computer from idle-sleeping while Equaxis is open so scheduled tasks can run"
-          }
           control={
             <ToggleSwitch
               checked={settings.system.keepComputerAwake}
@@ -243,13 +223,7 @@ export const SystemTab: React.FC = () => {
 
         <SettingRow
           title={isZh ? "本机存储空间" : "Storage"}
-          description={
-            storage
-              ? `${formatBytes(storage.totalBytes)} · ${storage.dataDir}`
-              : isZh
-                ? "统计本机 Equaxis 设置、会话记录与遥测日志占用大小"
-                : "See how much space Equaxis uses on this computer"
-          }
+          description={storage ? `${formatBytes(storage.totalBytes)} · ${storage.dataDir}` : undefined}
           control={
             <button
               type="button"
@@ -329,10 +303,7 @@ export const SystemTab: React.FC = () => {
       </SettingSection>
 
       {/* 完整快捷键速查表（原 Shortcuts 栏功能完整保留） */}
-      <SettingSection
-        title={isZh ? "工作台快捷键" : "Keyboard shortcuts"}
-        description={translate(locale, "settingsShortcutsIntro")}
-      >
+      <SettingSection title={isZh ? "工作台快捷键" : "Keyboard shortcuts"}>
         {shortcuts.map((item) => (
           <div
             key={item.keys}
@@ -370,14 +341,7 @@ export const SshRemoteTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <SettingSection
-        title={isZh ? "默认执行环境" : "Execution environment"}
-        description={
-          isZh
-            ? "选择 Agent 工具链在本地宿主机、云端沙箱还是远端 SSH 主机运行"
-            : "Choose where Agent commands and tools execute for active sessions"
-        }
-      >
+      <SettingSection title={isZh ? "默认执行环境" : "Execution environment"}>
         <SettingRow
           title={isZh ? "当前执行目标" : "Active execution target"}
           control={
@@ -651,16 +615,9 @@ export const DeveloperTab: React.FC = () => {
       {/* Local MCP Servers */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              Local MCP servers
-            </h3>
-            <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-              {isZh
-                ? "添加并管理本机 stdio / HTTP MCP 服务，持久化至 ~/.equaxis/mcp-servers.json。"
-                : "Add and manage MCP servers configured locally on this machine."}
-            </p>
-          </div>
+          <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+            Local MCP servers
+          </h3>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -903,11 +860,6 @@ export const DeveloperTab: React.FC = () => {
       <SettingSection title={isZh ? "Equaxis 运行时与诊断" : "Equaxis runtime & diagnostics"}>
         <SettingRow
           title={isZh ? "全局 Runtime Profile" : "Global Runtime Profile"}
-          description={
-            isZh
-              ? "写入 ~/.equaxis/config.json；决定默认加载的 Equaxis 工程扩展集合"
-              : "Written to ~/.equaxis/config.json; selects active Equaxis extension tier"
-          }
           control={
             <SegmentedControl<ExtensionsListData["profile"]>
               value={extData?.profile ?? "standard"}

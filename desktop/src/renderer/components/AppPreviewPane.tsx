@@ -311,8 +311,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
             }`}
           />
           <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-            {previewState?.url ||
-              (isZh ? "localhost — 尚未检测到运行中的预览服务" : "localhost — No running preview server")}
+            {previewState?.url || (isZh ? "未检测到服务" : "No server running")}
           </span>
           {previewState?.url ? (
             <button
@@ -421,9 +420,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
               {isZh ? "预览你的应用" : "Preview your app"}
             </h3>
             <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-              {isZh
-                ? "启动本地开发服务器后，应用界面将在此实时加载并支持多设备视口预览。"
-                : "Start a dev server to see your app here."}
+              {isZh ? "启动开发服务器以预览页面" : "Start a dev server to preview."}
             </p>
 
             {status === "error" && previewState?.error ? (
