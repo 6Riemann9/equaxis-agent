@@ -232,7 +232,7 @@ export const CoworkModeView: React.FC = () => {
               <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-primary)]">
                 <Users className="h-4.5 w-4.5" />
               </span>
-              <h1 className="font-serif-claude text-[26px] font-normal tracking-tight text-[var(--text-primary)]">
+              <h1 className="font-display-equaxis text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {isZh ? "Cowork · 持久队友协同台" : "Cowork · Companion Console"}
               </h1>
             </div>

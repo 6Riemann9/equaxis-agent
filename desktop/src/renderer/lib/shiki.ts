@@ -58,6 +58,7 @@ const CORE_LANGS: BundledLanguage[] = [
 
 let highlighterPromise: Promise<Highlighter> | null = null;
 const loadedLangs = new Set<string>(CORE_LANGS);
+const loadedThemes = new Set<string>(["github-dark-default", "github-light-default"]);
 
 async function getShiki(): Promise<Highlighter> {
   if (!highlighterPromise) {
@@ -123,9 +124,12 @@ function escapeHtml(text: string): string {
 export async function highlightCodeToHtml(
   code: string,
   lang: string | undefined,
-  themeMode: "dark" | "light"
+  themeMode: "dark" | "light",
+  themeOverride?: string
 ): Promise<string> {
-  const theme: BundledTheme = themeMode === "dark" ? "github-dark-default" : "github-light-default";
+  const defaultTheme: BundledTheme =
+    themeMode === "dark" ? "github-dark-default" : "github-light-default";
+  const targetTheme = (themeOverride?.trim() || defaultTheme) as BundledTheme;
   const resolved = resolveBundledLang(lang);
   if (!resolved) {
     const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");
@@ -143,9 +147,18 @@ export async function highlightCodeToHtml(
         return `<pre class="shiki"><code>${lines}</code></pre>`;
       }
     }
+    let activeTheme: BundledTheme = targetTheme;
+    if (!loadedThemes.has(activeTheme)) {
+      try {
+        await hl.loadTheme(activeTheme);
+        loadedThemes.add(activeTheme);
+      } catch {
+        activeTheme = defaultTheme;
+      }
+    }
     return hl.codeToHtml(code, {
       lang: resolved,
-      theme
+      theme: activeTheme
     });
   } catch {
     const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");

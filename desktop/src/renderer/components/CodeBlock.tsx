@@ -21,18 +21,22 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
 }) => {
   const theme = useDesktopStore((s) => s.theme);
   const locale = useDesktopStore((s) => s.locale);
+  const darkCodeTheme = useDesktopStore((s) => s.settings.code.darkCodeTheme);
+  const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
   const [html, setHtml] = useState<string>("");
   const [copied, setCopied] = useState(false);
 
+  const selectedCodeTheme = theme === "dark" ? darkCodeTheme : lightCodeTheme;
+
   useEffect(() => {
     let cancelled = false;
-    void highlightCodeToHtml(code, language, theme).then((rendered) => {
+    void highlightCodeToHtml(code, language, theme, selectedCodeTheme).then((rendered) => {
       if (!cancelled) setHtml(rendered);
     });
     return () => {
       cancelled = true;
     };
-  }, [code, language, theme]);
+  }, [code, language, theme, selectedCodeTheme]);
 
   const handleCopy = async () => {
     try {

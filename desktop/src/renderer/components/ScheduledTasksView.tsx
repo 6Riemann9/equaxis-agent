@@ -265,7 +265,7 @@ export const ScheduledTasksView: React.FC = () => {
               <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-primary)]">
                 <CalendarClock className="h-4.5 w-4.5" />
               </span>
-              <h1 className="font-serif-claude text-[26px] font-normal tracking-tight text-[var(--text-primary)]">
+              <h1 className="font-display-equaxis text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {isZh ? "定时任务 · Scheduled" : "Scheduled Tasks"}
               </h1>
             </div>

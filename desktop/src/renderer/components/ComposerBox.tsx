@@ -32,7 +32,7 @@ import {
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
-import { useDesktopStore } from "../store/useDesktopStore";
+import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 
 export interface ComposerBoxProps {
   showEnvBar?: boolean;
@@ -110,6 +110,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const executionEnv = useDesktopStore((s) => s.executionEnv);
   const sshHosts = useDesktopStore((s) => s.sshHosts);
   const selectedSshHost = useDesktopStore((s) => s.selectedSshHost);
+  const transcriptWidth = useDesktopStore((s) => s.settings.code.transcriptWidth);
+  const widthClass = getTranscriptWidthClass(transcriptWidth);
 
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
@@ -512,7 +514,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const canSubmit = Boolean(composerDraft.trim() || reviewComments.length > 0);
 
   return (
-    <div ref={containerRef} className={`@container relative mx-auto w-full max-w-[740px] ${className}`}>
+    <div ref={containerRef} className={`@container relative mx-auto w-full ${widthClass} ${className}`}>
       {/* Permission Rejection / Notice Pill */}
       {permissionNotice && (
         <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[11.5px] text-[var(--status-danger)]">
@@ -612,8 +614,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         </div>
       )}
 
-      {/* Main Warm Rounded Composer Card */}
-      <div className="relative mx-auto w-full max-w-[740px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-input)] shadow-sm transition-colors focus-within:border-[var(--accent-primary)]/70">
+      {/* Main Rounded Composer Card */}
+      <div className={`relative mx-auto w-full ${widthClass} rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-input)] shadow-sm transition-colors focus-within:border-[var(--accent-primary)]/70`}>
         {/* Queued Inline Diff Comments Strip */}
         {reviewComments.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3.5 py-2">
@@ -830,7 +832,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
             </div>
           </div>
 
-          {/* Bottom-right: Combined Model & Thinking Dropdown + Terracotta Send/Stop Button */}
+          {/* Bottom-right: Combined Model & Thinking Dropdown + Accent Send/Stop Button */}
           <div className="relative flex shrink-0 items-center gap-1.5">
             {/* Compact Model · Thinking Dropdown */}
             <div className="relative">
@@ -931,7 +933,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               )}
             </div>
 
-            {/* Terracotta Rounded Up-Arrow Send / Stop Button */}
+            {/* Accent Rounded Up-Arrow Send / Stop Button */}
             {isRunning ? (
               <button
                 type="button"
@@ -956,7 +958,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         </div>
       </div>
 
-      {/* External Environment Bar (Claude Code Desktop 3-pill strip below composer) */}
+      {/* External Environment Bar (3-pill strip below composer) */}
       {showEnvBar && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 px-1 text-[11.5px]">
           {/* Pill 1: Execution Environment (Local / Cloud / SSH) */}

@@ -8,6 +8,8 @@ import {
   type CompanionOverviewData,
   type CompanionTaskSummary,
   type DesktopSessionInfo,
+  type DesktopSettings,
+  type DesktopSettingsPatch,
   type ExecutionEnv,
   type FileReadResult,
   type FileTreeNode,
@@ -28,7 +30,9 @@ import {
   type SidebarView,
   type SlashCommandItem,
   type SshHostEntry,
+  type ThemePreference,
   type TopNavMode,
+  type TranscriptWidthOption,
   type VerbosityMode,
   type WorkspacePaneId
 } from "@shared/protocol";
@@ -77,10 +81,10 @@ const THEME_STORAGE_KEY = "equaxis.desktop.theme";
 const LOCALE_STORAGE_KEY = "equaxis.desktop.locale";
 const VERBOSITY_STORAGE_KEY = "equaxis.desktop.verbosity";
 
-function readInitialTheme(): ThemeMode {
+function readInitialThemePreference(): ThemePreference {
   try {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === "light" || saved === "dark") return saved;
+    if (saved === "system" || saved === "light" || saved === "dark") return saved;
   } catch {
     // ignore
   }
@@ -107,17 +111,158 @@ function readInitialVerbosity(): VerbosityMode {
   return "normal";
 }
 
+const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
+  version: 1,
+  profile: {
+    displayName: "",
+    avatar: "",
+    workRole: "",
+    globalInstructions: ""
+  },
+  appearance: {
+    theme: readInitialThemePreference(),
+    accentColor: "teal",
+    locale: readInitialLocale(),
+    interfaceFont: "sans",
+    responseFont: "serif",
+    transcriptTextSize: "medium",
+    motion: "system"
+  },
+  privacy: {
+    redactDiagnostics: true,
+    localTelemetryEnabled: true,
+    checkUpdatesOnStart: false
+  },
+  code: {
+    lightCodeTheme: "github-light-default",
+    darkCodeTheme: "github-dark-default",
+    codeFont: "",
+    codeFontSize: 13,
+    transcriptWidth: "narrow",
+    defaultTranscriptView: "normal",
+    allowBypassInSandbox: false,
+    parallelWorkflows: false,
+    notifyAttention: false,
+    keepAwakeWhileWorking: true,
+    keepAwakeOnBattery: true,
+    promptSuggestions: true,
+    summaryAndNextSteps: true,
+    archiveInactiveSessions: "never",
+    worktreeLocation: "inside-project",
+    autoSwitchModels: true,
+    outputStyle: "default"
+  },
+  cowork: {
+    artifactsDir: "",
+    trustedFolders: [],
+    globalInstructions: ""
+  },
+  system: {
+    runOnStartup: false,
+    quickEntryShortcut: "Ctrl+Alt+Space",
+    systemTray: true,
+    keepComputerAwake: false
+  }
+};
+
+const INTERFACE_FONT_STACKS = {
+  sans: '"Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  system: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+  serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif'
+} as const;
+
+const RESPONSE_FONT_STACKS = {
+  serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif',
+  sans: '"Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  mono: '"JetBrains Mono", "Cascadia Code", ui-monospace, monospace'
+} as const;
+
+const TRANSCRIPT_SIZE_VALUES = {
+  small: "13px",
+  medium: "14px",
+  large: "15.5px"
+} as const;
+
+const DEFAULT_CODE_FONT_STACK =
+  '"JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+export function buildCodeFontStack(customFont: string): string {
+  const safe = customFont.replace(/["\\;{}]/g, "").trim();
+  if (!safe) return DEFAULT_CODE_FONT_STACK;
+  return `"${safe}", ${DEFAULT_CODE_FONT_STACK}`;
+}
+
+export function getTranscriptWidthClass(width: TranscriptWidthOption | undefined): string {
+  if (width === "full") return "max-w-none";
+  if (width === "wide") return "max-w-[980px]";
+  return "max-w-[740px]";
+}
+
+export function resolveThemePreference(pref: ThemePreference): ThemeMode {
+  if (pref === "light" || pref === "dark") return pref;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "dark";
+}
+
 function applyThemeToDom(theme: ThemeMode) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.classList.remove("dark", "light");
   root.classList.add(theme);
-  root.style.backgroundColor = theme === "dark" ? "#1E1E1D" : "#FAF9F5";
+  root.style.backgroundColor = theme === "dark" ? "#111418" : "#F6F8FA";
 }
 
 function applyLocaleToDom(locale: Locale) {
   if (typeof document === "undefined") return;
   document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+}
+
+function applySettingsToDom(settings: DesktopSettings): ThemeMode {
+  const resolved = resolveThemePreference(settings.appearance.theme);
+  applyThemeToDom(resolved);
+  applyLocaleToDom(settings.appearance.locale);
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    root.dataset.accent = settings.appearance.accentColor || "teal";
+    root.dataset.motion = settings.appearance.motion || "system";
+    root.style.setProperty(
+      "--font-ui",
+      INTERFACE_FONT_STACKS[settings.appearance.interfaceFont] ?? INTERFACE_FONT_STACKS.sans
+    );
+    root.style.setProperty(
+      "--font-response",
+      RESPONSE_FONT_STACKS[settings.appearance.responseFont] ?? RESPONSE_FONT_STACKS.sans
+    );
+    root.style.setProperty(
+      "--font-code",
+      buildCodeFontStack(settings.code.codeFont)
+    );
+    root.style.setProperty(
+      "--font-transcript-size",
+      TRANSCRIPT_SIZE_VALUES[settings.appearance.transcriptTextSize] ?? "14px"
+    );
+    const codePx = Math.max(11, Math.min(18, Math.round(settings.code.codeFontSize || 13)));
+    root.style.setProperty("--font-code-size", `${codePx}px`);
+  }
+  return resolved;
+}
+
+function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch): DesktopSettings {
+  return {
+    version: 1,
+    profile: { ...base.profile, ...(patch.profile ?? {}) },
+    appearance: { ...base.appearance, ...(patch.appearance ?? {}) },
+    privacy: { ...base.privacy, ...(patch.privacy ?? {}) },
+    code: { ...base.code, ...(patch.code ?? {}) },
+    cowork: {
+      ...base.cowork,
+      ...(patch.cowork ?? {}),
+      trustedFolders: patch.cowork?.trustedFolders ?? base.cowork.trustedFolders
+    },
+    system: { ...base.system, ...(patch.system ?? {}) }
+  };
 }
 
 function stripAnsi(input: string): string {
@@ -162,10 +307,13 @@ export interface DesktopState {
   sidebarOpen: boolean;
   sidebarWidth: number;
   settingsOpen: boolean;
+  settingsActiveTab: string;
   commandPaletteOpen: boolean;
 
-  // Preferences
+  // Preferences & Unified Settings
+  settings: DesktopSettings;
   theme: ThemeMode;
+  themePreference: ThemePreference;
   locale: Locale;
   verbosity: VerbosityMode;
 
@@ -251,9 +399,12 @@ export interface DesktopState {
   setSidebarOpen: (open: boolean) => void;
   setSidebarWidth: (width: number) => void;
   setSettingsOpen: (open: boolean) => void;
+  setSettingsActiveTab: (tab: string) => void;
+  openSettingsAt: (tab?: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
 
-  // Preferences actions
+  // Preferences & Settings actions
+  updateSettings: (patch: DesktopSettingsPatch) => Promise<void>;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setLocale: (locale: Locale) => void;
@@ -356,11 +507,10 @@ export interface DesktopState {
   appendTerminalOutput: (ptyId: string, chunk: string) => void;
 }
 
-const initialTheme = readInitialTheme();
-const initialLocale = readInitialLocale();
+const initialThemePref = DEFAULT_CLIENT_SETTINGS.appearance.theme;
+const initialTheme = applySettingsToDom(DEFAULT_CLIENT_SETTINGS);
+const initialLocale = DEFAULT_CLIENT_SETTINGS.appearance.locale;
 const initialVerbosity = readInitialVerbosity();
-applyThemeToDom(initialTheme);
-applyLocaleToDom(initialLocale);
 
 export const useDesktopStore = create<DesktopState>((set, get) => ({
   topMode: "code",
@@ -370,9 +520,12 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   sidebarOpen: true,
   sidebarWidth: 240,
   settingsOpen: false,
+  settingsActiveTab: "general",
   commandPaletteOpen: false,
 
+  settings: DEFAULT_CLIENT_SETTINGS,
   theme: initialTheme,
+  themePreference: initialThemePref,
   locale: initialLocale,
   verbosity: initialVerbosity,
 
@@ -492,16 +645,44 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     }
 
     try {
-      const [bootstrap, models, sessionMeta, sshHosts] = await Promise.all([
+      const [bootstrap, models, sessionMeta, sshHosts, serverSettings] = await Promise.all([
         api.getBootstrap(),
         api.modelsList().catch(() => [] as ModelDescriptor[]),
         api.sessionMetaList().catch(() => ({} as Record<string, SessionMetaOverride>)),
-        api.sshHostsList().catch(() => [] as SshHostEntry[])
+        api.sshHostsList().catch(() => [] as SshHostEntry[]),
+        api.settingsGet().catch(() => null)
       ]);
 
       const initialCwd = bootstrap.defaultCwd || "";
       const defaultModel =
         models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null;
+
+      if (serverSettings) {
+        const resolved = applySettingsToDom(serverSettings);
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, serverSettings.appearance.theme);
+          localStorage.setItem(LOCALE_STORAGE_KEY, serverSettings.appearance.locale);
+        } catch {
+          // ignore
+        }
+        set({
+          settings: serverSettings,
+          theme: resolved,
+          themePreference: serverSettings.appearance.theme,
+          locale: serverSettings.appearance.locale
+        });
+      }
+
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+        mediaQuery.addEventListener?.("change", () => {
+          const cur = get().settings;
+          if (cur.appearance.theme === "system") {
+            const nextTheme = applySettingsToDom(cur);
+            set({ theme: nextTheme });
+          }
+        });
+      }
 
       set({
         bootstrapping: false,
@@ -588,34 +769,60 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   setSidebarWidth: (sidebarWidth) =>
     set({ sidebarWidth: Math.max(216, Math.min(420, Math.round(sidebarWidth))) }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setSettingsActiveTab: (settingsActiveTab) => set({ settingsActiveTab }),
+  openSettingsAt: (tab) =>
+    set((state) => ({
+      settingsOpen: true,
+      settingsActiveTab: tab ?? state.settingsActiveTab
+    })),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
 
-  setTheme: (theme) => {
+  updateSettings: async (patch) => {
+    const optimistic = mergeSettingsPatch(get().settings, patch);
+    const resolvedTheme = applySettingsToDom(optimistic);
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, theme);
+      localStorage.setItem(THEME_STORAGE_KEY, optimistic.appearance.theme);
+      localStorage.setItem(LOCALE_STORAGE_KEY, optimistic.appearance.locale);
     } catch {
       // ignore
     }
-    applyThemeToDom(theme);
-    set({ theme });
+    set({
+      settings: optimistic,
+      theme: resolvedTheme,
+      themePreference: optimistic.appearance.theme,
+      locale: optimistic.appearance.locale
+    });
+
+    try {
+      const saved = await getDesktopClient().settingsUpdate({ patch });
+      const savedResolved = applySettingsToDom(saved);
+      set({
+        settings: saved,
+        theme: savedResolved,
+        themePreference: saved.appearance.theme,
+        locale: saved.appearance.locale
+      });
+    } catch {
+      // 桥接未就绪时保留本地已应用的视图设置
+    }
+  },
+
+  setTheme: (theme) => {
+    void get().updateSettings({ appearance: { theme } });
   },
 
   toggleTheme: () => {
-    get().setTheme(get().theme === "dark" ? "light" : "dark");
+    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
+    void get().updateSettings({ appearance: { theme: next } });
   },
 
   setLocale: (locale) => {
-    try {
-      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
-    } catch {
-      // ignore
-    }
-    applyLocaleToDom(locale);
-    set({ locale });
+    void get().updateSettings({ appearance: { locale } });
   },
 
   toggleLocale: () => {
-    get().setLocale(get().locale === "zh" ? "en" : "zh");
+    const next: Locale = get().locale === "zh" ? "en" : "zh";
+    void get().updateSettings({ appearance: { locale: next } });
   },
 
   setVerbosity: (verbosity) => {
@@ -839,6 +1046,26 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         .then(async (sessions) => {
           if (workspaceEpoch !== epoch || get().cwd !== cwd) return;
           set({ sessions });
+
+          // 根据设置自动归档超时非活跃、未运行、非置顶会话
+          const archivePolicy = get().settings.code.archiveInactiveSessions;
+          const daysLimit =
+            archivePolicy === "7d" ? 7 : archivePolicy === "14d" ? 14 : archivePolicy === "30d" ? 30 : 0;
+          if (daysLimit > 0) {
+            const cutoffMs = Date.now() - daysLimit * 86_400_000;
+            const metaMap = get().sessionMeta;
+            const stale = sessions.filter((s) => {
+              if (s.isRunning) return false;
+              const meta = metaMap[s.id];
+              if (meta?.pinned || meta?.archived) return false;
+              const ts = Date.parse(s.updatedAt);
+              return Number.isFinite(ts) && ts < cutoffMs;
+            });
+            for (const s of stale.slice(0, 12)) {
+              void get().archiveSession(s.id, true);
+            }
+          }
+
           const currentActive = get().activeSessionId;
           const stillExists = currentActive && sessions.some((s) => s.id === currentActive);
           if (!stillExists && sessions.length > 0) {
@@ -1620,6 +1847,15 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {})
       };
     });
+
+    if (
+      (event.type === "agent_end" || event.type === "approval_requested") &&
+      get().settings.code.notifyAttention &&
+      typeof document !== "undefined" &&
+      !document.hasFocus()
+    ) {
+      void getDesktopClient().systemFlashAttention?.().catch(() => undefined);
+    }
 
     if (
       event.type === "approval_requested" ||
