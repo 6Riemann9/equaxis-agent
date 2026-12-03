@@ -1,0 +1,24 @@
+[package]
+name = "equaxis-native"
+version = "0.6.0"
+edition = "2021"
+description = "High-performance native core engine for Equaxis Desktop (NDJSON-RPC over stdio)"
+license = "MIT"
+
+[[bin]]
+name = "equaxis-native"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+ignore = "0.4"
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
