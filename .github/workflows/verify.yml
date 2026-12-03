@@ -25,7 +25,7 @@ jobs:
           cache: npm
           cache-dependency-path: |
             package-lock.json
-            pi-web/package-lock.json
+            desktop/package-lock.json
 
       - uses: actions/setup-python@v6
         with:
@@ -35,32 +35,34 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
-      - name: Install pi-web dependencies
-        run: npm --prefix pi-web ci
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
 
-      - name: Install Python memory core
-        run: python -m pip install -e ./vendor/agent-memory
+      - name: Install DAP test dependency (debugpy)
+        run: python -m pip install debugpy
 
-      - name: Install test dependencies (pytest, pytest-asyncio, debugpy)
-        run: python -m pip install pytest pytest-asyncio debugpy
-
-      - name: Type check
+      - name: Type check & architecture dependency gates
         run: npm run check
 
-      - name: pi-web type check
-        run: node ./pi-web/node_modules/typescript/bin/tsc -p pi-web/tsconfig.json --noEmit
+      - name: Shared Rust native core tests & build
+        run: |
+          cargo test --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
+
+      - name: Desktop type check
+        run: npm --prefix desktop run typecheck
 
       - name: Node test suite
         run: npm test
 
-      - name: pi-web test suite
-        run: npm --prefix pi-web test
+      - name: Desktop test suite
+        run: npm --prefix desktop test
+
+      - name: Desktop build
+        run: npm --prefix desktop run build
+
+      - name: Desktop smoke suite
+        run: npm run smoke:desktop
 
       - name: Protocol regression
         run: npm run test:protocols
-
-      - name: Python memory tests
-        run: npm run test:memory
-
-      - name: Python eval tests
-        run: npm run test:eval

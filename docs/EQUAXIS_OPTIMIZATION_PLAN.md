@@ -1,120 +1,45 @@
-# Equaxis 后续优化建议与完成状态
+# Equaxis 优化演进与架构状态（v0.6.0）
 
-基于当前仓库状态、pi-web 集成、架构减负和记忆系统实现，下面这份清单按优先级追踪各优化项的实际落地状态。
+本文档记录 Equaxis v0.6.0 架构收敛后的实际基线、已完成的核心演进项以及后续迭代方向。
 
-## 当前基线
+---
 
-已完成的基础设施：
+## 一、v0.6.0 当前现实基线
 
-- `src/memory-core.mjs` 与 `bridge/memory_bridge.py` 已支持记忆快照导出、CRUD、图谱查询与审计日志。
-- `pi-web/app/api/memory/route.ts` 已提供读写记忆 API、3 秒短 TTL 缓存与 `limit`/`offset` 分页。
-- `pi-web/components/MemoryDashboard.tsx` 与 `KnowledgeGraph.tsx` 已提供可视化面板与图谱交互。
-- `pi-web/components/AppShell.tsx` 已挂载顶部入口，`.pi/extensions/pi-web.ts` 优先启动仓库构建产物。
-- `.github/workflows/verify.yml` 已在 `ubuntu-latest` + `windows-latest` 双平台纳入 root 与 `pi-web` 的类型检查及测试。
+Equaxis 已从早期松耦合 `src/` 脚本 + Python `bridge/` + `pi-web/` 演进为统一四包微内核 + Electron Desktop + Rust 原生引擎架构：
 
-## P0：可靠性与测试基线
+- **四包微内核（`packages/*`）**：
+  - `#protocol`（`packages/protocol/*`）：零内部依赖契约层，集中维护 `SandboxSpec` / `EscalationRequest`、`MemoryPort`、`EventEnvelope` / `TelemetrySink`、`PERMISSION_MODES` / `RISK` / `evaluateDesktopPermissionMode`、凭据识别脱敏 `secrets.mjs` 与路径边界 `path-safety.mjs`。
+  - `#sandbox`（`packages/sandbox/*`）：5 层隔离执行器（`host` / `worktree` / `os-sandbox` / `container` / `ssh`）、本地过滤代理 `network-proxy.mjs`、原生加速器探测与进程树清理 `process-tree.mjs`。
+  - `#memory`（`packages/memory/*`）：纯 Node.js 四层文件系统记忆栈（`MEMORY.md`、`notes/*.md`、`wiki/*.md`、`transcripts/*.jsonl`、`.dream.lock`），零 Python / ONNX / 向量数据库依赖，提供双语词法/BM25 检索与三门禁四阶段 Dreaming。
+  - `#observability`（`packages/observability/*`）：`TelemetryHub` 事件总线、轮转 JSONL 存储、只读遥测视图 `openProjectTelemetryReadOnly`、脱敏统计 `redactWithStats`、OTLP HTTP 导出与 `createDoctorRegistry` / `createDiagnosticBundle`。
+- **Equaxis Desktop 与 Rust 原生核心**：
+  - `desktop/`（Electron 35 + Vite 6 + React 19 + Zustand）与 `crates/equaxis-native/`（`fs_engine.rs`、`git_engine.rs`、`pty_engine.rs`、`path_guard.rs`、`windows_sandbox.rs`）已全面取代已下线的 `pi-web/`。
+- **扩展与运行时收敛**：
+  - `.pi/equaxis.json` 默认 `runtime.profile` 收敛为 `"standard"`，并支持 `equaxis --profile <raw|minimal|standard|full>` 及 `EQUAXIS_PROFILE` 动态切换。
+  - 已物理移除历史遗留的 `pi-web/`、`bridge/`、`vendor/agent-memory/`、`harbor_eval/`、`scripts/setup-python.mjs` 及过时的 `docs/EVALUATION_ARCHITECTURE.md`。
 
-### 1. ✅（0.3.8 已完成）给 pi-web 启动链路加更明确的健康检查
+---
 
-涉及文件：
+## 二、已完成的架构收敛与工程化加固
 
-- `.pi/extensions/pi-web.ts`
-- `pi-web/app/api/home/route.ts`
+1. ✅ **跨端安全与契约单源化（Single Source of Truth）**：
+   - 将密钥脱敏规则、路径安全校验（含悬空 symlink / junction、NTFS ADS、Windows 保留设备名、尾部点空格）、桌面权限模式裁决及 Windows 沙箱模式归一化统一收口至 `#protocol`，消除了 `src/`、`packages/` 与 `desktop/` 间的规则漂移。
+2. ✅ **全仓架构依赖与类型门禁（`npm run check`）**：
+   - `scripts/check-arch-deps.mjs` 从仅检查 `packages/` 扩展至扫描 `src/`、`.pi/extensions/`（排除 `vendor/`）与 `desktop/src/`，拦截未声明 `#*` 子路径导入、外围相对路径越界导入内核包、以及未在 `DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST` 备案的 `importRepoModule(...)` 跨仓调用。
+   - `scripts/check-types.mjs` 同时覆核 `tsconfig.extensions.json` 与 `tsconfig.json`。
+3. ✅ **Prompt KV Prefix Cache 保护与惰性扩展生命周期**：
+   - `.pi/extensions/memory.ts`、`.pi/extensions/skills.ts`、`.pi/extensions/intent-gate.ts` 与 `.pi/extensions/prefix-stability.ts` 在 `contracts.json` 按确定性顺序编排，动态上下文通过非 `systemPrompt` 消息槽位注入以维持多轮 KV 前缀稳定；重型扩展（`web-crawler`、`tool-catalog`、`tool-scheduler`、`protocol-tools`）保持 `createLazyService` 惰性激活。
+4. ✅ **配置、Schema、迁移与初始化对齐**：
+   - `src/config/{defaults,merge,validate}.mjs`、`.pi/equaxis.schema.json`、`src/config-sections.mjs`、`src/config-migration.mjs` 已完成去 Python 化字段清洗（自动识别并移除已废弃的 `pythonCommand`/`defaultWing`/`defaultRoom`/`requestTimeoutMs` 及 `memory.backend="native"` 迁移），补齐 `desktop.home`、嵌套字段校验及安全自定义 `memory.rootDir` 路径支持。
+5. ✅ **零外部依赖离线评测基线（`npm run eval:bench`）**：
+   - 以纯 Node 确定性离线基准 `scripts/eval-benchmark.mjs` 替代已删除的 `harbor_eval`，覆盖策略/命令白名单、沙箱/路径安全、纯文件记忆栈、Prefix 稳定性与只读可观测指标。
 
-已落地：启动探活校验与构建缺失/版本不符/桥接失败分类报错。
+---
 
-### 2. ✅（v0.5 对齐）把现有测试失败拆成可修复的基线问题
+## 三、后续演进方向
 
-涉及文件：
-
-- `pi-web/components/*`
-- `pi-web/lib/*`
-- `.github/workflows/verify.yml`
-
-已落地：修复组件单测缺失 `I18nProvider` 包裹及 Windows 无 symlink 权限导致的 `EPERM` 假失败，使 `npm --prefix pi-web test` 达到 0 失败并接入双平台 CI 门禁。
-
-### 3. ✅（0.3.8 已完成）给 memory API 加缓存和分页边界
-
-涉及文件：
-
-- `pi-web/app/api/memory/route.ts`
-- `src/memory-core.mjs`
-- `bridge/memory_bridge.py`
-- `pi-web/components/MemoryDashboard.tsx`
-
-已落地：500 条分页上限（`limit`/`offset`）、全库独立计数与 3 秒短 TTL 快照缓存（写操作后自动失效）。
-
-## P1：可维护性、可观测性与治理
-
-### 4. ✅（0.3.8 已完成，v0.5 增强）给记忆系统补审计和变更历史
-
-涉及文件：
-
-- `src/memory-core.mjs`
-- `bridge/memory_bridge.py`
-- `pi-web/components/MemoryDashboard.tsx`
-- `docs/MEMORY.md`
-
-已落地：`remember` / `update` / `delete` / `add_fact` 均追加写入 `<rootDir>/audit.jsonl`（2 MiB 轮转），支持 `audit_log` 分页查询、Activity 面板展示及 `rollback` 恢复入口。
-
-### 5. ✅（v0.5 对齐）给知识图谱加更清晰的实体钻取
-
-涉及文件：
-
-- `src/memory-core.mjs`
-- `pi-web/app/api/memory/route.ts`
-- `pi-web/components/KnowledgeGraph.tsx`
-
-已落地：支持实体全库钻取（入边/出边三元组、置信度、邻接实体跳转、关联记忆）、predicate 过滤与全库/页内最短路径追踪。
-
-### 6. ✅（v0.5 已完成）把 memory 默认配置显式化
-
-涉及文件：
-
-- `.pi/equaxis.json`
-- `src/equaxis-config.mjs`
-- `docs/MEMORY.md`
-
-已落地：显式定义 `defaultWing: "equaxis"`、`defaultRoom: "general"`、默认 `hall: "hall_general"`、`wing`/`room` 字符集正则 `/^[a-zA-Z0-9_-]{1,64}$/`、6 类 `hall` 枚举归类标准与审计/回滚规范。
-
-## P1：pi-web 体验与产物隔离
-
-### 7. ✅（v0.5 对齐）给记忆入口加更直接的发现路径
-
-涉及文件：
-
-- `pi-web/components/AppShell.tsx`
-
-已落地：增加全局快捷键 `Ctrl/Cmd+Shift+M` 切换 Memory Atlas，并在 `cwd` 为空时提供清晰引导态而非仅禁用按钮。
-
-### 8. 🔄（部分完成 / 持续维护）减少 source cache 与根仓库的混淆
-
-涉及文件：
-
-- `.pi/extensions/pi-web.ts`
-- `pi-web/`
-
-现状说明：`.pi/extensions/pi-web.ts` 已优先定位仓库内 `pi-web/` 构建产物；当仓库本地未执行 `npm --prefix pi-web run build` 时才需要显式构建，文档与脚本已区分源码区与 `.next` 构建产物区（构建产物禁止提交入库）。
-
-## P2：写操作与端到端验证
-
-### 9. ✅（已完成并补齐回滚）给记忆面板加入写操作
-
-已落地：`MemoryDashboard` 已支持内联编辑 drawer、修改 `wing`/`room`/`hall`、二次确认删除、表单新增，并在审计快照基础上补齐了回滚机制。
-
-### 10. ✅（已完成并接入跨平台 CI）给 Equaxis 增加一条完整 smoke 测试链
-
-涉及文件：
-
-- `scripts/smoke-piweb.mjs`
-- `tests/pi-web-smoke.test.mjs`
-- `.github/workflows/verify.yml`
-
-已落地：`npm run smoke:web` 覆盖 pi-web 启动、首页、session 列表与 `/api/memory` 探测（跨 Windows/Linux 兼容），同时 `verify.yml` 在 `ubuntu-latest` 与 `windows-latest` 执行 root 与 `pi-web` 双端验证。
-
-## 后续建议方向
-
-当前清单 1–10 项核心能力均已收口，后续仅需持续跟踪：
-
-1. 将 `.pi/runtime/source-cache/` 等历史遗留缓存提示与 `pi-web` 本地构建检查进一步简化为单一自检提示。
-2. 结合 `docs/SECURITY_AUDIT_REPORT.md` 中的应用层信任边界说明，在生产环境按需叠加 OS 级沙箱（`bwrap` / 容器）执行高风险工作负载。
+1. **沙箱网络隔离增强**：在已有的 Linux `bwrap --unshare-net`、macOS Seatbelt `(deny network*)` 与 OCI 容器 `--network=none` 内核断网基础上，研究 Windows 平台下结合 Windows Filtering Platform (WFP) 或 AppContainer 网络能力的内核级出网阻断，缩小与 POSIX 内核隔离的差距。
+2. **原生 Fetch 连接层 DNS Pinning**：将 `packages/sandbox/network-proxy.mjs` 的按 IP 直连固定策略进一步下沉至 `src/web-crawler.mjs` 底层请求分派器，进一步收敛 DNS Rebinding 极小窗口。
+3. **Desktop 打包签名与增量分发**：完善 Electron 安装包与 `equaxis-native` 原生二进制在不同桌面架构（Windows x64 / arm64、macOS universal、Linux AppImage）的自动化发布流水线与更新校验。
+4. **CI 门禁与基线覆盖率持续强化**：将 `npm run eval:bench` 离线基准与桌面端 E2E 审批/调度回归稳定纳入跨平台自动化门禁，确保后续重构零回归。

@@ -1,7 +1,10 @@
 node_modules/
 pi-versions/
-pi-web/node_modules/
-pi-web/.next/
+desktop/node_modules/
+desktop/dist/
+desktop/out/
+desktop/release/
+crates/equaxis-native/target/
 *.tgz
 __pycache__/
 *.py[cod]
@@ -16,9 +19,6 @@ __pycache__/
 
 # Memory runtime state: session history and the knowledge graph are local data.
 .equaxis/memory/
-
-# Benchmark run artifacts (large, machine-specific).
-harbor_eval/jobs/raw/
 
 .pi/sessions/
 .pi/npm/
@@ -38,7 +38,6 @@ vendor/**/.pytest_cache/
 *.acp-bak
 nul
 .codex-tmp/
-harbor_eval/jobs/
 .env
 # Personal notes and roadmap — never commit
 Equaxis-后续开发路线图.md

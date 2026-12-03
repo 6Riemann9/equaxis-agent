@@ -2,6 +2,26 @@
 
 All notable changes to Equaxis are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow [SemVer](https://semver.org/).
 
+## [0.6.0] — 四包微内核重构、Equaxis Desktop 原生工作台与全栈安全收敛
+
+### 架构与微内核拆分（`packages/*` + `scripts/check-arch-deps.mjs`）
+- **四包微内核体系**：收敛核心基础设施为职责正交的四包 ESM 微内核——`#protocol`（零内部依赖共享契约与原语：`sandbox-spec`、`memory-port`、`telemetry`、`permission`、`secrets`、`path-safety`）、`#sandbox`（5 层隔离与出网代理）、`#memory`（纯 Node 文件记忆栈）与 `#observability`（内存/JSONL 遥测总线、脱敏统计、OTLP HTTP 导出、诊断包与健康探针注册表）。
+- **架构与类型双重门禁**：`scripts/check-arch-deps.mjs` 校验四包有向无环图，并覆盖 `src/`、`.pi/extensions/`（排除 `vendor/`）与 `desktop/src/`：强制外围通过 `package.json#imports` 声明的 `#*` 别名导入内核、禁止外围相对路径越界直引 `packages/*`、禁止 `desktop/src/` 静态导入 `src/` 或 `.pi/`，并对 `desktop/src/` 的 `importRepoModule(...)` 实施白名单审计（含 `src/companion-store.mjs`）。`scripts/check-types.mjs` 统一校验 `tsconfig.extensions.json` 与 `tsconfig.json`。
+- **Runtime Profile 收敛与 CLI 覆盖**：`.pi/equaxis.json` 默认 `runtime.profile` 由 `"full"` 收敛为 `"standard"`；`scripts/equaxis.mjs` 支持 `--profile <raw|minimal|standard|full>` / `--profile=<name>` 与 `EQUAXIS_PROFILE`（优先级 `--profile` > `EQUAXIS_PROFILE` > 配置，非法或缺参 fail-closed 退出），并在 TTY 启动 banner 与 `--doctor --json` 中输出有效 profile；新增 `equaxis:minimal`、`equaxis:full` 与 `eval:bench` 脚本，三端版本号统一对齐 `0.6.0`（根目录 `package.json`、`desktop/package.json`、`crates/equaxis-native/Cargo.toml`）。
+
+### Equaxis Desktop + Rust 原生核心引擎（`desktop/` + `crates/equaxis-native/`）
+- **取代 `pi-web` 的独立桌面工作台**：基于 Electron 35 + Vite 6 + React 19 + TypeScript 打造独立桌面应用与本地 HTTP/WebSocket Bridge（`bridge-server.ts` / `desktop-runtime.ts` / `agent-bridge.ts` / `equaxis-services.ts` / `permission-modes.ts`）。
+- **Rust 原生引擎（`crates/equaxis-native/`）**：通过 stdio NDJSON-RPC 提供文件搜索与索引（`fs_engine.rs`）、Git 状态/Diff 加速（`git_engine.rs`）、多终端 PTY（`pty_engine.rs`）、路径安全守卫（`path_guard.rs`）与 Windows 原生内核沙箱执行器（`windows_sandbox.rs`）。
+- **端到端工作台闭环**：打通工作区授权边界、6 种桌面权限模式（`default` / `acceptEdits` / `plan` / `bypass` / `dontAsk` / `delegate`）与工具内联审批、定时任务执行与 Companion / Connector 治理链路。
+
+### 5 层正交沙箱与 SSRF 深度防护（`packages/sandbox/*`）
+- **5 层隔离后端**：统一由 `#protocol/sandbox-spec` 编译驱动 `host`、`worktree`（支持 `.worktreeinclude`）、`os-sandbox`（Windows `CreateRestrictedToken` + Capability SID + NTFS ACL + Low IL + `PrivateDesktop` + Job Object；Linux Bubblewrap `bwrap`；macOS Seatbelt `sandbox-exec`）、无特权 `container`（`docker`/`podman` 只读根文件系统与 `--cap-drop=ALL`）及 `ssh`（严拒 `-` 选项注入）。
+- **本地过滤代理与权限统一**：`packages/sandbox/network-proxy.mjs` 提供本地 HTTP + HTTPS `CONNECT` 过滤代理，覆盖 IPv4 多进制与 IPv6 过渡隧道（4in6/NAT64/6to4/Teredo/ULA/link-local）SSRF 阻断与 DNS pinning；`#protocol/permission` 与 `#protocol/secrets`、`#protocol/path-safety` 消除多端策略/脱敏/路径校验规则分裂，阻断悬空 symlink / junction 越界、NTFS ADS、Windows 保留设备名与尾部点空格绕过。
+
+### 纯 Node 文件记忆栈与可观测性体系（`packages/memory/*` + `packages/observability/*`）
+- **纯 Node 文件记忆栈**：彻底移除 Python `bridge/`、`vendor/agent-memory/` 与 `scripts/setup-python.mjs`；以 `~/.equaxis/projects/<repo-slug>-<hash12>/memory/` 为项目全局默认根（`MEMORY.md` + `notes/*.md` + `wiki/*.md` + `transcripts/*.jsonl` + `.dream-state.json` + `.dream.lock`），通过 Anthropic `memory` 6 命令统一交互、中英双语词法/BM25 检索与三门禁四阶段离线 Dreaming 整合，避免破坏 `systemPrompt` KV Prefix Cache。
+- **可观测性与离线评测**：`TelemetryHub` + 轮转 `events.jsonl` + OTLP HTTP JSON 导出 + `openProjectTelemetryReadOnly`（零磁盘副作用只读打开）+ 统一脱敏统计；移除已删除的 `harbor_eval/` 与 `docs/EVALUATION_ARCHITECTURE.md`，新增零外部依赖离线评测入口 `npm run eval:bench`（`scripts/eval-benchmark.mjs`）。
+
 ## [Unreleased] — Equaxis v0.5 究极优化与功能升级
 
 ### Companion M20+（持久 AI 队友实时化、预算与拓扑）

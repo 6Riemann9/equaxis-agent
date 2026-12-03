@@ -2,73 +2,84 @@
 
 ## 设计目标
 
-这个项目解决的不是“如何再写一个聊天机器人”，而是“如何把一个能力完整、行为带概率性的 Coding Agent，变成可以约束、审计和评测的执行系统”。
+Equaxis 解决的不是“如何再写一个聊天机器人”，而是“如何把一个具备完整工具能力、行为带概率性的 Coding Agent，变成可治理、可隔离、可审计且支持桌面端/CLI 双端一致运行的工作台”。
 
-Pi 负责通用智能与交互体验，Equaxis Harness 负责确定性控制。二者边界清晰，Pi 升级模型或增加工具时，不需要重写 Agent 主循环。
+Pi Kernel（`@earendil-works/pi-coding-agent`）负责通用智能与会话交互，Equaxis 负责微内核能力与确定性治理。二者通过 Pi Extension API 与标准化 `#protocol` 契约保持清晰边界，Pi 升级模型或工具时无需重写核心主循环。
+
+## 总体分层与四包微内核
+
+自 v0.6 起，Equaxis 核心基础设施从早期单仓脚本收敛为四个低耦合内部包（通过 `package.json#imports` 子路径映射暴露），并由 `scripts/check-arch-deps.mjs` 做静态 AST 门禁护航：
+
+```text
+  #protocol (packages/protocol/*)        ── 零内部依赖：SandboxSpec / MemoryPort / Telemetry / Permission / Secrets / PathSafety
+       ▲             ▲             ▲
+       │             │             │
+   #sandbox      #memory    #observability  ── 仅单向依赖 #protocol/*，彼此零交叉导入
+       ▲             ▲             ▲
+       └─────────────┴──────┬──────┘
+                            │
+        应用编排层 (`src/` + `.pi/extensions/` + `scripts/`)
+                            │
+                            ▼
+     桌面与原生加速 (`desktop/` + `crates/equaxis-native/`)
+```
+
+- **`#protocol` (`packages/protocol/*`)**：跨层单一权威契约——`sandbox-spec.mjs`、`memory-port.mjs`、`telemetry.mjs`、`permission.mjs`（6 档权限策略与 `RISK`）、`secrets.mjs`（统一凭据检测/脱敏规则）与 `path-safety.mjs`（路径段校验与递归 `lstatSync` 符号链接解析）。
+- **`#sandbox` (`packages/sandbox/*`)**：5 层隔离执行器（`host` / `worktree` / `os-sandbox` / `container` / `ssh`）、DNS Pinning 出网代理（`network-proxy.mjs`）、`CheckpointStore` 与 `StaleEditGuard`（`workspace-guard.mjs`）、进程树回收（`process-tree.mjs`）以及 Rust 原生沙箱桥（`windows-sandbox.mjs`）。
+- **`#memory` (`packages/memory/*`)**：纯 Node ESM 四层文件式记忆栈（`MEMORY.md`、`notes/`、`wiki/`、`transcripts/`），彻底移除早期的 Python 桥接进程，实现零外部数据库依赖的 `memory_20250818` 六命令与离线 Dreaming。
+- **`#observability` (`packages/observability/*`)**：工作区级 `TelemetryHub` 事件/Span 总线、`createRotatingJsonlStore`、分级 `redactWithStats`、GenAI OTLP/HTTP 导出器与可插拔 `DoctorRegistry`。
 
 ## 运行链路
 
 ```text
-用户输入
+用户输入（CLI / RPC / Equaxis Desktop）
    │
    ▼
-Pi TUI / JSON / RPC
-   │ before_agent_start：注入可靠性原则
+Pi Kernel 1.3.0
+   │ before_agent_start：静态治理提示词 -> 技能块 -> 尾段动态记忆/意图 -> prefix-stability 观测
    ▼
 Pi Agent Loop（LLM 规划）
-   │ tool_call：执行前拦截
+   │ tool_call：输入校验 -> policy.mjs & #protocol/permission 硬门禁 -> StaleEditGuard / Checkpoint
    ▼
-Harness Policy ── blocked ──► 向 Pi 返回 block + reason
+Harness / Sandbox ── blocked / denied ──► 向 Pi 返回 block + reason
    │ allowed / HITL approved
    ▼
-Pi 原生工具 read / bash / edit / write / grep / find / ls
+受控工具执行（read / write / edit / #sandbox bash|powershell / memory / ...）
    │ tool_result
    ▼
-Harness Trace + Metrics + Branch-safe State
-   │
-   ▼
-Pi 继续推理或完成回答
+TelemetryHub（events.jsonl 轮转 + OTLP）+ Pi 分支状态（equaxis-reliability-state）
 ```
 
-Memory Extension 与 Harness 并列挂载在 Pi Extension Runtime 上。Memory 注册的持久化工具同样会经过 Harness 的 `tool_call`，因此 Agent 不存在绕过治理层直接写长期记忆的通道。
-
-核心原则是把概率性决策和确定性控制分开：LLM 可以提出动作，但是否允许执行由代码策略和人工审批决定。
+Memory 与 Sandbox 扩展并列运行在受治理扩展链中：所有模型工具调用都会经过 `reliability-harness.ts` 的 `tool_call` 前置检查与 `policy.mjs` 的凭据/受保护路径拦截。
 
 ## 为什么使用 Pi Extension
 
-直接 fork 或改写 Pi 源码会产生长期维护成本，也很难证明原始能力没有被破坏。Extension API 提供了所需的稳定切面：
+直接 fork 或改写 Pi 源码会产生高昂维护成本，也很难验证原始能力未被破坏。Pi Extension API 提供了稳定的无侵入切面：
 
-- `before_agent_start`：只追加约束，不替换 Pi 原始系统能力。
-- `tool_call`：真实工具执行前的最后一道确定性门禁。
-- `tool_result`：收集成功、失败和延迟。
-- `turn_start/turn_end`：定义单轮预算与 Eval 边界。
-- `session_start/session_tree`：按当前会话分支恢复状态。
-- `session_before_fork`：在需要时治理分支操作。
-- `registerCommand`：把运维入口放进 Pi 原生 TUI。
+- `before_agent_start`：分层追加稳定约束与动态上下文，不重写 Pi 原生系统能力。
+- `tool_call`：真实工具执行前的最后一道确定性策略与权限模式门禁。
+- `tool_result`：收集工具执行结果、修复反馈与延迟，并按元数据摘要入遥测流。
+- `turn_start` / `turn_end`：驱动单轮调用上限与 Session Cost Brake 成本熔断。
+- `session_start` / `session_tree` / `session_before_fork`：按会话分支隔离运行时状态与清理资源。
+- `registerCommand`：把治理、记忆、沙箱、图谱与桌面控制台集成进 Pi 命令面板。
 
-## 状态与 Trace
+## 状态与遥测存储
 
-Harness 有两种数据：
+Equaxis 运行期产生两类核心可观测数据：
 
-1. 分支状态：通过 `pi.appendEntry("equaxis-reliability-state", data)` 写入 Pi 会话树。切换分支时只扫描当前 branch，避免把另一条分支的审批/计数带过来。
-2. 审计 Trace：追加写入 `.pi/runtime/traces.jsonl`，用于跨会话统计和离线分析。
+1. **分支状态**：通过 `pi.appendEntry("equaxis-reliability-state", data)` 写入当前 Pi 会话树，切分支时不串扰旧分支计数器与审批状态。
+2. **统一遥测流（`#observability`）**：通过 `TelemetryHub` 持久化至 `resolveTelemetryRoot()` 解析目录——默认为项目全局 `~/.equaxis/projects/<repo-slug>/telemetry/events.jsonl`（若设置 `observability.storage: "workspace"` 则写入 `.pi/runtime/telemetry/events.jsonl`），按文件大小自动轮转并默认执行全量凭据脱敏。
 
-Trace 不保存 write/edit 的正文，只保存路径和参数键；bash 命令最多保存 800 字符。密钥检测发生在记录之前，避免“为了审计而泄密”。
+工具入参在进入遥测前会裁剪大段源码正文，只保留路径、行范围、字符数等元数据摘要，避免为了审计而泄露工作区源码或明文凭据。
 
 ## 故障语义
 
-- 策略引擎对 bash/write/edit 分类异常时，`enforce` 模式 fail closed。
-- 高风险调用没有交互审批能力时拒绝执行。
-- 用户拒绝只影响当前单次工具调用，不会被模型自动视为长期授权。
-- 普通读取和低风险 shell 命令不弹窗，避免安全机制导致 Agent 无法正常工作。
-- Trace 写入失败不会篡改 Pi 的工具结果，但会在可用 UI 中通知用户。
+- `enforce` 模式下策略分类或路径校验发生异常时，默认 **fail-closed** 阻断危险写入/命令。
+- 无交互 UI 且未配置允许队列时，需要人工审批的高风险操作一律拒绝；`plan` 模式由 `#protocol/permission` 与提示词双重强制只读。
+- 单次审批仅批准当次工具调用，不自动扩大为会话级永久放行。
+- 遥测写盘或 OTLP 上报失败仅记录诊断计数器，不阻断正常 Agent 工具闭环。
 
-## 保留的 Pi 能力
+## 保留的 Pi 能力与 Desktop / Native 边界
 
-Harness 没有替换 Pi 的模型注册、认证、上下文构建、TUI、会话文件、分支、压缩或工具实现。因此用户仍可使用 Pi 自带能力，并可通过 `npm run pi:raw` 完全关闭项目扩展。
-
-## Node 与 Python 的边界
-
-Pi 和 Extension 运行在 Node.js；用户的 Agent Memory Core 保持 Python 实现。`src/memory-bridge.mjs` 启动一个常驻 Python 子进程，通过带请求 ID 的 JSONL 协议并发匹配响应。协议层只传递 JSON 数据，不让 Python 接管 Pi Agent loop。
-
-Bridge 失败时 Memory 降级为 unavailable，但 Pi 和 Reliability Harness 仍可继续工作。这样向量数据库或 Python 环境故障不会让整个 Agent CLI 无法启动。
+- Equaxis 不重写 Pi 的模型目录、认证、会话文件、压缩与内置文件工具；随时可通过 `npm run pi:raw` 跳过所有项目扩展运行裸 `pi`。
+- Electron 桌面端（`desktop/`）通过 `AgentBridge` 以 RPC 模式驱动 Pi，并通过 `paths.ts::importRepoModule` 按白名单按需复用根仓核心逻辑；重负载文件系统遍历、Git 查询、ConPTY 终端与 Windows Restricted Token 内核沙箱由独立 Rust 二进制 `crates/equaxis-native` 经 stdio NDJSON-RPC 承担。
