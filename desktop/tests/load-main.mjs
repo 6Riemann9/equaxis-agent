@@ -42,6 +42,7 @@ export async function loadMainModule(name) {
         "preview-manager.ts",
         "equaxis-services.ts",
         "desktop-extras.ts",
+        "desktop-settings.ts",
         "agent-bridge.ts",
         "desktop-runtime.ts",
         "bridge-server.ts"

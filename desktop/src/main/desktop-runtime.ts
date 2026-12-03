@@ -8,7 +8,10 @@ import type {
   CompanionTaskSummary,
   ConnectorPolicyMap,
   DesktopSessionInfo,
+  DesktopSettings,
+  DesktopSettingsPatch,
   ExecutionEnv,
+  ExtensionsListData,
   FileReadResult,
   FileSearchResult,
   FileTreeNode,
@@ -19,6 +22,8 @@ import type {
   GitWorktreeInfo,
   HarnessSnapshotData,
   InlineReviewComment,
+  McpConfigData,
+  McpServerEntry,
   MemoryEntityDetail,
   MemoryGraphData,
   MemorySearchItem,
@@ -27,14 +32,21 @@ import type {
   PermissionCheckResult,
   PermissionMode,
   PreviewServerState,
+  PrivacyOverviewData,
   PtyDataEvent,
   PtyExitEvent,
   PtySpawnResult,
   ScheduledTaskItem,
   SessionDetailPayload,
   SessionMetaOverride,
+  SettingsExportBundle,
+  SettingsImportResult,
+  SkillItem,
+  SkillUpsertInput,
   SlashCommandItem,
-  SshHostEntry
+  SshHostEntry,
+  StorageStatsData,
+  UsageSummaryData
 } from "../shared/protocol.js";
 import { AgentBridge } from "./agent-bridge.js";
 import {
@@ -53,6 +65,26 @@ import {
   upsertScheduledTask,
   writeConnectorPolicies
 } from "./desktop-extras.js";
+import {
+  clearStorageTarget,
+  defaultMcpServersPath,
+  defaultSettingsPath,
+  defaultUserSkillsDir,
+  deleteDesktopSkill,
+  exportSettingsBundle,
+  getPrivacyOverview,
+  getStorageStats,
+  getUsageSummary,
+  importSettingsBundle,
+  listDesktopSkills,
+  listExtensionsAndProfile,
+  readDesktopSettings,
+  readMcpConfig,
+  saveMcpServers,
+  updateDesktopSettings,
+  updateExtensionsOrProfile,
+  upsertDesktopSkill
+} from "./desktop-settings.js";
 import { EquaxisServices } from "./equaxis-services.js";
 import { NativeClient } from "./native-client.js";
 import { resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
@@ -112,7 +144,22 @@ export type DesktopRpcMethod =
   | "companionSubmitTask"
   | "connectorPoliciesGet"
   | "connectorPoliciesSet"
-  | "sideChatAsk";
+  | "sideChatAsk"
+  | "settingsGet"
+  | "settingsUpdate"
+  | "privacyOverview"
+  | "usageSummary"
+  | "storageStats"
+  | "storageClearCache"
+  | "mcpServersGet"
+  | "mcpServersSave"
+  | "skillsList"
+  | "skillsUpsert"
+  | "skillsDelete"
+  | "extensionsList"
+  | "extensionsUpdate"
+  | "settingsExport"
+  | "settingsImport";
 
 export interface DesktopRuntimeOptions {
   desktopRoot?: string;
@@ -123,6 +170,10 @@ export interface DesktopRuntimeOptions {
   sshConfigFile?: string;
   schedulesFile?: string;
   connectorPoliciesFile?: string;
+  settingsFile?: string;
+  mcpServersFile?: string;
+  userSkillsDir?: string;
+  onSettingsChanged?: (settings: DesktopSettings) => void;
   agentCliPath?: string;
   sideChatCliRunner?: SideChatCliRunner;
   scheduleRunnerExecutor?: (context: ScheduleExecutionContext) => Promise<void>;
@@ -151,6 +202,10 @@ export class DesktopRuntime {
   private readonly sshConfigFile: string;
   private readonly schedulesFile: string;
   private readonly connectorPoliciesFile: string;
+  private readonly settingsFile: string;
+  private readonly mcpServersFile: string;
+  private readonly userSkillsDir: string;
+  private readonly onSettingsChanged?: (settings: DesktopSettings) => void;
   private readonly sideChatCliRunner?: SideChatCliRunner;
 
   constructor(options: DesktopRuntimeOptions = {}) {
@@ -167,6 +222,10 @@ export class DesktopRuntime {
     this.sshConfigFile = options.sshConfigFile ?? defaultSshConfigPath();
     this.schedulesFile = options.schedulesFile ?? defaultSchedulesPath();
     this.connectorPoliciesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
+    this.settingsFile = options.settingsFile ?? defaultSettingsPath();
+    this.mcpServersFile = options.mcpServersFile ?? defaultMcpServersPath();
+    this.userSkillsDir = options.userSkillsDir ?? defaultUserSkillsDir();
+    this.onSettingsChanged = options.onSettingsChanged;
     this.sideChatCliRunner = options.sideChatCliRunner;
 
     this.nativeClient = new NativeClient({
@@ -179,11 +238,13 @@ export class DesktopRuntime {
       nativeClient: this.nativeClient,
       services: this.services,
       connectorPoliciesFile: this.connectorPoliciesFile,
+      settingsFile: this.settingsFile,
       cliPath: options.agentCliPath
     });
     this.previewManager = new PreviewManager({ repoRoot: this.repoRoot });
 
     this.authorizeWorkspace(this.defaultCwd);
+    this.authorizeCoworkFoldersFromSettings(readDesktopSettings(this.settingsFile));
 
     this.scheduleRunner = new DesktopScheduleRunner({
       services: this.services,
@@ -238,6 +299,32 @@ export class DesktopRuntime {
     this.registeredWorkspaceRoots.add(resolved);
     this.recordWorkspace(resolved);
     return resolved;
+  }
+
+  private authorizeNonRootDirectoryIfExists(rawDir: string | undefined): void {
+    const trimmed = typeof rawDir === "string" ? rawDir.trim() : "";
+    if (!trimmed || trimmed.includes("\0")) return;
+    const resolved = path.resolve(trimmed);
+    const canonical = this.resolveCanonicalOrAbs(resolved);
+    if (path.dirname(canonical) === canonical) return;
+    try {
+      if (!fs.existsSync(canonical) || !fs.statSync(canonical).isDirectory()) return;
+      this.authorizedWorkspaces.add(resolved);
+      this.authorizedWorkspaces.add(canonical);
+    } catch {
+      // ignore unreadable directory
+    }
+  }
+
+  private authorizeCoworkFoldersFromSettings(settings: DesktopSettings): void {
+    this.authorizeNonRootDirectoryIfExists(settings.cowork.artifactsDir);
+    for (const folder of settings.cowork.trustedFolders) {
+      this.authorizeNonRootDirectoryIfExists(folder);
+    }
+  }
+
+  getAuthorizedWorkspaceRoots(): string[] {
+    return [...this.authorizedWorkspaces];
   }
 
   assertAuthorizedWorkspace(cwd: string | undefined, label: string = "cwd"): string {
@@ -658,6 +745,123 @@ export class DesktopRuntime {
     );
   }
 
+  async settingsGet(): Promise<DesktopSettings> {
+    return readDesktopSettings(this.settingsFile);
+  }
+
+  async settingsUpdate(params: { patch: DesktopSettingsPatch }): Promise<DesktopSettings> {
+    const patch = params?.patch;
+    if (patch?.cowork?.trustedFolders) {
+      for (const folder of patch.cowork.trustedFolders) {
+        const canonical = this.resolveCanonicalOrAbs(path.resolve(folder));
+        if (path.dirname(canonical) === canonical) {
+          throw new Error(`Refusing to trust filesystem root directory: ${folder}`);
+        }
+      }
+    }
+    const updated = updateDesktopSettings(patch, this.settingsFile);
+    this.authorizeCoworkFoldersFromSettings(updated);
+    this.onSettingsChanged?.(updated);
+    return updated;
+  }
+
+  async privacyOverview(params: { cwd: string }): Promise<PrivacyOverviewData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await getPrivacyOverview(cwd, this.services, { repoRoot: this.repoRoot });
+  }
+
+  async usageSummary(params: { cwd: string; days?: 7 | 30 | 90 }): Promise<UsageSummaryData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await getUsageSummary(cwd, params?.days, this.services, { repoRoot: this.repoRoot });
+  }
+
+  async storageStats(params: { cwd: string }): Promise<StorageStatsData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await getStorageStats(cwd, this.services, {
+      settingsFile: this.settingsFile,
+      userSkillsDir: this.userSkillsDir
+    });
+  }
+
+  async storageClearCache(params: {
+    cwd: string;
+    target: "logs" | "cache";
+  }): Promise<StorageStatsData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await clearStorageTarget(cwd, params.target, this.services, {
+      settingsFile: this.settingsFile,
+      userSkillsDir: this.userSkillsDir
+    });
+  }
+
+  async mcpServersGet(params: { cwd: string }): Promise<McpConfigData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return readMcpConfig(cwd, this.mcpServersFile);
+  }
+
+  async mcpServersSave(params: {
+    cwd: string;
+    servers: McpServerEntry[];
+    rawJson?: string;
+  }): Promise<McpConfigData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return saveMcpServers(cwd, params, this.mcpServersFile);
+  }
+
+  async skillsList(params: { cwd: string }): Promise<SkillItem[]> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await listDesktopSkills(cwd, this.repoRoot, this.userSkillsDir);
+  }
+
+  async skillsUpsert(params: { cwd: string; skill: SkillUpsertInput }): Promise<SkillItem[]> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await upsertDesktopSkill(cwd, params.skill, this.repoRoot, this.userSkillsDir);
+  }
+
+  async skillsDelete(params: { cwd: string; filePath: string }): Promise<SkillItem[]> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await deleteDesktopSkill(cwd, params.filePath, this.repoRoot, this.userSkillsDir);
+  }
+
+  async extensionsList(params: { cwd: string }): Promise<ExtensionsListData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await listExtensionsAndProfile(cwd, this.services, { repoRoot: this.repoRoot });
+  }
+
+  async extensionsUpdate(params: {
+    cwd: string;
+    profile?: "raw" | "minimal" | "standard" | "full";
+    extensionId?: string;
+    enabled?: boolean;
+  }): Promise<ExtensionsListData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await updateExtensionsOrProfile(cwd, params, this.services, { repoRoot: this.repoRoot });
+  }
+
+  async settingsExport(params: {
+    cwd: string;
+    includeSessions?: boolean;
+  }): Promise<SettingsExportBundle> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await exportSettingsBundle(cwd, {
+      includeSessions: params.includeSessions,
+      settingsFile: this.settingsFile,
+      connectorPoliciesFile: this.connectorPoliciesFile,
+      listSessionsImpl: async () => await this.agentBridge.sessionsList({ cwd })
+    });
+  }
+
+  async settingsImport(params: { cwd: string; bundle: unknown }): Promise<SettingsImportResult> {
+    this.assertAuthorizedWorkspace(params.cwd);
+    const result = importSettingsBundle(params?.bundle, {
+      settingsFile: this.settingsFile,
+      connectorPoliciesFile: this.connectorPoliciesFile
+    });
+    this.authorizeCoworkFoldersFromSettings(result.importedSettings);
+    this.onSettingsChanged?.(result.importedSettings);
+    return result;
+  }
+
   async invokeRpc(method: string, params: unknown): Promise<unknown> {
     const p = (params && typeof params === "object" ? params : {}) as Record<string, any>;
     switch (method as DesktopRpcMethod) {
@@ -803,6 +1007,45 @@ export class DesktopRuntime {
         return await this.sideChatAsk(
           p as { cwd: string; question: string; mainContextSummary: string }
         );
+      case "settingsGet":
+        return await this.settingsGet();
+      case "settingsUpdate":
+        return await this.settingsUpdate(p as { patch: DesktopSettingsPatch });
+      case "privacyOverview":
+        return await this.privacyOverview(p as { cwd: string });
+      case "usageSummary":
+        return await this.usageSummary(p as { cwd: string; days?: 7 | 30 | 90 });
+      case "storageStats":
+        return await this.storageStats(p as { cwd: string });
+      case "storageClearCache":
+        return await this.storageClearCache(p as { cwd: string; target: "logs" | "cache" });
+      case "mcpServersGet":
+        return await this.mcpServersGet(p as { cwd: string });
+      case "mcpServersSave":
+        return await this.mcpServersSave(
+          p as { cwd: string; servers: McpServerEntry[]; rawJson?: string }
+        );
+      case "skillsList":
+        return await this.skillsList(p as { cwd: string });
+      case "skillsUpsert":
+        return await this.skillsUpsert(p as { cwd: string; skill: SkillUpsertInput });
+      case "skillsDelete":
+        return await this.skillsDelete(p as { cwd: string; filePath: string });
+      case "extensionsList":
+        return await this.extensionsList(p as { cwd: string });
+      case "extensionsUpdate":
+        return await this.extensionsUpdate(
+          p as {
+            cwd: string;
+            profile?: "raw" | "minimal" | "standard" | "full";
+            extensionId?: string;
+            enabled?: boolean;
+          }
+        );
+      case "settingsExport":
+        return await this.settingsExport(p as { cwd: string; includeSessions?: boolean });
+      case "settingsImport":
+        return await this.settingsImport(p as { cwd: string; bundle: unknown });
       default:
         throw new Error(`Unknown RPC method: ${method}`);
     }

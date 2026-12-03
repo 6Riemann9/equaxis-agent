@@ -18,32 +18,18 @@ import {
   Wrench,
   X
 } from "lucide-react";
-import type { ChatMessage, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
+import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
 import { translate } from "../lib/i18n";
-import { useDesktopStore } from "../store/useDesktopStore";
+import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox } from "./ComposerBox";
+import { EquaxisMark } from "./EquaxisMark";
 
 export interface ChatThreadPaneProps {
   sessionId?: string;
   isSplitCompare?: boolean;
   onCloseSplit?: () => void;
 }
-
-/** Claude / Anthropic style warm terracotta spark mark */
-const TerracottaSpark: React.FC<{ className?: string }> = ({ className = "h-7 w-7" }) => (
-  <svg
-    viewBox="0 0 24 24"
-    fill="none"
-    aria-hidden="true"
-    className={className}
-  >
-    <path
-      d="M12 2.5L13.7 8.8L19.2 5.4L15.4 10.6L21.5 12L15.4 13.4L19.2 18.6L13.7 15.2L12 21.5L10.3 15.2L4.8 18.6L8.6 13.4L2.5 12L8.6 10.6L4.8 5.4L10.3 8.8L12 2.5Z"
-      fill="#D97757"
-    />
-  </svg>
-);
 
 const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> = ({
   tool,
@@ -123,17 +109,20 @@ const ThinkingSection: React.FC<{
   thinking: string;
   streaming?: boolean;
   verbosity: VerbosityMode;
-}> = ({ thinking, streaming, verbosity }) => {
+  defaultView: DefaultTranscriptView;
+}> = ({ thinking, streaming, verbosity, defaultView }) => {
   const locale = useDesktopStore((s) => s.locale);
-  const [open, setOpen] = useState(Boolean(streaming) || verbosity === "verbose");
+  const preferExpanded =
+    Boolean(streaming) || verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose";
+  const [open, setOpen] = useState(preferExpanded);
 
   useEffect(() => {
-    if (verbosity === "verbose") {
+    if (verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose") {
       setOpen(true);
     } else if (!streaming) {
       setOpen(false);
     }
-  }, [verbosity, streaming]);
+  }, [verbosity, defaultView, streaming]);
 
   return (
     <div className="mb-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/70">
@@ -200,16 +189,28 @@ const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
 const MessageRow: React.FC<{
   message: ChatMessage;
   verbosity: VerbosityMode;
+  widthClass: string;
+  defaultView: DefaultTranscriptView;
+  userAvatar: string;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onRefinePlan: () => void;
-}> = ({ message, verbosity, onExecuteAuto, onExecuteStep, onRefinePlan }) => {
+}> = ({
+  message,
+  verbosity,
+  widthClass,
+  defaultView,
+  userAvatar,
+  onExecuteAuto,
+  onExecuteStep,
+  onRefinePlan
+}) => {
   const locale = useDesktopStore((s) => s.locale);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
 
   if (message.role === "system") {
     return (
-      <div className="mx-auto w-full max-w-[740px] py-1.5">
+      <div className={`mx-auto w-full ${widthClass} py-1.5`}>
         <div className="flex items-start gap-2 rounded-xl border border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
           <div className="whitespace-pre-wrap leading-relaxed">{message.text}</div>
@@ -220,7 +221,7 @@ const MessageRow: React.FC<{
 
   if (message.role === "user") {
     return (
-      <div className="mx-auto flex w-full max-w-[740px] justify-end py-2.5">
+      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2 py-2.5`}>
         <div className="max-w-[85%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
           <div className="whitespace-pre-wrap">{message.text}</div>
           {message.reviewComments && message.reviewComments.length > 0 && (
@@ -237,6 +238,14 @@ const MessageRow: React.FC<{
             </div>
           )}
         </div>
+        {userAvatar && (
+          <span
+            aria-hidden="true"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[11px] font-semibold text-[var(--accent-primary)]"
+          >
+            {userAvatar.slice(0, 2)}
+          </span>
+        )}
       </div>
     );
   }
@@ -247,12 +256,12 @@ const MessageRow: React.FC<{
   const collapseDetails = verbosity === "summary" && !summaryExpanded && !hasErrorTool;
 
   return (
-    <div className="mx-auto w-full max-w-[740px] py-3">
-      {/* Warm direct-on-canvas Claude/Equaxis prose layout */}
+    <div className={`mx-auto w-full ${widthClass} py-3`}>
+      {/* Direct-on-canvas Equaxis prose layout */}
       <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
-          <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-soft)]">
-            <TerracottaSpark className="h-3.5 w-3.5" />
+          <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+            <EquaxisMark className="h-3.5 w-3.5" />
           </span>
           <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
           {message.modelLabel && (
@@ -312,6 +321,7 @@ const MessageRow: React.FC<{
               thinking={message.thinking}
               streaming={message.streaming}
               verbosity={verbosity}
+              defaultView={defaultView}
             />
           )}
 
@@ -385,6 +395,10 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const permissionMode = useDesktopStore((s) => s.permissionMode);
   const verbosity = useDesktopStore((s) => s.verbosity);
   const approvals = useDesktopStore((s) => s.approvals);
+  const transcriptWidth = useDesktopStore((s) => s.settings.code.transcriptWidth);
+  const defaultTranscriptView = useDesktopStore((s) => s.settings.code.defaultTranscriptView);
+  const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
+  const widthClass = getTranscriptWidthClass(transcriptWidth);
 
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
@@ -493,16 +507,16 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               {locale === "zh" ? "该对照会话暂无消息记录" : "No messages in comparison session"}
             </div>
           ) : (
-            <div className="mx-auto flex min-h-full max-w-[740px] flex-col items-center justify-center py-8">
-              <div className="mb-3.5 flex items-center justify-center">
-                <TerracottaSpark className="h-9 w-9" />
+            <div className={`mx-auto flex min-h-full ${widthClass} flex-col items-center justify-center py-8`}>
+              <div className="mb-3.5 flex items-center justify-center text-[var(--accent-primary)]">
+                <EquaxisMark className="h-10 w-10" />
               </div>
 
-              <h1 className="font-serif-claude mb-6 text-center text-[26px] font-normal tracking-tight text-[var(--text-primary)] sm:text-[30px]">
+              <h1 className="font-display-equaxis mb-6 text-center text-[26px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[30px]">
                 {locale === "zh" ? "今天打算构建什么？" : "What are we building?"}
               </h1>
 
-              {/* Centered Signature Claude Code Desktop Composer */}
+              {/* Centered Equaxis Workbench Composer */}
               <ComposerBox
                 textareaRef={composerTextareaRef}
                 onSubmitted={() => setStickToBottom(true)}
@@ -535,6 +549,9 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                   <MessageRow
                     message={msg}
                     verbosity={verbosity}
+                    widthClass={widthClass}
+                    defaultView={defaultTranscriptView}
+                    userAvatar={userAvatar}
                     onExecuteAuto={async () => {
                       await setPermissionMode("auto");
                       await sendPrompt(
@@ -597,7 +614,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
           {approvals.map((item) => (
             <div
               key={item.id}
-              className="mx-auto flex w-full max-w-[740px] flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--status-warn)]/40 bg-[var(--bg-surface)] px-3 py-2 text-[12px]"
+              className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--status-warn)]/40 bg-[var(--bg-surface)] px-3 py-2 text-[12px]`}
             >
               <div className="flex min-w-0 flex-1 items-start gap-2">
                 <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />

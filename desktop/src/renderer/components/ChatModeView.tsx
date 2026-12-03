@@ -11,25 +11,12 @@ import {
   Sparkles,
   Square
 } from "lucide-react";
-import type { ChatMessage } from "@shared/protocol";
-import { useDesktopStore } from "../store/useDesktopStore";
+import type { ChatMessage, DefaultTranscriptView } from "@shared/protocol";
+import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { CodeBlock } from "./CodeBlock";
+import { EquaxisMark } from "./EquaxisMark";
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
-
-const ClaudeSparkMark: React.FC<{ className?: string }> = ({ className = "h-7 w-7" }) => (
-  <svg
-    viewBox="0 0 24 24"
-    fill="none"
-    aria-hidden="true"
-    className={className}
-  >
-    <path
-      d="M12 2.25L13.95 8.85L20.55 7.05L15.4 11.7L21.15 15.6L14.3 15.15L15.2 21.75L12 15.85L8.8 21.75L9.7 15.15L2.85 15.6L8.6 11.7L3.45 7.05L10.05 8.85L12 2.25Z"
-      fill="currentColor"
-    />
-  </svg>
-);
 
 const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => (
   <div className="equaxis-markdown">
@@ -63,12 +50,15 @@ const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => (
   </div>
 );
 
-const ThinkingFold: React.FC<{ thinking: string; streaming?: boolean; isZh: boolean }> = ({
-  thinking,
-  streaming,
-  isZh
-}) => {
-  const [open, setOpen] = useState(Boolean(streaming));
+const ThinkingFold: React.FC<{
+  thinking: string;
+  streaming?: boolean;
+  isZh: boolean;
+  defaultView: DefaultTranscriptView;
+}> = ({ thinking, streaming, isZh, defaultView }) => {
+  const [open, setOpen] = useState(
+    Boolean(streaming) || defaultView === "thinking" || defaultView === "verbose"
+  );
   return (
     <div className="mb-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70">
       <button
@@ -95,13 +85,16 @@ const ThinkingFold: React.FC<{ thinking: string; streaming?: boolean; isZh: bool
   );
 };
 
-const ChatMessageItem: React.FC<{ message: ChatMessage; isZh: boolean }> = ({
-  message,
-  isZh
-}) => {
+const ChatMessageItem: React.FC<{
+  message: ChatMessage;
+  isZh: boolean;
+  widthClass: string;
+  defaultView: DefaultTranscriptView;
+  userAvatar: string;
+}> = ({ message, isZh, widthClass, defaultView, userAvatar }) => {
   if (message.role === "system") {
     return (
-      <div className="mx-auto w-full max-w-[740px]">
+      <div className={`mx-auto w-full ${widthClass}`}>
         <div className="flex items-start gap-2.5 rounded-xl border border-[var(--accent-primary)]/30 bg-[var(--accent-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
           <div className="whitespace-pre-wrap leading-relaxed">{message.text}</div>
@@ -112,19 +105,27 @@ const ChatMessageItem: React.FC<{ message: ChatMessage; isZh: boolean }> = ({
 
   if (message.role === "user") {
     return (
-      <div className="mx-auto flex w-full max-w-[740px] justify-end">
+      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2`}>
         <div className="max-w-[82%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)] shadow-xs">
           <div className="whitespace-pre-wrap">{message.text}</div>
         </div>
+        {userAvatar && (
+          <span
+            aria-hidden="true"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[11px] font-semibold text-[var(--accent-primary)]"
+          >
+            {userAvatar.slice(0, 2)}
+          </span>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="mx-auto w-full max-w-[740px]">
+    <div className={`mx-auto w-full ${widthClass}`}>
       <div className="flex items-start gap-3">
         <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)]">
-          <ClaudeSparkMark className="h-3.5 w-3.5" />
+          <EquaxisMark className="h-3.5 w-3.5" />
         </div>
         <div className="min-w-0 flex-1">
           <div className="mb-1.5 flex items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
@@ -147,6 +148,7 @@ const ChatMessageItem: React.FC<{ message: ChatMessage; isZh: boolean }> = ({
               thinking={message.thinking}
               streaming={message.streaming}
               isZh={isZh}
+              defaultView={defaultView}
             />
           )}
 
@@ -173,6 +175,10 @@ export const ChatModeView: React.FC = () => {
   const models = useDesktopStore((s) => s.models);
   const activeModel = useDesktopStore((s) => s.activeModel);
   const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
+  const transcriptWidth = useDesktopStore((s) => s.settings.code.transcriptWidth);
+  const defaultTranscriptView = useDesktopStore((s) => s.settings.code.defaultTranscriptView);
+  const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
+  const widthClass = getTranscriptWidthClass(transcriptWidth);
 
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
@@ -255,7 +261,7 @@ export const ChatModeView: React.FC = () => {
   };
 
   const composerCard = (
-    <div className="relative mx-auto w-full max-w-[720px]">
+    <div className={`relative mx-auto w-full ${widthClass}`}>
       <div className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-4 pt-3.5 pb-2.5 shadow-sm transition-colors focus-within:border-[var(--accent-primary)]/70">
         <textarea
           ref={textareaRef}
@@ -376,16 +382,16 @@ export const ChatModeView: React.FC = () => {
     </div>
   );
 
-  // 空状态：Claude.ai 极简居中大欢迎标题 + 输入框
+  // 空状态：居中简洁欢迎标题与输入框
   if (messages.length === 0) {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center overflow-y-auto bg-[var(--bg-canvas)] px-6 py-10">
-        <div className="flex w-full max-w-[740px] flex-col items-center">
+        <div className={`flex w-full ${widthClass} flex-col items-center`}>
           <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-primary)]">
-            <ClaudeSparkMark className="h-6 w-6" />
+            <EquaxisMark className="h-6 w-6" />
           </div>
 
-          <h1 className="font-serif-claude text-center text-[32px] font-normal tracking-tight text-[var(--text-primary)] sm:text-[36px]">
+          <h1 className="font-display-equaxis text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
             {isZh ? "今天想探讨点什么？" : "How can I help you today?"}
           </h1>
           <p className="mt-2 mb-7 text-center text-[13.5px] text-[var(--text-secondary)]">
@@ -409,7 +415,14 @@ export const ChatModeView: React.FC = () => {
         className="flex-1 space-y-7 overflow-y-auto px-6 py-8"
       >
         {messages.map((msg) => (
-          <ChatMessageItem key={msg.id} message={msg} isZh={isZh} />
+          <ChatMessageItem
+            key={msg.id}
+            message={msg}
+            isZh={isZh}
+            widthClass={widthClass}
+            defaultView={defaultTranscriptView}
+            userAvatar={userAvatar}
+          />
         ))}
       </div>
 

@@ -3,75 +3,122 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Equaxis Obsidian (Dark) × Equaxis Porcelain (Light) 原创配色与动态排版令牌 */
 :root,
 html.dark {
   color-scheme: dark;
-  --bg-canvas: #1E1E1D;
-  --bg-sidebar: #191918;
-  --bg-chrome: #191918;
-  --bg-surface: #262624;
-  --bg-elevated: #2D2D2A;
-  --bg-input: #2B2B29;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: rgba(217, 119, 87, 0.14);
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
-  --text-primary: #EEECE8;
-  --text-secondary: #A6A49E;
-  --text-muted: #787670;
-  --accent-primary: #D97757;
-  --accent-hover: #C96442;
-  --accent-soft: rgba(217, 119, 87, 0.16);
-  --status-ok: #6FB983;
-  --status-ok-soft: rgba(111, 185, 131, 0.14);
-  --status-warn: #E2A354;
-  --status-warn-soft: rgba(226, 163, 84, 0.14);
-  --status-danger: #E06C65;
-  --status-danger-soft: rgba(224, 108, 101, 0.14);
-  --diff-add-bg: rgba(111, 185, 131, 0.11);
-  --diff-add-gutter: rgba(111, 185, 131, 0.18);
-  --diff-add-text: #7CD494;
-  --diff-del-bg: rgba(224, 108, 101, 0.12);
-  --diff-del-gutter: rgba(224, 108, 101, 0.20);
-  --diff-del-text: #F08D86;
-  --scrollbar-thumb: rgba(238, 236, 232, 0.14);
-  --scrollbar-thumb-hover: rgba(238, 236, 232, 0.26);
-  --shadow-popover: 0 20px 50px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --bg-canvas: #111418;
+  --bg-sidebar: #0C0F13;
+  --bg-chrome: #0C0F13;
+  --bg-surface: #171C22;
+  --bg-elevated: #1E252D;
+  --bg-input: #141920;
+  --bg-hover: rgba(230, 237, 245, 0.055);
+  --bg-active: rgba(34, 184, 166, 0.14);
+  --border-subtle: rgba(230, 237, 245, 0.08);
+  --border-strong: rgba(230, 237, 245, 0.16);
+  --text-primary: #E6EDF5;
+  --text-secondary: #98A6B8;
+  --text-muted: #637286;
+  --accent-primary: #22B8A6;
+  --accent-hover: #1CA191;
+  --accent-soft: rgba(34, 184, 166, 0.15);
+  --status-ok: #34D399;
+  --status-ok-soft: rgba(52, 211, 153, 0.14);
+  --status-warn: #F59E0B;
+  --status-warn-soft: rgba(245, 158, 11, 0.14);
+  --status-danger: #F87171;
+  --status-danger-soft: rgba(248, 113, 113, 0.14);
+  --diff-add-bg: rgba(52, 211, 153, 0.11);
+  --diff-add-gutter: rgba(52, 211, 153, 0.18);
+  --diff-add-text: #6EE7B7;
+  --diff-del-bg: rgba(248, 113, 113, 0.12);
+  --diff-del-gutter: rgba(248, 113, 113, 0.20);
+  --diff-del-text: #FCA5A5;
+  --scrollbar-thumb: rgba(152, 166, 184, 0.18);
+  --scrollbar-thumb-hover: rgba(152, 166, 184, 0.34);
+  --shadow-popover: 0 22px 54px -12px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(230, 237, 245, 0.09);
+
+  --font-ui: "Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-response: "Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-code: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-transcript-size: 14px;
+  --font-code-size: 12.5px;
 }
 
 html.light {
   color-scheme: light;
-  --bg-canvas: #FAF9F5;
-  --bg-sidebar: #F3F1EA;
-  --bg-chrome: #F3F1EA;
+  --bg-canvas: #F6F8FA;
+  --bg-sidebar: #EEF2F6;
+  --bg-chrome: #EEF2F6;
   --bg-surface: #FFFFFF;
-  --bg-elevated: #F5F4EF;
+  --bg-elevated: #F1F5F9;
   --bg-input: #FFFFFF;
-  --bg-hover: rgba(26, 25, 24, 0.045);
-  --bg-active: rgba(201, 100, 66, 0.12);
-  --border-subtle: #E5E3DB;
-  --border-strong: #D4D1C7;
-  --text-primary: #1A1918;
-  --text-secondary: #5E5C56;
-  --text-muted: #8C8980;
-  --accent-primary: #C96442;
-  --accent-hover: #B55635;
-  --accent-soft: rgba(201, 100, 66, 0.13);
-  --status-ok: #2E7D4A;
-  --status-ok-soft: rgba(46, 125, 74, 0.11);
-  --status-warn: #B26A18;
-  --status-warn-soft: rgba(178, 106, 24, 0.11);
-  --status-danger: #C53B34;
-  --status-danger-soft: rgba(197, 59, 52, 0.11);
-  --diff-add-bg: rgba(46, 125, 74, 0.09);
-  --diff-add-gutter: rgba(46, 125, 74, 0.16);
-  --diff-add-text: #22663B;
-  --diff-del-bg: rgba(197, 59, 52, 0.09);
-  --diff-del-gutter: rgba(197, 59, 52, 0.16);
-  --diff-del-text: #B02E27;
-  --scrollbar-thumb: rgba(26, 25, 24, 0.16);
-  --scrollbar-thumb-hover: rgba(26, 25, 24, 0.28);
-  --shadow-popover: 0 20px 48px -12px rgba(26, 25, 24, 0.16), 0 0 0 1px rgba(26, 25, 24, 0.08);
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(13, 148, 136, 0.11);
+  --border-subtle: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #7C8B9E;
+  --accent-primary: #0D9488;
+  --accent-hover: #0F766E;
+  --accent-soft: rgba(13, 148, 136, 0.12);
+  --status-ok: #059669;
+  --status-ok-soft: rgba(5, 150, 105, 0.11);
+  --status-warn: #D97706;
+  --status-warn-soft: rgba(217, 119, 6, 0.11);
+  --status-danger: #DC2626;
+  --status-danger-soft: rgba(220, 38, 38, 0.11);
+  --diff-add-bg: rgba(5, 150, 105, 0.09);
+  --diff-add-gutter: rgba(5, 150, 105, 0.16);
+  --diff-add-text: #047857;
+  --diff-del-bg: rgba(220, 38, 38, 0.09);
+  --diff-del-gutter: rgba(220, 38, 38, 0.16);
+  --diff-del-text: #B91C1C;
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.30);
+  --shadow-popover: 0 20px 48px -12px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+/* 可切换品牌强调色预设（默认 teal） */
+html.dark[data-accent="cobalt"] {
+  --accent-primary: #3B82F6;
+  --accent-hover: #2563EB;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --bg-active: rgba(59, 130, 246, 0.15);
+}
+html.light[data-accent="cobalt"] {
+  --accent-primary: #2563EB;
+  --accent-hover: #1D4ED8;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --bg-active: rgba(37, 99, 235, 0.11);
+}
+
+html.dark[data-accent="emerald"] {
+  --accent-primary: #10B981;
+  --accent-hover: #059669;
+  --accent-soft: rgba(16, 185, 129, 0.16);
+  --bg-active: rgba(16, 185, 129, 0.15);
+}
+html.light[data-accent="emerald"] {
+  --accent-primary: #059669;
+  --accent-hover: #047857;
+  --accent-soft: rgba(5, 150, 105, 0.12);
+  --bg-active: rgba(5, 150, 105, 0.11);
+}
+
+html.dark[data-accent="amber"] {
+  --accent-primary: #F59E0B;
+  --accent-hover: #D97706;
+  --accent-soft: rgba(245, 158, 11, 0.16);
+  --bg-active: rgba(245, 158, 11, 0.14);
+}
+html.light[data-accent="amber"] {
+  --accent-primary: #D97706;
+  --accent-hover: #B45309;
+  --accent-soft: rgba(217, 119, 6, 0.12);
+  --bg-active: rgba(217, 119, 6, 0.11);
 }
 
 @layer base {
@@ -90,22 +137,33 @@ html.light {
     overflow: hidden;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
-    font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--font-ui);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 }
 
-.font-serif-claude {
-  font-family: Georgia, "Iowan Old Style", "Noto Serif SC", serif;
+html[data-motion="reduced"] *,
+html[data-motion="reduced"] *::before,
+html[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+.font-display-equaxis {
+  font-family: var(--font-ui);
+  font-weight: 600;
+  letter-spacing: -0.02em;
 }
 
 code,
 pre,
 kbd,
 .font-mono {
-  font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-code);
 }
 
 .tabular-nums {
@@ -122,7 +180,7 @@ kbd,
   app-region: no-drag;
 }
 
-/* Ultra-thin warm scrollbars */
+/* Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -141,17 +199,17 @@ kbd,
   background: var(--scrollbar-thumb-hover);
 }
 
-/* Live session breathing beacon (Terracotta warm pulse) */
+/* Live session breathing beacon */
 @keyframes equaxis-pulse {
   0%, 100% {
     opacity: 1;
     transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(217, 119, 87, 0.55);
+    box-shadow: 0 0 0 0 var(--accent-soft);
   }
   50% {
     opacity: 0.78;
     transform: scale(1.06);
-    box-shadow: 0 0 0 5px rgba(217, 119, 87, 0);
+    box-shadow: 0 0 0 5px transparent;
   }
 }
 
@@ -161,7 +219,8 @@ kbd,
 
 /* Markdown & Shiki styling */
 .equaxis-markdown {
-  font-size: 14px;
+  font-family: var(--font-response);
+  font-size: var(--font-transcript-size);
   line-height: 1.68;
   color: var(--text-primary);
   word-break: break-word;
@@ -255,7 +314,8 @@ kbd,
   padding: 12px 14px !important;
   background: transparent !important;
   overflow-x: auto;
-  font-size: 12.5px;
+  font-family: var(--font-code);
+  font-size: var(--font-code-size);
   line-height: 1.55;
   tab-size: 2;
 }

@@ -418,7 +418,7 @@ export const CustomizeView: React.FC = () => {
                 <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-primary)]">
                   <SlidersHorizontal className="h-4.5 w-4.5" />
                 </span>
-                <h1 className="font-serif-claude text-[25px] font-normal tracking-tight text-[var(--text-primary)]">
+                <h1 className="font-display-equaxis text-[25px] font-semibold tracking-tight text-[var(--text-primary)]">
                   {isZh ? "Customize · 扩展、治理与知识图谱" : "Customize"}
                 </h1>
               </div>
@@ -979,28 +979,28 @@ export const CustomizeView: React.FC = () => {
                   </div>
 
                   {graphLayout.nodes.length === 0 ? (
-                    <div className="flex h-72 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[#191918] text-center">
-                      <ShieldAlert className="mb-2 h-7 w-7 text-[#787670]" />
-                      <p className="text-[12.5px] text-[#A6A49E]">
+                    <div className="flex h-72 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-chrome)] text-center">
+                      <ShieldAlert className="mb-2 h-7 w-7 text-[var(--text-muted)]" />
+                      <p className="text-[12.5px] text-[var(--text-secondary)]">
                         {isZh
                           ? "当前工作区尚未沉淀知识图谱三元组事实"
                           : "No knowledge graph triples recorded in this workspace yet"}
                       </p>
                     </div>
                   ) : (
-                    <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[#191918]">
+                    <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-chrome)]">
                       <svg
                         viewBox={`0 0 ${graphLayout.width} ${graphLayout.height}`}
                         className="h-[340px] w-full select-none"
                       >
                         <defs>
-                          <radialGradient id="terracotta-glow" cx="50%" cy="50%" r="50%">
-                            <stop offset="0%" stopColor="#D97757" stopOpacity="0.45" />
-                            <stop offset="100%" stopColor="#D97757" stopOpacity="0" />
+                          <radialGradient id="equaxis-node-glow" cx="50%" cy="50%" r="50%">
+                            <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.42" />
+                            <stop offset="100%" stopColor="var(--accent-primary)" stopOpacity="0" />
                           </radialGradient>
                         </defs>
 
-                        {/* 暖灰边（选中焦点关联边高亮为陶土橙） */}
+                        {/* 关联边：选中焦点关联边使用品牌强调色高亮 */}
                         {graphLayout.edges.map((edge, idx) => {
                           const p1 = graphLayout.coords.get(edge.source);
                           const p2 = graphLayout.coords.get(edge.target);
@@ -1016,18 +1016,18 @@ export const CustomizeView: React.FC = () => {
                                 y2={p2.y}
                                 stroke={
                                   highlighted
-                                    ? "#D97757"
-                                    : "rgba(166, 164, 158, 0.28)"
+                                    ? "var(--accent-primary)"
+                                    : "var(--border-strong)"
                                 }
                                 strokeWidth={highlighted ? 1.75 : 1}
-                                strokeOpacity={highlighted ? 0.9 : 0.7}
+                                strokeOpacity={highlighted ? 0.92 : 0.72}
                               />
                               {highlighted && (
                                 <text
                                   x={(p1.x + p2.x) / 2}
                                   y={(p1.y + p2.y) / 2 - 4}
                                   textAnchor="middle"
-                                  fill="#D97757"
+                                  fill="var(--accent-primary)"
                                   fontSize="8.5"
                                   fontFamily="JetBrains Mono, monospace"
                                 >
@@ -1038,7 +1038,7 @@ export const CustomizeView: React.FC = () => {
                           );
                         })}
 
-                        {/* 节点：中心/选中节点陶土橙 #D97757，其余暖灰/暖石色 */}
+                        {/* 节点：中心/选中节点高亮，其余中性石板色 */}
                         {graphLayout.nodes.map((node, idx) => {
                           const pos = graphLayout.coords.get(node.id);
                           if (!pos) return null;
@@ -1059,22 +1059,22 @@ export const CustomizeView: React.FC = () => {
                                   cx={pos.x}
                                   cy={pos.y}
                                   r={r + 12}
-                                  fill="url(#terracotta-glow)"
+                                  fill="url(#equaxis-node-glow)"
                                 />
                               )}
                               <circle
                                 cx={pos.x}
                                 cy={pos.y}
                                 r={r}
-                                fill={isCenterOrSelected ? "#D97757" : "#4A4945"}
-                                stroke={isCenterOrSelected ? "#EEECE8" : "#8C8980"}
+                                fill={isCenterOrSelected ? "var(--accent-primary)" : "var(--bg-elevated)"}
+                                stroke={isCenterOrSelected ? "var(--text-primary)" : "var(--text-muted)"}
                                 strokeWidth={isCenterOrSelected ? 2 : 1.1}
                               />
                               <text
                                 x={pos.x}
                                 y={pos.y + r + 12}
                                 textAnchor="middle"
-                                fill={isCenterOrSelected ? "#EEECE8" : "#A6A49E"}
+                                fill={isCenterOrSelected ? "var(--text-primary)" : "var(--text-secondary)"}
                                 fontSize={isCenterOrSelected ? "10" : "9"}
                                 fontWeight={isCenterOrSelected ? "600" : "400"}
                                 fontFamily="JetBrains Mono, monospace"

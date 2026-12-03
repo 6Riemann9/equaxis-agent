@@ -22,7 +22,7 @@ class DesktopErrorBoundary extends React.Component<
       return (
         <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
           <div className="max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 shadow-lg">
-            <h1 className="font-serif-claude text-xl text-[var(--text-primary)]">
+            <h1 className="font-display-equaxis text-xl text-[var(--text-primary)]">
               Equaxis Desktop Encountered an Error
             </h1>
             <p className="mt-2 font-mono text-xs break-words text-[var(--text-secondary)]">

@@ -9,53 +9,53 @@ import {
   getDesktopClient
 } from "../lib/client";
 import { translate } from "../lib/i18n";
-import { useDesktopStore, type TerminalTabItem } from "../store/useDesktopStore";
+import { buildCodeFontStack, useDesktopStore, type TerminalTabItem } from "../store/useDesktopStore";
 
 const DARK_XTERM_THEME = {
-  background: "#1E1E1D",
-  foreground: "#EEECE8",
-  cursor: "#D97757",
-  cursorAccent: "#1E1E1D",
-  selectionBackground: "rgba(217, 119, 87, 0.30)",
-  black: "#262624",
-  red: "#E06C65",
-  green: "#6FB983",
-  yellow: "#E2A354",
-  blue: "#D97757",
-  magenta: "#C88CA4",
-  cyan: "#82A89C",
-  white: "#EEECE8",
-  brightBlack: "#787670",
-  brightRed: "#F08D86",
-  brightGreen: "#7CD494",
-  brightYellow: "#ECC07B",
-  brightBlue: "#E48D70",
-  brightMagenta: "#D9A4B8",
-  brightCyan: "#9CC0B5",
-  brightWhite: "#FAF9F5"
+  background: "#111418",
+  foreground: "#E6EDF5",
+  cursor: "#22B8A6",
+  cursorAccent: "#111418",
+  selectionBackground: "rgba(34, 184, 166, 0.28)",
+  black: "#171C22",
+  red: "#F87171",
+  green: "#34D399",
+  yellow: "#F59E0B",
+  blue: "#3B82F6",
+  magenta: "#C084FC",
+  cyan: "#22B8A6",
+  white: "#E6EDF5",
+  brightBlack: "#637286",
+  brightRed: "#FCA5A5",
+  brightGreen: "#6EE7B7",
+  brightYellow: "#FCD34D",
+  brightBlue: "#60A5FA",
+  brightMagenta: "#D8B4FE",
+  brightCyan: "#5EEAD4",
+  brightWhite: "#F8FAFC"
 };
 
 const LIGHT_XTERM_THEME = {
-  background: "#FAF9F5",
-  foreground: "#1A1918",
-  cursor: "#C96442",
-  cursorAccent: "#FAF9F5",
-  selectionBackground: "rgba(201, 100, 66, 0.22)",
-  black: "#262624",
-  red: "#C53B34",
-  green: "#2E7D4A",
-  yellow: "#B26A18",
-  blue: "#C96442",
-  magenta: "#9C5B76",
-  cyan: "#387266",
-  white: "#F3F1EA",
-  brightBlack: "#5E5C56",
-  brightRed: "#D64E47",
-  brightGreen: "#3A945A",
-  brightYellow: "#C97D22",
-  brightBlue: "#D97757",
-  brightMagenta: "#B06D88",
-  brightCyan: "#48887A",
+  background: "#F6F8FA",
+  foreground: "#0F172A",
+  cursor: "#0D9488",
+  cursorAccent: "#F6F8FA",
+  selectionBackground: "rgba(13, 148, 136, 0.20)",
+  black: "#1E293B",
+  red: "#DC2626",
+  green: "#059669",
+  yellow: "#D97706",
+  blue: "#2563EB",
+  magenta: "#9333EA",
+  cyan: "#0D9488",
+  white: "#E2E8F0",
+  brightBlack: "#64748B",
+  brightRed: "#EF4444",
+  brightGreen: "#10B981",
+  brightYellow: "#F59E0B",
+  brightBlue: "#3B82F6",
+  brightMagenta: "#A855F7",
+  brightCyan: "#14B8A6",
   brightWhite: "#FFFFFF"
 };
 
@@ -73,6 +73,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   registerClearHandler
 }) => {
   const theme = useDesktopStore((s) => s.theme);
+  const codeFont = useDesktopStore((s) => s.settings.code.codeFont);
+  const codeFontSize = useDesktopStore((s) => s.settings.code.codeFontSize);
   const setTerminalTabPty = useDesktopStore((s) => s.setTerminalTabPty);
   const markTerminalTabExited = useDesktopStore((s) => s.markTerminalTabExited);
   const appendTerminalOutput = useDesktopStore((s) => s.appendTerminalOutput);
@@ -93,9 +95,9 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     const api = getDesktopClient();
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 12,
+      fontSize: Math.max(11, Math.min(18, codeFontSize || 13)),
       lineHeight: 1.4,
-      fontFamily: '"JetBrains Mono", "Cascadia Code", ui-monospace, monospace',
+      fontFamily: buildCodeFontStack(codeFont),
       theme: theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
       scrollback: 4000,
       allowProposedApi: true
@@ -247,12 +249,26 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id]);
 
-  // Sync warm theme dynamically
+  // Sync theme, font family and font size dynamically
   useEffect(() => {
     if (termRef.current) {
       termRef.current.options.theme = theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME;
     }
   }, [theme]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontSize = Math.max(11, Math.min(18, codeFontSize || 13));
+    term.options.fontFamily = buildCodeFontStack(codeFont);
+    if (active && paneVisible) {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        // ignore
+      }
+    }
+  }, [codeFont, codeFontSize, active, paneVisible]);
 
   // Refit & focus when tab becomes visible
   useEffect(() => {

@@ -6,8 +6,11 @@ import type {
   CompanionTaskSummary,
   ConnectorPolicyMap,
   DesktopSessionInfo,
+  DesktopSettings,
+  DesktopSettingsPatch,
   EquaxisDesktopApi,
   ExecutionEnv,
+  ExtensionsListData,
   FileReadResult,
   FileSearchResult,
   FileTreeNode,
@@ -18,6 +21,7 @@ import type {
   GitWorktreeInfo,
   HarnessSnapshotData,
   InlineReviewComment,
+  McpConfigData,
   MemoryEntityDetail,
   MemoryGraphData,
   MemorySearchItem,
@@ -26,14 +30,20 @@ import type {
   PermissionCheckResult,
   PermissionMode,
   PreviewServerState,
+  PrivacyOverviewData,
   PtyDataEvent,
   PtyExitEvent,
   PtySpawnResult,
   ScheduledTaskItem,
   SessionDetailPayload,
   SessionMetaOverride,
+  SettingsExportBundle,
+  SettingsImportResult,
+  SkillItem,
   SlashCommandItem,
-  SshHostEntry
+  SshHostEntry,
+  StorageStatsData,
+  UsageSummaryData
 } from "@shared/protocol";
 
 declare global {
@@ -345,9 +355,27 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     sideChatAsk: (params) =>
       rpcCall<{ reply: string; degraded?: boolean; reason?: string }>("sideChatAsk", params),
 
+    settingsGet: () => rpcCall<DesktopSettings>("settingsGet"),
+    settingsUpdate: (params) => rpcCall<DesktopSettings>("settingsUpdate", params),
+    privacyOverview: (params) => rpcCall<PrivacyOverviewData>("privacyOverview", params),
+    usageSummary: (params) => rpcCall<UsageSummaryData>("usageSummary", params),
+    storageStats: (params) => rpcCall<StorageStatsData>("storageStats", params),
+    storageClearCache: (params) => rpcCall<StorageStatsData>("storageClearCache", params),
+    mcpServersGet: (params) => rpcCall<McpConfigData>("mcpServersGet", params),
+    mcpServersSave: (params) => rpcCall<McpConfigData>("mcpServersSave", params),
+    skillsList: (params) => rpcCall<SkillItem[]>("skillsList", params),
+    skillsUpsert: (params) => rpcCall<SkillItem[]>("skillsUpsert", params),
+    skillsDelete: (params) => rpcCall<SkillItem[]>("skillsDelete", params),
+    extensionsList: (params) => rpcCall<ExtensionsListData>("extensionsList", params),
+    extensionsUpdate: (params) => rpcCall<ExtensionsListData>("extensionsUpdate", params),
+    settingsExport: (params) => rpcCall<SettingsExportBundle>("settingsExport", params),
+    settingsImport: (params) => rpcCall<SettingsImportResult>("settingsImport", params),
+
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");
-    }
+    },
+    openPath: async () => {},
+    systemFlashAttention: async () => {}
   };
 }
 

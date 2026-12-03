@@ -89,7 +89,7 @@ export const TopNavBar: React.FC = () => {
         </div>
       </div>
 
-      {/* Center: Claude Desktop 3-way pill [ Chat | Cowork | Code ] */}
+      {/* Center: 3-way workspace mode pill [ Chat | Cowork | Code ] */}
       <nav
         aria-label="Workspace mode"
         className="app-no-drag absolute left-1/2 -translate-x-1/2 flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-0.5"
