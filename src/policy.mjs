@@ -1,9 +1,12 @@
 import path from "node:path";
-import fs from "node:fs";
 import { createHash } from "node:crypto";
+import { validateMemoryCommandInput } from "#protocol/memory-port";
+import { resolveSafeRealPath } from "#protocol/path-safety";
+import { RISK } from "#protocol/permission";
+import { containsSecretInValue } from "#protocol/secrets";
 import { isAllowlistedCommand } from "./shell-allowlist.mjs";
 
-export const RISK = Object.freeze({ LOW: "low", MEDIUM: "medium", HIGH: "high", BLOCKED: "blocked" });
+export { RISK };
 
 /**
  * Stable fingerprint of the decision-relevant policy configuration.
@@ -178,18 +181,35 @@ function redirectFileTargets(command) {
     if (targetQuote === '"' || targetQuote === "'") {
       pos += 1;
       const start = pos;
-      while (pos < text.length && text[pos] !== targetQuote) pos += 1;
+      while (pos < text.length && text[pos] !== targetQuote) {
+        if (targetQuote === '"' && text[pos] === "\\" && pos + 1 < text.length) {
+          pos += 2;
+          continue;
+        }
+        pos += 1;
+      }
       target = text.slice(start, pos);
       if (text[pos] === targetQuote) pos += 1;
     } else {
       const start = pos;
-      while (pos < text.length && !/[\s|;&<>()"'`]/.test(text[pos])) pos += 1;
+      while (pos < text.length && !/[\s|;&<>()"'`]/.test(text[pos])) {
+        if (text[pos] === "\\" && pos + 1 < text.length) {
+          pos += 2;
+          continue;
+        }
+        pos += 1;
+      }
       target = text.slice(start, pos);
     }
 
     i = pos;
     if (!target || target.startsWith("&") || /^\/dev\/null$/i.test(target)) continue;
     targets.push(target);
+    if (targetQuote !== "'" && target.includes("\\")) {
+      // 同时产出 POSIX 反斜杠转义展开形态，阻断 `> .e\nv` 路径伪装而不误伤 Windows `C:\...` 路径
+      const unescaped = target.replace(/\\(.)/g, "$1");
+      if (unescaped && unescaped !== target) targets.push(unescaped);
+    }
   }
   return targets;
 }
@@ -197,7 +217,7 @@ function redirectFileTargets(command) {
 /** Commands that mutate file contents without a redirection operator. The
  * destination argument position varies (cp/mv/tee/sed -i/find -delete/dd),
  * so these keep the conservative whole-command protected-path scan. */
-const WRITE_COMMAND_RE = /\b(?:cp|mv|copy|move|xcopy|robocopy|mklink|ren|rename|del|erase|rm|rmdir|rd|touch|truncate|shred|ln|install|chmod|chown|rsync|tee|dd)\b|\bsed\b[\s\S]*?\s-i\b|\bfind\b[\s\S]*?-(?:delete|fprint(?:0|f)?|fls)\b|\bsort\b[\s\S]*?(?:\s-o|\s--output(?:=|\s|$))|\b(?:Set|Add|Clear)-Content\b|\bOut-File\b|\b(?:New|Copy|Move|Remove|Rename|Set)-Item\b|\bExport-(?:Csv|Clixml)\b|\bStart-Process\b/i;
+const WRITE_COMMAND_RE = /\b(?:cp|mv|copy|move|xcopy|robocopy|mklink|ren|rename|del|erase|rm|rmdir|rd|touch|truncate|shred|ln|install|chmod|chown|rsync|tee|dd|unzip)\b|\bsed\b[\s\S]*?\s-i\b|\bfind\b[\s\S]*?-(?:delete|fprint(?:0|f)?|fls)\b|\bsort\b[\s\S]*?(?:\s-o|\s--output(?:=|\s|$))|\bcurl\b[\s\S]*?(?:\s-[a-zA-Z]*[oO]|\s--output(?:=|\s|$)|\s--remote-name\b)|\bwget\b[\s\S]*?(?:\s-[a-zA-Z]*[OP]|\s--output-document(?:=|\s|$))|\btar\b[\s\S]*?(?:\s-[a-zA-Z]*[xc]|\s--(?:extract|create)\b)|\b[gm]?awk\b[\s\S]*?>|\b(?:Set|Add|Clear)-Content\b|\bOut-File\b|\b(?:New|Copy|Move|Remove|Rename|Set)-Item\b|\bExport-(?:Csv|Clixml)\b|\bStart-Process\b/i;
 
 /** Interpreters and nested shell invocations with inline code or dynamic evaluation
  * can write any file without a visible top-level redirection, so they keep the
@@ -229,8 +249,14 @@ export function protectedShellWriteTarget(command, patterns) {
     COMMAND_SUBSTITUTION_RE.test(text) ||
     (VAR_INDIRECTION_RE.test(text) && CHAIN_OR_WRITE_OP_RE.test(text))
   ) {
-    const pathLike = text.replace(/[\s"'`=<>|;&(),{}]+/g, "/");
-    return matchesProtectedPath(pathLike, patterns);
+    const normalizedOpts = text.replace(/(?:^|\s)-[oOfO](?=\S)/g, "/");
+    const pathLike = normalizedOpts.replace(/[\s"'`=<>|;&(),{}]+/g, "/");
+    const hit = matchesProtectedPath(pathLike, patterns);
+    if (hit) return hit;
+    if (text.includes("\\")) {
+      const unescapedPathLike = normalizedOpts.replace(/\\([^\\])/g, "$1").replace(/[\s"'`=<>|;&(),{}]+/g, "/");
+      return matchesProtectedPath(unescapedPathLike, patterns);
+    }
   }
   return null;
 }
@@ -253,44 +279,35 @@ function resolvePortable(base, target) {
 }
 
 export function isOutsideWorkspace(targetPath, cwd) {
-  if (typeof targetPath !== "string" || targetPath.includes("\0") || DRIVE_RELATIVE_RE.test(targetPath)) {
+  if (typeof targetPath !== "string" || !targetPath.trim() || targetPath.includes("\0") || DRIVE_RELATIVE_RE.test(targetPath)) {
     return true;
   }
-  const workspace = realPathWithExistingParent(path.resolve(cwd));
-  const resolved = realPathWithExistingParent(resolvePortable(cwd, targetPath));
-  const relative = path.relative(workspace, resolved);
-  return relative.startsWith("..") || path.isAbsolute(relative);
+  try {
+    const rootAbs = path.resolve(cwd);
+    const targetAbs = resolvePortable(cwd, targetPath);
+    resolveSafeRealPath(targetAbs, rootAbs);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 export function isWithinConfiguredRoot(targetPath, cwd, roots = []) {
-  if (typeof targetPath !== "string" || targetPath.includes("\0") || DRIVE_RELATIVE_RE.test(targetPath)) {
+  if (typeof targetPath !== "string" || !targetPath.trim() || targetPath.includes("\0") || DRIVE_RELATIVE_RE.test(targetPath)) {
     return false;
   }
-  const resolvedTarget = realPathWithExistingParent(resolvePortable(cwd, targetPath));
+  const targetAbs = resolvePortable(cwd, targetPath);
   return roots.some((root) => {
-    // "<workspace>" is a portable token that resolves to the current project
-    // root, so configs stay machine-independent.
-    const resolvedRoot = realPathWithExistingParent(path.resolve(root === "<workspace>" ? cwd : root));
-    const relative = path.relative(resolvedRoot, resolvedTarget);
-    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    try {
+      // "<workspace>" is a portable token that resolves to the current project
+      // root, so configs stay machine-independent.
+      const resolvedRoot = path.resolve(root === "<workspace>" ? cwd : root);
+      resolveSafeRealPath(targetAbs, resolvedRoot);
+      return true;
+    } catch {
+      return false;
+    }
   });
-}
-
-// Resolve symlinks when possible; for a new file, resolve its nearest existing parent.
-function realPathWithExistingParent(target) {
-  let candidate = path.resolve(target);
-  const suffix = [];
-  while (!fs.existsSync(candidate)) {
-    const parent = path.dirname(candidate);
-    if (parent === candidate) return path.resolve(target);
-    suffix.unshift(path.basename(candidate));
-    candidate = parent;
-  }
-  try {
-    return path.join(fs.realpathSync.native(candidate), ...suffix);
-  } catch {
-    return path.resolve(target);
-  }
 }
 
 const REQUIRED_STRING_FIELDS = Object.freeze({
@@ -298,15 +315,7 @@ const REQUIRED_STRING_FIELDS = Object.freeze({
   edit: ["path"],
   bash: ["command"],
   web_crawl: ["url"],
-  memory_search: ["query"],
-  recall: ["query"],
-  memory_remember: ["content"],
-  retain: ["content"],
-  memory_add_fact: ["subject", "predicate", "object"],
-  learn: ["subject", "predicate", "object"],
-  memory_query_entity: ["name"],
-  memory_edit: ["drawer_id"],
-  reflect: [],
+  memory: ["command"],
   advisor_consult: ["kind"],
   lsp_probe: [],
   dap_probe: [],
@@ -318,6 +327,9 @@ const REQUIRED_STRING_FIELDS = Object.freeze({
 export function validateToolInput(toolName, input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     return { code: "INVALID_ARGUMENTS", message: "tool input must be an object", retryable: true };
+  }
+  if (toolName === "memory") {
+    return validateMemoryCommandInput(input);
   }
   for (const field of REQUIRED_STRING_FIELDS[toolName] ?? []) {
     if (typeof input[field] !== "string" || input[field].trim().length === 0) {
@@ -356,47 +368,16 @@ export function validateToolInput(toolName, input) {
     if (typeof input.host !== "string" || !input.host.trim()) return { code: "MISSING_ARGUMENT", field: "host", message: "host is required for DAP attach", retryable: true };
     if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) return { code: "INVALID_ARGUMENT", field: "port", message: "port must be an integer between 1 and 65535", retryable: true };
   }
-  if ((toolName === "memory_remember" || toolName === "retain") && input.content.length > 20000) {
-    return { code: "ARGUMENT_TOO_LARGE", field: "content", message: "content exceeds 20000 characters", retryable: false };
-  }
-  if (toolName === "reflect" && input.steps !== undefined && !Array.isArray(input.steps)) {
-    return { code: "INVALID_ARGUMENT", field: "steps", message: "steps must be an array", retryable: true };
-  }
   return null;
 }
 
-export function containsSecretLikeInput(input) {
-  const sensitiveName = /^(?:api[_-]?key|password|secret|token|access[_-]?token|auth[_-]?token|private[_-]?key)$/i;
-  const assignment = /\b(?:api[_-]?key|password|secret|token|access[_-]?token|auth[_-]?token|private[_-]?key)\b\s*["']?\s*[:=]\s*["']?([^\s"',;}]{8,})/i;
-  const bearer = /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i;
-  const knownToken = /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b/;
-
-  const visit = (value, key = "") => {
-    if (typeof value === "string") {
-      if (sensitiveName.test(key) && value.trim().length >= 8) return true;
-      return assignment.test(value) || bearer.test(value) || knownToken.test(value);
-    }
-    if (Array.isArray(value)) return value.some((item) => visit(item));
-    if (value && typeof value === "object") {
-      return Object.entries(value).some(([childKey, childValue]) => visit(childValue, childKey));
-    }
-    return false;
-  };
-
-  return visit(input ?? {});
+export function containsSecretLikeInput(input, options = {}) {
+  return containsSecretInValue(input ?? {}, options);
 }
 
 export function classifyToolCall(toolName, input, config, cwd) {
-  if (containsSecretLikeInput(input)) {
+  if (containsSecretLikeInput(input, { ignoreKeys: ["old_str", "oldText"] })) {
     return { risk: RISK.BLOCKED, reason: "possible raw secret in tool arguments", approval: false, redactInput: true };
-  }
-
-  if (
-    (toolName === "memory_add_fact" || toolName === "learn") &&
-    /^(?:api[_-]?key|password|secret|token|access[_-]?token|auth[_-]?token)$/i.test(String(input?.predicate ?? "")) &&
-    String(input?.object ?? "").trim().length >= 8
-  ) {
-    return { risk: RISK.BLOCKED, reason: "possible raw secret in knowledge-graph fact", approval: false, redactInput: true };
   }
 
   if (toolName === "bash") {
@@ -434,9 +415,10 @@ export function classifyToolCall(toolName, input, config, cwd) {
       if (externalPolicy === "auto" && isWithinConfiguredRoot(targetPath, cwd, config.approval.externalEditRoots ?? [])) {
         return { risk: RISK.MEDIUM, reason: "external edit root auto-approved", approval: false };
       }
-      if (config.approval.writesOutsideWorkspace) {
+      if (config.approval.writesOutsideWorkspace || externalPolicy === "prompt") {
         return { risk: RISK.HIGH, reason: "write outside workspace", approval: true };
       }
+      return { risk: RISK.MEDIUM, reason: "external write requires review", approval: false };
     }
     return { risk: RISK.MEDIUM, reason: "workspace file mutation", approval: false };
   }
@@ -454,12 +436,11 @@ export function classifyToolCall(toolName, input, config, cwd) {
     return { risk: RISK.LOW, reason: "in-memory protocol probe", approval: false };
   }
 
-  if (toolName === "memory_remember" || toolName === "memory_add_fact" || toolName === "retain" || toolName === "learn" || toolName === "memory_edit" || (toolName === "reflect" && input?.store === true)) {
-    return { risk: RISK.MEDIUM, reason: "durable memory mutation", approval: false };
-  }
-
-  if (toolName.startsWith("memory_") || toolName === "recall" || toolName === "reflect") {
-    return { risk: RISK.LOW, reason: "read-only memory operation", approval: false };
+  if (toolName === "memory") {
+    if (input?.command === "view") {
+      return { risk: RISK.LOW, reason: "read-only memory view", approval: false };
+    }
+    return { risk: RISK.MEDIUM, reason: "durable file memory mutation", approval: false };
   }
 
   // An extension tool without an explicit policy is not trusted by default.

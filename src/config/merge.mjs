@@ -1,5 +1,18 @@
 import { EQUAXIS_CONFIG_SCHEMA_VERSION, UNIFIED_CONFIG_FILE, configError } from "./defaults.mjs";
 
+const DEPRECATED_MEMORY_KEYS = ["pythonCommand", "defaultWing", "defaultRoom", "requestTimeoutMs"];
+
+function stripLegacyMemoryFields(target) {
+  if (!target?.memory || typeof target.memory !== "object" || Array.isArray(target.memory)) return target;
+  for (const key of DEPRECATED_MEMORY_KEYS) {
+    delete target.memory[key];
+  }
+  if (target.memory.backend === "native") {
+    target.memory.backend = "file";
+  }
+  return target;
+}
+
 function migrateSchemaV0(raw) {
   const migrated = structuredClone(raw);
   migrated.schemaVersion = EQUAXIS_CONFIG_SCHEMA_VERSION;
@@ -51,21 +64,23 @@ function migrateSchemaV0(raw) {
     migrated.subagents = { ...(migrated.subagents ?? {}), isolation: { ...(migrated.subagents?.isolation ?? {}), outputRoot: raw.subagents.isolationOutputRoot } };
     delete migrated.subagents.isolationOutputRoot;
   }
-  return migrated;
+  return stripLegacyMemoryFields(migrated);
 }
 
 export function migrateEquaxisConfig(raw, configPath = UNIFIED_CONFIG_FILE) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const version = raw.schemaVersion ?? EQUAXIS_CONFIG_SCHEMA_VERSION;
-  if (version === EQUAXIS_CONFIG_SCHEMA_VERSION) return raw;
+  if (version === EQUAXIS_CONFIG_SCHEMA_VERSION) {
+    return stripLegacyMemoryFields(structuredClone(raw));
+  }
   if (version === 0) return migrateSchemaV0(raw);
   throw configError(configPath, "schemaVersion", `unsupported version ${version}; expected ${EQUAXIS_CONFIG_SCHEMA_VERSION}`);
 }
 
-function assertKnownKeys(value, field, baseValue, configPath) {
+function assertKnownKeys(value, field, baseValue, configPath, extraAllowed = []) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   if (!baseValue || typeof baseValue !== "object" || Array.isArray(baseValue)) return;
-  const known = new Set(Object.keys(baseValue));
+  const known = new Set([...Object.keys(baseValue), ...extraAllowed]);
   for (const key of Object.keys(value)) {
     if (!known.has(key)) {
       throw configError(configPath, `${field}.${key}`, `unknown key (known: ${[...known].sort().join(", ")})`);
@@ -86,10 +101,33 @@ function unionArrays(baseArray, customArray) {
   return [...new Set([...baseArray, ...customArray])];
 }
 
-export function mergeConfig(base, custom) {
+export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
   // DSH-style discipline: unknown keys in custom config are rejected so a
   // typo surfaces at load time instead of being silently merged away.
-  const SECTIONS = ["providers", "runtime", "extensions", "reliability", "advisor", "protocols", "memory", "skills", "codeGraph", "goalState", "refine", "wiki", "evaluation", "subagents", "intentGate", "compaction"];
+  const normalizedCustom = custom && typeof custom === "object" && !Array.isArray(custom) ? custom : {};
+  assertKnownKeys(normalizedCustom, "custom", base, configPath, ["schemaVersion"]);
+
+  const SECTIONS = [
+    "providers",
+    "runtime",
+    "extensions",
+    "reliability",
+    "advisor",
+    "protocols",
+    "memory",
+    "skills",
+    "codeGraph",
+    "goalState",
+    "refine",
+    "wiki",
+    "evaluation",
+    "subagents",
+    "observability",
+    "intentGate",
+    "compaction",
+    "sandbox",
+    "desktop"
+  ];
   const SUB_SECTIONS = [
     ["providers", "thinking"],
     ["providers", "thinking", "budgets"],
@@ -100,93 +138,135 @@ export function mergeConfig(base, custom) {
     ["protocols", "lsp"], ["protocols", "dap"],
     ["memory", "governance"], ["memory", "dream"], ["memory", "segmentation"],
     ["goalState", "defaultQuota"], ["goalState", "autoWake"],
-    ["subagents", "budgets"], ["subagents", "persistence"], ["subagents", "isolation"], ["subagents", "evidence"]
+    ["subagents", "budgets"], ["subagents", "persistence"], ["subagents", "isolation"], ["subagents", "evidence"],
+    ["observability", "otlp"],
+    ["sandbox", "network"], ["sandbox", "escalation"], ["sandbox", "windows"], ["sandbox", "container"], ["sandbox", "ssh"]
   ];
   for (const section of SECTIONS) {
-    if (custom[section]) assertKnownKeys(custom[section], `custom.${section}`, base[section], UNIFIED_CONFIG_FILE);
+    if (normalizedCustom[section]) {
+      const extra = section === "memory" ? DEPRECATED_MEMORY_KEYS : [];
+      assertKnownKeys(normalizedCustom[section], `custom.${section}`, base[section], configPath, extra);
+    }
   }
   for (const [section, sub] of SUB_SECTIONS) {
-    if (custom[section]?.[sub]) assertKnownKeys(custom[section][sub], `custom.${section}.${sub}`, base[section]?.[sub], UNIFIED_CONFIG_FILE);
+    if (normalizedCustom[section]?.[sub]) {
+      assertKnownKeys(normalizedCustom[section][sub], `custom.${section}.${sub}`, base[section]?.[sub], configPath);
+    }
   }
+
+  const mergedMemory = {
+    ...base.memory,
+    ...(normalizedCustom.memory ?? {}),
+    governance: {
+      ...base.memory.governance,
+      ...(normalizedCustom.memory?.governance ?? {}),
+      retentionDays: { ...base.memory.governance.retentionDays, ...(normalizedCustom.memory?.governance?.retentionDays ?? {}) }
+    },
+    dream: { ...base.memory.dream, ...(normalizedCustom.memory?.dream ?? {}) },
+    segmentation: { ...base.memory.segmentation, ...(normalizedCustom.memory?.segmentation ?? {}) }
+  };
+  stripLegacyMemoryFields({ memory: mergedMemory });
+
   return {
     ...structuredClone(base),
-    ...custom,
+    ...normalizedCustom,
     providers: {
       ...base.providers,
-      ...(custom.providers ?? {}),
+      ...(normalizedCustom.providers ?? {}),
       thinking: {
         ...base.providers.thinking,
-        ...(custom.providers?.thinking ?? {}),
-        budgets: { ...base.providers.thinking.budgets, ...(custom.providers?.thinking?.budgets ?? {}) }
+        ...(normalizedCustom.providers?.thinking ?? {}),
+        budgets: { ...base.providers.thinking.budgets, ...(normalizedCustom.providers?.thinking?.budgets ?? {}) }
       },
-      deepseek: { ...base.providers.deepseek, ...(custom.providers?.deepseek ?? {}) },
-      openai: { ...base.providers.openai, ...(custom.providers?.openai ?? {}) },
-      anthropic: { ...base.providers.anthropic, ...(custom.providers?.anthropic ?? {}) }
+      deepseek: { ...base.providers.deepseek, ...(normalizedCustom.providers?.deepseek ?? {}) },
+      openai: { ...base.providers.openai, ...(normalizedCustom.providers?.openai ?? {}) },
+      anthropic: { ...base.providers.anthropic, ...(normalizedCustom.providers?.anthropic ?? {}) }
     },
     runtime: {
       ...base.runtime,
-      ...(custom.runtime ?? {}),
-      services: { ...base.runtime.services, ...(custom.runtime?.services ?? {}) },
-      gates: { ...base.runtime.gates, ...(custom.runtime?.gates ?? {}) }
+      ...(normalizedCustom.runtime ?? {}),
+      services: { ...base.runtime.services, ...(normalizedCustom.runtime?.services ?? {}) },
+      gates: { ...base.runtime.gates, ...(normalizedCustom.runtime?.gates ?? {}) }
     },
-    extensions: { ...base.extensions, ...(custom.extensions ?? {}) },
+    extensions: { ...base.extensions, ...(normalizedCustom.extensions ?? {}) },
     reliability: {
       ...base.reliability,
-      ...(custom.reliability ?? {}),
-      protectPaths: unionArrays(base.reliability.protectPaths, custom.reliability?.protectPaths),
-      trace: { ...base.reliability.trace, ...(custom.reliability?.trace ?? {}) },
+      ...(normalizedCustom.reliability ?? {}),
+      protectPaths: unionArrays(base.reliability.protectPaths, normalizedCustom.reliability?.protectPaths),
+      trace: { ...base.reliability.trace, ...(normalizedCustom.reliability?.trace ?? {}) },
       approval: {
         ...base.reliability.approval,
-        ...(custom.reliability?.approval ?? {}),
-        externalEditRoots: unionArrays(base.reliability.approval.externalEditRoots, custom.reliability?.approval?.externalEditRoots)
+        ...(normalizedCustom.reliability?.approval ?? {}),
+        externalEditRoots: unionArrays(base.reliability.approval.externalEditRoots, normalizedCustom.reliability?.approval?.externalEditRoots)
       },
-      limits: { ...base.reliability.limits, ...(custom.reliability?.limits ?? {}) },
-      toolRouting: { ...base.reliability.toolRouting, ...(custom.reliability?.toolRouting ?? {}) },
-      eval: { ...base.reliability.eval, ...(custom.reliability?.eval ?? {}) },
-      costBrake: { ...base.reliability.costBrake, ...(custom.reliability?.costBrake ?? {}) },
-      checkpoints: { ...base.reliability.checkpoints, ...(custom.reliability?.checkpoints ?? {}) },
+      limits: { ...base.reliability.limits, ...(normalizedCustom.reliability?.limits ?? {}) },
+      toolRouting: { ...base.reliability.toolRouting, ...(normalizedCustom.reliability?.toolRouting ?? {}) },
+      eval: { ...base.reliability.eval, ...(normalizedCustom.reliability?.eval ?? {}) },
+      costBrake: { ...base.reliability.costBrake, ...(normalizedCustom.reliability?.costBrake ?? {}) },
+      checkpoints: { ...base.reliability.checkpoints, ...(normalizedCustom.reliability?.checkpoints ?? {}) },
       commandAllowlist: {
         ...base.reliability.commandAllowlist,
-        ...(custom.reliability?.commandAllowlist ?? {}),
-        extraCommands: unionArrays(base.reliability.commandAllowlist.extraCommands, custom.reliability?.commandAllowlist?.extraCommands)
+        ...(normalizedCustom.reliability?.commandAllowlist ?? {}),
+        extraCommands: unionArrays(base.reliability.commandAllowlist.extraCommands, normalizedCustom.reliability?.commandAllowlist?.extraCommands)
       }
     },
-    advisor: { ...base.advisor, ...(custom.advisor ?? {}) },
+    advisor: { ...base.advisor, ...(normalizedCustom.advisor ?? {}) },
     protocols: {
-      lsp: { ...base.protocols.lsp, ...(custom.protocols?.lsp ?? {}) },
-      dap: { ...base.protocols.dap, ...(custom.protocols?.dap ?? {}) }
+      lsp: { ...base.protocols.lsp, ...(normalizedCustom.protocols?.lsp ?? {}) },
+      dap: { ...base.protocols.dap, ...(normalizedCustom.protocols?.dap ?? {}) }
     },
-    memory: {
-      ...base.memory,
-      ...(custom.memory ?? {}),
-      governance: {
-        ...base.memory.governance,
-        ...(custom.memory?.governance ?? {}),
-        retentionDays: { ...base.memory.governance.retentionDays, ...(custom.memory?.governance?.retentionDays ?? {}) }
-      },
-      dream: { ...base.memory.dream, ...(custom.memory?.dream ?? {}) },
-      segmentation: { ...base.memory.segmentation, ...(custom.memory?.segmentation ?? {}) }
-    },
-    skills: { ...base.skills, ...(custom.skills ?? {}) },
-    codeGraph: { ...base.codeGraph, ...(custom.codeGraph ?? {}) },
+    memory: mergedMemory,
+    skills: { ...base.skills, ...(normalizedCustom.skills ?? {}) },
+    codeGraph: { ...base.codeGraph, ...(normalizedCustom.codeGraph ?? {}) },
     goalState: {
       ...base.goalState,
-      ...(custom.goalState ?? {}),
-      defaultQuota: { ...base.goalState.defaultQuota, ...(custom.goalState?.defaultQuota ?? {}) },
-      autoWake: { ...base.goalState.autoWake, ...(custom.goalState?.autoWake ?? {}) }
+      ...(normalizedCustom.goalState ?? {}),
+      defaultQuota: { ...base.goalState.defaultQuota, ...(normalizedCustom.goalState?.defaultQuota ?? {}) },
+      autoWake: { ...base.goalState.autoWake, ...(normalizedCustom.goalState?.autoWake ?? {}) }
     },
-    refine: { ...base.refine, ...(custom.refine ?? {}) },
-    wiki: { ...base.wiki, ...(custom.wiki ?? {}) },
-    evaluation: { ...base.evaluation, ...(custom.evaluation ?? {}) },
+    refine: { ...base.refine, ...(normalizedCustom.refine ?? {}) },
+    wiki: { ...base.wiki, ...(normalizedCustom.wiki ?? {}) },
+    evaluation: { ...base.evaluation, ...(normalizedCustom.evaluation ?? {}) },
     subagents: {
       ...base.subagents,
-      ...(custom.subagents ?? {}),
-      budgets: { ...base.subagents.budgets, ...(custom.subagents?.budgets ?? {}) },
-      persistence: { ...base.subagents.persistence, ...(custom.subagents?.persistence ?? {}) },
-      isolation: { ...base.subagents.isolation, ...(custom.subagents?.isolation ?? {}) },
-      evidence: { ...base.subagents.evidence, ...(custom.subagents?.evidence ?? {}) }
+      ...(normalizedCustom.subagents ?? {}),
+      budgets: { ...base.subagents.budgets, ...(normalizedCustom.subagents?.budgets ?? {}) },
+      persistence: { ...base.subagents.persistence, ...(normalizedCustom.subagents?.persistence ?? {}) },
+      isolation: { ...base.subagents.isolation, ...(normalizedCustom.subagents?.isolation ?? {}) },
+      evidence: { ...base.subagents.evidence, ...(normalizedCustom.subagents?.evidence ?? {}) }
     },
-    intentGate: { ...base.intentGate, ...(custom.intentGate ?? {}) },
-    compaction: { ...base.compaction, ...(custom.compaction ?? {}) }
+    intentGate: { ...base.intentGate, ...(normalizedCustom.intentGate ?? {}) },
+    compaction: { ...base.compaction, ...(normalizedCustom.compaction ?? {}) },
+    sandbox: {
+      ...base.sandbox,
+      ...(normalizedCustom.sandbox ?? {}),
+      network: {
+        ...base.sandbox.network,
+        ...(normalizedCustom.sandbox?.network ?? {}),
+        allowedHosts: Array.isArray(normalizedCustom.sandbox?.network?.allowedHosts)
+          ? [...normalizedCustom.sandbox.network.allowedHosts]
+          : [...base.sandbox.network.allowedHosts]
+      },
+      escalation: { ...base.sandbox.escalation, ...(normalizedCustom.sandbox?.escalation ?? {}) },
+      windows: { ...base.sandbox.windows, ...(normalizedCustom.sandbox?.windows ?? {}) },
+      container: { ...base.sandbox.container, ...(normalizedCustom.sandbox?.container ?? {}) },
+      ssh: { ...base.sandbox.ssh, ...(normalizedCustom.sandbox?.ssh ?? {}) }
+    },
+    observability: {
+      ...base.observability,
+      ...(normalizedCustom.observability ?? {}),
+      otlp: {
+        ...base.observability.otlp,
+        ...(normalizedCustom.observability?.otlp ?? {}),
+        headers: {
+          ...base.observability.otlp.headers,
+          ...(normalizedCustom.observability?.otlp?.headers ?? {})
+        }
+      }
+    },
+    desktop: {
+      ...(base.desktop ?? { home: "" }),
+      ...(normalizedCustom.desktop ?? {})
+    }
   };
 }

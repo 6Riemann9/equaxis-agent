@@ -1,0 +1,571 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DREAM_DEFAULTS, MEMORY_LIMITS } from "#protocol/memory-port";
+import { readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
+import { atomicWriteFile, ensureMemoryLayout, executeMemoryCommand } from "./store.mjs";
+import { listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
+import { buildWikiGraph } from "./wiki-graph.mjs";
+
+const DREAM_STATE_FILE = ".dream-state.json";
+const DREAM_LOCK_FILE = ".dream.lock";
+
+const RELATIVE_DATE_HINT_RE = /\b(today|yesterday|tomorrow|last week|next week|this week)\b|(?:今天|昨天|前天|明天|本周|上周|下周)/i;
+const ABSOLUTE_DATE_RE = /\b20\d{2}-\d{2}-\d{2}\b/;
+
+function resolveNow(nowOpt) {
+  if (typeof nowOpt === "function") return Number(nowOpt());
+  if (nowOpt !== undefined) return Number(nowOpt);
+  return Date.now();
+}
+
+function readJsonFileSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function inspectDreamLock(memoryRoot, staleLockMs, nowMs) {
+  const lockPath = path.join(memoryRoot, DREAM_LOCK_FILE);
+  if (!fs.existsSync(lockPath)) {
+    return { exists: false, locked: false, stale: false, holder: null, lockPath };
+  }
+
+  const parsed = readJsonFileSafe(lockPath);
+  let startedMs = Number(parsed?.startedMs ?? 0);
+  if (!startedMs) {
+    try {
+      startedMs = fs.statSync(lockPath).mtimeMs;
+    } catch {
+      startedMs = nowMs;
+    }
+  }
+  const ageMs = Math.max(0, nowMs - startedMs);
+  const pid = Number(parsed?.pid ?? 0);
+  const pidAlive = isPidAlive(pid);
+  const stale = ageMs >= staleLockMs || (pid > 0 && !pidAlive);
+
+  return {
+    exists: true,
+    locked: !stale,
+    stale,
+    holder: parsed,
+    lockPath
+  };
+}
+
+/**
+ * 纯只读评估 Dreaming 三道门禁：时间间隔（默认 >=24h）、新会话积累数（默认 >=5）、排他锁。
+ */
+export function checkDreamGates(
+  memoryRoot,
+  {
+    minIntervalHours = DREAM_DEFAULTS.MIN_INTERVAL_HOURS,
+    minNewSessions = DREAM_DEFAULTS.MIN_NEW_SESSIONS,
+    staleLockMs = DREAM_DEFAULTS.STALE_LOCK_MS,
+    now = Date.now(),
+    force = false
+  } = {}
+) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  const nowMs = resolveNow(now);
+  const state = readJsonFileSafe(path.join(resolvedRoot, DREAM_STATE_FILE));
+  const lastDreamMs = Number(state?.lastDreamMs ?? 0);
+  const hasRunBefore = lastDreamMs > 0;
+  const hoursSinceLast = hasRunBefore ? Math.max(0, (nowMs - lastDreamMs) / 3_600_000) : Infinity;
+
+  const { newSessionsCount } = listTranscriptSessions(resolvedRoot, { sinceMs: lastDreamMs });
+  const lockInfo = inspectDreamLock(resolvedRoot, staleLockMs, nowMs);
+
+  const timeOk = !hasRunBefore || hoursSinceLast >= minIntervalHours;
+  const sessionOk = newSessionsCount >= minNewSessions;
+  const lockOk = !lockInfo.locked;
+
+  const reasons = [];
+  if (!lockOk) {
+    reasons.push("dream_locked");
+  }
+  if (!force) {
+    if (!timeOk) {
+      reasons.push(`interval_not_elapsed (${hoursSinceLast.toFixed(1)}h < ${minIntervalHours}h)`);
+    }
+    if (!sessionOk) {
+      reasons.push(`insufficient_sessions (${newSessionsCount} < ${minNewSessions})`);
+    }
+  }
+
+  return {
+    shouldRun: lockOk && (Boolean(force) || (timeOk && sessionOk)),
+    timeOk,
+    sessionOk,
+    lockOk,
+    reasons,
+    hoursSinceLast: Number.isFinite(hoursSinceLast) ? Number(hoursSinceLast.toFixed(2)) : null,
+    newSessions: newSessionsCount,
+    minIntervalHours,
+    minNewSessions,
+    locked: lockInfo.locked,
+    staleLock: lockInfo.stale,
+    lastDreamAt: state?.lastDreamAt ?? null,
+    lastDreamMs
+  };
+}
+
+function acquireDreamLock(memoryRoot, staleLockMs, nowMs) {
+  ensureMemoryLayout(memoryRoot);
+  const lockPath = path.join(memoryRoot, DREAM_LOCK_FILE);
+  const lockToken = crypto.randomUUID();
+
+  const tryCreate = () => {
+    const fd = fs.openSync(lockPath, "wx");
+    try {
+      const payload = JSON.stringify({
+        pid: process.pid,
+        token: lockToken,
+        startedAt: new Date(nowMs).toISOString(),
+        startedMs: nowMs
+      });
+      fs.writeFileSync(fd, payload, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+
+  try {
+    tryCreate();
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+    const lockInfo = inspectDreamLock(memoryRoot, staleLockMs, nowMs);
+    if (!lockInfo.stale) {
+      return { acquired: false, lockPath };
+    }
+    const staleClaimPath = path.join(
+      memoryRoot,
+      `.dream.lock.stale-${process.pid}-${crypto.randomUUID()}`
+    );
+    try {
+      // 使用 renameSync 原子夺取过期锁的所有权，消除双进程同时 unlink + wx 创建的 TOCTOU 竞态
+      fs.renameSync(lockPath, staleClaimPath);
+      const claimed = readJsonFileSafe(staleClaimPath);
+      const claimedStarted = Number(claimed?.startedMs ?? 0);
+      const claimedPid = Number(claimed?.pid ?? 0);
+      const claimedStillStale =
+        !claimed ||
+        !claimedStarted ||
+        Math.max(0, nowMs - claimedStarted) >= staleLockMs ||
+        (claimedPid > 0 && !isPidAlive(claimedPid));
+
+      if (!claimedStillStale) {
+        // 极端竞态下另一进程刚接管并写入新锁，尝试原位归还并主动退避
+        try {
+          if (!fs.existsSync(lockPath)) {
+            fs.renameSync(staleClaimPath, lockPath);
+          }
+        } catch {
+          // 归还失败不影响安全退让
+        }
+        return { acquired: false, lockPath };
+      }
+
+      try {
+        fs.unlinkSync(staleClaimPath);
+      } catch {
+        // 清理失败交由 tryCreate 兜底判定
+      }
+      tryCreate();
+    } catch {
+      return { acquired: false, lockPath };
+    } finally {
+      if (fs.existsSync(staleClaimPath)) {
+        try {
+          fs.unlinkSync(staleClaimPath);
+        } catch {
+          // 忽略残留过期锁清理错误
+        }
+      }
+    }
+  }
+
+  return {
+    acquired: true,
+    lockPath,
+    token: lockToken,
+    release() {
+      try {
+        // 仅当锁文件内容中的 token 与当前持有者一致时才删除，防止慢退出进程误删新持锁者的锁
+        const current = readJsonFileSafe(lockPath);
+        if (current && current.token === lockToken) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // 忽略锁清理异常
+      }
+    }
+  };
+}
+
+function extractPinnedBlock(existingRaw) {
+  const match = String(existingRaw ?? "").match(
+    /<!--\s*equaxis:pinned:start\s*-->[\s\S]*?<!--\s*equaxis:pinned:end\s*-->/
+  );
+  return match ? match[0].trim() : "";
+}
+
+function lineBytesWithBreak(line, hasPrev) {
+  return Buffer.byteLength(line, "utf8") + (hasPrev ? 1 : 0);
+}
+
+/**
+ * 按 Anthropic「Index over Archive」模式重建 MEMORY.md，并保证严格不超过 200 行与 25 KB，
+ * 同时优先完整保留 `<!-- equaxis:pinned:start --> ... <!-- equaxis:pinned:end -->` 置顶块（永不拦腰切断）。
+ */
+export function buildMemoryIndexContent({
+  existingIndexRaw = "",
+  files = [],
+  maxLines = MEMORY_LIMITS.MAX_INDEX_LINES,
+  maxBytes = MEMORY_LIMITS.MAX_INDEX_BYTES
+} = {}) {
+  const sections = [
+    { title: "User", match: (f) => f.area !== "wiki" && f.type === "user" },
+    { title: "Feedback", match: (f) => f.area !== "wiki" && f.type === "feedback" },
+    { title: "Project", match: (f) => f.area !== "wiki" && f.type === "project" },
+    { title: "Reference", match: (f) => f.area !== "wiki" && f.type === "reference" },
+    { title: "Wiki", match: (f) => f.area === "wiki" }
+  ];
+
+  const headerLines = ["# Equaxis Memory Index", ""];
+  const pinned = extractPinnedBlock(existingIndexRaw);
+  const pinnedLines = pinned ? pinned.split(/\r?\n/) : [];
+
+  const dynamicLines = [];
+  for (const section of sections) {
+    const matched = files.filter(section.match);
+    if (!matched.length) continue;
+    dynamicLines.push(`## ${section.title}`);
+    for (const file of matched) {
+      const desc = file.description ? ` — ${file.description.replace(/\r?\n/g, " ")}` : "";
+      dynamicLines.push(`- [${file.name}](${file.relPath})${desc}`);
+    }
+    dynamicLines.push("");
+  }
+
+  if (dynamicLines.length === 0) {
+    dynamicLines.push("No durable memory notes recorded yet.");
+  }
+
+  const trimmed = [];
+  let usedBytes = 0;
+
+  const pushChecked = (line) => {
+    const cost = lineBytesWithBreak(line, trimmed.length > 0);
+    if (trimmed.length >= maxLines || usedBytes + cost > maxBytes) {
+      return false;
+    }
+    trimmed.push(line);
+    usedBytes += cost;
+    return true;
+  };
+
+  for (const line of headerLines) {
+    pushChecked(line);
+  }
+
+  if (pinnedLines.length > 0) {
+    const pinnedBytes = pinnedLines.reduce(
+      (sum, line, idx) => sum + lineBytesWithBreak(line, trimmed.length > 0 || idx > 0),
+      0
+    );
+    if (trimmed.length + pinnedLines.length <= maxLines && usedBytes + pinnedBytes <= maxBytes) {
+      for (const line of pinnedLines) {
+        pushChecked(line);
+      }
+      if (trimmed.length + 1 < maxLines && usedBytes + lineBytesWithBreak("", true) < maxBytes) {
+        pushChecked("");
+      }
+    } else {
+      // 置顶块本身超过总预算时，仍保证 start/end 成对闭合，仅裁减中间正文行
+      const startMarker = pinnedLines[0];
+      const endMarker = pinnedLines[pinnedLines.length - 1];
+      const endCost = lineBytesWithBreak(endMarker, true);
+      pushChecked(startMarker);
+      for (const bodyLine of pinnedLines.slice(1, -1)) {
+        const cost = lineBytesWithBreak(bodyLine, trimmed.length > 0);
+        if (trimmed.length + 1 >= maxLines || usedBytes + cost + endCost > maxBytes) {
+          break;
+        }
+        trimmed.push(bodyLine);
+        usedBytes += cost;
+      }
+      if (trimmed.length < maxLines && usedBytes + endCost <= maxBytes) {
+        trimmed.push(endMarker);
+        usedBytes += endCost;
+      }
+    }
+  }
+
+  let truncated = false;
+  const reserveFooter = "- ... (index capped; search notes/ or wiki/ for additional entries)";
+  const reserveBytes = lineBytesWithBreak(reserveFooter, true);
+
+  for (const line of dynamicLines) {
+    const lineBytes = lineBytesWithBreak(line, trimmed.length > 0);
+    if (trimmed.length + 1 >= maxLines || usedBytes + lineBytes + reserveBytes > maxBytes) {
+      truncated = true;
+      break;
+    }
+    trimmed.push(line);
+    usedBytes += lineBytes;
+  }
+
+  if (truncated) {
+    if (trimmed.length >= maxLines || usedBytes + lineBytesWithBreak(reserveFooter, trimmed.length > 0) > maxBytes) {
+      while (trimmed.length > 0) {
+        const last = trimmed[trimmed.length - 1];
+        if (pinnedLines.length && /<!--\s*equaxis:pinned:end\s*-->/.test(last)) break;
+        const removed = trimmed.pop();
+        usedBytes -= lineBytesWithBreak(removed, trimmed.length > 0);
+        if (trimmed.length < maxLines && usedBytes + lineBytesWithBreak(reserveFooter, trimmed.length > 0) <= maxBytes) {
+          break;
+        }
+      }
+    }
+    if (trimmed.length < maxLines && usedBytes + lineBytesWithBreak(reserveFooter, trimmed.length > 0) <= maxBytes) {
+      trimmed.push(reserveFooter);
+    }
+  }
+
+  return `${trimmed.join("\n").replace(/\n+$/, "")}\n`;
+}
+
+function deterministicConsolidation(memoryRoot, files, { nowMs }) {
+  const dedupedPaths = [];
+  const relativeDateWarnings = [];
+
+  // 1. 去重：规范化标题与正文哈希完全一致的旧笔记保留最新一份
+  const groups = new Map();
+  for (const file of files) {
+    const normName = file.name.trim().toLowerCase();
+    const normBody = String(file.body ?? "").trim().replace(/\s+/g, " ");
+    const bodyHash = crypto.createHash("sha256").update(normBody).digest("hex").slice(0, 16);
+    const key = `${file.area}:${file.type}:${normName}:${bodyHash}`;
+    const list = groups.get(key) ?? [];
+    list.push(file);
+    groups.set(key, list);
+  }
+
+  for (const group of groups.values()) {
+    if (group.length <= 1) continue;
+    group.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
+    for (const staleDup of group.slice(1)) {
+      const delRes = executeMemoryCommand(
+        memoryRoot,
+        { command: "delete", path: staleDup.relPath },
+        { now: () => nowMs }
+      );
+      if (delRes.ok) dedupedPaths.push(staleDup.relPath);
+    }
+  }
+
+  // 2. 检测陈旧笔记中的未锚定相对时间表述
+  for (const file of files) {
+    if (dedupedPaths.includes(file.relPath)) continue;
+    if (!file.age?.stale) continue;
+    const text = `${file.description} ${file.body}`;
+    if (RELATIVE_DATE_HINT_RE.test(text) && !ABSOLUTE_DATE_RE.test(text)) {
+      relativeDateWarnings.push({
+        path: file.relPath,
+        age: file.age.label,
+        reason: "Contains relative date reference without YYYY-MM-DD calendar anchor"
+      });
+    }
+  }
+
+  return { dedupedPaths, relativeDateWarnings };
+}
+
+/**
+ * 执行 4 阶段离线 Dreaming（Orient → Gather → Consolidate → Prune & Index）。
+ */
+export async function runDreamCycle(
+  memoryRoot,
+  {
+    force = false,
+    minIntervalHours = DREAM_DEFAULTS.MIN_INTERVAL_HOURS,
+    minNewSessions = DREAM_DEFAULTS.MIN_NEW_SESSIONS,
+    staleLockMs = DREAM_DEFAULTS.STALE_LOCK_MS,
+    consolidateModel = null,
+    now = () => Date.now()
+  } = {}
+) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  const nowMs = resolveNow(now);
+  const gates = checkDreamGates(resolvedRoot, {
+    minIntervalHours,
+    minNewSessions,
+    staleLockMs,
+    now: nowMs,
+    force
+  });
+
+  if (!force && !gates.shouldRun) {
+    return {
+      ok: true,
+      ran: false,
+      skippedReason: gates.reasons[0] ?? "gates_not_met",
+      gates
+    };
+  }
+
+  if (!gates.lockOk) {
+    return {
+      ok: true,
+      ran: false,
+      skippedReason: "dream_locked",
+      gates
+    };
+  }
+
+  const lock = acquireDreamLock(resolvedRoot, staleLockMs, nowMs);
+  if (!lock.acquired) {
+    return {
+      ok: true,
+      ran: false,
+      skippedReason: "dream_locked",
+      gates: { ...gates, lockOk: false, locked: true }
+    };
+  }
+
+  try {
+    // Phase 1: Orient（了解现有索引、文件与断链概况）
+    const existingIndex = readMemoryIndex(resolvedRoot);
+    const initialFiles = scanMemoryFiles(resolvedRoot, {
+      maxFiles: Infinity,
+      includeWiki: true,
+      now: nowMs
+    });
+    const initialGraph = buildWikiGraph(resolvedRoot, { limit: 500, maxFiles: Infinity, now: nowMs });
+    const orient = {
+      indexExists: existingIndex.exists,
+      indexLines: existingIndex.rawLines,
+      indexBytes: existingIndex.rawBytes,
+      indexTruncated: existingIndex.truncated,
+      existingFiles: initialFiles.length,
+      brokenLinks: initialGraph.brokenLinks.length
+    };
+
+    // Phase 2: Gather（读取自上次 Dream 以来新增会话样本）
+    const transcripts = readRecentTranscripts(resolvedRoot, {
+      maxSessions: 12,
+      maxCharsPerSession: 4000,
+      sinceMs: gates.lastDreamMs
+    });
+    const gather = {
+      sessionsSampled: transcripts.length,
+      turnsSampled: transcripts.reduce((sum, item) => sum + item.turnCount, 0)
+    };
+
+    // Phase 3: Consolidate（可选轻量模型整合 + 确定性去重与时间锚点检测）
+    let modelApplied = false;
+    let modelActions = 0;
+    if (typeof consolidateModel === "function") {
+      const boundExecute = (cmd) => executeMemoryCommand(resolvedRoot, cmd, { now: () => nowMs });
+      const modelResult = await consolidateModel({
+        orient,
+        files: initialFiles.map((f) => ({
+          path: f.relPath,
+          name: f.name,
+          type: f.type,
+          area: f.area,
+          description: f.description,
+          age: f.age
+        })),
+        transcripts,
+        executeCommand: boundExecute
+      });
+      modelApplied = modelResult !== null && modelResult !== false;
+      if (typeof modelResult?.actions === "number") {
+        modelActions = modelResult.actions;
+      }
+    }
+
+    // 仅在模型实际介入修改文件后才重新扫盘，其余阶段直接复用已有内存快照
+    const postModelFiles = modelApplied
+      ? scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs })
+      : initialFiles;
+    const detResult = deterministicConsolidation(resolvedRoot, postModelFiles, { nowMs });
+    const consolidate = {
+      modelApplied,
+      modelActions,
+      dedupedCount: detResult.dedupedPaths.length,
+      dedupedPaths: detResult.dedupedPaths,
+      relativeDateWarnings: detResult.relativeDateWarnings
+    };
+
+    // Phase 4: Prune & Index（按分组重建 MEMORY.md 严格 <= 200 行 / 25 KB，并提交状态）
+    const dedupedSet = new Set(detResult.dedupedPaths);
+    const finalFiles = dedupedSet.size > 0
+      ? postModelFiles.filter((file) => !dedupedSet.has(file.relPath))
+      : postModelFiles;
+    const nextIndexContent = buildMemoryIndexContent({
+      existingIndexRaw: existingIndex.content,
+      files: finalFiles
+    });
+    atomicWriteFile(path.join(resolvedRoot, "MEMORY.md"), nextIndexContent);
+    const rebuiltIndex = readMemoryIndex(resolvedRoot);
+    const finalGraph = (modelApplied || dedupedSet.size > 0)
+      ? buildWikiGraph(resolvedRoot, { limit: 500, maxFiles: Infinity, now: nowMs })
+      : initialGraph;
+
+    const stats = {
+      totalMemories: finalFiles.length,
+      notesCount: finalFiles.filter((f) => f.area !== "wiki").length,
+      wikiCount: finalFiles.filter((f) => f.area === "wiki").length,
+      brokenLinks: finalGraph.brokenLinks.length,
+      indexLines: rebuiltIndex.rawLines,
+      indexBytes: rebuiltIndex.rawBytes
+    };
+
+    const prevState = readJsonFileSafe(path.join(resolvedRoot, DREAM_STATE_FILE));
+    const nextState = {
+      lastDreamAt: new Date(nowMs).toISOString(),
+      lastDreamMs: nowMs,
+      cycles: Number(prevState?.cycles ?? 0) + 1,
+      lastStats: stats
+    };
+    atomicWriteFile(
+      path.join(resolvedRoot, DREAM_STATE_FILE),
+      `${JSON.stringify(nextState, null, 2)}\n`
+    );
+
+    return {
+      ok: true,
+      ran: true,
+      phases: {
+        orient,
+        gather,
+        consolidate,
+        pruneIndex: {
+          indexLines: rebuiltIndex.rawLines,
+          indexBytes: rebuiltIndex.rawBytes,
+          truncated: rebuiltIndex.truncated
+        }
+      },
+      stats
+    };
+  } finally {
+    lock.release();
+  }
+}

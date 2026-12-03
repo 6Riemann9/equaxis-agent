@@ -3,10 +3,8 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { matchesKey } from "@earendil-works/pi-tui";
-import { CONFIG_SECTIONS, getAtPath, sectionMetadataById } from "../../src/config-sections.mjs";
-import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
-import { makeUiKit } from "../../src/ui-kit.mjs";
+import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 interface SettingsLayer {
   global?: Record<string, unknown>;
@@ -25,12 +23,34 @@ interface SettingsKeyMeta {
   description?: string;
 }
 
-function commandCwd(ctx: { cwd?: unknown }): string {
-  return typeof ctx.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : process.cwd();
+interface SettingsSectionMeta {
+  id: string;
+  label: string;
+  description: string;
+  icon: string;
+  file: string;
+  keys: SettingsKeyMeta[];
+}
+
+interface SettingsPanelDeps {
+  CONFIG_SECTIONS: SettingsSectionMeta[];
+  getAtPath: (obj: Record<string, unknown>, dotPath: string) => unknown;
+  sectionMetadataById: (id: string) => SettingsSectionMeta | null;
+  loadEquaxisConfigLayers: (cwd: string) => unknown;
+  makeUiKit: (opts: { theme: ExtensionContext["ui"]["theme"] }) => {
+    paint: (role: string, text: string) => string;
+    bold: (text: string) => string;
+    kv: (label: string, val: string) => string;
+  };
+  matchesKey: typeof import("@earendil-works/pi-tui").matchesKey;
+}
+
+function commandCwd(ctx: { cwd?: unknown } | undefined, fallbackCwd: string): string {
+  return typeof ctx?.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : fallbackCwd;
 }
 
 /** Which layer provides the effective value for a key: project > global > default. */
-function sourceOf(layers: SettingsLayer, key: string): string {
+function sourceOf(layers: SettingsLayer, key: string, getAtPath: SettingsPanelDeps["getAtPath"]): string {
   if (getAtPath(layers.project ?? {}, key) !== undefined) return "project";
   if (getAtPath(layers.global ?? {}, key) !== undefined) return "global";
   return "default";
@@ -48,7 +68,7 @@ const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 
 /**
  * Persist a key to the project layer through config-edit.mjs, which reuses
- * the same merge + validate + write path as the CLI and pi-web API.
+ * the same merge + validate + write path as the CLI.
  * Returns an error string on failure, or null on success.
  */
 function persistKey(cwd: string, key: string, value: unknown | null): string | null {
@@ -66,12 +86,57 @@ function persistKey(cwd: string, key: string, value: unknown | null): string | n
 }
 
 export default function settingsPanelExtension(pi: ExtensionAPI) {
+  const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "settings-panel", pi });
+
+  // 延迟加载 config-sections、equaxis-config、ui-kit 与 pi-tui，避免启动冷加载重依赖
+  const settingsService = createLazyService({
+    name: "settings-panel",
+    owner: pi,
+    load: async (): Promise<SettingsPanelDeps> => {
+      const [sections, config, uiKit, tui] = await Promise.all([
+        import("../../src/config-sections.mjs"),
+        import("../../src/equaxis-config.mjs"),
+        import("../../src/ui-kit.mjs"),
+        import("@earendil-works/pi-tui")
+      ]);
+      return {
+        CONFIG_SECTIONS: sections.CONFIG_SECTIONS as SettingsSectionMeta[],
+        getAtPath: sections.getAtPath as SettingsPanelDeps["getAtPath"],
+        sectionMetadataById: sections.sectionMetadataById as SettingsPanelDeps["sectionMetadataById"],
+        loadEquaxisConfigLayers: config.loadEquaxisConfigLayers as SettingsPanelDeps["loadEquaxisConfigLayers"],
+        makeUiKit: uiKit.makeUiKit as unknown as SettingsPanelDeps["makeUiKit"],
+        matchesKey: tui.matchesKey
+      };
+    }
+  });
+
+  function resolveCwd(ctx?: { cwd?: unknown }): string {
+    const cwd = commandCwd(ctx, services.cwd);
+    if (path.resolve(cwd) !== services.cwd) {
+      services.configure(cwd);
+    }
+    return cwd;
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    resolveCwd(ctx);
+  });
+
+  pi.on("session_shutdown", async () => {
+    await settingsService.dispose();
+  });
+
   // Register /settings command
   pi.registerCommand("settings", {
     description: "Open the Equaxis settings panel. Use --section <id> to jump to a specific section, or --search <query> to filter settings.",
     getArgumentCompletions: (prefix) => {
-      const sections = CONFIG_SECTIONS.map((s) => ({ value: s.id, label: s.label }));
       if (prefix.startsWith("--section ")) {
+        const loaded = settingsService.instance as SettingsPanelDeps | undefined;
+        if (!loaded) {
+          void settingsService.tryEnsure();
+          return [];
+        }
+        const sections = loaded.CONFIG_SECTIONS.map((s) => ({ value: s.id, label: s.label }));
         const query = prefix.slice(10).toLowerCase();
         return sections.filter((s) => s.value.startsWith(query));
       }
@@ -88,11 +153,12 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
       const sectionArg = args.indexOf("--section") >= 0 ? args[args.indexOf("--section") + 1] : undefined;
       const searchArg = args.indexOf("--search") >= 0 ? args[args.indexOf("--search") + 1] : undefined;
       const wantJson = args.includes("--json");
-      const cwd = commandCwd(ctx);
-      const layers = loadEquaxisConfigLayers(cwd) as unknown as SettingsLayer;
+      const cwd = resolveCwd(ctx);
+      const deps = (await settingsService.ensure()) as SettingsPanelDeps;
+      const layers = deps.loadEquaxisConfigLayers(cwd) as SettingsLayer;
 
       if (wantJson) {
-        const sections = CONFIG_SECTIONS.map((section) => ({
+        const sections = deps.CONFIG_SECTIONS.map((section) => ({
           id: section.id,
           label: section.label,
           description: section.description,
@@ -106,8 +172,8 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
               label: meta.label,
               type: meta.type,
               description: meta.description,
-              value: getAtPath(layers.effective, keyPath(section, meta)),
-              default: getAtPath(layers.defaults, keyPath(section, meta))
+              value: deps.getAtPath(layers.effective, keyPath(section, meta)),
+              default: deps.getAtPath(layers.defaults, keyPath(section, meta))
             };
           })
         }));
@@ -115,14 +181,14 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
         return;
       }
 
-      if (ctx.mode === "tui") {
+      if ((ctx as { mode?: string }).mode === "tui") {
         await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
-          return new SettingsViewer(layers, theme, done, () => tui.requestRender(), ctx.ui, sectionArg, searchArg);
+          return new SettingsViewer(layers, theme, done, () => tui.requestRender(), ctx.ui, deps, cwd, sectionArg, searchArg);
         });
         return;
       }
 
-      ctx.ui.notify(formatSettingsText(layers, sectionArg, searchArg), "info");
+      ctx.ui.notify(formatSettingsText(deps, layers, sectionArg, searchArg), "info");
     }
   });
 
@@ -135,31 +201,32 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
       action: Type.Optional(Type.String({ description: "Action: view, list-sections" })),
       section: Type.Optional(Type.String({ description: "Section ID to view" }))
     }),
-    async execute(_toolCallId, params) {
-      const cwd = commandCwd({});
-      const layers = loadEquaxisConfigLayers(cwd) as unknown as SettingsLayer;
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const cwd = resolveCwd(ctx);
+      const deps = (await settingsService.ensure()) as SettingsPanelDeps;
+      const layers = deps.loadEquaxisConfigLayers(cwd) as SettingsLayer;
       const details: Record<string, unknown> = { action: params.action ?? "list" };
       let text: string;
 
       if (params.action === "view") {
-        const section = params.section ? sectionMetadataById(params.section) : null;
+        const section = params.section ? deps.sectionMetadataById(params.section) : null;
         if (!section) {
-          text = `Unknown section "${params.section ?? ""}". Available: ${CONFIG_SECTIONS.map((s) => s.id).join(", ")}`;
+          text = `Unknown section "${params.section ?? ""}". Available: ${deps.CONFIG_SECTIONS.map((s) => s.id).join(", ")}`;
           details.error = "unknown section";
         } else {
           const keys = section.keys.map((key) => {
             const meta = key as SettingsKeyMeta;
-            const path = keyPath(section, meta);
+            const pathKey = keyPath(section, meta);
             return {
               key: meta.key,
-              path,
+              path: pathKey,
               file: meta.file ?? section.file,
               label: meta.label,
               type: meta.type,
               description: meta.description,
-              value: getAtPath(layers.effective, path),
-              default: getAtPath(layers.defaults, path),
-              source: sourceOf(layers, path)
+              value: deps.getAtPath(layers.effective, pathKey),
+              default: deps.getAtPath(layers.defaults, pathKey),
+              source: sourceOf(layers, pathKey, deps.getAtPath)
             };
           });
           details.section = section.id;
@@ -167,7 +234,7 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
           text = JSON.stringify(keys, null, 2);
         }
       } else {
-        const sections = CONFIG_SECTIONS.map((s) => ({
+        const sections = deps.CONFIG_SECTIONS.map((s) => ({
           id: s.id,
           label: s.label,
           description: s.description,
@@ -178,6 +245,11 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
         text = JSON.stringify(sections, null, 2);
       }
 
+      services.trace.record(ctx ?? ({} as ExtensionContext), "settings_panel_queried", {
+        action: params.action ?? "list",
+        section: params.section ?? null
+      });
+
       return {
         content: [{ type: "text" as const, text }],
         details
@@ -185,10 +257,10 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
     }
   });
 
-  function formatSettingsText(layers: SettingsLayer, sectionId?: string, search?: string): string {
+  function formatSettingsText(deps: SettingsPanelDeps, layers: SettingsLayer, sectionId?: string, search?: string): string {
     const sections = sectionId
-      ? CONFIG_SECTIONS.filter((s) => s.id === sectionId)
-      : CONFIG_SECTIONS;
+      ? deps.CONFIG_SECTIONS.filter((s) => s.id === sectionId)
+      : deps.CONFIG_SECTIONS;
 
     if (search) {
       const query = search.toLowerCase();
@@ -199,7 +271,7 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
             (key.description ?? "").toLowerCase().includes(query) ||
             key.key.toLowerCase().includes(query)
           )
-          .map((key) => `[${section.label}] ${key.label ?? key.key}: ${JSON.stringify(getAtPath(layers.effective, keyPath(section, key as SettingsKeyMeta)))}`)
+          .map((key) => `[${section.label}] ${key.label ?? key.key}: ${JSON.stringify(deps.getAtPath(layers.effective, keyPath(section, key as SettingsKeyMeta)))}`)
       );
       return hits.length ? hits.join("\n") : `No settings matching "${search}"`;
     }
@@ -209,8 +281,8 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
         const keys = section.keys
           .map((key) => {
             const meta = key as SettingsKeyMeta;
-            const path = keyPath(section, meta);
-            return `  ${meta.label ?? meta.key}: ${JSON.stringify(getAtPath(layers.effective, path))} (${sourceOf(layers, path)})`;
+            const pathKey = keyPath(section, meta);
+            return `  ${meta.label ?? meta.key}: ${JSON.stringify(deps.getAtPath(layers.effective, pathKey))} (${sourceOf(layers, pathKey, deps.getAtPath)})`;
           })
           .join("\n");
         return `${section.icon} ${section.label}\n${keys}`;
@@ -233,7 +305,7 @@ class SettingsViewer {
   private cachedHeight = -1;
   private cachedLines: string[] = [];
   private selectedSection = 0;
-  private readonly sections = CONFIG_SECTIONS;
+  private readonly sections: SettingsSectionMeta[];
 
   constructor(
     private readonly layers: SettingsLayer,
@@ -241,16 +313,19 @@ class SettingsViewer {
     private readonly done: () => void,
     private readonly requestRender: () => void,
     private readonly ui: ExtensionContext["ui"],
+    private readonly deps: SettingsPanelDeps,
+    private readonly cwd: string,
     initialSection?: string,
     private readonly search?: string
   ) {
+    this.sections = deps.CONFIG_SECTIONS;
     if (initialSection) {
       const idx = this.sections.findIndex((s) => s.id === initialSection);
       if (idx >= 0) this.selectedSection = idx;
     }
   }
 
-  private visibleKeys(section: (typeof CONFIG_SECTIONS)[number]): SettingsKeyMeta[] {
+  private visibleKeys(section: SettingsSectionMeta): SettingsKeyMeta[] {
     const all = section.keys.map((key) => key as SettingsKeyMeta);
     if (!this.search) return all;
     const query = this.search.toLowerCase();
@@ -262,6 +337,7 @@ class SettingsViewer {
   }
 
   handleInput(data: string): void {
+    const { matchesKey } = this.deps;
     if (matchesKey(data, "escape") || data === "q" || data === "Q") {
       this.done();
       return;
@@ -304,7 +380,7 @@ class SettingsViewer {
     const keys = this.visibleKeys(section);
     const meta = keys[this.selectedIndex];
     if (!meta) return;
-    const path = keyPath(section, meta);
+    const pathKey = keyPath(section, meta);
     const file = meta.file ?? section.file;
 
     if (file === "settings") {
@@ -312,30 +388,30 @@ class SettingsViewer {
       return;
     }
 
-    const current = getAtPath(this.layers.effective, path);
+    const current = this.deps.getAtPath(this.layers.effective, pathKey);
 
     if (meta.type === "boolean") {
       const next = !Boolean(current);
-      this.save(path, next, meta.label ?? meta.key);
+      this.save(pathKey, next, meta.label ?? meta.key);
       return;
     }
 
     if (meta.type === "enum" && meta.options && meta.options.length > 0) {
       const idx = meta.options.indexOf(String(current));
       const next = meta.options[(idx + 1) % meta.options.length];
-      this.save(path, next, meta.label ?? meta.key);
+      this.save(pathKey, next, meta.label ?? meta.key);
       return;
     }
 
     // Text, number, array, or object: use the built-in editor.
     this.editing = true;
     const prefill = current === undefined ? "" : JSON.stringify(current);
-    const result = await this.ui.editor(`Edit ${meta.label ?? meta.key} (${path})`, prefill);
+    const result = await this.ui.editor(`Edit ${meta.label ?? meta.key} (${pathKey})`, prefill);
     this.editing = false;
     if (result !== undefined) {
       const trimmed = result.trim();
       if (trimmed === "") {
-        this.save(path, null, meta.label ?? meta.key);
+        this.save(pathKey, null, meta.label ?? meta.key);
       } else {
         let parsed: unknown = trimmed;
         try {
@@ -343,15 +419,14 @@ class SettingsViewer {
         } catch {
           // keep as plain string
         }
-        this.save(path, parsed, meta.label ?? meta.key);
+        this.save(pathKey, parsed, meta.label ?? meta.key);
       }
     }
     this.requestRender();
   }
 
-  private save(path: string, value: unknown | null, label: string): void {
-    const cwd = commandCwd({});
-    const error = persistKey(cwd, path, value);
+  private save(pathKey: string, value: unknown | null, label: string): void {
+    const error = persistKey(this.cwd, pathKey, value);
     if (error) {
       this.ui.notify(`Failed to save ${label}: ${error}`, "error");
     } else {
@@ -361,7 +436,7 @@ class SettingsViewer {
   }
 
   render(width: number): string[] {
-    const kit = makeUiKit({ theme: this.theme });
+    const kit = this.deps.makeUiKit({ theme: this.theme });
     const section = this.sections[this.selectedSection];
     const keys = this.visibleKeys(section);
     const lines = this.renderSection(section, keys, kit);
@@ -395,9 +470,9 @@ class SettingsViewer {
   }
 
   private renderSection(
-    section: (typeof CONFIG_SECTIONS)[number],
+    section: SettingsSectionMeta,
     keys: SettingsKeyMeta[],
-    kit: ReturnType<typeof makeUiKit>
+    kit: ReturnType<SettingsPanelDeps["makeUiKit"]>
   ): string[] {
     const lines: string[] = [];
     lines.push(kit.paint("accent", kit.bold(`${section.icon} ${section.label}`)));
@@ -410,11 +485,11 @@ class SettingsViewer {
     }
 
     keys.forEach((meta, index) => {
-      const path = keyPath(section, meta);
+      const pathKey = keyPath(section, meta);
       const file = meta.file ?? section.file;
-      const value = getAtPath(this.layers.effective, path);
-      const defaultValue = getAtPath(this.layers.defaults, path);
-      const source = sourceOf(this.layers, path);
+      const value = this.deps.getAtPath(this.layers.effective, pathKey);
+      const defaultValue = this.deps.getAtPath(this.layers.defaults, pathKey);
+      const source = sourceOf(this.layers, pathKey, this.deps.getAtPath);
       const valueStr = value !== undefined ? JSON.stringify(value) : "(default)";
       const marker = index === this.selectedIndex ? "› " : "  ";
       const readOnly = file === "settings" ? " [settings.json]" : "";
@@ -424,7 +499,7 @@ class SettingsViewer {
       if (value !== undefined && value !== defaultValue) {
         lines.push(kit.paint("dim", `    default: ${JSON.stringify(defaultValue)}`));
       }
-      lines.push(kit.paint("dim", `    Source: ${source} • ${path}`));
+      lines.push(kit.paint("dim", `    Source: ${source} • ${pathKey}`));
       lines.push("");
     });
     return lines;

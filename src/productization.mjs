@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { runDoctor, runStartupPreflight, formatDoctorReport } from "./doctor.mjs";
+import { runDoctor, runStartupPreflight, formatDoctorReport } from "./runtime-doctor.mjs";
 
 function step(name, status, detail = "") {
   return { name, status, detail };
@@ -59,9 +59,9 @@ const PACK_REQUIRED_FILES = [
   ".pi/extensions/contracts.json",
   ".pi/settings.json",
   "scripts/equaxis.mjs",
-  "pi-web/bin/pi-web.js"
+  "desktop/package.json"
 ];
-const PACK_FORBIDDEN_PREFIXES = ["harbor_eval/jobs/", "harbor_eval/reports/"];
+const PACK_FORBIDDEN_PREFIXES = [".pi/runtime/", ".pi/sessions/"];
 
 /**
  * Assert that an npm pack file list ships the runtime files Equaxis needs at
@@ -103,8 +103,7 @@ function writeReleaseManifest(projectRoot, pkg, options = {}) {
     gates: {
       verify: "verify:full",
       protocols: "test:protocols",
-      memory: "test:memory",
-      evaluation: "test:eval"
+      arch: "check"
     },
     gateResults: options.gateResults ?? {},
     runtime: {
@@ -169,12 +168,9 @@ export function runProductizationCommand(command, options = {}) {
   if (command === "install") {
     if (dryRun) {
       steps.push(step("npm install", true, "skipped by --dry-run"));
-      steps.push(step("memory setup", true, "skipped by --dry-run"));
     } else {
       const install = runCommand(npm.command, npmArgs(npm, ["install"]), execOptions);
       steps.push(step("npm install", install.status === 0, commandDetail(install)));
-      const memory = runCommand(npm.command, npmArgs(npm, ["run", "setup:memory"]), execOptions);
-      steps.push(step("memory setup", memory.status === 0, commandDetail(memory)));
     }
     const doctor = runDoctor({ projectRoot, cwd, env, spawnSyncImpl, nodeVersion: options.nodeVersion });
     steps.push(step("doctor", doctor.ok, doctor.ok ? "READY" : "NOT READY"));
@@ -211,7 +207,7 @@ export function runProductizationCommand(command, options = {}) {
     } else {
       const packCheck = assertPackFiles(packFiles);
       const packDetail = packCheck.ok
-        ? packFiles.length + " files; required .pi runtime files present; no harbor jobs/reports"
+        ? packFiles.length + " files; required .pi runtime files present; no runtime artifacts leaked"
         : packCheck.issues.join("; ");
       steps.push(step("package contents", packCheck.ok, packDetail));
     }

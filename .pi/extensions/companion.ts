@@ -1,16 +1,35 @@
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import fs from "node:fs";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { CompanionStore } from "../../src/companion-store.mjs";
-import { parsePiUsage } from "../../src/companion-runtime.mjs";
 import { parseDurationMs } from "../../src/duration.mjs";
+import { probeSandboxEnvironments } from "#sandbox/probe";
 import { applyTemplate, buildTemplate, formatTemplateReport, parseTemplate } from "../../src/companion-templates.mjs";
-import { listBackends } from "../../src/companion-backends.mjs";
 import { listPendingApprovals, writeApprovalDecision } from "../../src/approval-queue.mjs";
 import { artifactDiff, buildTaskPatch, readManifest, revertTask } from "../../src/companion-artifacts.mjs";
 import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
+import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+
+const BACKEND_TIERS = [
+  { id: "directory", tier: "host" },
+  { id: "bwrap", tier: "os-sandbox" },
+  { id: "container", tier: "container" },
+  { id: "ssh", tier: "ssh" }
+] as const;
+
+async function listBackends() {
+  const probe = await probeSandboxEnvironments();
+  return BACKEND_TIERS.map(({ id, tier }) => {
+    const info = probe.byTier?.[tier];
+    return {
+      id,
+      available: Boolean(info?.available),
+      isolation: info?.kernelIsolated ? "kernel" : (id === "directory" ? "none" : "process"),
+      detail: String(info?.detail ?? "unavailable")
+    };
+  });
+}
 
 /**
  * Companion extension — persistent AI teammates inside an Equaxis session.
@@ -21,20 +40,94 @@ import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
  * each as an isolated Pi subprocess in the teammate's own workspace.
  */
 
-const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-
 function findProjectRoot(start: string): string {
   let current = path.resolve(start);
   while (true) {
     if (fs.existsSync(path.join(current, ".pi", "equaxis.json"))) return current;
     const parent = path.dirname(current);
-    if (parent === current) return current;
+    if (parent === current) return path.resolve(start);
     current = parent;
   }
 }
 
 function openStore(cwd: string): CompanionStore {
   return CompanionStore.open(path.join(findProjectRoot(cwd), ".pi", "companion"));
+}
+
+interface TeammateRecord {
+  id: string;
+  name: string;
+  persona: string;
+  workspace: string;
+  model: string | null;
+  budgetUsd?: number | null;
+  hiredBy?: string | null;
+  stats: { completed: number; failed: number };
+}
+
+interface TaskRecord {
+  id: string;
+  teammateId: string;
+  instruction: string;
+  status: string;
+  result?: string | null;
+  error?: string | null;
+}
+
+interface RoutineRecord {
+  id: string;
+  teammate: string;
+  instruction: string;
+  everyMs: number;
+  lastRunAt?: string | null;
+}
+
+interface CredentialRecord {
+  id: string;
+  teammate: string;
+  label?: string;
+  revokedAt?: string | null;
+  expiresAt?: string | null;
+}
+
+interface ApprovalRequestRecord {
+  requestId: string;
+  toolName: string;
+  reason: string;
+  summary?: string;
+  ageMs?: number;
+}
+
+interface ArtifactHunk {
+  type: string;
+  text: string;
+}
+
+interface ArtifactEntry {
+  path: string;
+  size: number;
+}
+
+interface TopologyNode {
+  name: string;
+  hiredBy?: string | null;
+  spendUsd?: number;
+  budgetUsd?: number | null;
+  activeTasks?: number;
+  pendingTasks?: number;
+}
+
+interface TopologyEdge {
+  from: string;
+  to: string;
+  kind: string;
+  count: number;
+}
+
+interface FeedEntry {
+  at?: string;
+  kind?: string;
+  teammate?: string;
 }
 
 interface TeammateSummary {
@@ -46,6 +139,8 @@ interface TeammateSummary {
   hiredBy: string | null;
   stats: { completed: number; failed: number };
 }
+
+type ToolReturn = Promise<AgentToolResult<Record<string, unknown>>>;
 
 function summarize(teammate: {
   name: string;
@@ -101,6 +196,19 @@ function parseBudgetInput(raw: string): number | null {
 }
 
 export default function companionExtension(pi: ExtensionAPI): void {
+  const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "companion", pi });
+
+  function resolveCwd(ctx?: Pick<ExtensionContext, "cwd">): string {
+    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+      services.configure(ctx.cwd);
+    }
+    return ctx?.cwd || services.cwd;
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    resolveCwd(ctx);
+  });
+
   function notify(ctx: ExtensionContext, text: string): void {
     ctx.ui.notify(text, "info");
   }
@@ -121,8 +229,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
       model: Type.Optional(Type.String({ description: "Optional model id the worker should use" })),
       budgetUsd: Type.Optional(Type.Number({ minimum: 0, description: "Optional USD spend budget cap for this teammate" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
       const existing = store.getTeammate(params.name);
       const teammate = existing
         ? store.updateTeammate(params.name, params)
@@ -140,13 +248,13 @@ export default function companionExtension(pi: ExtensionAPI): void {
     description: "List the persistent AI teammates with their task stats.",
     promptSnippet: "List AI teammates",
     parameters: Type.Object({}),
-    async execute() {
-      const store = openStore(process.cwd());
-      const teammates = store.listTeammates();
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
+      const teammates = store.listTeammates() as TeammateRecord[];
       if (!teammates.length) {
         return { content: [{ type: "text", text: "No teammates yet. Create one with companion_create_teammate." }], details: { teammates: [] } };
       }
-      const lines = teammates.map((t) => `@${t.name}${t.model ? ` (${t.model})` : ""} — ${t.stats.completed} done, ${t.stats.failed} failed${t.persona ? ` — ${t.persona.slice(0, 100)}` : ""}`);
+      const lines = teammates.map((t: TeammateRecord) => `@${t.name}${t.model ? ` (${t.model})` : ""} — ${t.stats.completed} done, ${t.stats.failed} failed${t.persona ? ` — ${t.persona.slice(0, 100)}` : ""}`);
       return {
         content: [{ type: "text", text: lines.join("\n") }],
         details: { teammates: teammates.map(summarize) }
@@ -163,11 +271,11 @@ export default function companionExtension(pi: ExtensionAPI): void {
       teammate: Type.String({ minLength: 1, description: "Teammate name" }),
       instruction: Type.String({ minLength: 1, description: "What the teammate should do (one task)" })
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
-      let task;
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
+      let task: TaskRecord;
       try {
-        task = store.enqueue(params.teammate, params.instruction);
+        task = store.enqueue(params.teammate, params.instruction) as TaskRecord;
       } catch (error) {
         return { content: [{ type: "text", text: String((error as Error).message) }], details: { queued: false, taskId: null, teammate: params.teammate } };
       }
@@ -187,8 +295,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
       teammate: Type.String({ minLength: 1, description: "Teammate name" }),
       text: Type.String({ minLength: 1, description: "Message body" })
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
       try {
         store.sendMessage({ from: "human", to: params.teammate, text: params.text });
       } catch (error) {
@@ -209,15 +317,15 @@ export default function companionExtension(pi: ExtensionAPI): void {
     parameters: Type.Object({
       teammate: Type.Optional(Type.String({ description: "Filter by teammate name" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
       const teammate = params.teammate ? store.getTeammate(params.teammate) : null;
       if (params.teammate && !teammate) {
         return { content: [{ type: "text", text: `Teammate "${params.teammate}" not found.` }], details: { found: false, active: [], recent: [] } };
       }
-      const tasks = store.listTasks(teammate ? { teammateId: teammate.id } : {});
-      const active = tasks.filter((t) => t.status === "pending" || t.status === "running");
-      const recent = tasks.filter((t) => t.status === "done" || t.status === "failed").slice(-5);
+      const tasks = store.listTasks(teammate ? { teammateId: teammate.id } : {}) as TaskRecord[];
+      const active = tasks.filter((t: TaskRecord) => t.status === "pending" || t.status === "running");
+      const recent = tasks.filter((t: TaskRecord) => t.status === "done" || t.status === "failed").slice(-5);
       const lines: string[] = [];
       if (active.length) {
         lines.push(`Active (${active.length}):`);
@@ -233,8 +341,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
         content: [{ type: "text", text: lines.join("\n") }],
         details: {
           found: true,
-          active: active.map((t) => ({ id: t.id, status: t.status })),
-          recent: recent.map((t) => ({ id: t.id, status: t.status }))
+          active: active.map((t: TaskRecord) => ({ id: t.id, status: t.status })),
+          recent: recent.map((t: TaskRecord) => ({ id: t.id, status: t.status }))
         }
       };
     }
@@ -250,15 +358,15 @@ export default function companionExtension(pi: ExtensionAPI): void {
       taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" }),
       lines: Type.Optional(Type.Number({ description: "How many trailing lines (default 80)" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
-      const task = store.getTask(params.taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(params.taskId));
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
+      const tasks = store.listTasks({}) as TaskRecord[];
+      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
       if (!task) return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: { found: false } };
       const tail = store.readTaskLog(task.id, { lines: params.lines ?? 80 });
       if (!tail.exists) return { content: [{ type: "text", text: `No log for ${task.id.slice(0, 8)} (status: ${task.status}).` }], details: { found: false, taskId: task.id } };
       return {
-        content: [{ type: "text", text: `${task.id.slice(0, 8)} (${task.status})
-${tail.lines.join("\n")}` }],
+        content: [{ type: "text", text: `${task.id.slice(0, 8)} (${task.status})\n${tail.lines.join("\n")}` }],
         details: { found: true, taskId: task.id, truncated: tail.truncated }
       };
     }
@@ -274,28 +382,31 @@ ${tail.lines.join("\n")}` }],
       taskId: Type.String({ minLength: 1, description: "Task id or prefix" }),
       path: Type.Optional(Type.String({ description: "Show the diff for this changed file" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
-      const task = store.getTask(params.taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(params.taskId));
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const cwd = resolveCwd(ctx);
+      const root = findProjectRoot(cwd);
+      const store = openStore(cwd);
+      const tasks = store.listTasks({}) as TaskRecord[];
+      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
       if (!task) return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: { found: false } };
       const manifest = readManifest(store.rootDir, task.id);
       if (!manifest) return { content: [{ type: "text", text: `Task ${task.id.slice(0, 8)} has no artifact manifest (it may predate artifact capture).` }], details: { found: false, taskId: task.id } };
 
       if (params.path) {
-        const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
-        const workspace = teammate ? store.teammateDirectory(teammate, process.cwd()) : manifest.workspace;
+        const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
+        const workspace = teammate ? store.teammateDirectory(teammate, root) : manifest.workspace;
         const diff = artifactDiff({ rootDir: store.rootDir, taskId: task.id, workspace, relPath: params.path });
         if (!diff.ok) return { content: [{ type: "text", text: `Cannot diff ${params.path}: ${diff.error}` }], details: { found: false, taskId: task.id } };
-        const text = (diff.hunks ?? []).map((hunk) => `${hunk.type === "added" ? "+" : hunk.type === "removed" ? "-" : " "} ${hunk.text}`).join("\n");
+        const text = ((diff.hunks ?? []) as ArtifactHunk[]).map((hunk: ArtifactHunk) => `${hunk.type === "added" ? "+" : hunk.type === "removed" ? "-" : " "} ${hunk.text}`).join("\n");
         return { content: [{ type: "text", text: `${diff.mode}: ${params.path}\n${text}` }], details: { found: true, taskId: task.id, mode: diff.mode } };
       }
 
-      const line = (kind: string, entry: { path: string; size: number }) => `  ${kind.padEnd(8)} ${entry.path} (${entry.size}B)`;
+      const line = (kind: string, entry: ArtifactEntry) => `  ${kind.padEnd(8)} ${entry.path} (${entry.size}B)`;
       const body = [
         `${manifest.counts.added} added, ${manifest.counts.modified} modified, ${manifest.counts.deleted} deleted`,
-        ...manifest.added.map((entry: { path: string; size: number }) => line("added", entry)),
-        ...manifest.modified.map((entry: { path: string; size: number }) => line("modified", entry)),
-        ...manifest.deleted.map((entry: { path: string; size: number }) => line("deleted", entry))
+        ...(manifest.added as ArtifactEntry[]).map((entry: ArtifactEntry) => line("added", entry)),
+        ...(manifest.modified as ArtifactEntry[]).map((entry: ArtifactEntry) => line("modified", entry)),
+        ...(manifest.deleted as ArtifactEntry[]).map((entry: ArtifactEntry) => line("deleted", entry))
       ].join("\n");
       return { content: [{ type: "text", text: body }], details: { found: true, taskId: task.id, counts: manifest.counts } };
     }
@@ -313,8 +424,8 @@ ${tail.lines.join("\n")}` }],
       instruction: Type.Optional(Type.String({ description: "What to run each time (for add)" })),
       routineId: Type.Optional(Type.String({ description: "Routine id or prefix (for remove)" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
       const action = String(params.action ?? "list").toLowerCase();
       try {
         if (action === "add") {
@@ -323,17 +434,17 @@ ${tail.lines.join("\n")}` }],
           }
           const everyMs = parseDurationMs(String(params.every));
           if (!Number.isFinite(everyMs)) return { content: [{ type: "text", text: `Cannot parse interval "${params.every}" (use 30m, 2h, 1d).` }], details: { ok: false } };
-          const routine = store.addRoutine({ teammate: params.teammate, instruction: params.instruction, everyMs });
+          const routine = store.addRoutine({ teammate: params.teammate, instruction: params.instruction, everyMs }) as RoutineRecord;
           return { content: [{ type: "text", text: `Routine ${routine.id.slice(0, 8)} for @${routine.teammate} every ${params.every}.` }], details: { ok: true, routineId: routine.id } };
         }
         if (action === "remove") {
-          const removed = store.removeRoutine(String(params.routineId ?? ""));
+          const removed = store.removeRoutine(String(params.routineId ?? "")) as RoutineRecord;
           return { content: [{ type: "text", text: `Removed routine ${removed.id.slice(0, 8)}.` }], details: { ok: true, routineId: removed.id } };
         }
-        const routines = store.listRoutines();
+        const routines = store.listRoutines() as RoutineRecord[];
         if (!routines.length) return { content: [{ type: "text", text: "No routines." }], details: { ok: true, routines: [] } };
         const text = routines
-          .map((routine) => {
+          .map((routine: RoutineRecord) => {
             const next = routine.lastRunAt ? new Date(Date.parse(routine.lastRunAt) + routine.everyMs).toISOString() : "due now";
             return `${routine.id.slice(0, 8)} @${routine.teammate} every ${Math.round(routine.everyMs / 60000)}m next: ${next} — ${routine.instruction.slice(0, 60)}`;
           })
@@ -358,37 +469,45 @@ ${tail.lines.join("\n")}` }],
       ttl: Type.Optional(Type.String({ description: "Optional lifetime such as 30d (issue/rotate)" })),
       label: Type.Optional(Type.String({ description: "Optional label (issue)" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
       const action = String(params.action ?? "list").toLowerCase();
-      const ttlMs = params.ttl ? parseDurationMs(String(params.ttl)) : null;
-      if (params.ttl && !Number.isFinite(ttlMs)) return { content: [{ type: "text", text: `Cannot parse ttl "${params.ttl}".` }], details: credDetails({ ok: false }) };
+      const ttlMs: number | null = params.ttl ? parseDurationMs(String(params.ttl)) : null;
+      if (params.ttl && (ttlMs === null || !Number.isFinite(ttlMs))) return { content: [{ type: "text", text: `Cannot parse ttl "${params.ttl}".` }], details: credDetails({ ok: false }) };
       try {
         if (action === "issue") {
           if (!params.teammate) return { content: [{ type: "text", text: "issue requires a teammate." }], details: credDetails({ ok: false }) };
-          const { credential, mint } = store.issueTeammateCredential(params.teammate, { label: params.label ?? "", ttlMs });
+          const issueFn = store.issueTeammateCredential.bind(store) as unknown as (
+            name: string,
+            opts: { label?: string; ttlMs?: number | null }
+          ) => { credential: CredentialRecord; mint: string };
+          const { credential, mint } = issueFn(params.teammate, { label: params.label ?? "", ttlMs });
           return {
             content: [{ type: "text", text: `Credential ${credential.id.slice(0, 8)} for @${credential.teammate}.\nThis value is shown once:\n${mint}` }],
             details: credDetails({ ok: true, credentialId: credential.id, expiresAt: credential.expiresAt ?? null })
           };
         }
         if (action === "rotate") {
-          const result = store.rotateCredential(String(params.credentialId ?? ""), { ttlMs });
+          const rotateFn = store.rotateCredential.bind(store) as unknown as (
+            id: string,
+            opts: { ttlMs?: number | null }
+          ) => { previous: CredentialRecord; credential: CredentialRecord; mint: string };
+          const result = rotateFn(String(params.credentialId ?? ""), { ttlMs });
           return {
             content: [{ type: "text", text: `Rotated ${result.previous.id.slice(0, 8)} → ${result.credential.id.slice(0, 8)} (@${result.credential.teammate}).\nNew value (shown once):\n${result.mint}` }],
             details: credDetails({ ok: true, credentialId: result.credential.id })
           };
         }
         if (action === "revoke") {
-          const record = store.revokeCredential(String(params.credentialId ?? ""));
+          const record = store.revokeCredential(String(params.credentialId ?? "")) as CredentialRecord;
           return { content: [{ type: "text", text: `Revoked ${record.id.slice(0, 8)} (@${record.teammate}).` }], details: credDetails({ ok: true, credentialId: record.id }) };
         }
-        const credentials = store.listCredentials();
+        const credentials = store.listCredentials() as CredentialRecord[];
         if (!credentials.length) return { content: [{ type: "text", text: "No scoped credentials." }], details: credDetails({ ok: true }) };
         const text = credentials
-          .map((entry) => `${entry.id.slice(0, 8)} @${entry.teammate}${entry.label ? ` (${entry.label})` : ""} ${entry.revokedAt ? `revoked ${entry.revokedAt.slice(0, 10)}` : entry.expiresAt ? `expires ${entry.expiresAt.slice(0, 10)}` : "no expiry"}`)
+          .map((entry: CredentialRecord) => `${entry.id.slice(0, 8)} @${entry.teammate}${entry.label ? ` (${entry.label})` : ""} ${entry.revokedAt ? `revoked ${entry.revokedAt.slice(0, 10)}` : entry.expiresAt ? `expires ${entry.expiresAt.slice(0, 10)}` : "no expiry"}`)
           .join("\n");
-        const expiring = store.expiringCredentials();
+        const expiring = store.expiringCredentials() as CredentialRecord[];
         return {
           content: [{ type: "text", text: expiring.length ? `${text}\n\n${expiring.length} expired or expiring within 7 days.` : text }],
           details: credDetails({ ok: true, credentials: credentials.length, expiring: expiring.length })
@@ -412,8 +531,8 @@ ${tail.lines.join("\n")}` }],
       action: Type.String({ description: "list | approve | deny" }),
       requestId: Type.Optional(Type.String({ description: "Approval request id (approve/deny)" }))
     }),
-    async execute(_toolCallId, params) {
-      const root = findProjectRoot(process.cwd());
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const root = findProjectRoot(resolveCwd(ctx));
       let traceDir = ".pi/runtime";
       try {
         traceDir = loadEquaxisConfigLayers(root).effective?.reliability?.traceDir ?? traceDir;
@@ -426,10 +545,10 @@ ${tail.lines.join("\n")}` }],
         writeApprovalDecision(root, traceDir, String(params.requestId), action === "approve" ? "approve" : "deny");
         return { content: [{ type: "text", text: `${action}d ${params.requestId}.` }], details: approvalDetails({ ok: true, requestId: String(params.requestId) }) };
       }
-      const pending = listPendingApprovals(root, traceDir);
+      const pending = listPendingApprovals(root, traceDir) as ApprovalRequestRecord[];
       if (!pending.length) return { content: [{ type: "text", text: "Nothing waiting for approval." }], details: approvalDetails({ ok: true }) };
       const text = pending
-        .map((request) => `${request.requestId} ${request.toolName} — ${request.reason} (${Math.round((request.ageMs ?? 0) / 1000)}s ago)\n  ${String(request.summary ?? "").slice(0, 300)}`)
+        .map((request: ApprovalRequestRecord) => `${request.requestId} ${request.toolName} — ${request.reason} (${Math.round((request.ageMs ?? 0) / 1000)}s ago)\n  ${String(request.summary ?? "").slice(0, 300)}`)
         .join("\n");
       return { content: [{ type: "text", text }], details: approvalDetails({ ok: true, pending: pending.length }) };
     }
@@ -438,10 +557,10 @@ ${tail.lines.join("\n")}` }],
   pi.registerTool({
     name: "companion_backends",
     label: "Companion Backends",
-    description: "Show which execution backends this host supports (directory/bwrap/container/microvm) and what auto would pick.",
+    description: "Show which execution backends this host supports (directory/bwrap/container/ssh) and what auto would pick.",
     promptSnippet: "Check companion sandbox backends",
     parameters: Type.Object({}),
-    async execute() {
+    async execute(): ToolReturn {
       const backends = await listBackends();
       const text = backends
         .map((entry) => `${entry.available ? "\u2713" : "\u2717"} ${entry.id.padEnd(10)} ${entry.isolation.padEnd(28)} ${entry.detail}`)
@@ -461,16 +580,25 @@ ${tail.lines.join("\n")}` }],
       json: Type.Optional(Type.String({ description: "Template JSON to import" })),
       rename: Type.Optional(Type.String({ description: "Import under a new name" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
       try {
         if (String(params.action).toLowerCase() === "import") {
           if (!params.json) return { content: [{ type: "text", text: "import requires the template json." }], details: { ok: false } };
           const parsed = parseTemplate(String(params.json));
-          const report = applyTemplate(store, parsed, { rename: params.rename ?? null });
+          const applyFn = applyTemplate as unknown as (
+            store: CompanionStore,
+            tpl: ReturnType<typeof parseTemplate>,
+            opts: { rename?: string | null }
+          ) => Record<string, unknown>;
+          const report = applyFn(store, parsed, { rename: params.rename ?? null });
           return { content: [{ type: "text", text: formatTemplateReport(report) }], details: { ok: true, ...report } };
         }
-        const template = buildTemplate(store.listTeammates(), { names: params.names ?? null });
+        const buildFn = buildTemplate as unknown as (
+          teammates: unknown[],
+          opts: { names?: string[] | null }
+        ) => { teammates: unknown[] };
+        const template = buildFn(store.listTeammates(), { names: params.names ?? null });
         return { content: [{ type: "text", text: JSON.stringify(template, null, 2) }], details: { ok: true, teammates: template.teammates.length } };
       } catch (error) {
         return { content: [{ type: "text", text: `companion_template: ${(error as Error).message}` }], details: { ok: false } };
@@ -486,14 +614,16 @@ ${tail.lines.join("\n")}` }],
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" })
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
-      const task = store.getTask(params.taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(params.taskId));
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const cwd = resolveCwd(ctx);
+      const store = openStore(cwd);
+      const tasks = store.listTasks({}) as TaskRecord[];
+      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
       if (!task) {
         return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: patchDetails({ ok: false }) };
       }
-      const root = findProjectRoot(process.cwd());
-      const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+      const root = findProjectRoot(cwd);
+      const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
       const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
       const result = buildTaskPatch({ rootDir: store.rootDir, taskId: task.id, workspace });
       if (!result.ok) {
@@ -502,17 +632,19 @@ ${tail.lines.join("\n")}` }],
           details: patchDetails({ ok: false, taskId: task.id })
         };
       }
-      const skippedNote = result.skipped.length
-        ? `\n\nSkipped (${result.skipped.length}):\n${result.skipped.map((entry: { path: string; reason: string }) => `- ${entry.path}: ${entry.reason}`).join("\n")}`
+      const skipped = (result.skipped ?? []) as Array<{ path: string; reason: string }>;
+      const patchText = result.patch ?? "";
+      const skippedNote = skipped.length
+        ? `\n\nSkipped (${skipped.length}):\n${skipped.map((entry) => `- ${entry.path}: ${entry.reason}`).join("\n")}`
         : "";
-      const body = result.patch || "No applicable text changes.";
+      const body = patchText || "No applicable text changes.";
       return {
         content: [{ type: "text", text: `${body}${skippedNote}` }],
         details: patchDetails({
           ok: true,
           taskId: task.id,
-          skipped: result.skipped.length,
-          patchChars: result.patch.length
+          skipped: skipped.length,
+          patchChars: patchText.length
         })
       };
     }
@@ -527,20 +659,29 @@ ${tail.lines.join("\n")}` }],
       taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" }),
       force: Type.Optional(Type.Boolean({ description: "Force revert even when later tasks touched the same files" }))
     }),
-    async execute(_toolCallId, params) {
-      const store = openStore(process.cwd());
-      const task = store.getTask(params.taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(params.taskId));
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
+      const cwd = resolveCwd(ctx);
+      const store = openStore(cwd);
+      const tasks = store.listTasks({}) as TaskRecord[];
+      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
       if (!task) {
         return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: revertDetails({ ok: false }) };
       }
-      const root = findProjectRoot(process.cwd());
-      const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+      const root = findProjectRoot(cwd);
+      const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
       const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
-      const result = revertTask({
+      const revertFn = revertTask as unknown as (opts: {
+        rootDir: string;
+        taskId: string;
+        workspace: string;
+        tasks?: TaskRecord[];
+        force?: boolean;
+      }) => ReturnType<typeof revertTask>;
+      const result = revertFn({
         rootDir: store.rootDir,
         taskId: task.id,
         workspace,
-        tasks: store.listTasks({}),
+        tasks,
         force: params.force === true
       });
       if (!result.ok) {
@@ -549,16 +690,18 @@ ${tail.lines.join("\n")}` }],
           details: revertDetails({ ok: false, conflict: Boolean(result.conflict), taskId: task.id })
         };
       }
-      const skipped = result.skipped ?? [];
-      const text = `Reverted ${task.id.slice(0, 8)}: restored ${result.restored.length}, removed ${result.removed.length}${result.forced ? " (forced)" : ""}${skipped.length ? `\nSkipped: ${skipped.map((entry: { path: string; reason: string }) => `${entry.path} (${entry.reason})`).join(", ")}` : ""}`;
+      const restored = (result.restored ?? []) as unknown[];
+      const removed = (result.removed ?? []) as unknown[];
+      const skipped = (result.skipped ?? []) as Array<{ path: string; reason: string }>;
+      const text = `Reverted ${task.id.slice(0, 8)}: restored ${restored.length}, removed ${removed.length}${result.forced ? " (forced)" : ""}${skipped.length ? `\nSkipped: ${skipped.map((entry) => `${entry.path} (${entry.reason})`).join(", ")}` : ""}`;
       return {
         content: [{ type: "text", text }],
         details: revertDetails({
           ok: true,
           conflict: false,
           taskId: task.id,
-          restored: result.restored.length,
-          removed: result.removed.length,
+          restored: restored.length,
+          removed: removed.length,
           skipped: skipped.length
         })
       };
@@ -571,19 +714,26 @@ ${tail.lines.join("\n")}` }],
     description: "Inspect the persistent teammate collaboration topology (nodes, hire/delegation/message edges, and budget totals).",
     promptSnippet: "Inspect teammate collaboration topology",
     parameters: Type.Object({}),
-    async execute() {
-      const store = openStore(process.cwd());
-      const topo = store.buildCollaborationTopology();
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx): ToolReturn {
+      const store = openStore(resolveCwd(ctx));
+      const topo = store.buildCollaborationTopology() as {
+        nodes: TopologyNode[];
+        edges: TopologyEdge[];
+        summary: { delegations: number; hires: number; messages: number };
+        budget: { teamBudgetUsd: number | null; teamSpendUsd: number; teamExceeded: boolean };
+      };
       const lines: string[] = [
         `Topology: ${topo.nodes.length} teammate(s), ${topo.edges.length} edge(s) (delegations: ${topo.summary.delegations}, hires: ${topo.summary.hires}, messages: ${topo.summary.messages})`
       ];
       if (topo.budget.teamBudgetUsd !== null) {
-        lines.push(`Team budget: $${topo.budget.teamSpendUsd.toFixed(4)} / $${topo.budget.teamBudgetUsd.toFixed(4)}${topo.budget.teamExceeded ? " [EXCEEDED]" : ""}`);
+        const spend = Number(topo.budget.teamSpendUsd ?? 0);
+        const cap = Number(topo.budget.teamBudgetUsd ?? 0);
+        lines.push(`Team budget: $${spend.toFixed(4)} / $${cap.toFixed(4)}${topo.budget.teamExceeded ? " [EXCEEDED]" : ""}`);
       }
       for (const node of topo.nodes) {
-        const cap = node.budgetUsd !== null ? ` / cap $${node.budgetUsd.toFixed(4)}` : "";
+        const cap = node.budgetUsd !== null && node.budgetUsd !== undefined ? ` / cap $${Number(node.budgetUsd).toFixed(4)}` : "";
         const origin = node.hiredBy ? ` (hired by @${node.hiredBy})` : "";
-        lines.push(`  @${node.name}${origin} — $${node.spendUsd.toFixed(4)}${cap}, active ${node.activeTasks}, pending ${node.pendingTasks}`);
+        lines.push(`  @${node.name}${origin} — $${Number(node.spendUsd ?? 0).toFixed(4)}${cap}, active ${node.activeTasks ?? 0}, pending ${node.pendingTasks ?? 0}`);
       }
       for (const edge of topo.edges) {
         lines.push(`  @${edge.from} -> @${edge.to} [${edge.kind} x${edge.count}]`);
@@ -605,55 +755,60 @@ ${tail.lines.join("\n")}` }],
     description: "Persistent AI teammates: list | show <name> | status | feed [n] | logs <task> | files <task> [path] | patch <task> | revert <task> [--force] | topology | budget [team <usd|off> | <name> <usd|off>] | routines [add <name> <every> <instr> | remove <id>] | creds [issue <name> [ttl] | rotate <id> [ttl] | revoke <id>] | approvals [approve|deny <id>] | backends | export [names] | reset <name>.",
     handler: async (args, ctx) => {
       const [subcommand, ...rest] = args.trim().split(/\s+/);
-      const store = openStore(ctx.cwd ?? process.cwd());
+      const cwd = resolveCwd(ctx);
+      const store = openStore(cwd);
       try {
         switch (subcommand ?? "list") {
           case "list": {
-            const teammates = store.listTeammates();
+            const teammates = store.listTeammates() as TeammateRecord[];
             notify(ctx, teammates.length
-              ? teammates.map((t) => `@${t.name} — ${t.stats.completed} done, ${t.stats.failed} failed`).join("\n")
+              ? teammates.map((t: TeammateRecord) => `@${t.name} — ${t.stats.completed} done, ${t.stats.failed} failed`).join("\n")
               : "No teammates. companion_create_teammate creates one.");
             return;
           }
           case "show": {
-            const teammate = store.getTeammate(rest[0] ?? "");
+            const teammate = store.getTeammate(rest[0] ?? "") as TeammateRecord | null;
             notify(ctx, teammate
               ? `@${teammate.name}\npersona: ${teammate.persona || "(none)"}\nworkspace: ${teammate.workspace}\nmodel: ${teammate.model ?? "(default)"}\nstats: ${teammate.stats.completed} done, ${teammate.stats.failed} failed`
               : `Teammate "${rest[0] ?? ""}" not found.`);
             return;
           }
           case "status": {
-            const tasks = store.listTasks({});
-            const counts: Record<string, number> = {};            for (const task of tasks) counts[task.status] = (counts[task.status] ?? 0) + 1;
+            const tasks = store.listTasks({}) as TaskRecord[];
+            const counts: Record<string, number> = {};
+            for (const task of tasks) counts[task.status] = (counts[task.status] ?? 0) + 1;
             notify(ctx, `Queue: ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ") || "empty"}`);
             return;
           }
           case "logs": {
-            const task = store.getTask(rest[0] ?? "") ?? store.listTasks({}).find((entry) => entry.id.startsWith(rest[0] ?? ""));
+            const tasks = store.listTasks({}) as TaskRecord[];
+            const task = (store.getTask(rest[0] ?? "") as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(rest[0] ?? ""));
             if (!task) { notify(ctx, `No task matches "${rest[0] ?? ""}".`); return; }
             const tail = store.readTaskLog(task.id, { lines: Number(rest[1] ?? 40) });
             notify(ctx, tail.exists ? tail.lines.join("\n") : `No log for ${task.id.slice(0, 8)} (${task.status}).`);
             return;
           }
           case "files": {
-            const task = store.getTask(rest[0] ?? "") ?? store.listTasks({}).find((entry) => entry.id.startsWith(rest[0] ?? ""));
+            const tasks = store.listTasks({}) as TaskRecord[];
+            const task = (store.getTask(rest[0] ?? "") as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(rest[0] ?? ""));
             if (!task) { notify(ctx, `No task matches "${rest[0] ?? ""}".`); return; }
             const manifest = readManifest(store.rootDir, task.id);
             if (!manifest) { notify(ctx, `No artifact manifest for ${task.id.slice(0, 8)}.`); return; }
             if (rest[1]) {
-              const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
-              const workspace = teammate ? store.teammateDirectory(teammate, ctx.cwd ?? process.cwd()) : manifest.workspace;
+              const root = findProjectRoot(cwd);
+              const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
+              const workspace = teammate ? store.teammateDirectory(teammate, root) : manifest.workspace;
               const diff = artifactDiff({ rootDir: store.rootDir, taskId: task.id, workspace, relPath: rest[1] });
               notify(ctx, diff.ok
-                ? `${diff.mode}: ${rest[1]}\n${(diff.hunks ?? []).map((h) => `${h.type === "added" ? "+" : h.type === "removed" ? "-" : " "} ${h.text}`).join("\n")}`
+                ? `${diff.mode}: ${rest[1]}\n${((diff.hunks ?? []) as ArtifactHunk[]).map((h: ArtifactHunk) => `${h.type === "added" ? "+" : h.type === "removed" ? "-" : " "} ${h.text}`).join("\n")}`
                 : `Cannot diff ${rest[1]}: ${diff.error}`);
               return;
             }
-            const line = (kind: string, entry: { path: string; size: number }) => `  ${kind} ${entry.path} (${entry.size}B)`;
+            const line = (kind: string, entry: ArtifactEntry) => `  ${kind} ${entry.path} (${entry.size}B)`;
             notify(ctx, [`${manifest.counts.added} added, ${manifest.counts.modified} modified, ${manifest.counts.deleted} deleted`,
-              ...manifest.added.map((entry: { path: string; size: number }) => line("added", entry)),
-              ...manifest.modified.map((entry: { path: string; size: number }) => line("modified", entry)),
-              ...manifest.deleted.map((entry: { path: string; size: number }) => line("deleted", entry))].join("\n"));
+              ...(manifest.added as ArtifactEntry[]).map((entry: ArtifactEntry) => line("added", entry)),
+              ...(manifest.modified as ArtifactEntry[]).map((entry: ArtifactEntry) => line("modified", entry)),
+              ...(manifest.deleted as ArtifactEntry[]).map((entry: ArtifactEntry) => line("deleted", entry))].join("\n"));
             return;
           }
           case "routines": {
@@ -661,48 +816,56 @@ ${tail.lines.join("\n")}` }],
             if (action === "add") {
               const everyMs = parseDurationMs(String(rest[2] ?? ""));
               if (!Number.isFinite(everyMs)) { notify(ctx, "Usage: routines add <name> <every 30m|2h|1d> <instruction>"); return; }
-              const routine = store.addRoutine({ teammate: rest[1], instruction: rest.slice(3).join(" "), everyMs });
+              const routine = store.addRoutine({ teammate: rest[1], instruction: rest.slice(3).join(" "), everyMs }) as RoutineRecord;
               notify(ctx, `Routine ${routine.id.slice(0, 8)} for @${routine.teammate} every ${rest[2]}.`);
               return;
             }
             if (action === "remove") {
-              const removed = store.removeRoutine(rest[1] ?? "");
+              const removed = store.removeRoutine(rest[1] ?? "") as RoutineRecord;
               notify(ctx, `Removed routine ${removed.id.slice(0, 8)}.`);
               return;
             }
-            const routines = store.listRoutines();
+            const routines = store.listRoutines() as RoutineRecord[];
             notify(ctx, routines.length
-              ? routines.map((r) => `${r.id.slice(0, 8)} @${r.teammate} every ${Math.round(r.everyMs / 60000)}m — ${r.instruction.slice(0, 50)}`).join("\n")
+              ? routines.map((r: RoutineRecord) => `${r.id.slice(0, 8)} @${r.teammate} every ${Math.round(r.everyMs / 60000)}m — ${r.instruction.slice(0, 50)}`).join("\n")
               : "No routines.");
             return;
           }
           case "creds": {
             const action = rest[0] ?? "list";
             if (action === "issue") {
-              const ttlMs = rest[2] ? parseDurationMs(rest[2]) : null;
-              const { credential, mint } = store.issueTeammateCredential(rest[1] ?? "", { ttlMs });
+              const ttlMs: number | null = rest[2] ? parseDurationMs(rest[2]) : null;
+              const issueFn = store.issueTeammateCredential.bind(store) as unknown as (
+                name: string,
+                opts: { ttlMs?: number | null }
+              ) => { credential: CredentialRecord; mint: string };
+              const { credential, mint } = issueFn(rest[1] ?? "", { ttlMs });
               notify(ctx, `Credential ${credential.id.slice(0, 8)} for @${credential.teammate} (shown once):\n${mint}`);
               return;
             }
             if (action === "rotate") {
-              const ttlMs = rest[2] ? parseDurationMs(rest[2]) : null;
-              const result = store.rotateCredential(rest[1] ?? "", { ttlMs });
+              const ttlMs: number | null = rest[2] ? parseDurationMs(rest[2]) : null;
+              const rotateFn = store.rotateCredential.bind(store) as unknown as (
+                id: string,
+                opts: { ttlMs?: number | null }
+              ) => { previous: CredentialRecord; credential: CredentialRecord; mint: string };
+              const result = rotateFn(rest[1] ?? "", { ttlMs });
               notify(ctx, `Rotated ${result.previous.id.slice(0, 8)} → ${result.credential.id.slice(0, 8)}. New value:\n${result.mint}`);
               return;
             }
             if (action === "revoke") {
-              const record = store.revokeCredential(rest[1] ?? "");
+              const record = store.revokeCredential(rest[1] ?? "") as CredentialRecord;
               notify(ctx, `Revoked ${record.id.slice(0, 8)} (@${record.teammate}).`);
               return;
             }
-            const credentials = store.listCredentials();
+            const credentials = store.listCredentials() as CredentialRecord[];
             notify(ctx, credentials.length
-              ? credentials.map((entry) => `${entry.id.slice(0, 8)} @${entry.teammate}${entry.revokedAt ? " revoked" : entry.expiresAt ? ` expires ${entry.expiresAt.slice(0, 10)}` : " no expiry"}`).join("\n")
+              ? credentials.map((entry: CredentialRecord) => `${entry.id.slice(0, 8)} @${entry.teammate}${entry.revokedAt ? " revoked" : entry.expiresAt ? ` expires ${entry.expiresAt.slice(0, 10)}` : " no expiry"}`).join("\n")
               : "No scoped credentials.");
             return;
           }
           case "approvals": {
-            const root = findProjectRoot(ctx.cwd ?? process.cwd());
+            const root = findProjectRoot(cwd);
             let traceDir = ".pi/runtime";
             try {
               traceDir = loadEquaxisConfigLayers(root).effective?.reliability?.traceDir ?? traceDir;
@@ -715,9 +878,9 @@ ${tail.lines.join("\n")}` }],
               notify(ctx, `${action}d ${rest[1] ?? ""}.`);
               return;
             }
-            const pending = listPendingApprovals(root, traceDir);
+            const pending = listPendingApprovals(root, traceDir) as ApprovalRequestRecord[];
             notify(ctx, pending.length
-              ? pending.map((r) => `${r.requestId} ${r.toolName} — ${r.reason}`).join("\n")
+              ? pending.map((r: ApprovalRequestRecord) => `${r.requestId} ${r.toolName} — ${r.reason}`).join("\n")
               : "Nothing waiting for approval.");
             return;
           }
@@ -727,7 +890,11 @@ ${tail.lines.join("\n")}` }],
             return;
           }
           case "export": {
-            const template = buildTemplate(store.listTeammates(), { names: rest.length ? rest : null });
+            const buildFn = buildTemplate as unknown as (
+              teammates: unknown[],
+              opts: { names?: string[] | null }
+            ) => Record<string, unknown>;
+            const template = buildFn(store.listTeammates(), { names: rest.length ? rest : null });
             notify(ctx, JSON.stringify(template, null, 2));
             return;
           }
@@ -738,10 +905,11 @@ ${tail.lines.join("\n")}` }],
           }
           case "patch": {
             const taskId = rest[0] ?? "";
-            const task = store.getTask(taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(taskId));
+            const tasks = store.listTasks({}) as TaskRecord[];
+            const task = (store.getTask(taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(taskId));
             if (!task) { notify(ctx, `No task matches "${taskId}".`); return; }
-            const root = findProjectRoot(ctx.cwd ?? process.cwd());
-            const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+            const root = findProjectRoot(cwd);
+            const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
             const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
             const result = buildTaskPatch({ rootDir: store.rootDir, taskId: task.id, workspace });
             if (!result.ok) { notify(ctx, `Cannot build patch: ${result.error}`); return; }
@@ -751,46 +919,66 @@ ${tail.lines.join("\n")}` }],
           case "revert": {
             const taskId = rest.find((arg) => !arg.startsWith("--")) ?? "";
             const force = rest.includes("--force");
-            const task = store.getTask(taskId) ?? store.listTasks({}).find((entry) => entry.id.startsWith(taskId));
+            const tasks = store.listTasks({}) as TaskRecord[];
+            const task = (store.getTask(taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(taskId));
             if (!task) { notify(ctx, `No task matches "${taskId}".`); return; }
-            const root = findProjectRoot(ctx.cwd ?? process.cwd());
-            const teammate = store.teammates.find((entry) => entry.id === task.teammateId);
+            const root = findProjectRoot(cwd);
+            const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
             const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
-            const result = revertTask({
+            const revertFn = revertTask as unknown as (opts: {
+              rootDir: string;
+              taskId: string;
+              workspace: string;
+              tasks?: TaskRecord[];
+              force?: boolean;
+            }) => ReturnType<typeof revertTask>;
+            const result = revertFn({
               rootDir: store.rootDir,
               taskId: task.id,
               workspace,
-              tasks: store.listTasks({}),
+              tasks,
               force
             });
             if (!result.ok) { notify(ctx, `Revert refused: ${result.error}`); return; }
-            notify(ctx, `Reverted ${task.id.slice(0, 8)}: restored ${result.restored.length}, removed ${result.removed.length}${result.forced ? " (forced)" : ""}`);
+            const restored = (result.restored ?? []) as unknown[];
+            const removed = (result.removed ?? []) as unknown[];
+            notify(ctx, `Reverted ${task.id.slice(0, 8)}: restored ${restored.length}, removed ${removed.length}${result.forced ? " (forced)" : ""}`);
             return;
           }
           case "topology": {
-            const topo = store.buildCollaborationTopology();
+            const topo = store.buildCollaborationTopology() as {
+              nodes: TopologyNode[];
+              edges: TopologyEdge[];
+            };
             const lines = [
               `Topology: ${topo.nodes.length} teammate(s), ${topo.edges.length} edge(s)`,
-              ...topo.nodes.map((n) => `  @${n.name}${n.hiredBy ? ` (hired by @${n.hiredBy})` : ""} $${n.spendUsd.toFixed(4)}`),
-              ...topo.edges.map((e) => `  @${e.from} -> @${e.to} [${e.kind} x${e.count}]`)
+              ...topo.nodes.map((n: TopologyNode) => `  @${n.name}${n.hiredBy ? ` (hired by @${n.hiredBy})` : ""} $${Number(n.spendUsd ?? 0).toFixed(4)}`),
+              ...topo.edges.map((e: TopologyEdge) => `  @${e.from} -> @${e.to} [${e.kind} x${e.count}]`)
             ];
             notify(ctx, lines.join("\n"));
             return;
           }
           case "budget": {
             if (!rest.length || rest[0] === "show") {
-              const cfg = store.getBudgetConfig();
-              const teamLine = `Team: $${cfg.teamSpendUsd.toFixed(4)} / ${cfg.teamBudgetUsd !== null ? `$${cfg.teamBudgetUsd.toFixed(4)}` : "unlimited"}${cfg.teamExceeded ? " [EXCEEDED]" : ""}`;
+              const cfg = store.getBudgetConfig() as {
+                teamSpendUsd: number;
+                teamBudgetUsd: number | null;
+                teamExceeded: boolean;
+                teammates: Array<{ name: string; spendUsd: number; budgetUsd: number | null; exceeded: boolean }>;
+              };
+              const teamSpend = Number(cfg.teamSpendUsd ?? 0);
+              const teamCap = cfg.teamBudgetUsd !== null ? `$${Number(cfg.teamBudgetUsd).toFixed(4)}` : "unlimited";
+              const teamLine = `Team: $${teamSpend.toFixed(4)} / ${teamCap}${cfg.teamExceeded ? " [EXCEEDED]" : ""}`;
               const lines = [
                 teamLine,
-                ...cfg.teammates.map((t) => `  @${t.name}: $${t.spendUsd.toFixed(4)} / ${t.budgetUsd !== null ? `$${t.budgetUsd.toFixed(4)}` : "unlimited"}${t.exceeded ? " [EXCEEDED]" : ""}`)
+                ...cfg.teammates.map((t) => `  @${t.name}: $${Number(t.spendUsd ?? 0).toFixed(4)} / ${t.budgetUsd !== null ? `$${Number(t.budgetUsd).toFixed(4)}` : "unlimited"}${t.exceeded ? " [EXCEEDED]" : ""}`)
               ];
               notify(ctx, lines.join("\n"));
               return;
             }
             if (rest[0] === "team" && rest[1] !== undefined) {
-              const cfg = store.setBudgetConfig({ teamBudgetUsd: parseBudgetInput(rest[1]) });
-              notify(ctx, `Team budget: ${cfg.teamBudgetUsd !== null ? `$${cfg.teamBudgetUsd.toFixed(4)}` : "unlimited"}`);
+              const cfg = store.setBudgetConfig({ teamBudgetUsd: parseBudgetInput(rest[1]) }) as { teamBudgetUsd: number | null };
+              notify(ctx, `Team budget: ${cfg.teamBudgetUsd !== null ? `$${Number(cfg.teamBudgetUsd).toFixed(4)}` : "unlimited"}`);
               return;
             }
             if (rest[0] && rest[1] !== undefined) {
@@ -803,9 +991,9 @@ ${tail.lines.join("\n")}` }],
             return;
           }
           case "feed": {
-            const entries = store.readFeed(Number(rest[0] ?? 10));
+            const entries = store.readFeed(Number(rest[0] ?? 10)) as FeedEntry[];
             notify(ctx, entries.length
-              ? entries.slice().reverse().map((e) => `${e.at} ${e.kind} ${e.teammate ? `@${e.teammate}` : ""}`).join("\n")
+              ? entries.slice().reverse().map((e: FeedEntry) => `${e.at} ${e.kind} ${e.teammate ? `@${e.teammate}` : ""}`).join("\n")
               : "Feed is empty.");
             return;
           }

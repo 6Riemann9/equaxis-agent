@@ -1,45 +1,25 @@
 #!/usr/bin/env node
 
 /**
- * One-shot JSON snapshot of the Equaxis harness runtime, consumed by the
- * pi-web Harness dashboard. Fast and side-effect free: reads config, runtime
- * artifacts and the trace stream; performs no model calls.
+ * One-shot JSON snapshot of the Equaxis harness runtime, consumed by Desktop
+ * and CLI diagnostics. Strictly read-only and side-effect free: reads config,
+ * #observability telemetry events, and #memory status without model calls.
  *
  * Usage: node scripts/harness-snapshot.mjs
  */
 
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { createFileMemoryPort } from "#memory";
+import { openProjectTelemetryReadOnly, resolveOtlpConfig } from "#observability";
 import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
-import { buildRuntimeDashboard } from "../src/runtime-dashboard.mjs";
-import { runDoctor } from "../src/doctor.mjs";
-import { collectEvalEventsFromTraceDir, EvalLoop } from "../src/eval-loop.mjs";
+import { runDoctor } from "../src/runtime-doctor.mjs";
 
-// Runtime root (this package: scripts/, bridge/, harbor_eval/) vs project
-// root (workspace holding config + .pi/runtime state). pi-web spawns this
-// script with the project root as cwd and EQUAXIS_PROJECT_ROOT set; running
-// it manually from a checkout makes both the same directory.
-const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// Runtime root vs project root (workspace holding config + .pi/runtime state).
+// Equaxis Desktop spawns this script with the project root as cwd and EQUAXIS_PROJECT_ROOT set;
+// running it manually from a checkout makes both the same directory.
 const projectRoot = path.resolve(process.env.EQUAXIS_PROJECT_ROOT ?? process.cwd());
-
-function readJsonl(relativePath, maxEntries = 50000) {
-  const absolute = path.resolve(projectRoot, relativePath);
-  if (!fs.existsSync(absolute)) return [];
-  const entries = [];
-  for (const line of fs.readFileSync(absolute, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      entries.push(JSON.parse(line));
-    } catch {
-      // skip malformed trace lines
-    }
-    if (entries.length >= maxEntries) break;
-  }
-  return entries;
-}
 
 let config = null;
 try {
@@ -48,40 +28,20 @@ try {
   config = { error: error instanceof Error ? error.message : String(error) };
 }
 
-/** Probe the memory backend: spawn it, ping, close. ~1s, side-effect free. */
-function probeMemoryBridge() {
-  const rootDir = path.resolve(projectRoot, config?.memory?.rootDir ?? ".equaxis/memory");
-  const native = config?.memory?.backend !== "python";
-  const command = native ? process.execPath : (config?.memory?.pythonCommand ?? "python");
-  // Bridge scripts are runtime artifacts: they live in the package, not the
-  // (possibly data-only) project root.
-  const args = native
-    ? [path.join(packageRoot, "scripts", "memory-json.mjs"), "--root", rootDir]
-    : ["-u", path.join(packageRoot, "bridge", "memory_bridge.py"), "--root", rootDir];
-  if (native && !fs.existsSync(args[0])) return { ok: false, error: "native memory script missing" };
-  if (!native && !fs.existsSync(args[1])) return { ok: false, error: "bridge script missing" };
-  const result = spawnSync(command, args, {
-    cwd: packageRoot,
-    input: '{"id":"snapshot","action":"ping","payload":{}}\n{"id":"snapshot","action":"close","payload":{}}\n',
-    encoding: "utf8",
-    timeout: 15000,
-    windowsHide: true
-  });
-  if (result.error) return { ok: false, error: result.error.message };
-  const line = (result.stdout ?? "").split("\n").find((item) => item.startsWith("__EQUAXIS_MEMORY__"));
+/** 只读探测四层文件记忆端口（目录未初始化时零磁盘副作用）。 */
+function probeMemoryPort() {
   try {
-    const response = JSON.parse(line.slice("__EQUAXIS_MEMORY__".length));
-    return response.ok ? { ok: true, ...response.result } : { ok: false, error: response.error?.message ?? "bridge error" };
-  } catch {
-    return { ok: false, error: (result.stderr ?? "no bridge response").trim().slice(0, 200) };
+    const port = createFileMemoryPort({
+      cwd: projectRoot,
+      storage: config?.memory?.storage,
+      rootDir: config?.memory?.rootDir
+    });
+    const status = port.status();
+    const health = port.inspectHealth();
+    return { ok: true, ...status, warnings: health.warnings };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
-}
-
-let dashboard = null;
-try {
-  dashboard = buildRuntimeDashboard({ projectRoot, config, cwd: projectRoot, env: process.env });
-} catch (error) {
-  dashboard = { error: error instanceof Error ? error.message : String(error) };
 }
 
 let doctor = null;
@@ -91,20 +51,90 @@ try {
   doctor = { ok: false, checks: [], error: error instanceof Error ? error.message : String(error) };
 }
 
-// Eval history: the authoritative full history lives in the trace stream as
-// eval_outcome_recorded entries (including rotated trace archives).
-let evalStats = null;
+const dashboard = {
+  ok: doctor?.ok ?? false,
+  checks: doctor?.checks ?? [],
+  profile: config?.runtime?.profile ?? "standard",
+  mode: config?.reliability?.mode ?? "enforce"
+};
+
+const obsCfg = config && !config.error ? config.observability ?? {} : {};
+let telemetrySnap = null;
 try {
-  const events = collectEvalEventsFromTraceDir(projectRoot, ".pi/runtime", { maxFiles: 3 });
-  evalStats = new EvalLoop({ events }).snapshot();
-} catch (error) {
-  evalStats = { error: error instanceof Error ? error.message : String(error) };
+  telemetrySnap = openProjectTelemetryReadOnly({
+    cwd: projectRoot,
+    storage: obsCfg.storage,
+    rootDir: obsCfg.rootDir,
+    env: process.env,
+    limit: 2000
+  });
+} catch {
+  telemetrySnap = null;
+}
+
+const metrics = telemetrySnap?.metrics ?? null;
+const evalStats = {
+  samples: metrics?.toolCalls ?? 0,
+  successRate: (metrics?.toolCalls ?? 0) > 0 ? metrics.toolSuccessRate : null,
+  avgLatencyMs: (metrics?.toolCalls ?? 0) > 0 ? metrics.avgToolLatencyMs : null
+};
+
+const events = telemetrySnap?.events ?? [];
+const byEvent = {};
+let lastReliability = null;
+let failureEvents = 0;
+const errorDetails = [];
+
+for (const entry of events) {
+  if (!entry || typeof entry !== "object") continue;
+  const evName = String(entry.event ?? "unknown");
+  byEvent[evName] = (byEvent[evName] ?? 0) + 1;
+  if (entry.data?.reliabilityState) {
+    lastReliability = entry.data.reliabilityState;
+  }
+  const isFailure =
+    entry.level === "error" ||
+    entry.status === "error" ||
+    entry.status === "blocked" ||
+    /failed|error|blocked/i.test(evName) ||
+    entry.data?.isError === true;
+  if (isFailure) {
+    failureEvents += 1;
+    if (errorDetails.length < 20) {
+      errorDetails.push({
+        timestamp: entry.timestamp ?? null,
+        event: evName,
+        detail: entry.data?.error ?? entry.data?.reason ?? entry.data?.toolName ?? null
+      });
+    }
+  }
+}
+
+const recentEvents = events.slice(-50).reverse().map((entry) => ({
+  timestamp: entry.timestamp ?? null,
+  source: entry.source ?? null,
+  event: entry.event ?? null,
+  kind: entry.kind ?? null,
+  status: entry.status ?? null,
+  sessionId: entry.sessionId ?? null,
+  toolName: entry.data?.toolName ?? null,
+  risk: entry.data?.risk ?? null,
+  durationMs: entry.durationMs ?? entry.data?.durationMs ?? null,
+  error: entry.data?.error ?? null,
+  detail: entry.data ?? null
+}));
+
+let otlpCfg = { active: false, tracesUrl: "" };
+try {
+  otlpCfg = resolveOtlpConfig(obsCfg.otlp, process.env);
+} catch {
+  otlpCfg = { active: false, tracesUrl: "" };
 }
 
 /**
  * Aggregate token/cost usage from the project's session files. Every assistant
  * message carries `usage` (input/output/totalTokens + cost breakdown); summing
- * per provider/model gives a live spend picture for the dashboard.
+ * per provider/model gives a live spend picture for diagnostics.
  */
 function collectSessionCosts() {
   const sessionsRoot =
@@ -135,7 +165,15 @@ function collectSessionCosts() {
         const cost = Number(usage.cost?.total) || 0;
         if (tokens <= 0 && cost <= 0) continue;
         const key = `${entry.message?.provider ?? "unknown"}/${entry.message?.model ?? "unknown"}`;
-        const bucket = byModel[key] ?? (byModel[key] = { provider: key.split("/")[0], model: key.split("/")[1], tokens: 0, costUsd: 0, sessions: 0 });
+        const bucket =
+          byModel[key] ??
+          (byModel[key] = {
+            provider: key.split("/")[0],
+            model: key.split("/")[1],
+            tokens: 0,
+            costUsd: 0,
+            sessions: 0
+          });
         bucket.tokens += tokens;
         bucket.costUsd += cost;
         sessionTokens += tokens;
@@ -145,7 +183,12 @@ function collectSessionCosts() {
       }
     }
     if (sessionTokens > 0 || sessionCost > 0) {
-      bySession.push({ session: name.slice(0, 30), modifiedAt: stat.mtime.toISOString(), tokens: sessionTokens, costUsd: sessionCost });
+      bySession.push({
+        session: name.slice(0, 30),
+        modifiedAt: stat.mtime.toISOString(),
+        tokens: sessionTokens,
+        costUsd: sessionCost
+      });
     }
     totalTokens += sessionTokens;
     totalCostUsd += sessionCost;
@@ -158,67 +201,9 @@ function collectSessionCosts() {
   };
 }
 
-// Harbor evaluation artifacts: paired budget comparison + latest improvement cycle.
-let harbor = null;
-try {
-  const budgetPath = path.join(packageRoot, "harbor_eval", "jobs", "budget-v2-report.json");
-  const budget = fs.existsSync(budgetPath) ? JSON.parse(fs.readFileSync(budgetPath, "utf8")) : null;
-  const reportsDir = path.join(packageRoot, "harbor_eval", "reports");
-  let cycle = null;
-  if (fs.existsSync(reportsDir)) {
-    let newest = null;
-    for (const name of fs.readdirSync(reportsDir)) {
-      const reportPath = path.join(reportsDir, name, "cycle-report.json");
-      if (!fs.existsSync(reportPath)) continue;
-      const stat = fs.statSync(reportPath);
-      if (!newest || stat.mtimeMs > newest.mtimeMs) newest = { name, reportPath, stat };
-    }
-    if (newest) {
-      cycle = { ...JSON.parse(fs.readFileSync(newest.reportPath, "utf8")), cycleDir: newest.name };
-    }
-  }
-  harbor = { budget, cycle };
-} catch (error) {
-  harbor = { error: error instanceof Error ? error.message : String(error) };
-}
-
-const traces = readJsonl(".pi/runtime/traces.jsonl");
-const byEvent = {};
-let lastReliability = null;
-let failureEvents = 0;
-const errorDetails = [];
-for (const entry of traces) {
-  byEvent[entry.event] = (byEvent[entry.event] ?? 0) + 1;
-  if (entry.customType === "equaxis-reliability-state") lastReliability = entry.data;
-  const isFailure = /failed|error|blocked/i.test(entry.event) || entry.isError === true;
-  if (isFailure) {
-    failureEvents += 1;
-    if (errorDetails.length < 20) {
-      errorDetails.push({
-        timestamp: entry.timestamp,
-        event: entry.event,
-        detail: entry.error ?? entry.reason ?? entry.toolName ?? null
-      });
-    }
-  }
-}
-const recentEvents = traces.slice(-50).reverse().map((entry) => ({
-  timestamp: entry.timestamp,
-  event: entry.event,
-  phase: entry.phase ?? null,
-  sessionId: entry.sessionId ?? null,
-  toolName: entry.toolName ?? null,
-  risk: entry.risk ?? null,
-  chars: entry.chars ?? null,
-  error: entry.error ?? null,
-  detail: entry.data ?? null
-}));
-
 /**
  * The harness persists its live state (mode/phase/counters/lastRisk) into the
- * most recent session file as `equaxis-reliability-state` entries. Find the
- * newest session file whose header cwd matches this project and return its
- * last state.
+ * most recent session file as `equaxis-reliability-state` entries.
  */
 function findLatestReliabilityState() {
   const sessionsRoot =
@@ -275,12 +260,20 @@ process.stdout.write(
       dashboard,
       doctor,
       eval: evalStats,
-      harbor,
       costs: collectSessionCosts(),
-      memoryBridge: probeMemoryBridge(),
+      memory: probeMemoryPort(),
+      observability: {
+        storage: String(obsCfg.storage ?? "project-global"),
+        filePath: telemetrySnap?.filePath ?? null,
+        exists: Boolean(telemetrySnap?.exists),
+        otlpActive: Boolean(otlpCfg.active),
+        ...(otlpCfg.tracesUrl ? { otlpEndpoint: otlpCfg.tracesUrl } : {}),
+        metrics
+      },
       reliability: findLatestReliabilityState(),
       traces: {
-        total: traces.length,
+        total: metrics?.totalEvents ?? events.length,
+        filePath: telemetrySnap?.filePath ?? null,
         byEvent,
         failureEvents,
         errorDetails,

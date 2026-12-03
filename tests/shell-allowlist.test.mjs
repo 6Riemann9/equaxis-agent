@@ -47,3 +47,22 @@ test("isAllowlistedCommand accepts extra commands", () => {
   assert.equal(isAllowlistedCommand("git reset --hard"), false);
   assert.equal(isAllowlistedCommand("rando", ["rando"]), true);
 });
+
+test("rg --pre and mutating git branch/tag are rejected by allowlist while safe forms remain LOW", () => {
+  assert.equal(isAllowlistedCommand("rg -n foo src"), true);
+  assert.equal(classifyBash("rg -n foo src").risk, RISK.LOW);
+  assert.equal(isAllowlistedCommand("rg --pre cat foo src"), false);
+  assert.equal(isAllowlistedCommand("rg --pre=sh foo src"), false);
+  assert.equal(isAllowlistedCommand("rg --pre-glob '*.sh' foo"), false);
+  assert.equal(classifyBash("rg --pre sh foo").risk, RISK.MEDIUM);
+
+  assert.equal(isAllowlistedCommand("git branch"), true);
+  assert.equal(isAllowlistedCommand("git branch -a"), true);
+  assert.equal(isAllowlistedCommand("git branch --show-current"), true);
+  assert.equal(isAllowlistedCommand("git branch new-feature"), false);
+  assert.equal(isAllowlistedCommand("git branch -m a b"), false);
+  assert.equal(isAllowlistedCommand("git tag"), true);
+  assert.equal(isAllowlistedCommand("git tag -l \"v*\""), true);
+  assert.equal(isAllowlistedCommand("git tag v1.2.3"), false);
+  assert.equal(isAllowlistedCommand("git tag -a v1.2.3 -m release"), false);
+});

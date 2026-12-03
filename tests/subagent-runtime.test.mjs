@@ -539,3 +539,87 @@ test("pre-dispatch failures still retry within budget", async () => {
   assert.equal(attempts, 2);
   assert.ok(events.some(([event]) => event === "subagent_retry"));
 });
+
+test("dual-review reuses task concurrency slot without double-counting runtime.active", async () => {
+  let peakActive = 0;
+  let observedDuringReview = -1;
+  let runtime;
+  runtime = new SubagentRuntime({
+    maxConcurrent: 1,
+    executor: async (task) => {
+      peakActive = Math.max(peakActive, runtime.active);
+      if (task.isReview) {
+        observedDuringReview = runtime.active;
+        return { verdict: "OKAY", issues: [] };
+      }
+      return { ok: true };
+    }
+  });
+  runtime.spawn({ id: "rev-slot", prompt: "work", reviewPrompt: "check" });
+  const done = await runtime.wait("rev-slot");
+  assert.equal(done.status, "completed");
+  assert.equal(observedDuringReview, 1, "review must not double-increment runtime.active");
+  assert.equal(peakActive, 1);
+  assert.equal(runtime.active, 0);
+});
+
+test("subagent-engine extension: rebuilds workspace on session_start, forwards role allowedTools, and waits on session_shutdown", async (t) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const ws1 = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sub-ws1-"));
+  const ws2 = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sub-ws2-"));
+  const prevCwd = process.cwd();
+  t.after(async () => {
+    process.chdir(prevCwd);
+    const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+    await resetTelemetryHubs();
+    fs.rmSync(ws1, { recursive: true, force: true });
+    fs.rmSync(ws2, { recursive: true, force: true });
+  });
+  const fakeScript = path.join(ws2, "delayed-exit.mjs");
+  fs.writeFileSync(fakeScript, "setTimeout(() => console.log('ok'), 4000);\n", "utf8");
+  fs.mkdirSync(path.join(ws2, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(ws2, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    sandbox: { defaultTier: "host" },
+    subagents: {
+      piEntry: fakeScript,
+      budgets: { maxRetries: 2 },
+      isolation: { enabled: true }
+    }
+  }), "utf8");
+
+  const { default: subagentEngine } = await import("../.pi/extensions/subagent-engine.ts");
+  const tools = new Map();
+  const handlers = new Map();
+  const mockPi = {
+    registerTool(def) { tools.set(def.name, def); },
+    on(ev, fn) {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    },
+    events: { emit() {} },
+    sendMessage() {}
+  };
+  process.chdir(ws1);
+
+  subagentEngine(mockPi);
+  for (const h of handlers.get("session_start") ?? []) {
+    await h({ reason: "startup" }, { cwd: ws2, sessionManager: { getSessionId: () => "s-ws2" } });
+  }
+
+  // 验证 role=expert 绑定只读工具白名单并在 workspace 2 持久化状态
+  const scheduled = await tools.get("subagent_schedule").execute("tc-sched", {
+    nodes: [{ name: "audit", prompt: "inspect", role: "expert" }]
+  });
+  assert.equal(scheduled.details.scheduled, 1);
+  assert.ok(fs.existsSync(path.join(ws2, ".pi", "runtime", "subagents", "events.jsonl")), "stateStore must follow session_start ctx.cwd");
+
+  // 触发 session_shutdown，验证其真正等待在途子代理收敛而非空数组立刻返回
+  for (const h of handlers.get("session_shutdown") ?? []) {
+    await h({ reason: "quit" });
+  }
+  const checked = await tools.get("subagent_check").execute("tc-chk", { id: scheduled.details.nodes[0].id });
+  assert.equal(checked.details.status.status, "cancelled");
+});

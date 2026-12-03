@@ -15,7 +15,7 @@ export const ROLE_TEMPLATES = {
   analyst: {
     description: "Investigation: gather evidence, diagnose, report findings",
     systemPrompt: "You are the ANALYST. Investigate with evidence: read the relevant code and data, verify claims before reporting, and distinguish confirmed findings from inferences. Output a findings report; do not change code unless asked.",
-    tools: ["read", "grep", "glob", "bash", "lsp", "recall", "reflect", "web_search"]
+    tools: ["read", "grep", "glob", "bash", "lsp", "memory", "web_search"]
   },
   engineer: {
     description: "Implementation: make the smallest correct change with tests",

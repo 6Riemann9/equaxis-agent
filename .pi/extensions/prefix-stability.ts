@@ -1,5 +1,6 @@
-import path from "node:path";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { createPrefixTracker, hashPrompt, stablePrefixStats } from "../../src/prefix-stability.mjs";
@@ -13,15 +14,73 @@ function readState(filePath: string): { sample?: string } | null {
 }
 
 function writeState(filePath: string, state: { sample: string; at: string }): void {
+  const dir = path.dirname(filePath);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    // Atomic replace: concurrent writers (subagent processes share the file)
-    // must never observe a half-written sample.
-    const tmpPath = `${filePath}.tmp-${process.pid}`;
+    fs.mkdirSync(dir, { recursive: true });
+    // 使用 PID + UUID 隔离临时文件并在 Windows EPERM/EEXIST 场景执行安全回退替换
     fs.writeFileSync(tmpPath, JSON.stringify(state), "utf8");
-    fs.renameSync(tmpPath, filePath);
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if ((code === "EPERM" || code === "EEXIST" || code === "EBUSY") && fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+        fs.renameSync(tmpPath, filePath);
+      } else {
+        throw err;
+      }
+    }
   } catch {
-    // Observability only.
+    // 仅用于可观测记录，写状态失败绝不阻塞推理主流程
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // 忽略临时文件清理异常
+      }
+    }
+  }
+}
+
+function buildToolManifestSummary(pi: ExtensionAPI): {
+  header: string;
+  toolCount: number;
+  toolManifestSha: string | null;
+} {
+  if (typeof pi.getAllTools !== "function") {
+    return { header: "", toolCount: 0, toolManifestSha: null };
+  }
+  try {
+    const allTools = pi.getAllTools();
+    const activeNames =
+      typeof pi.getActiveTools === "function" ? new Set(pi.getActiveTools()) : null;
+    const selected = (
+      activeNames && activeNames.size > 0
+        ? allTools.filter((tool) => activeNames.has(tool.name))
+        : allTools
+    )
+      .slice()
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    if (selected.length === 0) {
+      return { header: "", toolCount: 0, toolManifestSha: null };
+    }
+
+    const canonical = selected.map((tool) => ({
+      name: tool.name,
+      description: tool.description ?? "",
+      parameters: tool.parameters ?? null
+    }));
+    const toolManifestSha = hashPrompt(JSON.stringify(canonical));
+    return {
+      header: `[tools:${selected.length}:${toolManifestSha}]\n`,
+      toolCount: selected.length,
+      toolManifestSha
+    };
+  } catch {
+    return { header: "", toolCount: 0, toolManifestSha: null };
   }
 }
 
@@ -34,11 +93,6 @@ function writeState(filePath: string, state: { sample: string; at: string }): vo
  * insight applied to the harness layer: fixed content (system prompt,
  * tool schemas, static skill blocks) must stay a STABLE PREFIX, dynamic
  * content (per-task blocks, session history) must come AFTER it.
- *
- * This extension does not rewrite prompts. It records, per agent start,
- * how much of the system prompt was a byte-stable prefix vs the previous
- * request, traces the stats, and exposes a /equaxis-prefix command so the
- * cache friendliness of Equaxis's prompt assembly is observable.
  */
 
 interface PrefixStats {
@@ -54,16 +108,24 @@ interface PrefixStats {
 export default function equaxisPrefixStability(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "prefix-stability", pi });
   const tracker = createPrefixTracker({ windowSize: 10 });
-  // Cross-session sample: persist the head of the last system prompt so the
-  // first measurement of a new session can compare against the previous
-  // session (provider caches persist across sessions too).
-  const stateDir = path.join(services.paths.workspace, ".pi", "runtime");
-  const stateFile = path.join(stateDir, "prefix-stability.json");
-  const SAMPLE_CHARS = 20000;
-  let lastSessionSample = readState(stateFile)?.sample ?? "";
+  const SAMPLE_CHARS = 120000;
+  let loadedStateFile = "";
+  let lastSessionSample = "";
+
+  function ensureStateLoaded(ctx?: { cwd?: string }): string {
+    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+      services.configure(ctx.cwd);
+    }
+    const stateFile = path.join(services.paths.telemetryRoot, "prefix-stability.json");
+    if (loadedStateFile !== stateFile) {
+      loadedStateFile = stateFile;
+      lastSessionSample = readState(stateFile)?.sample ?? "";
+    }
+    return stateFile;
+  }
 
   function trace(ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}): void {
-    services.trace.record(ctx, event, data);
+    services.trace.record(ctx, event, { kind: "prefix", ...data });
   }
 
   function updateStatus(ctx: ExtensionContext, stats: PrefixStats): void {
@@ -73,41 +135,54 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", async (event, ctx) => {
     try {
-      const current = String(event.systemPrompt ?? "");
+      const stateFile = ensureStateLoaded(ctx);
+      const currentSystemPrompt = String(event.systemPrompt ?? "");
+      const { header: toolHeader, toolCount, toolManifestSha } = buildToolManifestSummary(pi);
+      // 将活跃工具 Schema 摘要前缀与系统提示词组合纳入一致性统计，使工具抖动可被观测捕获
+      const measuredPrompt = toolHeader ? `${toolHeader}${currentSystemPrompt}` : currentSystemPrompt;
+      const sampleSlice = measuredPrompt.slice(0, SAMPLE_CHARS);
+
       const crossSession = lastSessionSample
-        ? stablePrefixStats(lastSessionSample, current.slice(0, SAMPLE_CHARS))
+        ? stablePrefixStats(lastSessionSample, sampleSlice)
         : null;
-      const stats = tracker.snapshot(current);
+      const stats = tracker.snapshot(measuredPrompt) as PrefixStats;
       const merged = {
         ...stats,
         crossSessionRatio: crossSession ? crossSession.stableRatio : null,
         crossSessionCommon: crossSession ? crossSession.commonPrefixLength : null,
-        promptSha: hashPrompt(current)
+        promptSha: hashPrompt(measuredPrompt),
+        systemPromptSha: hashPrompt(currentSystemPrompt),
+        toolCount,
+        ...(toolManifestSha ? { toolManifestSha } : {})
       };
       trace(ctx, "prefix_stability", merged);
       updateStatus(ctx, merged);
-      lastSessionSample = current.slice(0, SAMPLE_CHARS);
+      lastSessionSample = sampleSlice;
       writeState(stateFile, { sample: lastSessionSample, at: new Date().toISOString() });
     } catch {
       // Observability only: never block agent start on measurement failure.
     }
   });
 
+  pi.on("session_shutdown", async () => {
+    await services.dispose();
+  });
+
   pi.registerCommand("equaxis-prefix", {
     description: "Show system-prompt prefix stability (KVFlow-style cache-friendliness)",
     handler: async (_args, ctx) => {
+      ensureStateLoaded(ctx);
       const history = tracker.history();
       if (!history.length) {
         ctx.ui.notify("No system-prompt measurements yet this session.");
         return;
       }
-      const lines = history.map((entry, index) => {
+      const lines = history.map((entry: { at: string; length: number; commonPrefixLength: number; stableRatio: number }, index: number) => {
         const pct = Math.round(entry.stableRatio * 100);
         return `${String(index + 1).padStart(2)}. ${entry.at.slice(11, 19)}  len=${String(entry.length).padStart(6)}  stable=${String(entry.commonPrefixLength).padStart(6)} (${String(pct).padStart(3)}%)`;
       });
-      const last = history[history.length - 1];
-      const avg = history.reduce((sum, entry) => sum + entry.stableRatio, 0) / history.length;
-      const min = Math.min(...history.map((entry) => entry.stableRatio));
+      const avg = history.reduce((sum: number, entry: { stableRatio: number }) => sum + entry.stableRatio, 0) / history.length;
+      const min = Math.min(...history.map((entry: { stableRatio: number }) => entry.stableRatio));
       const text = [
         `System prompt prefix stability (last ${history.length} requests):`,
         ...lines,

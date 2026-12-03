@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hasRuntimeMarkers, resolveRuntimeRoot, ownPackageRoot } from "../src/runtime-root.mjs";
 import { loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-root-test-"));
@@ -14,6 +17,11 @@ test("hasRuntimeMarkers distinguishes runtime roots from data-only roots", () =>
   const dataOnly = makeTempDir();
   fs.mkdirSync(path.join(dataOnly, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dataOnly, ".pi", "equaxis.json"), '{"schemaVersion":1}');
+  assert.equal(hasRuntimeMarkers(dataOnly), false);
+
+  // Obsolete scripts/memory-json.mjs alone must not mark a directory as a runtime root
+  fs.mkdirSync(path.join(dataOnly, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(dataOnly, "scripts", "memory-json.mjs"), "// obsolete\n");
   assert.equal(hasRuntimeMarkers(dataOnly), false);
 
   const runtime = makeTempDir();
@@ -31,29 +39,34 @@ test("resolveRuntimeRoot borrows the package runtime for data-only roots", () =>
   assert.equal(resolveRuntimeRoot(pkg, pkg), pkg);
 });
 
-test("bundled package config sits between defaults and project layers", () => {
-  // This repo IS a package with .pi/equaxis.json (profile=full); a data-only
-  // workspace must still see bundled installation defaults.
+test("bundled package config sits between defaults and project layers", (t) => {
+  // This repo IS a package with .pi/equaxis.json (profile=standard, costBrake=20);
+  // a data-only workspace must still see bundled installation values overriding defaults.
   const dataOnly = makeTempDir();
+  t.after(() => fs.rmSync(dataOnly, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dataOnly, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dataOnly, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }));
   const layers = loadEquaxisConfigLayers(dataOnly);
-  assert.equal(layers.effective.runtime.profile, "full");
-  assert.equal(layers.bundled?.runtime?.profile, "full");
+  assert.equal(layers.effective.runtime.profile, "standard");
+  assert.equal(layers.bundled?.runtime?.profile, "standard");
   // code defaults remain visible as their own layer
   assert.equal(layers.defaults.runtime.profile, "standard");
+  assert.equal(layers.defaults.reliability.costBrake.maxSessionCostUsd, 2);
+  assert.equal(layers.bundled?.reliability?.costBrake?.maxSessionCostUsd, 20);
+  assert.equal(layers.effective.reliability.costBrake.maxSessionCostUsd, 20);
 });
 
-test("project layer overrides bundled and global layers", () => {
+test("project layer overrides bundled and global layers", (t) => {
   const dataOnly = makeTempDir();
+  t.after(() => fs.rmSync(dataOnly, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dataOnly, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dataOnly, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
-    runtime: { profile: "standard" },
+    runtime: { profile: "minimal" },
     memory: { recallLimit: 9 }
   }));
   const layers = loadEquaxisConfigLayers(dataOnly);
-  assert.equal(layers.effective.runtime.profile, "standard");
+  assert.equal(layers.effective.runtime.profile, "minimal");
   assert.equal(layers.effective.memory.recallLimit, 9);
 });
 
@@ -65,4 +78,65 @@ test("ownPackageRoot resolves the package containing the runtime modules", () =>
   assert.equal(fs.existsSync(path.join(pkgRoot, ".pi", "extensions")), true);
   assert.equal(fs.existsSync(path.join(pkgRoot, "scripts")), true);
   assert.equal(hasRuntimeMarkers(pkgRoot), true);
+});
+
+test("scripts/equaxis.mjs supports --profile and EQUAXIS_PROFILE precedence and rejects invalid profiles", () => {
+  const scriptPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const runDoctorJson = (args, extraEnv = {}) => {
+    const stdout = execFileSync(process.execPath, [scriptPath, "--no-banner", "--doctor", "--json", ...args], {
+      cwd: repoRoot,
+      env: { ...process.env, NO_COLOR: "1", EQUAXIS_PROFILE: "", ...extraEnv },
+      encoding: "utf8",
+      windowsHide: true
+    });
+    return JSON.parse(stdout);
+  };
+
+  const defaultDoc = runDoctorJson([]);
+  assert.equal(defaultDoc.ok, true);
+  assert.equal(defaultDoc.runtimeProfile, "standard");
+  assert.equal(defaultDoc.profileSource, "config");
+
+  const envDoc = runDoctorJson([], { EQUAXIS_PROFILE: "minimal" });
+  assert.equal(envDoc.ok, true);
+  assert.equal(envDoc.runtimeProfile, "minimal");
+  assert.equal(envDoc.profileSource, "env");
+  assert.equal(envDoc.unifiedConfig?.runtime?.profile, "minimal");
+
+  const cliDoc = runDoctorJson(["--profile", "full"], { EQUAXIS_PROFILE: "minimal" });
+  assert.equal(cliDoc.ok, true);
+  assert.equal(cliDoc.runtimeProfile, "full");
+  assert.equal(cliDoc.profileSource, "cli");
+
+  const eqCliDoc = runDoctorJson(["--profile=raw"], { EQUAXIS_PROFILE: "minimal" });
+  assert.equal(eqCliDoc.ok, true);
+  assert.equal(eqCliDoc.runtimeProfile, "raw");
+  assert.equal(eqCliDoc.profileSource, "cli");
+
+  const badCli = spawnSync(process.execPath, [scriptPath, "--profile", "bogus"], {
+    cwd: repoRoot,
+    env: { ...process.env, NO_COLOR: "1", EQUAXIS_PROFILE: "" },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.notEqual(badCli.status, 0);
+  assert.match(badCli.stderr, /invalid --profile/i);
+
+  const missingCliVal = spawnSync(process.execPath, [scriptPath, "--profile"], {
+    cwd: repoRoot,
+    env: { ...process.env, NO_COLOR: "1", EQUAXIS_PROFILE: "" },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.notEqual(missingCliVal.status, 0);
+  assert.match(missingCliVal.stderr, /--profile requires a value/i);
+
+  const badEnv = spawnSync(process.execPath, [scriptPath, "--no-banner", "--doctor", "--json"], {
+    cwd: repoRoot,
+    env: { ...process.env, NO_COLOR: "1", EQUAXIS_PROFILE: "nonexistent" },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.notEqual(badEnv.status, 0);
+  assert.match(badEnv.stderr, /invalid EQUAXIS_PROFILE/i);
 });

@@ -37,6 +37,25 @@ function isPortableAbsolute(value) {
   return path.isAbsolute(value) || /^([A-Za-z]:[\\/]|[\\/]{2})/.test(value);
 }
 
+/**
+ * 校验 memory.rootDir：允许受控自定义绝对路径（拒绝 UNC、无斜杠盘符及 .. 遍历），相对路径禁止越界工作区。
+ */
+function assertMemoryRootDir(value, configPath, field) {
+  if (typeof value !== "string" || !value.trim() || value.includes("\0")) {
+    throw configError(configPath, field, "must be a non-empty path");
+  }
+  if (/^[A-Za-z]:(?![/\\])/.test(value) || /^(?:\\\\|\/\/)/.test(value)) {
+    throw configError(configPath, field, "must stay inside the workspace");
+  }
+  const segments = value.replaceAll("\\", "/").split("/");
+  if (segments.includes("..")) {
+    throw configError(configPath, field, "must stay inside the workspace");
+  }
+  if (!isPortableAbsolute(value)) {
+    assertLocalPath(value, configPath, field);
+  }
+}
+
 function assertExternalRoots(value, configPath) {
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim() || item.includes("\0"))) {
     throw configError(configPath, "reliability.approval.externalEditRoots", "must be an array of non-empty paths");
@@ -159,22 +178,51 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
 
   assertRecord(config.memory, configPath, "memory");
   for (const field of ["enabled", "autoRecall"]) assertBoolean(config.memory[field], configPath, `memory.${field}`);
-  for (const field of ["pythonCommand", "rootDir", "defaultWing", "defaultRoom"]) {
-    if (typeof config.memory[field] !== "string" || !config.memory[field].trim() || config.memory[field].includes("\0")) {
-      throw configError(configPath, `memory.${field}`, "must be a non-empty string");
+  if (!["file", "unconfigured"].includes(config.memory.backend)) {
+    throw configError(configPath, "memory.backend", "must be file or unconfigured");
+  }
+  if (!["project-global", "workspace"].includes(config.memory.storage)) {
+    throw configError(configPath, "memory.storage", "must be project-global or workspace");
+  }
+  for (const field of ["pythonCommand", "defaultWing", "defaultRoom"]) {
+    if (config.memory[field] !== undefined) {
+      if (typeof config.memory[field] !== "string" || !config.memory[field].trim() || config.memory[field].includes("\0")) {
+        throw configError(configPath, `memory.${field}`, "must be a non-empty string");
+      }
     }
   }
-  assertLocalPath(config.memory.rootDir, configPath, "memory.rootDir");
+  assertMemoryRootDir(config.memory.rootDir, configPath, "memory.rootDir");
   assertInteger(config.memory.recallLimit, configPath, "memory.recallLimit", 1, 100);
   assertInteger(config.memory.maxContextChars, configPath, "memory.maxContextChars", 256, 1_000_000);
   assertInteger(config.memory.maxStoredMessageChars, configPath, "memory.maxStoredMessageChars", 256, 1_000_000);
-  assertInteger(config.memory.requestTimeoutMs, configPath, "memory.requestTimeoutMs", 100, 600_000);
+  if (config.memory.requestTimeoutMs !== undefined) {
+    assertInteger(config.memory.requestTimeoutMs, configPath, "memory.requestTimeoutMs", 100, 600_000);
+  }
   assertRecord(config.memory.governance, configPath, "memory.governance");
   assertBoolean(config.memory.governance.enabled, configPath, "memory.governance.enabled");
   assertLocalPath(config.memory.governance.auditPath, configPath, "memory.governance.auditPath");
   assertRecord(config.memory.governance.retentionDays, configPath, "memory.governance.retentionDays");
   for (const tier of ["hot", "warm", "cold"]) {
     assertInteger(config.memory.governance.retentionDays[tier], configPath, `memory.governance.retentionDays.${tier}`, 1, 36500);
+  }
+  assertRecord(config.memory.dream, configPath, "memory.dream");
+  assertBoolean(config.memory.dream.enabled, configPath, "memory.dream.enabled");
+  assertBoolean(config.memory.dream.onShutdown, configPath, "memory.dream.onShutdown");
+  assertInteger(config.memory.dream.minIntervalHours, configPath, "memory.dream.minIntervalHours", 1, 720);
+  assertInteger(config.memory.dream.minNewSessions, configPath, "memory.dream.minNewSessions", 1, 1000);
+  if (config.memory.dream.maxEntries !== undefined) {
+    assertInteger(config.memory.dream.maxEntries, configPath, "memory.dream.maxEntries", 1, 500);
+  }
+  for (const field of ["provider", "model"]) {
+    if (config.memory.dream[field] !== undefined && (typeof config.memory.dream[field] !== "string" || config.memory.dream[field].includes("\0"))) {
+      throw configError(configPath, `memory.dream.${field}`, "must be a string");
+    }
+  }
+  if (config.memory.segmentation !== undefined) {
+    assertRecord(config.memory.segmentation, configPath, "memory.segmentation");
+    assertBoolean(config.memory.segmentation.enabled, configPath, "memory.segmentation.enabled");
+    assertNumber(config.memory.segmentation.threshold, configPath, "memory.segmentation.threshold", 0, 1);
+    assertInteger(config.memory.segmentation.maxSegmentChars, configPath, "memory.segmentation.maxSegmentChars", 100, 100_000);
   }
 
   assertRecord(config.skills, configPath, "skills");
@@ -249,5 +297,151 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
   assertBoolean(config.subagents.isolation.worktree, configPath, "subagents.isolation.worktree");
   assertLocalPath(config.subagents.isolation.outputRoot, configPath, "subagents.isolation.outputRoot");
   assertNonEmptyStringArray(config.subagents.isolation.extraEnvAllowlist, configPath, "subagents.isolation.extraEnvAllowlist");
+  if (config.subagents.isolation.tier !== undefined && !["host", "worktree", "os-sandbox", "container", "ssh"].includes(config.subagents.isolation.tier)) {
+    throw configError(configPath, "subagents.isolation.tier", "must be host, worktree, os-sandbox, container, or ssh");
+  }
+
+  assertRecord(config.sandbox, configPath, "sandbox");
+  assertBoolean(config.sandbox.enabled, configPath, "sandbox.enabled");
+  if (!["host", "worktree", "os-sandbox", "container", "ssh"].includes(config.sandbox.defaultTier)) {
+    throw configError(configPath, "sandbox.defaultTier", "must be host, worktree, os-sandbox, container, or ssh");
+  }
+  assertBoolean(config.sandbox.fallbackAllowed, configPath, "sandbox.fallbackAllowed");
+
+  assertRecord(config.sandbox.network, configPath, "sandbox.network");
+  if (!["none", "loopback", "allowlist", "full"].includes(config.sandbox.network.policy)) {
+    throw configError(configPath, "sandbox.network.policy", "must be none, loopback, allowlist, or full");
+  }
+  assertNonEmptyStringArray(config.sandbox.network.allowedHosts, configPath, "sandbox.network.allowedHosts");
+
+  assertRecord(config.sandbox.escalation, configPath, "sandbox.escalation");
+  if (!["prompt", "deny"].includes(config.sandbox.escalation.mode)) {
+    throw configError(configPath, "sandbox.escalation.mode", "must be prompt or deny");
+  }
+  assertBoolean(config.sandbox.escalation.rememberApprovedHosts, configPath, "sandbox.escalation.rememberApprovedHosts");
+
+  assertRecord(config.sandbox.windows, configPath, "sandbox.windows");
+  if (!["auto", "restricted-token", "elevated-user", "fallback"].includes(config.sandbox.windows.engine)) {
+    throw configError(configPath, "sandbox.windows.engine", "must be auto, restricted-token, elevated-user, or fallback");
+  }
+  if (typeof config.sandbox.windows.elevatedUser !== "string" || !config.sandbox.windows.elevatedUser.trim() || config.sandbox.windows.elevatedUser.includes("\0")) {
+    throw configError(configPath, "sandbox.windows.elevatedUser", "must be a non-empty string");
+  }
+  assertBoolean(config.sandbox.windows.cleanupAclOnExit, configPath, "sandbox.windows.cleanupAclOnExit");
+  assertInteger(config.sandbox.windows.maxProcesses, configPath, "sandbox.windows.maxProcesses", 1, 1024);
+  assertInteger(config.sandbox.windows.maxMemoryMb, configPath, "sandbox.windows.maxMemoryMb", 64, 65536);
+
+  assertRecord(config.sandbox.container, configPath, "sandbox.container");
+  if (typeof config.sandbox.container.image !== "string" || !config.sandbox.container.image.trim() || config.sandbox.container.image.includes("\0")) {
+    throw configError(configPath, "sandbox.container.image", "must be a non-empty string");
+  }
+  assertBoolean(config.sandbox.container.reuseSession, configPath, "sandbox.container.reuseSession");
+  assertInteger(config.sandbox.container.memoryMb, configPath, "sandbox.container.memoryMb", 64, 65536);
+  assertInteger(config.sandbox.container.pidsLimit, configPath, "sandbox.container.pidsLimit", 8, 4096);
+
+  assertRecord(config.sandbox.ssh, configPath, "sandbox.ssh");
+  for (const field of ["host", "remoteCwd"]) {
+    if (typeof config.sandbox.ssh[field] !== "string" || config.sandbox.ssh[field].includes("\0")) {
+      throw configError(configPath, `sandbox.ssh.${field}`, "must be a string");
+    }
+  }
+  if (config.sandbox.ssh.host.trim().startsWith("-")) {
+    throw configError(configPath, "sandbox.ssh.host", "must not start with '-'");
+  }
+  assertInteger(config.sandbox.ssh.connectTimeoutSec, configPath, "sandbox.ssh.connectTimeoutSec", 1, 300);
+  assertInteger(config.sandbox.ssh.controlPersistSec, configPath, "sandbox.ssh.controlPersistSec", 0, 86400);
+
+  assertRecord(config.observability, configPath, "observability");
+  for (const field of ["enabled", "persist"]) {
+    assertBoolean(config.observability[field], configPath, `observability.${field}`);
+  }
+  if (!["project-global", "workspace"].includes(config.observability.storage)) {
+    throw configError(configPath, "observability.storage", "must be project-global or workspace");
+  }
+  assertLocalPath(config.observability.rootDir, configPath, "observability.rootDir");
+  if (!["full", "preview", "disabled"].includes(config.observability.redactionMode)) {
+    throw configError(configPath, "observability.redactionMode", "must be full, preview, or disabled");
+  }
+  assertInteger(config.observability.maxBufferEvents, configPath, "observability.maxBufferEvents", 10, 50000);
+  assertInteger(config.observability.maxFileBytes, configPath, "observability.maxFileBytes", 4096, 1024 * 1024 * 1024);
+  assertInteger(config.observability.maxFiles, configPath, "observability.maxFiles", 1, 50);
+
+  assertRecord(config.observability.otlp, configPath, "observability.otlp");
+  assertBoolean(config.observability.otlp.enabled, configPath, "observability.otlp.enabled");
+  for (const field of ["endpoint", "tracesEndpoint"]) {
+    const val = config.observability.otlp[field];
+    if (typeof val !== "string" || val.includes("\0")) {
+      throw configError(configPath, `observability.otlp.${field}`, "must be a string");
+    }
+    if (val.trim() && !/^https?:\/\//i.test(val.trim())) {
+      throw configError(configPath, `observability.otlp.${field}`, "must be an http(s) URL");
+    }
+  }
+  if (
+    typeof config.observability.otlp.serviceName !== "string" ||
+    !config.observability.otlp.serviceName.trim() ||
+    config.observability.otlp.serviceName.includes("\0")
+  ) {
+    throw configError(configPath, "observability.otlp.serviceName", "must be a non-empty string");
+  }
+  assertRecord(config.observability.otlp.headers, configPath, "observability.otlp.headers");
+  for (const [hdrKey, hdrVal] of Object.entries(config.observability.otlp.headers)) {
+    if (typeof hdrVal !== "string" || hdrVal.includes("\0")) {
+      throw configError(configPath, `observability.otlp.headers.${hdrKey}`, "must be a string");
+    }
+  }
+  assertInteger(config.observability.otlp.flushIntervalMs, configPath, "observability.otlp.flushIntervalMs", 200, 300000);
+  assertInteger(config.observability.otlp.maxBatchSize, configPath, "observability.otlp.maxBatchSize", 1, 1000);
+  assertInteger(config.observability.otlp.timeoutMs, configPath, "observability.otlp.timeoutMs", 200, 120000);
+
+  if (config.providers !== undefined) {
+    assertRecord(config.providers, configPath, "providers");
+    if (typeof config.providers.default !== "string" || !config.providers.default.trim() || config.providers.default.includes("\0")) {
+      throw configError(configPath, "providers.default", "must be a non-empty string");
+    }
+    assertNonEmptyStringArray(config.providers.fallback, configPath, "providers.fallback");
+    assertRecord(config.providers.thinking, configPath, "providers.thinking");
+    if (!["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(config.providers.thinking.defaultLevel)) {
+      throw configError(configPath, "providers.thinking.defaultLevel", "must be off, minimal, low, medium, high, xhigh, or max");
+    }
+  }
+
+  if (config.compaction !== undefined) {
+    assertRecord(config.compaction, configPath, "compaction");
+    assertBoolean(config.compaction.enabled, configPath, "compaction.enabled");
+    if (!["snapcompact", "context-full", "handoff", "shake", "off"].includes(config.compaction.strategy)) {
+      throw configError(configPath, "compaction.strategy", "must be snapcompact, context-full, handoff, shake, or off");
+    }
+  }
+
+  if (config.intentGate !== undefined) {
+    assertRecord(config.intentGate, configPath, "intentGate");
+    assertBoolean(config.intentGate.enabled, configPath, "intentGate.enabled");
+    if (!Array.isArray(config.intentGate.patterns)) {
+      throw configError(configPath, "intentGate.patterns", "must be an array");
+    }
+  }
+
+  if (config.reliability.eval !== undefined) {
+    assertRecord(config.reliability.eval, configPath, "reliability.eval");
+    for (const field of ["cohort", "versionId"]) {
+      if (config.reliability.eval[field] !== undefined && (typeof config.reliability.eval[field] !== "string" || config.reliability.eval[field].includes("\0"))) {
+        throw configError(configPath, `reliability.eval.${field}`, "must be a string");
+      }
+    }
+  }
+
+  if (config.subagents.evidence !== undefined) {
+    assertRecord(config.subagents.evidence, configPath, "subagents.evidence");
+    assertBoolean(config.subagents.evidence.enabled, configPath, "subagents.evidence.enabled");
+  }
+
+  if (config.desktop !== undefined) {
+    assertRecord(config.desktop, configPath, "desktop");
+    if (config.desktop.home !== undefined && (typeof config.desktop.home !== "string" || config.desktop.home.includes("\0"))) {
+      throw configError(configPath, "desktop.home", "must be a string");
+    }
+  }
+
   return config;
 }

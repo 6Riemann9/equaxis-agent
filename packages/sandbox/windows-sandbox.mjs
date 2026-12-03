@@ -1,0 +1,417 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { resolveNativeAccelerator } from "./native-accelerator.mjs";
+import { killProcessTree } from "./process-tree.mjs";
+
+const DEFAULT_ELEVATED_USER = "equaxis-sandbox";
+
+function matchProtectedName(name, patternLower) {
+  const lower = name.toLowerCase();
+  if (patternLower.startsWith("*.")) {
+    return lower.endsWith(patternLower.slice(1));
+  }
+  if (patternLower === ".env") {
+    return lower === ".env" || lower.startsWith(".env.");
+  }
+  return lower === patternLower;
+}
+
+function collectMatchingPathsRecursive(rootDir, parsedPatterns, out, maxDepth = 8) {
+  const visit = (dirPath, depth) => {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      const relSlash = path.relative(rootDir, fullPath).replaceAll("\\", "/").toLowerCase();
+      let matched = false;
+      for (const pat of parsedPatterns) {
+        if (pat.includes("/")) {
+          if (relSlash === pat || relSlash.endsWith(`/${pat}`)) matched = true;
+        } else if (matchProtectedName(entry.name, pat)) {
+          matched = true;
+        }
+      }
+      if (matched) {
+        out.add(fullPath);
+        if (entry.isDirectory() && entry.name.toLowerCase() === ".git") continue;
+      }
+      if (entry.isDirectory()) {
+        if (entry.name.toLowerCase() === ".git" || entry.name.toLowerCase() === "node_modules") {
+          continue;
+        }
+        visit(fullPath, depth + 1);
+      }
+    }
+  };
+  visit(rootDir, 0);
+}
+
+/**
+ * 将 SandboxSpec.protectedPaths（如 .env, .env.*, .git/, *.key）递归展开为宿主机上真实存在的绝对路径，
+ * 以便 Windows Restricted Token 为其打上显式 NTFS DENY_ACCESS 保护。
+ */
+export function expandProtectedPathsForWindows(spec) {
+  const patterns = Array.isArray(spec?.protectedPaths) ? spec.protectedPaths : [];
+  if (patterns.length === 0) return [];
+
+  const roots = [];
+  for (const r of [spec.projectRoot, spec.cwd, ...(spec.writablePaths ?? [])]) {
+    if (!r) continue;
+    const abs = path.resolve(r);
+    if (!roots.includes(abs)) roots.push(abs);
+  }
+
+  const relativePatterns = [];
+  const out = new Set();
+  for (const rawPattern of patterns) {
+    const clean = String(rawPattern ?? "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
+    if (!clean) continue;
+
+    if (path.isAbsolute(clean)) {
+      if (fs.existsSync(clean)) out.add(path.resolve(clean));
+      continue;
+    }
+    relativePatterns.push(clean.toLowerCase());
+    if (!clean.includes("*")) {
+      for (const root of roots) {
+        const candidate = path.resolve(root, clean);
+        if (fs.existsSync(candidate)) {
+          out.add(candidate);
+        }
+      }
+    }
+  }
+
+  if (relativePatterns.length > 0) {
+    for (const root of roots) {
+      if (fs.existsSync(root)) {
+        collectMatchingPathsRecursive(root, relativePatterns, out, 8);
+      }
+    }
+  }
+  return [...out];
+}
+
+const DEFAULT_KILL_GRACE_MS = 1500;
+
+function invokeSandboxRpc({
+  binaryPath,
+  method,
+  params,
+  spawnImpl = spawn,
+  timeoutMs = 5000,
+  killGraceMs = DEFAULT_KILL_GRACE_MS,
+  signal,
+  onData
+}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawnImpl(binaryPath, [], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const reqId = `sbx-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const runId = params?.runId ?? reqId;
+    let buf = "";
+    let stderrBuf = "";
+    let settled = false;
+    let killSent = false;
+    let graceTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      if (err && child?.pid && child.exitCode === null) {
+        void killProcessTree(child.pid).catch(() => {});
+      }
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const triggerGracefulKill = (fallbackErr) => {
+      if (settled) return;
+      if (method !== "sandbox.exec" || !child.stdin || child.stdin.destroyed) {
+        finish(fallbackErr ?? new Error(`Windows native sandbox "${method}" aborted before cleanup`));
+        return;
+      }
+      if (!killSent) {
+        killSent = true;
+        try {
+          child.stdin.write(
+            JSON.stringify({ id: `kill-${Date.now()}`, method: "sandbox.kill", params: { runId } }) + "\n"
+          );
+        } catch {
+          finish(fallbackErr ?? new Error(`Windows native sandbox "${method}" aborted before cleanup`));
+          return;
+        }
+      }
+      if (!graceTimer) {
+        // 预留宽限期等待 equaxis-native 终止作业并完成 AclCleanupGuard 撤销
+        graceTimer = setTimeout(() => {
+          finish(fallbackErr ?? new Error(`Windows native sandbox "${method}" did not exit cleanly after sandbox.kill`));
+        }, Math.max(100, killGraceMs));
+        graceTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      triggerGracefulKill(new Error(`Windows native sandbox "${method}" aborted`));
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      triggerGracefulKill(new Error(`Windows native sandbox RPC "${method}" timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.setEncoding?.("utf8");
+    child.stdout?.on?.("data", (chunk) => {
+      buf += String(chunk);
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg?.event === "sandbox.data" && msg.payload?.runId === runId && typeof onData === "function") {
+          try {
+            const raw = Buffer.from(String(msg.payload.dataBase64 || ""), "base64");
+            if (raw.length > 0) onData(raw);
+          } catch {
+            // ignore decode failure
+          }
+          continue;
+        }
+        if (msg && msg.id === reqId) {
+          if (msg.ok) finish(null, msg.result);
+          else finish(new Error(String(msg.error || `Native RPC "${method}" failed`)));
+          return;
+        }
+      }
+    });
+
+    child.stderr?.setEncoding?.("utf8");
+    child.stderr?.on?.("data", (chunk) => {
+      if (stderrBuf.length < 4096) stderrBuf += String(chunk);
+    });
+
+    child.once?.("error", (err) => finish(err));
+    child.once?.("close", (code) => {
+      if (!settled) {
+        finish(
+          new Error(`equaxis-native exited (${code}) before "${method}" completed${stderrBuf ? `: ${stderrBuf.trim()}` : ""}`)
+        );
+      }
+    });
+
+    try {
+      const payload = method === "sandbox.exec" ? { ...params, runId } : params;
+      child.stdin.write(JSON.stringify({ id: reqId, method, params: payload ?? {} }) + "\n");
+      if (method !== "sandbox.exec") {
+        // exec 需要保持 stdin 打开以支持 AbortSignal 发送 sandbox.kill
+        child.stdin.end();
+      }
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+/**
+ * 探测 Windows 原生 Rust 内核沙箱（Restricted Token + NTFS ACL + Job Object）就绪状态。
+ */
+export async function probeWindowsNativeSandbox({
+  platform = process.platform,
+  repoRoot,
+  explicitPath,
+  env = process.env,
+  elevatedUser = DEFAULT_ELEVATED_USER,
+  spawnImpl = spawn,
+  existsSyncImpl = fs.existsSync
+} = {}) {
+  if (platform !== "win32") {
+    return {
+      available: false,
+      kernelIsolated: false,
+      engine: "unsupported",
+      binary: null,
+      elevatedUser,
+      elevatedUserReady: false,
+      detail: `Windows native sandbox unsupported on ${platform}`
+    };
+  }
+
+  const acc = resolveNativeAccelerator({ repoRoot, explicitPath, env, platform, existsSyncImpl });
+  if (!acc.available || !acc.binaryPath) {
+    return {
+      available: false,
+      kernelIsolated: false,
+      engine: "win-restricted",
+      binary: null,
+      elevatedUser,
+      elevatedUserReady: false,
+      detail: "equaxis-native.exe missing (using env-scrub & temp fallback; run cargo build --release)"
+    };
+  }
+
+  try {
+    const res = await invokeSandboxRpc({
+      binaryPath: acc.binaryPath,
+      method: "sandbox.probe",
+      params: { elevatedUser },
+      spawnImpl,
+      timeoutMs: 3500
+    });
+    return {
+      available: Boolean(res?.supported),
+      kernelIsolated: Boolean(res?.kernelIsolated),
+      restrictedToken: Boolean(res?.restrictedToken),
+      aclIsolation: Boolean(res?.aclIsolation),
+      jobObject: Boolean(res?.jobObject),
+      engine: String(res?.engine ?? "windows-restricted-token"),
+      binary: acc.binaryPath,
+      elevatedUser: String(res?.elevatedUser ?? elevatedUser),
+      elevatedUserReady: Boolean(res?.elevatedUserReady),
+      detail: String(res?.detail ?? "Windows Restricted Token ready")
+    };
+  } catch (err) {
+    return {
+      available: false,
+      kernelIsolated: false,
+      engine: "win-restricted",
+      binary: acc.binaryPath,
+      elevatedUser,
+      elevatedUserReady: false,
+      detail: `equaxis-native probe failed (${err instanceof Error ? err.message : String(err)}); build release binary`
+    };
+  }
+}
+
+/**
+ * 通过 equaxis-native 在真实 Windows Restricted Token + NTFS ACL + Job Object 中执行子进程。
+ */
+export async function execInWindowsNativeSandbox(
+  spec,
+  command,
+  args = [],
+  {
+    binaryPath,
+    env = {},
+    isolatedTempDir,
+    onData,
+    signal,
+    spawnImpl = spawn
+  } = {}
+) {
+  if (!binaryPath) {
+    throw new Error("execInWindowsNativeSandbox: binaryPath is required");
+  }
+  const runId = `wsbx-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const winCfg = spec.windowsSandbox ?? {};
+  const rpcTimeoutMs = Math.max(2000, Number(spec.timeoutMs ?? 60_000) + 5000);
+  const protectedTargets = expandProtectedPathsForWindows(spec);
+
+  const result = await invokeSandboxRpc({
+    binaryPath,
+    method: "sandbox.exec",
+    params: {
+      runId,
+      command,
+      args: Array.isArray(args) ? args.map(String) : [],
+      cwd: spec.cwd,
+      writablePaths: spec.writablePaths ?? [],
+      protectedPaths: protectedTargets,
+      isolatedTempDir: isolatedTempDir ?? undefined,
+      env: Object.fromEntries(
+        Object.entries(env).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])
+      ),
+      timeoutMs: spec.timeoutMs ?? 60_000,
+      cleanupAclOnExit: winCfg.cleanupAclOnExit !== false,
+      maxProcesses: winCfg.maxProcesses ?? 64,
+      maxMemoryMb: winCfg.maxMemoryMb ?? 2048
+    },
+    spawnImpl,
+    timeoutMs: rpcTimeoutMs,
+    signal,
+    onData
+  });
+
+  return {
+    exitCode: typeof result?.exitCode === "number" ? result.exitCode : 1,
+    stdout: String(result?.stdout ?? ""),
+    stderr: String(result?.stderr ?? ""),
+    timedOut: Boolean(result?.timedOut),
+    aborted: Boolean(result?.aborted),
+    durationMs: Number(result?.durationMs ?? 0),
+    engine: String(result?.engine ?? "windows-restricted-token"),
+    kernelIsolated: Boolean(result?.kernelIsolated),
+    aclCleaned: Boolean(result?.aclCleaned)
+  };
+}
+
+/**
+ * 生成可审阅的管理员 PowerShell 脚本，用于在宿主机上可选创建/卸载专用低权限 Windows 沙箱账户。
+ */
+export function generateWindowsSandboxUserSetupScript({ username = DEFAULT_ELEVATED_USER } = {}) {
+  const safeUser = String(username || DEFAULT_ELEVATED_USER).replace(/[^A-Za-z0-9._-]/g, "");
+  return [
+    `# Equaxis Windows Sandbox Optional Dedicated Low-Privilege Account Setup`,
+    `# Run inside an elevated PowerShell window (Run as Administrator).`,
+    `param([switch]$Uninstall)`,
+    `$ErrorActionPreference = 'Stop'`,
+    `$Account = '${safeUser}'`,
+    `if ($Uninstall) {`,
+    `  if (Get-LocalUser -Name $Account -ErrorAction SilentlyContinue) {`,
+    `    Remove-LocalUser -Name $Account`,
+    `    Write-Host "[equaxis-sandbox] Removed local sandbox account '$Account'."`,
+    `  } else {`,
+    `    Write-Host "[equaxis-sandbox] Account '$Account' is not present."`,
+    `  }`,
+    `  exit 0`,
+    `}`,
+    `$Bytes = New-Object byte[] 32`,
+    `[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($Bytes)`,
+    `$Password = ConvertTo-SecureString ([Convert]::ToBase64String($Bytes)) -AsPlainText -Force`,
+    `if (-not (Get-LocalUser -Name $Account -ErrorAction SilentlyContinue)) {`,
+    `  New-LocalUser -Name $Account -Password $Password -Description 'Equaxis Sandbox Unprivileged Account' -PasswordNeverExpires -UserMayNotChangePassword | Out-Null`,
+    `}`,
+    `# Remove from default Users interactive login groups if needed; keep minimal privileges`,
+    `Write-Host "[equaxis-sandbox] Account '$Account' is provisioned. Re-run 'equaxis doctor' or '/sandbox probe' to verify."`
+  ].join("\n");
+}

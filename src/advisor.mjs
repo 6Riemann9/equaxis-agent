@@ -1,4 +1,10 @@
-import { RISK } from "./policy.mjs";
+import { RISK } from "#protocol/permission";
+import {
+  NON_SECRET_TOKEN_COUNT_KEY_RE,
+  SENSITIVE_KEY_RE,
+  STRUCTURAL_METADATA_KEYS,
+  redactSecretText
+} from "#protocol/secrets";
 
 const DEFAULT_TRIGGERS = Object.freeze(["high_risk_tool", "complex_plan", "result_review"]);
 
@@ -18,17 +24,33 @@ export function shouldConsultAdvisor(input = {}, config = {}) {
   return { consult: false, reason: "no advisor trigger matched" };
 }
 
-function redact(value) {
-  const sensitive = /^(?:api[_-]?key|password|secret|token|access[_-]?token|auth[_-]?token|private[_-]?key)$/i;
+function redactEvidence(value, key = "", depth = 0, seen = new WeakSet()) {
+  if (value === null || value === undefined) return value;
   if (typeof value === "string") {
-    return value.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[REDACTED]")
-      .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]");
+    const isStructural = Boolean(key && STRUCTURAL_METADATA_KEYS.has(key));
+    return redactSecretText(value, { structuralKey: isStructural });
   }
-  if (Array.isArray(value)) return value.map(redact);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, sensitive.test(key) ? "[REDACTED]" : redact(child)]));
+  if (typeof value !== "object") return value;
+  if (depth >= 12) return "[MAX_DEPTH]";
+  if (seen.has(value)) return "[CIRCULAR]";
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactEvidence(item, "", depth + 1, seen));
   }
-  return value;
+
+  return Object.fromEntries(
+    Object.entries(value).map(([childKey, childValue]) => {
+      if (
+        !STRUCTURAL_METADATA_KEYS.has(childKey) &&
+        SENSITIVE_KEY_RE.test(childKey) &&
+        !NON_SECRET_TOKEN_COUNT_KEY_RE.test(childKey)
+      ) {
+        return [childKey, "[REDACTED]"];
+      }
+      return [childKey, redactEvidence(childValue, childKey, depth + 1, seen)];
+    })
+  );
 }
 
 export function buildAdvisorRequest(input = {}, config = {}) {
@@ -42,7 +64,7 @@ export function buildAdvisorRequest(input = {}, config = {}) {
     model: advisor?.model ?? null,
     mode: advisor?.mode ?? "recommend",
     question: input.question ?? "Review this Equaxis decision and return risks, recommendation, and required evidence.",
-    evidence: redact(input.evidence ?? {}),
+    evidence: redactEvidence(input.evidence ?? {}),
     constraints: [
       "Do not execute tools.",
       "Do not approve actions directly; return a recommendation only.",

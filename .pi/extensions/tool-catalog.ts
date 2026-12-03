@@ -55,6 +55,67 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     return candidates.sort((a, b) => b.score - a.score);
   }
 
+  function inferExtensionNamespace(tool: { name: string; namespace?: unknown }): string {
+    if (typeof tool.namespace === "string" && tool.namespace.trim()) return tool.namespace.trim();
+    if (tool.namespace && typeof tool.namespace === "object" && "name" in tool.namespace && typeof (tool.namespace as { name?: unknown }).name === "string") {
+      return String((tool.namespace as { name: string }).name);
+    }
+    const name = tool.name;
+    if (name.startsWith("subagent_")) return "subagent";
+    if (name.startsWith("companion_")) return "companion";
+    if (name.startsWith("ast_")) return "ast";
+    if (name.startsWith("code_graph_")) return "code_graph";
+    if (name.startsWith("wiki_")) return "wiki";
+    if (name.startsWith("skill_")) return "skills";
+    if (name.startsWith("goal_")) return "goal";
+    if (name.startsWith("web_") || ["search", "crawl", "scrape"].includes(name)) return "web";
+    if (name.startsWith("lsp_") || name.startsWith("dap_") || name.startsWith("advisor_")) return "protocol";
+    return "extension";
+  }
+
+  /** 动态索引 Pi 运行时已注册的非 MCP 扩展/内置工具，补全静态 9 工具目录的盲区。 */
+  function liveExtensionCandidates(
+    query: string,
+    namespaceFilter: string | undefined,
+    excludeNames: Set<string>
+  ): Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> {
+    const getAllTools = (pi as unknown as {
+      getAllTools?: () => Array<{ name: string; namespace?: unknown; description?: string; exposure?: string }>;
+    }).getAllTools;
+    if (typeof getAllTools !== "function") return [];
+    let tools: Array<{ name: string; namespace?: unknown; description?: string; exposure?: string }>;
+    try {
+      tools = getAllTools.call(pi) ?? [];
+    } catch {
+      return [];
+    }
+    const queryTokens = String(query ?? "").toLowerCase().split(/[^a-z0-9_.-]+/).filter((token) => token.length > 1);
+    const candidates: Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> = [];
+    for (const tool of tools) {
+      if (!tool?.name || tool.name === "tool_search" || tool.name.startsWith("mcp__")) continue;
+      if (tool.exposure === "hidden") continue;
+      if (excludeNames.has(tool.name)) continue;
+      const ns = inferExtensionNamespace(tool);
+      if (namespaceFilter && namespaceFilter !== ns) continue;
+      const haystack = `${tool.name} ${ns} ${tool.description ?? ""}`.toLowerCase();
+      let score = 0;
+      for (const token of queryTokens) {
+        if (haystack.includes(token)) score += 1;
+        if (tool.name.toLowerCase().includes(token)) score += 2;
+        if (ns.toLowerCase().includes(token)) score += 1;
+      }
+      if (score === 0 && queryTokens.length) continue;
+      candidates.push({
+        name: tool.name,
+        namespace: ns,
+        summary: String(tool.description ?? `Registered tool ${tool.name}`).slice(0, 160),
+        score,
+        kind: tool.exposure === "deferred" ? "deferred" : "extension"
+      });
+    }
+    return candidates.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  }
+
   /** Deferred-load semantics: activate matched MCP tools (additive only) so
    * the model can call them on the next turn. Unknown/hidden names are
    * ignored by the kernel; failures degrade to a no-op. */
@@ -92,10 +153,12 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     parameters: ToolSearchSchema,
     async execute(_toolCallId, params) {
       const mcpResults = liveMcpCandidates(params.query, params.namespace);
-      const activated = activateMatchedMcpTools(pi, mcpResults);
+      const limit = params.limit ?? 5;
       const init = await catalogService.tryEnsure();
       if (!init.ok) {
-        const merged = mcpResults.slice(0, params.limit ?? 5);
+        const fallbackExt = liveExtensionCandidates(params.query, params.namespace, new Set(mcpResults.map((item) => item.name)));
+        const merged = [...mcpResults, ...fallbackExt].slice(0, limit);
+        const activated = activateMatchedMcpTools(pi, merged.filter((item) => item.kind === "mcp" || item.kind === "deferred"));
         return {
           content: [{
             type: "text",
@@ -115,6 +178,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
             activated,
             catalogSize: 0,
             mcpCandidates: mcpResults.length,
+            extensionCandidates: fallbackExt.length,
             degraded: true,
             service: catalogService.name,
             status: init.status,
@@ -125,12 +189,28 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
 
       const defaultToolCatalog = init.value;
       const results = defaultToolCatalog.search(params.query, params);
-      // Merge: MCP candidates first (they are the live, session-specific
-      // surface the static catalog cannot know), then static catalog hits.
-      const merged = [...mcpResults, ...results].slice(0, params.limit ?? 5);
+      const seenNames = new Set<string>([
+        ...mcpResults.map((item) => item.name),
+        ...results.map((item: { name: string }) => item.name)
+      ]);
+      const extResults = liveExtensionCandidates(params.query, params.namespace, seenNames);
+      // 合并静态目录与运行时扩展工具后统一按分数重排，避免低分静态词命中挤占高分扩展工具。
+      const rankedTools = [...results, ...extResults].sort(
+        (a: { name: string; score?: number }, b: { name: string; score?: number }) =>
+          (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name)
+      );
+      const merged = [...mcpResults, ...rankedTools].slice(0, limit);
+      const activated = activateMatchedMcpTools(pi, merged.filter((item) => item.kind === "mcp" || item.kind === "deferred"));
       return {
         content: [{ type: "text", text: JSON.stringify({ query: params.query, candidates: merged, activated }, null, 2) }],
-        details: { query: params.query, candidates: merged, activated, catalogSize: defaultToolCatalog.size, mcpCandidates: mcpResults.length }
+        details: {
+          query: params.query,
+          candidates: merged,
+          activated,
+          catalogSize: defaultToolCatalog.size,
+          mcpCandidates: mcpResults.length,
+          extensionCandidates: extResults.length
+        }
       };
     }
   });

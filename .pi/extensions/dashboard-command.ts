@@ -1,13 +1,38 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { buildRuntimeDashboard, formatRuntimeDashboard, renderRuntimeDashboardLines } from "../../src/runtime-dashboard.mjs";
-import { makeUiKit } from "../../src/ui-kit.mjs";
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+import { formatDoctorReport, runDoctor } from "../../src/runtime-doctor.mjs";
+import { makeUiKit } from "../../src/ui-kit.mjs";
 
 type DashboardArgs = {
   json: boolean;
   fullscreen: boolean;
   plain: boolean;
 };
+
+interface DoctorCheck {
+  name: string;
+  ok?: boolean;
+  status?: boolean;
+  detail: string;
+}
+
+interface DashboardSnapshot {
+  ok: boolean;
+  cwd: string;
+  profile: string;
+  telemetryFile: string;
+  telemetry: ReturnType<ReturnType<typeof createExtensionRuntimeServices>["telemetry"]["stats"]>;
+  metrics: ReturnType<ReturnType<typeof createExtensionRuntimeServices>["telemetry"]["metrics"]>;
+  otlp: ReturnType<ReturnType<typeof createExtensionRuntimeServices>["telemetry"]["otlpStats"]>;
+  doctor: {
+    ok: boolean;
+    runtimeRoot?: string;
+    projectRoot?: string;
+    cwd?: string;
+    checks: DoctorCheck[];
+  };
+}
 
 function parseArgs(raw: unknown): DashboardArgs {
   const text = typeof raw === "string" ? raw : "";
@@ -23,27 +48,89 @@ function commandCwd(ctx: { cwd?: unknown }): string {
   return typeof ctx.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : process.cwd();
 }
 
-function runtimeConfig(ctx: unknown): unknown {
-  const config = (ctx as { services?: { config?: unknown } })?.services?.config;
-  if (!config || typeof config !== "object") return undefined;
-  if ("evaluation" in config || "protocols" in config || "subagents" in config) return config;
-  return undefined;
+function formatRuntimeDashboard(dashboard: DashboardSnapshot): string {
+  const doctorText = formatDoctorReport(dashboard.doctor);
+  const stats = dashboard.telemetry;
+  const m = dashboard.metrics;
+  const otlp = dashboard.otlp;
+  const prefixText = m.prefixStability.samples > 0
+    ? `${(m.prefixStability.avgRatio * 100).toFixed(1)}% (${m.prefixStability.samples} reqs)`
+    : "n/a";
+  return [
+    `Equaxis Runtime Dashboard (profile=${dashboard.profile})`,
+    `Telemetry: ${stats.buffered}/${stats.maxEvents} buffered · total=${stats.totalEmitted} · errors=${m.errorCount} · blocked=${m.blockedCount} · redactions=${m.redactions.total}`,
+    `Telemetry file: ${dashboard.telemetryFile}`,
+    `Tools: ${m.toolCalls} calls · success=${(m.toolSuccessRate * 100).toFixed(1)}% · avg=${m.avgToolLatencyMs}ms · p95=${m.p95ToolLatencyMs}ms`,
+    `LLM & Cost: ${m.llmCalls} calls · tokens=${m.usage.totalTokens} (in=${m.usage.inputTokens} out=${m.usage.outputTokens} cacheRead=${m.usage.cacheReadTokens}) · cost=$${m.costUsd.toFixed(4)} · prefix=${prefixText}`,
+    `OTel OTLP: ${otlp.active ? `${otlp.tracesUrl} (exported=${otlp.exported} queued=${otlp.queued} errors=${otlp.errors})` : "off"}`,
+    "",
+    doctorText,
+  ].join("\n");
 }
 
-function buildDashboard(ctx: { cwd?: unknown }) {
-  const cwd = commandCwd(ctx);
-  return {
-    cwd,
-    dashboard: buildRuntimeDashboard({
-      projectRoot: cwd,
-      cwd,
-      env: process.env,
-      config: runtimeConfig(ctx),
-    }),
-  };
+function renderRuntimeDashboardLines(dashboard: DashboardSnapshot, kit: ReturnType<typeof makeUiKit>): string[] {
+  const m = dashboard.metrics;
+  const otlp = dashboard.otlp;
+  const prefixText = m.prefixStability.samples > 0
+    ? `${(m.prefixStability.avgRatio * 100).toFixed(1)}%`
+    : "n/a";
+  const lines: string[] = [
+    kit.paint("accent", `Runtime Profile: ${dashboard.profile}`),
+    kit.paint(
+      "dim",
+      `Telemetry: ${dashboard.telemetry.buffered}/${dashboard.telemetry.maxEvents} buffered (total=${dashboard.telemetry.totalEmitted}, errors=${m.errorCount}, blocked=${m.blockedCount}, redactions=${m.redactions.total})`,
+    ),
+    kit.paint("dim", `Trace File: ${dashboard.telemetryFile}`),
+    kit.paint(
+      "dim",
+      `Tools: ${m.toolCalls} · success ${(m.toolSuccessRate * 100).toFixed(1)}% · avg ${m.avgToolLatencyMs}ms · p95 ${m.p95ToolLatencyMs}ms`,
+    ),
+    kit.paint(
+      "dim",
+      `LLM/Cost: ${m.llmCalls} calls · ${m.usage.totalTokens} tok (cacheRead=${m.usage.cacheReadTokens}) · $${m.costUsd.toFixed(4)} · prefix=${prefixText}`,
+    ),
+    kit.paint(
+      otlp.active ? "success" : "dim",
+      `OTel OTLP: ${otlp.active ? `active (${otlp.tracesUrl}, exported=${otlp.exported}, errors=${otlp.errors})` : "off"}`,
+    ),
+    "",
+  ];
+  for (const item of dashboard.doctor.checks ?? []) {
+    const ok = Boolean(item.ok ?? item.status);
+    const badge = ok ? kit.paint("success", "PASS") : kit.paint("error", "FAIL");
+    lines.push(`${badge}  ${item.name}: ${item.detail}`);
+  }
+  lines.push("", dashboard.ok ? kit.paint("success", "READY") : kit.paint("error", "NOT READY"));
+  return lines;
 }
 
 export default function dashboardCommandExtension(pi: ExtensionAPI) {
+  const services = createExtensionRuntimeServices({
+    cwd: process.cwd(),
+    extensionId: "dashboard-command",
+    pi,
+  });
+
+  function buildDashboard(ctx: { cwd?: unknown }): { cwd: string; dashboard: DashboardSnapshot } {
+    const cwd = commandCwd(ctx);
+    services.configure(cwd);
+    const doctor = runDoctor({ projectRoot: cwd, cwd, env: process.env });
+    const profile = String(services.config?.runtime?.profile ?? "standard");
+    return {
+      cwd,
+      dashboard: {
+        ok: Boolean(doctor.ok),
+        cwd,
+        profile,
+        telemetryFile: services.paths.telemetryFile,
+        telemetry: services.telemetry.stats(),
+        metrics: services.telemetry.metrics({ includeDisk: true }),
+        otlp: services.telemetry.otlpStats(),
+        doctor,
+      },
+    };
+  }
+
   pi.registerCommand("dashboard", {
     description: "Show the Equaxis runtime dashboard (full = full-screen view, --json = machine readable)",
     handler: async (rawArgs, ctx) => {
@@ -67,15 +154,11 @@ export default function dashboardCommandExtension(pi: ExtensionAPI) {
       }
 
       const { dashboard } = buildDashboard(ctx);
-      ctx.ui.notify(formatRuntimeDashboard(dashboard, { color: false }), "info");
+      ctx.ui.notify(formatRuntimeDashboard(dashboard), "info");
     },
   });
 }
 
-/**
- * Full-screen dashboard viewer: scrollable, theme-rendered, shares the exact
- * same layout as the CLI text output (renderRuntimeDashboardLines).
- */
 class DashboardViewer {
   private offset = 0;
   private cachedWidth = -1;
@@ -83,14 +166,15 @@ class DashboardViewer {
   private cachedLines: string[] = [];
 
   constructor(
-    private readonly dashboard: ReturnType<typeof buildRuntimeDashboard>,
+    private readonly dashboard: DashboardSnapshot,
     private readonly theme: ExtensionContext["ui"]["theme"],
     private readonly done: () => void,
     private readonly requestRender: () => void,
   ) {}
 
   handleInput(data: string): void {
-    const total = this.cachedLines.length;    if (matchesKey(data, "escape") || data === "q" || data === "Q") {
+    const total = this.cachedLines.length;
+    if (matchesKey(data, "escape") || data === "q" || data === "Q") {
       this.done();
       return;
     }
@@ -121,7 +205,7 @@ class DashboardViewer {
       kit.paint("dim", "  Up/Down PgUp/PgDn Home/End scroll · Q/Esc close");
     const bottom = kit.paint(
       "dim",
-      `rows ${lines.length === 0 ? 0 : this.offset + 1}-${this.offset + page.length} of ${lines.length}`
+      `rows ${lines.length === 0 ? 0 : this.offset + 1}-${this.offset + page.length} of ${lines.length}`,
     );
 
     const out = [top, kit.paint("borderMuted", "─".repeat(Math.max(1, width))), ...page, kit.paint("borderMuted", "─".repeat(Math.max(1, width))), bottom];

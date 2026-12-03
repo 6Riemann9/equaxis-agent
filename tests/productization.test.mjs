@@ -66,7 +66,7 @@ function fakeSpawn(calls) {
         { path: ".pi/equaxis.json" },
         { path: ".pi/extensions/contracts.json" },
         { path: ".pi/settings.json" },
-        { path: "pi-web/bin/pi-web.js" },
+        { path: "desktop/package.json" },
         { path: "src/policy.mjs" }
       ] }]);
       return { status: 0, stdout: packJson + "\n", stderr: "" };
@@ -87,11 +87,9 @@ test("install command runs dependency setup and doctor", (t) => {
     npmCommand: "npm"
   });
   assert.equal(report.ok, true);
-  // The npm steps come first; the doctor that follows also probes the protocol
-  // adapters (read-only `--version` calls), which is why the call list is
-  // longer than the two dependency steps.
+  // The npm install step runs first, followed by read-only protocol adapter probes.
   const args = calls.map((item) => item[1]);
-  assert.deepEqual(args.slice(0, 2), [["install"], ["run", "setup:memory"]]);
+  assert.deepEqual(args.slice(0, 1), [["install"]]);
   assert.ok(
     calls.some((item) => String(item[0]).includes("typescript-language-server") || String(item[0]).includes("python")),
     `expected protocol adapter probes, got: ${JSON.stringify(calls.map((item) => item[0]))}`
@@ -166,13 +164,13 @@ test("dry-run update reports planned work without spawning npm", (t) => {
   assert.ok(report.steps.some((item) => item.detail === "skipped by --dry-run"));
 });
 
-test("assertPackFiles requires .pi runtime files and rejects harbor jobs", () => {
+test("assertPackFiles requires .pi runtime files and rejects leaked runtime artifacts", () => {
   const good = [
     "scripts/equaxis.mjs",
     ".pi/equaxis.json",
     ".pi/extensions/contracts.json",
     ".pi/settings.json",
-    "pi-web/bin/pi-web.js",
+    "desktop/package.json",
     "src/policy.mjs"
   ];
   assert.equal(assertPackFiles(good).ok, true);
@@ -182,7 +180,7 @@ test("assertPackFiles requires .pi runtime files and rejects harbor jobs", () =>
   assert.equal(missingPi.ok, false);
   assert.ok(missingPi.issues.some((issue) => issue.includes(".pi/equaxis.json")));
 
-  const leaked = assertPackFiles([...good, "harbor_eval/jobs/budget-x/agent/equaxis.jsonl", "harbor_eval/reports/cycle-001/report.md"]);
+  const leaked = assertPackFiles([...good, ".pi/runtime/traces.jsonl", ".pi/sessions/session-1.jsonl"]);
   assert.equal(leaked.ok, false);
   assert.equal(leaked.leaked.length, 2);
 });
@@ -215,4 +213,20 @@ test("release command fails the package contents gate when .pi files are missing
   const packStep = report.steps.find((item) => item.name === "package contents");
   assert.equal(packStep.status, false);
   assert.ok(packStep.detail.includes(".pi/equaxis.json"));
+});
+
+test("package version 0.6.0 matches desktop and Rust native manifest without setup-python.mjs", () => {
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
+  const cargoToml = fs.readFileSync(path.join(repoRoot, "crates", "equaxis-native", "Cargo.toml"), "utf8");
+  const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+
+  assert.equal(rootPkg.version, "0.6.0");
+  assert.equal(desktopPkg.version, "0.6.0");
+  assert.equal(cargoVersion, "0.6.0");
+  assert.equal(rootPkg.scripts?.["equaxis:minimal"], "node scripts/equaxis.mjs --profile minimal");
+  assert.equal(rootPkg.scripts?.["equaxis:full"], "node scripts/equaxis.mjs --profile full");
+  assert.equal(rootPkg.scripts?.["eval:bench"], "node scripts/eval-benchmark.mjs");
+  assert.equal(fs.existsSync(path.join(repoRoot, "scripts", "setup-python.mjs")), false);
 });

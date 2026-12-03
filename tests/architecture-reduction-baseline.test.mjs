@@ -35,11 +35,7 @@ import {
   validateAndTrackRepair
 } from "../src/harness/loop-guard.mjs";
 import { resolveExternalEditPolicy, requestToolApproval } from "../src/harness/approval-flow.mjs";
-import {
-  compactToolInput,
-  createHarnessTraceRecorder,
-  sanitizeTracePayload
-} from "../src/harness/trace-recorder.mjs";
+import { createMemoryTelemetrySink, redactSensitiveValue } from "#observability";
 import * as facadeConfig from "../src/equaxis-config.mjs";
 import { DEFAULT_EQUAXIS_CONFIG } from "../src/config/defaults.mjs";
 import { mergeConfig, migrateEquaxisConfig } from "../src/config/merge.mjs";
@@ -91,7 +87,7 @@ function makeMockCtx(cwd, { hasUI = false } = {}) {
 test("minimal profile excludes optional extensions and raw loads zero Equaxis extensions", () => {
   const manifest = loadExtensionContractManifest(repoRoot);
   const minimalSelection = profileExtensionSelection("minimal");
-  for (const excluded of ["memory", "web-crawler", "tool-catalog", "tool-scheduler", "protocol-tools", "skills", "subagent-engine", "pi-web-command"]) {
+  for (const excluded of ["memory", "web-crawler", "tool-catalog", "tool-scheduler", "protocol-tools", "skills", "subagent-engine", "desktop-command"]) {
     assert.equal(minimalSelection.enabled.includes(excluded), false, `minimal must exclude ${excluded}`);
   }
 
@@ -256,6 +252,7 @@ test("four optional extensions load in subprocess with zero heavy imports and st
 
   const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
     cwd: repoRoot,
+    env: { ...process.env, EQUAXIS_HOME: path.join(workspace, ".equaxis-home") },
     encoding: "utf8",
     timeout: 45_000
   });
@@ -306,7 +303,15 @@ test("four optional extensions load in subprocess with zero heavy imports and st
 
 test("four optional extensions degrade cleanly on lazy-load failure without crashing and recover via reset()", async (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-lazy-degrade-"));
-  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const prevEquaxisHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(workspace, ".equaxis-home");
+  const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+  t.after(async () => {
+    await resetTelemetryHubs();
+    if (prevEquaxisHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEquaxisHome;
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
 
   const [
     { default: webCrawlerExt },
@@ -512,40 +517,40 @@ test("unified contract provides single-pass pipeline across tool-contract, resul
 });
 
 // ---------------------------------------------------------------------------
-// 5. Reliability Harness 拆分模块（trace-recorder / budget / loop / approval）
+// 5. Reliability Harness 拆分模块（observability / budget / loop / approval）
 // ---------------------------------------------------------------------------
 
-test("trace-recorder never persists write/edit file bodies or raw secrets to disk", (t) => {
+test("observability telemetry sink redacts secrets and never writes traces to disk", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-trace-redact-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const traceFile = path.join(root, "traces.jsonl");
 
-  const recorder = createHarnessTraceRecorder({ traceFile });
+  const sink = createMemoryTelemetrySink();
   const secretToken = ["sk", "proj", "abcdefghijklmnop123456"].join("-");
   const writeBody = "const SECRET_PAYLOAD_SHOULD_NEVER_PERSIST = true;";
 
-  const compactedWrite = compactToolInput("write", { path: "src/app.mjs", content: writeBody }, false);
-  assert.equal("content" in compactedWrite, false);
-  assert.equal(compactedWrite.path, "src/app.mjs");
-
-  const sanitized = sanitizeTracePayload({
+  const sanitized = redactSensitiveValue({
     toolName: "edit",
-    input: { path: "src/app.mjs", oldText: writeBody, newText: `api_key=${secretToken}` },
-    command: `curl -H "Authorization: Bearer ${secretToken}" https://example.com`
+    apiKey: secretToken,
+    command: `curl -H "Authorization: Bearer ${secretToken}" https://example.com`,
+    nested: { authorization: `Bearer ${secretToken}` }
   });
-  assert.equal("oldText" in sanitized.input, false);
-  assert.equal("newText" in sanitized.input, false);
+  assert.equal(sanitized.apiKey, "[REDACTED]");
+  assert.equal(sanitized.nested.authorization, "[REDACTED]");
   assert.doesNotMatch(JSON.stringify(sanitized), new RegExp(secretToken));
 
-  recorder.record(undefined, "tool_allowed", {
-    toolName: "write",
-    input: { path: "src/secret.mjs", content: writeBody },
-    note: `token=${secretToken}`
+  const env = sink.emit({
+    source: "reliability",
+    event: "tool_allowed",
+    data: {
+      toolName: "write",
+      path: "src/secret.mjs",
+      note: `token=${secretToken}`,
+      bodyPreviewLen: writeBody.length
+    }
   });
-
-  const rawDisk = fs.readFileSync(traceFile, "utf8");
-  assert.doesNotMatch(rawDisk, /SECRET_PAYLOAD_SHOULD_NEVER_PERSIST/);
-  assert.doesNotMatch(rawDisk, new RegExp(secretToken));
+  assert.equal(sink.query().length, 1);
+  assert.doesNotMatch(JSON.stringify(env), new RegExp(secretToken));
+  assert.equal(fs.existsSync(path.join(root, "traces.jsonl")), false);
 });
 
 test("budget-guard, loop-guard, and approval-flow enforce limits, cost brake, loop stop, and externalEditPolicy", async (t) => {

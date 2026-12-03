@@ -45,9 +45,16 @@
       "requires": [],
       "provides": [
         "event:session_start",
+        "event:session_tree",
+        "event:before_agent_start",
+        "event:model_select",
+        "event:turn_start",
         "event:tool_call",
         "event:tool_result",
-        "event:turn_start",
+        "event:turn_end",
+        "event:agent_end",
+        "event:session_shutdown",
+        "event:session_before_fork",
         "flag:equaxis-mode",
         "command:equaxis",
         "command:equaxis-mode",
@@ -71,7 +78,9 @@
       "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
       "failureMode": "degrade",
       "services": [
+        "config",
         "diagnostics",
+        "trace",
         "status"
       ],
       "requires": [],
@@ -101,8 +110,8 @@
       ]
     },
     {
-      "id": "pi-web-command",
-      "entry": "pi-web.ts",
+      "id": "desktop-command",
+      "entry": "desktop.ts",
       "contractVersion": 1,
       "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
       "failureMode": "degrade",
@@ -113,8 +122,70 @@
       ],
       "requires": [],
       "provides": [
-        "command:pi-web"
+        "command:desktop"
       ]
+    },
+    {
+      "id": "sandbox",
+      "entry": "sandbox.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "diagnostics",
+        "trace",
+        "status"
+      ],
+      "requires": [
+        "core:policy"
+      ],
+      "provides": [
+        "tool:bash",
+        "tool:powershell",
+        "command:sandbox",
+        "event:session_start",
+        "event:session_shutdown"
+      ],
+      "promptImpact": {
+        "systemPromptChars": 0,
+        "tools": 2,
+        "notes": "通过 Pi 原生 BashOperations 覆盖 bash/powershell（win32）为 5 层内核与白名单网络沙箱执行"
+      }
+    },
+    {
+      "id": "skills",
+      "entry": "skills.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "diagnostics",
+        "trace",
+        "status"
+      ],
+      "requires": [
+        "core:policy"
+      ],
+      "provides": [
+        "tool:skill_search",
+        "tool:skill_list",
+        "tool:skill_learn",
+        "tool:skill_install",
+        "command:skills",
+        "event:session_start",
+        "event:before_agent_start",
+        "event:turn_start",
+        "event:tool_call",
+        "event:tool_result",
+        "event:agent_end"
+      ],
+      "promptImpact": {
+        "systemPromptChars": "按需(0-3000 tokens)",
+        "tools": 4,
+        "notes": "置前于动态 memory 注入；技能块按查询注入，selectRelevantSkills 预算控制"
+      }
     },
     {
       "id": "memory",
@@ -132,25 +203,19 @@
         "core:policy"
       ],
       "provides": [
-        "tool:memory_search",
-        "tool:recall",
-        "tool:memory_remember",
-        "tool:retain",
-        "tool:memory_add_fact",
-        "tool:memory_graph_search",
-        "tool:learn",
-        "tool:reflect",
-        "tool:memory_query_entity",
-        "tool:memory_edit",
+        "tool:memory",
         "command:memory",
         "command:memory-search",
+        "command:memory-dream",
         "event:session_start",
-        "event:before_agent_start"
+        "event:before_agent_start",
+        "event:agent_end",
+        "event:session_shutdown"
       ],
       "promptImpact": {
-        "systemPromptChars": 300,
-        "tools": 9,
-        "notes": "记忆指令固定注入;recall 等工具按需调用"
+        "systemPromptChars": "按需(0-8000 chars，尾段动态注入)",
+        "tools": 1,
+        "notes": "Anthropic 文件式记忆(memory_20250818): 置于静态/技能前缀之后，避免动态召回打穿 KV Prefix Cache"
       }
     },
     {
@@ -336,36 +401,6 @@
       ]
     },
     {
-      "id": "skills",
-      "entry": "skills.ts",
-      "contractVersion": 1,
-      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
-      "failureMode": "degrade",
-      "services": [
-        "config",
-        "diagnostics",
-        "trace",
-        "status"
-      ],
-      "requires": [
-        "core:policy"
-      ],
-      "provides": [
-        "tool:skill_search",
-        "tool:skill_list",
-        "tool:skill_learn",
-        "tool:skill_install",
-        "command:skills",
-        "event:session_start",
-        "event:before_agent_start"
-      ],
-      "promptImpact": {
-        "systemPromptChars": "按需(0-3000 tokens)",
-        "tools": 4,
-        "notes": "技能块按查询注入,selectRelevantSkills 预算控制"
-      }
-    },
-    {
       "id": "subagent-engine",
       "entry": "subagent-engine.ts",
       "contractVersion": 1,
@@ -386,12 +421,16 @@
         "tool:subagent_list",
         "tool:subagent_cancel",
         "tool:subagent_message",
-        "tool:subagent_messages"
+        "tool:subagent_messages",
+        "tool:subagent_check",
+        "event:session_start",
+        "event:agent_settled",
+        "event:session_shutdown"
       ],
       "promptImpact": {
         "systemPromptChars": 0,
-        "tools": 1,
-        "notes": "subagent_schedule 工具;子代理为独立进程,不占主上下文"
+        "tools": 8,
+        "notes": "8 个 subagent DAG 调度与状态检查工具；子代理为受控隔离进程，不占主上下文"
       }
     },
     {
@@ -447,28 +486,6 @@
       ]
     },
     {
-      "id": "prefix-stability",
-      "entry": "prefix-stability.ts",
-      "contractVersion": 1,
-      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
-      "failureMode": "degrade",
-      "services": [
-        "trace",
-        "status"
-      ],
-      "requires": [],
-      "provides": [
-        "event:before_agent_start",
-        "command:equaxis-prefix",
-        "observability:prefix-stability"
-      ],
-      "promptImpact": {
-        "systemPromptChars": 0,
-        "tools": 0,
-        "notes": "只读观测,零注入;prompt 指纹/稳定比 trace"
-      }
-    },
-    {
       "id": "intent-gate",
       "entry": "intent-gate.ts",
       "contractVersion": 1,
@@ -486,7 +503,7 @@
       "promptImpact": {
         "systemPromptChars": "按命中(0-400)",
         "tools": 0,
-        "notes": "regex 命中才注入模式指令,零模型成本"
+        "notes": "置于静态前缀与 prefix-stability 之前；regex 命中才追加模式指令，零模型成本"
       }
     },
     {
@@ -606,6 +623,28 @@
         "systemPromptChars": 0,
         "tools": 1,
         "notes": "Settings panel for viewing and modifying Equaxis configuration"
+      }
+    },
+    {
+      "id": "prefix-stability",
+      "entry": "prefix-stability.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "trace",
+        "status"
+      ],
+      "requires": [],
+      "provides": [
+        "event:before_agent_start",
+        "command:equaxis-prefix",
+        "observability:prefix-stability"
+      ],
+      "promptImpact": {
+        "systemPromptChars": 0,
+        "tools": 0,
+        "notes": "置于全部注入扩展之后做只读观测，零注入；prompt 指纹/稳定比 trace"
       }
     }
   ]

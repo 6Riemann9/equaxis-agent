@@ -26,7 +26,110 @@ import { createNotifier } from "../src/companion-notify.mjs";
 import { createDefaultContextEnricher, runCompanionWorker, parsePiJsonReply, parsePiUsage } from "../src/companion-runtime.mjs";
 import { createPiJsonExecutor } from "../src/subagent-executor.mjs";
 import { resolveRuntimeRoot, ownPackageRoot } from "../src/runtime-root.mjs";
-import { BACKEND_ORDER, createBackendSpawnWrapper, formatBackendChoice, listBackends, resolveBackend } from "../src/companion-backends.mjs";
+import {
+  buildContainerInvocation,
+  buildLinuxBwrapInvocation,
+  buildMacosSeatbeltInvocation,
+  buildWindowsRestrictedInvocation
+} from "#sandbox/os-backends";
+import { probeSandboxEnvironments } from "#sandbox/probe";
+import { buildSshInvocation } from "#sandbox/ssh-backend";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
+
+const BACKEND_ORDER = ["directory", "bwrap", "container", "ssh"];
+const BACKEND_TO_TIER = {
+  directory: "host",
+  bwrap: "os-sandbox",
+  container: "container",
+  ssh: "ssh"
+};
+
+async function listBackends() {
+  const probe = await probeSandboxEnvironments();
+  return BACKEND_ORDER.map((id) => {
+    const tierInfo = probe.byTier[BACKEND_TO_TIER[id]];
+    return {
+      id,
+      tier: BACKEND_TO_TIER[id],
+      label: tierInfo?.label ?? id,
+      available: Boolean(tierInfo?.available),
+      isolation: tierInfo?.kernelIsolated ? "kernel" : (id === "directory" ? "none" : "process"),
+      detail: tierInfo?.detail ?? "unavailable",
+      engine: tierInfo?.engine ?? null,
+      binary: tierInfo?.binary ?? null
+    };
+  });
+}
+
+async function resolveBackend(mode = "auto", options = {}) {
+  const entries = await listBackends(options);
+  const ceiling = String(options.ceiling ?? "bwrap");
+  const ceilingIdx = Math.max(0, BACKEND_ORDER.indexOf(ceiling));
+  if (mode === "auto") {
+    const candidates = entries.slice(0, ceilingIdx + 1).reverse();
+    const chosen = candidates.find((item) => item.available) ?? entries[0];
+    return { backend: chosen, entries };
+  }
+  const match = entries.find((item) => item.id === mode);
+  if (!match) throw new Error(`unknown backend: ${mode}`);
+  if (!match.available) throw new Error(`${mode} unavailable (${match.detail})`);
+  return { backend: match, entries };
+}
+
+function formatBackendChoice(choice) {
+  const b = choice?.backend;
+  if (!b) return "none";
+  return `${b.id} (${b.label}, ${b.detail})`;
+}
+
+function createBackendSpawnWrapper({
+  backend,
+  workspace,
+  projectRoot,
+  homeDir,
+  image,
+  ssh,
+  protectedPaths = [],
+  network = "allowlist",
+  allowedHosts = [],
+  envPolicy,
+  spawnImpl = spawn
+}) {
+  const tier = BACKEND_TO_TIER[backend] ?? "host";
+  const spec = createSandboxSpec({
+    cwd: workspace,
+    projectRoot,
+    tier,
+    writablePaths: [workspace],
+    readOnlyPaths: [projectRoot],
+    protectedPaths: Array.isArray(protectedPaths) ? protectedPaths : [],
+    network: network ?? "allowlist",
+    allowedHosts: Array.isArray(allowedHosts) ? allowedHosts : [],
+    containerImage: image,
+    homeDir: homeDir ?? undefined,
+    ssh: backend === "ssh" && ssh?.host ? ssh : undefined,
+    envPolicy: envPolicy ?? { scrub: true, allowlist: ["HOME"] }
+  });
+  return function wrappedSpawn(command, args, opts = {}) {
+    const baseEnv = opts.env ?? process.env;
+    if (backend === "directory") return spawnImpl(command, args, opts);
+    let inv;
+    if (backend === "bwrap") {
+      inv = process.platform === "linux"
+        ? buildLinuxBwrapInvocation(spec, command, args, { baseEnv })
+        : process.platform === "darwin"
+          ? buildMacosSeatbeltInvocation(spec, command, args, { baseEnv })
+          : buildWindowsRestrictedInvocation(spec, command, args, { baseEnv });
+    } else if (backend === "container") {
+      inv = buildContainerInvocation(spec, command, args, { baseEnv });
+    } else if (backend === "ssh") {
+      inv = buildSshInvocation(spec, command, args, { baseEnv });
+    } else {
+      inv = { command, args, env: baseEnv };
+    }
+    return spawnImpl(inv.command, inv.args, { ...opts, env: inv.env });
+  };
+}
 import { parseDurationMs } from "../src/duration.mjs";
 import { loadModelCatalog, teammateModelArgs } from "../src/model-slots.mjs";
 import { loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
@@ -172,7 +275,7 @@ async function main() {
                                                                    inspect or configure team/teammate USD cost caps
   reset <name>                                                     forget the teammate's conversation (next task starts cold)
   worker [--once] [--poll <ms>] [--concurrency 2] [--context per-teammate|per-task]
-         [--sandbox auto|directory|bwrap|container|microvm|off] [--home isolated|shared]
+         [--sandbox auto|directory|bwrap|container|ssh|off] [--ssh-host <alias>] [--home isolated|shared]
   backends                                                         show execution backends and their availability
                                                                    drain the queue (Ctrl-C to stop)
   serve [--port 7890] [--listen <host>] [--allow-host h:p[,...]] [--no-pwa]
@@ -540,16 +643,11 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
       return fail("routine requires add | list | remove");
     }
     case "backends": {
-      const microvmConfig = {
-        kernel: typeof flags["microvm-kernel"] === "string" ? path.resolve(String(flags["microvm-kernel"])) : null,
-        rootfs: typeof flags["microvm-rootfs"] === "string" ? path.resolve(String(flags["microvm-rootfs"])) : null
-      };
-      const entries = await listBackends({ microvm: microvmConfig });
+      const entries = await listBackends();
       let chosen = null;
       try {
         chosen = await resolveBackend("auto", {
-          ceiling: String(flags["sandbox-ceiling"] ?? "bwrap"),
-          microvm: microvmConfig
+          ceiling: String(flags["sandbox-ceiling"] ?? "bwrap")
         });
       } catch {
         chosen = null;
@@ -566,33 +664,27 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
     case "serve": {
       const isServe = command === "serve";
       const piEntry = defaultPiEntry();
-      // Sandbox: auto = bwrap when available. With the sandbox on, the
-      // default HOME model is "isolated": each teammate gets a private HOME
-      // (sessions/settings) with only credential files re-bound read-only.
+      // Sandbox: auto = os-sandbox (bwrap / seatbelt / Windows Restricted Token) when available.
       const sandboxMode = String(flags.sandbox ?? "auto");
       if (!["auto", "off", ...BACKEND_ORDER].includes(sandboxMode)) {
         return fail(`--sandbox must be auto, off, or one of ${BACKEND_ORDER.join(", ")} (got "${sandboxMode}")`);
       }
       let sandboxed = false;
       let backendId = "directory";
-      // microVM prerequisites come from flags; detection stays honest about
-      // which one is missing instead of "available then failing at task time".
-      const microvmConfig = {
-        kernel: typeof flags["microvm-kernel"] === "string" ? path.resolve(String(flags["microvm-kernel"])) : null,
-        rootfs: typeof flags["microvm-rootfs"] === "string" ? path.resolve(String(flags["microvm-rootfs"])) : null,
-        runtime: typeof flags["microvm-runtime"] === "string" ? String(flags["microvm-runtime"]) : undefined,
-        memoryMb: flags["microvm-memory"] ? Number(flags["microvm-memory"]) : undefined,
-        cpus: flags["microvm-cpus"] ? Number(flags["microvm-cpus"]) : undefined,
-        virtiofsSocket: typeof flags["microvm-virtiofs-socket"] === "string" ? String(flags["microvm-virtiofs-socket"]) : null
-      };
+      const sshConfig = typeof flags["ssh-host"] === "string" && String(flags["ssh-host"]).trim()
+        ? {
+            host: String(flags["ssh-host"]).trim(),
+            remoteCwd: typeof flags["ssh-cwd"] === "string" ? String(flags["ssh-cwd"]).trim() : undefined
+          }
+        : undefined;
+      if (sandboxMode === "ssh" && !sshConfig?.host) {
+        return fail("--sandbox ssh requires --ssh-host <alias>");
+      }
       if (sandboxMode !== "off") {
-        // auto = strongest tier at or below bwrap; an explicit request that is
-        // unavailable is an error, never a silent downgrade.
         let choice;
         try {
           choice = await resolveBackend(sandboxMode === "auto" ? "auto" : sandboxMode, {
-            ceiling: String(flags["sandbox-ceiling"] ?? "bwrap"),
-            microvm: microvmConfig
+            ceiling: String(flags["sandbox-ceiling"] ?? "bwrap")
           });
         } catch (error) {
           return fail(`--sandbox ${sandboxMode}: ${error.message}`);
@@ -650,13 +742,35 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
               // logging must never break a run
             }
           };
+          let effectiveConfig = {};
+          try {
+            effectiveConfig = loadEquaxisConfigLayers(projectRoot).effective ?? {};
+          } catch {
+            effectiveConfig = {};
+          }
+          const sandboxCfg = effectiveConfig.sandbox ?? {};
+          const protectedPaths = Array.isArray(effectiveConfig.reliability?.protectPaths)
+            ? effectiveConfig.reliability.protectPaths
+            : [];
+          const networkPolicy = sandboxCfg.network?.policy ?? "allowlist";
+          const allowedHosts = Array.isArray(sandboxCfg.network?.allowedHosts)
+            ? sandboxCfg.network.allowedHosts
+            : [];
           executor = createPiJsonExecutor({
             piEntry,
             projectRoot,
             cwd: workspacePath,
             args: [...modelArgs, ...sessionArgs],
+            noExtensions: true,
             onOutput,
-            isolation: { enabled: true },
+            isolation: {
+              enabled: true,
+              scrubEnv: true,
+              extraEnvAllowlist: homePath ? ["HOME"] : [],
+              protectedPaths,
+              network: networkPolicy,
+              allowedHosts
+            },
             ...(homePath ? { env: { HOME: homePath } } : {}),
             ...(sandboxed
               ? {
@@ -665,8 +779,11 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
                     workspace: workspacePath,
                     projectRoot,
                     homeDir: homePath,
-                    image: String(flags.image ?? "docker.io/library/node:22-slim"),
-                    microvm: microvmConfig,
+                    image: String(flags.image ?? sandboxCfg.container?.image ?? "docker.io/library/node:22-slim"),
+                    ssh: sshConfig,
+                    protectedPaths,
+                    network: networkPolicy,
+                    allowedHosts,
                     spawnImpl: spawn
                   })
                 }

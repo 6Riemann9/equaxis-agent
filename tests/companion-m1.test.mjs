@@ -5,8 +5,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { CompanionStore, MIN_ROUTINE_INTERVAL_MS } from "../src/companion-store.mjs";
 import { createNotifier } from "../src/companion-notify.mjs";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { buildLinuxBwrapInvocation } from "#sandbox/os-backends";
 import { buildTeammatePrompt, extractResult, parseDirectives, parsePiJsonReply, enqueueDueRoutines, runCompanionWorker } from "../src/companion-runtime.mjs";
-import { buildBwrapArgs, createBwrapSpawnWrapper } from "../src/companion-sandbox.mjs";
 import { parseDurationMs } from "../src/duration.mjs";
 
 function tmpRoot() {
@@ -198,41 +199,40 @@ test("m1 worker: unread inbox is drained into the teammate's prompt exactly once
 
 // ---- sandbox ----
 
-test("m1 sandbox: buildBwrapArgs confines writes to the workspace", () => {
-  const args = buildBwrapArgs({ workspace: "/proj/.pi/companion/workspaces/scout", projectRoot: "/proj", home: "/home/user" });
+test("m1 sandbox: buildLinuxBwrapInvocation confines writes to the workspace", () => {
+  const spec = createSandboxSpec({
+    cwd: "/proj/.pi/companion/workspaces/scout",
+    projectRoot: "/proj",
+    tier: "os-sandbox",
+    writablePaths: ["/proj/.pi/companion/workspaces/scout"]
+  });
+  const inv = buildLinuxBwrapInvocation(spec, "node", ["cli.js"]);
+  const args = inv.args;
   const joined = args.join(" ");
+  assert.equal(inv.command, "bwrap");
   assert.match(joined, /--ro-bind \/usr \/usr/);
-  assert.match(joined, /--ro-bind \/home\/user \/home\/user/);
-  assert.match(joined, /--bind \/home\/user\/\.pi \/home\/user\/\.pi/, "Pi's own state dir stays writable (auth lock files)");
   assert.match(joined, /--ro-bind \/proj \/proj/);
   assert.match(joined, /--bind \/proj\/\.pi\/companion\/workspaces\/scout \/proj\/\.pi\/companion\/workspaces\/scout/);
   assert.match(joined, /--tmpfs \/tmp/);
   assert.match(joined, /--die-with-parent/);
-  // the workspace bind must come after the project ro-bind (later wins)
   assert.ok(args.indexOf("--bind") > args.indexOf("--ro-bind"), "writable workspace bind must follow the read-only project bind");
-  assert.throws(() => buildBwrapArgs({}), /workspace is required/);
+  assert.throws(() => createSandboxSpec({ cwd: "", tier: "os-sandbox" }), /cwd/i);
 });
 
-test("m1 sandbox: spawn wrapper prefixes bwrap and the command", () => {
-  const calls = [];
-  const spawnImpl = (command, args) => {
-    calls.push({ command, args });
-    return { pid: 1 };
-  };
-  const wrapped = createBwrapSpawnWrapper({
-    bwrapPath: "/usr/bin/bwrap",
-    workspace: "/w",
+test("m1 sandbox: bwrap invocation prefixes bwrap and the command", () => {
+  const spec = createSandboxSpec({
+    cwd: "/w",
     projectRoot: "/proj",
-    home: "/home/user",
-    spawnImpl
+    tier: "os-sandbox",
+    writablePaths: ["/w"]
   });
-  wrapped("node", ["cli.js", "--mode", "json", "hi"], { cwd: "/w" });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].command, "/usr/bin/bwrap");
-  const args = calls[0].args;
+  const inv = buildLinuxBwrapInvocation(spec, "node", ["cli.js", "--mode", "json", "hi"], {
+    bwrapPath: "/usr/bin/bwrap"
+  });
+  assert.equal(inv.command, "/usr/bin/bwrap");
+  const args = inv.args;
   assert.equal(args[args.indexOf("--") + 1], "node");
   assert.deepEqual(args.slice(args.indexOf("--") + 1), ["node", "cli.js", "--mode", "json", "hi"]);
-  assert.deepEqual(Object.keys(calls[0]), ["command", "args"]);
 });
 
 // ---- ntfy channel ----

@@ -1,14 +1,14 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { assertPathInsideBase } from "#protocol/path-safety";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { SubagentRuntime } from "../../src/subagent-runtime.mjs";
 import { createPiJsonExecutor } from "../../src/subagent-executor.mjs";
 import { SubagentStateStore } from "../../src/subagent-state-store.mjs";
-import { createFileEvidenceVerifier } from "../../src/subagent-evidence.mjs";
-import { recordWisdom, wisdomPreamble } from "../../src/wisdom-store.mjs";
-import { buildRolePrompt } from "../../src/role-templates.mjs";
+import { buildRolePrompt, roleTools } from "../../src/role-templates.mjs";
 import { createDeferredResultDelivery } from "../../src/deferred-result-delivery.mjs";
 
 interface SubagentEngineConfig {
@@ -31,11 +31,19 @@ interface SubagentEngineConfig {
   };
   isolation?: {
     enabled?: boolean;
+    tier?: string;
+    fallbackAllowed?: boolean;
+    network?: string;
+    allowedHosts?: string[];
+    protectedPaths?: string[];
+    containerImage?: string;
+    ssh?: Record<string, unknown>;
     scrubEnv?: boolean;
     outputRoot?: string;
     extraEnvAllowlist?: string[];
     worktree?: boolean;
   };
+  extensions?: string[];
 }
 
 const resultSchemaParameter = Type.Optional(Type.Object({}, {
@@ -85,35 +93,111 @@ function buildResultContent(snap: { label: string; status: string; error?: strin
 
 export default function subagentEngine(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "subagent-engine", pi });
-  const config = services.config.subagents as SubagentEngineConfig | undefined;
+  let config = services.config.subagents as SubagentEngineConfig | undefined;
 
   // workspaceRoot: resolved at session_start from the actual working directory.
   // Used for stateStore, evidence, wisdom, and goal integration — never for
   // locating the bundled Pi CLI (that's packageRoot).
-  let workspaceRoot = process.cwd();
-
-  const stateStore = config?.persistence?.enabled === false
-    ? null
-    : new SubagentStateStore({ projectRoot: workspaceRoot, rootDir: config?.persistence?.rootDir ?? ".pi/runtime/subagents" });
+  let workspaceRoot = services.paths.workspace;
   const resultDelivery = createDeferredResultDelivery();
   let sessionCtx: ExtensionContext | null = null;
+
+  function buildStateStore(root: string, cfg: SubagentEngineConfig | undefined) {
+    if (cfg?.persistence?.enabled === false) return null;
+    return new SubagentStateStore({
+      projectRoot: root,
+      rootDir: cfg?.persistence?.rootDir ?? ".pi/runtime/subagents"
+    });
+  }
+
+  function buildExecutor(root: string, svc: ReturnType<typeof createExtensionRuntimeServices>) {
+    const cfg = svc.config.subagents as SubagentEngineConfig | undefined;
+    const sbxCfg = (svc.config.sandbox ?? {}) as {
+      enabled?: boolean;
+      defaultTier?: string;
+      fallbackAllowed?: boolean;
+      network?: { policy?: string; allowedHosts?: string[] };
+      container?: { image?: string };
+      ssh?: { host?: string; remoteCwd?: string; connectTimeoutSec?: number; controlPersistSec?: number };
+    };
+    const protectPaths = Array.isArray(svc.config.reliability?.protectPaths)
+      ? svc.config.reliability.protectPaths
+      : [];
+    const iso = cfg?.isolation ?? {};
+    const resolvedTier = iso.tier ?? (iso.enabled === false || sbxCfg.enabled === false ? "host" : sbxCfg.defaultTier);
+    const controlledExts = Array.isArray(cfg?.extensions)
+      ? cfg.extensions
+          .map((item) => String(item ?? "").trim())
+          .filter(Boolean)
+          .map((item) => assertPathInsideBase(item, packageRoot, { allowAbsolute: true, rejectTraversal: true }).absPath)
+      : [];
+    return createPiJsonExecutor({
+      piEntry: cfg?.piEntry || defaultPiEntry,
+      args: cfg?.jsonArgs ?? [],
+      noExtensions: true,
+      extensions: controlledExts,
+      projectRoot: root,
+      traceContext: () => ({
+        traceId: svc.telemetry.defaultTraceId,
+        parentSpanId: svc.telemetry.getActiveSpan?.("active-turn")?.spanId,
+        sessionId: sessionCtx?.sessionManager?.getSessionId?.()
+      }),
+      isolation: {
+        enabled: iso.enabled !== false,
+        tier: resolvedTier,
+        fallbackAllowed: iso.fallbackAllowed ?? sbxCfg.fallbackAllowed ?? true,
+        network: iso.network ?? sbxCfg.network?.policy ?? "allowlist",
+        allowedHosts: iso.allowedHosts ?? sbxCfg.network?.allowedHosts ?? [],
+        protectedPaths: iso.protectedPaths ?? protectPaths,
+        containerImage: iso.containerImage ?? sbxCfg.container?.image,
+        ssh: iso.ssh ?? (sbxCfg.ssh?.host ? sbxCfg.ssh : undefined),
+        scrubEnv: iso.scrubEnv,
+        outputRoot: iso.outputRoot,
+        extraEnvAllowlist: iso.extraEnvAllowlist,
+        worktree: iso.worktree === true
+      }
+    });
+  }
+
+  let stateStore = buildStateStore(workspaceRoot, config);
+
+  const verifyClaimedEvidence = (_task: unknown, result: unknown) => {
+    if (config?.evidence?.enabled === false) return { ok: true };
+    if (!result || typeof result !== "object") return { ok: true };
+    const record = result as { artifact?: unknown; artifacts?: unknown };
+    const candidates: string[] = [];
+    if (typeof record.artifact === "string" && record.artifact.trim()) {
+      candidates.push(record.artifact.trim());
+    }
+    if (Array.isArray(record.artifacts)) {
+      for (const item of record.artifacts) {
+        if (typeof item === "string" && item.trim()) candidates.push(item.trim());
+      }
+    }
+    if (!candidates.length) return { ok: true };
+    const issues: string[] = [];
+    for (const rel of candidates) {
+      try {
+        const checked = assertPathInsideBase(rel, workspaceRoot, { allowAbsolute: false, rejectTraversal: true });
+        if (!fs.existsSync(checked.realPath)) {
+          issues.push(`claimed artifact missing: ${rel}`);
+        }
+      } catch (err) {
+        issues.push(`invalid artifact path (${rel}): ${(err as Error).message}`);
+      }
+    }
+    return issues.length ? { ok: false, issues } : { ok: true };
+  };
 
   const runtime = new SubagentRuntime({
     maxConcurrent: config?.maxConcurrent ?? 2,
     defaultTimeoutMs: config?.budgets?.timeoutMs === undefined ? undefined : config.budgets.timeoutMs,
-    defaultMaxRetries: config?.budgets?.maxRetries ?? 0,
+    defaultMaxRetries: config?.budgets?.maxRetries ?? 1,
     modelConcurrency: config?.modelConcurrency,
     categoryRoutes: config?.categoryRoutes,
     stateStore,
-    verifyEvidence: config?.evidence?.enabled === false ? null : createFileEvidenceVerifier({ projectRoot: workspaceRoot }),
+    verifyEvidence: config?.evidence?.enabled === false ? null : verifyClaimedEvidence,
     onTaskComplete: (task: { id: string; label: string; status: string; result?: unknown; error?: string | null; evidence?: unknown; review?: unknown }) => {
-      // Wisdom accumulation: persist a compact summary so later DAG batches
-      // (and later sessions) reuse what this node learned.
-      try {
-        recordWisdom({ projectRoot: workspaceRoot, taskId: task.id, label: task.label, status: task.status, result: task.result ?? task.error ?? null });
-      } catch {
-        // best effort
-      }
       // Publish settled event for goal-state integration (Step 3).
       try {
         pi.events.emit("subagent:settled", { id: task.id, label: task.label, status: task.status, error: task.error ?? null, evidence: task.evidence ?? null });
@@ -137,19 +221,8 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         // best effort — delivery failure must not break task finalization
       }
     },
-    executor: createPiJsonExecutor({
-      piEntry: config?.piEntry || defaultPiEntry,
-      args: config?.jsonArgs ?? [],
-      projectRoot: services.paths.workspace,
-      isolation: {
-        enabled: config?.isolation?.enabled !== false,
-        scrubEnv: config?.isolation?.scrubEnv,
-        outputRoot: config?.isolation?.outputRoot,
-        extraEnvAllowlist: config?.isolation?.extraEnvAllowlist,
-        worktree: config?.isolation?.worktree === true
-      }
-    }),
-    trace: (event: string, data: Record<string, unknown>) => services.trace.record({} as ExtensionContext, `subagent_${event}`, data)
+    executor: buildExecutor(workspaceRoot, services),
+    trace: (event: string, data: Record<string, unknown>) => services.trace.record(sessionCtx ?? ({} as ExtensionContext), `subagent_${event}`, data)
   });
 
   function trace(ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}): void {
@@ -183,8 +256,24 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   // --- Lifecycle hooks ---
 
   pi.on("session_start", (_event, ctx) => {
+    const previousWorkspace = workspaceRoot;
+    services.configure(ctx.cwd);
     sessionCtx = ctx;
+    config = services.config.subagents as SubagentEngineConfig | undefined;
     workspaceRoot = services.paths.workspace;
+    const workspaceChanged = path.resolve(previousWorkspace) !== path.resolve(workspaceRoot);
+    if (workspaceChanged) {
+      stateStore = buildStateStore(workspaceRoot, config);
+    }
+    runtime.reconfigure({
+      ...(workspaceChanged ? { stateStore } : {}),
+      executor: buildExecutor(workspaceRoot, services),
+      maxConcurrent: config?.maxConcurrent ?? 2,
+      defaultTimeoutMs: config?.budgets?.timeoutMs === undefined ? undefined : config.budgets.timeoutMs,
+      defaultMaxRetries: config?.budgets?.maxRetries ?? 1,
+      modelConcurrency: config?.modelConcurrency,
+      categoryRoutes: config?.categoryRoutes
+    });
   });
 
   pi.on("agent_settled", () => {
@@ -192,24 +281,29 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
-    // Cancel all running/blocked/queued subagents so they don't orphan.
+    // 取消全部在途/阻塞/排队子代理并等待其进程清理完成，避免残留孤儿进程
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const tasks = runtime.list();
       const cancellable = tasks.filter((t) => t && ["running", "blocked", "queued"].includes(t.status));
       const promises: Promise<unknown>[] = [];
       for (const task of cancellable) {
         if (!task) continue;
-        const status = runtime.cancel(task.id, "session ended");
-        // cancel returns the status; the task's promise will settle shortly.
+        runtime.cancel(task.id, "session ended");
+        promises.push(runtime.wait(task.id).catch(() => {}));
       }
-      // Give cancelled tasks a moment to settle their process cleanup.
-      // eslint-disable-next-line no-restricted-syntax -- timeout requires executor form
-      await Promise.race([
-        Promise.allSettled(promises),
-        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
-      ]);
+      if (promises.length > 0) {
+        await Promise.race([
+          Promise.allSettled(promises),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 3000);
+          }),
+        ]);
+      }
     } catch {
       // best effort
+    } finally {
+      if (timer) clearTimeout(timer);
     }
     sessionCtx = null;
     resultDelivery.clear();
@@ -243,11 +337,20 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       }))
     }),
     async execute(_toolCallId, params) {
-      const routedNodes = params.nodes.map((node) => node.role
-        ? { ...node, prompt: buildRolePrompt(node.role, node.prompt) }
-        : node);
+      const routedNodes = params.nodes.map((node) => {
+        if (!node.role) return node;
+        const allowed = roleTools(node.role) as string[];
+        const roleDirective = allowed.length > 0
+          ? `\n\n[Role Tool Policy (${node.role})]: Allowed tools are restricted to: ${allowed.join(", ")}.`
+          : "";
+        return {
+          ...node,
+          prompt: `${buildRolePrompt(node.role, node.prompt)}${roleDirective}`,
+          ...(allowed.length > 0 ? { allowedTools: allowed } : {})
+        };
+      });
       const spawned = runtime.schedule(routedNodes, { wisdomRoot: workspaceRoot }).map((status) => status!);
-      trace({} as ExtensionContext, "subagent_schedule", { count: spawned.length });
+      trace(sessionCtx ?? ({} as ExtensionContext), "subagent_schedule", { count: spawned.length });
       return {
         content: [{ type: "text", text: JSON.stringify(spawned, null, 2) }],
         details: { scheduled: spawned.length, nodes: spawned.map((s) => ({ name: s.label, id: s.id, status: s.status })) }

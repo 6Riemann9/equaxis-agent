@@ -1,23 +1,9 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
-import {
-  buildCodeIndex,
-  codeIndexPath,
-  collectEditedFilesFromCheckpoints,
-  deadCodeReport,
-  findSymbols,
-  impactClosure,
-  isIndexFresh,
-  loadCodeIndex,
-  overlayTraceEdits,
-  queryCallees,
-  queryCallers,
-  queryExports,
-  queryImporters,
-  saveCodeIndex
-} from "../../src/code-index.mjs";
+import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 interface CodeGraphConfig {
   enabled: boolean;
@@ -95,47 +81,73 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "code-graph", pi });
   let config = services.config.codeGraph as CodeGraphConfig;
 
+  // 延迟到首次工具/命令查询时再导入 code-index.mjs（含 typescript 重依赖）
+  const codeGraphService = createLazyService({
+    name: "code-graph",
+    owner: pi,
+    load: async () => await import("../../src/code-index.mjs")
+  });
+
+  function syncWorkspace(ctx?: Pick<ExtensionContext, "cwd">): void {
+    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+      services.configure(ctx.cwd);
+      config = services.config.codeGraph as CodeGraphConfig;
+    }
+  }
+
   function trace(ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}): void {
     services.trace.record(ctx, event, data);
   }
 
   function indexFile(): string {
-    return codeIndexPath(services.paths.workspace, config.rootDir);
+    return path.join(path.resolve(services.paths.workspace), config.rootDir, "index.json");
   }
 
-  function loadOrBuild(): { index: CodeGraphIndex | null; rebuilt: boolean } {
-    if (!config.enabled) return { index: null, rebuilt: false };
-    const file = indexFile();
-    const existing = loadCodeIndex(file);
-    if (existing && isIndexFresh(existing, { maxAgeMs: config.rebuildIfStaleMs })) {
-      return { index: existing, rebuilt: false };
+  function readIndexStatusMeta(): { builtAt?: string; stats?: CodeGraphStats } | null {
+    try {
+      const raw = JSON.parse(fs.readFileSync(indexFile(), "utf8")) as { schemaVersion?: number; builtAt?: string; stats?: CodeGraphStats };
+      if (!raw || raw.schemaVersion !== 1 || !raw.stats) return null;
+      return raw;
+    } catch {
+      return null;
     }
-    const index = buildCodeIndex({
+  }
+
+  type CodeIndexModule = typeof import("../../src/code-index.mjs");
+
+  function loadOrBuild(mod: CodeIndexModule): { index: CodeGraphIndex | null; rebuilt: boolean } {
+    if (!config.enabled) return { index: null, rebuilt: false };
+    const file = mod.codeIndexPath(services.paths.workspace, config.rootDir);
+    const existing = mod.loadCodeIndex(file);
+    if (existing && mod.isIndexFresh(existing, { maxAgeMs: config.rebuildIfStaleMs })) {
+      return { index: existing as unknown as CodeGraphIndex, rebuilt: false };
+    }
+    const index = mod.buildCodeIndex({
       cwd: services.paths.workspace,
       includeDirs: config.includeDirs,
       maxFiles: config.maxFiles
     }) as unknown as CodeGraphIndex;
-    saveCodeIndex(index, file);
+    mod.saveCodeIndex(index, file);
     return { index, rebuilt: true };
   }
 
-  function runQuery(index: CodeGraphIndex, kind: string, target: string, entryRoots: string[]): Record<string, unknown> {
+  function runQuery(mod: CodeIndexModule, index: CodeGraphIndex, kind: string, target: string, entryRoots: string[]): Record<string, unknown> {
     switch (kind) {
       case "callers": {
         if (!target) throw new Error("callers requires target (symbol name or file::Name id)");
-        return { callers: queryCallers(index, target) };
+        return { callers: mod.queryCallers(index, target) };
       }
       case "callees": {
         if (!target) throw new Error("callees requires target (symbol name or file::Name id)");
-        return { callees: queryCallees(index, target) };
+        return { callees: mod.queryCallees(index, target) };
       }
       case "importers": {
         if (!target) throw new Error("importers requires target (workspace-relative file path)");
-        return { importers: queryImporters(index, target) };
+        return { importers: mod.queryImporters(index, target) };
       }
       case "exports": {
         if (!target) throw new Error("exports requires target (workspace-relative file path)");
-        return { exports: queryExports(index, target) };
+        return { exports: mod.queryExports(index, target) };
       }
       case "find": {
         if (!target) throw new Error("find requires target (symbol name substring)");
@@ -147,27 +159,27 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
       }
       case "impact": {
         if (!target) throw new Error("impact requires target (symbol name, file::Name id, or file path)");
-        const bySymbol = impactClosure(index, target);
+        const bySymbol = mod.impactClosure(index, target);
         if (bySymbol.found) return { impact: bySymbol };
         const file = index.files.find((entry) => entry.path === target);
         if (!file) throw new Error(`target not found in index: ${target}`);
         return { impact: { found: true, symbols: [], files: [{ file: target, depth: 0 }], depth: 0 } };
       }
       case "dead_code": {
-        return deadCodeReport(index, { entryRoots });
+        return mod.deadCodeReport(index, { entryRoots });
       }
       case "edit_overlay": {
-        const edits = collectEditedFilesFromCheckpoints(services.paths.workspace);
-        return { overlay: overlayTraceEdits(index, edits) };
+        const edits = mod.collectEditedFilesFromCheckpoints(services.paths.workspace);
+        return { overlay: mod.overlayTraceEdits(index, edits) };
       }
       default:
         throw new Error(`unknown query kind: ${kind}`);
     }
   }
 
-  function summary(prefix: string, index: CodeGraphIndex | null): string {
+  function summary(prefix: string, index: { stats: CodeGraphStats; builtAt?: string } | null): string {
     if (!index) return `${prefix}: disabled`;
-    return `${prefix}: ${index.stats.files} files, ${index.stats.symbols} symbols, ${index.stats.importEdges} import edges, ${index.stats.callEdges} call edges (built ${index.builtAt})`;
+    return `${prefix}: ${index.stats.files} files, ${index.stats.symbols} symbols, ${index.stats.importEdges} import edges, ${index.stats.callEdges} call edges (built ${index.builtAt ?? "unknown"})`;
   }
 
   pi.registerTool({
@@ -185,16 +197,21 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
       target: Type.Optional(Type.String({ description: "Symbol name, symbol id (file::Name), or workspace-relative file path" })),
       entryRoots: Type.Optional(Type.Array(Type.String(), { description: "Entry files (workspace-relative) for dead-code analysis" }))
     }),
-    async execute(_toolCallId, params): Promise<AgentToolResult<QueryDetails>> {
-      const { index, rebuilt } = loadOrBuild();
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<QueryDetails>> {
+      syncWorkspace(ctx);
+      if (!config.enabled) {
+        return { content: [{ type: "text", text: "Code graph is disabled (.pi/equaxis.json codeGraph.enabled)." }], details: { enabled: false, rebuilt: false, stats: null } };
+      }
+      const mod = await codeGraphService.ensure();
+      const { index, rebuilt } = loadOrBuild(mod);
       if (!index) {
         return { content: [{ type: "text", text: "Code graph is disabled (.pi/equaxis.json codeGraph.enabled)." }], details: { enabled: false, rebuilt: false, stats: null } };
       }
       if (!isQueryKind(params.kind)) {
         throw new Error(`unknown query kind: ${params.kind}; expected one of ${QUERY_KINDS.join(", ")}`);
       }
-      const result = runQuery(index, params.kind, params.target ?? "", params.entryRoots ?? []);
-      trace({} as ExtensionContext, "code_graph_queried", { kind: params.kind, target: params.target ?? "", rebuilt });
+      const result = runQuery(mod, index, params.kind, params.target ?? "", params.entryRoots ?? []);
+      trace(ctx ?? ({} as ExtensionContext), "code_graph_queried", { kind: params.kind, target: params.target ?? "", rebuilt });
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         details: { enabled: true, rebuilt, stats: index.stats }
@@ -207,17 +224,19 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
     label: "Code Graph Rebuild",
     description: "Force a full rebuild of the workspace code knowledge graph index.",
     parameters: Type.Object({}),
-    async execute(_toolCallId, _params): Promise<AgentToolResult<RebuildDetails>> {
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<RebuildDetails>> {
+      syncWorkspace(ctx);
       if (!config.enabled) {
         return { content: [{ type: "text", text: "Code graph is disabled (.pi/equaxis.json codeGraph.enabled)." }], details: { enabled: false, stats: null, file: null } };
       }
-      const index = buildCodeIndex({
+      const mod = await codeGraphService.ensure();
+      const index = mod.buildCodeIndex({
         cwd: services.paths.workspace,
         includeDirs: config.includeDirs,
         maxFiles: config.maxFiles
       }) as unknown as CodeGraphIndex;
-      const file = saveCodeIndex(index, indexFile());
-      trace({} as ExtensionContext, "code_graph_rebuilt", { files: index.stats.files, symbols: index.stats.symbols, calls: index.stats.callEdges });
+      const file = mod.saveCodeIndex(index, mod.codeIndexPath(services.paths.workspace, config.rootDir));
+      trace(ctx ?? ({} as ExtensionContext), "code_graph_rebuilt", { files: index.stats.files, symbols: index.stats.symbols, calls: index.stats.callEdges });
       return {
         content: [{ type: "text", text: summary("Code graph rebuilt", index) }],
         details: { enabled: true, stats: index.stats, file }
@@ -228,29 +247,28 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
   pi.registerCommand("equaxis-code-graph", {
     description: "Show code graph status, or rebuild with: /equaxis-code-graph rebuild",
     handler: async (args, ctx) => {
-      if (args.trim() === "rebuild") {
-        if (!config.enabled) {
-          ctx.ui.notify("Code graph is disabled (.pi/equaxis.json codeGraph.enabled)", "info");
-          return;
-        }
-        const index = buildCodeIndex({
-          cwd: services.paths.workspace,
-          includeDirs: config.includeDirs,
-          maxFiles: config.maxFiles
-        }) as unknown as CodeGraphIndex;
-        saveCodeIndex(index, indexFile());
-        trace(ctx, "code_graph_rebuilt", { files: index.stats.files, symbols: index.stats.symbols, calls: index.stats.callEdges });
-        ctx.ui.notify(summary("Code graph rebuilt", index), "info");
-        return;
-      }
+      syncWorkspace(ctx);
       if (!config.enabled) {
         ctx.ui.notify("Code graph is disabled (.pi/equaxis.json codeGraph.enabled)", "info");
         return;
       }
-      const existing = loadCodeIndex(indexFile());
+      const mod = await codeGraphService.ensure();
+      const targetFile = mod.codeIndexPath(services.paths.workspace, config.rootDir);
+      if (args.trim() === "rebuild") {
+        const index = mod.buildCodeIndex({
+          cwd: services.paths.workspace,
+          includeDirs: config.includeDirs,
+          maxFiles: config.maxFiles
+        }) as unknown as CodeGraphIndex;
+        mod.saveCodeIndex(index, targetFile);
+        trace(ctx, "code_graph_rebuilt", { files: index.stats.files, symbols: index.stats.symbols, calls: index.stats.callEdges });
+        ctx.ui.notify(summary("Code graph rebuilt", index), "info");
+        return;
+      }
+      const existing = mod.loadCodeIndex(targetFile);
       ctx.ui.notify(
         existing
-          ? `${summary("Code graph", existing)}\nFile: ${indexFile()}\nStale: ${isIndexFresh(existing, { maxAgeMs: config.rebuildIfStaleMs }) ? "no" : "yes (rebuild with /equaxis-code-graph rebuild)"}`
+          ? `${summary("Code graph", existing)}\nFile: ${targetFile}\nStale: ${mod.isIndexFresh(existing, { maxAgeMs: config.rebuildIfStaleMs }) ? "no" : "yes (rebuild with /equaxis-code-graph rebuild)"}`
           : `Code graph: not built yet (index appears on first code_graph_query, or run /equaxis-code-graph rebuild)`,
         "info"
       );
@@ -260,13 +278,20 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     services.configure(ctx.cwd);
     config = services.config.codeGraph as CodeGraphConfig;
-    const existing = loadCodeIndex(indexFile());
+    const existing = readIndexStatusMeta();
+    const builtMs = existing?.builtAt ? Date.parse(existing.builtAt) : NaN;
+    const stale = existing ? (!Number.isFinite(builtMs) || Date.now() - builtMs > config.rebuildIfStaleMs) : null;
     trace(ctx, "code_graph_status", {
       enabled: config.enabled,
       built: existing !== null,
-      stale: existing ? !isIndexFresh(existing, { maxAgeMs: config.rebuildIfStaleMs }) : null,
+      stale,
       stats: existing?.stats ?? null,
-      indexFile: indexFile()
+      indexFile: indexFile(),
+      lazy: true
     });
+  });
+
+  pi.on("session_shutdown", async () => {
+    await codeGraphService.dispose();
   });
 }

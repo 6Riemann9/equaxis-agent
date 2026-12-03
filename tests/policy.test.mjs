@@ -208,13 +208,21 @@ test("validateToolInput enforces advisor and protocol enums", () => {
   assert.equal(validateToolInput("dap_probe", { mode: "process", request: "attach", host: "h", port: 5678 }), null);
 });
 
-test("validateToolInput bounds memory payloads and reflect steps", () => {
-  const tooLarge = validateToolInput("retain", { content: "x".repeat(20001) });
+test("validateToolInput enforces memory_20250818 command schema and payload bounds", () => {
+  const tooLarge = validateToolInput("memory", {
+    command: "create",
+    path: "notes/big.md",
+    file_text: "x".repeat(256 * 1024 + 1)
+  });
   assert.equal(tooLarge.code, "ARGUMENT_TOO_LARGE");
   assert.equal(tooLarge.retryable, false, "an oversized payload will never succeed on retry");
-  assert.equal(validateToolInput("retain", { content: "x".repeat(20000) }), null);
-  assert.equal(validateToolInput("reflect", { steps: "nope" }).code, "INVALID_ARGUMENT");
-  assert.equal(validateToolInput("reflect", { steps: [{ id: "a" }] }), null);
+  assert.equal(
+    validateToolInput("memory", { command: "create", path: "notes/ok.md", file_text: "x".repeat(1024) }),
+    null
+  );
+  assert.equal(validateToolInput("memory", { command: "bogus" }).code, "INVALID_ARGUMENT");
+  assert.equal(validateToolInput("memory", { command: "view", path: "MEMORY.md", view_range: [1, 20] }), null);
+  assert.equal(validateToolInput("memory", { command: "insert", path: "notes/a.md", insert_line: -1, insert_text: "x" }).code, "INVALID_ARGUMENT");
 });
 
 // ---------------------------------------------------------------------------
@@ -252,12 +260,22 @@ test("classifyToolCall blocks raw credentials in any argument and redacts the in
   assert.match(result.reason, /secret/);
 });
 
-test("classifyToolCall blocks credentials smuggled through knowledge-graph facts", () => {
-  const blocked = classifyToolCall("memory_add_fact", { subject: "svc", predicate: AUTH_KEY, object: SECRET_VALUE }, CONFIG, "/tmp/ws");
+test("classifyToolCall blocks credentials smuggled through memory tool inputs", () => {
+  const blocked = classifyToolCall(
+    "memory",
+    { command: "create", path: "notes/creds.md", file_text: `${AUTH_KEY}: ${SECRET_VALUE}` },
+    CONFIG,
+    "/tmp/ws"
+  );
   assert.equal(blocked.risk, RISK.BLOCKED);
   assert.equal(blocked.redactInput, true);
   assert.equal(
-    classifyToolCall("memory_add_fact", { subject: "svc", predicate: "runs_on", object: SECRET_VALUE }, CONFIG, "/tmp/ws").risk,
+    classifyToolCall(
+      "memory",
+      { command: "create", path: "notes/svc.md", file_text: "runs_on staging cluster" },
+      CONFIG,
+      "/tmp/ws"
+    ).risk,
     RISK.MEDIUM
   );
 });
@@ -315,6 +333,15 @@ test("classifyToolCall blocks protected-file writes and honours external edit po
   );
   assert.equal(autoOutsideRoot.risk, RISK.MEDIUM, "an unlisted root falls back to a normal review");
 
+  const promptEvenWithFlagFalse = classifyToolCall(
+    "write",
+    { path: path.join(external, "a.txt") },
+    CONFIG,
+    workspace
+  );
+  assert.equal(promptEvenWithFlagFalse.risk, RISK.HIGH);
+  assert.equal(promptEvenWithFlagFalse.approval, true);
+
   const prompted = classifyToolCall(
     "write",
     { path: path.join(external, "a.txt") },
@@ -325,6 +352,47 @@ test("classifyToolCall blocks protected-file writes and honours external edit po
   assert.equal(prompted.approval, true);
 });
 
+test("PEM private keys and JWTs are blocked while secret cleanup in oldText/old_str is permitted", () => {
+  const pemKey = ["-----BEGIN RSA ", "PRIVATE KEY-----\nMIIE\n-----END RSA ", "PRIVATE KEY-----"].join("");
+  const jwt = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"].join(".");
+  assert.equal(containsSecretLikeInput({ content: pemKey }), true);
+  assert.equal(containsSecretLikeInput({ content: jwt }), true);
+
+  const pemBlocked = classifyToolCall("write", { path: "key.txt", content: pemKey }, CONFIG, "/tmp/ws");
+  assert.equal(pemBlocked.risk, RISK.BLOCKED);
+  assert.equal(pemBlocked.redactInput, true);
+
+  const cleanupAllowed = classifyToolCall(
+    "edit",
+    { path: "src/config.ts", oldText: openaiToken, newText: "process.env.API_KEY" },
+    CONFIG,
+    "/tmp/ws"
+  );
+  assert.notEqual(cleanupAllowed.risk, RISK.BLOCKED);
+
+  const cleanupWithNewSecretBlocked = classifyToolCall(
+    "edit",
+    { path: "src/config.ts", oldText: "old", newText: openaiToken },
+    CONFIG,
+    "/tmp/ws"
+  );
+  assert.equal(cleanupWithNewSecretBlocked.risk, RISK.BLOCKED);
+});
+
+test("isOutsideWorkspace blocks dangling symlink targets pointing outside workspace", (t) => {
+  const ws = makeTempDir("equaxis-dangling-ws-");
+  const outside = makeTempDir("equaxis-dangling-out-");
+  t.after(() => {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+  const missingDirOutside = path.join(outside, "missing-dir");
+  const danglingLink = path.join(ws, "dangling-dir");
+  fs.symlinkSync(missingDirOutside, danglingLink, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(isOutsideWorkspace("dangling-dir", ws), true);
+  assert.equal(isOutsideWorkspace("dangling-dir/secret.txt", ws), true);
+});
+
 test("classifyToolCall classifies network, advisor, protocol and memory tool families", () => {
   const ws = "/tmp/ws";
   assert.equal(classifyToolCall("web_crawl", { url: "https://example.com" }, CONFIG, ws).risk, RISK.MEDIUM);
@@ -332,11 +400,10 @@ test("classifyToolCall classifies network, advisor, protocol and memory tool fam
   assert.equal(classifyToolCall("lsp_probe", { mode: "memory" }, CONFIG, ws).risk, RISK.LOW);
   assert.equal(classifyToolCall("lsp_probe", { mode: "process" }, CONFIG, ws).risk, RISK.HIGH);
   assert.equal(classifyToolCall("dap_probe", { mode: "process", program: "x.py" }, CONFIG, ws).approval, true);
-  assert.equal(classifyToolCall("memory_remember", { content: "x" }, CONFIG, ws).risk, RISK.MEDIUM);
-  assert.equal(classifyToolCall("memory_edit", { drawer_id: "d" }, CONFIG, ws).risk, RISK.MEDIUM);
-  assert.equal(classifyToolCall("reflect", { steps: [] }, CONFIG, ws).risk, RISK.LOW);
-  assert.equal(classifyToolCall("reflect", { steps: [], store: true }, CONFIG, ws).risk, RISK.MEDIUM);
-  assert.equal(classifyToolCall("memory_search", { query: "x" }, CONFIG, ws).risk, RISK.LOW);
+  assert.equal(classifyToolCall("memory", { command: "create", path: "notes/a.md", file_text: "x" }, CONFIG, ws).risk, RISK.MEDIUM);
+  assert.equal(classifyToolCall("memory", { command: "str_replace", path: "notes/a.md", old_str: "a", new_str: "b" }, CONFIG, ws).risk, RISK.MEDIUM);
+  assert.equal(classifyToolCall("memory", { command: "delete", path: "notes/a.md" }, CONFIG, ws).risk, RISK.MEDIUM);
+  assert.equal(classifyToolCall("memory", { command: "view", path: "MEMORY.md" }, CONFIG, ws).risk, RISK.LOW);
 });
 
 test("classifyToolCall does not trust unregistered extension tools", () => {

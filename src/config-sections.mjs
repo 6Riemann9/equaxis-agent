@@ -24,12 +24,12 @@ export const CONFIG_SECTIONS = [
     order: 1,
     keys: [
       // From runtime.profile
-      { key: "runtime.profile", label: "Runtime profile", type: "enum", options: ["minimal", "standard", "full"], description: "Which extension sets are active" },
+      { key: "runtime.profile", label: "Runtime profile", type: "enum", options: ["raw", "minimal", "standard", "full"], description: "Which extension sets are active" },
       // From advisor
       { key: "advisor.enabled", label: "Advisor enabled", type: "boolean", description: "Enable the recommendation advisor" },
       { key: "advisor.provider", label: "Advisor provider", type: "string", description: "LLM provider for advisor" },
       { key: "advisor.model", label: "Advisor model", type: "string", description: "LLM model for advisor" },
-      { key: "advisor.mode", label: "Advisor mode", type: "enum", options: ["recommend", "review", "block_on_negative"], description: "Advisor operation mode" },
+      { key: "advisor.mode", label: "Advisor mode", type: "enum", options: ["recommend", "block_on_negative"], description: "Advisor operation mode" },
       // From agent settings (settings.json)
       { key: "defaultProvider", label: "Default provider", type: "string", description: "Provider used when none is chosen", file: "settings" },
       { key: "defaultModel", label: "Default model", type: "string", description: "Model used when none is chosen", file: "settings" },
@@ -57,7 +57,14 @@ export const CONFIG_SECTIONS = [
       { key: "reliability.limits.maxHighRiskCallsPerTurn", label: "Max high-risk calls per turn", type: "number", description: "Cap on dangerous calls before approval forced" },
       { key: "reliability.toolRouting.enabled", label: "Tool routing", type: "boolean", description: "Route tool calls through candidate ranking" },
       { key: "reliability.costBrake.enabled", label: "Cost brake", type: "boolean", description: "Stop work when cost budget exceeded" },
-      { key: "reliability.commandAllowlist.enabled", label: "Bash allowlist", type: "boolean", description: "Read-only commands treated as LOW risk" }
+      { key: "reliability.commandAllowlist.enabled", label: "Bash allowlist", type: "boolean", description: "Read-only commands treated as LOW risk" },
+      { key: "sandbox.enabled", label: "Sandbox enabled", type: "boolean", description: "Execute shell commands inside Equaxis sandbox" },
+      { key: "sandbox.defaultTier", label: "Sandbox tier", type: "enum", options: ["host", "worktree", "os-sandbox", "container", "ssh"], description: "Default isolation tier for shell execution" },
+      { key: "sandbox.network.policy", label: "Sandbox network", type: "enum", options: ["none", "loopback", "allowlist", "full"], description: "Outbound network isolation policy" },
+      { key: "sandbox.network.allowedHosts", label: "Allowed hosts", type: "array", description: "Domains allowed through sandbox HTTP/CONNECT proxy" },
+      { key: "sandbox.escalation.mode", label: "Escalation policy", type: "enum", options: ["prompt", "deny"], description: "Prompt user or fail closed on sandbox denial" },
+      { key: "sandbox.windows.engine", label: "Windows sandbox", type: "enum", options: ["auto", "restricted-token", "elevated-user", "fallback"], description: "Windows kernel isolation engine selection" },
+      { key: "sandbox.ssh.host", label: "SSH target host", type: "string", description: "Configured remote host alias when tier=ssh" }
     ]
   },
 
@@ -66,14 +73,15 @@ export const CONFIG_SECTIONS = [
     id: "memory",
     label: "Memory",
     file: "equaxis",
-    description: "Short-term history, long-term drawers, knowledge graph, code index, and wiki",
+    description: "File-based project memory (MEMORY.md, notes, wiki, transcripts, dreaming), code index, and wiki",
     icon: "🧠",
     order: 3,
     keys: [
       // Memory core
       { key: "memory.enabled", label: "Memory enabled", type: "boolean", description: "Master switch for the memory system" },
-      { key: "memory.backend", label: "Backend", type: "enum", options: ["native", "python"], description: "Memory storage backend" },
-      { key: "memory.rootDir", label: "Data directory", type: "string", description: "Where memory data lives (gitignored)" },
+      { key: "memory.backend", label: "Backend", type: "enum", options: ["file", "unconfigured"], description: "Memory storage backend" },
+      { key: "memory.storage", label: "Storage scope", type: "enum", options: ["project-global", "workspace"], description: "Store under ~/.equaxis/projects/<repo>/memory or inside workspace" },
+      { key: "memory.rootDir", label: "Data directory", type: "string", description: "Workspace override path when storage is workspace (gitignored)" },
       { key: "memory.autoRecall", label: "Auto recall", type: "boolean", description: "Inject relevant memory before each turn" },
       { key: "memory.recallLimit", label: "Recall limit", type: "number", description: "Max memories injected per turn" },
       { key: "memory.maxContextChars", label: "Max context chars", type: "number", description: "Cap on recalled context" },
@@ -176,6 +184,14 @@ export const CONFIG_SECTIONS = [
       { key: "runtime.gates.enabled", label: "Release gates", type: "boolean", description: "Enforce eval benchmarks before release" },
       { key: "runtime.services.config", label: "Config service", type: "boolean", description: "Enable config service" },
       { key: "runtime.services.trace", label: "Trace service", type: "boolean", description: "Enable trace service" },
+      { key: "desktop.home", label: "Desktop home override", type: "string", description: "Optional local override path for Equaxis Desktop" },
+      // Observability & OTel
+      { key: "observability.enabled", label: "Observability enabled", type: "boolean", description: "Enable unified observability hub" },
+      { key: "observability.storage", label: "Telemetry storage", type: "enum", options: ["project-global", "workspace"], description: "Store under ~/.equaxis/projects/<repo>/telemetry or inside workspace" },
+      { key: "observability.redactionMode", label: "Redaction mode", type: "enum", options: ["full", "preview", "disabled"], description: "Secret redaction strategy before telemetry persistence or export" },
+      { key: "observability.otlp.enabled", label: "OTLP export enabled", type: "boolean", description: "Export OpenTelemetry GenAI spans over OTLP/HTTP JSON" },
+      { key: "observability.otlp.endpoint", label: "OTLP endpoint", type: "string", description: "Base OTLP/HTTP endpoint (e.g. http://localhost:4318)" },
+      { key: "observability.otlp.serviceName", label: "OTLP service name", type: "string", description: "OpenTelemetry service.name resource attribute" },
       // Compaction (from settings.json)
       { key: "compaction.enabled", label: "Compaction enabled", type: "boolean", description: "Auto-compact long sessions", file: "settings" },
       { key: "compaction.strategy", label: "Compaction strategy", type: "enum", options: ["snapcompact", "context-full", "handoff", "shake", "off"], description: "Compaction algorithm", file: "settings" },

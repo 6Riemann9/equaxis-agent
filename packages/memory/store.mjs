@@ -1,0 +1,503 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { MEMORY_LIMITS, validateMemoryCommandInput } from "#protocol/memory-port";
+import { isSameOrInside } from "#protocol/path-safety";
+import { assertMemoryPathInside } from "./paths.mjs";
+import { containsSecretText } from "./secrets.mjs";
+import { describeMemoryAge } from "./scanner.mjs";
+
+const RESERVED_AREA_DIRS = new Set(["notes", "wiki", "transcripts"]);
+
+/**
+ * 仅在写操作时惰性初始化记忆根目录与 notes/、wiki/、transcripts/ 子目录。
+ */
+export function ensureMemoryLayout(memoryRoot) {
+  const resolved = path.resolve(String(memoryRoot || ""));
+  fs.mkdirSync(resolved, { recursive: true });
+  for (const sub of ["notes", "wiki", "transcripts"]) {
+    fs.mkdirSync(path.join(resolved, sub), { recursive: true });
+  }
+  return resolved;
+}
+
+/**
+ * 写同目录临时文件并原子替换目标文件。
+ */
+export function atomicWriteFile(absPath, content) {
+  const dir = path.dirname(absPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.tmp-${process.pid}-${crypto.randomUUID()}`);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    try {
+      fs.renameSync(tmpPath, absPath);
+    } catch (renameErr) {
+      if (renameErr && (renameErr.code === "EPERM" || renameErr.code === "EEXIST") && fs.existsSync(absPath)) {
+        fs.unlinkSync(absPath);
+        fs.renameSync(tmpPath, absPath);
+      } else {
+        throw renameErr;
+      }
+    }
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // 清理失败不影响主流程
+      }
+    }
+  }
+}
+
+function fail(code, error, details = {}) {
+  return { ok: false, code, error, ...details };
+}
+
+/**
+ * 判断相对路径是否命中受保护系统项（记忆根目录、notes/wiki/transcripts 顶级区自身、或 .dream* / 隐藏点路径）。
+ */
+export function isProtectedMemoryTarget(relPath) {
+  const clean = String(relPath ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!clean) return true;
+  if (RESERVED_AREA_DIRS.has(clean.toLowerCase())) return true;
+  const segments = clean.split("/");
+  return segments.some((seg) => seg.startsWith("."));
+}
+
+/**
+ * 判断相对路径是否计入记忆文件数配额（排除 MEMORY.md、隐藏文件与 transcripts/ 会话日志）。
+ */
+export function isCountedMemoryPath(relPath) {
+  const clean = String(relPath ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!clean || clean === "MEMORY.md") return false;
+  const segments = clean.split("/");
+  if (segments.some((seg) => seg.startsWith("."))) return false;
+  if (segments[0].toLowerCase() === "transcripts") return false;
+  return true;
+}
+
+/**
+ * 统计受配额管控的非隐藏、非 MEMORY.md、非 transcripts 记忆文件总数（涵盖全部扩展名防止绕过）。
+ */
+export function countMemoryFiles(rootDir) {
+  if (!fs.existsSync(rootDir)) return 0;
+  let count = 0;
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      if (entry.isDirectory()) {
+        if (dir === rootDir && entry.name.toLowerCase() === "transcripts") continue;
+        walk(path.join(dir, entry.name));
+      } else if (entry.isFile() && !(dir === rootDir && entry.name === "MEMORY.md")) {
+        count += 1;
+      }
+    }
+  };
+  walk(rootDir);
+  return count;
+}
+
+/**
+ * 校验单文件 UTF-8 字节数是否未超出硬上限，供全部写/改/插/重命名入口共用。
+ */
+export function checkMemoryFileByteLimit(content, maxFileBytes = MEMORY_LIMITS.MAX_FILE_BYTES) {
+  const cap = Number.isInteger(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : MEMORY_LIMITS.MAX_FILE_BYTES;
+  const bytes = Buffer.byteLength(String(content ?? ""), "utf8");
+  if (bytes > cap) {
+    return { ok: false, bytes, limit: cap };
+  }
+  return { ok: true, bytes, limit: cap };
+}
+
+function listDirectoryTwoLevels(rootDir, absTarget, relTarget) {
+  if (!fs.existsSync(absTarget)) {
+    return null;
+  }
+  const entries = [];
+  const collect = (dir, relBase, depth) => {
+    const items = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => !entry.name.startsWith("."))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const item of items) {
+      const itemRel = relBase ? `${relBase}/${item.name}` : item.name;
+      const itemAbs = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        entries.push({ path: itemRel, kind: "directory", size: 0 });
+        if (depth < 2) {
+          collect(itemAbs, itemRel, depth + 1);
+        }
+      } else if (item.isFile()) {
+        const stat = fs.statSync(itemAbs);
+        entries.push({ path: itemRel, kind: "file", size: stat.size });
+      }
+    }
+  };
+  collect(absTarget, relTarget, 1);
+  return entries;
+}
+
+function formatLineNumbered(lines, startLine, endLine) {
+  const from = Math.max(1, startLine);
+  const to = endLine === -1 ? lines.length : Math.min(lines.length, endLine);
+  const formatted = [];
+  for (let lineNo = from; lineNo <= to; lineNo += 1) {
+    formatted.push(`${String(lineNo).padStart(4, " ")}\t${lines[lineNo - 1]}`);
+  }
+  return {
+    from,
+    to,
+    text: formatted.join("\n")
+  };
+}
+
+function findOccurrenceLines(content, needle) {
+  const lines = [];
+  let cursor = 0;
+  while (true) {
+    const idx = content.indexOf(needle, cursor);
+    if (idx === -1) break;
+    const lineNo = content.slice(0, idx).split("\n").length;
+    lines.push(lineNo);
+    cursor = idx + needle.length;
+  }
+  return lines;
+}
+
+/**
+ * 执行 Anthropic `memory_20250818` 协议全部 6 个文件操作命令：
+ * view / create / str_replace / insert / delete / rename。
+ */
+export function executeMemoryCommand(
+  memoryRoot,
+  input,
+  {
+    now = () => Date.now(),
+    maxFiles = MEMORY_LIMITS.MAX_MEMORY_FILES,
+    maxFileBytes = MEMORY_LIMITS.MAX_FILE_BYTES,
+    overwrite = false
+  } = {}
+) {
+  const validationError = validateMemoryCommandInput(input);
+  if (validationError) {
+    return fail(validationError.code, validationError.message, { field: validationError.field });
+  }
+
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  const command = input.command;
+
+  if (command === "view") {
+    let target;
+    try {
+      target = assertMemoryPathInside(resolvedRoot, input.path ?? "");
+    } catch (err) {
+      return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (target.relPath && target.relPath.split("/").some((seg) => seg.startsWith("."))) {
+      return fail("FORBIDDEN", `Accessing internal dot path /memories/${target.relPath} is forbidden.`);
+    }
+
+    // 根目录尚未初始化时保持纯只读零副作用
+    if (!fs.existsSync(target.realPath)) {
+      if (target.relPath === "") {
+        return {
+          ok: true,
+          command: "view",
+          path: "/memories",
+          kind: "directory",
+          entries: [],
+          output: "Directory /memories is empty (not initialized yet)."
+        };
+      }
+      return fail("ENOENT", `The path /memories/${target.relPath} does not exist.`);
+    }
+
+    const stat = fs.statSync(target.realPath);
+    if (stat.isDirectory()) {
+      const entries = listDirectoryTwoLevels(resolvedRoot, target.realPath, target.relPath) ?? [];
+      const label = target.relPath ? `/memories/${target.relPath}` : "/memories";
+      const lines = entries.map((entry) =>
+        entry.kind === "directory"
+          ? `-\t/memories/${entry.path}/`
+          : `${entry.size}B\t/memories/${entry.path}`
+      );
+      return {
+        ok: true,
+        command: "view",
+        path: label,
+        kind: "directory",
+        entries,
+        output: entries.length
+          ? `Files and directories in ${label}:\n${lines.join("\n")}`
+          : `Directory ${label} is empty.`
+      };
+    }
+
+    const raw = fs.readFileSync(target.realPath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    const [startLine, endLine] = input.view_range ?? [1, -1];
+    if (startLine > lines.length && !(lines.length === 1 && lines[0] === "" && startLine === 1)) {
+      return fail("INVALID_RANGE", `view_range start line ${startLine} exceeds file length (${lines.length}).`);
+    }
+    const rendered = formatLineNumbered(lines, startLine, endLine);
+    const age = describeMemoryAge(stat.mtimeMs, now());
+    const header = `File /memories/${target.relPath} (lines ${rendered.from}-${rendered.to} of ${lines.length}, updated ${age.label}):`;
+    const footer = age.stale ? `\n[${age.warning}]` : "";
+    return {
+      ok: true,
+      command: "view",
+      path: `/memories/${target.relPath}`,
+      relPath: target.relPath,
+      kind: "file",
+      totalLines: lines.length,
+      age,
+      content: raw,
+      output: `${header}\n${rendered.text}${footer}`
+    };
+  }
+
+  if (command === "create") {
+    let target;
+    try {
+      target = assertMemoryPathInside(resolvedRoot, input.path);
+    } catch (err) {
+      return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (target.relPath === "") {
+      return fail("INVALID_PATH", "Cannot overwrite memory root directory as a file.");
+    }
+    if (isProtectedMemoryTarget(target.relPath)) {
+      return fail("FORBIDDEN", `Writing to protected memory path /memories/${target.relPath} is forbidden.`);
+    }
+    const byteCheck = checkMemoryFileByteLimit(input.file_text, maxFileBytes);
+    if (!byteCheck.ok) {
+      return fail(
+        "LIMIT_EXCEEDED",
+        `Memory file exceeds maxFileBytes (${byteCheck.bytes} > ${byteCheck.limit}).`
+      );
+    }
+    if (containsSecretText(input.file_text)) {
+      return fail("SECRET_DETECTED", "Refused to store plaintext credentials or secrets in memory.");
+    }
+    const alreadyExists = fs.existsSync(target.realPath);
+    if (alreadyExists) {
+      if (fs.statSync(target.realPath).isDirectory()) {
+        return fail("EISDIR", `Path /memories/${target.relPath} is a directory.`);
+      }
+      if (!overwrite) {
+        return fail(
+          "EEXIST",
+          `File /memories/${target.relPath} already exists. Use str_replace or insert to update it.`
+        );
+      }
+    } else if (isCountedMemoryPath(target.relPath)) {
+      const existingCount = countMemoryFiles(resolvedRoot);
+      if (existingCount >= maxFiles) {
+        return fail(
+          "LIMIT_EXCEEDED",
+          `Memory file limit (${maxFiles}) reached. Delete or consolidate older notes first.`
+        );
+      }
+    }
+
+    ensureMemoryLayout(resolvedRoot);
+    // 重新解析确保内存根真实路径稳定，再执行写入
+    const checked = assertMemoryPathInside(resolvedRoot, target.relPath);
+    atomicWriteFile(checked.realPath, input.file_text);
+    return {
+      ok: true,
+      command: "create",
+      path: `/memories/${target.relPath}`,
+      relPath: target.relPath,
+      bytes: byteCheck.bytes,
+      output: `Created /memories/${target.relPath}.`
+    };
+  }
+
+  if (command === "str_replace") {
+    let target;
+    try {
+      target = assertMemoryPathInside(resolvedRoot, input.path);
+    } catch (err) {
+      return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (isProtectedMemoryTarget(target.relPath)) {
+      return fail("FORBIDDEN", `Modifying protected memory path /memories/${target.relPath} is forbidden.`);
+    }
+    if (!fs.existsSync(target.realPath) || !fs.statSync(target.realPath).isFile()) {
+      return fail("ENOENT", `File /memories/${target.relPath} does not exist.`);
+    }
+    if (containsSecretText(input.new_str)) {
+      return fail("SECRET_DETECTED", "Refused to write plaintext credentials or secrets into memory.");
+    }
+
+    const content = fs.readFileSync(target.realPath, "utf8");
+    const occurrenceLines = findOccurrenceLines(content, input.old_str);
+    if (occurrenceLines.length === 0) {
+      return fail("NO_MATCH", `No occurrence of old_str found in /memories/${target.relPath}.`);
+    }
+    if (occurrenceLines.length > 1) {
+      return fail(
+        "MULTIPLE_MATCHES",
+        `Multiple occurrences (${occurrenceLines.length}) of old_str found in /memories/${target.relPath} at lines ${occurrenceLines.join(", ")}. Make old_str more specific.`,
+        { lines: occurrenceLines }
+      );
+    }
+
+    const nextContent = content.replace(input.old_str, () => input.new_str);
+    const byteCheck = checkMemoryFileByteLimit(nextContent, maxFileBytes);
+    if (!byteCheck.ok) {
+      return fail(
+        "LIMIT_EXCEEDED",
+        `Updated memory file exceeds maxFileBytes (${byteCheck.bytes} > ${byteCheck.limit}).`
+      );
+    }
+
+    atomicWriteFile(target.realPath, nextContent);
+    return {
+      ok: true,
+      command: "str_replace",
+      path: `/memories/${target.relPath}`,
+      relPath: target.relPath,
+      line: occurrenceLines[0],
+      output: `Updated /memories/${target.relPath} at line ${occurrenceLines[0]}.`
+    };
+  }
+
+  if (command === "insert") {
+    let target;
+    try {
+      target = assertMemoryPathInside(resolvedRoot, input.path);
+    } catch (err) {
+      return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (isProtectedMemoryTarget(target.relPath)) {
+      return fail("FORBIDDEN", `Modifying protected memory path /memories/${target.relPath} is forbidden.`);
+    }
+    if (!fs.existsSync(target.realPath) || !fs.statSync(target.realPath).isFile()) {
+      return fail("ENOENT", `File /memories/${target.relPath} does not exist.`);
+    }
+    if (containsSecretText(input.insert_text)) {
+      return fail("SECRET_DETECTED", "Refused to insert plaintext credentials or secrets into memory.");
+    }
+
+    const content = fs.readFileSync(target.realPath, "utf8");
+    const hasTrailingNewline = content.endsWith("\n");
+    const lines = content === ""
+      ? []
+      : (hasTrailingNewline ? content.slice(0, -1) : content).split(/\r?\n/);
+
+    if (input.insert_line > lines.length) {
+      return fail(
+        "INVALID_LINE",
+        `insert_line ${input.insert_line} exceeds file line count (${lines.length}).`
+      );
+    }
+
+    const insertedLines = input.insert_text.replace(/\r?\n$/, "").split(/\r?\n/);
+    lines.splice(input.insert_line, 0, ...insertedLines);
+    const nextContent = lines.length ? `${lines.join("\n")}${hasTrailingNewline || content === "" ? "\n" : ""}` : "";
+    const byteCheck = checkMemoryFileByteLimit(nextContent, maxFileBytes);
+    if (!byteCheck.ok) {
+      return fail(
+        "LIMIT_EXCEEDED",
+        `Updated memory file exceeds maxFileBytes (${byteCheck.bytes} > ${byteCheck.limit}).`
+      );
+    }
+
+    atomicWriteFile(target.realPath, nextContent);
+    return {
+      ok: true,
+      command: "insert",
+      path: `/memories/${target.relPath}`,
+      relPath: target.relPath,
+      insertLine: input.insert_line,
+      output: `Inserted ${insertedLines.length} line(s) into /memories/${target.relPath} at line ${input.insert_line}.`
+    };
+  }
+
+  if (command === "delete") {
+    let target;
+    try {
+      target = assertMemoryPathInside(resolvedRoot, input.path);
+    } catch (err) {
+      return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (target.relPath === "") {
+      return fail("FORBIDDEN", "Deleting the /memories root directory is forbidden.");
+    }
+    if (isProtectedMemoryTarget(target.relPath)) {
+      return fail("FORBIDDEN", `Deleting protected memory path /memories/${target.relPath} is forbidden.`);
+    }
+    if (!fs.existsSync(target.realPath)) {
+      return fail("ENOENT", `Path /memories/${target.relPath} does not exist.`);
+    }
+    fs.rmSync(target.realPath, { recursive: true, force: false });
+    return {
+      ok: true,
+      command: "delete",
+      path: `/memories/${target.relPath}`,
+      relPath: target.relPath,
+      output: `Deleted /memories/${target.relPath}.`
+    };
+  }
+
+  if (command === "rename") {
+    let source;
+    let destination;
+    try {
+      source = assertMemoryPathInside(resolvedRoot, input.old_path);
+      destination = assertMemoryPathInside(resolvedRoot, input.new_path);
+    } catch (err) {
+      return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (source.relPath === "" || destination.relPath === "") {
+      return fail("FORBIDDEN", "Cannot rename the /memories root directory.");
+    }
+    if (isProtectedMemoryTarget(source.relPath) || isProtectedMemoryTarget(destination.relPath)) {
+      return fail("FORBIDDEN", "Renaming protected memory directories or internal lock/state files is forbidden.");
+    }
+    if (!fs.existsSync(source.realPath)) {
+      return fail("ENOENT", `Source path /memories/${source.relPath} does not exist.`);
+    }
+    if (fs.existsSync(destination.realPath)) {
+      return fail("EEXIST", `Destination path /memories/${destination.relPath} already exists.`);
+    }
+    if (isSameOrInside(source.realPath, destination.realPath)) {
+      return fail("FORBIDDEN", "Cannot rename a directory into itself.");
+    }
+
+    const srcStat = fs.statSync(source.realPath);
+    if (srcStat.isFile() && srcStat.size > maxFileBytes) {
+      return fail(
+        "LIMIT_EXCEEDED",
+        `Source file exceeds maxFileBytes (${srcStat.size} > ${maxFileBytes}).`
+      );
+    }
+    if (!isCountedMemoryPath(source.relPath) && isCountedMemoryPath(destination.relPath)) {
+      const existingCount = countMemoryFiles(resolvedRoot);
+      if (existingCount >= maxFiles) {
+        return fail(
+          "LIMIT_EXCEEDED",
+          `Memory file limit (${maxFiles}) reached. Delete or consolidate older notes first.`
+        );
+      }
+    }
+
+    ensureMemoryLayout(resolvedRoot);
+    const checkedDest = assertMemoryPathInside(resolvedRoot, destination.relPath);
+    fs.mkdirSync(path.dirname(checkedDest.realPath), { recursive: true });
+    fs.renameSync(source.realPath, checkedDest.realPath);
+    return {
+      ok: true,
+      command: "rename",
+      oldPath: `/memories/${source.relPath}`,
+      newPath: `/memories/${destination.relPath}`,
+      output: `Renamed /memories/${source.relPath} to /memories/${destination.relPath}.`
+    };
+  }
+
+  return fail("INVALID_ARGUMENT", `Unsupported memory command: ${command}`);
+}

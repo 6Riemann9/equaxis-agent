@@ -109,13 +109,63 @@ test("companion store: teammate ids are stable across reloads", () => {
   assert.equal(again.getTeammate("scout").id, teammate.id, "id must not change on a second reload");
 });
 
-test("companion store: teammateDirectory resolves project-relative workspaces", () => {
-  const store = seededStore(tmpRoot());
+test("companion store: teammateDirectory enforces workspace containment via path-safety", (t) => {
+  const root = tmpRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = seededStore(root);
   const teammate = store.getTeammate("scout");
   const dir = store.teammateDirectory(teammate, "/proj");
   assert.equal(dir, path.join("/proj", ".pi", "companion", "workspaces", "scout"));
-  const absolute = store.teammateDirectory({ ...teammate, workspace: "/abs" }, "/proj");
-  assert.equal(absolute, "/abs");
+
+  // 禁止任意绝对路径、.. 越权、NTFS ADS 与保留设备名
+  assert.throws(() => store.teammateDirectory({ ...teammate, workspace: "/abs" }, "/proj"), /escapes/i);
+  assert.throws(() => store.teammateDirectory({ ...teammate, workspace: "../outside" }, root), /traversal/i);
+  assert.throws(() => store.teammateDirectory({ ...teammate, workspace: "evil:ads" }, root), /alternate data stream/i);
+  assert.throws(() => store.teammateDirectory({ ...teammate, workspace: "CON.txt" }, root), /reserved device/i);
+  assert.throws(() => store.createTeammate({ name: "bad-ws", workspace: "/etc" }), /absolute path|escapes/i);
+
+  // 允许位于受控 .pi/companion/workspaces 目录内的显式绝对路径
+  const controlledAbs = path.join(root, ".pi", "companion", "workspaces", "scout");
+  assert.equal(store.teammateDirectory({ ...teammate, workspace: controlledAbs }, root), path.resolve(controlledAbs));
+});
+
+test("companion extension: uses ctx.cwd instead of startup process.cwd()", async (t) => {
+  const startupDir = tmpRoot();
+  const activeDir = tmpRoot();
+  const prevCwd = process.cwd();
+  t.after(async () => {
+    process.chdir(prevCwd);
+    const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+    await resetTelemetryHubs();
+    fs.rmSync(startupDir, { recursive: true, force: true });
+    fs.rmSync(activeDir, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(startupDir, ".pi"), { recursive: true });
+  fs.mkdirSync(path.join(activeDir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(startupDir, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+  fs.writeFileSync(path.join(activeDir, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+
+  process.chdir(startupDir);
+
+  const { default: companionExtension } = await import("../.pi/extensions/companion.ts");
+  const tools = new Map();
+  const mockPi = {
+    registerTool(def) { tools.set(def.name, def); },
+    registerCommand() {},
+    on() {}
+  };
+  companionExtension(mockPi);
+
+  await tools.get("companion_create_teammate").execute(
+    "tc-1",
+    { name: "ctx-scout", persona: "runs in active workspace" },
+    undefined,
+    undefined,
+    { cwd: activeDir }
+  );
+
+  assert.equal(CompanionStore.open(path.join(startupDir, ".pi", "companion")).getTeammate("ctx-scout"), null);
+  assert.equal(CompanionStore.open(path.join(activeDir, ".pi", "companion")).getTeammate("ctx-scout")?.name, "ctx-scout");
 });
 
 test("companion store: feed round-trips and tolerates corruption", () => {

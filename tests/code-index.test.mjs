@@ -19,7 +19,7 @@ import {
   resolveRelativeImport,
   saveCodeIndex
 } from "../src/code-index.mjs";
-import { createCheckpoint } from "../src/checkpoint-store.mjs";
+import { createCheckpoint } from "#sandbox/workspace-guard";
 
 function workspace(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "code-index-test-"));

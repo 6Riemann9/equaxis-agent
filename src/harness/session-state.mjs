@@ -1,9 +1,131 @@
 import fs from "node:fs";
 import path from "node:path";
-import { checkpointIdFor, createCheckpoint as persistCheckpoint, listCheckpoints, restoreCheckpoint } from "../checkpoint-store.mjs";
+import { redactSensitiveValue } from "#observability";
+import {
+  checkpointIdFor,
+  createCheckpoint as persistCheckpoint,
+  listCheckpoints,
+  restoreCheckpoint
+} from "#sandbox/workspace-guard";
 import { RISK, containsSecretLikeInput } from "../policy.mjs";
+import { loadEquaxisConfig } from "../equaxis-config.mjs";
+import {
+  GOAL_STATE_SCHEMA_VERSION,
+  createGoal,
+  goalStatePath,
+  loadGoalState,
+  openGates,
+  saveGoalState,
+  shouldRunGoal
+} from "../goal-state.mjs";
 import { handleBudgetCommand } from "./budget-guard.mjs";
-import { buildEvalSnapshot, redactConfigForDump } from "./trace-recorder.mjs";
+
+const COMPACT_BODY_KEYS = new Set([
+  "content",
+  "text",
+  "body",
+  "oldText",
+  "newText",
+  "old_text",
+  "new_text",
+  "old_str",
+  "new_str",
+  "file_text",
+  "insert_text",
+  "patch",
+  "diff"
+]);
+
+/**
+ * 按工具白名单抽取轻量元数据摘要（剥离 write/edit/memory 大段正文），
+ * 且不在入队前提前脱敏，留待 TelemetryHub 按 redactionMode 单次执行脱敏与命中统计。
+ */
+function compactToolInput(event, redact = false) {
+  if (redact) return "[REDACTED]";
+  const toolName = String(event?.toolName ?? "").toLowerCase();
+  const input = event?.input && typeof event.input === "object" && !Array.isArray(event.input) ? event.input : {};
+
+  if (toolName === "write" || toolName === "edit") {
+    const out = {};
+    if (typeof input.path === "string") out.path = input.path;
+    if (typeof input.content === "string") out.contentBytes = Buffer.byteLength(input.content, "utf8");
+    if (typeof input.oldText === "string") out.oldTextBytes = Buffer.byteLength(input.oldText, "utf8");
+    if (typeof input.newText === "string") out.newTextBytes = Buffer.byteLength(input.newText, "utf8");
+    return out;
+  }
+
+  if (toolName === "read") {
+    const out = {};
+    if (typeof input.path === "string") out.path = input.path;
+    if (input.offset !== undefined) out.offset = input.offset;
+    if (input.limit !== undefined) out.limit = input.limit;
+    return out;
+  }
+
+  if (toolName === "bash" || toolName === "powershell") {
+    const out = {};
+    if (typeof input.command === "string") out.command = input.command.slice(0, 240);
+    if (input.timeout !== undefined) out.timeout = input.timeout;
+    return out;
+  }
+
+  if (toolName === "memory") {
+    const out = {};
+    if (typeof input.command === "string") out.command = input.command;
+    if (typeof input.path === "string") out.path = input.path;
+    if (typeof input.file_text === "string") out.fileBytes = Buffer.byteLength(input.file_text, "utf8");
+    if (typeof input.insert_line === "number") out.insert_line = input.insert_line;
+    return out;
+  }
+
+  if (toolName === "web_crawl") {
+    const out = {};
+    if (typeof input.url === "string") out.url = input.url.slice(0, 240);
+    if (input.maxPages !== undefined) out.maxPages = input.maxPages;
+    if (input.depth !== undefined) out.depth = input.depth;
+    return out;
+  }
+
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (COMPACT_BODY_KEYS.has(k)) {
+      if (typeof v === "string") out[`${k}Bytes`] = Buffer.byteLength(v, "utf8");
+      continue;
+    }
+    if (typeof v === "string") out[k] = v.slice(0, 200);
+    else if (typeof v === "number" || typeof v === "boolean" || v === null) out[k] = v;
+    else if (Array.isArray(v)) out[`${k}Count`] = v.length;
+  }
+  return out;
+}
+
+function capabilityForTool(toolName) {
+  const name = String(toolName ?? "").toLowerCase();
+  if (["read", "grep", "find", "ls"].includes(name)) return "workspace-read";
+  if (["write", "edit"].includes(name)) return "workspace-write";
+  if (name === "bash") return "shell-exec";
+  if (name.startsWith("web_") || ["search", "crawl", "scrape"].includes(name)) return "web";
+  if (name === "memory" || name.startsWith("memory_")) return "memory";
+  return name || "tool";
+}
+
+function buildEvalSnapshot(state) {
+  const toolCalls = Number(state?.toolCalls ?? 0);
+  const failedCalls = Number(state?.failedCalls ?? 0);
+  const blockedCalls = Number(state?.blockedCalls ?? 0);
+  const turns = Number(state?.turnCount ?? 0);
+  const successRate = toolCalls > 0 ? Number(((toolCalls - failedCalls) / toolCalls).toFixed(4)) : 1;
+  return {
+    mode: state?.mode ?? "enforce",
+    turns,
+    toolCalls,
+    failedCalls,
+    blockedCalls,
+    successRate
+  };
+}
+
+export { buildEvalSnapshot, capabilityForTool, compactToolInput };
 
 export const STATE_ENTRY = "equaxis-reliability-state";
 
@@ -22,7 +144,7 @@ export function initialHarnessState(mode) {
     failedCalls: 0,
     toolCallsThisTurn: 0,
     highRiskCallsThisTurn: 0,
-    lastRisk: RISK.LOW,
+    lastRisk: /** @type {string} */ (RISK.LOW),
     mission: { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" },
     failedCallsAtTurnStart: 0,
     batchApprovedTurn: false,
@@ -113,8 +235,54 @@ export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot,
   }
 }
 
+function resolveGoalPacketFile(cwd, getConfig) {
+  const workspace = path.resolve(cwd || process.cwd());
+  const cfg = typeof getConfig === "function" ? getConfig() : null;
+  let rootDir = typeof cfg?.goalState?.rootDir === "string" ? cfg.goalState.rootDir.trim() : "";
+  if (!rootDir) {
+    try {
+      rootDir = String(loadEquaxisConfig(workspace)?.goalState?.rootDir ?? "").trim();
+    } catch {
+      rootDir = "";
+    }
+  }
+  rootDir = rootDir || ".pi/runtime/goals";
+  const filePath = goalStatePath(workspace, rootDir);
+  const relative = path.relative(workspace, filePath);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new Error(`goalState.rootDir must stay inside workspace: ${relative}`);
+  }
+  return { filePath, quotaConfig: cfg?.goalState?.defaultQuota };
+}
+
+function readActiveGoalSummary(cwd, getConfig) {
+  try {
+    const { filePath } = resolveGoalPacketFile(cwd, getConfig);
+    const packet = loadGoalState(filePath);
+    const active = packet?.activeGoalId ? packet.goals?.[packet.activeGoalId] ?? null : null;
+    if (!active) return { packet, active: null, openGateCount: 0, quotaRemaining: null, nextAction: "", error: null };
+    const gates = Array.isArray(active.gates) ? active.gates : [];
+    const openGateCount = openGates({ gates }).length;
+    const quota = { tokenBudget: 200000, spentTokens: 0, windowHours: 24, ...(active.quota ?? {}) };
+    const quotaDecision = shouldRunGoal({ createdAt: active.createdAt, gates: [], quota });
+    const quotaRemaining = quotaDecision.reason === "ok"
+      ? quotaDecision.remaining
+      : Math.max(0, Number(quota.tokenBudget ?? 0) - Number(quota.spentTokens ?? 0));
+    return {
+      packet,
+      active,
+      openGateCount,
+      quotaRemaining,
+      nextAction: String(active.nextAction ?? "").trim(),
+      error: null
+    };
+  } catch (error) {
+    return { packet: null, active: null, openGateCount: 0, quotaRemaining: null, nextAction: "", error: String(error?.message ?? error) };
+  }
+}
+
 export function registerHarnessCommands(pi, deps) {
-  const { getState, getConfig, getTraceFile, getWorkspace, saveState, trace, updateStatus } = deps;
+  const { getState, getConfig, getTraceFile, getTelemetry, getWorkspace, saveState, trace, updateStatus } = deps;
 
   pi.registerCommand("equaxis", {
     description: "Show Equaxis governance status",
@@ -219,14 +387,33 @@ export function registerHarnessCommands(pi, deps) {
   });
 
   pi.registerCommand("equaxis-trace", {
-    description: "Show the JSONL audit trace path",
-    handler: async (_args, ctx) => ctx.ui.notify(getTraceFile(), "info")
+    description: "Show the JSONL telemetry path or live observability stats (/equaxis-trace stats)",
+    handler: async (args, ctx) => {
+      const mode = String(args ?? "").trim().toLowerCase();
+      const telemetry = typeof getTelemetry === "function" ? getTelemetry() : null;
+      if ((mode === "stats" || mode === "metrics") && telemetry) {
+        const m = telemetry.metrics();
+        const otlp = telemetry.otlpStats();
+        ctx.ui.notify(
+          [
+            `Trace file: ${getTraceFile()}`,
+            `Events=${m.totalEvents} errors=${m.errorCount} blocked=${m.blockedCount} redactions=${m.redactions.total}`,
+            `Tools=${m.toolCalls} success=${(m.toolSuccessRate * 100).toFixed(1)}% avg=${m.avgToolLatencyMs}ms p95=${m.p95ToolLatencyMs}ms`,
+            `Tokens=${m.usage.totalTokens} (in=${m.usage.inputTokens} out=${m.usage.outputTokens} cacheRead=${m.usage.cacheReadTokens}) cost=$${m.costUsd.toFixed(4)}`,
+            `OTel OTLP: ${otlp.active ? `${otlp.tracesUrl} (exported=${otlp.exported} queued=${otlp.queued} errors=${otlp.errors})` : "off"}`
+          ].join("\n"),
+          "info"
+        );
+        return;
+      }
+      ctx.ui.notify(getTraceFile(), "info");
+    }
   });
 
   pi.registerCommand("equaxis-config", {
     description: "Dump the merged runtime configuration as JSON (DSH --dump-config style audit)",
     handler: async (args, ctx) => {
-      const text = JSON.stringify(redactConfigForDump(getConfig()), null, 2);
+      const text = JSON.stringify(redactSensitiveValue(getConfig()), null, 2);
       if (args.trim() === "--json") {
         trace(ctx, "config_dumped", { bytes: text.length });
         ctx.ui.notify(`<json>${text}</json>`);
@@ -245,14 +432,14 @@ export function registerHarnessCommands(pi, deps) {
       const tokens = args.trim().split(/\s+/).filter(Boolean);
       const action = tokens[0] ?? "list";
       if (action === "list") {
-        const items = listCheckpoints(root, config.traceDir);
+        const items = listCheckpoints({ projectRoot: root, traceDir: config.traceDir });
         if (!items.length) { ctx.ui.notify("No checkpoints yet (write/edit calls create them)."); return; }
         const lines = items.map((item) => `${item.id}  ${item.createdAt.slice(0, 19)}  ${item.files.length} file(s)  ${item.reason}${item.summary ? `  [${item.summary}]` : ""}`);
         ctx.ui.notify(`Checkpoints (${items.length}):\n${lines.join("\n")}`);
         return;
       }
       const id = tokens[1] ?? "latest";
-      const target = id === "latest" ? listCheckpoints(root, config.traceDir)[0]?.id : id;
+      const target = id === "latest" ? listCheckpoints({ projectRoot: root, traceDir: config.traceDir })[0]?.id : id;
       if (!target) { ctx.ui.notify("No checkpoint to restore."); return; }
       try {
         const result = restoreCheckpoint({ projectRoot: root, id: target, traceDir: config.traceDir });
@@ -279,33 +466,89 @@ export function registerHarnessCommands(pi, deps) {
   });
 
   pi.registerCommand("goal", {
-    description: "Set or show the session goal: /goal <text> | /goal status | /goal clear (persists across restarts)",
+    description: "Set or show the session goal: /goal <text> | /goal status | /goal clear (persists to GoalState across restarts)",
     handler: async (args, ctx) => {
       const state = getState();
+      const cwd = typeof getWorkspace === "function" ? getWorkspace() : ctx?.cwd ?? process.cwd();
       const text = args.trim();
       if (text === "status" || text === "") {
         const mission = state.mission;
-        if (!mission?.objective) { ctx.ui.notify("No goal set. Use /goal <text> to set one.", "info"); return; }
-        ctx.ui.notify(`Goal: ${mission.objective}\nstatus=${mission.status}; turns=${mission.turns}; startedAt=${mission.startedAt}`, "info");
+        const disk = readActiveGoalSummary(cwd, getConfig);
+        if (!mission?.objective && !disk.active) {
+          ctx.ui.notify("No goal set. Use /goal <text> to set one.", "info");
+          return;
+        }
+        const objective = mission?.objective || disk.active?.objective || "";
+        const statusLabel = mission?.objective ? mission.status : (disk.active?.completedAt ? "completed" : "active");
+        const startedAt = mission?.startedAt || disk.active?.createdAt || "";
+        const detail = disk.active
+          ? `goalId=${disk.active.id}; openGates=${disk.openGateCount}; quotaRemaining=${disk.quotaRemaining}; nextAction=${disk.nextAction || "(none)"}`
+          : `goalState=${disk.error ? "unavailable" : "unpersisted"}; openGates=0; quotaRemaining=unknown; nextAction=(none)`;
+        ctx.ui.notify(`Goal: ${objective}\nstatus=${statusLabel}; turns=${mission?.turns ?? 0}; startedAt=${startedAt}\n${detail}`, "info");
         return;
       }
       if (text === "clear") {
         state.mission = { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" };
         saveState();
-        trace(ctx, "goal_cleared", {});
-        ctx.ui.notify("Goal cleared.", "info");
+        try {
+          const { filePath } = resolveGoalPacketFile(cwd, getConfig);
+          const packet = loadGoalState(filePath);
+          if (packet?.activeGoalId) {
+            const now = new Date().toISOString();
+            const prev = packet.goals?.[packet.activeGoalId];
+            if (prev) {
+              prev.updatedAt = now;
+              if (!prev.completedAt) {
+                prev.completedAt = now;
+                prev.completionSummary = prev.completionSummary || "cleared via /goal clear";
+              }
+              if (!Array.isArray(prev.history)) prev.history = [];
+              prev.history.push({ at: now, kind: "completed", detail: "cleared via /goal clear" });
+            }
+            packet.activeGoalId = null;
+            saveGoalState(filePath, packet);
+          }
+          trace(ctx, "goal_cleared", { persisted: true });
+          ctx.ui.notify("Goal cleared.", "info");
+        } catch (error) {
+          // 磁盘写入失败时降级为内存清空，避免抛出未捕获异常中断命令
+          const msg = String(error?.message ?? error);
+          trace(ctx, "goal_cleared", { persisted: false, error: msg });
+          ctx.ui.notify(`Goal cleared (memory-only; failed to update goal-state.json: ${msg})`, "warning");
+        }
         return;
       }
       if (containsSecretLikeInput({ content: text })) {
         ctx.ui.notify("Goal looks like it contains a secret; not setting it.", "warning");
         return;
       }
-      state.mission.objective = text.slice(0, 160);
-      state.mission.startedAt = new Date().toISOString();
+      const objective = text.slice(0, 160);
+      const now = new Date().toISOString();
+      state.mission.objective = objective;
+      state.mission.startedAt = now;
       state.mission.status = "active";
       saveState();
-      trace(ctx, "goal_set", { objective: state.mission.objective });
-      ctx.ui.notify(`Goal set: ${state.mission.objective}`, "info");
+      try {
+        const { filePath, quotaConfig } = resolveGoalPacketFile(cwd, getConfig);
+        const packet = loadGoalState(filePath) ?? {
+          schemaVersion: GOAL_STATE_SCHEMA_VERSION,
+          activeGoalId: null,
+          goals: {}
+        };
+        const goal = createGoal({ objective, quota: quotaConfig }, { now: () => now });
+        goal.updatedAt = now;
+        goal.history.push({ at: now, kind: "activated", detail: goal.objective });
+        packet.goals[goal.id] = goal;
+        packet.activeGoalId = goal.id;
+        saveGoalState(filePath, packet);
+        trace(ctx, "goal_set", { objective, goalId: goal.id, persisted: true });
+        ctx.ui.notify(`Goal set: ${objective}`, "info");
+      } catch (error) {
+        // 磁盘持久化失败时保留内存态并明确提示降级原因
+        const msg = String(error?.message ?? error);
+        trace(ctx, "goal_set", { objective, persisted: false, error: msg });
+        ctx.ui.notify(`Goal set (memory-only; failed to persist goal-state.json: ${msg})`, "warning");
+      }
     }
   });
 

@@ -8,8 +8,7 @@
  *   node scripts/companion-backend-smoke.mjs bwrap directory
  *   node scripts/companion-backend-smoke.mjs container       # needs a local image
  *   node scripts/companion-backend-smoke.mjs --image node:22-slim container
- *   node scripts/companion-backend-smoke.mjs --microvm-kernel vmlinuz \
- *        --microvm-rootfs disk.img microvm
+ *   node scripts/companion-backend-smoke.mjs --ssh-host dev-box ssh
  *
  * Each probe runs `node -e <script>` through the backend and checks:
  *   - the child starts at all (argv/engine wiring is valid)
@@ -27,13 +26,95 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { executeInSandbox } from "#sandbox/executor";
 import {
-  BACKEND_ORDER,
-  createBackendSpawnWrapper,
-  detectBackend,
-  formatBackendChoice,
-  resolveBackend
-} from "../src/companion-backends.mjs";
+  buildContainerInvocation,
+  buildLinuxBwrapInvocation,
+  buildMacosSeatbeltInvocation,
+  buildWindowsRestrictedInvocation
+} from "#sandbox/os-backends";
+import { probeSandboxEnvironments } from "#sandbox/probe";
+import { buildSshInvocation } from "#sandbox/ssh-backend";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
+
+const BACKEND_ORDER = ["directory", "bwrap", "container", "ssh"];
+const BACKEND_TO_TIER = {
+  directory: "host",
+  bwrap: "os-sandbox",
+  container: "container",
+  ssh: "ssh"
+};
+
+async function detectBackend(id) {
+  const probe = await probeSandboxEnvironments();
+  const tierInfo = probe.byTier[BACKEND_TO_TIER[id]];
+  return {
+    id,
+    label: tierInfo?.label ?? id,
+    available: Boolean(tierInfo?.available),
+    kernelIsolated: Boolean(tierInfo?.kernelIsolated),
+    detail: tierInfo?.detail ?? "unavailable"
+  };
+}
+
+async function resolveBackend(mode = "auto", options = {}) {
+  const entries = await Promise.all(BACKEND_ORDER.map((id) => detectBackend(id)));
+  const ceiling = String(options.ceiling ?? "bwrap");
+  const ceilingIdx = Math.max(0, BACKEND_ORDER.indexOf(ceiling));
+  if (mode === "auto") {
+    const candidates = entries.slice(0, ceilingIdx + 1).reverse();
+    const chosen = candidates.find((item) => item.available) ?? entries[0];
+    return { backend: chosen };
+  }
+  const match = entries.find((item) => item.id === mode);
+  if (!match || !match.available) throw new Error(`${mode} unavailable`);
+  return { backend: match };
+}
+
+function formatBackendChoice(choice) {
+  const b = choice?.backend;
+  return b ? `${b.id} (${b.label}, ${b.detail})` : "none";
+}
+
+function createBackendSpawnWrapper({
+  backend,
+  workspace,
+  projectRoot,
+  homeDir,
+  image,
+  ssh,
+  spawnImpl = spawn
+}) {
+  const spec = createSandboxSpec({
+    cwd: workspace,
+    projectRoot,
+    tier: BACKEND_TO_TIER[backend] ?? "host",
+    writablePaths: [workspace],
+    readOnlyPaths: [projectRoot],
+    network: "full",
+    containerImage: image,
+    homeDir: homeDir ?? undefined,
+    ssh: backend === "ssh" && ssh?.host ? ssh : undefined,
+    envPolicy: { scrub: false }
+  });
+  return function wrappedSpawn(command, args, opts = {}) {
+    const baseEnv = opts.env ?? process.env;
+    if (backend === "directory") return spawnImpl(command, args, opts);
+    const inv =
+      backend === "bwrap"
+        ? process.platform === "linux"
+          ? buildLinuxBwrapInvocation(spec, command, args, { baseEnv })
+          : process.platform === "darwin"
+            ? buildMacosSeatbeltInvocation(spec, command, args, { baseEnv })
+            : buildWindowsRestrictedInvocation(spec, command, args, { baseEnv })
+        : backend === "container"
+          ? buildContainerInvocation(spec, command, args, { baseEnv })
+          : backend === "ssh"
+            ? buildSshInvocation(spec, command, args, { baseEnv })
+            : { command, args, env: baseEnv };
+    return spawnImpl(inv.command, inv.args, { ...opts, env: inv.env });
+  };
+}
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -55,37 +136,25 @@ console.log("SMOKE " + JSON.stringify(result));
 function parseArgs(argv) {
   const backends = [];
   let image = "docker.io/library/node:22-slim";
-  const microvm = { kernel: null, rootfs: null };
+  const ssh = { host: "", remoteCwd: "" };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--image") {
       image = argv[i + 1];
       i += 1;
-    } else if (argv[i] === "--microvm-kernel") {
-      microvm.kernel = path.resolve(String(argv[i + 1]));
+    } else if (argv[i] === "--ssh-host") {
+      ssh.host = String(argv[i + 1] ?? "");
       i += 1;
-    } else if (argv[i] === "--microvm-rootfs") {
-      microvm.rootfs = path.resolve(String(argv[i + 1]));
+    } else if (argv[i] === "--ssh-cwd") {
+      ssh.remoteCwd = String(argv[i + 1] ?? "");
       i += 1;
     } else if (!argv[i].startsWith("-")) {
       backends.push(argv[i]);
     }
   }
-  return { backends: backends.length ? backends : null, image, microvm };
+  return { backends: backends.length ? backends : null, image, ssh };
 }
 
-function spawnAndCollect(command, args, options) {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, options);
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk) => { stdout += chunk; });
-    child.stderr?.on("data", (chunk) => { stderr += chunk; });
-    child.on("error", (error) => resolve({ code: -1, stdout, stderr: `${stderr}${error.message}` }));
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
-  });
-}
-
-async function probe(backendId, { image, microvm }) {
+async function probe(backendId, { image, ssh }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `smoke-${backendId}-`));
   const projectRoot = path.join(root, "project");
   const workspace = path.join(projectRoot, ".pi", "companion", "workspaces", "probe");
@@ -93,13 +162,37 @@ async function probe(backendId, { image, microvm }) {
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(path.join(homeDir, ".pi", "agent", "sessions"), { recursive: true });
 
+  // 当在 Windows 上检测 bwrap/os-sandbox 时直接走 executeInSandbox 真 Restricted Token 内核沙箱
+  if (backendId === "bwrap" && process.platform === "win32") {
+    const spec = createSandboxSpec({
+      cwd: workspace,
+      projectRoot,
+      tier: "os-sandbox",
+      writablePaths: [workspace],
+      readOnlyPaths: [projectRoot],
+      network: "full",
+      envPolicy: {
+        scrub: false,
+        extra: { SMOKE_OUTSIDE: projectRoot }
+      }
+    });
+    const res = await executeInSandbox(spec, {
+      command: process.execPath,
+      args: ["-e", PROBE],
+      baseEnv: { ...process.env, HOME: homeDir, SMOKE_OUTSIDE: projectRoot }
+    });
+    const line = res.stdout.split("\n").find((entry) => entry.startsWith("SMOKE "));
+    const result = line ? JSON.parse(line.slice(6)) : null;
+    return { root, projectRoot, workspace, code: res.exitCode, stdout: res.stdout, stderr: res.stderr, result };
+  }
+
   const wrapper = createBackendSpawnWrapper({
     backend: backendId,
     workspace,
     projectRoot,
     homeDir,
     image,
-    microvm,
+    ssh,
     spawnImpl: spawn
   });
 
@@ -143,7 +236,7 @@ function report(backendId, outcome) {
   return cwdOk && insideOk && outsideRefused;
 }
 
-const { backends: requested, image, microvm } = parseArgs(process.argv.slice(2));
+const { backends: requested, image, ssh } = parseArgs(process.argv.slice(2));
 const targets = requested ?? BACKEND_ORDER;
 
 const auto = await resolveBackend("auto", { ceiling: "bwrap" });
@@ -151,15 +244,16 @@ console.log(`auto picks: ${formatBackendChoice(auto)}\n`);
 
 let failures = 0;
 for (const backendId of targets) {
-  const entry = await detectBackend(backendId, { microvm });
+  const entry = await detectBackend(backendId);
   console.log(`\n== ${backendId} (${entry.label}) ==`);
   console.log(`   ${entry.available ? "\u2713 available" : "\u2717 unavailable"}: ${entry.detail}`);
-  if (!entry.available) {
-    console.log(`   skipped — ${entry.detail}`);
-    if (backendId !== "microvm") failures += 1;
+  if (!entry.available || (backendId === "ssh" && !ssh.host)) {
+    const reason = backendId === "ssh" && !ssh.host ? "pass --ssh-host <alias> to smoke test SSH" : entry.detail;
+    console.log(`   skipped — ${reason}`);
+    if (backendId === "directory" || (backendId === "bwrap" && requested?.includes("bwrap"))) failures += 1;
     continue;
   }
-  const outcome = await probe(backendId, { image, microvm });
+  const outcome = await probe(backendId, { image, ssh });
   if (!report(backendId, outcome)) failures += 1;
   fs.rmSync(outcome.root, { recursive: true, force: true });
 }

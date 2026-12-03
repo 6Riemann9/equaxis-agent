@@ -1,6 +1,6 @@
+import { createFileMemoryPort } from "#memory";
 import { MAX_DELEGATION_DEPTH, buildHandoff, buildIntegrationRequest, delegationDepth, formatHandoff, formatRoster, routeTeammate, tokenizeForRouting, validateHire } from "./companion-team.mjs";
 import { captureBaseline, captureResult, formatArtifactSummary } from "./companion-artifacts.mjs";
-import { NativeMemoryCore } from "./memory-core.mjs";
 import { codeIndexPath, loadCodeIndex } from "./code-index.mjs";
 /**
  * Companion runtime: the worker loop that drains the task queue.
@@ -19,36 +19,45 @@ import path from "node:path";
 export const MAX_ENRICHED_CONTEXT_CHARS = 2000;
 
 /**
- * 构建轻量级默认上下文桥接器：从已有 memory-core drawers 与 code-index 符号索引中
+ * 构建轻量级默认上下文桥接器：通过 MemoryPort 接口与 code-index 符号索引
  * 按指令关键词抓取少量提示，严格 fail-open 且总长度不超过 2000 字符。
  */
 export function createDefaultContextEnricher({
   projectRoot = process.cwd(),
   memoryRoot = null,
+  memoryPort = null,
   codeGraphRoot = ".pi/runtime/code-graph",
   maxChars = MAX_ENRICHED_CONTEXT_CHARS
 } = {}) {
   const cap = Math.max(0, Math.min(MAX_ENRICHED_CONTEXT_CHARS, Number(maxChars) || MAX_ENRICHED_CONTEXT_CHARS));
+  const port = memoryPort ?? createFileMemoryPort({
+    cwd: projectRoot,
+    ...(memoryRoot ? { rootDir: path.resolve(memoryRoot) } : {})
+  });
+
   return async function defaultContextEnricher(task) {
     if (!cap || !task?.instruction) return "";
     const sections = [];
 
-    // 1. 仅在长期记忆文件已存在时做只读检索，避免在临时目录创建空存储
+    // 1. 仅通过统一 MemoryPort 契约只读检索，失败自动降级
     try {
-      const memDir = memoryRoot
-        ? path.resolve(memoryRoot)
-        : path.join(path.resolve(projectRoot), ".equaxis", "memory");
-      if (fs.existsSync(path.join(memDir, "long_term", "drawers.json"))) {
-        const core = new NativeMemoryCore({ rootDir: memDir });
-        const { matches } = core.search({ query: task.instruction, limit: 3 });
-        const relevant = (matches ?? []).filter((entry) => entry.score > 0 && entry.content);
-        if (relevant.length) {
-          sections.push(
-            "Memory hints:\n" + relevant
-              .map((entry) => `- [${entry.metadata?.wing ?? "memory"}/${entry.metadata?.room ?? "general"}] ${String(entry.content).replace(/\s+/g, " ").slice(0, 220)}`)
-              .join("\n")
-          );
-        }
+      const recalled = await port.recall(task.instruction, { limit: 3 });
+      const items = Array.isArray(recalled) ? recalled : recalled?.matches ?? [];
+      const relevant = items.filter((entry) => {
+        if (typeof entry === "string") return entry.trim().length > 0;
+        return entry && (entry.score === undefined || entry.score > 0) && entry.content;
+      });
+      if (relevant.length) {
+        sections.push(
+          "Memory hints:\n" + relevant
+            .map((entry) => {
+              if (typeof entry === "string") return `- ${entry.replace(/\s+/g, " ").slice(0, 220)}`;
+              const wing = entry.wing ?? entry.metadata?.wing ?? "memory";
+              const room = entry.room ?? entry.metadata?.room ?? "general";
+              return `- [${wing}/${room}] ${String(entry.content).replace(/\s+/g, " ").slice(0, 220)}`;
+            })
+            .join("\n")
+        );
       }
     } catch {
       // fail-open：记忆读取异常绝不能阻断任务执行

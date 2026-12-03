@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
@@ -163,7 +165,10 @@ test("validates and loads the repository extension contracts against Pi", async 
   const runtimeReport = inspectLoadedExtensions(loaded, report);
   assert.equal(loaded.errors.length, 0, loaded.errors.map((item) => item.error).join("; "));
   assert.equal(runtimeReport.ok, true, runtimeReport.errors.map((item) => item.message).join("; "));
-  assert.ok(runtimeReport.capabilities.includes("tool:memory_search"));
+  assert.ok(runtimeReport.capabilities.includes("tool:memory"));
+  assert.ok(runtimeReport.capabilities.includes("command:memory-dream"));
+  assert.ok(runtimeReport.capabilities.includes("tool:bash"));
+  assert.ok(runtimeReport.capabilities.includes("command:sandbox"));
   assert.ok(runtimeReport.capabilities.includes("provider:openai-inprior"));
 });
 
@@ -205,4 +210,160 @@ test("collects registered capabilities without exposing implementation details",
   }]), {
     "example.ts": capabilities
   });
+});
+
+test("inspectLoadedExtensions matches directory entries (index.ts) and logical capabilities without false positives", () => {
+  const emptyMaps = () => ({ tools: new Map(), commands: new Map(), flags: new Map(), handlers: new Map() });
+  const loaded = {
+    extensions: [
+      { ...emptyMaps(), path: "/repo/.pi/extensions/vendor/my-pi-setup/extensions/ask-user/index.ts", tools: new Map([["ask_user", {}]]) },
+      { ...emptyMaps(), path: "/repo/.pi/extensions/vendor/my-pi-setup/extensions/workflows/index.ts", tools: new Map([["workflow", {}]]) },
+      { ...emptyMaps(), path: "/repo/.pi/extensions/code-graph.ts", tools: new Map([["code_graph_query", {}]]) }
+    ],
+    errors: [],
+    runtime: {}
+  };
+  const report = inspectLoadedExtensions(loaded, {
+    errors: [],
+    warnings: [],
+    contracts: [
+      { id: "ask-user", entry: "vendor/my-pi-setup/extensions/ask-user", contractVersion: 1, failureMode: "degrade", requires: [], provides: ["tool:ask_user"] },
+      { id: "workflows", entry: "vendor/my-pi-setup/extensions/workflows", contractVersion: 1, failureMode: "degrade", requires: [], provides: ["tool:workflow"] },
+      { id: "code-graph", entry: "code-graph.ts", contractVersion: 1, failureMode: "degrade", requires: [], provides: ["tool:code_graph_query", "code-graph:index"] }
+    ]
+  });
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(report.warnings, []);
+  assert.deepEqual(report.notes, []);
+  assert.ok(report.capabilities.includes("code-graph:index"));
+});
+
+test("ast-tools, code-graph, doc-wiki, and settings-panel stay lazy and idle until invoked", (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-lazy-domain-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  const script = `
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    import { registerHooks } from "node:module";
+
+    const loadedUrls = [];
+    registerHooks({
+      load(url, context, nextLoad) {
+        loadedUrls.push(url);
+        return nextLoad(url, context);
+      }
+    });
+
+    const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+    const { getLazyServiceByName } = await import(${JSON.stringify(pathToFileURL(path.join(projectRoot, "src/lazy-lifecycle.mjs")).href)});
+
+    const repoRoot = ${JSON.stringify(projectRoot)};
+    const workspace = ${JSON.stringify(workspace)};
+    const extPaths = [
+      path.join(repoRoot, ".pi/extensions/ast-tools.ts"),
+      path.join(repoRoot, ".pi/extensions/code-graph.ts"),
+      path.join(repoRoot, ".pi/extensions/doc-wiki.ts"),
+      path.join(repoRoot, ".pi/extensions/settings-panel.ts")
+    ];
+
+    const loaded = await discoverAndLoadExtensions(extPaths, workspace, path.join(workspace, ".pi", "agent"));
+    const mockCtx = {
+      cwd: workspace,
+      hasUI: false,
+      sessionManager: { getSessionId: () => "lazy-sess" },
+      ui: { notify: () => {}, setStatus: () => {} }
+    };
+    for (const ext of loaded.extensions) {
+      for (const h of ext.handlers.get("session_start") ?? []) {
+        await h({ reason: "startup" }, mockCtx);
+      }
+    }
+    const serviceStates = Object.fromEntries(["ast-tools", "code-graph", "doc-wiki", "settings-panel"].map((n) => [n, getLazyServiceByName(n)?.snapshot()]));
+    console.log(JSON.stringify({ errors: loaded.errors, loadedUrls, serviceStates }));
+  `;
+
+  const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: projectRoot,
+    env: { ...process.env, EQUAXIS_HOME: path.join(workspace, ".equaxis-home") },
+    encoding: "utf8",
+    timeout: 45_000
+  });
+  assert.equal(res.status, 0, `subprocess failed: ${res.stderr}`);
+  const parsed = JSON.parse(res.stdout.trim().split("\n").pop());
+  assert.deepEqual(parsed.errors, []);
+  for (const mod of ["node_modules/typescript/", "src/ast-tools.mjs", "src/code-index.mjs", "src/doc-index.mjs", "src/config-sections.mjs"]) {
+    assert.equal(parsed.loadedUrls.some((u) => u.includes(mod)), false, `${mod} must stay unloaded during registration and session_start`);
+  }
+  for (const svc of ["ast-tools", "code-graph", "doc-wiki", "settings-panel"]) {
+    assert.equal(parsed.serviceStates[svc].status, "idle", `${svc} must stay idle until first execution`);
+  }
+});
+
+test("tool-catalog indexes live extension tools, intent-gate avoids systemPrompt mutation, and child-session excludes subagent_schedule & companion_*", async (t) => {
+  const [{ default: toolCatalogExt }, { default: intentGateExt }, { CHILD_EXCLUDED_TOOL_NAMES }, { resetTelemetryHubs }] = await Promise.all([
+    import("../.pi/extensions/tool-catalog.ts"),
+    import("../.pi/extensions/intent-gate.ts"),
+    import("../.pi/extensions/vendor/my-pi-setup/extensions/shared/child-session.ts"),
+    import("../src/extension-runtime-services.mjs")
+  ]);
+  t.after(async () => { await resetTelemetryHubs(); });
+
+  // 1) tool-catalog indexes live extension tools via getAllTools()
+  const catalogTools = new Map();
+  toolCatalogExt({
+    registerTool(def) { catalogTools.set(def.name, def); },
+    on() {},
+    getAllTools() {
+      return [
+        { name: "ast_inspect", description: "Inspect TypeScript AST symbol" },
+        { name: "companion_submit_task", description: "Submit persistent teammate task" }
+      ];
+    }
+  });
+  const searchRes = await catalogTools.get("tool_search").execute("tc-ext", { query: "companion teammate", limit: 5 });
+  assert.ok(searchRes.details.candidates.some((c) => c.name === "companion_submit_task"));
+
+  // 2) intent-gate injects dynamic message without rewriting systemPrompt
+  const gateHandlers = new Map();
+  intentGateExt({
+    on(ev, fn) {
+      if (!gateHandlers.has(ev)) gateHandlers.set(ev, []);
+      gateHandlers.get(ev).push(fn);
+    }
+  });
+  const gateRes = await gateHandlers.get("before_agent_start")[0](
+    { systemPrompt: "STATIC_PREFIX", messageType: "user", prompt: "Please do a quick fix" },
+    { cwd: projectRoot, sessionManager: { getSessionId: () => "gate-s1" } }
+  );
+  assert.equal(gateRes.systemPrompt, undefined, "intent-gate must preserve stable systemPrompt prefix");
+  assert.equal(gateRes.message?.customType, "equaxis-intent-gate");
+  assert.match(gateRes.message?.content, /QUICK/);
+
+  // 3) child-session exclusion list covers subagent_schedule & companion_*
+  assert.ok(CHILD_EXCLUDED_TOOL_NAMES.includes("subagent_schedule"));
+  assert.ok(CHILD_EXCLUDED_TOOL_NAMES.includes("companion_submit_task"));
+  assert.ok(CHILD_EXCLUDED_TOOL_NAMES.includes("companion_create_teammate"));
+});
+
+test("removed redundant vendored extensions are absent and contracts.json entries all resolve on disk", () => {
+  const vendorExtensionsDir = path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup", "extensions");
+  for (const removed of ["subagents", "background-terminals", "file-search", "git-info"]) {
+    assert.equal(fs.existsSync(path.join(vendorExtensionsDir, removed)), false, `redundant vendored extension ${removed} must be removed`);
+  }
+  for (const kept of ["ask-user", "copy-all", "firecrawl-search", "model-info", "summaries", "ui-customization", "workflows", "shared"]) {
+    assert.equal(fs.existsSync(path.join(vendorExtensionsDir, kept)), true, `active vendored directory ${kept} must remain`);
+  }
+
+  const vendorPkg = JSON.parse(fs.readFileSync(path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup", "package.json"), "utf8"));
+  assert.equal(String(vendorPkg.scripts?.test ?? "").includes("file-search"), false, "vendor test script must not reference deleted file-search");
+
+  const report = checkExtensionContracts({ projectRoot });
+  assert.equal(report.ok, true, report.errors.map((e) => e.message).join("; "));
+  const resolved = extensionPaths(projectRoot, report.manifest);
+  assert.equal(resolved.length, report.manifest.extensions.length);
+  for (const entryPath of resolved) {
+    assert.equal(fs.existsSync(entryPath), true, `contract entry must exist on disk: ${entryPath}`);
+  }
 });

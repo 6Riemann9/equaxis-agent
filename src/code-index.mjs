@@ -22,14 +22,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { listCheckpoints } from "./checkpoint-store.mjs";
+import { listCheckpoints } from "#sandbox/workspace-guard";
 
 export const CODE_INDEX_SCHEMA_VERSION = 1;
 
 const SUPPORTED_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]);
 const IGNORED_DIRECTORIES = new Set([
   ".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage",
-  ".pytest_cache", "__pycache__", "vendor", "pi-web"
+  ".pytest_cache", "__pycache__", "vendor", "desktop"
 ]);
 const DEFAULT_INCLUDE_DIRS = ["src"];
 const DEFAULT_MAX_FILES = 2000;
@@ -573,12 +573,14 @@ export function overlayTraceEdits(index, edits = []) {
  * trace-schema-free record of "what the agent has been touching".
  */
 export function collectEditedFilesFromCheckpoints(projectRoot, { traceDir = ".pi/runtime", limit = 20 } = {}) {
-  const checkpoints = listCheckpoints(path.resolve(projectRoot), traceDir, limit);
+  const checkpoints = listCheckpoints({ projectRoot: path.resolve(projectRoot), traceDir, limit });
   const edits = [];
   const seen = new Set();
   for (const checkpoint of checkpoints) {
     for (const file of checkpoint.files ?? []) {
-      const normalized = String(file).replaceAll("\\", "/");
+      const target = typeof file === "string" ? file : file?.relPath;
+      if (!target) continue;
+      const normalized = String(target).replaceAll("\\", "/");
       if (seen.has(normalized)) continue;
       seen.add(normalized);
       edits.push({ file: normalized, at: checkpoint.createdAt ?? null, checkpointId: checkpoint.id });

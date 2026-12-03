@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import { Value } from "typebox/value";
-import { wisdomPreamble } from "./wisdom-store.mjs";
 
 function now() {
   return new Date().toISOString();
@@ -135,6 +134,7 @@ export class SubagentRuntime {
     this.onTaskComplete = options.onTaskComplete ?? null;
     this.maxConcurrent = options.maxConcurrent ?? 2;
     this.trace = options.trace ?? (() => {});
+    this.wisdomPreamble = typeof options.wisdomPreamble === "function" ? options.wisdomPreamble : null;
     this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? 60000 : options.defaultTimeoutMs;
     this.defaultMaxRetries = options.defaultMaxRetries ?? 1;
     this.stateStore = options.stateStore ?? null;
@@ -157,6 +157,35 @@ export class SubagentRuntime {
     this.terminalRetention = Math.max(1, Number(options.terminalRetention ?? 200));
     this.activeByModel = new Map();
     this.#restoreSnapshots();
+  }
+
+  /** 运行期按新工作区重配置状态库、执行器与并发预算。 */
+  reconfigure(options = {}) {
+    if ("stateStore" in options) {
+      this.stateStore = options.stateStore ?? null;
+      if (this.tasks.size === 0 && this.stateStore) {
+        this.#restoreSnapshots();
+      }
+    }
+    if (typeof options.executor === "function") {
+      this.executor = options.executor;
+    }
+    if (options.maxConcurrent !== undefined) {
+      this.maxConcurrent = options.maxConcurrent;
+    }
+    if ("defaultTimeoutMs" in options) {
+      this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? 60000 : options.defaultTimeoutMs;
+    }
+    if (options.defaultMaxRetries !== undefined) {
+      this.defaultMaxRetries = options.defaultMaxRetries;
+    }
+    if (options.modelConcurrency !== undefined) {
+      this.modelConcurrency = options.modelConcurrency ?? {};
+    }
+    if (options.categoryRoutes !== undefined) {
+      this.categoryRoutes = options.categoryRoutes ?? {};
+    }
+    this.#drain();
   }
 
   #restoreSnapshots() {
@@ -261,9 +290,9 @@ export class SubagentRuntime {
     // already-finished tasks and a wisdom root is given, prepend their
     // persisted summaries so serial batches reuse lessons. Best-effort.
     let prompt = request.prompt;
-    if (request.wisdomRoot && dependencies.length) {
+    if (this.wisdomPreamble && request.wisdomRoot && dependencies.length) {
       try {
-        const preamble = wisdomPreamble({ projectRoot: request.wisdomRoot, taskIds: dependencies });
+        const preamble = this.wisdomPreamble({ projectRoot: request.wisdomRoot, taskIds: dependencies });
         if (preamble) prompt = `${preamble}\n\n${prompt}`;
       } catch {
         // best effort
@@ -283,6 +312,7 @@ export class SubagentRuntime {
       reviewPrompt: request.reviewPrompt ?? null,
       review: null,
       modelKey: request.model ?? this.categoryRoutes[request.category]?.model ?? this.defaultModelKey,
+      allowedTools: Array.isArray(request.allowedTools) ? [...request.allowedTools] : null,
       schema: request.schema ?? null,
       dependencies,
       traceId,
@@ -400,9 +430,9 @@ export class SubagentRuntime {
       // dependencies so serial batches reuse lessons instead of re-tripping
       // the same pitfalls. Best-effort; missing wisdom adds nothing.
       let prompt = node.prompt;
-      if (options.wisdomRoot && dependencies.length) {
+      if (this.wisdomPreamble && options.wisdomRoot && dependencies.length) {
         try {
-          const preamble = wisdomPreamble({ projectRoot: options.wisdomRoot, taskIds: dependencies });
+          const preamble = this.wisdomPreamble({ projectRoot: options.wisdomRoot, taskIds: dependencies });
           if (preamble) prompt = `${preamble}\n\n${prompt}`;
         } catch {
           // best effort
@@ -415,6 +445,7 @@ export class SubagentRuntime {
         schema: node.schema,
         model: node.model,
         category: node.category,
+        allowedTools: node.allowedTools,
         timeoutMs: node.timeoutMs,
         maxRetries: node.maxRetries,
         traceId: node.traceId,
@@ -527,9 +558,8 @@ export class SubagentRuntime {
       }, reviewTimeoutMs);
     });
     try {
-      // Count the reviewer toward the concurrency cap so a burst of
-      // reviews cannot spawn unbounded child processes beyond maxConcurrent.
-      this.active += 1;
+      // 复用当前任务已持有的执行槽位（attempt 已完成，串行进入 review），
+      // 避免对同一运行中的子任务重复累加 this.active 并绕过 maxConcurrent。
       const reviewResult = await Promise.race([
         this.executor(reviewTask, { signal: reviewController.signal }),
         timeoutPromise
@@ -553,9 +583,6 @@ export class SubagentRuntime {
     } finally {
       clearTimeout(timeoutHandle);
       task.controller.signal.removeEventListener("abort", onParentAbort);
-      // Release the concurrency slot the reviewer occupied.
-      this.active = Math.max(0, this.active - 1);
-      this.#drain();
     }
   }
 
@@ -673,6 +700,7 @@ export class SubagentRuntime {
         label: task.label,
         prompt: task.prompt,
         schema: task.schema,
+        allowedTools: task.allowedTools ?? null,
         traceId: task.traceId,
         attempt: task.attempts,
         timeoutMs: task.timeoutMs

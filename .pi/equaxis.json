@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "runtime": {
-    "profile": "full",
+    "profile": "standard",
     "services": {
       "config": true,
       "diagnostics": true,
@@ -73,15 +73,13 @@
   },
   "memory": {
     "enabled": true,
-    "pythonCommand": "python",
-    "backend": "native",
+    "backend": "file",
+    "storage": "project-global",
     "rootDir": ".equaxis/memory",
     "autoRecall": true,
-    "defaultWing": "equaxis",
-    "defaultRoom": "general",
+    "recallLimit": 5,
     "maxContextChars": 8000,
     "maxStoredMessageChars": 24000,
-    "requestTimeoutMs": 60000,
     "governance": {
       "enabled": true,
       "auditPath": ".pi/runtime/memory-governance/memories.jsonl",
@@ -94,6 +92,8 @@
     "dream": {
       "enabled": true,
       "onShutdown": false,
+      "minIntervalHours": 24,
+      "minNewSessions": 5,
       "maxEntries": 150
     }
   },

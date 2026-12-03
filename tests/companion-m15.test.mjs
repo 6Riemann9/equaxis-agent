@@ -74,7 +74,7 @@ test("m15 extension: no capability is reachable only through the CLI worker", ()
   for (const module of [
     "companion-store.mjs",
     "companion-templates.mjs",
-    "companion-backends.mjs",
+    "#sandbox/probe",
     "companion-artifacts.mjs",
     "approval-queue.mjs",
     "duration.mjs",

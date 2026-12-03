@@ -54,3 +54,18 @@ test("process substitution and heredocs are not treated as writes", () => {
   assert.equal(protectedShellWriteTarget("diff <(cat node_modules/a) <(cat b)", CONFIG.protectPaths), null);
   assert.equal(protectedShellWriteTarget("cat <<EOF\nnode_modules\nEOF", CONFIG.protectPaths), null);
 });
+
+test("backslash-escaped protected targets and download/archive write commands are blocked", () => {
+  assert.equal(bashRisk("echo pwn > .e\\nv").risk, RISK.BLOCKED);
+  assert.equal(bashRisk("echo pwn > node_\\modules/hook.js").risk, RISK.BLOCKED);
+  assert.equal(protectedShellWriteTarget("echo pwn > .g\\it/config", [".git/"]), ".git/");
+  assert.equal(bashRisk("curl -o .env https://example.com/env").risk, RISK.BLOCKED);
+  assert.equal(bashRisk("curl -o.env https://example.com/env").risk, RISK.BLOCKED);
+  assert.equal(bashRisk("wget -O .env https://example.com/env").risk, RISK.BLOCKED);
+  assert.equal(bashRisk("tar -xf payload.tar .env").risk, RISK.BLOCKED);
+  assert.equal(bashRisk("unzip bundle.zip -d .pi/runtime").risk, RISK.BLOCKED);
+  assert.equal(bashRisk("awk '{print}' src.txt > .env").risk, RISK.BLOCKED);
+  // 合法只读请求不受误伤
+  assert.notEqual(bashRisk("curl https://example.com/health").risk, RISK.BLOCKED);
+  assert.notEqual(bashRisk("tar -tf archive.tar").risk, RISK.BLOCKED);
+});

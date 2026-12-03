@@ -39,24 +39,35 @@ const DEFAULT_PATTERNS: IntentPattern[] = [
 
 export default function equaxisIntentGate(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "intent-gate", pi });
-  const config = services.config.intentGate as IntentGateConfig | undefined;
-  const compiled = (config?.patterns?.length ? config.patterns : DEFAULT_PATTERNS)
-    .filter((pattern) => config?.enabled !== false && pattern?.regex && pattern?.inject)
-    // Bounded: regex length cap plus prompt-length cap keep pathological
-    // user patterns (catastrophic backtracking) from stalling a turn.
-    .filter((pattern) => pattern.regex.length <= 512 && pattern.inject.length <= 2000)
-    .map((pattern) => {
-      try {
-        return { regex: new RegExp(pattern.regex, "i"), inject: pattern.inject };
-      } catch {
-        return null;
-      }
-    })
-    .filter((entry): entry is { regex: RegExp; inject: string } => entry !== null);
+
+  function compilePatterns(cfg: IntentGateConfig | undefined): Array<{ regex: RegExp; inject: string }> {
+    return (cfg?.patterns?.length ? cfg.patterns : DEFAULT_PATTERNS)
+      .filter((pattern) => cfg?.enabled !== false && pattern?.regex && pattern?.inject)
+      // Bounded: regex length cap plus prompt-length cap keep pathological
+      // user patterns (catastrophic backtracking) from stalling a turn.
+      .filter((pattern) => pattern.regex.length <= 512 && pattern.inject.length <= 2000)
+      .map((pattern) => {
+        try {
+          return { regex: new RegExp(pattern.regex, "i"), inject: pattern.inject };
+        } catch {
+          return null;
+        }
+      })
+      .filter((entry): entry is { regex: RegExp; inject: string } => entry !== null);
+  }
+
+  let compiled = compilePatterns(services.config.intentGate as IntentGateConfig | undefined);
 
   function trace(ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}): void {
     services.trace.record(ctx, event, data);
   }
+
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx?.cwd) {
+      services.configure(ctx.cwd);
+      compiled = compilePatterns(services.config.intentGate as IntentGateConfig | undefined);
+    }
+  });
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (!compiled.length) return;
@@ -65,6 +76,14 @@ export default function equaxisIntentGate(pi: ExtensionAPI): void {
     if (!hits.length) return;
     const blocks = hits.map(({ inject }) => inject).join("\n");
     trace(ctx, "intent_gate_injected", { hits: hits.length, promptChars: prompt.length });
-    return { systemPrompt: `${event.systemPrompt}\n\n${blocks}` };
+    // 将每轮意图模式指令挂载为动态消息而非重写 systemPrompt，保护供应商 KV Prefix Cache 稳定前缀
+    return {
+      message: {
+        customType: "equaxis-intent-gate",
+        content: blocks,
+        display: false,
+        details: { hits: hits.length }
+      }
+    };
   });
 }
