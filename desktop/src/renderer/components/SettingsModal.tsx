@@ -1,59 +1,147 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
-  Check,
-  Keyboard,
-  Lock,
-  Moon,
-  RefreshCw,
+  ArrowDownToLine,
+  ArrowRight,
+  Blocks,
+  Code2,
+  FileCode2,
+  Gauge,
+  Monitor,
+  Puzzle,
+  Search,
   Server,
+  Settings,
   Shield,
-  ShieldAlert,
-  ShieldCheck,
-  Sliders,
-  Sun,
+  SlidersHorizontal,
+  Wrench,
   X
 } from "lucide-react";
-import { PERMISSION_MODES, type PermissionMode, type VerbosityMode } from "@shared/protocol";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { EquaxisMark } from "./EquaxisMark";
+import { ConnectorsTab, PluginsTab, SkillsTab } from "./settings/CustomizeTabs";
+import {
+  CodeTab,
+  CoworkTab,
+  GeneralTab,
+  ImportExportTab,
+  PrivacyTab,
+  UsageTab
+} from "./settings/PreferencesTabs";
+import { DeveloperTab, SshRemoteTab, SystemTab } from "./settings/SystemAndDevTabs";
 
-type SettingsTab = "general" | "permissions" | "ssh" | "shortcuts";
+export type SettingsTabId =
+  | "general"
+  | "privacy"
+  | "usage"
+  | "code"
+  | "cowork"
+  | "import-export"
+  | "system"
+  | "ssh"
+  | "developer"
+  | "skills"
+  | "connectors"
+  | "plugins";
 
-function PermissionIcon({ mode }: { mode: PermissionMode }) {
-  switch (mode) {
-    case "plan":
-      return <Lock className="h-4 w-4 text-[var(--status-warn)]" />;
-    case "acceptEdits":
-      return <ShieldCheck className="h-4 w-4 text-[var(--status-ok)]" />;
-    case "bypass":
-      return <ShieldAlert className="h-4 w-4 text-[var(--status-danger)]" />;
-    default:
-      return <Shield className="h-4 w-4 text-[var(--accent-primary)]" />;
-  }
+interface NavItem {
+  id: SettingsTabId;
+  labelKey:
+    | "settingsTabGeneral"
+    | "settingsTabPrivacy"
+    | "settingsTabUsage"
+    | "settingsTabCode"
+    | "settingsTabCowork"
+    | "settingsTabImportExport"
+    | "settingsTabSystem"
+    | "settingsTabSsh"
+    | "settingsTabDeveloper"
+    | "settingsTabSkills"
+    | "settingsTabConnectors"
+    | "settingsTabPlugins";
+  icon: React.ReactNode;
 }
+
+interface SearchIndexEntry {
+  id: string;
+  tab: SettingsTabId;
+  titleZh: string;
+  titleEn: string;
+  keywords: string;
+}
+
+const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
+  { id: "avatar", tab: "general", titleZh: "头像与显示名称", titleEn: "Avatar & Display Name", keywords: "profile name avatar 个人资料 头像 昵称" },
+  { id: "work-role", tab: "general", titleZh: "工作角色", titleEn: "Work Role", keywords: "role work engineering 职业 角色" },
+  { id: "global-instr", tab: "general", titleZh: "全局给 Equaxis 的指令", titleEn: "Instructions for Equaxis", keywords: "prompt system instructions 全局指令 偏好" },
+  { id: "theme", tab: "general", titleZh: "主题模式 (系统 / 浅色 / 深色)", titleEn: "Theme (System / Light / Dark)", keywords: "dark light system obsidian porcelain 主题 暗色 浅色" },
+  { id: "accent", tab: "general", titleZh: "品牌强调色 (玉青 / 钴蓝 / 翡翠 / 琥珀)", titleEn: "Accent Color", keywords: "accent color teal cobalt emerald amber 强调色 配色" },
+  { id: "language", tab: "general", titleZh: "界面语言 (简体中文 / English)", titleEn: "Language", keywords: "locale chinese english 语言 中文 英文" },
+  { id: "fonts", tab: "general", titleZh: "界面字体 / 回复字体 / 字号 / 动效", titleEn: "Interface & Response Fonts / Text Size / Motion", keywords: "font serif sans mono size motion reduced 字体 大小 动画" },
+
+  { id: "privacy-endpoint", tab: "privacy", titleZh: "推理端点与本地数据边界", titleEn: "Inference Endpoint & Data Boundary", keywords: "privacy endpoint provider telemetry otlp 隐私 端点 遥测" },
+  { id: "privacy-toggles", tab: "privacy", titleZh: "脱敏 / 本地遥测 / 启动检查更新", titleEn: "Redact Diagnostics / Local Telemetry / Update Check", keywords: "redact telemetry updates 脱敏 更新" },
+  { id: "permissions", tab: "privacy", titleZh: "6 档权限模式与沙箱护栏", titleEn: "6-Tier Permission Guardrails", keywords: "permission plan acceptEdits auto dontAsk bypass sandbox 权限 沙箱" },
+
+  { id: "usage-summary", tab: "usage", titleZh: "Chat / Cowork / Code 用量统计", titleEn: "Token Usage Breakdown", keywords: "usage tokens cost cache input output 7d 30d 90d 用量 费用 统计" },
+  { id: "usage-chart", tab: "usage", titleZh: "每日 Token 趋势柱状图与明细表", titleEn: "Tokens per Day Chart & Table", keywords: "chart table daily tokens 图表 每日" },
+
+  { id: "code-themes", tab: "code", titleZh: "Code Light / Dark 语法高亮主题与 Diff 预览", titleEn: "Code Appearance & Shiki Themes", keywords: "shiki theme github vitesse tokyo-night catppuccin diff 语法 主题 高亮" },
+  { id: "code-font", tab: "code", titleZh: "代码字体与字号 (终端 & Diff)", titleEn: "Code Font & Size", keywords: "monospace font size terminal codeblock 代码字体 字号 终端" },
+  { id: "transcript-layout", tab: "code", titleZh: "对话宽度与默认思考展开视图", titleEn: "Transcript Width & Default View", keywords: "narrow wide full thinking verbose 宽度 思考过程" },
+  { id: "code-bypass", tab: "code", titleZh: "允许沙箱内 Bypass 权限模式", titleEn: "Allow Bypass Permissions Mode", keywords: "bypass sandbox permissions 跳过" },
+  { id: "code-parallel", tab: "code", titleZh: "多智能体并行工作流 / 任务栏提醒 / 防休眠", titleEn: "Parallel Workflows / Attention / Keep Awake", keywords: "parallel flash attention battery awake 并行 提醒 电池 休眠" },
+  { id: "code-sessions", tab: "code", titleZh: "自动归档 / Worktree 位置 / 备用模型 / 输出风格", titleEn: "Archive / Worktree Location / Auto Switch / Output Style", keywords: "archive worktree model fallback output style concise technical 归档 输出风格" },
+
+  { id: "cowork-dir", tab: "cowork", titleZh: "Cowork 文件与产物目录", titleEn: "Cowork Files Directory", keywords: "artifacts directory folder 目录 产物" },
+  { id: "cowork-trust", tab: "cowork", titleZh: "受信任的 Cowork 文件夹", titleEn: "Trusted Cowork Folders", keywords: "trusted folders whitelist 信任 文件夹" },
+  { id: "cowork-instr", tab: "cowork", titleZh: "Cowork 全局协同指令", titleEn: "Global Cowork Instructions", keywords: "cowork instructions 协同指令" },
+
+  { id: "export", tab: "import-export", titleZh: "导出设置与策略 JSON 备份", titleEn: "Export Settings Bundle", keywords: "export backup json 导出 备份" },
+  { id: "import", tab: "import-export", titleZh: "导入恢复本地 JSON 配置", titleEn: "Import Settings Bundle", keywords: "import restore json 导入 恢复" },
+
+  { id: "sys-version", tab: "system", titleZh: "版本、自启动、Quick Entry 全局快捷键", titleEn: "Version, Startup, Quick Entry Shortcut", keywords: "version startup shortcut hotkey tray awake 版本 自启 快捷键 托盘 唤醒" },
+  { id: "sys-storage", tab: "system", titleZh: "本机存储空间分析与日志缓存清理", titleEn: "Storage Management & Cache Cleanup", keywords: "storage disk clear logs cache 存储 磁盘 清理 缓存 日志" },
+  { id: "sys-shortcuts", tab: "system", titleZh: "工作台键盘快捷键速查表", titleEn: "Workbench Keyboard Shortcuts", keywords: "shortcuts keybindings ctrl+k shift+tab 快捷键 速查" },
+
+  { id: "ssh-env", tab: "ssh", titleZh: "执行环境 (Local / Cloud / SSH) 与主机配置", titleEn: "Execution Environment & SSH Hosts", keywords: "ssh host local cloud remote 远程 主机" },
+
+  { id: "dev-mcp", tab: "developer", titleZh: "Local MCP Servers 添加与 JSON 配置", titleEn: "Local MCP Servers & Edit Config", keywords: "mcp server stdio http json config 开发者" },
+  { id: "dev-profile", tab: "developer", titleZh: "Runtime Profile (raw/minimal/standard/full) & Doctor", titleEn: "Runtime Profile & Equaxis Doctor", keywords: "profile standard full minimal doctor 诊断" },
+
+  { id: "skills-manage", tab: "skills", titleZh: "SKILL.md 技能创建、编辑、删除与斜杠命令", titleEn: "Manage SKILL.md & Slash Commands", keywords: "skill markdown slash command 技能 斜杠" },
+  { id: "connectors-builtin", tab: "connectors", titleZh: "Built-in tools 与 Equaxis 连接器权限策略", titleEn: "Built-in Tools & Connector Policies", keywords: "connectors web search fetch shell allow ask block 连接器 工具策略" },
+  { id: "plugins-ext", tab: "plugins", titleZh: "Equaxis Extensions / Plugins 合约启停", titleEn: "Equaxis Extensions & Fatal Protection", keywords: "plugins extensions contracts fatal 插件 扩展" }
+];
+
+const VALID_TAB_IDS = new Set<SettingsTabId>([
+  "general",
+  "privacy",
+  "usage",
+  "code",
+  "cowork",
+  "import-export",
+  "system",
+  "ssh",
+  "developer",
+  "skills",
+  "connectors",
+  "plugins"
+]);
 
 export const SettingsModal: React.FC = () => {
   const open = useDesktopStore((s) => s.settingsOpen);
   const setOpen = useDesktopStore((s) => s.setSettingsOpen);
+  const rawActiveTab = useDesktopStore((s) => s.settingsActiveTab);
+  const setSettingsActiveTab = useDesktopStore((s) => s.setSettingsActiveTab);
   const locale = useDesktopStore((s) => s.locale);
-  const theme = useDesktopStore((s) => s.theme);
-  const verbosity = useDesktopStore((s) => s.verbosity);
-  const bootstrap = useDesktopStore((s) => s.bootstrap);
-  const permissionMode = useDesktopStore((s) => s.permissionMode);
-  const sshHosts = useDesktopStore((s) => s.sshHosts);
-  const selectedSshHost = useDesktopStore((s) => s.selectedSshHost);
-  const executionEnv = useDesktopStore((s) => s.executionEnv);
 
-  const setTheme = useDesktopStore((s) => s.setTheme);
-  const setLocale = useDesktopStore((s) => s.setLocale);
-  const setVerbosity = useDesktopStore((s) => s.setVerbosity);
-  const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
-  const refreshSshHosts = useDesktopStore((s) => s.refreshSshHosts);
-  const setExecutionEnv = useDesktopStore((s) => s.setExecutionEnv);
-  const setSelectedSshHost = useDesktopStore((s) => s.setSelectedSshHost);
+  const isZh = locale === "zh";
+  const [searchQuery, setSearchQuery] = useState("");
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
-  const [refreshingSsh, setRefreshingSsh] = useState(false);
+  const activeTab: SettingsTabId = VALID_TAB_IDS.has(rawActiveTab as SettingsTabId)
+    ? (rawActiveTab as SettingsTabId)
+    : "general";
 
   useEffect(() => {
     if (!open) return;
@@ -67,55 +155,97 @@ export const SettingsModal: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, setOpen]);
 
-  if (!open) return null;
-
-  const sandboxed = Boolean(bootstrap?.sandboxed);
-  const engineOk = Boolean(bootstrap?.engineHealth?.ok);
-
-  const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
+  const navGroups: Array<{ groupZh: string; groupEn: string; items: NavItem[] }> = [
     {
-      id: "general",
-      label: translate(locale, "settingsTabGeneral"),
-      icon: <Sliders className="h-3.5 w-3.5" />
+      groupZh: "Preferences · 偏好",
+      groupEn: "Preferences",
+      items: [
+        { id: "general", labelKey: "settingsTabGeneral", icon: <Settings className="h-3.5 w-3.5" /> },
+        { id: "privacy", labelKey: "settingsTabPrivacy", icon: <Shield className="h-3.5 w-3.5" /> },
+        { id: "usage", labelKey: "settingsTabUsage", icon: <Gauge className="h-3.5 w-3.5" /> },
+        { id: "code", labelKey: "settingsTabCode", icon: <Code2 className="h-3.5 w-3.5" /> },
+        { id: "cowork", labelKey: "settingsTabCowork", icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
+        { id: "import-export", labelKey: "settingsTabImportExport", icon: <ArrowDownToLine className="h-3.5 w-3.5" /> }
+      ]
     },
     {
-      id: "permissions",
-      label: translate(locale, "settingsTabPermissions"),
-      icon: <Shield className="h-3.5 w-3.5" />
+      groupZh: "This computer · 本机",
+      groupEn: "This computer",
+      items: [
+        { id: "system", labelKey: "settingsTabSystem", icon: <Monitor className="h-3.5 w-3.5" /> },
+        { id: "ssh", labelKey: "settingsTabSsh", icon: <Server className="h-3.5 w-3.5" /> },
+        { id: "developer", labelKey: "settingsTabDeveloper", icon: <Wrench className="h-3.5 w-3.5" /> }
+      ]
     },
     {
-      id: "ssh",
-      label: translate(locale, "settingsTabSsh"),
-      icon: <Server className="h-3.5 w-3.5" />
-    },
-    {
-      id: "shortcuts",
-      label: translate(locale, "settingsTabShortcuts"),
-      icon: <Keyboard className="h-3.5 w-3.5" />
+      groupZh: "Customize · 定制",
+      groupEn: "Customize",
+      items: [
+        { id: "skills", labelKey: "settingsTabSkills", icon: <FileCode2 className="h-3.5 w-3.5" /> },
+        { id: "connectors", labelKey: "settingsTabConnectors", icon: <Blocks className="h-3.5 w-3.5" /> },
+        { id: "plugins", labelKey: "settingsTabPlugins", icon: <Puzzle className="h-3.5 w-3.5" /> }
+      ]
     }
   ];
 
-  const shortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
-    { keys: "Ctrl/Cmd + K", descZh: "打开全局命令面板与 Rust 极速文件搜索", descEn: "Open Command Palette & Rust file search" },
-    { keys: "Ctrl/Cmd + B", descZh: "展开 / 收起左侧会话侧栏", descEn: "Toggle session sidebar" },
-    { keys: "Shift + Tab", descZh: "循环切换 6 档权限模式", descEn: "Cycle 6-tier permission mode" },
-    { keys: "Ctrl/Cmd + `", descZh: "展开 / 关闭集成终端窗格 (Rust ConPTY)", descEn: "Toggle integrated terminal pane" },
-    { keys: "Ctrl/Cmd + ;", descZh: "展开 / 关闭独立 Side chat 便签侧聊", descEn: "Toggle independent Side chat pane" },
-    { keys: "Ctrl/Cmd + O", descZh: "切换消息详略模式 (Normal / Verbose / Summary)", descEn: "Cycle verbosity (Normal / Verbose / Summary)" },
-    { keys: "Ctrl/Cmd + S", descZh: "保存 Files 编辑器当前修改文件", descEn: "Save active file in Files editor" },
-    { keys: "Ctrl/Cmd + Click", descZh: "在侧栏点击会话开启并排分屏对比", descEn: "Open session in side-by-side split comparison" },
-    { keys: "Enter / Shift+Enter", descZh: "发送消息 / 插入换行", descEn: "Send prompt / Insert newline" }
-  ];
+  const searchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SETTINGS_SEARCH_INDEX.filter(
+      (item) =>
+        item.titleZh.toLowerCase().includes(q) ||
+        item.titleEn.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q) ||
+        item.tab.toLowerCase().includes(q)
+    );
+  }, [searchQuery]);
 
-  const verbosityOptions: Array<{ id: VerbosityMode; labelKey: "verbosityNormal" | "verbosityVerbose" | "verbositySummary" }> = [
-    { id: "normal", labelKey: "verbosityNormal" },
-    { id: "verbose", labelKey: "verbosityVerbose" },
-    { id: "summary", labelKey: "verbositySummary" }
-  ];
+  const matchCountByTab = useMemo(() => {
+    const counts: Partial<Record<SettingsTabId, number>> = {};
+    for (const m of searchMatches) {
+      counts[m.tab] = (counts[m.tab] ?? 0) + 1;
+    }
+    return counts;
+  }, [searchMatches]);
+
+  if (!open) return null;
+
+  const activeNavMeta =
+    navGroups.flatMap((g) => g.items).find((item) => item.id === activeTab) ??
+    navGroups[0].items[0];
+
+  const renderTabContent = () => {
+    switch (activeTab) {
+      case "general":
+        return <GeneralTab />;
+      case "privacy":
+        return <PrivacyTab />;
+      case "usage":
+        return <UsageTab />;
+      case "code":
+        return <CodeTab />;
+      case "cowork":
+        return <CoworkTab />;
+      case "import-export":
+        return <ImportExportTab />;
+      case "system":
+        return <SystemTab />;
+      case "ssh":
+        return <SshRemoteTab />;
+      case "developer":
+        return <DeveloperTab />;
+      case "skills":
+        return <SkillsTab />;
+      case "connectors":
+        return <ConnectorsTab />;
+      case "plugins":
+        return <PluginsTab />;
+    }
+  };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-[2px] sm:p-5"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
@@ -124,18 +254,23 @@ export const SettingsModal: React.FC = () => {
         role="dialog"
         aria-modal="true"
         aria-label={translate(locale, "settingsTitle")}
-        className="flex h-[560px] max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+        className="flex h-[680px] max-h-[88vh] w-full max-w-[960px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-5 py-3.5">
-          <div>
-            <h2 className="font-serif-claude text-[17px] font-semibold text-[var(--text-primary)]">
-              {translate(locale, "settingsTitle")}
-            </h2>
-            <p className="text-[11.5px] text-[var(--text-muted)]">
-              {translate(locale, "settingsSubtitle")}
-            </p>
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-5 py-3">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+              <EquaxisMark className="h-4.5 w-4.5" />
+            </span>
+            <div>
+              <h2 className="font-display-equaxis text-[15.5px] font-semibold text-[var(--text-primary)]">
+                {translate(locale, "settingsTitle")}
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {translate(locale, "settingsSubtitle")}
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -147,369 +282,141 @@ export const SettingsModal: React.FC = () => {
           </button>
         </div>
 
-        {/* Body: Left Tabs + Right Panel */}
+        {/* Body: Left Search + 3-Group Nav, Right Panel */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <nav className="w-48 shrink-0 space-y-1 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5">
-            {tabs.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[12.5px] transition-colors ${
-                    active
-                      ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <span className={active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}>
-                    {tab.icon}
-                  </span>
-                  <span className="truncate">{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="min-h-0 flex-1 overflow-y-auto p-5">
-            {activeTab === "general" && (
-              <div className="space-y-6">
-                {/* Appearance */}
-                <section className="space-y-2.5">
-                  <h3 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    {translate(locale, "settingsAppearance")}
-                  </h3>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      onClick={() => setTheme("dark")}
-                      className={`flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors ${
-                        theme === "dark"
-                          ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
-                      }`}
-                    >
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#1E1E1D] text-[#D97757]">
-                        <Moon className="h-4 w-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                            {translate(locale, "settingsThemeDarkLabel")}
-                          </span>
-                          {theme === "dark" && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
-                        </div>
-                        <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                          {translate(locale, "settingsThemeDarkDesc")}
-                        </p>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setTheme("light")}
-                      className={`flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors ${
-                        theme === "light"
-                          ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
-                      }`}
-                    >
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#E5E3DB] bg-[#FAF9F5] text-[#C96442]">
-                        <Sun className="h-4 w-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                            {translate(locale, "settingsThemeLightLabel")}
-                          </span>
-                          {theme === "light" && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
-                        </div>
-                        <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                          {translate(locale, "settingsThemeLightDesc")}
-                        </p>
-                      </div>
-                    </button>
-                  </div>
-                </section>
-
-                {/* Language & Verbosity */}
-                <section className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div className="space-y-2">
-                    <h3 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      {translate(locale, "settingsLanguage")}
-                    </h3>
-                    <div className="inline-flex w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1">
-                      <button
-                        type="button"
-                        onClick={() => setLocale("zh")}
-                        className={`flex-1 rounded-md py-1.5 text-[12px] font-medium transition-colors ${
-                          locale === "zh"
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        简体中文
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setLocale("en")}
-                        className={`flex-1 rounded-md py-1.5 text-[12px] font-medium transition-colors ${
-                          locale === "en"
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        English
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    <h3 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      {translate(locale, "settingsVerbosityLabel")}
-                    </h3>
-                    <div className="inline-flex w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1">
-                      {verbosityOptions.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => setVerbosity(opt.id)}
-                          className={`flex-1 rounded-md py-1.5 text-[12px] font-medium transition-colors ${
-                            verbosity === opt.id
-                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                          }`}
-                        >
-                          {translate(locale, opt.labelKey)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </section>
-
-                {/* Runtime Info */}
-                <section className="space-y-2">
-                  <h3 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    {translate(locale, "settingsRuntimeInfo")}
-                  </h3>
-                  <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-[12px]">
-                    <div>
-                      <div className="text-[10.5px] text-[var(--text-muted)]">Equaxis Runtime</div>
-                      <div className="mt-0.5 font-mono text-[var(--text-primary)]">
-                        v{bootstrap?.equaxisVersion ?? "—"} (Pi {bootstrap?.piVersion ?? "—"})
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10.5px] text-[var(--text-muted)]">Rust Native Engine</div>
-                      <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[var(--text-primary)]">
-                        <span
-                          className={`h-2 w-2 rounded-full ${
-                            engineOk ? "bg-[var(--status-ok)]" : "bg-[var(--status-warn)]"
-                          }`}
-                        />
-                        <span>
-                          {engineOk
-                            ? `${bootstrap?.engineHealth?.version ?? "equaxis-native"} (${bootstrap?.engineHealth?.latencyMs?.toFixed(1) ?? "<1"}ms)`
-                            : translate(locale, "engineUnavailable")}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </section>
-              </div>
-            )}
-
-            {activeTab === "permissions" && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5">
-                  <span className="text-[12px] text-[var(--text-secondary)]">
-                    {translate(locale, "settingsPermissionsIntro")}
-                  </span>
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                      sandboxed
-                        ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                        : "bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                    }`}
+          <aside className="flex w-56 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+            {/* Search Box */}
+            <div className="p-2.5 pb-1.5">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={translate(locale, "settingsSearchPlaceholder")}
+                  aria-label={translate(locale, "settingsSearchPlaceholder")}
+                  className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    aria-label="Clear search"
+                    className="absolute top-2 right-2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   >
-                    {sandboxed
-                      ? translate(locale, "sandboxedBadge")
-                      : translate(locale, "hostBadge")}
-                  </span>
-                </div>
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
 
-                <div className="space-y-2">
-                  {PERMISSION_MODES.map((meta) => {
-                    const selected = meta.id === permissionMode;
-                    const bypassBlocked = Boolean(meta.requiresSandbox && !sandboxed);
+            {/* Navigation Groups */}
+            <nav className="flex-1 space-y-4 overflow-y-auto px-2.5 py-2">
+              {navGroups.map((group) => (
+                <div key={group.groupEn} className="space-y-0.5">
+                  <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wide text-[var(--text-muted)]">
+                    {isZh ? group.groupZh : group.groupEn}
+                  </div>
+                  {group.items.map((item) => {
+                    const active = activeTab === item.id;
+                    const hits = matchCountByTab[item.id] ?? 0;
                     return (
                       <button
-                        key={meta.id}
+                        key={item.id}
                         type="button"
-                        disabled={bypassBlocked}
-                        onClick={() => void setPermissionMode(meta.id)}
-                        className={`flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
-                          bypassBlocked
-                            ? "cursor-not-allowed border-[var(--border-subtle)] opacity-50"
-                            : selected
-                              ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
-                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
+                        onClick={() => {
+                          setSettingsActiveTab(item.id);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                          active
+                            ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         }`}
                       >
-                        <div className="mt-0.5 shrink-0">
-                          <PermissionIcon mode={meta.id} />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                                {locale === "zh" ? meta.labelZh : meta.label}
-                              </span>
-                              <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                                {meta.id}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              {meta.readOnly && (
-                                <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]">
-                                  READ-ONLY
-                                </span>
-                              )}
-                              {meta.requiresSandbox && (
-                                <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">
-                                  SANDBOX ONLY
-                                </span>
-                              )}
-                              {selected && (
-                                <Check className="h-4 w-4 text-[var(--accent-primary)]" />
-                              )}
-                            </div>
-                          </div>
-                          <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                            {bypassBlocked
-                              ? translate(locale, "sandboxOnlyBypass")
-                              : locale === "zh"
-                                ? meta.descriptionZh
-                                : meta.description}
-                          </p>
-                        </div>
+                        <span className="flex min-w-0 items-center gap-2.5">
+                          <span
+                            className={
+                              active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
+                            }
+                          >
+                            {item.icon}
+                          </span>
+                          <span className="truncate">{translate(locale, item.labelKey)}</span>
+                        </span>
+                        {hits > 0 && (
+                          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
+                            {hits}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
                 </div>
-              </div>
-            )}
+              ))}
+            </nav>
+          </aside>
 
-            {activeTab === "ssh" && (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[12px] text-[var(--text-secondary)]">
-                    {translate(locale, "settingsSshIntro")}
-                  </p>
+          {/* Right Panel */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+            {/* Search Results Quick Jump Banner */}
+            {searchQuery.trim().length > 0 && (
+              <div className="mb-5 rounded-xl border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)]/35 p-3">
+                <div className="mb-2 flex items-center justify-between text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  <span>
+                    {isZh
+                      ? `设置检索结果 (${searchMatches.length})`
+                      : `Matching settings (${searchMatches.length})`}
+                  </span>
                   <button
                     type="button"
-                    disabled={refreshingSsh}
-                    onClick={async () => {
-                      setRefreshingSsh(true);
-                      try {
-                        await refreshSshHosts();
-                      } finally {
-                        setRefreshingSsh(false);
-                      }
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
+                    onClick={() => setSearchQuery("")}
+                    className="text-[11px] text-[var(--accent-primary)] hover:underline"
                   >
-                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingSsh ? "animate-spin" : ""}`} />
-                    <span>{translate(locale, "settingsSshRefresh")}</span>
+                    {isZh ? "退出检索" : "Clear filter"}
                   </button>
                 </div>
-
-                {sshHosts.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-10 text-center text-[12px] text-[var(--text-muted)]">
-                    {translate(locale, "settingsSshEmpty")}
+                {searchMatches.length === 0 ? (
+                  <div className="py-2 text-[12px] text-[var(--text-muted)]">
+                    {isZh ? "未找到匹配的设置项，请尝试更换关键字" : "No matching settings found."}
                   </div>
                 ) : (
-                  <div className="space-y-2">
-                    {sshHosts.map((host) => {
-                      const active = executionEnv === "ssh" && selectedSshHost === host.alias;
-                      const endpoint = [
-                        host.user ? `${host.user}@` : "",
-                        host.hostName ?? host.alias,
-                        host.port ? `:${host.port}` : ""
-                      ].join("");
-                      return (
-                        <div
-                          key={host.alias}
-                          className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${
-                            active
-                              ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
-                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                              <span className="font-mono text-[12.5px] font-semibold text-[var(--text-primary)]">
-                                {host.alias}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 pl-5 font-mono text-[11px] text-[var(--text-muted)]">
-                              {endpoint}
-                            </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    {searchMatches.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          setSettingsActiveTab(m.tab);
+                          setSearchQuery("");
+                        }}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-left text-[12px] transition-colors hover:border-[var(--accent-primary)]"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[var(--text-primary)]">
+                            {isZh ? m.titleZh : m.titleEn}
                           </div>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setExecutionEnv("ssh");
-                              setSelectedSshHost(host.alias);
-                              setOpen(false);
-                            }}
-                            className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                              active
-                                ? "bg-[var(--accent-primary)] text-white"
-                                : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                            }`}
-                          >
-                            {active
-                              ? locale === "zh"
-                                ? "当前使用"
-                                : "Active"
-                              : locale === "zh"
-                                ? "切换使用"
-                                : "Select"}
-                          </button>
+                          <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                            {m.tab}
+                          </div>
                         </div>
-                      );
-                    })}
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
             )}
 
-            {activeTab === "shortcuts" && (
-              <div className="space-y-3">
-                <p className="text-[12px] text-[var(--text-secondary)]">
-                  {translate(locale, "settingsShortcutsIntro")}
-                </p>
-                <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-                  {shortcuts.map((item) => (
-                    <div
-                      key={item.keys}
-                      className="flex items-center justify-between gap-4 px-3.5 py-2.5 text-[12px]"
-                    >
-                      <span className="text-[var(--text-primary)]">
-                        {locale === "zh" ? item.descZh : item.descEn}
-                      </span>
-                      <kbd className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent-primary)]">
-                        {item.keys}
-                      </kbd>
-                    </div>
-                  ))}
-                </div>
+            {/* Current Section Header */}
+            <div className="mb-5 flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+              <div className="flex items-center gap-2">
+                <span className="text-[var(--accent-primary)]">{activeNavMeta.icon}</span>
+                <h1 className="font-display-equaxis text-[18px] font-semibold text-[var(--text-primary)]">
+                  {translate(locale, activeNavMeta.labelKey)}
+                </h1>
               </div>
-            )}
+            </div>
+
+            {renderTabContent()}
           </div>
         </div>
       </div>
