@@ -326,25 +326,6 @@ export const ChangesPane: React.FC = () => {
     );
   }
 
-  if (rawFiles.length === 0) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-center">
-        <CheckCircle2 className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/85" />
-        <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-          {translate(locale, "diffNoChanges")}
-        </p>
-        <button
-          type="button"
-          onClick={() => void handleRefresh()}
-          className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-        >
-          <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
-          <span>{isZh ? "刷新变更" : "Refresh"}</span>
-        </button>
-      </div>
-    );
-  }
-
   const effectivePos: "left" | "right" | "top" =
     fileListPos === "right"
       ? "right"
@@ -354,7 +335,8 @@ export const ChangesPane: React.FC = () => {
           ? "left"
           : "top";
 
-  const fileSidebarNode = showFiles ? (
+  const fileSidebarNode =
+    showFiles && rawFiles.length > 0 ? (
     <aside
       className={`flex shrink-0 flex-col overflow-hidden bg-[var(--bg-sidebar)] ${
         effectivePos === "top"
@@ -747,7 +729,22 @@ export const ChangesPane: React.FC = () => {
         {fileSidebarNode}
 
         <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--bg-input)]/40 font-mono text-[11.5px] leading-[1.58]">
-          {processedFiles.length === 0 ? (
+          {rawFiles.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center font-sans">
+              <CheckCircle2 className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/85" />
+              <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                {translate(locale, "diffNoChanges")}
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleRefresh()}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+                <span>{isZh ? "刷新变更" : "Refresh"}</span>
+              </button>
+            </div>
+          ) : processedFiles.length === 0 ? (
             <div className="p-6 text-center font-sans text-[12px] text-[var(--text-muted)]">
               {isZh ? "没有匹配的变更行" : "No matching diff changes"}
             </div>
