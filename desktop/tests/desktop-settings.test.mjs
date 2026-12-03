@@ -1,0 +1,398 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { loadMainModule, repoRoot } from "./load-main.mjs";
+
+const {
+  clearStorageTarget,
+  deleteDesktopSkill,
+  exportSettingsBundle,
+  getPrivacyOverview,
+  getStorageStats,
+  getUsageSummary,
+  importSettingsBundle,
+  listDesktopSkills,
+  listExtensionsAndProfile,
+  readDesktopSettings,
+  readMcpConfig,
+  saveMcpServers,
+  updateDesktopSettings,
+  updateExtensionsOrProfile,
+  upsertDesktopSkill
+} = await loadMainModule("desktop-settings");
+const { writeConnectorPolicies } = await loadMainModule("desktop-extras");
+const { EquaxisServices } = await loadMainModule("equaxis-services");
+
+test("readDesktopSettings and updateDesktopSettings validate fields and persist atomically", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-settings-rw-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const settingsFile = path.join(tempDir, "desktop-settings.json");
+  const initial = readDesktopSettings(settingsFile);
+  assert.equal(initial.appearance.theme, "dark");
+  assert.equal(initial.appearance.accentColor, "teal");
+  assert.equal(initial.code.allowBypassInSandbox, false);
+  assert.equal(initial.code.codeFontSize, 13);
+
+  const updated = updateDesktopSettings(
+    {
+      profile: { displayName: "  Ada  ", avatar: "AE", workRole: "architecture" },
+      appearance: { theme: "system", accentColor: "cobalt", motion: "reduced" },
+      code: { codeFontSize: 99, darkCodeTheme: "tokyo-night", allowBypassInSandbox: true },
+      system: { quickEntryShortcut: "Ctrl+Shift+E", systemTray: false }
+    },
+    settingsFile
+  );
+
+  assert.equal(updated.profile.displayName, "Ada");
+  assert.equal(updated.profile.avatar, "AE");
+  assert.equal(updated.appearance.theme, "system");
+  assert.equal(updated.appearance.accentColor, "cobalt");
+  assert.equal(updated.appearance.motion, "reduced");
+  assert.equal(updated.code.codeFontSize, 18); // 越界自动钳位到 18
+  assert.equal(updated.code.darkCodeTheme, "tokyo-night");
+  assert.equal(updated.code.allowBypassInSandbox, true);
+  assert.equal(updated.system.quickEntryShortcut, "Ctrl+Shift+E");
+  assert.equal(updated.system.systemTray, false);
+
+  // 非法值写回时保持原值不被污染
+  const afterBad = updateDesktopSettings(
+    {
+      appearance: { theme: "bogus", accentColor: "neon-pink" }
+    },
+    settingsFile
+  );
+  assert.equal(afterBad.appearance.theme, "system");
+  assert.equal(afterBad.appearance.accentColor, "cobalt");
+});
+
+test("getPrivacyOverview strips credentials from endpoint URL and never exposes API keys", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-privacy-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const globalCfg = path.join(tempDir, "global-config.json");
+  fs.mkdirSync(path.join(tempDir, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tempDir, ".pi", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      providers: {
+        default: "openai",
+        openai: {
+          apiKey: "sk-super-secret-value-must-not-appear"
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const services = new EquaxisServices({ repoRoot });
+  const overview = await getPrivacyOverview(tempDir, services, {
+    repoRoot,
+    globalConfigPath: globalCfg,
+    env: { OPENAI_BASE_URL: "http://user:pass@127.0.0.1:3425/v1" }
+  });
+
+  assert.equal(overview.defaultProvider, "openai");
+  assert.equal(overview.endpointHost, "127.0.0.1:3425");
+  assert.equal(overview.endpointUrl, "http://127.0.0.1:3425/v1");
+  assert.equal(overview.isLocalEndpoint, true);
+  assert.equal(JSON.stringify(overview).includes("sk-super-secret"), false);
+  assert.equal(JSON.stringify(overview).includes("pass@"), false);
+});
+
+test("getUsageSummary aggregates telemetry and session JSONL logs without double counting", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-usage-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const services = new EquaxisServices({ repoRoot });
+  const now = new Date("2026-12-03T12:00:00.000Z");
+
+  // 空数据应诚实返回 0
+  const emptySessionsDir = path.join(tempDir, "empty-sessions");
+  const emptyRes = await getUsageSummary(tempDir, 7, services, {
+    repoRoot,
+    piSessionsDir: emptySessionsDir,
+    now
+  });
+  assert.equal(emptyRes.days, 7);
+  assert.equal(emptyRes.daily.length, 7);
+  assert.equal(emptyRes.totalTokens, 0);
+
+  // 注入遥测和本地会话
+  fs.mkdirSync(path.join(tempDir, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tempDir, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, observability: { storage: "workspace" } }),
+    "utf8"
+  );
+  const { createRotatingJsonlStore } = await import(
+    pathToFileURL(path.join(repoRoot, "packages", "observability", "index.mjs")).href
+  );
+  const store = createRotatingJsonlStore({
+    dir: path.join(tempDir, ".pi", "runtime", "telemetry"),
+    fileName: "events.jsonl"
+  });
+  store.append({
+    timestamp: "2026-12-03T10:00:00.000Z",
+    source: "reliability",
+    event: "turn_end",
+    sessionId: "sess-telemetry-1",
+    data: {
+      mode: "cowork",
+      costUsd: 0.02,
+      sessionUsage: {
+        inputTokens: 1000,
+        outputTokens: 250,
+        cacheReadTokens: 400,
+        cacheCreationTokens: 0,
+        totalTokens: 1650
+      }
+    }
+  });
+  store.append({
+    timestamp: "2026-12-03T10:01:00.000Z",
+    source: "reliability",
+    event: "tool_result",
+    sessionId: "sess-telemetry-1",
+    data: { mode: "cowork", toolName: "web_crawl" }
+  });
+
+  fs.mkdirSync(emptySessionsDir, { recursive: true });
+  // 该文件与遥测重名 sessionId，应当不重复计数；另一个独有会话应计入 code
+  fs.writeFileSync(
+    path.join(emptySessionsDir, "dup.jsonl"),
+    [
+      JSON.stringify({ type: "session", id: "sess-telemetry-1" }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-03T10:00:00.000Z",
+        message: { role: "assistant", usage: { input: 999, output: 999, totalTokens: 1998 } }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(emptySessionsDir, "unique.jsonl"),
+    [
+      JSON.stringify({ type: "session", id: "sess-local-only" }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-02T15:00:00.000Z",
+        message: {
+          role: "assistant",
+          usage: { input: 500, output: 100, cacheRead: 200, cacheWrite: 50, totalTokens: 850 }
+        }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const populated = await getUsageSummary(tempDir, 7, services, {
+    repoRoot,
+    piSessionsDir: emptySessionsDir,
+    now
+  });
+  assert.equal(populated.byMode.cowork.totalTokens, 1650);
+  assert.equal(populated.byMode.cowork.webSearches, 1);
+  assert.equal(populated.byMode.code.totalTokens, 850);
+  assert.equal(populated.totalTokens, 2500);
+});
+
+test("getStorageStats and clearStorageTarget clean only clearable logs/cache without touching settings", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-storage-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const eqHome = path.join(tempDir, ".equaxis");
+  const settingsFile = path.join(eqHome, "desktop-settings.json");
+  const skillsDir = path.join(eqHome, "skills");
+  const sessionsDir = path.join(tempDir, "sessions");
+  const wsDir = path.join(tempDir, "workspace");
+
+  fs.mkdirSync(path.join(wsDir, ".pi", "runtime", "telemetry"), { recursive: true });
+  fs.mkdirSync(path.join(wsDir, ".pi", "runtime", "cache"), { recursive: true });
+  fs.mkdirSync(path.join(wsDir, ".pi", "runtime", "approvals"), { recursive: true });
+  fs.mkdirSync(path.join(wsDir, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(wsDir, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, observability: { storage: "workspace" } }),
+    "utf8"
+  );
+
+  updateDesktopSettings({ profile: { displayName: "KeepMe" } }, settingsFile);
+  fs.writeFileSync(path.join(wsDir, ".pi", "runtime", "telemetry", "events.jsonl"), "log-line\n", "utf8");
+  fs.writeFileSync(path.join(wsDir, ".pi", "runtime", "cache", "tmp.bin"), "cache-bytes", "utf8");
+  fs.writeFileSync(path.join(wsDir, ".pi", "runtime", "approvals", "keep.json"), "{}", "utf8");
+
+  const services = new EquaxisServices({ repoRoot });
+  const before = await getStorageStats(wsDir, services, {
+    equaxisHomeDir: eqHome,
+    settingsFile,
+    piSessionsDir: sessionsDir,
+    userSkillsDir: skillsDir
+  });
+  assert.ok(before.totalBytes > 0);
+  const logsBucket = before.buckets.find((b) => b.id === "telemetry-logs");
+  assert.ok(logsBucket && logsBucket.bytes > 0);
+
+  await clearStorageTarget(wsDir, "logs", services, {
+    equaxisHomeDir: eqHome,
+    settingsFile,
+    piSessionsDir: sessionsDir,
+    userSkillsDir: skillsDir
+  });
+  await clearStorageTarget(wsDir, "cache", services, {
+    equaxisHomeDir: eqHome,
+    settingsFile,
+    piSessionsDir: sessionsDir,
+    userSkillsDir: skillsDir
+  });
+
+  assert.equal(fs.existsSync(settingsFile), true);
+  assert.equal(fs.existsSync(path.join(wsDir, ".pi", "runtime", "approvals", "keep.json")), true);
+  assert.equal(fs.existsSync(path.join(wsDir, ".pi", "runtime", "cache")), false);
+});
+
+test("MCP config, Skills CRUD with path guard, Extensions fatal protection, and Import/Export", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-meta-ops-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const wsDir = path.join(tempDir, "ws");
+  const mcpFile = path.join(tempDir, "mcp-servers.json");
+  const skillsDir = path.join(tempDir, "user-skills");
+  const globalCfgFile = path.join(tempDir, "global-config.json");
+  const settingsFile = path.join(tempDir, "settings.json");
+  const policiesFile = path.join(tempDir, "policies.json");
+
+  fs.mkdirSync(path.join(wsDir, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(wsDir, ".pi", "mcp.json"),
+    JSON.stringify({ mcpServers: { "proj-docs": { url: "https://docs.example.com/mcp" } } }),
+    "utf8"
+  );
+
+  // 1. MCP 读写与校验
+  const savedMcp = saveMcpServers(
+    wsDir,
+    {
+      servers: [
+        {
+          name: "github-local",
+          transport: "stdio",
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-github"],
+          enabled: true,
+          scope: "user"
+        }
+      ]
+    },
+    mcpFile
+  );
+  assert.equal(savedMcp.servers.length, 2);
+  assert.throws(
+    () => saveMcpServers(wsDir, { rawJson: "{ invalid-json" }, mcpFile),
+    /Invalid MCP JSON/i
+  );
+
+  // 2. Skills CRUD 与路径安全守卫
+  const listedAfterUpsert = await upsertDesktopSkill(
+    wsDir,
+    {
+      name: "api-reviewer",
+      description: "Check REST endpoints",
+      triggers: ["review", "api"],
+      category: "engineering",
+      body: "Always verify auth and pagination.",
+      scope: "user"
+    },
+    repoRoot,
+    skillsDir
+  );
+  assert.equal(listedAfterUpsert.length, 1);
+  assert.equal(listedAfterUpsert[0].name, "api-reviewer");
+
+  await assert.rejects(
+    () =>
+      upsertDesktopSkill(
+        wsDir,
+        { name: "../escape", body: "bad" },
+        repoRoot,
+        skillsDir
+      ),
+    /Invalid skill name/i
+  );
+
+  const strayFile = path.join(tempDir, "SKILL.md");
+  fs.writeFileSync(strayFile, "do not touch", "utf8");
+  await assert.rejects(
+    () => deleteDesktopSkill(wsDir, strayFile, repoRoot, skillsDir),
+    /outside allowed skill directories/i
+  );
+
+  const afterDel = await deleteDesktopSkill(
+    wsDir,
+    listedAfterUpsert[0].filePath,
+    repoRoot,
+    skillsDir
+  );
+  assert.equal(afterDel.length, 0);
+
+  // 3. Extensions & Profile + fatal 保护
+  const services = new EquaxisServices({ repoRoot });
+  const extData = await listExtensionsAndProfile(wsDir, services, {
+    repoRoot,
+    globalConfigPath: globalCfgFile
+  });
+  assert.ok(extData.extensions.some((e) => e.id === "reliability" && e.failureMode === "fatal"));
+
+  await assert.rejects(
+    () =>
+      updateExtensionsOrProfile(
+        wsDir,
+        { extensionId: "reliability", enabled: false },
+        services,
+        { repoRoot, globalConfigPath: globalCfgFile }
+      ),
+    /Cannot disable fatal core extension/i
+  );
+
+  const updatedExt = await updateExtensionsOrProfile(
+    wsDir,
+    { profile: "minimal", extensionId: "tool-catalog", enabled: true },
+    services,
+    { repoRoot, globalConfigPath: globalCfgFile }
+  );
+  assert.equal(updatedExt.profile, "minimal");
+  assert.equal(
+    updatedExt.extensions.find((e) => e.id === "tool-catalog")?.active,
+    true
+  );
+
+  // 4. Import / Export 往返
+  updateDesktopSettings({ profile: { displayName: "ExportedUser" } }, settingsFile);
+  writeConnectorPolicies({ "web-crawler": "block" }, policiesFile);
+
+  const bundle = await exportSettingsBundle(wsDir, {
+    settingsFile,
+    connectorPoliciesFile: policiesFile
+  });
+  assert.equal(bundle.schemaVersion, 1);
+  assert.equal(bundle.settings.profile.displayName, "ExportedUser");
+
+  const importedSettingsFile = path.join(tempDir, "imported-settings.json");
+  const importedPoliciesFile = path.join(tempDir, "imported-policies.json");
+  const importRes = importSettingsBundle(bundle, {
+    settingsFile: importedSettingsFile,
+    connectorPoliciesFile: importedPoliciesFile
+  });
+  assert.equal(importRes.ok, true);
+  assert.equal(importRes.importedSettings.profile.displayName, "ExportedUser");
+  assert.equal(importRes.importedPolicies["web-crawler"], "block");
+
+  // 校验读回 MCP
+  const mcpReloaded = readMcpConfig(wsDir, mcpFile);
+  assert.ok(mcpReloaded.servers.some((s) => s.name === "github-local"));
+});

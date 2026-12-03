@@ -1,0 +1,1687 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type {
+  AccentColorOption,
+  CodeThemeDark,
+  CodeThemeLight,
+  ConnectorPolicyMap,
+  DefaultTranscriptView,
+  DesktopAppearanceSettings,
+  DesktopCodeSettings,
+  DesktopCoworkSettings,
+  DesktopPrivacySettings,
+  DesktopProfileSettings,
+  DesktopSettings,
+  DesktopSettingsPatch,
+  DesktopSystemSettings,
+  ExtensionPluginItem,
+  ExtensionsListData,
+  InactiveArchivePolicy,
+  InterfaceFontOption,
+  McpConfigData,
+  McpServerEntry,
+  MotionPreference,
+  OutputStyleOption,
+  PrivacyOverviewData,
+  ResponseFontOption,
+  SettingsExportBundle,
+  SettingsImportResult,
+  SkillItem,
+  SkillUpsertInput,
+  StorageBucketItem,
+  StorageStatsData,
+  ThemePreference,
+  TranscriptTextSize,
+  TranscriptWidthOption,
+  UsageDailyPoint,
+  UsageModeBreakdown,
+  UsageSummaryData,
+  WorktreeLocationOption
+} from "../shared/protocol.js";
+import {
+  atomicWriteJsonFile,
+  defaultConnectorPoliciesPath,
+  readConnectorPolicies,
+  writeConnectorPolicies
+} from "./desktop-extras.js";
+import type { EquaxisServices } from "./equaxis-services.js";
+import { importRepoModule, resolveRepoRoot } from "./paths.js";
+
+const VALID_THEMES = new Set<ThemePreference>(["system", "light", "dark"]);
+const VALID_ACCENTS = new Set<AccentColorOption>(["teal", "cobalt", "emerald", "amber"]);
+const VALID_LOCALES = new Set<"zh" | "en">(["zh", "en"]);
+const VALID_INTERFACE_FONTS = new Set<InterfaceFontOption>(["sans", "system", "serif"]);
+const VALID_RESPONSE_FONTS = new Set<ResponseFontOption>(["serif", "sans", "mono"]);
+const VALID_TRANSCRIPT_SIZES = new Set<TranscriptTextSize>(["small", "medium", "large"]);
+const VALID_MOTIONS = new Set<MotionPreference>(["system", "full", "reduced"]);
+const VALID_LIGHT_CODE_THEMES = new Set<CodeThemeLight>([
+  "github-light-default",
+  "vitesse-light",
+  "one-light",
+  "catppuccin-latte",
+  "min-light"
+]);
+const VALID_DARK_CODE_THEMES = new Set<CodeThemeDark>([
+  "github-dark-default",
+  "vitesse-dark",
+  "one-dark-pro",
+  "tokyo-night",
+  "catppuccin-mocha"
+]);
+const VALID_TRANSCRIPT_WIDTHS = new Set<TranscriptWidthOption>(["narrow", "wide", "full"]);
+const VALID_TRANSCRIPT_VIEWS = new Set<DefaultTranscriptView>(["normal", "thinking", "verbose"]);
+const VALID_ARCHIVE_POLICIES = new Set<InactiveArchivePolicy>(["never", "7d", "14d", "30d"]);
+const VALID_WORKTREE_LOCATIONS = new Set<WorktreeLocationOption>([
+  "inside-project",
+  "global-equaxis"
+]);
+const VALID_OUTPUT_STYLES = new Set<OutputStyleOption>([
+  "default",
+  "concise",
+  "detailed",
+  "technical"
+]);
+const VALID_PROFILES = new Set(["raw", "minimal", "standard", "full"]);
+
+const MCP_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export function defaultEquaxisHomeDir(): string {
+  return path.join(os.homedir(), ".equaxis");
+}
+
+export function defaultSettingsPath(): string {
+  return path.join(defaultEquaxisHomeDir(), "desktop-settings.json");
+}
+
+export function defaultMcpServersPath(): string {
+  return path.join(defaultEquaxisHomeDir(), "mcp-servers.json");
+}
+
+export function defaultUserSkillsDir(): string {
+  return path.join(defaultEquaxisHomeDir(), "skills");
+}
+
+export function defaultCoworkArtifactsDir(): string {
+  return path.join(defaultEquaxisHomeDir(), "cowork");
+}
+
+export function createDefaultDesktopSettings(): DesktopSettings {
+  return {
+    version: 1,
+    profile: {
+      displayName: "",
+      avatar: "",
+      workRole: "",
+      globalInstructions: ""
+    },
+    appearance: {
+      theme: "dark",
+      accentColor: "teal",
+      locale: "zh",
+      interfaceFont: "sans",
+      responseFont: "serif",
+      transcriptTextSize: "medium",
+      motion: "system"
+    },
+    privacy: {
+      redactDiagnostics: true,
+      localTelemetryEnabled: true,
+      checkUpdatesOnStart: false
+    },
+    code: {
+      lightCodeTheme: "github-light-default",
+      darkCodeTheme: "github-dark-default",
+      codeFont: "",
+      codeFontSize: 13,
+      transcriptWidth: "narrow",
+      defaultTranscriptView: "normal",
+      allowBypassInSandbox: false,
+      parallelWorkflows: false,
+      notifyAttention: false,
+      keepAwakeWhileWorking: true,
+      keepAwakeOnBattery: true,
+      promptSuggestions: true,
+      summaryAndNextSteps: true,
+      archiveInactiveSessions: "never",
+      worktreeLocation: "inside-project",
+      autoSwitchModels: true,
+      outputStyle: "default"
+    },
+    cowork: {
+      artifactsDir: defaultCoworkArtifactsDir(),
+      trustedFolders: [],
+      globalInstructions: ""
+    },
+    system: {
+      runOnStartup: false,
+      quickEntryShortcut: "Ctrl+Alt+Space",
+      systemTray: true,
+      keepComputerAwake: false
+    }
+  };
+}
+
+function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function clampString(value: unknown, fallback: string, maxLen: number): string {
+  if (typeof value !== "string") return fallback;
+  return value.slice(0, maxLen);
+}
+
+function sanitizeStringArray(value: unknown, maxItems: number, maxLen: number): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().slice(0, maxLen);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function isEnumValue<T extends string>(set: Set<T>, val: unknown): val is T {
+  return typeof val === "string" && set.has(val as T);
+}
+
+function sanitizeSettingsWithBase(
+  raw: Record<string, unknown> | null,
+  base: DesktopSettings
+): DesktopSettings {
+  const out: DesktopSettings = {
+    version: 1,
+    profile: { ...base.profile },
+    appearance: { ...base.appearance },
+    privacy: { ...base.privacy },
+    code: { ...base.code },
+    cowork: { ...base.cowork, trustedFolders: [...base.cowork.trustedFolders] },
+    system: { ...base.system }
+  };
+  if (!raw) return out;
+
+  if (raw.profile && typeof raw.profile === "object" && !Array.isArray(raw.profile)) {
+    const p = raw.profile as Record<string, unknown>;
+    if (typeof p.displayName === "string") out.profile.displayName = p.displayName.trim().slice(0, 80);
+    if (typeof p.avatar === "string") out.profile.avatar = p.avatar.trim().slice(0, 16);
+    if (typeof p.workRole === "string") out.profile.workRole = p.workRole.trim().slice(0, 64);
+    if (typeof p.globalInstructions === "string") {
+      out.profile.globalInstructions = clampString(p.globalInstructions, out.profile.globalInstructions, 8000);
+    }
+  }
+
+  if (raw.appearance && typeof raw.appearance === "object" && !Array.isArray(raw.appearance)) {
+    const a = raw.appearance as Record<string, unknown>;
+    if (isEnumValue(VALID_THEMES, a.theme)) out.appearance.theme = a.theme;
+    if (isEnumValue(VALID_ACCENTS, a.accentColor)) out.appearance.accentColor = a.accentColor;
+    if (isEnumValue(VALID_LOCALES, a.locale)) out.appearance.locale = a.locale;
+    if (isEnumValue(VALID_INTERFACE_FONTS, a.interfaceFont)) out.appearance.interfaceFont = a.interfaceFont;
+    if (isEnumValue(VALID_RESPONSE_FONTS, a.responseFont)) out.appearance.responseFont = a.responseFont;
+    if (isEnumValue(VALID_TRANSCRIPT_SIZES, a.transcriptTextSize)) {
+      out.appearance.transcriptTextSize = a.transcriptTextSize;
+    }
+    if (isEnumValue(VALID_MOTIONS, a.motion)) out.appearance.motion = a.motion;
+  }
+
+  if (raw.privacy && typeof raw.privacy === "object" && !Array.isArray(raw.privacy)) {
+    const pr = raw.privacy as Record<string, unknown>;
+    if (typeof pr.redactDiagnostics === "boolean") out.privacy.redactDiagnostics = pr.redactDiagnostics;
+    if (typeof pr.localTelemetryEnabled === "boolean") {
+      out.privacy.localTelemetryEnabled = pr.localTelemetryEnabled;
+    }
+    if (typeof pr.checkUpdatesOnStart === "boolean") {
+      out.privacy.checkUpdatesOnStart = pr.checkUpdatesOnStart;
+    }
+  }
+
+  if (raw.code && typeof raw.code === "object" && !Array.isArray(raw.code)) {
+    const c = raw.code as Record<string, unknown>;
+    if (isEnumValue(VALID_LIGHT_CODE_THEMES, c.lightCodeTheme)) out.code.lightCodeTheme = c.lightCodeTheme;
+    if (isEnumValue(VALID_DARK_CODE_THEMES, c.darkCodeTheme)) out.code.darkCodeTheme = c.darkCodeTheme;
+    if (typeof c.codeFont === "string") out.code.codeFont = c.codeFont.trim().slice(0, 120);
+    if (typeof c.codeFontSize === "number" && Number.isFinite(c.codeFontSize)) {
+      const clamped = Math.round(c.codeFontSize);
+      out.code.codeFontSize = Math.max(11, Math.min(18, clamped));
+    }
+    if (isEnumValue(VALID_TRANSCRIPT_WIDTHS, c.transcriptWidth)) {
+      out.code.transcriptWidth = c.transcriptWidth;
+    }
+    if (isEnumValue(VALID_TRANSCRIPT_VIEWS, c.defaultTranscriptView)) {
+      out.code.defaultTranscriptView = c.defaultTranscriptView;
+    }
+    if (typeof c.allowBypassInSandbox === "boolean") out.code.allowBypassInSandbox = c.allowBypassInSandbox;
+    if (typeof c.parallelWorkflows === "boolean") out.code.parallelWorkflows = c.parallelWorkflows;
+    if (typeof c.notifyAttention === "boolean") out.code.notifyAttention = c.notifyAttention;
+    if (typeof c.keepAwakeWhileWorking === "boolean") out.code.keepAwakeWhileWorking = c.keepAwakeWhileWorking;
+    if (typeof c.keepAwakeOnBattery === "boolean") out.code.keepAwakeOnBattery = c.keepAwakeOnBattery;
+    if (typeof c.promptSuggestions === "boolean") out.code.promptSuggestions = c.promptSuggestions;
+    if (typeof c.summaryAndNextSteps === "boolean") out.code.summaryAndNextSteps = c.summaryAndNextSteps;
+    if (isEnumValue(VALID_ARCHIVE_POLICIES, c.archiveInactiveSessions)) {
+      out.code.archiveInactiveSessions = c.archiveInactiveSessions;
+    }
+    if (isEnumValue(VALID_WORKTREE_LOCATIONS, c.worktreeLocation)) {
+      out.code.worktreeLocation = c.worktreeLocation;
+    }
+    if (typeof c.autoSwitchModels === "boolean") out.code.autoSwitchModels = c.autoSwitchModels;
+    if (isEnumValue(VALID_OUTPUT_STYLES, c.outputStyle)) out.code.outputStyle = c.outputStyle;
+  }
+
+  if (raw.cowork && typeof raw.cowork === "object" && !Array.isArray(raw.cowork)) {
+    const cw = raw.cowork as Record<string, unknown>;
+    if (typeof cw.artifactsDir === "string" && cw.artifactsDir.trim() && !cw.artifactsDir.includes("\0")) {
+      out.cowork.artifactsDir = path.resolve(cw.artifactsDir.trim().slice(0, 512));
+    }
+    const folders = sanitizeStringArray(cw.trustedFolders, 64, 512);
+    if (folders) {
+      out.cowork.trustedFolders = folders
+        .filter((f) => !f.includes("\0"))
+        .map((f) => path.resolve(f));
+    }
+    if (typeof cw.globalInstructions === "string") {
+      out.cowork.globalInstructions = clampString(cw.globalInstructions, out.cowork.globalInstructions, 8000);
+    }
+  }
+
+  if (raw.system && typeof raw.system === "object" && !Array.isArray(raw.system)) {
+    const sys = raw.system as Record<string, unknown>;
+    if (typeof sys.runOnStartup === "boolean") out.system.runOnStartup = sys.runOnStartup;
+    if (typeof sys.quickEntryShortcut === "string") {
+      out.system.quickEntryShortcut = sys.quickEntryShortcut.trim().slice(0, 48);
+    }
+    if (typeof sys.systemTray === "boolean") out.system.systemTray = sys.systemTray;
+    if (typeof sys.keepComputerAwake === "boolean") out.system.keepComputerAwake = sys.keepComputerAwake;
+  }
+
+  return out;
+}
+
+export function readDesktopSettings(filePath: string = defaultSettingsPath()): DesktopSettings {
+  const defaults = createDefaultDesktopSettings();
+  const parsed = readJsonObjectSafe(filePath);
+  return sanitizeSettingsWithBase(parsed, defaults);
+}
+
+export function updateDesktopSettings(
+  patch: DesktopSettingsPatch | unknown,
+  filePath: string = defaultSettingsPath()
+): DesktopSettings {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw new Error("Settings patch must be a JSON object");
+  }
+  const current = readDesktopSettings(filePath);
+  const next = sanitizeSettingsWithBase(patch as Record<string, unknown>, current);
+  atomicWriteJsonFile(filePath, next);
+  return next;
+}
+
+function sanitizeEndpointUrl(rawUrl: string): { host: string; url: string; isLocal: boolean } {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) {
+    return { host: "", url: "", isLocal: false };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = "";
+    parsed.password = "";
+    const host = parsed.host;
+    const hostname = parsed.hostname.toLowerCase();
+    const isLocal =
+      hostname === "127.0.0.1" ||
+      hostname === "localhost" ||
+      hostname === "::1" ||
+      hostname === "[::1]";
+    return {
+      host,
+      url: parsed.origin + (parsed.pathname !== "/" ? parsed.pathname : ""),
+      isLocal
+    };
+  } catch {
+    return { host: "", url: "", isLocal: false };
+  }
+}
+
+const DEFAULT_PROVIDER_ENDPOINTS: Record<string, string> = {
+  deepseek: "https://api.deepseek.com",
+  openai: "https://api.openai.com",
+  anthropic: "https://api.anthropic.com",
+  google: "https://generativelanguage.googleapis.com",
+  gemini: "https://generativelanguage.googleapis.com",
+  openrouter: "https://openrouter.ai/api",
+  groq: "https://api.groq.com/openai",
+  xai: "https://api.x.ai",
+  mistral: "https://api.mistral.ai",
+  ollama: "http://127.0.0.1:11434"
+};
+
+const PROVIDER_ENDPOINT_ENV_MAP: Record<string, string[]> = {
+  deepseek: ["DEEPSEEK_BASE_URL", "DEEPSEEK_API_BASE"],
+  openai: ["OPENAI_BASE_URL", "OPENAI_API_BASE"],
+  anthropic: ["ANTHROPIC_BASE_URL"],
+  google: ["GEMINI_API_BASE", "GOOGLE_GEMINI_BASE_URL"],
+  gemini: ["GEMINI_API_BASE"],
+  ollama: ["OLLAMA_HOST"]
+};
+
+export async function getPrivacyOverview(
+  cwd: string,
+  services: EquaxisServices,
+  options: { repoRoot?: string; globalConfigPath?: string; env?: NodeJS.ProcessEnv } = {}
+): Promise<PrivacyOverviewData> {
+  const resolvedCwd = path.resolve(cwd);
+  const repoRoot = options.repoRoot ?? services.getRepoRoot();
+  const env = options.env ?? process.env;
+
+  const [configMod, snapshot] = await Promise.all([
+    importRepoModule<{
+      loadEquaxisConfigLayers: (
+        targetCwd: string,
+        opts?: { globalConfigPath?: string }
+      ) => {
+        effective: Record<string, any>;
+        globalPath: string;
+        projectPath: string;
+      };
+    }>("src/equaxis-config.mjs", repoRoot),
+    services.harnessSnapshot(resolvedCwd)
+  ]);
+
+  const layers = configMod.loadEquaxisConfigLayers(resolvedCwd, {
+    globalConfigPath: options.globalConfigPath
+  });
+  const config = layers.effective ?? {};
+  const defaultProvider = String(config?.providers?.default ?? "deepseek").trim().toLowerCase() || "deepseek";
+  const providerEntry =
+    config?.providers?.[defaultProvider] && typeof config.providers[defaultProvider] === "object"
+      ? (config.providers[defaultProvider] as Record<string, unknown>)
+      : {};
+
+  // 绝不读取 providerEntry.apiKey，仅读取端点 URL 并剥离任何凭据
+  const configBaseUrl =
+    typeof providerEntry.baseUrl === "string"
+      ? providerEntry.baseUrl
+      : typeof providerEntry.url === "string"
+        ? providerEntry.url
+        : typeof providerEntry.endpoint === "string"
+          ? providerEntry.endpoint
+          : "";
+
+  let envBaseUrl = "";
+  for (const envName of PROVIDER_ENDPOINT_ENV_MAP[defaultProvider] ?? []) {
+    const val = env[envName]?.trim();
+    if (val) {
+      envBaseUrl = val;
+      break;
+    }
+  }
+
+  let piModelBaseUrl = "";
+  if (!configBaseUrl && !envBaseUrl) {
+    const piModelsDoc = readJsonObjectSafe(path.join(os.homedir(), ".pi", "agent", "models.json"));
+    const piProviders =
+      piModelsDoc?.providers && typeof piModelsDoc.providers === "object" && !Array.isArray(piModelsDoc.providers)
+        ? (piModelsDoc.providers as Record<string, unknown>)
+        : null;
+    const piProv =
+      piProviders?.[defaultProvider] && typeof piProviders[defaultProvider] === "object"
+        ? (piProviders[defaultProvider] as Record<string, unknown>)
+        : null;
+    if (piProv && typeof piProv.baseUrl === "string") {
+      piModelBaseUrl = piProv.baseUrl;
+    }
+  }
+
+  const rawEndpoint =
+    configBaseUrl || envBaseUrl || piModelBaseUrl || DEFAULT_PROVIDER_ENDPOINTS[defaultProvider] || "";
+  const sanitized = sanitizeEndpointUrl(rawEndpoint);
+
+  return {
+    defaultProvider,
+    endpointHost: sanitized.host || `${defaultProvider}.provider`,
+    endpointUrl: sanitized.url || rawEndpoint,
+    isLocalEndpoint: sanitized.isLocal,
+    telemetryFile: String(snapshot?.observability?.telemetryFile ?? ""),
+    otlpEnabled: Boolean(snapshot?.observability?.otlpEnabled),
+    ...(snapshot?.observability?.otlpEndpoint
+      ? { otlpEndpoint: snapshot.observability.otlpEndpoint }
+      : {}),
+    sandboxed: services.isSandboxed(),
+    globalConfigPath: layers.globalPath,
+    projectConfigPath: layers.projectPath
+  };
+}
+
+function emptyUsageBreakdown(): UsageModeBreakdown {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 0,
+    webSearches: 0,
+    costUsd: 0
+  };
+}
+
+function formatDateDayUtc(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function extractDayKey(tsValue: unknown): string | null {
+  if (typeof tsValue === "number" && Number.isFinite(tsValue) && tsValue > 0) {
+    return formatDateDayUtc(new Date(tsValue));
+  }
+  if (typeof tsValue === "string" && tsValue.trim()) {
+    const ms = Date.parse(tsValue.trim());
+    if (Number.isFinite(ms)) {
+      return formatDateDayUtc(new Date(ms));
+    }
+  }
+  return null;
+}
+
+function addIntoBreakdown(
+  target: UsageModeBreakdown,
+  src: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    totalTokens?: number;
+    costUsd?: number;
+    webSearches?: number;
+  }
+): number {
+  const inp = Math.max(0, Number(src.inputTokens ?? 0) || 0);
+  const out = Math.max(0, Number(src.outputTokens ?? 0) || 0);
+  const cr = Math.max(0, Number(src.cacheReadTokens ?? 0) || 0);
+  const cw = Math.max(0, Number(src.cacheWriteTokens ?? 0) || 0);
+  const explicitTotal = Number(src.totalTokens ?? 0) || 0;
+  const computedTotal = explicitTotal > 0 ? explicitTotal : inp + out + cr + cw;
+
+  target.inputTokens += inp;
+  target.outputTokens += out;
+  target.cacheReadTokens += cr;
+  target.cacheWriteTokens += cw;
+  target.totalTokens += computedTotal;
+  target.webSearches += Math.max(0, Number(src.webSearches ?? 0) || 0);
+  target.costUsd += Math.max(0, Number(src.costUsd ?? 0) || 0);
+  return computedTotal;
+}
+
+function detectModeFromTelemetryEvent(ev: Record<string, any>): "chat" | "cowork" | "code" {
+  const rawMode = String(ev?.data?.mode ?? ev?.data?.topMode ?? ev?.mode ?? "")
+    .trim()
+    .toLowerCase();
+  if (rawMode === "chat") return "chat";
+  if (rawMode === "cowork") return "cowork";
+  return "code";
+}
+
+function extractTokenFields(usageObj: unknown): {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+} | null {
+  if (!usageObj || typeof usageObj !== "object") return null;
+  const u = usageObj as Record<string, unknown>;
+  const inputTokens = Math.max(0, Number(u.inputTokens ?? u.input ?? 0) || 0);
+  const outputTokens = Math.max(0, Number(u.outputTokens ?? u.output ?? 0) || 0);
+  const cacheReadTokens = Math.max(0, Number(u.cacheReadTokens ?? u.cacheRead ?? 0) || 0);
+  const cacheWriteTokens = Math.max(
+    0,
+    Number(u.cacheCreationTokens ?? u.cacheWriteTokens ?? u.cacheWrite ?? 0) || 0
+  );
+  const totalRaw = Number(u.totalTokens ?? 0) || 0;
+  const totalTokens = totalRaw > 0 ? totalRaw : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+  if (totalTokens <= 0) return null;
+  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens };
+}
+
+function collectJsonlFilesBounded(rootDir: string, maxFiles: number): string[] {
+  if (!rootDir || !fs.existsSync(rootDir)) return [];
+  const results: string[] = [];
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  while (stack.length > 0 && results.length < maxFiles) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break;
+      const full = path.join(current.dir, entry.name);
+      if (entry.isDirectory()) {
+        if (current.depth < 3) {
+          stack.push({ dir: full, depth: current.depth + 1 });
+        }
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        results.push(full);
+      }
+    }
+  }
+  return results;
+}
+
+export async function getUsageSummary(
+  cwd: string,
+  daysInput: unknown,
+  services: EquaxisServices,
+  options: {
+    repoRoot?: string;
+    piSessionsDir?: string;
+    now?: Date;
+  } = {}
+): Promise<UsageSummaryData> {
+  const days: 7 | 30 | 90 = daysInput === 7 || daysInput === 90 ? daysInput : 30;
+  const resolvedCwd = path.resolve(cwd);
+  const repoRoot = options.repoRoot ?? services.getRepoRoot();
+  const now = options.now ?? new Date();
+
+  const dailyList: UsageDailyPoint[] = [];
+  const dailyMap = new Map<string, UsageDailyPoint>();
+  for (let i = days - 1; i >= 0; i -= 1) {
+    const d = new Date(now.getTime() - i * 86_400_000);
+    const key = formatDateDayUtc(d);
+    const point: UsageDailyPoint = { date: key, chat: 0, cowork: 0, code: 0, total: 0 };
+    dailyList.push(point);
+    dailyMap.set(key, point);
+  }
+
+  const byMode = {
+    chat: emptyUsageBreakdown(),
+    cowork: emptyUsageBreakdown(),
+    code: emptyUsageBreakdown()
+  };
+
+  const sessionsSeenInTelemetry = new Set<string>();
+  let telemetryUsed = false;
+
+  try {
+    const [config, obsMod] = await Promise.all([
+      services.loadConfigSafe(resolvedCwd),
+      importRepoModule<{
+        openProjectTelemetryReadOnly: (opts: {
+          cwd?: string;
+          storage?: string;
+          rootDir?: string;
+          env?: NodeJS.ProcessEnv;
+          limit?: number;
+          includeArchives?: boolean;
+        }) => { exists: boolean; events: Array<Record<string, any>> };
+      }>("packages/observability/index.mjs", repoRoot)
+    ]);
+
+    const obsCfg = config?.observability ?? {};
+    const telemetry = obsMod.openProjectTelemetryReadOnly({
+      cwd: resolvedCwd,
+      storage: obsCfg.storage,
+      rootDir: obsCfg.rootDir,
+      env: process.env,
+      limit: 10000,
+      includeArchives: true
+    });
+
+    if (telemetry.exists && Array.isArray(telemetry.events) && telemetry.events.length > 0) {
+      telemetryUsed = true;
+      const cumulativeBySession = new Map<
+        string,
+        {
+          mode: "chat" | "cowork" | "code";
+          day: string;
+          inputTokens: number;
+          outputTokens: number;
+          cacheReadTokens: number;
+          cacheWriteTokens: number;
+          totalTokens: number;
+          costUsd: number;
+        }
+      >();
+
+      for (const ev of telemetry.events) {
+        if (!ev || typeof ev !== "object") continue;
+        const day = extractDayKey(ev.timestamp);
+        if (!day || !dailyMap.has(day)) continue;
+        const mode = detectModeFromTelemetryEvent(ev);
+        const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+
+        if (
+          (ev.event === "tool_result" || ev.event === "tool_execution_end") &&
+          /^(web_crawl|web_fetch|web_search|search)$/i.test(String(data.toolName ?? ev.target ?? ""))
+        ) {
+          byMode[mode].webSearches += 1;
+        }
+
+        const usage = extractTokenFields(data.sessionUsage ?? data.usage);
+        if (!usage) continue;
+
+        const sessionId = typeof ev.sessionId === "string" && ev.sessionId.trim() ? ev.sessionId.trim() : "";
+        const isCumulative =
+          ev.event === "turn_end" ||
+          Boolean(data.sessionUsage) ||
+          (typeof data.costUsd === "number" && data.incremental !== true);
+
+        if (isCumulative && sessionId) {
+          sessionsSeenInTelemetry.add(sessionId);
+          const prev = cumulativeBySession.get(sessionId);
+          if (!prev || usage.totalTokens >= prev.totalTokens) {
+            cumulativeBySession.set(sessionId, {
+              mode,
+              day,
+              ...usage,
+              costUsd: Math.max(prev?.costUsd ?? 0, Number(data.costUsd ?? 0) || 0)
+            });
+          }
+        } else {
+          const added = addIntoBreakdown(byMode[mode], {
+            ...usage,
+            costUsd: Number(data.costUsd ?? 0) || 0
+          });
+          const bucket = dailyMap.get(day);
+          if (bucket && added > 0) {
+            bucket[mode] += added;
+            bucket.total += added;
+          }
+        }
+      }
+
+      for (const entry of cumulativeBySession.values()) {
+        const added = addIntoBreakdown(byMode[entry.mode], entry);
+        const bucket = dailyMap.get(entry.day);
+        if (bucket && added > 0) {
+          bucket[entry.mode] += added;
+          bucket.total += added;
+        }
+      }
+    }
+  } catch {
+    // 遥测模块不可用时退回会话日志扫描
+  }
+
+  // 补充扫描 Pi 本地会话 JSONL（忽略已在遥测中聚合的 sessionId，避免双倍计算）
+  const piSessionsDir =
+    options.piSessionsDir ?? path.join(os.homedir(), ".pi", "agent", "sessions");
+  const sessionFiles = collectJsonlFilesBounded(piSessionsDir, 120);
+  let sessionLogsUsed = false;
+
+  for (const file of sessionFiles) {
+    try {
+      const stat = fs.statSync(file);
+      if (stat.size > 6 * 1024 * 1024) continue;
+      const content = fs.readFileSync(file, "utf8");
+      const lines = content.split(/\r?\n/);
+      let fileSessionId = path.basename(file, ".jsonl");
+
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let rec: Record<string, any>;
+        try {
+          rec = JSON.parse(line) as Record<string, any>;
+        } catch {
+          continue;
+        }
+        if (rec.type === "session" && typeof rec.id === "string" && rec.id.trim()) {
+          fileSessionId = rec.id.trim();
+          continue;
+        }
+        if (sessionsSeenInTelemetry.has(fileSessionId)) {
+          continue;
+        }
+
+        const msg = rec.type === "message" && rec.message ? rec.message : rec;
+        if (!msg || msg.role !== "assistant") continue;
+        const fields = extractTokenFields(msg.usage);
+        if (!fields) continue;
+        const day = extractDayKey(rec.timestamp ?? msg.timestamp ?? stat.mtimeMs);
+        if (!day || !dailyMap.has(day)) continue;
+
+        sessionLogsUsed = true;
+        const costTotal = Number(msg.usage?.cost?.total ?? 0) || 0;
+        const added = addIntoBreakdown(byMode.code, { ...fields, costUsd: costTotal });
+        const bucket = dailyMap.get(day);
+        if (bucket && added > 0) {
+          bucket.code += added;
+          bucket.total += added;
+        }
+      }
+    } catch {
+      // 损坏或无权限的会话文件安全跳过
+    }
+  }
+
+  const totalTokens =
+    byMode.chat.totalTokens + byMode.cowork.totalTokens + byMode.code.totalTokens;
+
+  const sourceLabel = telemetryUsed && sessionLogsUsed
+    ? "Equaxis Telemetry + Local Pi Sessions"
+    : telemetryUsed
+      ? "Equaxis Local Telemetry"
+      : sessionLogsUsed
+        ? "Local Pi Sessions"
+        : "No recorded usage yet";
+
+  return {
+    days,
+    byMode,
+    daily: dailyList,
+    totalTokens,
+    sourceLabel
+  };
+}
+
+function measureDirectoryStats(
+  targetDir: string,
+  options: { maxDepth?: number; maxEntries?: number } = {}
+): { bytes: number; files: number } {
+  const maxDepth = options.maxDepth ?? 8;
+  const maxEntries = options.maxEntries ?? 6000;
+  if (!targetDir || !fs.existsSync(targetDir)) return { bytes: 0, files: 0 };
+
+  try {
+    const rootStat = fs.lstatSync(targetDir);
+    if (rootStat.isFile()) return { bytes: rootStat.size, files: 1 };
+    if (!rootStat.isDirectory()) return { bytes: 0, files: 0 };
+  } catch {
+    return { bytes: 0, files: 0 };
+  }
+
+  let bytes = 0;
+  let files = 0;
+  let visited = 0;
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: targetDir, depth: 0 }];
+
+  while (stack.length > 0 && visited < maxEntries) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (visited >= maxEntries) break;
+      visited += 1;
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(current.dir, entry.name);
+      if (entry.isDirectory()) {
+        if (current.depth < maxDepth) {
+          stack.push({ dir: full, depth: current.depth + 1 });
+        }
+      } else if (entry.isFile()) {
+        try {
+          const st = fs.statSync(full);
+          bytes += st.size;
+          files += 1;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return { bytes, files };
+}
+
+export async function getStorageStats(
+  cwd: string,
+  services: EquaxisServices,
+  options: {
+    equaxisHomeDir?: string;
+    settingsFile?: string;
+    piSessionsDir?: string;
+    userSkillsDir?: string;
+  } = {}
+): Promise<StorageStatsData> {
+  const resolvedCwd = path.resolve(cwd);
+  const equaxisHome = options.equaxisHomeDir ?? defaultEquaxisHomeDir();
+  const piSessionsDir =
+    options.piSessionsDir ?? path.join(os.homedir(), ".pi", "agent", "sessions");
+  const userSkillsDir = options.userSkillsDir ?? path.join(equaxisHome, "skills");
+  const settings = readDesktopSettings(
+    options.settingsFile ?? path.join(equaxisHome, "desktop-settings.json")
+  );
+  const config = await services.loadConfigSafe(resolvedCwd);
+  const repoRoot = services.getRepoRoot();
+
+  let telemetryDir = path.join(resolvedCwd, ".pi", "runtime", "telemetry");
+  try {
+    const obsMod = await importRepoModule<{
+      resolveTelemetryRoot: (opts: {
+        cwd?: string;
+        storage?: string;
+        rootDir?: string;
+        env?: NodeJS.ProcessEnv;
+      }) => string;
+    }>("packages/observability/index.mjs", repoRoot);
+    telemetryDir = obsMod.resolveTelemetryRoot({
+      cwd: resolvedCwd,
+      storage: config?.observability?.storage,
+      rootDir: config?.observability?.rootDir,
+      env: process.env
+    });
+  } catch {
+    // fallback above
+  }
+
+  const runtimeCacheDir = path.join(resolvedCwd, ".pi", "runtime", "cache");
+  const coworkArtifactsDir = settings.cowork.artifactsDir || path.join(equaxisHome, "cowork");
+
+  const homeStat = measureDirectoryStats(equaxisHome, { maxDepth: 2 });
+  const skillsStat = measureDirectoryStats(userSkillsDir);
+  const coworkStat = measureDirectoryStats(coworkArtifactsDir);
+  const telemetryStat = measureDirectoryStats(telemetryDir);
+  const cacheStat = measureDirectoryStats(runtimeCacheDir);
+  const sessionsStat = measureDirectoryStats(piSessionsDir);
+
+  const buckets: StorageBucketItem[] = [
+    {
+      id: "settings-meta",
+      label: "Desktop Settings & Policies",
+      path: equaxisHome,
+      bytes: Math.max(0, homeStat.bytes - skillsStat.bytes - coworkStat.bytes),
+      files: Math.max(0, homeStat.files - skillsStat.files - coworkStat.files),
+      clearable: false
+    },
+    {
+      id: "sessions",
+      label: "Session Transcripts",
+      path: piSessionsDir,
+      bytes: sessionsStat.bytes,
+      files: sessionsStat.files,
+      clearable: false
+    },
+    {
+      id: "telemetry-logs",
+      label: "Telemetry & Diagnostic Logs",
+      path: telemetryDir,
+      bytes: telemetryStat.bytes,
+      files: telemetryStat.files,
+      clearable: true
+    },
+    {
+      id: "runtime-cache",
+      label: "Runtime Cache",
+      path: runtimeCacheDir,
+      bytes: cacheStat.bytes,
+      files: cacheStat.files,
+      clearable: true
+    },
+    {
+      id: "skills",
+      label: "User Skills",
+      path: userSkillsDir,
+      bytes: skillsStat.bytes,
+      files: skillsStat.files,
+      clearable: false
+    },
+    {
+      id: "cowork",
+      label: "Cowork Artifacts",
+      path: coworkArtifactsDir,
+      bytes: coworkStat.bytes,
+      files: coworkStat.files,
+      clearable: false
+    }
+  ];
+
+  const totalBytes = buckets.reduce((acc, b) => acc + b.bytes, 0);
+  return {
+    totalBytes,
+    dataDir: equaxisHome,
+    buckets
+  };
+}
+
+export async function clearStorageTarget(
+  cwd: string,
+  target: "logs" | "cache",
+  services: EquaxisServices,
+  options: {
+    equaxisHomeDir?: string;
+    settingsFile?: string;
+    piSessionsDir?: string;
+    userSkillsDir?: string;
+  } = {}
+): Promise<StorageStatsData> {
+  if (target !== "logs" && target !== "cache") {
+    throw new Error(`Invalid clear storage target: ${String(target)}`);
+  }
+
+  const resolvedCwd = path.resolve(cwd);
+  const config = await services.loadConfigSafe(resolvedCwd);
+  const repoRoot = services.getRepoRoot();
+
+  if (target === "logs") {
+    let telemetryDir = path.join(resolvedCwd, ".pi", "runtime", "telemetry");
+    try {
+      const obsMod = await importRepoModule<{
+        resolveTelemetryRoot: (opts: {
+          cwd?: string;
+          storage?: string;
+          rootDir?: string;
+          env?: NodeJS.ProcessEnv;
+        }) => string;
+      }>("packages/observability/index.mjs", repoRoot);
+      telemetryDir = obsMod.resolveTelemetryRoot({
+        cwd: resolvedCwd,
+        storage: config?.observability?.storage,
+        rootDir: config?.observability?.rootDir,
+        env: process.env
+      });
+    } catch {
+      // fallback above
+    }
+
+    if (fs.existsSync(telemetryDir)) {
+      for (const entry of fs.readdirSync(telemetryDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (entry.name.endsWith(".jsonl") || entry.name.endsWith(".gz") || entry.name.endsWith(".log")) {
+          try {
+            fs.unlinkSync(path.join(telemetryDir, entry.name));
+          } catch {
+            // ignore locked files
+          }
+        }
+      }
+    }
+  } else if (target === "cache") {
+    const cacheDirs = [
+      path.join(resolvedCwd, ".pi", "runtime", "cache"),
+      path.join(resolvedCwd, ".pi", "runtime", "tmp")
+    ];
+    for (const dir of cacheDirs) {
+      if (!fs.existsSync(dir)) continue;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  return await getStorageStats(resolvedCwd, services, options);
+}
+
+function parseMcpServerRecord(
+  name: string,
+  raw: unknown,
+  scope: "user" | "project"
+): McpServerEntry | null {
+  if (!MCP_NAME_RE.test(name)) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const url = typeof rec.url === "string" ? rec.url.trim() : "";
+  const command = typeof rec.command === "string" ? rec.command.trim() : "";
+  const transport: "stdio" | "http" = url && /^https?:\/\//i.test(url) ? "http" : "stdio";
+  if (transport === "stdio" && !command) return null;
+  if (transport === "http" && !/^https?:\/\//i.test(url)) return null;
+
+  const args = Array.isArray(rec.args)
+    ? rec.args.filter((a): a is string => typeof a === "string").slice(0, 64)
+    : undefined;
+
+  let env: Record<string, string> | undefined;
+  if (rec.env && typeof rec.env === "object" && !Array.isArray(rec.env)) {
+    env = {};
+    for (const [k, v] of Object.entries(rec.env as Record<string, unknown>)) {
+      if (typeof v === "string" && k.trim()) {
+        env[k.trim()] = v;
+      }
+    }
+    if (Object.keys(env).length === 0) env = undefined;
+  }
+
+  return {
+    name,
+    transport,
+    ...(transport === "stdio" ? { command, ...(args ? { args } : {}) } : { url }),
+    ...(env ? { env } : {}),
+    enabled: rec.disabled === true ? false : rec.enabled !== false,
+    scope
+  };
+}
+
+function readMcpFile(filePath: string, scope: "user" | "project"): McpServerEntry[] {
+  const doc = readJsonObjectSafe(filePath);
+  if (!doc) return [];
+
+  if (Array.isArray(doc.servers)) {
+    return doc.servers
+      .map((item) => {
+        if (!item || typeof item !== "object") return null;
+        const name = String((item as Record<string, unknown>).name ?? "").trim();
+        return parseMcpServerRecord(name, item, scope);
+      })
+      .filter((item): item is McpServerEntry => item !== null);
+  }
+
+  const mapObj =
+    doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
+      ? (doc.mcpServers as Record<string, unknown>)
+      : {};
+
+  const out: McpServerEntry[] = [];
+  for (const [rawName, entry] of Object.entries(mapObj)) {
+    const parsed = parseMcpServerRecord(rawName.trim(), entry, scope);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export function readMcpConfig(
+  cwd: string,
+  userMcpFile: string = defaultMcpServersPath()
+): McpConfigData {
+  const resolvedCwd = path.resolve(cwd);
+  const projectCandidates = [
+    path.join(resolvedCwd, ".pi", "mcp.json"),
+    path.join(resolvedCwd, ".mcp.json")
+  ];
+  const projectConfigPath = projectCandidates.find((p) => fs.existsSync(p));
+
+  const userServers = readMcpFile(userMcpFile, "user");
+  const projectServers = projectConfigPath ? readMcpFile(projectConfigPath, "project") : [];
+
+  return {
+    userConfigPath: userMcpFile,
+    ...(projectConfigPath ? { projectConfigPath } : {}),
+    servers: [...userServers, ...projectServers]
+  };
+}
+
+function validateAndSanitizeMcpServer(entry: McpServerEntry): McpServerEntry {
+  const name = String(entry?.name ?? "").trim();
+  if (!MCP_NAME_RE.test(name) || name.length > 64) {
+    throw new Error(`Invalid MCP server name "${name}": expected letters, digits, ., _, -`);
+  }
+  const transport = entry.transport === "http" ? "http" : "stdio";
+  if (transport === "http") {
+    const url = String(entry.url ?? "").trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      throw new Error(`MCP server "${name}" with HTTP transport requires a valid http(s) URL`);
+    }
+    return {
+      name,
+      transport: "http",
+      url,
+      enabled: entry.enabled !== false,
+      scope: "user"
+    };
+  }
+
+  const command = String(entry.command ?? "").trim();
+  if (!command) {
+    throw new Error(`MCP server "${name}" with stdio transport requires a command`);
+  }
+  const args = Array.isArray(entry.args)
+    ? entry.args.map((a) => String(a)).filter((a) => a.length > 0).slice(0, 64)
+    : undefined;
+  let env: Record<string, string> | undefined;
+  if (entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+    env = {};
+    for (const [k, v] of Object.entries(entry.env)) {
+      const key = k.trim();
+      if (key && typeof v === "string") env[key] = v;
+    }
+    if (Object.keys(env).length === 0) env = undefined;
+  }
+
+  return {
+    name,
+    transport: "stdio",
+    command,
+    ...(args && args.length > 0 ? { args } : {}),
+    ...(env ? { env } : {}),
+    enabled: entry.enabled !== false,
+    scope: "user"
+  };
+}
+
+export function saveMcpServers(
+  cwd: string,
+  params: { servers?: McpServerEntry[]; rawJson?: string },
+  userMcpFile: string = defaultMcpServersPath()
+): McpConfigData {
+  let listToSave: McpServerEntry[] = [];
+
+  if (typeof params?.rawJson === "string" && params.rawJson.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(params.rawJson);
+    } catch (err) {
+      throw new Error(
+        `Invalid MCP JSON syntax: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("MCP config JSON must be an object with mcpServers");
+    }
+    const rec = parsed as Record<string, unknown>;
+    const rawMap =
+      rec.mcpServers && typeof rec.mcpServers === "object" && !Array.isArray(rec.mcpServers)
+        ? (rec.mcpServers as Record<string, unknown>)
+        : !("mcpServers" in rec)
+          ? rec
+          : null;
+    if (!rawMap) {
+      throw new Error("mcpServers must be an object keyed by server name");
+    }
+    for (const [rawName, val] of Object.entries(rawMap)) {
+      if (rawName === "version") continue;
+      const name = rawName.trim();
+      const obj = (val && typeof val === "object" ? val : {}) as Record<string, unknown>;
+      const candidate: McpServerEntry = {
+        name,
+        transport: typeof obj.url === "string" && obj.url.trim() ? "http" : "stdio",
+        command: typeof obj.command === "string" ? obj.command : undefined,
+        args: Array.isArray(obj.args) ? obj.args.map(String) : undefined,
+        url: typeof obj.url === "string" ? obj.url : undefined,
+        env:
+          obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)
+            ? (obj.env as Record<string, string>)
+            : undefined,
+        enabled: obj.disabled === true ? false : obj.enabled !== false,
+        scope: "user"
+      };
+      listToSave.push(validateAndSanitizeMcpServer(candidate));
+    }
+  } else {
+    const incoming = Array.isArray(params?.servers) ? params.servers : [];
+    const seen = new Set<string>();
+    for (const item of incoming) {
+      if (item?.scope === "project") continue;
+      const cleaned = validateAndSanitizeMcpServer(item);
+      if (seen.has(cleaned.name)) {
+        throw new Error(`Duplicate MCP server name: "${cleaned.name}"`);
+      }
+      seen.add(cleaned.name);
+      listToSave.push(cleaned);
+    }
+  }
+
+  const mcpServersMap: Record<string, Record<string, unknown>> = {};
+  for (const s of listToSave) {
+    mcpServersMap[s.name] = {
+      ...(s.transport === "http"
+        ? { url: s.url }
+        : { command: s.command, ...(s.args ? { args: s.args } : {}) }),
+      ...(s.env ? { env: s.env } : {}),
+      ...(s.enabled ? {} : { disabled: true })
+    };
+  }
+
+  atomicWriteJsonFile(userMcpFile, {
+    version: 1,
+    mcpServers: mcpServersMap
+  });
+
+  return readMcpConfig(cwd, userMcpFile);
+}
+
+function isSameOrInsidePath(rootDir: string, targetPath: string): boolean {
+  const rel = path.relative(rootDir, targetPath);
+  if (rel === "") return true;
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  return true;
+}
+
+function resolveRealPathBestEffort(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent !== abs) {
+      try {
+        return path.join(fs.realpathSync.native(parent), path.basename(abs));
+      } catch {
+        return abs;
+      }
+    }
+    return abs;
+  }
+}
+
+export async function listDesktopSkills(
+  cwd: string,
+  repoRoot: string = resolveRepoRoot(),
+  userSkillsDir: string = defaultUserSkillsDir()
+): Promise<SkillItem[]> {
+  const resolvedCwd = path.resolve(cwd);
+  const projectSkillsDir = path.join(resolvedCwd, ".pi", "skills");
+  const skillStore = await importRepoModule<{
+    loadSkillsFromDirectory: (dir: string) => Array<{
+      name: string;
+      description: string;
+      triggers: string[];
+      category?: string;
+      body: string;
+      filePath: string;
+    }>;
+  }>("src/skill-store.mjs", repoRoot);
+
+  const collect = (dir: string, scope: "user" | "project"): SkillItem[] => {
+    const loaded = skillStore.loadSkillsFromDirectory(dir);
+    return loaded.map((item) => {
+      let updatedAt = new Date().toISOString();
+      try {
+        updatedAt = fs.statSync(item.filePath).mtime.toISOString();
+      } catch {
+        // ignore
+      }
+      return {
+        name: String(item.name || path.basename(path.dirname(item.filePath))),
+        description: String(item.description ?? ""),
+        triggers: Array.isArray(item.triggers) ? item.triggers.map(String) : [],
+        category: String(item.category ?? ""),
+        scope,
+        filePath: item.filePath,
+        updatedAt,
+        body: String(item.body ?? "")
+      };
+    });
+  };
+
+  const userItems = collect(userSkillsDir, "user");
+  const projectItems =
+    resolveRealPathBestEffort(projectSkillsDir) !== resolveRealPathBestEffort(userSkillsDir)
+      ? collect(projectSkillsDir, "project")
+      : [];
+
+  return [...userItems, ...projectItems].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function upsertDesktopSkill(
+  cwd: string,
+  skill: SkillUpsertInput,
+  repoRoot: string = resolveRepoRoot(),
+  userSkillsDir: string = defaultUserSkillsDir()
+): Promise<SkillItem[]> {
+  const name = String(skill?.name ?? "").trim();
+  if (!SKILL_SLUG_RE.test(name)) {
+    throw new Error(
+      `Invalid skill name "${name}": expected lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,63}$`
+    );
+  }
+  const body = String(skill?.body ?? "").trim();
+  if (!body) {
+    throw new Error("Skill body content cannot be empty");
+  }
+
+  const scope: "user" | "project" = skill.scope === "project" ? "project" : "user";
+  const baseDir =
+    scope === "project" ? path.join(path.resolve(cwd), ".pi", "skills") : path.resolve(userSkillsDir);
+  fs.mkdirSync(baseDir, { recursive: true });
+
+  const targetDir = path.join(baseDir, name);
+  const realBase = resolveRealPathBestEffort(baseDir);
+  const realTargetDir = resolveRealPathBestEffort(targetDir);
+  if (!isSameOrInsidePath(realBase, realTargetDir) || realTargetDir === realBase) {
+    throw new Error(`Unsafe skill directory rejected: ${targetDir}`);
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  const targetFile = path.join(targetDir, "SKILL.md");
+
+  const description = String(skill.description ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .trim()
+    .slice(0, 400);
+  const category = String(skill.category ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .trim()
+    .slice(0, 80);
+  const triggers = Array.isArray(skill.triggers)
+    ? skill.triggers.map((t) => String(t).replace(/[\r\n,]+/g, "").trim()).filter(Boolean)
+    : [];
+
+  const frontmatter = [
+    "---",
+    `name: ${name}`,
+    `description: ${description || `${name} procedural skill`}`,
+    ...(category ? [`category: ${category}`] : []),
+    ...(triggers.length > 0 ? [`triggers: [${triggers.join(", ")}]`] : []),
+    "---"
+  ].join("\n");
+
+  const content = `${frontmatter}\n\n${body}\n`;
+  fs.writeFileSync(targetFile, content, "utf8");
+
+  return await listDesktopSkills(cwd, repoRoot, userSkillsDir);
+}
+
+export async function deleteDesktopSkill(
+  cwd: string,
+  filePath: string,
+  repoRoot: string = resolveRepoRoot(),
+  userSkillsDir: string = defaultUserSkillsDir()
+): Promise<SkillItem[]> {
+  const raw = String(filePath ?? "").trim();
+  if (!raw || raw.includes("\0")) {
+    throw new Error("Skill filePath is required");
+  }
+  const abs = path.resolve(raw);
+  if (path.basename(abs).toLowerCase() !== "skill.md") {
+    throw new Error(`Refusing to delete non-SKILL.md file: ${raw}`);
+  }
+
+  const allowedRoots = [
+    resolveRealPathBestEffort(userSkillsDir),
+    resolveRealPathBestEffort(path.join(path.resolve(cwd), ".pi", "skills"))
+  ];
+  const realTarget = resolveRealPathBestEffort(abs);
+  const matchedRoot = allowedRoots.find(
+    (root) => realTarget !== root && isSameOrInsidePath(root, realTarget)
+  );
+  if (!matchedRoot) {
+    throw new Error(`Refusing to delete skill outside allowed skill directories: ${raw}`);
+  }
+
+  if (fs.existsSync(abs)) {
+    fs.unlinkSync(abs);
+    const parent = path.dirname(abs);
+    const realParent = resolveRealPathBestEffort(parent);
+    if (realParent !== matchedRoot && isSameOrInsidePath(matchedRoot, realParent)) {
+      try {
+        if (fs.readdirSync(parent).length === 0) {
+          fs.rmdirSync(parent);
+        }
+      } catch {
+        // ignore non-empty or race
+      }
+    }
+  }
+
+  return await listDesktopSkills(cwd, repoRoot, userSkillsDir);
+}
+
+export async function listExtensionsAndProfile(
+  cwd: string,
+  services: EquaxisServices,
+  options: { repoRoot?: string; globalConfigPath?: string } = {}
+): Promise<ExtensionsListData> {
+  const resolvedCwd = path.resolve(cwd);
+  const repoRoot = options.repoRoot ?? services.getRepoRoot();
+
+  const [configMod, profilesMod] = await Promise.all([
+    importRepoModule<{
+      loadEquaxisConfigLayers: (
+        targetCwd: string,
+        opts?: { globalConfigPath?: string }
+      ) => {
+        effective: Record<string, any>;
+        globalPath: string;
+      };
+    }>("src/equaxis-config.mjs", repoRoot),
+    importRepoModule<{
+      profileExtensionSelection: (
+        profile: string,
+        selection?: { enabled?: string[]; disabled?: string[] }
+      ) => { enabled: string[] } | null;
+    }>("src/runtime-profiles.mjs", repoRoot)
+  ]);
+
+  const layers = configMod.loadEquaxisConfigLayers(resolvedCwd, {
+    globalConfigPath: options.globalConfigPath
+  });
+  const effective = layers.effective ?? {};
+  const rawProfile = String(effective?.runtime?.profile ?? "standard");
+  const profile: ExtensionsListData["profile"] = VALID_PROFILES.has(rawProfile)
+    ? (rawProfile as ExtensionsListData["profile"])
+    : "standard";
+
+  const manifestRel = String(effective?.extensions?.manifest ?? ".pi/extensions/contracts.json");
+  const manifestPath = path.resolve(repoRoot, manifestRel);
+  const manifest = readJsonObjectSafe(manifestPath) ?? { extensions: [] };
+  const rawList = Array.isArray(manifest.extensions) ? manifest.extensions : [];
+
+  const selection = profilesMod.profileExtensionSelection(profile, effective?.extensions ?? {});
+  const disabledSet = new Set<string>(
+    Array.isArray(effective?.extensions?.disabled) ? effective.extensions.disabled.map(String) : []
+  );
+  const enabledSet = selection ? new Set<string>(selection.enabled.map(String)) : null;
+
+  const extensions: ExtensionPluginItem[] = rawList
+    .filter((ext): ext is Record<string, any> => Boolean(ext && typeof ext === "object" && ext.id))
+    .map((ext) => {
+      const id = String(ext.id);
+      const failureMode: "fatal" | "degrade" = ext.failureMode === "fatal" ? "fatal" : "degrade";
+      const explicitlyDisabled = disabledSet.has(id);
+      const active =
+        !explicitlyDisabled &&
+        (failureMode === "fatal"
+          ? true
+          : selection === null
+            ? false
+            : profile === "full" || !enabledSet || enabledSet.has(id));
+
+      return {
+        id,
+        entry: String(ext.entry ?? ""),
+        failureMode,
+        enabled: !explicitlyDisabled,
+        active,
+        provides: Array.isArray(ext.provides) ? ext.provides.map(String) : [],
+        requires: Array.isArray(ext.requires) ? ext.requires.map(String) : [],
+        ...(ext.promptImpact?.notes ? { notes: String(ext.promptImpact.notes) } : {})
+      };
+    });
+
+  return {
+    profile,
+    globalConfigPath: layers.globalPath,
+    extensions
+  };
+}
+
+export async function updateExtensionsOrProfile(
+  cwd: string,
+  params: {
+    profile?: "raw" | "minimal" | "standard" | "full";
+    extensionId?: string;
+    enabled?: boolean;
+  },
+  services: EquaxisServices,
+  options: { repoRoot?: string; globalConfigPath?: string } = {}
+): Promise<ExtensionsListData> {
+  const resolvedCwd = path.resolve(cwd);
+  const repoRoot = options.repoRoot ?? services.getRepoRoot();
+
+  const configMod = await importRepoModule<{
+    DEFAULT_EQUAXIS_CONFIG: Record<string, any>;
+    EQUAXIS_CONFIG_SCHEMA_VERSION: number;
+    loadEquaxisConfigLayers: (
+      targetCwd: string,
+      opts?: { globalConfigPath?: string }
+    ) => {
+      effective: Record<string, any>;
+      global: Record<string, any>;
+      globalPath: string;
+    };
+    mergeConfig: (base: Record<string, any>, custom: Record<string, any>, cfgPath: string) => Record<string, any>;
+    validateEquaxisConfig: (cfg: unknown, cfgPath: string) => Record<string, any>;
+  }>("src/equaxis-config.mjs", repoRoot);
+
+  const layers = configMod.loadEquaxisConfigLayers(resolvedCwd, {
+    globalConfigPath: options.globalConfigPath
+  });
+  const globalPath = options.globalConfigPath ?? layers.globalPath;
+  const globalDoc = readJsonObjectSafe(globalPath) ?? {};
+  const nextGlobal: Record<string, any> = {
+    ...globalDoc,
+    schemaVersion: Number(globalDoc.schemaVersion ?? configMod.EQUAXIS_CONFIG_SCHEMA_VERSION ?? 1),
+    runtime: { ...(globalDoc.runtime && typeof globalDoc.runtime === "object" ? globalDoc.runtime : {}) },
+    extensions: {
+      ...(globalDoc.extensions && typeof globalDoc.extensions === "object" ? globalDoc.extensions : {})
+    }
+  };
+
+  if (params.profile !== undefined) {
+    if (!VALID_PROFILES.has(params.profile)) {
+      throw new Error(`Invalid runtime profile: "${String(params.profile)}"`);
+    }
+    nextGlobal.runtime.profile = params.profile;
+  }
+
+  if (params.extensionId !== undefined) {
+    const extId = String(params.extensionId).trim();
+    const currentList = await listExtensionsAndProfile(resolvedCwd, services, options);
+    const meta = currentList.extensions.find((e) => e.id === extId);
+    if (!meta) {
+      throw new Error(`Unknown Equaxis extension: "${extId}"`);
+    }
+    if (meta.failureMode === "fatal" && params.enabled === false) {
+      throw new Error(`Cannot disable fatal core extension "${extId}"`);
+    }
+
+    const enabledList = new Set<string>(
+      Array.isArray(nextGlobal.extensions.enabled) ? nextGlobal.extensions.enabled.map(String) : []
+    );
+    const disabledList = new Set<string>(
+      Array.isArray(nextGlobal.extensions.disabled) ? nextGlobal.extensions.disabled.map(String) : []
+    );
+
+    if (params.enabled) {
+      disabledList.delete(extId);
+      enabledList.add(extId);
+    } else {
+      enabledList.delete(extId);
+      disabledList.add(extId);
+    }
+
+    nextGlobal.extensions.enabled = [...enabledList];
+    nextGlobal.extensions.disabled = [...disabledList];
+  }
+
+  // 先以默认配置合并验证合法性，再原子写回稀疏全局覆盖层
+  const mergedForValidation = configMod.mergeConfig(
+    configMod.DEFAULT_EQUAXIS_CONFIG,
+    nextGlobal,
+    globalPath
+  );
+  configMod.validateEquaxisConfig(mergedForValidation, globalPath);
+  atomicWriteJsonFile(globalPath, nextGlobal);
+
+  return await listExtensionsAndProfile(resolvedCwd, services, options);
+}
+
+export async function exportSettingsBundle(
+  cwd: string,
+  options: {
+    includeSessions?: boolean;
+    settingsFile?: string;
+    connectorPoliciesFile?: string;
+    listSessionsImpl?: () => Promise<
+      Array<{
+        id: string;
+        name: string;
+        cwd: string;
+        createdAt: string;
+        updatedAt: string;
+        messageCount: number;
+      }>
+    >;
+  } = {}
+): Promise<SettingsExportBundle> {
+  const settings = readDesktopSettings(options.settingsFile ?? defaultSettingsPath());
+  const connectorPolicies = readConnectorPolicies(
+    options.connectorPoliciesFile ?? defaultConnectorPoliciesPath()
+  );
+
+  const bundle: SettingsExportBundle = {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    settings,
+    connectorPolicies
+  };
+
+  if (options.includeSessions && options.listSessionsImpl) {
+    const sessions = await options.listSessionsImpl();
+    bundle.sessions = sessions
+      .filter((s) => !cwd || path.resolve(s.cwd) === path.resolve(cwd))
+      .slice(0, 200)
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        cwd: s.cwd,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        messageCount: s.messageCount
+      }));
+  }
+
+  return bundle;
+}
+
+export function importSettingsBundle(
+  rawBundle: unknown,
+  options: {
+    settingsFile?: string;
+    connectorPoliciesFile?: string;
+  } = {}
+): SettingsImportResult {
+  if (!rawBundle || typeof rawBundle !== "object" || Array.isArray(rawBundle)) {
+    throw new Error("Import bundle must be a valid JSON object");
+  }
+  const rec = rawBundle as Record<string, unknown>;
+  if ("schemaVersion" in rec && rec.schemaVersion !== 1) {
+    throw new Error(`Unsupported export bundle schemaVersion: ${String(rec.schemaVersion)}`);
+  }
+
+  const settingsFile = options.settingsFile ?? defaultSettingsPath();
+  const policiesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
+  const warnings: string[] = [];
+
+  let settingsUpdated = false;
+  let importedSettings = readDesktopSettings(settingsFile);
+  if (rec.settings && typeof rec.settings === "object" && !Array.isArray(rec.settings)) {
+    importedSettings = updateDesktopSettings(rec.settings as DesktopSettingsPatch, settingsFile);
+    settingsUpdated = true;
+  } else if ("settings" in rec) {
+    warnings.push("Ignored invalid settings section in bundle");
+  }
+
+  let policiesUpdated = false;
+  let importedPolicies: ConnectorPolicyMap = readConnectorPolicies(policiesFile);
+  if (
+    rec.connectorPolicies &&
+    typeof rec.connectorPolicies === "object" &&
+    !Array.isArray(rec.connectorPolicies)
+  ) {
+    const existing = readConnectorPolicies(policiesFile);
+    const merged: Record<string, unknown> = { ...existing };
+    for (const [k, v] of Object.entries(rec.connectorPolicies as Record<string, unknown>)) {
+      merged[k] = v;
+    }
+    importedPolicies = writeConnectorPolicies(merged, policiesFile);
+    policiesUpdated = true;
+  }
+
+  if (!settingsUpdated && !policiesUpdated) {
+    throw new Error("Import bundle contained neither valid settings nor connectorPolicies");
+  }
+
+  return {
+    ok: true,
+    settingsUpdated,
+    policiesUpdated,
+    importedSettings,
+    importedPolicies,
+    warnings
+  };
+}

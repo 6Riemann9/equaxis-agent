@@ -568,6 +568,241 @@ export interface PreviewServerState {
   error?: string;
 }
 
+export type ThemePreference = "system" | "light" | "dark";
+export type AccentColorOption = "teal" | "cobalt" | "emerald" | "amber";
+export type InterfaceFontOption = "sans" | "system" | "serif";
+export type ResponseFontOption = "serif" | "sans" | "mono";
+export type TranscriptTextSize = "small" | "medium" | "large";
+export type MotionPreference = "system" | "full" | "reduced";
+export type CodeThemeLight =
+  | "github-light-default"
+  | "vitesse-light"
+  | "one-light"
+  | "catppuccin-latte"
+  | "min-light";
+export type CodeThemeDark =
+  | "github-dark-default"
+  | "vitesse-dark"
+  | "one-dark-pro"
+  | "tokyo-night"
+  | "catppuccin-mocha";
+export type TranscriptWidthOption = "narrow" | "wide" | "full";
+export type DefaultTranscriptView = "normal" | "thinking" | "verbose";
+export type InactiveArchivePolicy = "never" | "7d" | "14d" | "30d";
+export type WorktreeLocationOption = "inside-project" | "global-equaxis";
+export type OutputStyleOption = "default" | "concise" | "detailed" | "technical";
+
+export interface DesktopProfileSettings {
+  displayName: string;
+  avatar: string;
+  workRole: string;
+  globalInstructions: string;
+}
+
+export interface DesktopAppearanceSettings {
+  theme: ThemePreference;
+  accentColor: AccentColorOption;
+  locale: "zh" | "en";
+  interfaceFont: InterfaceFontOption;
+  responseFont: ResponseFontOption;
+  transcriptTextSize: TranscriptTextSize;
+  motion: MotionPreference;
+}
+
+export interface DesktopPrivacySettings {
+  redactDiagnostics: boolean;
+  localTelemetryEnabled: boolean;
+  checkUpdatesOnStart: boolean;
+}
+
+export interface DesktopCodeSettings {
+  lightCodeTheme: CodeThemeLight;
+  darkCodeTheme: CodeThemeDark;
+  codeFont: string;
+  codeFontSize: number;
+  transcriptWidth: TranscriptWidthOption;
+  defaultTranscriptView: DefaultTranscriptView;
+  allowBypassInSandbox: boolean;
+  parallelWorkflows: boolean;
+  notifyAttention: boolean;
+  keepAwakeWhileWorking: boolean;
+  keepAwakeOnBattery: boolean;
+  promptSuggestions: boolean;
+  summaryAndNextSteps: boolean;
+  archiveInactiveSessions: InactiveArchivePolicy;
+  worktreeLocation: WorktreeLocationOption;
+  autoSwitchModels: boolean;
+  outputStyle: OutputStyleOption;
+}
+
+export interface DesktopCoworkSettings {
+  artifactsDir: string;
+  trustedFolders: string[];
+  globalInstructions: string;
+}
+
+export interface DesktopSystemSettings {
+  runOnStartup: boolean;
+  quickEntryShortcut: string;
+  systemTray: boolean;
+  keepComputerAwake: boolean;
+}
+
+export interface DesktopSettings {
+  version: 1;
+  profile: DesktopProfileSettings;
+  appearance: DesktopAppearanceSettings;
+  privacy: DesktopPrivacySettings;
+  code: DesktopCodeSettings;
+  cowork: DesktopCoworkSettings;
+  system: DesktopSystemSettings;
+}
+
+export interface DesktopSettingsPatch {
+  profile?: Partial<DesktopProfileSettings>;
+  appearance?: Partial<DesktopAppearanceSettings>;
+  privacy?: Partial<DesktopPrivacySettings>;
+  code?: Partial<DesktopCodeSettings>;
+  cowork?: Partial<DesktopCoworkSettings>;
+  system?: Partial<DesktopSystemSettings>;
+}
+
+export interface PrivacyOverviewData {
+  defaultProvider: string;
+  endpointHost: string;
+  endpointUrl: string;
+  isLocalEndpoint: boolean;
+  telemetryFile: string;
+  otlpEnabled: boolean;
+  otlpEndpoint?: string;
+  sandboxed: boolean;
+  globalConfigPath: string;
+  projectConfigPath: string;
+}
+
+export interface UsageModeBreakdown {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  webSearches: number;
+  costUsd: number;
+}
+
+export interface UsageDailyPoint {
+  date: string;
+  chat: number;
+  cowork: number;
+  code: number;
+  total: number;
+}
+
+export interface UsageSummaryData {
+  days: 7 | 30 | 90;
+  byMode: {
+    chat: UsageModeBreakdown;
+    cowork: UsageModeBreakdown;
+    code: UsageModeBreakdown;
+  };
+  daily: UsageDailyPoint[];
+  totalTokens: number;
+  sourceLabel: string;
+}
+
+export interface StorageBucketItem {
+  id: string;
+  label: string;
+  path: string;
+  bytes: number;
+  files: number;
+  clearable: boolean;
+}
+
+export interface StorageStatsData {
+  totalBytes: number;
+  dataDir: string;
+  buckets: StorageBucketItem[];
+}
+
+export interface McpServerEntry {
+  name: string;
+  transport: "stdio" | "http";
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+  enabled: boolean;
+  scope: "user" | "project";
+}
+
+export interface McpConfigData {
+  userConfigPath: string;
+  projectConfigPath?: string;
+  servers: McpServerEntry[];
+}
+
+export interface SkillItem {
+  name: string;
+  description: string;
+  triggers: string[];
+  category: string;
+  scope: "user" | "project";
+  filePath: string;
+  updatedAt: string;
+  body: string;
+}
+
+export interface SkillUpsertInput {
+  name: string;
+  description?: string;
+  triggers?: string[];
+  category?: string;
+  body: string;
+  scope?: "user" | "project";
+}
+
+export interface ExtensionPluginItem {
+  id: string;
+  entry: string;
+  failureMode: "fatal" | "degrade";
+  enabled: boolean;
+  active: boolean;
+  provides: string[];
+  requires: string[];
+  notes?: string;
+}
+
+export interface ExtensionsListData {
+  profile: "raw" | "minimal" | "standard" | "full";
+  globalConfigPath: string;
+  extensions: ExtensionPluginItem[];
+}
+
+export interface SettingsExportBundle {
+  schemaVersion: 1;
+  exportedAt: string;
+  settings: DesktopSettings;
+  connectorPolicies: ConnectorPolicyMap;
+  sessions?: Array<{
+    id: string;
+    name: string;
+    cwd: string;
+    createdAt: string;
+    updatedAt: string;
+    messageCount: number;
+  }>;
+}
+
+export interface SettingsImportResult {
+  ok: boolean;
+  settingsUpdated: boolean;
+  policiesUpdated: boolean;
+  importedSettings: DesktopSettings;
+  importedPolicies: ConnectorPolicyMap;
+  warnings: string[];
+}
+
 export interface EquaxisDesktopApi {
   readonly isElectron: boolean;
   readonly platform: string;
@@ -685,6 +920,29 @@ export interface EquaxisDesktopApi {
     mainContextSummary: string;
   }): Promise<{ reply: string; degraded?: boolean; reason?: string }>;
 
+  settingsGet?(): Promise<DesktopSettings>;
+  settingsUpdate?(params: { patch: DesktopSettingsPatch }): Promise<DesktopSettings>;
+  privacyOverview?(params: { cwd: string }): Promise<PrivacyOverviewData>;
+  usageSummary?(params: { cwd: string; days?: 7 | 30 | 90 }): Promise<UsageSummaryData>;
+  storageStats?(params: { cwd: string }): Promise<StorageStatsData>;
+  storageClearCache?(params: { cwd: string; target: "logs" | "cache" }): Promise<StorageStatsData>;
+  mcpServersGet?(params: { cwd: string }): Promise<McpConfigData>;
+  mcpServersSave?(params: { cwd: string; servers: McpServerEntry[]; rawJson?: string }): Promise<McpConfigData>;
+  skillsList?(params: { cwd: string }): Promise<SkillItem[]>;
+  skillsUpsert?(params: { cwd: string; skill: SkillUpsertInput }): Promise<SkillItem[]>;
+  skillsDelete?(params: { cwd: string; filePath: string }): Promise<SkillItem[]>;
+  extensionsList?(params: { cwd: string }): Promise<ExtensionsListData>;
+  extensionsUpdate?(params: {
+    cwd: string;
+    profile?: "raw" | "minimal" | "standard" | "full";
+    extensionId?: string;
+    enabled?: boolean;
+  }): Promise<ExtensionsListData>;
+  settingsExport?(params: { cwd: string; includeSessions?: boolean }): Promise<SettingsExportBundle>;
+  settingsImport?(params: { cwd: string; bundle: unknown }): Promise<SettingsImportResult>;
+
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;
+  openPath?(targetPath: string): Promise<void>;
+  systemFlashAttention?(): Promise<void>;
 }
