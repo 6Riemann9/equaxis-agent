@@ -24,6 +24,7 @@ const {
   upsertDesktopSkill
 } = await loadMainModule("desktop-settings");
 const { writeConnectorPolicies } = await loadMainModule("desktop-extras");
+const { DesktopRuntime } = await loadMainModule("desktop-runtime");
 const { EquaxisServices } = await loadMainModule("equaxis-services");
 
 test("readDesktopSettings and updateDesktopSettings validate fields and persist atomically", (t) => {
@@ -395,4 +396,115 @@ test("MCP config, Skills CRUD with path guard, Extensions fatal protection, and 
   // 校验读回 MCP
   const mcpReloaded = readMcpConfig(wsDir, mcpFile);
   assert.ok(mcpReloaded.servers.some((s) => s.name === "github-local"));
+});
+
+test("DesktopRuntime routes settings RPCs, rejects root trustedFolders, and AgentBridge injects custom instructions", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-rt-settings-"));
+  const settingsFile = path.join(tempDir, "settings.json");
+  const policiesFile = path.join(tempDir, "policies.json");
+  const mcpFile = path.join(tempDir, "mcp.json");
+  const skillsDir = path.join(tempDir, "skills");
+  const mockCliPath = path.join(tempDir, "mock-cli.mjs");
+  const promptLogPath = path.join(tempDir, "prompts.jsonl");
+  const trustedSub = path.join(tempDir, "trusted-proj");
+  fs.mkdirSync(trustedSub, { recursive: true });
+
+  fs.writeFileSync(
+    mockCliPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+const logPath = ${JSON.stringify(promptLogPath)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    fs.appendFileSync(logPath, JSON.stringify({ message: cmd.message }) + "\\n", "utf8");
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  let callbackHits = 0;
+  const runtime = new DesktopRuntime({
+    desktopRoot: path.resolve(repoRoot, "desktop"),
+    repoRoot,
+    defaultCwd: tempDir,
+    connectorPoliciesFile: policiesFile,
+    settingsFile,
+    mcpServersFile: mcpFile,
+    userSkillsDir: skillsDir,
+    agentCliPath: mockCliPath,
+    autoStartScheduleRunner: false,
+    onSettingsChanged: () => {
+      callbackHits += 1;
+    }
+  });
+
+  t.after(async () => {
+    await runtime.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const got = await runtime.invokeRpc("settingsGet", {});
+  assert.equal(got.appearance.accentColor, "teal");
+
+  const fsRoot = path.parse(tempDir).root;
+  await assert.rejects(
+    () => runtime.invokeRpc("settingsUpdate", { patch: { cowork: { trustedFolders: [fsRoot] } } }),
+    /Refusing to trust filesystem root/i
+  );
+
+  const created = await runtime.sessionsCreate({ cwd: tempDir, permissionMode: "default" });
+  // 默认未配置自定义偏好时不注入额外内容
+  await runtime.agentSend({
+    sessionId: created.session.id,
+    cwd: tempDir,
+    sessionFile: created.session.path,
+    message: "raw prompt",
+    permissionMode: "default"
+  });
+
+  // 配置全局指令与输出风格并授权 trustedSub
+  await runtime.invokeRpc("settingsUpdate", {
+    patch: {
+      profile: { globalInstructions: "Prefer brief diffs" },
+      code: { outputStyle: "concise" },
+      cowork: { trustedFolders: [trustedSub] }
+    }
+  });
+  assert.equal(callbackHits, 1);
+  assert.equal(runtime.assertAuthorizedWorkspace(trustedSub), path.resolve(trustedSub));
+
+  await runtime.agentSend({
+    sessionId: created.session.id,
+    cwd: tempDir,
+    sessionFile: created.session.path,
+    message: "styled prompt",
+    permissionMode: "default"
+  });
+
+  const recorded = fs
+    .readFileSync(promptLogPath, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[0].message, "raw prompt");
+  assert.match(recorded[1].message, /<equaxis_user_preferences>/);
+  assert.match(recorded[1].message, /Prefer brief diffs/);
+  assert.match(recorded[1].message, /Preferred output style \(concise\)/);
+
+  const priv = await runtime.invokeRpc("privacyOverview", { cwd: tempDir });
+  assert.ok(typeof priv.defaultProvider === "string" && priv.defaultProvider.length > 0);
 });

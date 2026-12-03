@@ -920,26 +920,26 @@ export interface EquaxisDesktopApi {
     mainContextSummary: string;
   }): Promise<{ reply: string; degraded?: boolean; reason?: string }>;
 
-  settingsGet?(): Promise<DesktopSettings>;
-  settingsUpdate?(params: { patch: DesktopSettingsPatch }): Promise<DesktopSettings>;
-  privacyOverview?(params: { cwd: string }): Promise<PrivacyOverviewData>;
-  usageSummary?(params: { cwd: string; days?: 7 | 30 | 90 }): Promise<UsageSummaryData>;
-  storageStats?(params: { cwd: string }): Promise<StorageStatsData>;
-  storageClearCache?(params: { cwd: string; target: "logs" | "cache" }): Promise<StorageStatsData>;
-  mcpServersGet?(params: { cwd: string }): Promise<McpConfigData>;
-  mcpServersSave?(params: { cwd: string; servers: McpServerEntry[]; rawJson?: string }): Promise<McpConfigData>;
-  skillsList?(params: { cwd: string }): Promise<SkillItem[]>;
-  skillsUpsert?(params: { cwd: string; skill: SkillUpsertInput }): Promise<SkillItem[]>;
-  skillsDelete?(params: { cwd: string; filePath: string }): Promise<SkillItem[]>;
-  extensionsList?(params: { cwd: string }): Promise<ExtensionsListData>;
-  extensionsUpdate?(params: {
+  settingsGet(): Promise<DesktopSettings>;
+  settingsUpdate(params: { patch: DesktopSettingsPatch }): Promise<DesktopSettings>;
+  privacyOverview(params: { cwd: string }): Promise<PrivacyOverviewData>;
+  usageSummary(params: { cwd: string; days?: 7 | 30 | 90 }): Promise<UsageSummaryData>;
+  storageStats(params: { cwd: string }): Promise<StorageStatsData>;
+  storageClearCache(params: { cwd: string; target: "logs" | "cache" }): Promise<StorageStatsData>;
+  mcpServersGet(params: { cwd: string }): Promise<McpConfigData>;
+  mcpServersSave(params: { cwd: string; servers: McpServerEntry[]; rawJson?: string }): Promise<McpConfigData>;
+  skillsList(params: { cwd: string }): Promise<SkillItem[]>;
+  skillsUpsert(params: { cwd: string; skill: SkillUpsertInput }): Promise<SkillItem[]>;
+  skillsDelete(params: { cwd: string; filePath: string }): Promise<SkillItem[]>;
+  extensionsList(params: { cwd: string }): Promise<ExtensionsListData>;
+  extensionsUpdate(params: {
     cwd: string;
     profile?: "raw" | "minimal" | "standard" | "full";
     extensionId?: string;
     enabled?: boolean;
   }): Promise<ExtensionsListData>;
-  settingsExport?(params: { cwd: string; includeSessions?: boolean }): Promise<SettingsExportBundle>;
-  settingsImport?(params: { cwd: string; bundle: unknown }): Promise<SettingsImportResult>;
+  settingsExport(params: { cwd: string; includeSessions?: boolean }): Promise<SettingsExportBundle>;
+  settingsImport(params: { cwd: string; bundle: unknown }): Promise<SettingsImportResult>;
 
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;

@@ -17,6 +17,7 @@ import type {
   ToolExecutionCard
 } from "../shared/protocol.js";
 import { defaultConnectorPoliciesPath, readConnectorPolicies } from "./desktop-extras.js";
+import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import type { EquaxisServices } from "./equaxis-services.js";
 import type { NativeClient } from "./native-client.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
@@ -505,6 +506,7 @@ export class AgentBridge {
   private readonly sessionExecutionEnvs = new Map<string, ExecutionEnv>();
   private readonly sessionSshHosts = new Map<string, string | undefined>();
   private readonly connectorPoliciesFile: string;
+  private readonly settingsFile: string;
   private readonly cliPathOverride?: string;
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
   private piModulePromise: Promise<PiCodingAgentModule> | null = null;
@@ -514,12 +516,14 @@ export class AgentBridge {
     nativeClient: NativeClient;
     services: EquaxisServices;
     connectorPoliciesFile?: string;
+    settingsFile?: string;
     cliPath?: string;
   }) {
     this.repoRoot = options.repoRoot ?? resolveRepoRoot();
     this.nativeClient = options.nativeClient;
     this.services = options.services;
     this.connectorPoliciesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
+    this.settingsFile = options.settingsFile ?? defaultSettingsPath();
     this.cliPathOverride = options.cliPath;
 
     this.services.onApprovalResolved(({ id, decision }) => {
@@ -600,6 +604,21 @@ export class AgentBridge {
       sandboxed: this.services.isSandboxed(),
       repoRoot: this.repoRoot
     });
+
+    if (result.ok && result.mode === "bypass") {
+      const settings = readDesktopSettings(this.settingsFile);
+      if (!settings.code.allowBypassInSandbox) {
+        const currentSafe = this.getSessionPermissionMode(params.sessionId);
+        return {
+          ok: false,
+          mode: currentSafe !== "bypass" ? currentSafe : ("default" as PermissionMode),
+          reason:
+            "Bypass permissions mode is disabled in Code Settings (allowBypassInSandbox = false).",
+          policyRuleVersion: result.policyRuleVersion,
+          sandboxed: result.sandboxed
+        };
+      }
+    }
 
     if (result.ok) {
       this.sessionModes.set(params.sessionId, result.mode);
@@ -1532,6 +1551,31 @@ export class AgentBridge {
     const reviewBlock = formatInlineReviewCommentsForPrompt(params.reviewComments);
     if (reviewBlock) {
       outgoing = `${outgoing}\n\n${reviewBlock}`;
+    }
+
+    const desktopSettings = readDesktopSettings(this.settingsFile);
+    const prefParts: string[] = [];
+    if (desktopSettings.profile.globalInstructions.trim()) {
+      prefParts.push(`User instructions:\n${desktopSettings.profile.globalInstructions.trim()}`);
+    }
+    if (desktopSettings.cowork.globalInstructions.trim()) {
+      prefParts.push(`Cowork instructions:\n${desktopSettings.cowork.globalInstructions.trim()}`);
+    }
+    if (desktopSettings.code.outputStyle !== "default") {
+      const styleGuide: Record<string, string> = {
+        concise: "Keep responses terse, direct, and minimal.",
+        detailed: "Provide thorough explanations, edge cases, and structured rationale.",
+        technical: "Use precise engineering terminology, symbols, and verification commands."
+      };
+      prefParts.push(
+        `Preferred output style (${desktopSettings.code.outputStyle}): ${styleGuide[desktopSettings.code.outputStyle] ?? ""}`
+      );
+    }
+    if (!desktopSettings.code.summaryAndNextSteps) {
+      prefParts.push("Do not append a trailing summary or suggested next steps section.");
+    }
+    if (prefParts.length > 0) {
+      outgoing = `<equaxis_user_preferences>\n${prefParts.join("\n\n")}\n</equaxis_user_preferences>\n\n${outgoing}`;
     }
 
     if (modeCheck.mode === "plan") {

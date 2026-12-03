@@ -85,8 +85,26 @@ const api: EquaxisDesktopApi = {
   connectorPoliciesSet: (params) => ipcRenderer.invoke("equaxis:connectorPoliciesSet", params),
   sideChatAsk: (params) => ipcRenderer.invoke("equaxis:sideChatAsk", params),
 
+  settingsGet: () => ipcRenderer.invoke("equaxis:settingsGet"),
+  settingsUpdate: (params) => ipcRenderer.invoke("equaxis:settingsUpdate", params),
+  privacyOverview: (params) => ipcRenderer.invoke("equaxis:privacyOverview", params),
+  usageSummary: (params) => ipcRenderer.invoke("equaxis:usageSummary", params),
+  storageStats: (params) => ipcRenderer.invoke("equaxis:storageStats", params),
+  storageClearCache: (params) => ipcRenderer.invoke("equaxis:storageClearCache", params),
+  mcpServersGet: (params) => ipcRenderer.invoke("equaxis:mcpServersGet", params),
+  mcpServersSave: (params) => ipcRenderer.invoke("equaxis:mcpServersSave", params),
+  skillsList: (params) => ipcRenderer.invoke("equaxis:skillsList", params),
+  skillsUpsert: (params) => ipcRenderer.invoke("equaxis:skillsUpsert", params),
+  skillsDelete: (params) => ipcRenderer.invoke("equaxis:skillsDelete", params),
+  extensionsList: (params) => ipcRenderer.invoke("equaxis:extensionsList", params),
+  extensionsUpdate: (params) => ipcRenderer.invoke("equaxis:extensionsUpdate", params),
+  settingsExport: (params) => ipcRenderer.invoke("equaxis:settingsExport", params),
+  settingsImport: (params) => ipcRenderer.invoke("equaxis:settingsImport", params),
+
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
-  openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url)
+  openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),
+  openPath: (targetPath) => ipcRenderer.invoke("equaxis:openPath", targetPath),
+  systemFlashAttention: () => ipcRenderer.invoke("equaxis:systemFlashAttention")
 };
 
 contextBridge.exposeInMainWorld("equaxis", api);

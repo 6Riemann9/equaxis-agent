@@ -5,20 +5,24 @@ import {
   app,
   BrowserWindow,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
+  powerSaveBlocker,
   protocol,
   shell,
   Tray
 } from "electron";
+import type { DesktopSettings } from "../shared/protocol.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
+import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
 
 const APP_SCHEME = "equaxis";
-const WARM_CHARCOAL_BG = "#1E1E1D";
-const WARM_TOPBAR_BG = "#191918";
-const WARM_SYMBOL_COLOR = "#A6A49E";
+const EQUAXIS_OBSIDIAN_BG = "#111418";
+const EQUAXIS_TOPBAR_BG = "#0C0F13";
+const EQUAXIS_SYMBOL_COLOR = "#98A6B8";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -47,12 +51,13 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 function createTrayIcon() {
-  // 16x16 Obsidian + Indigo/Cyan 极简矢量 SVG 托盘图标，避免外部资源路径缺失
+  // 16x16 Equaxis Obsidian + 玉青平衡坐标轴几何 SVG 托盘图标
   const svg = [
     '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">',
-    '<rect width="16" height="16" rx="4" fill="#0A0C10"/>',
-    '<rect x="1" y="1" width="14" height="14" rx="3.2" fill="none" stroke="#6366F1" stroke-width="1.2"/>',
-    '<path d="M4.5 5.2h7M4.5 8h5.2M4.5 10.8h7" stroke="#22D3EE" stroke-width="1.5" stroke-linecap="round"/>',
+    '<rect width="16" height="16" rx="4" fill="#111418"/>',
+    '<rect x="0.8" y="0.8" width="14.4" height="14.4" rx="3.4" fill="none" stroke="#22B8A6" stroke-opacity="0.45" stroke-width="1"/>',
+    '<path d="M8 3.2v9.6M3.5 5.8h9M3.5 10.2h9" stroke="#22B8A6" stroke-width="1.35" stroke-linecap="round"/>',
+    '<polygon points="8,6.2 9.8,8 8,9.8 6.2,8" fill="#E6EDF5"/>',
     "</svg>"
   ].join("");
   const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
@@ -175,7 +180,22 @@ function registerIpcHandlers(
     "companionSubmitTask",
     "connectorPoliciesGet",
     "connectorPoliciesSet",
-    "sideChatAsk"
+    "sideChatAsk",
+    "settingsGet",
+    "settingsUpdate",
+    "privacyOverview",
+    "usageSummary",
+    "storageStats",
+    "storageClearCache",
+    "mcpServersGet",
+    "mcpServersSave",
+    "skillsList",
+    "skillsUpsert",
+    "skillsDelete",
+    "extensionsList",
+    "extensionsUpdate",
+    "settingsExport",
+    "settingsImport"
   ] as const;
 
   for (const method of rpcMethods) {
@@ -203,6 +223,50 @@ function registerIpcHandlers(
     }
     await shell.openExternal(parsed.toString());
   });
+
+  ipcMain.handle("equaxis:openPath", async (_event, rawTargetPath: string) => {
+    const raw = typeof rawTargetPath === "string" ? rawTargetPath.trim() : "";
+    if (!raw || raw.includes("\0")) {
+      throw new Error("Target path is required");
+    }
+    const target = path.resolve(raw);
+    const settings = await runtime.settingsGet();
+    const allowedRoots = [
+      defaultEquaxisHomeDir(),
+      runtime.defaultCwd,
+      settings.cowork.artifactsDir,
+      ...runtime.getAuthorizedWorkspaceRoots()
+    ]
+      .filter(Boolean)
+      .map((r) => path.resolve(r));
+
+    const isAllowed = allowedRoots.some((root) => {
+      const rel = path.relative(root, target);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+    if (!isAllowed) {
+      throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
+    }
+    if (!fs.existsSync(target)) {
+      fs.mkdirSync(target, { recursive: true });
+    }
+    const st = fs.statSync(target);
+    if (st.isFile()) {
+      shell.showItemInFolder(target);
+    } else {
+      const openErr = await shell.openPath(target);
+      if (openErr) {
+        throw new Error(openErr);
+      }
+    }
+  });
+
+  ipcMain.handle("equaxis:systemFlashAttention", async () => {
+    const win = getMainWindow();
+    if (win && !win.isDestroyed() && !win.isFocused()) {
+      win.flashFrame(true);
+    }
+  });
 }
 
 async function bootstrapElectronApp(): Promise<void> {
@@ -213,10 +277,113 @@ async function bootstrapElectronApp(): Promise<void> {
 
   let mainWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
+  let trayEnabled = true;
+  let powerBlockerId: number | null = null;
+  let currentSettings: DesktopSettings = readDesktopSettings();
+  const runningSessions = new Set<string>();
   let isQuitting = false;
+  let electronReady = false;
+
+  const ensureTrayCreated = (): void => {
+    if (tray) return;
+    try {
+      tray = new Tray(createTrayIcon());
+      tray.setToolTip("Equaxis Desktop");
+      tray.setContextMenu(
+        Menu.buildFromTemplate([
+          {
+            label: "显示 Equaxis Desktop",
+            click: () => {
+              void showOrCreateWindow();
+            }
+          },
+          {
+            label: "隐藏窗口",
+            click: () => {
+              mainWindow?.hide();
+            }
+          },
+          { type: "separator" },
+          {
+            label: "退出",
+            click: () => {
+              isQuitting = true;
+              app.quit();
+            }
+          }
+        ])
+      );
+      tray.on("click", () => {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+          mainWindow.hide();
+        } else {
+          void showOrCreateWindow();
+        }
+      });
+    } catch {
+      // 无图形托盘环境（如无头 Linux 测试）安全跳过
+    }
+  };
+
+  const syncPowerSaveBlocker = (): void => {
+    const shouldStayAwake =
+      Boolean(currentSettings.system.keepComputerAwake) ||
+      (Boolean(currentSettings.code.keepAwakeWhileWorking) && runningSessions.size > 0);
+    try {
+      if (shouldStayAwake && powerBlockerId === null) {
+        powerBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+      } else if (!shouldStayAwake && powerBlockerId !== null) {
+        if (powerSaveBlocker.isStarted(powerBlockerId)) {
+          powerSaveBlocker.stop(powerBlockerId);
+        }
+        powerBlockerId = null;
+      }
+    } catch {
+      // ignore unsupported platform power blocker errors
+    }
+  };
+
+  const applySystemSettings = (settings: DesktopSettings): void => {
+    currentSettings = settings;
+    if (!electronReady) return;
+
+    try {
+      if (app.isPackaged) {
+        app.setLoginItemSettings({ openAtLogin: Boolean(settings.system.runOnStartup) });
+      }
+    } catch {
+      // ignore login item unsupported error
+    }
+
+    try {
+      globalShortcut.unregisterAll();
+      const rawShortcut = settings.system.quickEntryShortcut?.trim();
+      if (rawShortcut) {
+        const accelerator = rawShortcut.replace(/\bCtrl\b/gi, "CommandOrControl");
+        globalShortcut.register(accelerator, () => {
+          void showOrCreateWindow();
+        });
+      }
+    } catch {
+      // ignore invalid or conflicted OS shortcut
+    }
+
+    trayEnabled = Boolean(settings.system.systemTray);
+    if (trayEnabled) {
+      ensureTrayCreated();
+    } else if (tray) {
+      tray.destroy();
+      tray = null;
+    }
+
+    syncPowerSaveBlocker();
+  };
 
   const runtime = new DesktopRuntime({
     desktopRoot,
+    onSettingsChanged: (nextSettings) => {
+      applySystemSettings(nextSettings);
+    },
     pickDirectoryImpl: async () => {
       const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
       const result = targetWin
@@ -238,7 +405,17 @@ async function bootstrapElectronApp(): Promise<void> {
 
   const unsubPtyData = runtime.onPtyData((ev) => emitToRenderer("equaxis:event:pty.data", ev));
   const unsubPtyExit = runtime.onPtyExit((ev) => emitToRenderer("equaxis:event:pty.exit", ev));
-  const unsubAgent = runtime.onAgentEvent((ev) => emitToRenderer("equaxis:event:agent.event", ev));
+  const unsubAgent = runtime.onAgentEvent((ev) => {
+    if (ev.type === "status") {
+      if (ev.isRunning) runningSessions.add(ev.sessionId);
+      else runningSessions.delete(ev.sessionId);
+      syncPowerSaveBlocker();
+    } else if (ev.type === "agent_end") {
+      runningSessions.delete(ev.sessionId);
+      syncPowerSaveBlocker();
+    }
+    emitToRenderer("equaxis:event:agent.event", ev);
+  });
   const unsubPreview = runtime.onPreviewEvent((ev) =>
     emitToRenderer("equaxis:event:preview.event", ev)
   );
@@ -250,13 +427,13 @@ async function bootstrapElectronApp(): Promise<void> {
       minWidth: 1024,
       minHeight: 680,
       show: false,
-      backgroundColor: WARM_CHARCOAL_BG,
+      backgroundColor: EQUAXIS_OBSIDIAN_BG,
       titleBarStyle: "hidden",
       ...(process.platform === "win32" || process.platform === "linux"
         ? {
             titleBarOverlay: {
-              color: WARM_TOPBAR_BG,
-              symbolColor: WARM_SYMBOL_COLOR,
+              color: EQUAXIS_TOPBAR_BG,
+              symbolColor: EQUAXIS_SYMBOL_COLOR,
               height: 38
             }
           }
@@ -280,6 +457,17 @@ async function bootstrapElectronApp(): Promise<void> {
 
     win.once("ready-to-show", () => {
       win.show();
+    });
+
+    win.on("focus", () => {
+      win.flashFrame(false);
+    });
+
+    win.on("close", (event) => {
+      if (!isQuitting && trayEnabled && tray) {
+        event.preventDefault();
+        win.hide();
+      }
     });
 
     win.on("closed", () => {
@@ -317,6 +505,21 @@ async function bootstrapElectronApp(): Promise<void> {
       unsubPtyExit();
       unsubAgent();
       unsubPreview();
+      try {
+        globalShortcut.unregisterAll();
+      } catch {
+        // ignore
+      }
+      if (powerBlockerId !== null) {
+        try {
+          if (powerSaveBlocker.isStarted(powerBlockerId)) {
+            powerSaveBlocker.stop(powerBlockerId);
+          }
+        } catch {
+          // ignore
+        }
+        powerBlockerId = null;
+      }
       if (tray) {
         tray.destroy();
         tray = null;
@@ -327,46 +530,12 @@ async function bootstrapElectronApp(): Promise<void> {
   };
 
   await app.whenReady();
+  electronReady = true;
 
   registerEquaxisProtocol(rendererDistDir);
   registerIpcHandlers(runtime, () => mainWindow);
 
-  try {
-    tray = new Tray(createTrayIcon());
-    tray.setToolTip("Equaxis Desktop");
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        {
-          label: "显示 Equaxis Desktop",
-          click: () => {
-            void showOrCreateWindow();
-          }
-        },
-        {
-          label: "隐藏窗口",
-          click: () => {
-            mainWindow?.hide();
-          }
-        },
-        { type: "separator" },
-        {
-          label: "退出",
-          click: () => {
-            app.quit();
-          }
-        }
-      ])
-    );
-    tray.on("click", () => {
-      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
-        mainWindow.hide();
-      } else {
-        void showOrCreateWindow();
-      }
-    });
-  } catch {
-    // 无图形托盘环境（如无头 Linux 测试）安全跳过
-  }
+  applySystemSettings(await runtime.settingsGet());
 
   await createMainWindow();
 
