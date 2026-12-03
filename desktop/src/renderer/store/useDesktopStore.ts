@@ -522,6 +522,7 @@ export interface DesktopState {
   setSessionGroupBy: (groupBy: SessionGroupBy) => void;
   pinSession: (sessionId: string, pinned?: boolean) => Promise<void>;
   archiveSession: (sessionId: string, archived?: boolean) => Promise<void>;
+  renameSession: (sessionId: string, customName: string) => Promise<void>;
   createSession: (opts?: { cwd?: string; isolatedWorktree?: boolean; branchName?: string }) => Promise<DesktopSessionInfo | null>;
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   cyclePermissionMode: () => Promise<void>;
@@ -639,7 +640,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   splitSessionId: null,
   sessionMeta: {},
   sessionFilter: "active",
-  sessionGroupBy: "recent",
+  sessionGroupBy: "project",
   messagesBySession: {},
   models: [],
   activeModel: null,
@@ -1558,6 +1559,28 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       const updated = await getDesktopClient().sessionMetaUpdate({
         sessionId,
         patch: { archived: nextArchived }
+      });
+      set({ sessionMeta: updated });
+    } catch {
+      // retain optimistic update
+    }
+  },
+
+  renameSession: async (sessionId, customName) => {
+    const trimmed = customName.trim();
+    set((state) => ({
+      sessionMeta: {
+        ...state.sessionMeta,
+        [sessionId]: {
+          ...state.sessionMeta[sessionId],
+          customName: trimmed || undefined
+        }
+      }
+    }));
+    try {
+      const updated = await getDesktopClient().sessionMetaUpdate({
+        sessionId,
+        patch: { customName: trimmed }
       });
       set({ sessionMeta: updated });
     } catch {
