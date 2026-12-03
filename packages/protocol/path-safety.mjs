@@ -1,0 +1,281 @@
+import fs from "node:fs";
+import path from "node:path";
+
+/**
+ * 跨包共享的路径牢笼与符号链接安全解析原语（仅依赖 node:fs / node:path）。
+ */
+
+const WINDOWS_BARE_DRIVE_RE = /^[A-Za-z]:(?![/\\])/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+const PORTABLE_ABSOLUTE_RE = /^([A-Za-z]:[\\/]|[\\/]{2})/;
+const UNC_PREFIX_RE = /^(?:\\\\|\/\/)/;
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const DEFAULT_MAX_SYMLINK_DEPTH = 40;
+
+function stripWinExtendedPrefix(p) {
+  const str = String(p ?? "");
+  if (str.startsWith("\\\\?\\UNC\\") || str.startsWith("\\\\?\\unc\\")) {
+    return `\\\\${str.slice(8)}`;
+  }
+  if (str.startsWith("\\\\?\\")) {
+    return str.slice(4);
+  }
+  return str;
+}
+
+function normalizeSlashes(p) {
+  return String(p ?? "").replaceAll("\\", "/");
+}
+
+function normalizeForPlatform(target) {
+  const resolved = path.resolve(stripWinExtendedPrefix(target));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * 校验目标路径是否在词法解析上严格等于或位于 rootDir 内部（防 prefix 碰撞与 Windows 大小写绕过）。
+ */
+export function isSameOrInside(rootDir, targetPath) {
+  if (typeof rootDir !== "string" || typeof targetPath !== "string") return false;
+  if (!rootDir.trim() || !targetPath.trim()) return false;
+  const rel = path.relative(normalizeForPlatform(rootDir), normalizeForPlatform(targetPath));
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
+      !path.isAbsolute(rel))
+  );
+}
+
+/**
+ * 校验原始路径字符串的语法安全性：
+ * 阻断 NUL 字节、Windows 无斜杠盘符、可选 UNC、NTFS ADS（:）、段尾点/空格以及 Windows 保留设备名。
+ */
+export function assertSafePathSegments(rawPath, options = {}) {
+  if (typeof rawPath !== "string") {
+    throw new Error("Path validation failed: path must be a string");
+  }
+  if (rawPath.includes("\0")) {
+    throw new Error("Path validation failed: NUL byte rejected");
+  }
+
+  const allowEmpty = options.allowEmpty === true;
+  const allowAbsolute = options.allowAbsolute !== false;
+  const allowDrivePrefix = options.allowDrivePrefix ?? allowAbsolute;
+  const rejectUnc = options.rejectUnc ?? !allowAbsolute;
+  const rejectTraversal = options.rejectTraversal === true;
+
+  if (!allowEmpty && !rawPath.trim()) {
+    throw new Error("Path validation failed: empty target");
+  }
+  if (WINDOWS_BARE_DRIVE_RE.test(rawPath)) {
+    throw new Error(`Path validation failed: drive-relative path rejected (${rawPath})`);
+  }
+  if (rejectUnc && UNC_PREFIX_RE.test(rawPath)) {
+    throw new Error(`Path validation failed: UNC path rejected (${rawPath})`);
+  }
+  if (!allowDrivePrefix && WINDOWS_DRIVE_PREFIX_RE.test(rawPath)) {
+    throw new Error(`Path validation failed: drive path rejected (${rawPath})`);
+  }
+  if (!allowAbsolute && (rawPath.startsWith("/") || rawPath.startsWith("\\"))) {
+    throw new Error(`Path escapes sandbox root (absolute path rejected): ${rawPath}`);
+  }
+
+  let body = rawPath;
+  if (UNC_PREFIX_RE.test(body)) {
+    body = body.slice(2);
+  } else if (WINDOWS_DRIVE_PREFIX_RE.test(body)) {
+    body = body.slice(2);
+  }
+
+  const cleanSegments = [];
+  for (const seg of normalizeSlashes(body).split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (rejectTraversal) {
+        throw new Error(`Path traversal is forbidden: ${rawPath}`);
+      }
+      continue;
+    }
+    if (seg.includes(":")) {
+      throw new Error(`Path validation failed: alternate data stream rejected (${seg})`);
+    }
+    if (/[. ]$/.test(seg)) {
+      throw new Error(`Path validation failed: trailing dot or space rejected (${seg})`);
+    }
+    if (WINDOWS_RESERVED_DEVICE_RE.test(seg)) {
+      throw new Error(`Path validation failed: Windows reserved device name rejected (${seg})`);
+    }
+    cleanSegments.push(seg);
+  }
+  return cleanSegments;
+}
+
+function lstatOrMissing(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    // 非 ENOENT 系统调用失败必须 fail-closed 直接上抛
+    throw err;
+  }
+}
+
+function resolveRootRealState(resolvedRoot) {
+  const directStat = lstatOrMissing(resolvedRoot);
+  if (directStat) {
+    return {
+      realRoot: stripWinExtendedPrefix(fs.realpathSync.native(resolvedRoot)),
+      rootExists: true
+    };
+  }
+
+  // root 尚未在磁盘创建时，从文件系统根逐段向下 lstatSync（绝不用会跳过悬空链接的 existsSync 上溯）
+  const parsed = path.parse(resolvedRoot);
+  const rootPrefix = parsed.root || path.sep;
+  const rootSegs = resolvedRoot.slice(rootPrefix.length).split(path.sep).filter(Boolean);
+  let cursor = rootPrefix;
+  for (let idx = 0; idx < rootSegs.length; idx += 1) {
+    const next = path.join(cursor, rootSegs[idx]);
+    const st = lstatOrMissing(next);
+    if (!st) {
+      const canonicalCursor = stripWinExtendedPrefix(fs.realpathSync.native(cursor));
+      return {
+        realRoot: path.join(canonicalCursor, ...rootSegs.slice(idx)),
+        rootExists: false
+      };
+    }
+    if (st.isSymbolicLink()) {
+      cursor = stripWinExtendedPrefix(fs.realpathSync.native(next));
+    } else {
+      cursor = next;
+    }
+  }
+  return {
+    realRoot: stripWinExtendedPrefix(fs.realpathSync.native(cursor)),
+    rootExists: false
+  };
+}
+
+function resolveInsideRealRoot(candidateAbs, realRoot, rawForError, state) {
+  if (!isSameOrInside(realRoot, candidateAbs)) {
+    throw new Error(`Symlink escapes sandbox root: ${rawForError}`);
+  }
+  const rel = path.relative(realRoot, candidateAbs);
+  if (!rel) return realRoot;
+
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cursor = realRoot;
+
+  for (let idx = 0; idx < segments.length; idx += 1) {
+    const nextPath = path.join(cursor, segments[idx]);
+    const st = lstatOrMissing(nextPath);
+    if (!st) {
+      // 该段尚不存在（且已通过 lstatSync 确认非悬空符号链接），余下新路径严格拼接并校验归属
+      const remaining = path.join(cursor, ...segments.slice(idx));
+      if (!isSameOrInside(realRoot, remaining)) {
+        throw new Error(`Symlink escapes sandbox root: ${rawForError}`);
+      }
+      return remaining;
+    }
+
+    if (st.isSymbolicLink()) {
+      state.depth += 1;
+      if (state.depth > state.maxDepth) {
+        throw new Error(`Symlink resolution exceeded maximum depth: ${rawForError}`);
+      }
+      // 即使目标不存在（悬空符号链接 / junction），readlinkSync 仍会返回真实目标并递归验边界
+      const rawTarget = stripWinExtendedPrefix(fs.readlinkSync(nextPath));
+      const linkedAbs = path.resolve(path.dirname(nextPath), rawTarget);
+      if (!isSameOrInside(realRoot, linkedAbs)) {
+        throw new Error(`Symlink escapes sandbox root: ${rawForError}`);
+      }
+      cursor = resolveInsideRealRoot(linkedAbs, realRoot, rawForError, state);
+    } else {
+      cursor = nextPath;
+    }
+  }
+
+  return cursor;
+}
+
+/**
+ * 自 rootAbs 起逐段向下执行 fs.lstatSync 与递归 fs.readlinkSync 解析真实路径（fail-closed）。
+ * 即使目标或中间段为悬空符号链接，只要指向 rootAbs 之外即立即拦截抛错。
+ */
+export function resolveSafeRealPath(targetAbs, rootAbs, options = {}) {
+  if (typeof targetAbs !== "string" || !targetAbs.trim() || typeof rootAbs !== "string" || !rootAbs.trim()) {
+    throw new Error("Path validation failed: empty target or root");
+  }
+  if (targetAbs.includes("\0") || rootAbs.includes("\0")) {
+    throw new Error("Path validation failed: NUL byte rejected");
+  }
+
+  const maxDepth =
+    Number.isInteger(options.maxSymlinkDepth) && options.maxSymlinkDepth > 0
+      ? options.maxSymlinkDepth
+      : DEFAULT_MAX_SYMLINK_DEPTH;
+
+  const resolvedRoot = path.resolve(stripWinExtendedPrefix(rootAbs));
+  const resolvedTarget = path.resolve(resolvedRoot, stripWinExtendedPrefix(targetAbs));
+  const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
+
+  let candidateInsideRealRoot;
+  if (isSameOrInside(resolvedRoot, resolvedTarget)) {
+    const rel = path.relative(resolvedRoot, resolvedTarget);
+    candidateInsideRealRoot = rel ? path.join(realRoot, rel) : realRoot;
+  } else if (isSameOrInside(realRoot, resolvedTarget)) {
+    candidateInsideRealRoot = resolvedTarget;
+  } else {
+    throw new Error(`Path escapes sandbox root: ${targetAbs}`);
+  }
+
+  if (!rootExists) {
+    return candidateInsideRealRoot;
+  }
+
+  return resolveInsideRealRoot(candidateInsideRealRoot, realRoot, targetAbs, {
+    depth: 0,
+    maxDepth
+  });
+}
+
+/**
+ * 综合语法段校验、词法边界检查与逐段符号链接真实路径校验，确保目标绝对无法越出 rootDir。
+ */
+export function assertPathInsideBase(targetPath, rootDir, options = {}) {
+  if (typeof rootDir !== "string" || !rootDir.trim()) {
+    throw new Error("Path validation failed: empty target or root");
+  }
+  if (rootDir.includes("\0")) {
+    throw new Error("Path validation failed: NUL byte rejected");
+  }
+
+  assertSafePathSegments(targetPath, options);
+
+  const resolvedRoot = path.resolve(stripWinExtendedPrefix(rootDir));
+  const isPortableAbs = PORTABLE_ABSOLUTE_RE.test(targetPath);
+  if (isPortableAbs && process.platform !== "win32" && !targetPath.startsWith("/")) {
+    throw new Error(`Path escapes sandbox root: ${targetPath}`);
+  }
+
+  const resolvedTarget = isPortableAbs
+    ? path.resolve(stripWinExtendedPrefix(targetPath))
+    : path.resolve(resolvedRoot, stripWinExtendedPrefix(targetPath));
+
+  if (!isSameOrInside(resolvedRoot, resolvedTarget)) {
+    throw new Error(`Path escapes sandbox root: ${targetPath}`);
+  }
+
+  const realPath = resolveSafeRealPath(resolvedTarget, resolvedRoot, options);
+  const rel = normalizeSlashes(path.relative(resolvedRoot, resolvedTarget));
+
+  return {
+    root: resolvedRoot,
+    absPath: resolvedTarget,
+    realPath,
+    relPath: rel || (options.rootRelPath ?? ".")
+  };
+}

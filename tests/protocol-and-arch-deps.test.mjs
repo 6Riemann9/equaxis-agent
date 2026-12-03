@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import {
+  ESCALATION_KINDS,
+  ISOLATED_SANDBOX_BACKENDS,
+  ISOLATION_TIERS,
+  NETWORK_POLICIES,
+  PERMISSION_MODES,
+  RISK,
+  SANDBOX_SPEC_VERSION,
+  assertMemoryPort,
+  assertPathInsideBase,
+  assertSafePathSegments,
+  assertTelemetrySink,
+  containsSecretInValue,
+  containsSecretText,
+  createEmptyMemoryStats,
+  createEscalationRequest,
+  createEventEnvelope,
+  createHealthCheckResult,
+  createSandboxSpec,
+  evaluateDesktopPermissionMode,
+  getPermissionModeMeta,
+  isSameOrInside,
+  isValidPermissionMode,
+  isolationTierRank,
+  projectReliabilityConfigForMode,
+  redactSecretText,
+  resolveSafeRealPath,
+  validateSandboxSpec
+} from "#protocol";
+import { DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST, checkArchitectureDeps } from "../scripts/check-arch-deps.mjs";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+
+test("protocol: SandboxSpec, EscalationRequest, MemoryPort, Telemetry and Permission contracts", () => {
+  assert.equal(SANDBOX_SPEC_VERSION, 1);
+  assert.deepEqual(ISOLATION_TIERS, ["host", "worktree", "os-sandbox", "container", "ssh"]);
+  assert.deepEqual(NETWORK_POLICIES, ["none", "loopback", "allowlist", "full"]);
+  assert.deepEqual(ESCALATION_KINDS, ["filesystem", "network", "process", "capability"]);
+
+  assert.ok(isolationTierRank("ssh") > isolationTierRank("container"));
+  assert.ok(isolationTierRank("container") > isolationTierRank("os-sandbox"));
+  assert.ok(isolationTierRank("os-sandbox") > isolationTierRank("worktree"));
+  assert.ok(isolationTierRank("worktree") > isolationTierRank("host"));
+  assert.equal(isolationTierRank("unknown"), -1);
+
+  const spec = createSandboxSpec({
+    cwd: "/workspace/app",
+    projectRoot: "/workspace",
+    tier: "os-sandbox",
+    writablePaths: ["/workspace/app", "/workspace/app"],
+    readOnlyPaths: ["/workspace"],
+    protectedPaths: [".env", ".git/"],
+    network: "allowlist",
+    allowedHosts: ["registry.npmjs.org"],
+    timeoutMs: 15000
+  });
+  assert.equal(spec.version, 1);
+  assert.deepEqual(spec.writablePaths, ["/workspace/app"]);
+  assert.deepEqual(spec.protectedPaths, [".env", ".git/"]);
+  assert.equal(validateSandboxSpec(spec).ok, true);
+
+  assert.throws(() => createSandboxSpec({ cwd: "" }), /cwd is required/);
+  assert.throws(() => createSandboxSpec({ cwd: "/w", tier: "bogus" }), /Invalid SandboxSpec\.tier/);
+  assert.throws(() => createSandboxSpec({ cwd: "/w", network: "bogus" }), /Invalid SandboxSpec\.network/);
+  assert.throws(() => createSandboxSpec({ cwd: "/w", tier: "ssh" }), /ssh\.host is required/);
+  assert.throws(
+    () => createSandboxSpec({ cwd: "/w", tier: "ssh", ssh: { host: "-oProxyCommand=id" } }),
+    /Unsafe SandboxSpec\.ssh\.host/
+  );
+
+  const badCheck = validateSandboxSpec({ cwd: "", tier: "bad", network: "bad", timeoutMs: -5 });
+  assert.equal(badCheck.ok, false);
+  assert.ok(badCheck.errors.length >= 4);
+
+  const esc = createEscalationRequest({
+    kind: "filesystem",
+    reason: "Read-only FS",
+    blockedTarget: "/etc/hosts",
+    currentTier: "os-sandbox",
+    requestedTier: "host",
+    escalatable: false,
+    suggestedSpec: null
+  });
+  assert.match(esc.id, /^esc-/);
+  assert.equal(esc.kind, "filesystem");
+  assert.equal(esc.escalatable, false);
+  assert.equal(esc.suggestedSpec, null);
+  assert.throws(() => createEscalationRequest({ kind: "unknown" }), /Invalid EscalationRequest\.kind/);
+
+  const emptyStats = createEmptyMemoryStats();
+  assert.equal(emptyStats.ok, true);
+  assert.equal(emptyStats.backend, "unconfigured");
+  assert.equal(emptyStats.totalMemories, 0);
+  assert.throws(() => assertMemoryPort({ status() {} }), /missing required method/i);
+
+  const env = createEventEnvelope({ source: "test", event: "ping", level: "warn", data: { a: 1 } });
+  assert.equal(env.level, "warn");
+  assert.equal(env.source, "test");
+  assert.throws(() => createEventEnvelope({}), /EventEnvelope\.event is required/);
+  assert.throws(() => assertTelemetrySink({ emit() {} }), /missing required method/i);
+
+  const hc = createHealthCheckResult({ name: "Disk Space", ok: true, detail: "10GB free" });
+  assert.equal(hc.id, "disk-space");
+  assert.equal(hc.status, true);
+  assert.equal(hc.ok, true);
+
+  assert.equal(PERMISSION_MODES.length, 6);
+  assert.equal(isValidPermissionMode("plan"), true);
+  assert.equal(isValidPermissionMode("bypass"), true);
+  assert.equal(isValidPermissionMode("nonexistent"), false);
+  assert.equal(getPermissionModeMeta("bypass").requiresSandbox, true);
+});
+
+test("arch-deps gate passes on real repo and catches forbidden parallel/relative imports and cycles", (t) => {
+  const realReport = checkArchitectureDeps({ repoRoot });
+  assert.equal(realReport.ok, true, JSON.stringify(realReport));
+  assert.deepEqual(realReport.packages, ["memory", "observability", "protocol", "sandbox"]);
+  assert.equal(realReport.violations.length, 0);
+  assert.equal(realReport.cycles.length, 0);
+
+  // 临时仓注入跨包违规（protocol -> sandbox，sandbox -> memory，相对逃逸 src）
+  const badRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-arch-bad-"));
+  t.after(() => fs.rmSync(badRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(badRoot, "packages", "protocol"), { recursive: true });
+  fs.mkdirSync(path.join(badRoot, "packages", "sandbox"), { recursive: true });
+  fs.mkdirSync(path.join(badRoot, "packages", "memory"), { recursive: true });
+
+  fs.writeFileSync(path.join(badRoot, "packages", "protocol", "index.mjs"), 'import "#sandbox";\n');
+  fs.writeFileSync(path.join(badRoot, "packages", "sandbox", "index.mjs"), 'import "#memory";\nimport "../../src/policy.mjs";\n');
+  fs.writeFileSync(path.join(badRoot, "packages", "memory", "index.mjs"), 'import "#sandbox";\n');
+
+  const badReport = checkArchitectureDeps({ repoRoot: badRoot });
+  assert.equal(badReport.ok, false);
+  assert.ok(badReport.violations.some((v) => v.file === "packages/protocol/index.mjs" && /zero-dependency/i.test(v.reason)));
+  assert.ok(badReport.violations.some((v) => v.file === "packages/sandbox/index.mjs" && /only import #protocol/i.test(v.reason)));
+  assert.ok(badReport.violations.some((v) => v.file === "packages/sandbox/index.mjs" && /relative-import/i.test(v.reason)));
+});
+
+test("protocol shared secrets, path-safety, permission evaluation, and fallback normalization", (t) => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+  const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBALeB\n-----END RSA PRIVATE KEY-----";
+  assert.equal(containsSecretText(jwt), true);
+  assert.equal(containsSecretText(pem), true);
+  assert.equal(containsSecretInValue({ old_str: pem, new_str: "clean" }, { ignoreKeys: ["old_str", "oldText"] }), false);
+  assert.equal(containsSecretInValue({ old_str: "ok", new_str: jwt }, { ignoreKeys: ["old_str", "oldText"] }), true);
+  assert.equal(containsSecretText(redactSecretText(jwt)), false);
+
+  assert.equal(isSameOrInside("/tmp/a", "/tmp/a/b"), true);
+  assert.equal(isSameOrInside("/tmp/a", "/tmp/ab"), false);
+  assert.throws(() => assertSafePathSegments("sub/CON.txt"), /reserved device name/);
+  assert.throws(() => assertSafePathSegments("sub/file.txt:ads"), /alternate data stream/);
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-proto-path-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const ws = path.join(base, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const dangling = path.join(ws, "dangling-link");
+  fs.symlinkSync(path.join(base, "outside-missing"), dangling, "junction");
+  assert.throws(() => resolveSafeRealPath(path.join(ws, "dangling-link", "pwn.txt"), ws), /Symlink escapes sandbox root/);
+  assert.throws(() => assertPathInsideBase("dangling-link/pwn.txt", ws), /Symlink escapes sandbox root/);
+
+  assert.equal(ISOLATED_SANDBOX_BACKENDS.includes("windows-restricted-token"), true);
+  assert.equal(ISOLATED_SANDBOX_BACKENDS.includes("ssh"), false);
+  assert.equal(projectReliabilityConfigForMode({}, "plan", false).readOnly, true);
+  assert.equal(
+    evaluateDesktopPermissionMode({
+      mode: "plan",
+      toolName: "write",
+      classification: { risk: RISK.MEDIUM, reason: "write", approval: false }
+    }).decision,
+    "deny"
+  );
+  assert.equal(
+    evaluateDesktopPermissionMode({
+      mode: "acceptEdits",
+      toolName: "write",
+      classification: { risk: RISK.MEDIUM, reason: "write", approval: false },
+      isOutsideWorkspace: true
+    }).decision,
+    "ask"
+  );
+
+  const compatSpec = createSandboxSpec({ cwd: ws, tier: "os-sandbox", windowsSandbox: { mode: "fallback" } });
+  assert.equal(compatSpec.windowsSandbox.mode, "restricted-token");
+});
+
+test("arch-deps gate catches undeclared subpaths, peripheral relative bypasses, and disallowed desktop importRepoModule", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-arch-ext-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "packages", "protocol"), { recursive: true });
+  fs.mkdirSync(path.join(root, "packages", "memory"), { recursive: true });
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".pi", "extensions"), { recursive: true });
+  fs.mkdirSync(path.join(root, "desktop", "src", "main"), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(root, "package.json"),
+    JSON.stringify({
+      imports: {
+        "#protocol": "./packages/protocol/index.mjs",
+        "#protocol/*": "./packages/protocol/*.mjs"
+      }
+    })
+  );
+  fs.writeFileSync(path.join(root, "packages", "protocol", "index.mjs"), "export const OK = true;\n");
+  fs.writeFileSync(path.join(root, "packages", "memory", "store.mjs"), "export const S = 1;\n");
+  fs.writeFileSync(path.join(root, "src", "leak.mjs"), 'import "../packages/memory/store.mjs";\nimport "#undeclared/pkg";\n');
+  fs.writeFileSync(path.join(root, ".pi", "extensions", "ext-leak.ts"), 'import { S } from "../../packages/memory/store.mjs";\nexport default () => S;\n');
+  fs.writeFileSync(
+    path.join(root, "desktop", "src", "main", "bad-bridge.ts"),
+    'import { importRepoModule } from "./paths.js";\nexport async function bad() {\n  return await importRepoModule("packages/memory/store.mjs");\n}\n'
+  );
+
+  const report = checkArchitectureDeps({ repoRoot: root });
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.packages, ["memory", "protocol"]);
+  assert.ok(report.violations.some((v) => v.file === "src/leak.mjs" && /forbidden outside packages/i.test(v.reason)));
+  assert.ok(report.violations.some((v) => v.file === "src/leak.mjs" && /Undeclared package subpath/i.test(v.reason)));
+  assert.ok(report.violations.some((v) => v.file === ".pi/extensions/ext-leak.ts" && /forbidden outside packages/i.test(v.reason)));
+  assert.ok(report.violations.some((v) => v.file === "desktop/src/main/bad-bridge.ts" && /allowlist/i.test(v.reason)));
+
+  assert.equal(DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST.has("src/companion-store.mjs"), true);
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  fs.writeFileSync(path.join(root, "desktop", "src", "main", "bad-bridge.ts"), 'import { importRepoModule } from "./paths.js";\nexport async function ok() {\n  return await importRepoModule("src/companion-store.mjs");\n}\n');
+  const allowReport = checkArchitectureDeps({ repoRoot: root });
+  assert.equal(
+    allowReport.violations.some((v) => v.file === "desktop/src/main/bad-bridge.ts" && /allowlist/i.test(v.reason)),
+    false
+  );
+});
