@@ -46,9 +46,24 @@ export function checkpointIdFor(callId) {
   return safe ? `chk_${safe}_${hash}` : `chk_${Date.now().toString(36)}_${hash}`;
 }
 
+// 进程内单调递增序号，用于在同毫秒创建时间平手时稳定区分快照先后
+let nextCheckpointSeq = 0;
+
 function defaultCheckpointBase(projectRoot, traceDir = ".pi/runtime") {
   const { absPath } = assertPathInside(path.join(traceDir, "checkpoints"), projectRoot);
   return absPath;
+}
+
+/**
+ * 快照倒序比较器：按创建时间 -> 进程内单调序号 -> 快照 ID 确定性排列（最新在前）。
+ */
+function compareCheckpointsNewestFirst(a, b) {
+  const timeCmp = String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? ""));
+  if (timeCmp !== 0) return timeCmp;
+  const seqA = Number.isFinite(a.createdSeq) ? a.createdSeq : -1;
+  const seqB = Number.isFinite(b.createdSeq) ? b.createdSeq : -1;
+  if (seqB !== seqA) return seqB - seqA;
+  return String(b.id ?? "").localeCompare(String(a.id ?? ""));
 }
 
 /**
@@ -89,6 +104,7 @@ export function createCheckpoint({
   const meta = {
     id: chkId,
     createdAt: new Date().toISOString(),
+    createdSeq: ++nextCheckpointSeq,
     reason: String(reason ?? ""),
     summary: String(summary ?? ""),
     files: entries
@@ -113,7 +129,7 @@ export function listCheckpoints({ projectRoot, traceDir = ".pi/runtime", limit =
       // skip corrupt metadata
     }
   }
-  items.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+  items.sort(compareCheckpointsNewestFirst);
   return items.slice(0, Math.max(1, limit));
 }
 

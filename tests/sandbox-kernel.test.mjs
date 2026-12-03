@@ -23,6 +23,7 @@ import {
   buildWindowsRestrictedInvocation,
   classifySandboxDenial,
   compileSandboxSpecFromPolicy,
+  createCheckpoint,
   createContainerSession,
   createNetworkFilterProxy,
   createSandboxAccelerator,
@@ -33,10 +34,12 @@ import {
   inspectWorktreeDirty,
   isLoopbackIp,
   isPrivateOrReservedIp,
+  listCheckpoints,
   matchAllowedHost,
   prepareWorktreeSandbox,
   probeSandboxEnvironments,
   probeSshBackend,
+  pruneCheckpoints,
   removeWorktree,
   resolveNativeAccelerator,
   resolveNetworkIsolationMetadata,
@@ -674,6 +677,51 @@ test("workspace-guard rejects path/ADS/symlink escapes and supports CheckpointSt
   fs.writeFileSync(fileA, "external edit\n", "utf8");
   const stale = guard.validateBeforeEdit("edit", { path: "app.txt" }, { cwd: root });
   assert.equal(stale?.code, "STALE_EDIT");
+});
+
+test("listCheckpoints and pruneCheckpoints preserve deterministic newest-first order within same millisecond", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ckpt-seq-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fileA = path.join(root, "file.txt");
+  fs.writeFileSync(fileA, "v1\n", "utf8");
+
+  // 故意选用非字典序 ID（先 cp-z 后 cp-a），并覆写为相同 createdAt 验证由 createdSeq 决定先后
+  const first = createCheckpoint({ projectRoot: root, id: "cp-z", files: [fileA], reason: "older" });
+  const second = createCheckpoint({ projectRoot: root, id: "cp-a", files: [fileA], reason: "newer" });
+  assert.ok(second.createdSeq > first.createdSeq);
+
+  const sharedCreatedAt = "2026-12-03T12:00:00.000Z";
+  for (const [id, seq] of [["cp-z", first.createdSeq], ["cp-a", second.createdSeq]]) {
+    const metaPath = path.join(root, ".pi", "runtime", "checkpoints", id, "meta.json");
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    meta.createdAt = sharedCreatedAt;
+    meta.createdSeq = seq;
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
+  }
+
+  const ordered = listCheckpoints({ projectRoot: root, limit: 10 });
+  assert.deepEqual(ordered.map((item) => item.id), ["cp-a", "cp-z"]);
+
+  // 同毫秒场景下 pruneCheckpoints 必须保留最新的 cp-a、裁剪更旧的 cp-z
+  const pruned = pruneCheckpoints({ projectRoot: root, keep: 1 });
+  assert.equal(pruned.removed, 1);
+  assert.deepEqual(listCheckpoints({ projectRoot: root, limit: 10 }).map((item) => item.id), ["cp-a"]);
+
+  // 兼容无 createdSeq 的历史格式 meta.json：同毫秒平手时按 id 降序兜底
+  const legacyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ckpt-legacy-"));
+  t.after(() => fs.rmSync(legacyRoot, { recursive: true, force: true }));
+  for (const id of ["cp-1", "cp-2"]) {
+    const chkDir = path.join(legacyRoot, ".pi", "runtime", "checkpoints", id);
+    fs.mkdirSync(chkDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(chkDir, "meta.json"),
+      JSON.stringify({ id, createdAt: sharedCreatedAt, files: [] }, null, 2) + "\n",
+      "utf8"
+    );
+  }
+  const legacyOrdered = listCheckpoints({ projectRoot: legacyRoot, limit: 10 });
+  assert.deepEqual(legacyOrdered.map((item) => item.id), ["cp-2", "cp-1"]);
 });
 
 test("native-accelerator falls back cleanly to pure Node when Rust binary is absent", async () => {
