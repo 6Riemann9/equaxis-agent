@@ -419,14 +419,9 @@ export const CustomizeView: React.FC = () => {
                   <SlidersHorizontal className="h-4.5 w-4.5" />
                 </span>
                 <h1 className="font-display-equaxis text-[25px] font-semibold tracking-tight text-[var(--text-primary)]">
-                  {isZh ? "Customize · 扩展、治理与知识图谱" : "Customize"}
+                  {isZh ? "扩展与配置" : "Customize"}
                 </h1>
               </div>
-              <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
-                {isZh
-                  ? "管理 MCP 连接器权限、斜杠技能、23 项 Equaxis Harness 体检与长期记忆知识图谱。"
-                  : "Manage MCP connectors, slash skills, 23-point Equaxis Harness diagnostics, and long-term Knowledge Graph."}
-              </p>
             </div>
 
             <div className="flex items-center gap-2">
@@ -481,15 +476,10 @@ export const CustomizeView: React.FC = () => {
                   <Shield className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <div className="text-[12.5px]">
                     <span className="font-medium text-[var(--text-primary)]">
-                      {isZh ? "当前全局权限模式：" : "Active permission mode: "}
+                      {isZh ? "当前权限模式：" : "Permission mode: "}
                     </span>
                     <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11.5px] font-semibold text-[var(--accent-primary)]">
                       {permissionMode}
-                    </span>
-                    <span className="ml-2 text-[var(--text-muted)]">
-                      {isZh
-                        ? "下方连接器策略已实时持久化至服务端（~/.equaxis/desktop-connector-policies.json）并下发到 Pi 运行时（变更后将在下次发信时自动热重启会话生效）；全局权限模式（如 Plan 拦截写入）仍作为最高确定性守卫。"
-                        : "Connector policies persist server-side (~/.equaxis/desktop-connector-policies.json) and propagate to Pi runtime (auto-restarting session on next prompt); global permission mode remains the deterministic top guardrail."}
                     </span>
                   </div>
                 </div>
@@ -503,7 +493,7 @@ export const CustomizeView: React.FC = () => {
               </div>
 
               {policyError && (
-                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2 text-[12px] text-rose-300">
+                <div className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-2 text-[12px] text-[var(--status-danger)]">
                   {policyError}
                 </div>
               )}
@@ -515,11 +505,11 @@ export const CustomizeView: React.FC = () => {
                     defaultDecisionForConnector(conn.id, permissionMode);
                   const statusColor =
                     conn.status === "connected"
-                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                      ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)] border-[var(--status-ok)]/30"
                       : conn.status === "configured"
                         ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)]/30"
                         : conn.status === "degraded"
-                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          ? "bg-[var(--status-warn-soft)] text-[var(--status-warn)] border-[var(--status-warn)]/30"
                           : "bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border-subtle)]";
 
                   return (
@@ -563,28 +553,28 @@ export const CustomizeView: React.FC = () => {
                       {/* Allow / Ask / Block 服务端持久化治理分段按钮 */}
                       <div className="mt-4 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
                         <span className="text-[11.5px] text-[var(--text-muted)]">
-                          {isZh ? "调用治理策略（已持久化）" : "Policy Override"}
+                          {isZh ? "策略" : "Policy"}
                         </span>
                         <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
                           {(
                             [
                               {
                                 val: "allow",
-                                labelZh: "Allow 放行",
+                                labelZh: "放行",
                                 labelEn: "Allow",
-                                activeCls: "bg-emerald-500/20 text-emerald-300"
+                                activeCls: "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                               },
                               {
                                 val: "ask",
-                                labelZh: "Ask 审批",
+                                labelZh: "询问",
                                 labelEn: "Ask",
                                 activeCls: "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                               },
                               {
                                 val: "block",
-                                labelZh: "Block 拦截",
+                                labelZh: "拦截",
                                 labelEn: "Block",
-                                activeCls: "bg-rose-500/20 text-rose-300"
+                                activeCls: "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
                               }
                             ] as const
                           ).map((opt) => (
@@ -686,7 +676,7 @@ export const CustomizeView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleTryCommand(cmd, false)}
-                          className="inline-flex items-center justify-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+                          className="inline-flex items-center justify-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
                         >
                           <ArrowRight className="h-3 w-3" />
                           <span>{isZh ? "一键试用" : "Try"}</span>
@@ -739,7 +729,7 @@ export const CustomizeView: React.FC = () => {
                     >
                       {copiedPolicy ? (
                         <>
-                          <Check className="h-3 w-3 text-emerald-400" />
+                          <Check className="h-3 w-3 text-[var(--status-ok)]" />
                           <span>{isZh ? "已复制" : "Copied"}</span>
                         </>
                       ) : (
@@ -778,7 +768,7 @@ export const CustomizeView: React.FC = () => {
                   <div className="text-[11.5px] text-[var(--text-muted)]">
                     {isZh ? "Eval 闭环统计" : "Eval Statistics"}
                   </div>
-                  <div className="tabular-nums mt-1.5 font-mono text-[15px] font-semibold text-emerald-400">
+                  <div className="tabular-nums mt-1.5 font-mono text-[15px] font-semibold text-[var(--status-ok)]">
                     {typeof harnessSnapshot?.eval?.successRate === "number"
                       ? `${Math.round(harnessSnapshot.eval.successRate * 100)}%`
                       : "N/A"}
@@ -805,8 +795,8 @@ export const CustomizeView: React.FC = () => {
                     <span
                       className={`rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-semibold ${
                         harnessSnapshot?.doctor?.ok
-                          ? "bg-emerald-500/15 text-emerald-400"
-                          : "bg-amber-500/15 text-amber-300"
+                          ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                          : "bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
                       }`}
                     >
                       {harnessSnapshot?.doctor?.ok ? "READY" : "ATTENTION"}
@@ -830,7 +820,7 @@ export const CustomizeView: React.FC = () => {
                       onClick={() => setDoctorFilter("fail")}
                       className={`rounded-lg px-2.5 py-1 text-[11.5px] ${
                         doctorFilter === "fail"
-                          ? "bg-rose-500/15 text-rose-300"
+                          ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       }`}
                     >
@@ -863,9 +853,9 @@ export const CustomizeView: React.FC = () => {
                             #{String(idx + 1).padStart(2, "0")}
                           </span>
                           {chk.ok ? (
-                            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                            <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-ok)]" />
                           ) : (
-                            <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                            <XCircle className="h-4 w-4 shrink-0 text-[var(--status-danger)]" />
                           )}
                           <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                             {chk.label}
@@ -928,7 +918,7 @@ export const CustomizeView: React.FC = () => {
                   <button
                     type="submit"
                     disabled={searchingMem || !memQuery.trim()}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                   >
                     <span>{searchingMem ? (isZh ? "检索中..." : "Searching...") : isZh ? "检索" : "Search"}</span>
                   </button>
@@ -968,9 +958,7 @@ export const CustomizeView: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <BrainCircuit className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                       <h3 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                        {isZh
-                          ? "交互式知识图谱（点击节点钻取关系）"
-                          : "Interactive Knowledge Graph"}
+                        {isZh ? "知识图谱" : "Knowledge Graph"}
                       </h3>
                     </div>
                     <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
@@ -1093,7 +1081,7 @@ export const CustomizeView: React.FC = () => {
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 lg:col-span-5">
                   <div className="mb-3 flex items-center justify-between">
                     <h3 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                      {isZh ? "实体上下游三元组钻取" : "Entity Triple Drilldown"}
+                      {isZh ? "实体详情" : "Entity Details"}
                     </h3>
                     {selectedEntity && (
                       <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
@@ -1126,24 +1114,24 @@ export const CustomizeView: React.FC = () => {
                   {!selectedEntity ? (
                     <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-12 text-center text-[12.5px] text-[var(--text-muted)]">
                       {isZh
-                        ? "点击左侧暖炭知识图谱中的任意节点，即时调用 memoryEntity 钻取上下游三元组与邻接实体。"
-                        : "Click any node in the knowledge graph to call memoryEntity and inspect incoming/outgoing triples."}
+                        ? "点击左侧节点查看关联"
+                        : "Select a node to inspect relations"}
                     </div>
                   ) : loadingEntity ? (
                     <div className="py-10 text-center text-[12.5px] text-[var(--text-muted)]">
-                      {isZh ? "正在钻取实体三元组..." : "Loading entity triples..."}
+                      {isZh ? "加载中..." : "Loading..."}
                     </div>
                   ) : entityDetail && entityDetail.ok ? (
                     <div className="space-y-4">
                       <div>
                         <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                           {isZh
-                            ? `出边关系 Outgoing (${entityDetail.outgoing.length})`
+                            ? `出边 (${entityDetail.outgoing.length})`
                             : `Outgoing (${entityDetail.outgoing.length})`}
                         </div>
                         {entityDetail.outgoing.length === 0 ? (
                           <div className="text-[11.5px] text-[var(--text-muted)]">
-                            {isZh ? "无出边三元组" : "None"}
+                            {isZh ? "无" : "None"}
                           </div>
                         ) : (
                           <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[11.5px]">
@@ -1172,12 +1160,12 @@ export const CustomizeView: React.FC = () => {
                       <div>
                         <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                           {isZh
-                            ? `入边关系 Incoming (${entityDetail.incoming.length})`
+                            ? `入边 (${entityDetail.incoming.length})`
                             : `Incoming (${entityDetail.incoming.length})`}
                         </div>
                         {entityDetail.incoming.length === 0 ? (
                           <div className="text-[11.5px] text-[var(--text-muted)]">
-                            {isZh ? "无入边三元组" : "None"}
+                            {isZh ? "无" : "None"}
                           </div>
                         ) : (
                           <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[11.5px]">
@@ -1206,7 +1194,7 @@ export const CustomizeView: React.FC = () => {
                       {entityDetail.neighbors.length > 0 && (
                         <div>
                           <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                            {isZh ? "邻接实体 Neighbors" : "Neighbors"}
+                            {isZh ? "关联节点" : "Neighbors"}
                           </div>
                           <div className="flex flex-wrap gap-1.5">
                             {entityDetail.neighbors.map((nb) => (

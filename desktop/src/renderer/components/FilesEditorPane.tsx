@@ -1,13 +1,16 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   AtSign,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
   FileCode2,
   Folder,
   FolderOpen,
+  ListTree,
+  MoreHorizontal,
   RefreshCw,
   Save,
   Search
@@ -16,6 +19,8 @@ import type { FileTreeNode } from "@shared/protocol";
 import { translate } from "../lib/i18n";
 import { inferLanguageFromPath } from "../lib/shiki";
 import { useDesktopStore } from "../store/useDesktopStore";
+
+type FileTreePosition = "auto" | "left" | "right";
 
 function filterTreeNodes(nodes: FileTreeNode[], query: string): FileTreeNode[] {
   const q = query.trim().toLowerCase();
@@ -42,9 +47,27 @@ const TreeItem: React.FC<{
   selectedPath: string | null;
   editorDirty: Record<string, boolean>;
   forceExpand: boolean;
+  collapseEpoch: number;
   onSelectFile: (relPath: string) => void;
-}> = ({ node, depth, selectedPath, editorDirty, forceExpand, onSelectFile }) => {
+}> = ({
+  node,
+  depth,
+  selectedPath,
+  editorDirty,
+  forceExpand,
+  collapseEpoch,
+  onSelectFile
+}) => {
   const [open, setOpen] = useState(depth < 1);
+  const prevEpochRef = useRef(collapseEpoch);
+
+  useEffect(() => {
+    if (collapseEpoch !== prevEpochRef.current) {
+      prevEpochRef.current = collapseEpoch;
+      setOpen(false);
+    }
+  }, [collapseEpoch]);
+
   const isDir = node.kind === "dir";
   const isSelected = !isDir && selectedPath === node.relPath;
   const isDirty = !isDir && Boolean(editorDirty[node.relPath]);
@@ -106,6 +129,7 @@ const TreeItem: React.FC<{
               selectedPath={selectedPath}
               editorDirty={editorDirty}
               forceExpand={forceExpand}
+              collapseEpoch={collapseEpoch}
               onSelectFile={onSelectFile}
             />
           ))}
@@ -131,9 +155,21 @@ export const FilesEditorPane: React.FC = () => {
   const setEditorDraft = useDesktopStore((s) => s.setEditorDraft);
   const saveFileEditor = useDesktopStore((s) => s.saveFileEditor);
   const appendToComposer = useDesktopStore((s) => s.appendToComposer);
+  const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
+  const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
+  const isZh = locale === "zh";
   const [treeFilter, setTreeFilter] = useState("");
+  const [showFileTree, setShowFileTree] = useState(true);
+  const [fileTreePos, setFileTreePos] = useState<FileTreePosition>("auto");
+  const [wordWrap, setWordWrap] = useState(false);
+  const [autoSave, setAutoSave] = useState(false);
+  const [tabSize, setTabSize] = useState<2 | 4>(2);
+  const [collapseEpoch, setCollapseEpoch] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
+
+  const menuRef = useRef<HTMLDivElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
 
@@ -160,6 +196,42 @@ export const FilesEditorPane: React.FC = () => {
     [currentDraft]
   );
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
+
+  // 自动保存防抖（开启 Auto save 时生效）
+  useEffect(() => {
+    if (!autoSave || !currentRelPath || !isDirty || isBinary || isTruncated || editorSaving) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void saveFileEditor(currentRelPath).then((ok) => {
+        if (ok) {
+          setJustSaved(true);
+          window.setTimeout(() => setJustSaved(false), 1200);
+        }
+      });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [autoSave, currentDraft, currentRelPath, editorSaving, isBinary, isDirty, isTruncated, saveFileEditor]);
+
   const handleSave = async () => {
     if (!currentRelPath || isBinary || isTruncated || editorSaving) return;
     const ok = await saveFileEditor(currentRelPath);
@@ -181,201 +253,388 @@ export const FilesEditorPane: React.FC = () => {
       const target = e.currentTarget;
       const start = target.selectionStart;
       const end = target.selectionEnd;
-      const next = `${currentDraft.slice(0, start)}  ${currentDraft.slice(end)}`;
+      const indent = " ".repeat(tabSize);
+      const next = `${currentDraft.slice(0, start)}${indent}${currentDraft.slice(end)}`;
       setEditorDraft(currentRelPath, next);
       window.requestAnimationFrame(() => {
         if (editorRef.current) {
-          editorRef.current.selectionStart = start + 2;
-          editorRef.current.selectionEnd = start + 2;
+          editorRef.current.selectionStart = start + tabSize;
+          editorRef.current.selectionEnd = start + tabSize;
         }
       });
     }
   };
 
+  const cycleTreePos = () => {
+    setFileTreePos((prev) => (prev === "auto" ? "left" : prev === "left" ? "right" : "auto"));
+  };
+
+  const treeNode = showFileTree ? (
+    <div
+      className={`flex w-44 shrink-0 flex-col bg-[var(--bg-sidebar)] ${
+        fileTreePos === "right"
+          ? "border-l border-[var(--border-subtle)]"
+          : "border-r border-[var(--border-subtle)]"
+      }`}
+    >
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-2.5 py-2">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          {translate(locale, "filesTitle")}
+        </span>
+        <button
+          type="button"
+          onClick={() => void refreshFileTree()}
+          title={translate(locale, "refreshTree")}
+          className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <RefreshCw className={`h-3 w-3 ${treeLoading ? "animate-spin" : ""}`} />
+        </button>
+      </div>
+
+      <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
+        <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1">
+          <Search className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+          <input
+            value={treeFilter}
+            onChange={(e) => setTreeFilter(e.target.value)}
+            placeholder={isZh ? "筛选文件..." : "Filter files..."}
+            className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          />
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+        {filteredTree.length === 0 ? (
+          <div className="px-2 py-4 text-center text-[11px] text-[var(--text-muted)]">
+            {translate(locale, "emptyTree")}
+          </div>
+        ) : (
+          filteredTree.map((node) => (
+            <TreeItem
+              key={node.relPath}
+              node={node}
+              depth={0}
+              selectedPath={currentRelPath}
+              editorDirty={editorDirty}
+              forceExpand={Boolean(treeFilter.trim())}
+              collapseEpoch={collapseEpoch}
+              onSelectFile={(relPath) => void openFileEditor(relPath)}
+            />
+          ))
+        )}
+      </div>
+    </div>
+  ) : null;
+
   return (
-    <div className="flex h-full overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Left Narrow Rust File Tree */}
-      <div className="flex w-44 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-2.5 py-2">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            {translate(locale, "filesTitle")}
-          </span>
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* Slim Top Toolbar with Collapse, Tree Toggle & ... Options */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          {currentRelPath ? (
+            <>
+              <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                {currentRelPath}
+              </span>
+              {isDirty && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
+                  {autoSave ? (isZh ? "自动保存中" : "Auto-saving") : isZh ? "未保存" : "Unsaved"}
+                </span>
+              )}
+              <span className="hidden tabular-nums font-mono text-[10px] text-[var(--text-muted)] md:inline">
+                {inferLanguageFromPath(currentRelPath)} · {lineCount}{" "}
+                {translate(locale, "fileLines")} · {(new Blob([currentDraft]).size / 1024).toFixed(1)} KB
+              </span>
+            </>
+          ) : (
+            <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+              {isZh ? "工作区文件" : "Workspace files"}
+            </span>
+          )}
+        </div>
+
+        <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
+          {currentRelPath && (
+            <>
+              <button
+                type="button"
+                onClick={() => appendToComposer(`@${currentRelPath} `)}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
+              >
+                <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />
+                <span>{translate(locale, "fileInsertRef")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleSave()}
+                disabled={!isDirty || editorSaving || isBinary || isTruncated}
+                title="Ctrl+S"
+                className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[10.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {justSaved ? (
+                  <>
+                    <Check className="h-3 w-3" />
+                    <span>{isZh ? "已保存" : "Saved"}</span>
+                  </>
+                ) : (
+                  <>
+                    <Save className="h-3 w-3" />
+                    <span>{editorSaving ? (isZh ? "保存中" : "Saving") : isZh ? "保存" : "Save"}</span>
+                  </>
+                )}
+              </button>
+            </>
+          )}
+
           <button
             type="button"
-            onClick={() => void refreshFileTree()}
-            title={translate(locale, "refreshTree")}
-            className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            onClick={() => setCollapseEpoch((c) => c + 1)}
+            title={isZh ? "折叠全部文件夹" : "Collapse all folders"}
+            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <RefreshCw className={`h-3 w-3 ${treeLoading ? "animate-spin" : ""}`} />
+            <ChevronsDownUp className="h-3.5 w-3.5" />
           </button>
-        </div>
 
-        <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
-          <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1">
-            <Search className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-            <input
-              value={treeFilter}
-              onChange={(e) => setTreeFilter(e.target.value)}
-              placeholder={locale === "zh" ? "筛选文件..." : "Filter files..."}
-              className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-            />
-          </div>
-        </div>
+          <button
+            type="button"
+            onClick={() => setShowFileTree((v) => !v)}
+            title={isZh ? "显隐文件树" : "Show file tree"}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              showFileTree
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <ListTree className="h-3.5 w-3.5" />
+          </button>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-          {filteredTree.length === 0 ? (
-            <div className="px-2 py-4 text-center text-[11px] text-[var(--text-muted)]">
-              {translate(locale, "emptyTree")}
+          <button
+            type="button"
+            data-testid="files-more-menu-btn"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            title={isZh ? "更多文件与编辑器选项" : "More editor options"}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              menuOpen
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" />
+          </button>
+
+          {menuOpen && (
+            <div
+              role="menu"
+              aria-label={isZh ? "Files 选项" : "Files options"}
+              className="absolute right-0 top-full z-50 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+              style={{ boxShadow: "var(--shadow-popover)" }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setCommandPaletteOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "跳转到文件或搜索" : "Go to file or search"}</span>
+                <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">Ctrl+K</kbd>
+              </button>
+
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={showFileTree}
+                onClick={() => setShowFileTree((v) => !v)}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "显示文件树" : "Show file tree"}</span>
+                {showFileTree && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={cycleTreePos}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "文件树位置" : "File tree position"}</span>
+                <span className="font-mono text-[11px] capitalize text-[var(--text-muted)]">
+                  {fileTreePos === "auto"
+                    ? isZh
+                      ? "自动"
+                      : "Automatic"
+                    : fileTreePos === "left"
+                      ? isZh
+                        ? "左侧"
+                        : "Left"
+                      : isZh
+                        ? "右侧"
+                        : "Right"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCollapseEpoch((c) => c + 1);
+                  setMenuOpen(false);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "折叠全部文件夹" : "Collapse all folders"}</span>
+                <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              </button>
+
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={wordWrap}
+                onClick={() => setWordWrap((v) => !v)}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "自动换行" : "Word wrap"}</span>
+                {wordWrap && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+              </button>
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={autoSave}
+                onClick={() => setAutoSave((v) => !v)}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "自动保存" : "Auto save"}</span>
+                {autoSave && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => setTabSize((s) => (s === 2 ? 4 : 2))}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "缩进宽度" : "Tab size"}</span>
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  {tabSize} {isZh ? "空格" : "spaces"}
+                </span>
+              </button>
+
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  openSettingsAt("code");
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "更多代码设置" : "More settings"}</span>
+                <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              </button>
             </div>
-          ) : (
-            filteredTree.map((node) => (
-              <TreeItem
-                key={node.relPath}
-                node={node}
-                depth={0}
-                selectedPath={currentRelPath}
-                editorDirty={editorDirty}
-                forceExpand={Boolean(treeFilter.trim())}
-                onSelectFile={(relPath) => void openFileEditor(relPath)}
-              />
-            ))
           )}
         </div>
       </div>
 
-      {/* Right Editable Code Editor */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {!currentRelPath ? (
-          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-            <FileCode2 className="mb-2.5 h-8 w-8 text-[var(--text-muted)]" />
-            <p className="max-w-xs text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              {translate(locale, "filePreviewEmpty")}
-            </p>
-          </div>
-        ) : (
-          <>
-            {/* Editor Header */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 py-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-                    {currentRelPath}
-                  </span>
-                  {isDirty && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
-                      {locale === "zh" ? "未保存" : "Unsaved"}
-                    </span>
-                  )}
-                </div>
-                <div className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
-                  {inferLanguageFromPath(currentRelPath)} · {lineCount}{" "}
-                  {translate(locale, "fileLines")} ·{" "}
-                  {(new Blob([currentDraft]).size / 1024).toFixed(1)} KB
-                </div>
+      {/* Main Split Body */}
+      <div
+        className={`flex min-h-0 flex-1 overflow-hidden ${
+          fileTreePos === "right" ? "flex-row-reverse" : "flex-row"
+        }`}
+      >
+        {treeNode}
+
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          {!currentRelPath ? (
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+              <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
+                <Folder className="h-5 w-5" />
               </div>
-
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => appendToComposer(`@${currentRelPath} `)}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
-                >
-                  <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />
-                  <span>{translate(locale, "fileInsertRef")}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleSave()}
-                  disabled={!isDirty || editorSaving || isBinary || isTruncated}
-                  title="Ctrl+S"
-                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {justSaved ? (
-                    <>
-                      <Check className="h-3 w-3" />
-                      <span>{locale === "zh" ? "已保存" : "Saved"}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Save className="h-3 w-3" />
-                      <span>
-                        {editorSaving
-                          ? locale === "zh"
-                            ? "保存中..."
-                            : "Saving..."
-                          : locale === "zh"
-                            ? "保存 (Ctrl+S)"
-                            : "Save"}
-                      </span>
-                    </>
-                  )}
-                </button>
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                {isZh ? "打开的文件将显示在这里" : "Open files appear here"}
+              </div>
+              <p className="mt-1 max-w-xs text-[12px] leading-relaxed text-[var(--text-muted)]">
+                {isZh
+                  ? "从文件树中选择文件，或直接点击对话消息中的文件路径。"
+                  : "Pick a file in the tree, or click a file path in the conversation."}
+              </p>
+            </div>
+          ) : previewFileLoading ? (
+            <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--text-muted)]">
+              Loading...
+            </div>
+          ) : isBinary ? (
+            <div className="p-4">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[12px] text-[var(--text-muted)]">
+                {translate(locale, "fileBinary")}
               </div>
             </div>
-
-            {/* Editor Body */}
-            {previewFileLoading ? (
-              <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--text-muted)]">
-                Loading...
-              </div>
-            ) : isBinary ? (
-              <div className="p-4">
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[12px] text-[var(--text-muted)]">
-                  {translate(locale, "fileBinary")}
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {isTruncated && (
+                <div className="flex items-center gap-2 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3 py-1.5 text-[11px] text-[var(--status-warn)]">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {translate(locale, "fileTruncated")} —{" "}
+                    {isZh
+                      ? "已锁定为只读以防覆盖截断内容"
+                      : "Locked to read-only to prevent truncating file on disk"}
+                  </span>
                 </div>
-              </div>
-            ) : (
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {isTruncated && (
-                  <div className="flex items-center gap-2 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3 py-1.5 text-[11px] text-[var(--status-warn)]">
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      {translate(locale, "fileTruncated")} —{" "}
-                      {locale === "zh"
-                        ? "已锁定为只读以防覆盖截断内容"
-                        : "Locked to read-only to prevent truncating file on disk"}
-                    </span>
-                  </div>
-                )}
+              )}
 
-                <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-input)]">
-                  {/* Line Numbers Gutter */}
-                  <div
-                    ref={gutterRef}
-                    aria-hidden="true"
-                    className="tabular-nums w-12 shrink-0 select-none overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 py-3 pr-2 text-right font-mono text-[11.5px] leading-[1.6] text-[var(--text-muted)]"
-                  >
-                    {Array.from({ length: lineCount }, (_, idx) => (
-                      <div key={idx}>{idx + 1}</div>
-                    ))}
-                  </div>
-
-                  {/* Editable Textarea */}
-                  <textarea
-                    ref={editorRef}
-                    value={currentDraft}
-                    readOnly={isTruncated}
-                    spellCheck={false}
-                    onChange={(e) => {
-                      if (!isTruncated) {
-                        setEditorDraft(currentRelPath, e.target.value);
-                      }
-                    }}
-                    onScroll={(e) => {
-                      if (gutterRef.current) {
-                        gutterRef.current.scrollTop = e.currentTarget.scrollTop;
-                      }
-                    }}
-                    onKeyDown={handleEditorKeyDown}
-                    className="min-h-0 flex-1 resize-none bg-transparent px-3.5 py-3 font-mono text-[12px] leading-[1.6] text-[var(--text-primary)] outline-none"
-                  />
+              <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-input)]">
+                {/* Line Numbers Gutter */}
+                <div
+                  ref={gutterRef}
+                  aria-hidden="true"
+                  className="tabular-nums w-12 shrink-0 select-none overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 py-3 pr-2 text-right font-mono text-[11.5px] leading-[1.6] text-[var(--text-muted)]"
+                >
+                  {Array.from({ length: lineCount }, (_, idx) => (
+                    <div key={idx}>{idx + 1}</div>
+                  ))}
                 </div>
+
+                {/* Editable Textarea */}
+                <textarea
+                  ref={editorRef}
+                  value={currentDraft}
+                  readOnly={isTruncated}
+                  spellCheck={false}
+                  wrap={wordWrap ? "soft" : "off"}
+                  onChange={(e) => {
+                    if (!isTruncated) {
+                      setEditorDraft(currentRelPath, e.target.value);
+                    }
+                  }}
+                  onScroll={(e) => {
+                    if (gutterRef.current) {
+                      gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                    }
+                  }}
+                  onKeyDown={handleEditorKeyDown}
+                  style={{ tabSize }}
+                  className={`min-h-0 flex-1 resize-none bg-transparent px-3.5 py-3 font-mono text-[12px] leading-[1.6] text-[var(--text-primary)] outline-none ${
+                    wordWrap ? "whitespace-pre-wrap" : "whitespace-pre overflow-x-auto"
+                  }`}
+                />
               </div>
-            )}
-          </>
-        )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

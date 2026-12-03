@@ -4,6 +4,7 @@ import {
   type AgentStreamEvent,
   type ApprovalItem,
   type BootstrapPayload,
+  type BrandThemeId,
   type ChatMessage,
   type CompanionOverviewData,
   type CompanionTaskSummary,
@@ -38,6 +39,22 @@ import {
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { translate, type Locale } from "../lib/i18n";
+import {
+  clampRatio,
+  collectPanes,
+  containsPane,
+  createDefaultLayout,
+  insertPane,
+  movePane as moveSplitLayoutPane,
+  removePane as removeSplitLayoutPane,
+  resetPaneLayout as buildResetPaneLayout,
+  setSplitRatio as updateSplitLayoutRatio,
+  toggleParentSplitDirection,
+  validateAndNormalizeLayout,
+  type PaneDropZone,
+  type SplitDirection,
+  type SplitLayoutNode
+} from "../lib/split-layout";
 
 export type RightTab = "diff" | "preview" | "governance" | "file";
 export type ThemeMode = "dark" | "light";
@@ -59,25 +76,71 @@ export interface TerminalTabItem {
   recentOutput: string;
 }
 
-export const DEFAULT_PANE_ORDER: WorkspacePaneId[] = [
-  "chat",
+export type SecondaryPaneId = Exclude<WorkspacePaneId, "chat">;
+
+const PANE_LAYOUT_STORAGE_KEY = "equaxis.desktop.paneLayout.v1";
+const MINIMIZED_PANES_STORAGE_KEY = "equaxis.desktop.minimizedPanes.v1";
+const VALID_SECONDARY_PANES = new Set<string>([
   "diff",
   "files",
   "terminal",
   "preview",
-  "sidechat"
-];
+  "sidechat",
+  "inspector"
+]);
 
-export const DEFAULT_PANE_WIDTHS: Record<WorkspacePaneId, number> = {
-  chat: 560,
-  diff: 460,
-  files: 540,
-  terminal: 420,
-  preview: 480,
-  sidechat: 340
-};
+function readInitialPaneLayout(): SplitLayoutNode {
+  try {
+    const raw = localStorage.getItem(PANE_LAYOUT_STORAGE_KEY);
+    if (raw) {
+      return validateAndNormalizeLayout(JSON.parse(raw));
+    }
+  } catch {
+    // ignore
+  }
+  return createDefaultLayout();
+}
+
+function persistPaneLayout(layout: SplitLayoutNode): void {
+  try {
+    localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function readInitialMinimizedPanes(openPanes: WorkspacePaneId[]): SecondaryPaneId[] {
+  try {
+    const raw = localStorage.getItem(MINIMIZED_PANES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<SecondaryPaneId>();
+    for (const item of parsed) {
+      if (
+        typeof item === "string" &&
+        VALID_SECONDARY_PANES.has(item) &&
+        !openPanes.includes(item as WorkspacePaneId)
+      ) {
+        seen.add(item as SecondaryPaneId);
+      }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
+
+function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
+  try {
+    localStorage.setItem(MINIMIZED_PANES_STORAGE_KEY, JSON.stringify(panes));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 const THEME_STORAGE_KEY = "equaxis.desktop.theme";
+const BRAND_THEME_STORAGE_KEY = "equaxis.desktop.brandTheme";
 const LOCALE_STORAGE_KEY = "equaxis.desktop.locale";
 const VERBOSITY_STORAGE_KEY = "equaxis.desktop.verbosity";
 
@@ -89,6 +152,16 @@ function readInitialThemePreference(): ThemePreference {
     // ignore
   }
   return "dark";
+}
+
+function readInitialBrandTheme(): BrandThemeId {
+  try {
+    const saved = localStorage.getItem(BRAND_THEME_STORAGE_KEY);
+    if (saved === "obsidian" || saved === "celadon" || saved === "atelier") return saved;
+  } catch {
+    // ignore
+  }
+  return "obsidian";
 }
 
 function readInitialLocale(): Locale {
@@ -121,10 +194,11 @@ const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
   },
   appearance: {
     theme: readInitialThemePreference(),
+    brandTheme: readInitialBrandTheme(),
     accentColor: "teal",
     locale: readInitialLocale(),
     interfaceFont: "sans",
-    responseFont: "serif",
+    responseFont: "sans",
     transcriptTextSize: "medium",
     motion: "system"
   },
@@ -166,15 +240,15 @@ const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
 };
 
 const INTERFACE_FONT_STACKS = {
-  sans: '"Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   system: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
   serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif'
 } as const;
 
 const RESPONSE_FONT_STACKS = {
   serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif',
-  sans: '"Inter", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-  mono: '"JetBrains Mono", "Cascadia Code", ui-monospace, monospace'
+  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  mono: '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, monospace'
 } as const;
 
 const TRANSCRIPT_SIZE_VALUES = {
@@ -184,7 +258,7 @@ const TRANSCRIPT_SIZE_VALUES = {
 } as const;
 
 const DEFAULT_CODE_FONT_STACK =
-  '"JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
 export function buildCodeFontStack(customFont: string): string {
   const safe = customFont.replace(/["\\;{}]/g, "").trim();
@@ -206,12 +280,26 @@ export function resolveThemePreference(pref: ThemePreference): ThemeMode {
   return "dark";
 }
 
-function applyThemeToDom(theme: ThemeMode) {
+export function resolveBrandTheme(
+  appearance: DesktopSettings["appearance"],
+  resolvedTheme: ThemeMode
+): BrandThemeId {
+  if (resolvedTheme === "dark") return "obsidian";
+  return appearance.brandTheme === "atelier" ? "atelier" : "celadon";
+}
+
+function applyThemeToDom(theme: ThemeMode, brandTheme: BrandThemeId) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
+  const bgMap: Record<BrandThemeId, string> = {
+    obsidian: "#0C0D10",
+    celadon: "#F2F6F8",
+    atelier: "#F7F5EF"
+  };
   root.classList.remove("dark", "light");
   root.classList.add(theme);
-  root.style.backgroundColor = theme === "dark" ? "#111418" : "#F6F8FA";
+  root.dataset.brand = brandTheme;
+  root.style.backgroundColor = bgMap[brandTheme] ?? "#0C0D10";
 }
 
 function applyLocaleToDom(locale: Locale) {
@@ -219,9 +307,13 @@ function applyLocaleToDom(locale: Locale) {
   document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
 }
 
-function applySettingsToDom(settings: DesktopSettings): ThemeMode {
+function applySettingsToDom(settings: DesktopSettings): {
+  theme: ThemeMode;
+  brandTheme: BrandThemeId;
+} {
   const resolved = resolveThemePreference(settings.appearance.theme);
-  applyThemeToDom(resolved);
+  const brandTheme = resolveBrandTheme(settings.appearance, resolved);
+  applyThemeToDom(resolved, brandTheme);
   applyLocaleToDom(settings.appearance.locale);
   if (typeof document !== "undefined") {
     const root = document.documentElement;
@@ -246,7 +338,7 @@ function applySettingsToDom(settings: DesktopSettings): ThemeMode {
     const codePx = Math.max(11, Math.min(18, Math.round(settings.code.codeFontSize || 13)));
     root.style.setProperty("--font-code-size", `${codePx}px`);
   }
-  return resolved;
+  return { theme: resolved, brandTheme };
 }
 
 function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch): DesktopSettings {
@@ -278,18 +370,6 @@ function makeLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function sortPanesByOrder(
-  panes: WorkspacePaneId[],
-  order: WorkspacePaneId[]
-): WorkspacePaneId[] {
-  const unique = Array.from(new Set(panes));
-  return unique.sort((a, b) => {
-    const ia = order.indexOf(a);
-    const ib = order.indexOf(b);
-    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
-  });
-}
-
 let initializedOnce = false;
 let refreshGitDebounce: number | null = null;
 let workspaceEpoch = 0;
@@ -313,6 +393,7 @@ export interface DesktopState {
   // Preferences & Unified Settings
   settings: DesktopSettings;
   theme: ThemeMode;
+  brandTheme: BrandThemeId;
   themePreference: ThemePreference;
   locale: Locale;
   verbosity: VerbosityMode;
@@ -322,11 +403,12 @@ export interface DesktopState {
   sshHosts: SshHostEntry[];
   selectedSshHost: string | null;
 
-  // Modular workspace panes (April 2026)
+  // Modular workspace panes (binary split tree)
+  paneLayout: SplitLayoutNode;
   openPanes: WorkspacePaneId[];
-  paneOrder: WorkspacePaneId[];
-  paneWidths: Record<WorkspacePaneId, number>;
+  minimizedPanes: SecondaryPaneId[];
   maximizedPane: WorkspacePaneId | null;
+  splitCompareRatio: number;
 
   // Legacy layout fields retained temporarily until old components are removed
   rightPanelOpen: boolean;
@@ -406,6 +488,7 @@ export interface DesktopState {
   // Preferences & Settings actions
   updateSettings: (patch: DesktopSettingsPatch) => Promise<void>;
   setTheme: (theme: ThemeMode) => void;
+  setBrandTheme: (brandTheme: BrandThemeId) => void;
   toggleTheme: () => void;
   setLocale: (locale: Locale) => void;
   toggleLocale: () => void;
@@ -419,10 +502,28 @@ export interface DesktopState {
 
   // Modular pane actions
   togglePane: (pane: WorkspacePaneId) => void;
-  openPane: (pane: WorkspacePaneId) => void;
+  openPane: (
+    pane: WorkspacePaneId,
+    opts?: {
+      direction?: SplitDirection;
+      position?: "first" | "second";
+      ratio?: number;
+      targetPane?: WorkspacePaneId;
+    }
+  ) => void;
   closePane: (pane: WorkspacePaneId) => void;
-  reorderPanes: (fromPane: WorkspacePaneId, toPane: WorkspacePaneId) => void;
-  setPaneWidth: (pane: WorkspacePaneId, width: number) => void;
+  minimizePane: (pane: SecondaryPaneId) => void;
+  restoreMinimizedPane: (pane: SecondaryPaneId) => void;
+  movePane: (
+    sourcePane: WorkspacePaneId,
+    targetPane: WorkspacePaneId | null,
+    zone: PaneDropZone
+  ) => void;
+  setSplitRatio: (splitId: string, ratio: number, persist?: boolean) => void;
+  commitPaneLayout: () => void;
+  togglePaneSplitDirection: (pane: WorkspacePaneId) => void;
+  resetPaneLayout: () => void;
+  setSplitCompareRatio: (ratio: number) => void;
   setMaximizedPane: (pane: WorkspacePaneId | null) => void;
 
   // Legacy layout actions
@@ -454,6 +555,7 @@ export interface DesktopState {
   setSessionGroupBy: (groupBy: SessionGroupBy) => void;
   pinSession: (sessionId: string, pinned?: boolean) => Promise<void>;
   archiveSession: (sessionId: string, archived?: boolean) => Promise<void>;
+  renameSession: (sessionId: string, customName: string) => Promise<void>;
   createSession: (opts?: { cwd?: string; isolatedWorktree?: boolean; branchName?: string }) => Promise<DesktopSessionInfo | null>;
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   cyclePermissionMode: () => Promise<void>;
@@ -508,9 +610,12 @@ export interface DesktopState {
 }
 
 const initialThemePref = DEFAULT_CLIENT_SETTINGS.appearance.theme;
-const initialTheme = applySettingsToDom(DEFAULT_CLIENT_SETTINGS);
+const initialDomVisuals = applySettingsToDom(DEFAULT_CLIENT_SETTINGS);
 const initialLocale = DEFAULT_CLIENT_SETTINGS.appearance.locale;
 const initialVerbosity = readInitialVerbosity();
+const initialPaneLayout = readInitialPaneLayout();
+const initialOpenPanes = collectPanes(initialPaneLayout);
+const initialMinimizedPanes = readInitialMinimizedPanes(initialOpenPanes);
 
 export const useDesktopStore = create<DesktopState>((set, get) => ({
   topMode: "code",
@@ -524,7 +629,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   commandPaletteOpen: false,
 
   settings: DEFAULT_CLIENT_SETTINGS,
-  theme: initialTheme,
+  theme: initialDomVisuals.theme,
+  brandTheme: initialDomVisuals.brandTheme,
   themePreference: initialThemePref,
   locale: initialLocale,
   verbosity: initialVerbosity,
@@ -533,10 +639,11 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   sshHosts: [],
   selectedSshHost: null,
 
-  openPanes: ["chat"],
-  paneOrder: [...DEFAULT_PANE_ORDER],
-  paneWidths: { ...DEFAULT_PANE_WIDTHS },
+  paneLayout: initialPaneLayout,
+  openPanes: initialOpenPanes,
+  minimizedPanes: initialMinimizedPanes,
   maximizedPane: null,
+  splitCompareRatio: 0.5,
 
   rightPanelOpen: true,
   rightPanelWidth: 370,
@@ -567,7 +674,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   splitSessionId: null,
   sessionMeta: {},
   sessionFilter: "active",
-  sessionGroupBy: "recent",
+  sessionGroupBy: "project",
   messagesBySession: {},
   models: [],
   activeModel: null,
@@ -661,13 +768,15 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         const resolved = applySettingsToDom(serverSettings);
         try {
           localStorage.setItem(THEME_STORAGE_KEY, serverSettings.appearance.theme);
+          localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
           localStorage.setItem(LOCALE_STORAGE_KEY, serverSettings.appearance.locale);
         } catch {
           // ignore
         }
         set({
           settings: serverSettings,
-          theme: resolved,
+          theme: resolved.theme,
+          brandTheme: resolved.brandTheme,
           themePreference: serverSettings.appearance.theme,
           locale: serverSettings.appearance.locale
         });
@@ -678,8 +787,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         mediaQuery.addEventListener?.("change", () => {
           const cur = get().settings;
           if (cur.appearance.theme === "system") {
-            const nextTheme = applySettingsToDom(cur);
-            set({ theme: nextTheme });
+            const nextVisuals = applySettingsToDom(cur);
+            set({ theme: nextVisuals.theme, brandTheme: nextVisuals.brandTheme });
           }
         });
       }
@@ -779,16 +888,18 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
   updateSettings: async (patch) => {
     const optimistic = mergeSettingsPatch(get().settings, patch);
-    const resolvedTheme = applySettingsToDom(optimistic);
+    const resolved = applySettingsToDom(optimistic);
     try {
       localStorage.setItem(THEME_STORAGE_KEY, optimistic.appearance.theme);
+      localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
       localStorage.setItem(LOCALE_STORAGE_KEY, optimistic.appearance.locale);
     } catch {
       // ignore
     }
     set({
       settings: optimistic,
-      theme: resolvedTheme,
+      theme: resolved.theme,
+      brandTheme: resolved.brandTheme,
       themePreference: optimistic.appearance.theme,
       locale: optimistic.appearance.locale
     });
@@ -798,7 +909,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       const savedResolved = applySettingsToDom(saved);
       set({
         settings: saved,
-        theme: savedResolved,
+        theme: savedResolved.theme,
+        brandTheme: savedResolved.brandTheme,
         themePreference: saved.appearance.theme,
         locale: saved.appearance.locale
       });
@@ -811,9 +923,16 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     void get().updateSettings({ appearance: { theme } });
   },
 
+  setBrandTheme: (brandTheme) => {
+    const theme: ThemePreference = brandTheme === "obsidian" ? "dark" : "light";
+    void get().updateSettings({ appearance: { brandTheme, theme } });
+  },
+
   toggleTheme: () => {
-    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
-    void get().updateSettings({ appearance: { theme: next } });
+    const order: BrandThemeId[] = ["obsidian", "celadon", "atelier"];
+    const idx = order.indexOf(get().brandTheme);
+    const next = order[(idx + 1) % order.length];
+    get().setBrandTheme(next);
   },
 
   setLocale: (locale) => {
@@ -917,7 +1036,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     }
   },
 
-  openPane: (pane) => {
+  openPane: (pane, opts) => {
     let shouldAddTerminal = false;
     let shouldRefreshGit = false;
 
@@ -928,11 +1047,18 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       if (pane === "diff" && !state.gitDiff && state.cwd) {
         shouldRefreshGit = true;
       }
-      const nextPanes = state.openPanes.includes(pane)
-        ? state.openPanes
-        : sortPanesByOrder([...state.openPanes, pane], state.paneOrder);
+      const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
+      const nextLayout = insertPane(state.paneLayout, pane, opts);
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
       return {
-        openPanes: nextPanes,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
         maximizedPane: state.maximizedPane && state.maximizedPane !== pane ? null : state.maximizedPane
       };
     });
@@ -946,40 +1072,109 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   },
 
   closePane: (pane) => {
+    const tabsToKill = pane === "terminal" ? [...get().terminalTabs] : [];
     set((state) => {
-      const remaining = state.openPanes.filter((p) => p !== pane);
-      const nextPanes: WorkspacePaneId[] = remaining.length > 0 ? remaining : ["chat"];
+      const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+      persistPaneLayout(nextLayout);
+      const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
       return {
-        openPanes: nextPanes,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
+        maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane,
+        ...(pane === "terminal"
+          ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
+          : {})
+      };
+    });
+    if (tabsToKill.length > 0) {
+      const api = getDesktopClient();
+      for (const tab of tabsToKill) {
+        if (tab.ptyId) {
+          void api.ptyKill({ id: tab.ptyId }).catch(() => undefined);
+        }
+      }
+    }
+  },
+
+  minimizePane: (pane) => {
+    set((state) => {
+      const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+      persistPaneLayout(nextLayout);
+      const nextMinimized = state.minimizedPanes.includes(pane)
+        ? state.minimizedPanes
+        : [...state.minimizedPanes, pane];
+      persistMinimizedPanes(nextMinimized);
+      return {
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
         maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane
       };
     });
   },
 
-  reorderPanes: (fromPane, toPane) => {
-    if (fromPane === toPane) return;
+  restoreMinimizedPane: (pane) => {
+    get().openPane(pane);
+  },
+
+  movePane: (sourcePane, targetPane, zone) => {
     set((state) => {
-      const base = [...state.paneOrder];
-      const fromIdx = base.indexOf(fromPane);
-      const toIdx = base.indexOf(toPane);
-      if (fromIdx === -1 || toIdx === -1) return state;
-      base.splice(fromIdx, 1);
-      base.splice(toIdx, 0, fromPane);
+      const nextLayout = moveSplitLayoutPane(state.paneLayout, sourcePane, targetPane, zone);
+      if (nextLayout === state.paneLayout) return state;
+      persistPaneLayout(nextLayout);
       return {
-        paneOrder: base,
-        openPanes: sortPanesByOrder(state.openPanes, base)
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout)
       };
     });
   },
 
-  setPaneWidth: (pane, width) => {
-    set((state) => ({
-      paneWidths: {
-        ...state.paneWidths,
-        [pane]: Math.max(240, Math.min(1400, Math.round(width)))
+  setSplitRatio: (splitId, ratio, persist = false) => {
+    set((state) => {
+      const nextLayout = updateSplitLayoutRatio(state.paneLayout, splitId, ratio);
+      if (nextLayout === state.paneLayout) return state;
+      if (persist) {
+        persistPaneLayout(nextLayout);
       }
-    }));
+      return {
+        paneLayout: nextLayout
+      };
+    });
   },
+
+  commitPaneLayout: () => {
+    persistPaneLayout(get().paneLayout);
+  },
+
+  togglePaneSplitDirection: (pane) => {
+    set((state) => {
+      const nextLayout = toggleParentSplitDirection(state.paneLayout, pane);
+      if (nextLayout === state.paneLayout) return state;
+      persistPaneLayout(nextLayout);
+      return {
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout)
+      };
+    });
+  },
+
+  resetPaneLayout: () => {
+    set((state) => {
+      const nextLayout = buildResetPaneLayout(state.openPanes);
+      persistPaneLayout(nextLayout);
+      return {
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        maximizedPane: null
+      };
+    });
+  },
+
+  setSplitCompareRatio: (ratio) => set({ splitCompareRatio: clampRatio(ratio, 0.2, 0.8) }),
 
   setMaximizedPane: (maximizedPane) => set({ maximizedPane }),
 
@@ -1254,14 +1449,19 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
     if (opts?.split) {
       if (session.id === get().activeSessionId) return;
-      set((state) => ({
-        splitSessionId: session.id,
-        topMode: "code",
-        sidebarView: "sessions",
-        openPanes: state.openPanes.includes("chat")
-          ? state.openPanes
-          : sortPanesByOrder([...state.openPanes, "chat"], state.paneOrder)
-      }));
+      set((state) => {
+        const nextLayout = insertPane(state.paneLayout, "chat");
+        if (nextLayout !== state.paneLayout) {
+          persistPaneLayout(nextLayout);
+        }
+        return {
+          splitSessionId: session.id,
+          topMode: "code",
+          sidebarView: "sessions",
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout)
+        };
+      });
 
       try {
         const detail = await api.sessionsRead({
@@ -1405,6 +1605,28 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       const updated = await getDesktopClient().sessionMetaUpdate({
         sessionId,
         patch: { archived: nextArchived }
+      });
+      set({ sessionMeta: updated });
+    } catch {
+      // retain optimistic update
+    }
+  },
+
+  renameSession: async (sessionId, customName) => {
+    const trimmed = customName.trim();
+    set((state) => ({
+      sessionMeta: {
+        ...state.sessionMeta,
+        [sessionId]: {
+          ...state.sessionMeta[sessionId],
+          customName: trimmed || undefined
+        }
+      }
+    }));
+    try {
+      const updated = await getDesktopClient().sessionMetaUpdate({
+        sessionId,
+        patch: { customName: trimmed }
       });
       set({ sessionMeta: updated });
     } catch {
@@ -2078,14 +2300,21 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       status: "connecting",
       recentOutput: ""
     };
-    set((state) => ({
-      terminalOpen: true,
-      openPanes: state.openPanes.includes("terminal")
-        ? state.openPanes
-        : sortPanesByOrder([...state.openPanes, "terminal"], state.paneOrder),
-      terminalTabs: [...state.terminalTabs, tab],
-      activeTerminalTabId: id
-    }));
+    set((state) => {
+      const nextLayout = containsPane(state.paneLayout, "terminal")
+        ? state.paneLayout
+        : insertPane(state.paneLayout, "terminal");
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
+      return {
+        terminalOpen: true,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        terminalTabs: [...state.terminalTabs, tab],
+        activeTerminalTabId: id
+      };
+    });
   },
 
   closeTerminalTab: async (tabId) => {
@@ -2099,15 +2328,19 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         state.activeTerminalTabId === tabId
           ? remaining[remaining.length - 1]?.id ?? null
           : state.activeTerminalTabId;
-      const nextPanes =
+      const nextLayout =
         remaining.length === 0
-          ? state.openPanes.filter((p) => p !== "terminal")
-          : state.openPanes;
+          ? removeSplitLayoutPane(state.paneLayout, "terminal")
+          : state.paneLayout;
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
       return {
         terminalTabs: remaining,
         activeTerminalTabId: nextActive,
         terminalOpen: remaining.length > 0 ? state.terminalOpen : false,
-        openPanes: nextPanes.length > 0 ? nextPanes : ["chat"]
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout)
       };
     });
   },

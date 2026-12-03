@@ -106,7 +106,7 @@ const ChatMessageItem: React.FC<{
   if (message.role === "user") {
     return (
       <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2`}>
-        <div className="max-w-[82%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)] shadow-xs">
+        <div className="max-w-[82%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)]">
           <div className="whitespace-pre-wrap">{message.text}</div>
         </div>
         {userAvatar && (
@@ -124,7 +124,7 @@ const ChatMessageItem: React.FC<{
   return (
     <div className={`mx-auto w-full ${widthClass}`}>
       <div className="flex items-start gap-3">
-        <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+        <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--text-primary)]">
           <EquaxisMark className="h-3.5 w-3.5" />
         </div>
         <div className="min-w-0 flex-1">
@@ -262,7 +262,7 @@ export const ChatModeView: React.FC = () => {
 
   const composerCard = (
     <div className={`relative mx-auto w-full ${widthClass}`}>
-      <div className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-4 pt-3.5 pb-2.5 shadow-sm transition-colors focus-within:border-[var(--accent-primary)]/70">
+      <div className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-4 pt-3.5 pb-2.5 transition-colors focus-within:border-[var(--accent-primary)]/70">
         <textarea
           ref={textareaRef}
           rows={2}
@@ -274,11 +274,7 @@ export const ChatModeView: React.FC = () => {
               void handleSend();
             }
           }}
-          placeholder={
-            isZh
-              ? "输入任何问题、方案探讨或写作任务… (Enter 发送，Shift+Enter 换行)"
-              : "Ask anything, brainstorm ideas, or draft text… (Enter to send, Shift+Enter for newline)"
-          }
+          placeholder={isZh ? "输入问题..." : "Ask anything..."}
           className="max-h-[200px] min-h-[48px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none"
         />
 
@@ -296,7 +292,10 @@ export const ChatModeView: React.FC = () => {
               </button>
 
               {modelMenuOpen && (
-                <div className="absolute bottom-full left-0 z-30 mb-1.5 max-h-64 w-64 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-xl">
+                <div
+                  style={{ boxShadow: "var(--shadow-popover)" }}
+                  className="eq-modal-enter absolute bottom-full left-0 z-30 mb-1.5 max-h-64 w-64 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+                >
                   {models.length === 0 ? (
                     <div className="px-3 py-2 text-[12px] text-[var(--text-muted)]">
                       {isZh ? "未探测到可用模型" : "No models detected"}
@@ -361,7 +360,7 @@ export const ChatModeView: React.FC = () => {
                 type="button"
                 onClick={() => void abortAgent()}
                 aria-label={isZh ? "停止生成" : "Stop generating"}
-                className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-white transition-colors hover:bg-[var(--accent-hover)]"
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
               </button>
@@ -371,7 +370,7 @@ export const ChatModeView: React.FC = () => {
                 onClick={() => void handleSend()}
                 disabled={!draft.trim()}
                 aria-label={isZh ? "发送消息" : "Send message"}
-                className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-white transition-all hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-all hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <ArrowUp className="h-4 w-4" />
               </button>
@@ -387,18 +386,13 @@ export const ChatModeView: React.FC = () => {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center overflow-y-auto bg-[var(--bg-canvas)] px-6 py-10">
         <div className={`flex w-full ${widthClass} flex-col items-center`}>
-          <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+          <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--text-primary)]">
             <EquaxisMark className="h-6 w-6" />
           </div>
 
-          <h1 className="font-display-equaxis text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
+          <h1 className="font-display-equaxis mb-7 text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
             {isZh ? "今天想探讨点什么？" : "How can I help you today?"}
           </h1>
-          <p className="mt-2 mb-7 text-center text-[13.5px] text-[var(--text-secondary)]">
-            {isZh
-              ? "专注通用问答、方案推演与文字创作 · 无代码工具栏干扰"
-              : "Focused general conversation, reasoning & writing — free of workspace clutter"}
-          </p>
 
           {composerCard}
         </div>
@@ -430,7 +424,8 @@ export const ChatModeView: React.FC = () => {
         <button
           type="button"
           onClick={scrollToBottom}
-          className="absolute bottom-36 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] text-[var(--text-primary)] shadow-lg transition-colors hover:bg-[var(--bg-surface)]"
+          style={{ boxShadow: "var(--shadow-popover)" }}
+          className="absolute bottom-36 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface)]"
         >
           <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           <span>{isZh ? "回到底部" : "Jump to latest"}</span>

@@ -8,12 +8,10 @@ import {
   FolderPlus,
   Lock,
   Monitor,
-  Moon,
   RefreshCw,
   Shield,
   ShieldAlert,
   ShieldCheck,
-  Sun,
   Table2,
   Trash2,
   Upload,
@@ -33,7 +31,6 @@ import {
   type PrivacyOverviewData,
   type ResponseFontOption,
   type SettingsExportBundle,
-  type ThemePreference,
   type TranscriptTextSize,
   type TranscriptWidthOption,
   type UsageModeBreakdown,
@@ -43,6 +40,7 @@ import {
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
 import { highlightCodeToHtml } from "../../lib/shiki";
+import { BRAND_THEME_META, BRAND_THEME_ORDER } from "../../lib/spring";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   SegmentedControl,
@@ -56,9 +54,9 @@ const ACCENT_PRESETS: Array<{
   id: AccentColorOption;
   labelZh: string;
   labelEn: string;
-  swatch: string;
+  swatch?: string;
 }> = [
-  { id: "teal", labelZh: "玉青 (默认)", labelEn: "Mineral Teal", swatch: "#22B8A6" },
+  { id: "teal", labelZh: "主题原色 (默认)", labelEn: "Theme Native" },
   { id: "cobalt", labelZh: "钴蓝", labelEn: "Cobalt Blue", swatch: "#3B82F6" },
   { id: "emerald", labelZh: "翡翠绿", labelEn: "Emerald", swatch: "#10B981" },
   { id: "amber", labelZh: "琥珀金", labelEn: "Amber", swatch: "#F59E0B" }
@@ -107,6 +105,8 @@ function formatTokenCount(n: number): string {
 
 export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   const settings = useDesktopStore((s) => s.settings);
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
+  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const isZh = settings.appearance.locale === "zh";
 
@@ -141,25 +141,17 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
     <div className="space-y-6">
       <SettingSection
         title={isZh ? "个人资料与全局指令" : "Profile"}
-        description={
-          isZh
-            ? "设置头像标识、角色背景与全工作区共享的 Equaxis 偏好指令。"
-            : "Configure your profile identity and persistent instructions across Equaxis sessions."
-        }
         action={
           savedFlag ? (
             <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--status-ok)]">
               <Check className="h-3.5 w-3.5" />
-              {isZh ? "已自动保存" : "Saved"}
+              {isZh ? "已保存" : "Saved"}
             </span>
           ) : null
         }
       >
         <SettingRow
           title={isZh ? "头像与昵称" : "Avatar & Display Name"}
-          description={
-            isZh ? "展示在会话用户气泡右侧；支持首字母或自定义字符" : "Displayed beside your messages in chat threads"
-          }
           control={
             <div className="flex items-center gap-2.5">
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--accent-soft)] text-[11.5px] font-semibold text-[var(--accent-primary)]">
@@ -195,7 +187,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
         />
 
         <SettingRow
-          title={isZh ? "最贴合你的工作角色" : "What best describes your work?"}
+          title={isZh ? "工作角色" : "What best describes your work?"}
           control={
             <SelectControl
               value={settings.profile.workRole}
@@ -216,21 +208,14 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
 
         <div className="space-y-2 px-4 py-3.5">
           <div className="flex items-center justify-between gap-2">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                {isZh ? "给 Equaxis 的全局指令" : "Instructions for Equaxis"}
-              </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {isZh
-                  ? "每次发送给 Agent 时都会附带这些偏好（留空则零额外注入）。"
-                  : "Injected into prompts across sessions when non-empty (zero overhead when blank)."}
-              </p>
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              {isZh ? "全局指令" : "Instructions for Equaxis"}
             </div>
             {globalInstructions !== settings.profile.globalInstructions && (
               <button
                 type="button"
                 onClick={() => void commitProfilePatch({ globalInstructions })}
-                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {isZh ? "保存指令" : "Save"}
               </button>
@@ -247,82 +232,115 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
             }}
             placeholder={
               isZh
-                ? "例如：保持解释简洁直击要点，代码修改附带最小验证命令。"
-                : "e.g. keep explanations brief and to the point, include exact verification commands"
+                ? "例如：保持回答简洁直击要点..."
+                : "e.g. keep explanations brief and to the point"
             }
             className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
       </SettingSection>
 
-      <SettingSection
-        title={isZh ? "外观与排版" : "Appearance"}
-        description={
-          isZh
-            ? "Equaxis Obsidian 深岩 / Porcelain 瓷白原创双主题、强调色与排版引擎。"
-            : "Equaxis Obsidian / Porcelain themes, accent presets, typography, and motion."
-        }
-      >
-        <SettingRow
-          title={isZh ? "主题模式" : "Theme"}
-          description={
-            isZh
-              ? "支持跟随操作系统浅/深切换，或锁定深岩暗色 / 瓷白浅色"
-              : "Follow your OS appearance or lock to Obsidian Dark / Porcelain Light"
-          }
-          control={
-            <SegmentedControl<ThemePreference>
-              value={settings.appearance.theme}
-              onChange={(theme) => void updateSettings({ appearance: { theme } })}
-              options={[
-                {
-                  value: "system",
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      <Monitor className="h-3.5 w-3.5" />
-                      <span>{isZh ? "系统" : "System"}</span>
-                    </span>
-                  )
-                },
-                {
-                  value: "light",
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      <Sun className="h-3.5 w-3.5" />
-                      <span>{isZh ? "浅色" : "Light"}</span>
-                    </span>
-                  )
-                },
-                {
-                  value: "dark",
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      <Moon className="h-3.5 w-3.5" />
-                      <span>{isZh ? "深色" : "Dark"}</span>
-                    </span>
-                  )
-                }
-              ]}
-            />
-          }
-        />
+      <SettingSection title={isZh ? "外观与排版" : "Appearance"}>
+        <div className="space-y-3 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              {isZh ? "桌面主题气质" : "Theme"}
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void updateSettings({
+                  appearance: {
+                    theme:
+                      settings.appearance.theme === "system"
+                        ? brandTheme === "obsidian"
+                          ? "dark"
+                          : "light"
+                        : "system"
+                  }
+                })
+              }
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11.5px] font-medium transition-colors ${
+                settings.appearance.theme === "system"
+                  ? "border-[var(--accent-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+              }`}
+            >
+              <Monitor className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <span>{isZh ? "跟随系统" : "Follow OS"}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {BRAND_THEME_ORDER.map((id) => {
+              const meta = BRAND_THEME_META[id];
+              const active = brandTheme === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setBrandTheme(id)}
+                  className={`group flex flex-col gap-2.5 rounded-xl border p-3 text-left transition-all active:scale-[0.985] ${
+                    active
+                      ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                  }`}
+                >
+                  <div
+                    className="flex h-11 w-full items-center justify-between rounded-md border px-2.5"
+                    style={{
+                      backgroundColor: meta.bgHex,
+                      borderColor: meta.isDark ? "rgba(255,255,255,0.10)" : "rgba(22,34,46,0.12)"
+                    }}
+                  >
+                    <div
+                      className="flex h-6 flex-1 items-center justify-between rounded-md px-2"
+                      style={{ backgroundColor: meta.cardHex }}
+                    >
+                      <span
+                        className="h-1.5 w-8 rounded-full"
+                        style={{ backgroundColor: meta.accentHex }}
+                      />
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: meta.signalHex }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-1.5">
+                    <div className="min-w-0">
+                      <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        {isZh ? meta.nameZh : meta.nameEn}
+                      </div>
+                      <div className="mt-0.5 line-clamp-1 text-[10.5px] text-[var(--text-muted)]">
+                        {isZh ? meta.descZh : meta.descEn}
+                      </div>
+                    </div>
+                    {active && (
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         <SettingRow
-          title={isZh ? "品牌强调色" : "Accent color"}
-          description={
-            isZh ? "自定义高亮按钮、激活状态与知识图谱焦点色彩" : "Accent hue for primary actions and active surfaces"
-          }
+          title={isZh ? "强调色" : "Accent color"}
           control={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {ACCENT_PRESETS.map((preset) => {
                 const active = settings.appearance.accentColor === preset.id;
+                const swatchColor = preset.swatch ?? BRAND_THEME_META[brandTheme].swatchHex;
                 return (
                   <button
                     key={preset.id}
                     type="button"
                     title={isZh ? preset.labelZh : preset.labelEn}
                     onClick={() => void updateSettings({ appearance: { accentColor: preset.id } })}
-                    className={`flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                    className={`flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
                       active
                         ? "border-[var(--accent-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]"
                         : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
@@ -330,9 +348,9 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                   >
                     <span
                       className="h-2.5 w-2.5 rounded-full"
-                      style={{ backgroundColor: preset.swatch }}
+                      style={{ backgroundColor: swatchColor }}
                     />
-                    <span>{isZh ? preset.labelZh.split(" ")[0] : preset.labelEn.split(" ")[0]}</span>
+                    <span>{isZh ? preset.labelZh.split(" ")[0] : preset.labelEn}</span>
                   </button>
                 );
               })}
@@ -356,35 +374,29 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
 
         <SettingRow
           title={isZh ? "界面字体" : "Interface font"}
-          description={
-            isZh ? "作用于菜单、侧栏与所有面板控件" : "Font for the whole interface — menus, sidebars, and panels"
-          }
           control={
             <SelectControl<InterfaceFontOption>
               value={settings.appearance.interfaceFont}
               onChange={(interfaceFont) => void updateSettings({ appearance: { interfaceFont } })}
               options={[
-                { value: "sans", label: "Equaxis Sans (Inter)" },
-                { value: "system", label: isZh ? "系统默认 (System UI)" : "System UI" },
-                { value: "serif", label: isZh ? "编辑衬线 (Serif)" : "Editorial Serif" }
+                { value: "sans", label: "IBM Plex Sans (默认)" },
+                { value: "system", label: isZh ? "系统默认" : "System UI" },
+                { value: "serif", label: isZh ? "衬线体" : "Serif" }
               ]}
             />
           }
         />
 
         <SettingRow
-          title={isZh ? "回复正文排版字体" : "Response font"}
-          description={
-            isZh ? "应用于对话流 AI 回答的正文 Markdown 内容" : "Font used to render assistant Markdown replies"
-          }
+          title={isZh ? "回复字体" : "Response font"}
           control={
             <SelectControl<ResponseFontOption>
               value={settings.appearance.responseFont}
               onChange={(responseFont) => void updateSettings({ appearance: { responseFont } })}
               options={[
-                { value: "serif", label: isZh ? "衬线阅读体 (Serif)" : "Editorial Serif" },
-                { value: "sans", label: isZh ? "现代无衬线 (Sans)" : "Modern Sans" },
-                { value: "mono", label: isZh ? "等宽工程体 (Mono)" : "Monospace" }
+                { value: "sans", label: "IBM Plex Sans (默认)" },
+                { value: "serif", label: isZh ? "衬线体" : "Serif" },
+                { value: "mono", label: "IBM Plex Mono" }
               ]}
             />
           }
@@ -409,17 +421,14 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
 
         <SettingRow
           title={isZh ? "动效与过渡" : "Motion"}
-          description={
-            isZh ? "选择「减弱」可关闭界面微动画以降低视觉干扰" : "Reduce transitions and animations across the workbench"
-          }
           control={
             <SelectControl<MotionPreference>
               value={settings.appearance.motion}
               onChange={(motion) => void updateSettings({ appearance: { motion } })}
               options={[
                 { value: "system", label: isZh ? "跟随系统" : "System" },
-                { value: "full", label: isZh ? "完整动效" : "Full" },
-                { value: "reduced", label: isZh ? "减弱动画" : "Reduced" }
+                { value: "full", label: isZh ? "完整" : "Full" },
+                { value: "reduced", label: isZh ? "减弱" : "Reduced" }
               ]}
             />
           }
@@ -468,102 +477,56 @@ export const PrivacyTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* 推理端点与隐私边界透明卡片 */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/75 p-4">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="text-[12.5px] leading-relaxed text-[var(--text-primary)]">
-            {overview ? (
-              overview.isLocalEndpoint ? (
-                isZh ? (
-                  <>
-                    当前正通过本地/自建推理网关（<code className="font-mono text-[var(--accent-primary)]">{overview.endpointHost}</code>，Provider:{" "}
-                    <code className="font-mono">{overview.defaultProvider}</code>）运行 Equaxis。对话正文仅发送至该推理端点，不上传至任何第三方遥测服务器。
-                  </>
-                ) : (
-                  <>
-                    You are running Equaxis through your local/self-hosted inference endpoint (
-                    <code className="font-mono text-[var(--accent-primary)]">{overview.endpointHost}</code>, provider:{" "}
-                    <code className="font-mono">{overview.defaultProvider}</code>). Prompts and workspace contents go directly there.
-                  </>
-                )
-              ) : isZh ? (
-                <>
-                  当前默认模型提供商为 <code className="font-mono text-[var(--accent-primary)]">{overview.defaultProvider}</code>（端点：
-                  <code className="font-mono">{overview.endpointHost}</code>）。Equaxis 仅将本机工作区对话发送至你显式配置的模型端点。
-                </>
-              ) : (
-                <>
-                  Equaxis routes inference requests to your configured provider{" "}
-                  <code className="font-mono text-[var(--accent-primary)]">{overview.defaultProvider}</code> (
-                  <code className="font-mono">{overview.endpointHost}</code>).
-                </>
-              )
-            ) : loading ? (
-              isZh ? "正在探测推理端点配置与遥测边界..." : "Inspecting endpoint & telemetry boundaries..."
-            ) : (
-              isZh ? "所有会话、记忆与审计日志均默认本地存储在 ~/.equaxis 与工作区 .pi/runtime。" : "Sessions, memory, and audit traces are stored locally by default."
-            )}
-          </div>
-          {overview && (
-            <span
-              className={`shrink-0 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-medium ${
-                overview.isLocalEndpoint
-                  ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                  : "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-              }`}
-            >
-              {overview.isLocalEndpoint
-                ? isZh ? "本地推理" : "Local Endpoint"
-                : overview.defaultProvider}
-            </span>
-          )}
+      {/* 紧凑推理端点与隐私状态条 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/75 px-4 py-3 text-[12px]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[var(--text-secondary)]">
+          <span>
+            {isZh ? "端点" : "Endpoint"}:{" "}
+            <code className="font-mono text-[var(--accent-primary)]">
+              {overview?.endpointHost ?? (loading ? "..." : "local")}
+            </code>
+          </span>
+          <span>
+            Provider:{" "}
+            <code className="font-mono text-[var(--text-primary)]">
+              {overview?.defaultProvider ?? "—"}
+            </code>
+          </span>
+          <span>
+            OTLP:{" "}
+            <code className="font-mono text-[var(--text-primary)]">
+              {overview?.otlpEnabled ? overview.otlpEndpoint || "on" : isZh ? "仅本地" : "local"}
+            </code>
+          </span>
+          <span>
+            {isZh ? "脱敏" : "Redact"}:{" "}
+            <code className="font-mono text-[var(--text-primary)]">
+              {settings.privacy.redactDiagnostics ? "full" : "minimal"}
+            </code>
+          </span>
         </div>
-
-        <div className="mt-4 grid grid-cols-1 gap-4 text-[12px] sm:grid-cols-2">
-          <div>
-            <div className="font-semibold text-[var(--text-secondary)]">
-              {isZh ? "保留在本地的数据" : "Kept locally on this machine"}
-            </div>
-            <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[var(--text-muted)]">
-              <li>{isZh ? "API Key、SSH 配置与项目凭据绝不会写入日志或导出包" : "API keys, SSH configs, and credentials stay strictly local"}</li>
-              <li>{isZh ? "会话记录、File Memory 知识图谱与审批决策文件" : "Session transcripts, Memory graph, and approval records"}</li>
-              <li>{isZh ? "Telemetry 遥测审计完全落盘在本机" : "Telemetry traces stay on local disk unless OTLP is configured"}</li>
-            </ul>
-          </div>
-          <div>
-            <div className="font-semibold text-[var(--text-secondary)]">
-              {isZh ? "遥测与环境状态" : "Telemetry & runtime status"}
-            </div>
-            <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[var(--text-muted)]">
-              <li>
-                OTLP Export:{" "}
-                <span className="font-mono text-[var(--text-secondary)]">
-                  {overview?.otlpEnabled ? overview.otlpEndpoint || "enabled" : isZh ? "未启用（仅本地）" : "Disabled (local only)"}
-                </span>
-              </li>
-              <li>
-                {isZh ? "脱敏模式：" : "Redaction: "}
-                <span className="font-mono text-[var(--text-secondary)]">
-                  {settings.privacy.redactDiagnostics ? "full" : "minimal"}
-                </span>
-              </li>
-              <li>
-                {isZh ? "沙箱隔离：" : "Sandbox: "}
-                <span className="font-mono text-[var(--text-secondary)]">
-                  {sandboxed ? translate(locale, "sandboxedBadge") : translate(locale, "hostBadge")}
-                </span>
-              </li>
-            </ul>
-          </div>
-        </div>
+        <span
+          className={`shrink-0 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-medium ${
+            sandboxed
+              ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+              : overview?.isLocalEndpoint
+                ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                : "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+          }`}
+        >
+          {sandboxed
+            ? translate(locale, "sandboxedBadge")
+            : overview?.isLocalEndpoint
+              ? isZh
+                ? "本地推理"
+                : "Local"
+              : translate(locale, "hostBadge")}
+        </span>
       </div>
 
-      <SettingSection title={isZh ? "隐私与诊断偏好" : "Privacy controls"}>
+      <SettingSection title={isZh ? "隐私与诊断" : "Privacy"}>
         <SettingRow
-          title={isZh ? "导出与诊断报告脱敏" : "Redact credentials in diagnostics"}
-          description={
-            isZh ? "在生成错误诊断包与系统健康状态时自动掩码密钥与 Token" : "Mask tokens, keys, and query credentials in exported diagnostics"
-          }
+          title={isZh ? "导出与诊断脱敏" : "Redact credentials in diagnostics"}
           control={
             <ToggleSwitch
               checked={settings.privacy.redactDiagnostics}
@@ -575,10 +538,7 @@ export const PrivacyTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "启用本地用量与耗时遥测" : "Record local usage telemetry"}
-          description={
-            isZh ? "用于在 Usage 视图统计本地 Token 与工具延迟分布" : "Powers local Usage analytics and latency metrics"
-          }
+          title={isZh ? "记录本地用量与耗时" : "Record local usage telemetry"}
           control={
             <ToggleSwitch
               checked={settings.privacy.localTelemetryEnabled}
@@ -590,10 +550,7 @@ export const PrivacyTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "启动时检查版本更新" : "Check for updates on startup"}
-          description={
-            isZh ? "仅查询公开版本元信息，不携带任何会话或代码数据" : "Optional version check only; sends no workspace data"
-          }
+          title={isZh ? "启动时检查更新" : "Check for updates on startup"}
           control={
             <ToggleSwitch
               checked={settings.privacy.checkUpdatesOnStart}
@@ -609,14 +566,9 @@ export const PrivacyTab: React.FC = () => {
       {/* 6 档权限护栏与沙箱策略（完整保留原功能） */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              {isZh ? "6 档权限与沙箱护栏" : "6-Tier Permission Guardrails"}
-            </h3>
-            <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-              {translate(locale, "settingsPermissionsIntro")}
-            </p>
-          </div>
+          <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+            {isZh ? "权限模式" : "Permission Mode"}
+          </h3>
           <span
             className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
               sandboxed
@@ -750,17 +702,8 @@ export const UsageTab: React.FC = () => {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p className="text-[12.5px] text-[var(--text-secondary)]">
-            {isZh
-              ? "聚合本机 Chat、Cowork 与 Code 模式 Token 消耗统计，仅读取本地遥测与会话记录。"
-              : "Token usage on this device across Chat, Cowork, and Code from local telemetry and session logs."}
-          </p>
-          {data?.sourceLabel && (
-            <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-              Source: {data.sourceLabel}
-            </div>
-          )}
+        <div className="font-mono text-[11px] text-[var(--text-muted)]">
+          {data?.sourceLabel ? `Source: ${data.sourceLabel}` : isZh ? "本地统计" : "Local metrics"}
         </div>
 
         <div className="flex items-center gap-2">
@@ -910,11 +853,6 @@ export const UsageTab: React.FC = () => {
               <p className="text-[12.5px] text-[var(--text-secondary)]">
                 {isZh ? `最近 ${days} 天暂无已记录的 Token 消耗` : `No recorded token usage in the last ${days} days`}
               </p>
-              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                {isZh
-                  ? "与 Agent 对话或运行工作流后，统计数据将自动呈现在此。"
-                  : "Start a session or run tasks to populate local usage telemetry."}
-              </p>
             </div>
           ) : (
             <div className="w-full overflow-x-auto">
@@ -937,7 +875,7 @@ export const UsageTab: React.FC = () => {
                         textAnchor="end"
                         fill="var(--text-muted)"
                         fontSize="9"
-                        fontFamily="JetBrains Mono, monospace"
+                        fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
                       >
                         {ratio === 0 ? "0" : formatTokenCount(maxDailyTotal * ratio)}
                       </text>
@@ -1011,7 +949,7 @@ export const UsageTab: React.FC = () => {
                 {/* Start / Mid / End Date Labels */}
                 {daily.length > 0 && (
                   <>
-                    <text x="48" y="168" fill="var(--text-muted)" fontSize="9.5" fontFamily="JetBrains Mono, monospace">
+                    <text x="48" y="168" fill="var(--text-muted)" fontSize="9.5" fontFamily="IBM Plex Mono, JetBrains Mono, monospace">
                       {daily[0].date.slice(5)}
                     </text>
                     <text
@@ -1020,7 +958,7 @@ export const UsageTab: React.FC = () => {
                       textAnchor="middle"
                       fill="var(--text-muted)"
                       fontSize="9.5"
-                      fontFamily="JetBrains Mono, monospace"
+                      fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
                     >
                       {daily[Math.floor(daily.length / 2)].date.slice(5)}
                     </text>
@@ -1030,7 +968,7 @@ export const UsageTab: React.FC = () => {
                       textAnchor="end"
                       fill="var(--text-muted)"
                       fontSize="9.5"
-                      fontFamily="JetBrains Mono, monospace"
+                      fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
                     >
                       {daily[daily.length - 1].date.slice(5)}
                     </text>
@@ -1237,12 +1175,7 @@ export const CodeTab: React.FC = () => {
 
         <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
           <SettingRow
-            title={isZh ? "自定义代码字体" : "Code font"}
-            description={
-              isZh
-                ? "设置等宽字体，实时同步到代码高亮块与 Rust 集成终端"
-                : "Set a custom monospace font for code blocks, diffs, and the integrated terminal"
-            }
+            title={isZh ? "代码字体" : "Code font"}
             control={
               <input
                 value={codeFontInput}
@@ -1264,11 +1197,6 @@ export const CodeTab: React.FC = () => {
           />
           <SettingRow
             title={isZh ? "代码字号" : "Code font size"}
-            description={
-              isZh
-                ? "作用于代码块、Diff 差异、文件编辑器与集成终端输出"
-                : "Applies to open files, diffs, code blocks, command output, and the terminal"
-            }
             control={
               <SelectControl<string>
                 value={String(settings.code.codeFontSize)}
@@ -1296,20 +1224,15 @@ export const CodeTab: React.FC = () => {
               value={settings.code.transcriptWidth}
               onChange={(transcriptWidth) => void updateSettings({ code: { transcriptWidth } })}
               options={[
-                { value: "narrow", label: isZh ? "紧凑居窄 (Narrow)" : "Narrow" },
-                { value: "wide", label: isZh ? "宽幅阅读 (Wide)" : "Wide" },
-                { value: "full", label: isZh ? "铺满画布 (Full)" : "Full width" }
+                { value: "narrow", label: isZh ? "紧凑" : "Narrow" },
+                { value: "wide", label: isZh ? "宽幅" : "Wide" },
+                { value: "full", label: isZh ? "铺满" : "Full width" }
               ]}
             />
           }
         />
         <SettingRow
-          title={isZh ? "默认思考过程展开视图" : "Default transcript view"}
-          description={
-            isZh
-              ? "新建或切换会话时思考过程和工具详情的默认展开级别"
-              : "Initial expansion state for reasoning traces and tool outputs"
-          }
+          title={isZh ? "默认展开视图" : "Default transcript view"}
           control={
             <SegmentedControl<DefaultTranscriptView>
               value={settings.code.defaultTranscriptView}
@@ -1328,12 +1251,8 @@ export const CodeTab: React.FC = () => {
 
       <SettingSection title={isZh ? "会话与运行策略" : "Sessions"}>
         <SettingRow
-          title={isZh ? "允许在沙箱中启用 Bypass 权限模式" : "Allow bypass permissions mode"}
-          description={
-            isZh
-              ? "开启后仅允许在容器/bwrap/OS 隔离沙箱内切换到 Bypass；宿主机模式始终由安全策略硬拦截。"
-              : "Allows Bypass tier only inside isolated sandboxes; host environment always blocks Bypass."
-          }
+          title={isZh ? "允许沙箱内 Bypass 权限模式" : "Allow bypass permissions mode"}
+          description={isZh ? "仅在隔离沙箱内生效" : "Sandbox environments only"}
           control={
             <ToggleSwitch
               checked={settings.code.allowBypassInSandbox}
@@ -1345,12 +1264,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "多智能体并行编排工作流" : "Parallel multi-agent workflows"}
-          description={
-            isZh
-              ? "允许复杂任务并发调度多个隔离工作树与子智能体（注意会更快消耗 Token 额度）。"
-              : "Let Equaxis coordinate parallel subagents for complex tasks."
-          }
+          title={isZh ? "多智能体并行编排" : "Parallel multi-agent workflows"}
           control={
             <ToggleSwitch
               checked={settings.code.parallelWorkflows}
@@ -1362,12 +1276,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "任务需要关注时任务栏闪烁提醒" : "Draw attention on notifications"}
-          description={
-            isZh
-              ? "应用处于后台且 Agent 完成响应或触发高危审批时，闪烁任务栏提示。"
-              : "Flash the taskbar button when Equaxis needs attention and window isn't focused."
-          }
+          title={isZh ? "需要关注时任务栏闪烁" : "Draw attention on notifications"}
           control={
             <ToggleSwitch
               checked={settings.code.notifyAttention}
@@ -1377,12 +1286,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "Agent 运行期间保持计算机唤醒" : "Keep computer awake while working"}
-          description={
-            isZh
-              ? "任务执行时防止系统自动休眠中断命令；显示器仍可息屏，合盖行为不受影响。"
-              : "Prevent idle sleep while an active session is running."
-          }
+          title={isZh ? "运行期间保持计算机唤醒" : "Keep computer awake while working"}
           control={
             <ToggleSwitch
               checked={settings.code.keepAwakeWhileWorking}
@@ -1395,7 +1299,7 @@ export const CodeTab: React.FC = () => {
         />
         <SettingRow
           indented
-          title={isZh ? "使用电池供电时同样保持唤醒" : "Keep awake on battery power"}
+          title={isZh ? "使用电池供电时保持唤醒" : "Keep awake on battery power"}
           control={
             <ToggleSwitch
               checked={settings.code.keepAwakeOnBattery}
@@ -1408,10 +1312,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "输入框下一步指令建议" : "Prompt suggestions"}
-          description={
-            isZh ? "在每轮回答结束后于输入框给出可选后续操作提示。" : "Show suggested follow-up prompts in the message box."
-          }
+          title={isZh ? "下一步指令建议" : "Prompt suggestions"}
           control={
             <ToggleSwitch
               checked={settings.code.promptSuggestions}
@@ -1423,12 +1324,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "生成简明总结与后续步骤" : "Summary and next steps"}
-          description={
-            isZh
-              ? "关闭后将告知 Agent 回复末尾不附加总结/下一步建议清单。"
-              : "Show concise summary and recommended next actions after responses."
-          }
+          title={isZh ? "生成总结与后续步骤" : "Summary and next steps"}
           control={
             <ToggleSwitch
               checked={settings.code.summaryAndNextSteps}
@@ -1441,11 +1337,6 @@ export const CodeTab: React.FC = () => {
         />
         <SettingRow
           title={isZh ? "自动归档长期未活跃会话" : "Archive inactive sessions"}
-          description={
-            isZh
-              ? "定期归档超过指定天数未活动、非置顶且未运行的本地会话（Worktree 变更安全保留）。"
-              : "Automatically archive unpinned idle sessions after a period of inactivity."
-          }
           control={
             <SelectControl<InactiveArchivePolicy>
               value={settings.code.archiveInactiveSessions}
@@ -1453,7 +1344,7 @@ export const CodeTab: React.FC = () => {
                 void updateSettings({ code: { archiveInactiveSessions } })
               }
               options={[
-                { value: "never", label: isZh ? "从不 (Never)" : "Never" },
+                { value: "never", label: isZh ? "从不" : "Never" },
                 { value: "7d", label: isZh ? "7 天后" : "After 7 days" },
                 { value: "14d", label: isZh ? "14 天后" : "After 14 days" },
                 { value: "30d", label: isZh ? "30 天后" : "After 30 days" }
@@ -1462,18 +1353,13 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "隔离 Worktree 存储位置" : "Worktree location"}
-          description={
-            isZh
-              ? "决定新建隔离代码工作树创建在项目内部 .worktrees 还是全局 ~/.equaxis"
-              : "Where to store Git worktrees for isolated coding sessions"
-          }
+          title={isZh ? "隔离 Worktree 位置" : "Worktree location"}
           control={
             <SelectControl<WorktreeLocationOption>
               value={settings.code.worktreeLocation}
               onChange={(worktreeLocation) => void updateSettings({ code: { worktreeLocation } })}
               options={[
-                { value: "inside-project", label: isZh ? "项目内部 (Inside project)" : "Inside project" },
+                { value: "inside-project", label: isZh ? "项目内部" : "Inside project" },
                 { value: "global-equaxis", label: isZh ? "全局目录 (~/.equaxis)" : "Global (~/.equaxis)" }
               ]}
             />
@@ -1481,11 +1367,6 @@ export const CodeTab: React.FC = () => {
         />
         <SettingRow
           title={isZh ? "异常时自动切换备用模型" : "Auto switch fallback models"}
-          description={
-            isZh
-              ? "开启后当主模型限流或不可用时由路由策略无缝切向已配置的备用提供商。"
-              : "Automatically fall back to configured secondary model providers when flagged."
-          }
           control={
             <ToggleSwitch
               checked={settings.code.autoSwitchModels}
@@ -1496,20 +1377,15 @@ export const CodeTab: React.FC = () => {
         />
         <SettingRow
           title={isZh ? "默认输出风格" : "Output style"}
-          description={
-            isZh
-              ? "结构化定制 Agent 回答语气与详略度（选择 Default 时不增加提示词体积）。"
-              : "Structures how Equaxis formats responses in coding sessions."
-          }
           control={
             <SelectControl<OutputStyleOption>
               value={settings.code.outputStyle}
               onChange={(outputStyle) => void updateSettings({ code: { outputStyle } })}
               options={[
-                { value: "default", label: isZh ? "默认 (Default)" : "Default" },
-                { value: "concise", label: isZh ? "精炼极简 (Concise)" : "Concise" },
-                { value: "detailed", label: isZh ? "详尽推导 (Detailed)" : "Detailed" },
-                { value: "technical", label: isZh ? "硬核工程 (Technical)" : "Technical" }
+                { value: "default", label: isZh ? "默认" : "Default" },
+                { value: "concise", label: isZh ? "精炼" : "Concise" },
+                { value: "detailed", label: isZh ? "详尽" : "Detailed" },
+                { value: "technical", label: isZh ? "工程" : "Technical" }
               ]}
             />
           }
@@ -1627,15 +1503,8 @@ export const CoworkTab: React.FC = () => {
 
         <div className="space-y-3 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                {isZh ? "受信任的 Cowork 文件夹" : "Trusted Cowork folders"}
-              </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {isZh
-                  ? "受信任目录在启动时自动纳入工作区读写白名单（为防误伤系统，严禁信任磁盘根目录）。"
-                  : "Authorized local directories accessible to Cowork teammates without re-authorization."}
-              </p>
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              {isZh ? "受信任的 Cowork 文件夹" : "Trusted Cowork folders"}
             </div>
             <button
               type="button"
@@ -1688,15 +1557,8 @@ export const CoworkTab: React.FC = () => {
 
         <div className="space-y-2 px-4 py-3.5">
           <div className="flex items-center justify-between">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                {isZh ? "Cowork 全局协同指令" : "Global Cowork instructions"}
-              </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {isZh
-                  ? "定义队友协同、文件产物归档与汇报规范，会在执行指令时注入。"
-                  : "Applied to Cowork teammate orchestration and multi-step routines."}
-              </p>
+            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+              {isZh ? "Cowork 全局指令" : "Global Cowork instructions"}
             </div>
             {coworkInstr !== settings.cowork.globalInstructions && (
               <button
@@ -1706,7 +1568,7 @@ export const CoworkTab: React.FC = () => {
                   setSavedFlag(true);
                   window.setTimeout(() => setSavedFlag(false), 1500);
                 }}
-                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {isZh ? "保存" : "Save"}
               </button>
@@ -1846,19 +1708,9 @@ export const ImportExportTab: React.FC = () => {
         </div>
       )}
 
-      <SettingSection
-        title={isZh ? "导出配置备份" : "Export"}
-        description={
-          isZh
-            ? "生成版本化的本地 JSON 备份，方便迁移桌面工作台配置；自动过滤所有 API Key 与密钥。"
-            : "Export versioned desktop settings and connector policies to JSON (never includes API keys)."
-        }
-      >
+      <SettingSection title={isZh ? "导出配置备份" : "Export"}>
         <SettingRow
-          title={isZh ? "附带当前工作区会话元数据摘要" : "Include session summaries"}
-          description={
-            isZh ? "仅包含会话标题与消息计数元数据" : "Includes session titles, branches, and message counts only"
-          }
+          title={isZh ? "附带会话摘要" : "Include session summaries"}
           control={
             <ToggleSwitch
               checked={includeSessions}
@@ -1874,7 +1726,7 @@ export const ImportExportTab: React.FC = () => {
               type="button"
               disabled={busy}
               onClick={() => void handleExport()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <Download className="h-3.5 w-3.5" />
               <span>{isZh ? "导出 JSON..." : "Export..."}</span>
@@ -1883,14 +1735,7 @@ export const ImportExportTab: React.FC = () => {
         />
       </SettingSection>
 
-      <SettingSection
-        title={isZh ? "导入配置" : "Import"}
-        description={
-          isZh
-            ? "Equaxis 将全部配置与对话存储在本地设备。每次导入为一次性本地合并复制，不会跨设备自动同步。"
-            : "Each import is a one-time local copy and won't sync automatically across machines."
-        }
-      >
+      <SettingSection title={isZh ? "导入配置" : "Import"}>
         <SettingRow
           title={isZh ? "从 JSON 文件恢复配置与连接器策略" : "Import from Equaxis JSON bundle"}
           description={
@@ -1917,7 +1762,7 @@ export const ImportExportTab: React.FC = () => {
                   type="button"
                   disabled={busy}
                   onClick={() => void handleConfirmImport()}
-                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
                 >
                   {isZh ? "确认应用" : "Apply"}
                 </button>

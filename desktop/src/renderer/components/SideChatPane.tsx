@@ -71,11 +71,6 @@ export const SideChatPane: React.FC = () => {
             <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
               {translate(locale, "sideChatTitle")}
             </div>
-            <p className="mt-1 max-w-[240px] text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-              {locale === "zh"
-                ? "随手追问、速查语法或整理思路，对话记录不会写入主会话上下文。"
-                : "Ask quick side questions or brainstorm without polluting your main thread context."}
-            </p>
             <div className="mt-4 flex w-full max-w-[260px] flex-col gap-1.5">
               {quickChips.map((chip) => (
                 <button
@@ -173,7 +168,7 @@ export const SideChatPane: React.FC = () => {
             type="button"
             disabled={!draft.trim() || sideChatLoading}
             onClick={() => void handleSubmit()}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
           >
             <ArrowUp className="h-3.5 w-3.5" />
           </button>

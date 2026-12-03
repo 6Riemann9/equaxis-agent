@@ -615,7 +615,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       )}
 
       {/* Main Rounded Composer Card */}
-      <div className={`relative mx-auto w-full ${widthClass} rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-input)] shadow-sm transition-colors focus-within:border-[var(--accent-primary)]/70`}>
+      <div className={`relative mx-auto w-full ${widthClass} rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-input)] transition-colors focus-within:border-[var(--accent-primary)]/70`}>
         {/* Queued Inline Diff Comments Strip */}
         {reviewComments.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3.5 py-2">
@@ -939,7 +939,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 type="button"
                 onClick={() => void abortAgent()}
                 title={translate(locale, "stop")}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-white shadow-sm transition-colors hover:bg-[var(--accent-hover)]"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
               </button>
@@ -949,7 +949,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 onClick={() => void handleSubmit()}
                 disabled={!canSubmit}
                 title={translate(locale, "send")}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-white shadow-sm transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <ArrowUp className="h-4 w-4 stroke-[2.25]" />
               </button>
@@ -1162,7 +1162,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                   />
                   <button
                     type="submit"
-                    className="h-8 rounded-lg bg-[var(--accent-primary)] px-3 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                    className="h-8 rounded-lg bg-[var(--accent-primary)] px-3 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
                   >
                     {translate(locale, "applyPath")}
                   </button>
@@ -1249,7 +1249,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                     <button
                       type="submit"
                       disabled={creatingWt || !wtBranch.trim() || !cwd}
-                      className="h-7 shrink-0 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                      className="h-7 shrink-0 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
                     >
                       {creatingWt ? "..." : translate(locale, "createBtn")}
                     </button>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ChatModeView } from "./components/ChatModeView";
 import { CodeWorkspace } from "./components/CodeWorkspace";
 import { CommandPalette } from "./components/CommandPalette";
@@ -9,6 +9,9 @@ import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsModal } from "./components/SettingsModal";
 import { TopNavBar } from "./components/TopNavBar";
 import { useDesktopStore } from "./store/useDesktopStore";
+
+const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "customize"] as const;
+type RouteKey = (typeof ROUTE_ORDER)[number];
 
 export const App: React.FC = () => {
   const initDesktop = useDesktopStore((s) => s.initDesktop);
@@ -22,6 +25,24 @@ export const App: React.FC = () => {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280
   );
+
+  // 依据主视图路由索引变化方向计算 120fps 合成入场位移方向
+  const routeKey: RouteKey =
+    sidebarView === "cowork"
+      ? "cowork"
+      : sidebarView === "scheduled"
+        ? "scheduled"
+        : sidebarView === "customize"
+          ? "customize"
+          : topMode;
+  const prevRouteRef = useRef<RouteKey>(routeKey);
+  const enterDirRef = useRef<number>(8);
+  if (prevRouteRef.current !== routeKey) {
+    const prevIdx = ROUTE_ORDER.indexOf(prevRouteRef.current);
+    const nextIdx = ROUTE_ORDER.indexOf(routeKey);
+    enterDirRef.current = nextIdx >= prevIdx ? 8 : -8;
+    prevRouteRef.current = routeKey;
+  }
 
   useEffect(() => {
     void initDesktop();
@@ -122,21 +143,16 @@ export const App: React.FC = () => {
     : 0;
 
   const renderMainRoute = () => {
+    if (sidebarView === "cowork") {
+      return <CoworkModeView />;
+    }
     if (sidebarView === "scheduled") {
       return <ScheduledTasksView />;
     }
     if (sidebarView === "customize") {
       return <CustomizeView />;
     }
-    switch (topMode) {
-      case "chat":
-        return <ChatModeView />;
-      case "cowork":
-        return <CoworkModeView />;
-      case "code":
-      default:
-        return <CodeWorkspace />;
-    }
+    return topMode === "chat" ? <ChatModeView /> : <CodeWorkspace />;
   };
 
   return (
@@ -145,6 +161,7 @@ export const App: React.FC = () => {
         draggingSidebar ? "select-none" : ""
       }`}
     >
+      <div className="eq-paper-noise" aria-hidden="true" />
       <TopNavBar />
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -166,7 +183,13 @@ export const App: React.FC = () => {
         )}
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {renderMainRoute()}
+          <div
+            key={routeKey}
+            style={{ "--view-enter-y": `${enterDirRef.current}px` } as React.CSSProperties}
+            className="eq-view-enter flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            {renderMainRoute()}
+          </div>
         </main>
 
         {/* 拖拽期间防 iframe / xterm 吞噬 mousemove */}
