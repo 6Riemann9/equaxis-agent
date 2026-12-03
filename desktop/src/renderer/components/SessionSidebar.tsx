@@ -35,7 +35,6 @@ function formatRelativeTime(isoOrMs: string | number, locale: Locale): string {
 
 export const SessionSidebar: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
-  const bootstrap = useDesktopStore((s) => s.bootstrap);
   const sidebarView = useDesktopStore((s) => s.sidebarView);
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
@@ -57,8 +56,6 @@ export const SessionSidebar: React.FC = () => {
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
 
-  const engineOk = Boolean(bootstrap?.engineHealth?.ok);
-  const latencyMs = bootstrap?.engineHealth?.latencyMs;
   const enabledSchedulesCount = scheduledTasks.filter((t) => t.enabled).length;
 
   const filteredSessions = useMemo(() => {
@@ -400,34 +397,14 @@ export const SessionSidebar: React.FC = () => {
         )}
       </div>
 
-      {/* Bottom Status Bar: Rust Engine status + Settings trigger */}
-      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-3 py-2 text-[11.5px]">
-        <div
-          title={
-            engineOk
-              ? `${bootstrap?.engineHealth?.version ?? "equaxis-native"} (${latencyMs ?? "<1"}ms)`
-              : bootstrap?.engineHealth?.error ?? translate(locale, "engineUnavailable")
-          }
-          className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]"
-        >
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              engineOk ? "bg-[var(--status-ok)]" : "bg-[var(--status-warn)]"
-            }`}
-          />
-          <span className="truncate font-medium">
-            {engineOk
-              ? translate(locale, "engineStatusReady")
-              : translate(locale, "engineStatusOffline")}
-          </span>
-        </div>
-
+      {/* Bottom Bar: Settings trigger */}
+      <div className="border-t border-[var(--border-subtle)] p-2">
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          className="flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          <Settings className="h-3.5 w-3.5" />
+          <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           <span>{translate(locale, "settingsLabel")}</span>
         </button>
       </div>
