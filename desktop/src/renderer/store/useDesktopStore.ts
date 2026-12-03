@@ -75,7 +75,17 @@ export interface TerminalTabItem {
   recentOutput: string;
 }
 
+export type SecondaryPaneId = Exclude<WorkspacePaneId, "chat">;
+
 const PANE_LAYOUT_STORAGE_KEY = "equaxis.desktop.paneLayout.v1";
+const MINIMIZED_PANES_STORAGE_KEY = "equaxis.desktop.minimizedPanes.v1";
+const VALID_SECONDARY_PANES = new Set<string>([
+  "diff",
+  "files",
+  "terminal",
+  "preview",
+  "sidechat"
+]);
 
 function readInitialPaneLayout(): SplitLayoutNode {
   try {
@@ -92,6 +102,36 @@ function readInitialPaneLayout(): SplitLayoutNode {
 function persistPaneLayout(layout: SplitLayoutNode): void {
   try {
     localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function readInitialMinimizedPanes(openPanes: WorkspacePaneId[]): SecondaryPaneId[] {
+  try {
+    const raw = localStorage.getItem(MINIMIZED_PANES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<SecondaryPaneId>();
+    for (const item of parsed) {
+      if (
+        typeof item === "string" &&
+        VALID_SECONDARY_PANES.has(item) &&
+        !openPanes.includes(item as WorkspacePaneId)
+      ) {
+        seen.add(item as SecondaryPaneId);
+      }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
+
+function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
+  try {
+    localStorage.setItem(MINIMIZED_PANES_STORAGE_KEY, JSON.stringify(panes));
   } catch {
     // ignore quota errors
   }
@@ -333,6 +373,7 @@ export interface DesktopState {
   // Modular workspace panes (binary split tree)
   paneLayout: SplitLayoutNode;
   openPanes: WorkspacePaneId[];
+  minimizedPanes: SecondaryPaneId[];
   maximizedPane: WorkspacePaneId | null;
   splitCompareRatio: number;
 
@@ -437,6 +478,8 @@ export interface DesktopState {
     }
   ) => void;
   closePane: (pane: WorkspacePaneId) => void;
+  minimizePane: (pane: SecondaryPaneId) => void;
+  restoreMinimizedPane: (pane: SecondaryPaneId) => void;
   movePane: (
     sourcePane: WorkspacePaneId,
     targetPane: WorkspacePaneId | null,
@@ -537,6 +580,7 @@ const initialLocale = DEFAULT_CLIENT_SETTINGS.appearance.locale;
 const initialVerbosity = readInitialVerbosity();
 const initialPaneLayout = readInitialPaneLayout();
 const initialOpenPanes = collectPanes(initialPaneLayout);
+const initialMinimizedPanes = readInitialMinimizedPanes(initialOpenPanes);
 
 export const useDesktopStore = create<DesktopState>((set, get) => ({
   topMode: "code",
@@ -561,6 +605,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
   paneLayout: initialPaneLayout,
   openPanes: initialOpenPanes,
+  minimizedPanes: initialMinimizedPanes,
   maximizedPane: null,
   splitCompareRatio: 0.5,
 
@@ -954,6 +999,10 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       if (pane === "diff" && !state.gitDiff && state.cwd) {
         shouldRefreshGit = true;
       }
+      const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
       const nextLayout = insertPane(state.paneLayout, pane, opts);
       if (nextLayout !== state.paneLayout) {
         persistPaneLayout(nextLayout);
@@ -961,6 +1010,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       return {
         paneLayout: nextLayout,
         openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
         maximizedPane: state.maximizedPane && state.maximizedPane !== pane ? null : state.maximizedPane
       };
     });
@@ -974,15 +1024,53 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   },
 
   closePane: (pane) => {
+    const tabsToKill = pane === "terminal" ? [...get().terminalTabs] : [];
     set((state) => {
       const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
       persistPaneLayout(nextLayout);
+      const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
       return {
         paneLayout: nextLayout,
         openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
+        maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane,
+        ...(pane === "terminal"
+          ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
+          : {})
+      };
+    });
+    if (tabsToKill.length > 0) {
+      const api = getDesktopClient();
+      for (const tab of tabsToKill) {
+        if (tab.ptyId) {
+          void api.ptyKill({ id: tab.ptyId }).catch(() => undefined);
+        }
+      }
+    }
+  },
+
+  minimizePane: (pane) => {
+    set((state) => {
+      const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+      persistPaneLayout(nextLayout);
+      const nextMinimized = state.minimizedPanes.includes(pane)
+        ? state.minimizedPanes
+        : [...state.minimizedPanes, pane];
+      persistMinimizedPanes(nextMinimized);
+      return {
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
         maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane
       };
     });
+  },
+
+  restoreMinimizedPane: (pane) => {
+    get().openPane(pane);
   },
 
   movePane: (sourcePane, targetPane, zone) => {
