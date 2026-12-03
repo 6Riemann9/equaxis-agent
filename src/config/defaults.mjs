@@ -83,16 +83,13 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   },
   memory: {
     enabled: true,
-    backend: "native",
-    pythonCommand: "python",
+    backend: "file",
+    storage: "project-global",
     rootDir: ".equaxis/memory",
     autoRecall: true,
-    defaultWing: "equaxis",
-    defaultRoom: "general",
     recallLimit: 5,
     maxContextChars: 8000,
     maxStoredMessageChars: 24000,
-    requestTimeoutMs: 60000,
     governance: {
       enabled: true,
       auditPath: ".pi/runtime/memory-governance/memories.jsonl",
@@ -101,6 +98,8 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     dream: {
       enabled: true,
       onShutdown: false,
+      minIntervalHours: 24,
+      minNewSessions: 5,
       maxEntries: 200,
       provider: "",
       model: ""
@@ -191,6 +190,70 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     evidence: {
       enabled: true
     }
+  },
+  sandbox: {
+    enabled: true,
+    defaultTier: "os-sandbox",
+    fallbackAllowed: true,
+    network: {
+      policy: "allowlist",
+      allowedHosts: [
+        "registry.npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "github.com",
+        "api.github.com",
+        "raw.githubusercontent.com",
+        "crates.io",
+        "static.crates.io"
+      ]
+    },
+    escalation: {
+      mode: "prompt",
+      rememberApprovedHosts: true
+    },
+    windows: {
+      engine: "auto",
+      elevatedUser: "equaxis-sandbox",
+      cleanupAclOnExit: true,
+      maxProcesses: 64,
+      maxMemoryMb: 2048
+    },
+    container: {
+      image: "node:22-alpine",
+      reuseSession: true,
+      memoryMb: 2048,
+      pidsLimit: 256
+    },
+    ssh: {
+      host: "",
+      remoteCwd: "",
+      connectTimeoutSec: 15,
+      controlPersistSec: 300
+    }
+  },
+  observability: {
+    enabled: true,
+    storage: "project-global",
+    rootDir: ".pi/runtime/telemetry",
+    persist: true,
+    redactionMode: "full",
+    maxBufferEvents: 500,
+    maxFileBytes: 5 * 1024 * 1024,
+    maxFiles: 5,
+    otlp: {
+      enabled: false,
+      endpoint: "",
+      tracesEndpoint: "",
+      serviceName: "equaxis-agent",
+      headers: {},
+      flushIntervalMs: 5000,
+      maxBatchSize: 32,
+      timeoutMs: 5000
+    }
+  },
+  desktop: {
+    home: ""
   }
 });
 

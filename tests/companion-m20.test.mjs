@@ -15,9 +15,9 @@ import { INDEX_HTML } from "../src/companion-pwa/html.mjs";
 import { PWA_STYLES } from "../src/companion-pwa/styles.mjs";
 import { SW_JS } from "../src/companion-pwa/sw.mjs";
 import { buildTeammatePrompt, createDefaultContextEnricher, parseDirectives, runCompanionWorker } from "../src/companion-runtime.mjs";
+import { assertMemoryPort } from "#protocol/memory-port";
 import { CompanionStore } from "../src/companion-store.mjs";
 import { startCompanionWebhook } from "../src/companion-webhook.mjs";
-import { NativeMemoryCore } from "../src/memory-core.mjs";
 
 const ADMIN = ["fixture", "m20", "admin", "credential"].join("-");
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -440,16 +440,35 @@ test("m20 runtime: prompt removes duplicate directives, MESSAGE rejects malforme
   assert.ok(logs.some((line) => line.includes("message to @bad name rejected")));
   assert.ok(logs.some((line) => line.includes("message to @ghost rejected")));
 
-  // 默认 contextEnricher 桥接 memory-core + code-index，<=2000 字符且 fail-open
-  const memDir = path.join(root, ".equaxis", "memory");
-  const memCore = new NativeMemoryCore({ rootDir: memDir });
-  await memCore.remember({ wing: "equaxis", room: "auth", content: "authentication tokens use timingSafeEqual for SHA-256 verification" });
+  // 默认 contextEnricher 桥接 MemoryPort 契约 + code-index，<=2000 字符且 fail-open
+  const fakeMemoryPort = assertMemoryPort({
+    status: () => ({ ok: true, backend: "test-mock" }),
+    async recall() {
+      return [
+        {
+          content: "authentication tokens use timingSafeEqual for SHA-256 verification",
+          wing: "equaxis",
+          room: "auth",
+          score: 0.95
+        }
+      ];
+    },
+    async remember() { return { ok: true }; },
+    async search() { return []; },
+    async graphSnapshot() { return { nodes: [], edges: [] }; },
+    async queryEntity() { return null; },
+    async dispose() {}
+  });
 
   write(root, "src/auth.mjs", "export function verifyAuthToken(token) { return Boolean(token); }\n");
   const idx = buildCodeIndex({ cwd: root, includeDirs: ["src"] });
   saveCodeIndex(idx, codeIndexPath(root, ".pi/runtime/code-graph"));
 
-  const defaultEnricher = createDefaultContextEnricher({ projectRoot: root });
+  const nullEnricher = createDefaultContextEnricher({ projectRoot: root });
+  const nullText = await nullEnricher({ id: "t1", instruction: "verifyAuthToken" });
+  assert.match(nullText, /verifyAuthToken/);
+
+  const defaultEnricher = createDefaultContextEnricher({ projectRoot: root, memoryPort: fakeMemoryPort });
   const ctxText = await defaultEnricher({ id: "t2", instruction: "audit verifyAuthToken authentication tokens" });
   assert.ok(ctxText.length > 0 && ctxText.length <= 2000);
   assert.match(ctxText, /timingSafeEqual/);
@@ -469,8 +488,8 @@ test("m20 runtime: prompt removes duplicate directives, MESSAGE rejects malforme
       return "RESULT: ok";
     }
   });
-  const zRun = capturedPrompt.match(/Z+/)?.[0] ?? "";
-  assert.equal(zRun.length, 2000, "enrichedContext must be capped at 2000 chars");
+  const zRun = Math.max(0, ...(capturedPrompt.match(/Z+/g) ?? []).map((s) => s.length));
+  assert.equal(zRun, 2000, "enrichedContext must be capped at 2000 chars");
 
   store.enqueue("scout", "with failing enricher");
   const failOpenSummary = await runCompanionWorker({

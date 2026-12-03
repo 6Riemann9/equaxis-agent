@@ -1,0 +1,676 @@
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  ApprovalItem,
+  CompanionBudgetSummary,
+  CompanionFeedEntry,
+  CompanionOverviewData,
+  CompanionRoutineSummary,
+  CompanionTaskSummary,
+  CompanionTeammateSummary,
+  HarnessSnapshotData,
+  MemoryEntityDetail,
+  MemoryGraphData,
+  MemoryGraphEdge,
+  MemoryGraphNode,
+  MemorySearchItem,
+  MemoryStatsData
+} from "../shared/protocol.js";
+import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import { detectSandboxEnvironment } from "./permission-modes.js";
+
+interface EquaxisConfigModule {
+  loadEquaxisConfig: (cwd: string) => Record<string, any>;
+}
+
+interface DoctorModule {
+  runDoctor: (options: Record<string, unknown>) => {
+    ok: boolean;
+    checks: Array<{ name: string; status?: boolean; ok?: boolean; detail: string }>;
+  };
+}
+
+interface PolicyModule {
+  policyRuleVersion: (config: unknown) => string;
+}
+
+interface MemoryPortInstance {
+  backend: string;
+  status: () => {
+    ok?: boolean;
+    backend?: string;
+    totalMemories?: number;
+    totalEntities?: number;
+    totalFacts?: number;
+    wings?: number;
+  };
+  recall: (query: string, opts?: Record<string, unknown>) => Promise<Array<Record<string, any>>>;
+  search: (query: string, opts?: Record<string, unknown>) => Promise<Array<Record<string, any>>>;
+  graphSnapshot: (opts?: Record<string, unknown>) => Promise<{
+    nodes?: Array<{ id: string; label?: string; kind?: string; degree?: number }>;
+    edges?: Array<{ source: string; target: string; predicate?: string; weight?: number }>;
+  }>;
+  queryEntity: (name: string) => Promise<{
+    entity?: string;
+    incoming?: Array<{ subject: string; predicate: string; source?: string }>;
+    outgoing?: Array<{ predicate: string; object: string; source?: string }>;
+    neighbors?: Array<{ name: string; degree?: number }>;
+  } | null>;
+}
+
+interface MemoryPortModule {
+  createFileMemoryPort: (opts: {
+    cwd?: string;
+    storage?: string;
+    rootDir?: string;
+  }) => MemoryPortInstance;
+  createNullMemoryPort: (opts: { rootDir?: string }) => MemoryPortInstance;
+}
+
+interface ApprovalQueueModule {
+  listPendingApprovals: (
+    projectRoot: string,
+    traceDir?: string
+  ) => Array<{
+    requestId: string;
+    toolName: string;
+    summary?: string;
+    reason?: string;
+    requestedAt?: string;
+  }>;
+  writeApprovalDecision: (
+    projectRoot: string,
+    traceDir: string,
+    requestId: string,
+    decision: "approve" | "deny"
+  ) => string;
+}
+
+interface RuntimeProfilesModule {
+  profileExtensionSelection: (
+    profile: string,
+    selection?: { enabled?: string[]; disabled?: string[] }
+  ) => { enabled: string[] } | null;
+}
+
+interface ExtensionCompatModule {
+  extensionPaths: (
+    projectRoot: string,
+    manifest: Record<string, any>,
+    selection?: { enabled?: string[]; disabled?: string[] }
+  ) => string[];
+}
+
+interface CompanionStoreInstance {
+  listTeammates: () => CompanionTeammateSummary[];
+  listTasks: () => CompanionTaskSummary[];
+  readFeed: (limit?: number) => CompanionFeedEntry[];
+  listRoutines: () => CompanionRoutineSummary[];
+  getBudgetConfig: () => CompanionBudgetSummary;
+  enqueue: (
+    teammateName: string,
+    instruction: string,
+    options?: { runSource?: string; priority?: number }
+  ) => CompanionTaskSummary;
+}
+
+interface CompanionStoreModule {
+  CompanionStore: {
+    open: (rootDir: string) => CompanionStoreInstance;
+  };
+}
+
+const EMPTY_COMPANION_BUDGET: CompanionBudgetSummary = {
+  teamBudgetUsd: null,
+  teamSpendUsd: 0,
+  teamRemainingUsd: null,
+  teamExceeded: false,
+  updatedAt: null,
+  teammates: []
+};
+
+interface ObservabilityModule {
+  openProjectTelemetryReadOnly: (opts: {
+    cwd?: string;
+    storage?: string;
+    rootDir?: string;
+    env?: NodeJS.ProcessEnv;
+    limit?: number;
+  }) => {
+    dir: string;
+    filePath: string;
+    exists: boolean;
+    metrics: {
+      totalEvents: number;
+      toolCalls: number;
+      toolSuccessRate: number;
+      avgToolLatencyMs: number;
+      p95ToolLatencyMs: number;
+      costUsd: number;
+      usage: {
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        cacheCreationTokens: number;
+        totalTokens: number;
+      };
+      prefixStability: {
+        samples: number;
+        avgRatio: number;
+      };
+    };
+  };
+  resolveOtlpConfig: (
+    config?: Record<string, unknown>,
+    env?: NodeJS.ProcessEnv
+  ) => {
+    active: boolean;
+    tracesUrl: string;
+  };
+}
+
+function readJsonSafe(filePath: string): Record<string, any> | null {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, any>;
+  } catch {
+    return null;
+  }
+}
+
+function slugifyId(text: string): string {
+  return String(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+const HARNESS_CACHE_TTL_MS = 1500;
+
+interface HarnessCacheEntry {
+  snapshot: HarnessSnapshotData;
+  cachedAt: number;
+  stamps: Array<{ file: string; stamp: string }>;
+}
+
+function statStamp(targetPath: string): string {
+  try {
+    const st = fs.statSync(targetPath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function countActiveExtensions(
+  repoRoot: string,
+  config: Record<string, any>,
+  profilesMod?: RuntimeProfilesModule | null,
+  compatMod?: ExtensionCompatModule | null
+): number {
+  const manifestPath = path.resolve(repoRoot, config?.extensions?.manifest ?? ".pi/extensions/contracts.json");
+  const manifest = readJsonSafe(manifestPath);
+  const all = Array.isArray(manifest?.extensions) ? manifest.extensions : [];
+  if (all.length === 0) return 0;
+
+  const profile = String(config?.runtime?.profile ?? "standard");
+  if (profilesMod && compatMod) {
+    try {
+      const selection = profilesMod.profileExtensionSelection(profile, config?.extensions ?? {});
+      if (selection === null) return 0;
+      return compatMod.extensionPaths(repoRoot, manifest!, {
+        enabled: selection.enabled,
+        disabled: Array.isArray(config?.extensions?.disabled) ? config.extensions.disabled : []
+      }).length;
+    } catch {
+      // 未知 profile 等情况回退到本地统计逻辑
+    }
+  }
+
+  if (profile === "raw") return 0;
+  const disabled = new Set<string>(Array.isArray(config?.extensions?.disabled) ? config.extensions.disabled : []);
+  const enabled = Array.isArray(config?.extensions?.enabled) ? config.extensions.enabled : [];
+  if (profile === "minimal") {
+    const minimalIds = new Set(["harness-panel", "dashboard-command", ...enabled]);
+    return all.filter(
+      (ext: { id?: string; failureMode?: string }) =>
+        ext?.id && !disabled.has(ext.id) && (minimalIds.has(ext.id) || ext.failureMode === "fatal")
+    ).length;
+  }
+  if (profile !== "full" && enabled.length > 0) {
+    return enabled.filter((id: string) => !disabled.has(id)).length;
+  }
+  return all.filter((ext: { id?: string }) => ext?.id && !disabled.has(ext.id)).length;
+}
+
+/**
+ * 运行时动态桥接根仓 Equaxis 治理服务、Harness 状态、MemoryPort 与审批队列。
+ */
+export class EquaxisServices {
+  private readonly repoRoot: string;
+  private readonly harnessCache = new Map<string, HarnessCacheEntry>();
+  private onApprovalResolvedCallback?: (event: {
+    cwd: string;
+    id: string;
+    decision: "approve" | "deny";
+  }) => void;
+
+  constructor(options: { repoRoot?: string } = {}) {
+    this.repoRoot = options.repoRoot ?? resolveRepoRoot();
+  }
+
+  getRepoRoot(): string {
+    return this.repoRoot;
+  }
+
+  onApprovalResolved(
+    cb: (event: { cwd: string; id: string; decision: "approve" | "deny" }) => void
+  ): void {
+    this.onApprovalResolvedCallback = cb;
+  }
+
+  isSandboxed(): boolean {
+    return detectSandboxEnvironment();
+  }
+
+  getVersions(): { equaxisVersion: string; piVersion: string } {
+    const rootPkg = readJsonSafe(path.join(this.repoRoot, "package.json"));
+    const piPkg = readJsonSafe(
+      path.join(this.repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "package.json")
+    );
+    return {
+      equaxisVersion: String(rootPkg?.version ?? "0.4.10"),
+      piVersion: String(piPkg?.version ?? "1.3.0")
+    };
+  }
+
+  async loadConfigSafe(cwd: string): Promise<Record<string, any>> {
+    try {
+      const mod = await importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", this.repoRoot);
+      return mod.loadEquaxisConfig(path.resolve(cwd));
+    } catch {
+      return {
+        runtime: { profile: "standard" },
+        reliability: { mode: "enforce", traceDir: ".pi/runtime" },
+        memory: { storage: "project-global", rootDir: ".equaxis/memory" }
+      };
+    }
+  }
+
+  async getPolicyRuleVersion(cwd: string): Promise<string> {
+    const [config, policy] = await Promise.all([
+      this.loadConfigSafe(cwd),
+      importRepoModule<PolicyModule>("src/policy.mjs", this.repoRoot)
+    ]);
+    return policy.policyRuleVersion(config?.reliability ?? config);
+  }
+
+  async harnessSnapshot(cwd: string): Promise<HarnessSnapshotData> {
+    const resolvedCwd = path.resolve(cwd);
+    const cached = this.harnessCache.get(resolvedCwd);
+    if (
+      cached &&
+      Date.now() - cached.cachedAt < HARNESS_CACHE_TTL_MS &&
+      cached.stamps.every((entry) => statStamp(entry.file) === entry.stamp)
+    ) {
+      return cached.snapshot;
+    }
+
+    const config = await this.loadConfigSafe(resolvedCwd);
+    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+
+    const [doctorMod, policyMod, approvalsMod, obsMod, profilesMod, compatMod] = await Promise.all([
+      importRepoModule<DoctorModule>("src/runtime-doctor.mjs", this.repoRoot),
+      importRepoModule<PolicyModule>("src/policy.mjs", this.repoRoot),
+      importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot),
+      importRepoModule<ObservabilityModule>("packages/observability/index.mjs", this.repoRoot),
+      importRepoModule<RuntimeProfilesModule>("src/runtime-profiles.mjs", this.repoRoot).catch(() => null),
+      importRepoModule<ExtensionCompatModule>("src/extension-compat.mjs", this.repoRoot).catch(() => null)
+    ]);
+
+    const doctor = doctorMod.runDoctor({
+      projectRoot: resolvedCwd,
+      runtimeRoot: this.repoRoot,
+      cwd: resolvedCwd,
+      env: process.env
+    });
+
+    const obsCfg = config?.observability ?? {};
+    const telemetrySnap = obsMod.openProjectTelemetryReadOnly({
+      cwd: resolvedCwd,
+      storage: obsCfg.storage,
+      rootDir: obsCfg.rootDir,
+      env: process.env,
+      limit: 2000
+    });
+    const otlpCfg = obsMod.resolveOtlpConfig(obsCfg.otlp, process.env);
+    const m = telemetrySnap.metrics;
+
+    const samples = m.toolCalls;
+    const successRate: number | null = m.toolCalls > 0 ? m.toolSuccessRate : null;
+    const avgLatencyMs: number | null = m.toolCalls > 0 ? m.avgToolLatencyMs : null;
+
+    const pendingApprovals = approvalsMod.listPendingApprovals(resolvedCwd, traceDir);
+    const traceCount = m.totalEvents;
+    const costUsd = m.costUsd > 0 ? m.costUsd : undefined;
+    const activeExtensions = countActiveExtensions(this.repoRoot, config, profilesMod, compatMod);
+
+    const snapshot: HarnessSnapshotData = {
+      ok: Boolean(doctor?.ok),
+      profile: String(config?.runtime?.profile ?? "standard"),
+      reliabilityMode: String(config?.reliability?.mode ?? "enforce"),
+      policyRuleVersion: policyMod.policyRuleVersion(config?.reliability ?? config),
+      doctor: {
+        ok: Boolean(doctor?.ok),
+        checks: Array.isArray(doctor?.checks)
+          ? doctor.checks.map((item) => ({
+              id: slugifyId(item.name),
+              label: String(item.name),
+              ok: Boolean(item.ok ?? item.status),
+              detail: String(item.detail ?? "")
+            }))
+          : []
+      },
+      runtime: {
+        activeExtensions,
+        traceCount,
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        approvalsPending: pendingApprovals.length
+      },
+      eval: {
+        samples,
+        successRate,
+        avgLatencyMs
+      },
+      observability: {
+        storage: String(obsCfg.storage ?? "project-global"),
+        telemetryFile: telemetrySnap.filePath,
+        otlpEnabled: otlpCfg.active,
+        ...(otlpCfg.tracesUrl ? { otlpEndpoint: otlpCfg.tracesUrl } : {}),
+        p95ToolLatencyMs: m.toolCalls > 0 ? m.p95ToolLatencyMs : null,
+        prefixAvgRatio: m.prefixStability.samples > 0 ? m.prefixStability.avgRatio : null,
+        usage: { ...m.usage }
+      },
+      timestamp: new Date().toISOString()
+    };
+
+    const approvalsDir = path.resolve(resolvedCwd, traceDir, "approvals");
+    const trackedFiles = [
+      telemetrySnap.filePath,
+      approvalsDir,
+      path.join(approvalsDir, "requests"),
+      path.join(approvalsDir, "decisions"),
+      path.join(resolvedCwd, ".pi", "equaxis.json"),
+      path.join(resolvedCwd, ".equaxis.json"),
+      path.join(resolvedCwd, ".equaxis", "config.json"),
+      path.resolve(this.repoRoot, config?.extensions?.manifest ?? ".pi/extensions/contracts.json")
+    ];
+    this.harnessCache.set(resolvedCwd, {
+      snapshot,
+      cachedAt: Date.now(),
+      stamps: trackedFiles.map((file) => ({ file, stamp: statStamp(file) }))
+    });
+
+    return snapshot;
+  }
+
+  private async openMemoryPort(cwd: string): Promise<{ port: MemoryPortInstance; backend: string }> {
+    const resolvedCwd = path.resolve(cwd);
+    const config = await this.loadConfigSafe(resolvedCwd);
+    const mod = await importRepoModule<MemoryPortModule>("packages/memory/index.mjs", this.repoRoot);
+    const port = mod.createFileMemoryPort({
+      cwd: resolvedCwd,
+      storage: config?.memory?.storage,
+      rootDir: config?.memory?.rootDir
+    });
+    return {
+      port,
+      backend: String(port.backend ?? "file")
+    };
+  }
+
+  async memoryStats(cwd: string): Promise<MemoryStatsData> {
+    try {
+      const { port, backend } = await this.openMemoryPort(cwd);
+      const status = port.status();
+      return {
+        ok: Boolean(status?.ok ?? true),
+        backend: String(status?.backend ?? backend),
+        totalMemories: Number(status?.totalMemories ?? 0),
+        totalEntities: Number(status?.totalEntities ?? 0),
+        totalFacts: Number(status?.totalFacts ?? 0),
+        wings: Number(status?.wings ?? 0)
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        backend: "unconfigured",
+        totalMemories: 0,
+        totalEntities: 0,
+        totalFacts: 0,
+        wings: 0,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  async memorySearch(cwd: string, query: string, limit: number = 10): Promise<MemorySearchItem[]> {
+    const trimmed = String(query ?? "").trim();
+    if (!trimmed) return [];
+
+    const { port } = await this.openMemoryPort(cwd);
+    const items = await port.search(trimmed, { limit });
+    return (Array.isArray(items) ? items : []).map((item, idx) => ({
+      id: String(item.path ?? item.id ?? idx),
+      content: String(item.content ?? ""),
+      wing: item.wing ?? item.area ?? item.metadata?.wing,
+      room: item.room ?? item.type ?? item.metadata?.room,
+      hall: item.hall ?? item.type ?? item.metadata?.hall,
+      score: typeof item.score === "number" ? Number(item.score.toFixed(4)) : undefined,
+      createdAt: item.updatedAt ?? item.createdAt ?? item.metadata?.filed_at
+    }));
+  }
+
+  async memoryGraph(cwd: string, limit: number = 120): Promise<MemoryGraphData> {
+    try {
+      const { port } = await this.openMemoryPort(cwd);
+      const snapshot = await port.graphSnapshot({ limit });
+      const rawNodes = Array.isArray(snapshot?.nodes) ? snapshot.nodes : [];
+      const rawEdges = Array.isArray(snapshot?.edges) ? snapshot.edges : [];
+      const nodes: MemoryGraphNode[] = rawNodes.map((n) => ({
+        id: String(n.id),
+        label: String(n.label ?? n.id),
+        kind: String(n.kind ?? "entity"),
+        degree: Number(n.degree ?? 0)
+      }));
+      const edges: MemoryGraphEdge[] = rawEdges.map((e) => ({
+        source: String(e.source),
+        target: String(e.target),
+        predicate: String(e.predicate ?? "related_to"),
+        weight: typeof e.weight === "number" ? e.weight : 1
+      }));
+      return { ok: true, nodes, edges };
+    } catch (err) {
+      return {
+        ok: false,
+        nodes: [],
+        edges: [],
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  async memoryEntity(cwd: string, entity: string): Promise<MemoryEntityDetail> {
+    const trimmed = String(entity ?? "").trim();
+    if (!trimmed) {
+      return {
+        ok: false,
+        entity: "",
+        incoming: [],
+        outgoing: [],
+        neighbors: [],
+        error: "entity name is required"
+      };
+    }
+
+    try {
+      const { port } = await this.openMemoryPort(cwd);
+      const detail = await port.queryEntity(trimmed);
+      if (!detail) {
+        return {
+          ok: true,
+          entity: trimmed,
+          incoming: [],
+          outgoing: [],
+          neighbors: []
+        };
+      }
+      return {
+        ok: true,
+        entity: String(detail.entity ?? trimmed),
+        incoming: (detail.incoming ?? []).map((row) => ({
+          subject: row.subject,
+          predicate: row.predicate,
+          source: row.source
+        })),
+        outgoing: (detail.outgoing ?? []).map((row) => ({
+          predicate: row.predicate,
+          object: row.object,
+          source: row.source
+        })),
+        neighbors: (detail.neighbors ?? []).map((n) => ({
+          name: n.name,
+          degree: Number(n.degree ?? 0)
+        }))
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        entity: trimmed,
+        incoming: [],
+        outgoing: [],
+        neighbors: [],
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  async approvalsList(cwd: string): Promise<ApprovalItem[]> {
+    const resolvedCwd = path.resolve(cwd);
+    const config = await this.loadConfigSafe(resolvedCwd);
+    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+    const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
+    const pending = mod.listPendingApprovals(resolvedCwd, traceDir);
+    return pending.map((item) => ({
+      id: item.requestId,
+      toolName: item.toolName,
+      summary: item.summary ?? "",
+      risk: "high",
+      createdAt: item.requestedAt ?? new Date().toISOString(),
+      status: "pending"
+    }));
+  }
+
+  async approvalsResolve(
+    cwd: string,
+    id: string,
+    decision: "approve" | "deny"
+  ): Promise<{ ok: boolean }> {
+    const resolvedCwd = path.resolve(cwd);
+    const config = await this.loadConfigSafe(resolvedCwd);
+    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+    const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
+    mod.writeApprovalDecision(resolvedCwd, traceDir, id, decision);
+    this.harnessCache.delete(resolvedCwd);
+    this.onApprovalResolvedCallback?.({ cwd: resolvedCwd, id, decision });
+    return { ok: true };
+  }
+
+  /**
+   * 读取工作区 `.pi/companion` 状态概览；若目录尚不存在则绝不写盘，直接返回空态。
+   */
+  async companionOverview(cwd: string): Promise<CompanionOverviewData> {
+    const resolvedCwd = path.resolve(cwd);
+    const companionDir = path.join(resolvedCwd, ".pi", "companion");
+    if (!fs.existsSync(companionDir)) {
+      return {
+        available: false,
+        dir: companionDir,
+        teammates: [],
+        tasks: [],
+        feed: [],
+        routines: [],
+        budget: { ...EMPTY_COMPANION_BUDGET, teammates: [] }
+      };
+    }
+
+    const { CompanionStore } = await importRepoModule<CompanionStoreModule>(
+      "src/companion-store.mjs",
+      this.repoRoot
+    );
+    const store = CompanionStore.open(companionDir);
+    const teammates = store.listTeammates();
+    const nameById = new Map(teammates.map((tm) => [tm.id, tm.name]));
+    const tasks = store
+      .listTasks()
+      .map((task) => ({
+        ...task,
+        teammateName: nameById.get(task.teammateId) ?? task.teammateId
+      }))
+      .sort((a, b) => Date.parse(b.createdAt || "0") - Date.parse(a.createdAt || "0"))
+      .slice(0, 60);
+    const feed = store.readFeed(50).slice().reverse();
+    const routines = store.listRoutines();
+    const budget = store.getBudgetConfig();
+
+    return {
+      available: true,
+      dir: companionDir,
+      teammates,
+      tasks,
+      feed,
+      routines,
+      budget
+    };
+  }
+
+  /**
+   * 向工作区 Companion 队友 FIFO 队列提交真实任务并返回最新团队概览。
+   */
+  async companionSubmitTask(
+    cwd: string,
+    params: { teammate: string; instruction: string; priority?: number }
+  ): Promise<{ ok: boolean; task: CompanionTaskSummary; overview: CompanionOverviewData }> {
+    const resolvedCwd = path.resolve(cwd);
+    const teammate = String(params?.teammate ?? "").trim();
+    const instruction = String(params?.instruction ?? "").trim();
+    if (!teammate) throw new Error("必须指定目标 Companion 队友名称");
+    if (!instruction) throw new Error("任务指令不能为空");
+
+    const companionDir = path.join(resolvedCwd, ".pi", "companion");
+    if (!fs.existsSync(companionDir)) {
+      throw new Error("当前工作区尚未初始化 .pi/companion，请先创建队友后再提交任务");
+    }
+
+    const { CompanionStore } = await importRepoModule<CompanionStoreModule>(
+      "src/companion-store.mjs",
+      this.repoRoot
+    );
+    const store = CompanionStore.open(companionDir);
+    const created = store.enqueue(teammate, instruction, {
+      runSource: "desktop",
+      ...(typeof params.priority === "number" && Number.isFinite(params.priority)
+        ? { priority: params.priority }
+        : {})
+    });
+    const tm = store.listTeammates().find((item) => item.id === created.teammateId);
+    const overview = await this.companionOverview(resolvedCwd);
+    return {
+      ok: true,
+      task: {
+        ...created,
+        teammateName: tm?.name ?? teammate
+      },
+      overview
+    };
+  }
+}

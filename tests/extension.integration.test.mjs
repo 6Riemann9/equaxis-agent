@@ -1,21 +1,31 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 
 /**
  * Integration: load the REAL Equaxis extension files through Pi's own loader and
  * drive the reliability harness' `tool_call` handler, asserting end-to-end tool
- * governance (validation, policy blocking, approval, trace/checkpoint side
+ * governance (validation, policy blocking, approval, telemetry/checkpoint side
  * effects). Nothing here re-implements policy — it exercises the shipped wiring.
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-extension-it-"));
-const traceFile = path.join(workspace, ".pi", "runtime", "traces.jsonl");
+const prevEquaxisHome = process.env.EQUAXIS_HOME;
+process.env.EQUAXIS_HOME = path.join(workspace, ".equaxis-home");
+
+after(async () => {
+  await resetTelemetryHubs();
+  if (prevEquaxisHome === undefined) delete process.env.EQUAXIS_HOME;
+  else process.env.EQUAXIS_HOME = prevEquaxisHome;
+  process.chdir(repoRoot);
+  fs.rmSync(workspace, { recursive: true, force: true });
+});
 
 // The extension factories capture process.cwd() when they load, and the runtime
 // services resolve config + trace paths from it, so the load must happen inside
@@ -56,13 +66,13 @@ function makeCtx({ selectChoice = "Approve this call", confirmValue = true } = {
   };
 }
 
+function traceRecords() {
+  const sink = getExtensionTelemetrySink("reliability", workspace);
+  return sink ? sink.query() : [];
+}
+
 function traceEvents() {
-  if (!fs.existsSync(traceFile)) return [];
-  return fs
-    .readFileSync(traceFile, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line).event);
+  return traceRecords().map((entry) => entry.event);
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +101,8 @@ test("extensions register the tools, flags and commands the harness depends on",
   assert.ok(extensionNamed("ast-tools.ts").tools.has("ast_rename"));
   assert.ok(extensionNamed("protocol-tools.ts").tools.has("lsp_probe"));
   assert.ok(extensionNamed("protocol-tools.ts").tools.has("dap_probe"));
-  assert.ok(extensionNamed("memory.ts").tools.has("memory_search"));
+  assert.ok(extensionNamed("memory.ts").tools.has("memory"));
+  assert.ok(extensionNamed("memory.ts").commands.has("memory-dream"));
   assert.ok(extensionNamed("web-crawler.ts").tools.has("web_crawl"));
   assert.ok(extensionNamed("companion.ts").tools.has("companion_submit_task"));
 
@@ -167,14 +178,10 @@ test("high-risk calls require approval: deny blocks, approve lets it through", a
 });
 
 test("the trace stream carries the rule version that produced each decision", async () => {
-  assert.ok(fs.existsSync(traceFile), "governance must write an auditable trace");
-  const records = fs
-    .readFileSync(traceFile, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
-  const governance = records.filter((record) => typeof record.risk === "string");
+  const records = traceRecords();
+  assert.ok(records.length > 0, "governance must emit auditable telemetry events");
+  const governance = records.filter((record) => typeof record.data?.risk === "string");
   assert.ok(governance.length >= 4, "policy decisions are traced with a risk classification");
-  assert.ok(governance.some((record) => record.toolName === "write"));
-  assert.ok(governance.some((record) => record.toolName === "bash"));
+  assert.ok(governance.some((record) => record.data?.toolName === "write"));
+  assert.ok(governance.some((record) => record.data?.toolName === "bash"));
 });

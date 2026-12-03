@@ -1,0 +1,726 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import {
+  DREAM_DEFAULTS,
+  MEMORY_COMMANDS,
+  MEMORY_LIMITS,
+  MEMORY_TYPES,
+  validateMemoryCommandInput
+} from "#protocol/memory-port";
+import {
+  appendTranscriptTurn,
+  assertMemoryPathInside,
+  buildMemoryIndexContent,
+  buildWikiGraph,
+  checkDreamGates,
+  createFileMemoryPort,
+  describeMemoryAge,
+  executeMemoryCommand,
+  findRelevantMemories,
+  listTranscriptSessions,
+  queryWikiEntity,
+  readMemoryIndex,
+  readRecentTranscripts,
+  resolveGitCommonRoot,
+  resolveMemoryRoot,
+  runDreamCycle,
+  scanMemoryFiles,
+  searchMemories
+} from "#memory";
+
+const FAKE_SECRET_SK = ["sk", "proj", "abcdefghijklmnop123456"].join("-");
+const FAKE_BEARER = ["Bearer", "token_abcdef_1234567890"].join(" ");
+
+function tempDir(t, prefix = "equaxis-mem-kernel-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("project-global path resolution shares Git common root across worktrees and allows overrides", (t) => {
+  const root = tempDir(t);
+  const fakeHome = path.join(root, "home");
+  const mainRepo = path.join(root, "repos", "demo-app");
+  const linkedWorktree = path.join(root, "worktrees", "demo-app-feat");
+  fs.mkdirSync(path.join(mainRepo, ".git"), { recursive: true });
+  fs.mkdirSync(linkedWorktree, { recursive: true });
+
+  const stubExec = (_cmd, _args, opts) => {
+    if (path.resolve(opts.cwd) === path.resolve(mainRepo)) return ".git\n";
+    if (path.resolve(opts.cwd) === path.resolve(linkedWorktree)) return `${path.join(mainRepo, ".git")}\n`;
+    throw new Error("not a git repository");
+  };
+
+  assert.equal(resolveGitCommonRoot(linkedWorktree, { execFileSyncImpl: stubExec }), fs.realpathSync.native(mainRepo));
+
+  const mainMem = resolveMemoryRoot({ cwd: mainRepo, homeDir: fakeHome, execFileSyncImpl: stubExec });
+  const wtMem = resolveMemoryRoot({ cwd: linkedWorktree, homeDir: fakeHome, execFileSyncImpl: stubExec });
+  assert.equal(mainMem, wtMem, "main repo and linked worktree must share the same project memory dir");
+  assert.ok(mainMem.startsWith(path.join(fakeHome, ".equaxis", "projects")));
+  assert.ok(mainMem.endsWith(path.join("memory")));
+
+  // storage: "workspace" 与显式 rootDir 覆盖
+  assert.equal(
+    resolveMemoryRoot({ cwd: linkedWorktree, storage: "workspace", homeDir: fakeHome }),
+    path.resolve(linkedWorktree, ".equaxis/memory")
+  );
+  const explicitAbs = path.join(root, "custom-mem");
+  assert.equal(resolveMemoryRoot({ cwd: mainRepo, rootDir: explicitAbs, homeDir: fakeHome }), path.resolve(explicitAbs));
+  assert.equal(
+    resolveMemoryRoot({ cwd: mainRepo, rootDir: ".custom/memory", homeDir: fakeHome }),
+    path.resolve(mainRepo, ".custom/memory")
+  );
+});
+
+test("memory path jail blocks traversal, drive/UNC, ADS, trailing dot/space, NUL and symlink escape", (t) => {
+  const root = tempDir(t);
+  const memRoot = path.join(root, "memory");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(memRoot, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, "secret.md"), "top secret\n");
+
+  const escapeLink = path.join(memRoot, "escape");
+  fs.symlinkSync(outside, escapeLink, process.platform === "win32" ? "junction" : "dir");
+
+  const normalized = assertMemoryPathInside(memRoot, "/memories/notes/arch.md");
+  assert.equal(normalized.relPath, "notes/arch.md");
+  assert.equal(normalized.absPath, path.join(memRoot, "notes", "arch.md"));
+  assert.equal(assertMemoryPathInside(memRoot, "/memories").relPath, "");
+
+  for (const bad of [
+    "../outside/secret.md",
+    "notes/../../outside/secret.md",
+    "/etc/passwd",
+    "C:\\Windows\\win.ini",
+    "\\\\evil\\share\\pwn.md",
+    "//evil/share/pwn.md",
+    "notes/stream.md:hidden",
+    "notes/bad.",
+    "notes/bad ",
+    "notes/nul\0byte.md",
+    "escape/secret.md"
+  ]) {
+    assert.throws(() => assertMemoryPathInside(memRoot, bad), `expected path jail error for ${bad}`);
+  }
+});
+
+test("read-only APIs have zero disk side effects when memory root is uninitialized", async (t) => {
+  const root = tempDir(t);
+  const uninitializedRoot = path.join(root, "never-created-memory");
+  const port = createFileMemoryPort({ rootDir: uninitializedRoot });
+
+  const status = port.status();
+  assert.equal(status.ok, true);
+  assert.equal(status.backend, "file");
+  assert.equal(status.initialized, false);
+  assert.equal(status.totalMemories, 0);
+
+  assert.deepEqual(await port.search("architecture"), []);
+  assert.deepEqual(await port.recall("architecture"), []);
+  assert.deepEqual(await port.graphSnapshot(), { nodes: [], edges: [], brokenLinks: [] });
+  assert.equal(await port.queryEntity("Equaxis"), null);
+  assert.equal((await port.loadInjectedContext({ prompt: "hello" })).empty, true);
+  assert.equal(port.executeToolCommand({ command: "view" }).ok, true);
+  assert.equal(port.checkDreamGates().locked, false);
+  assert.equal(port.inspectHealth().initialized, false);
+  assert.equal(fs.existsSync(uninitializedRoot), false, "read-only operations must not create directories");
+});
+
+test("memory_20250818 6 commands enforce protocol validation, unique str_replace, secrets guard, and line views", (t) => {
+  const root = tempDir(t);
+  const memRoot = path.join(root, "mem");
+
+  assert.equal(MEMORY_COMMANDS.length, 6);
+  assert.deepEqual(MEMORY_TYPES, ["user", "feedback", "project", "reference"]);
+  assert.equal(validateMemoryCommandInput({ command: "bogus" }).code, "INVALID_ARGUMENT");
+  assert.equal(validateMemoryCommandInput({ command: "view", view_range: [3, 1] }).code, "INVALID_ARGUMENT");
+  assert.equal(validateMemoryCommandInput({ command: "insert", path: "a.md", insert_line: -1, insert_text: "x" }).code, "INVALID_ARGUMENT");
+
+  // 1. create + 明文凭据拒写
+  const secretFail = executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "/memories/notes/bad.md",
+    file_text: `token: ${FAKE_SECRET_SK}`
+  });
+  assert.equal(secretFail.ok, false);
+  assert.equal(secretFail.code, "SECRET_DETECTED");
+
+  const created = executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "/memories/notes/build.md",
+    file_text: [
+      "---",
+      "name: Build Notes",
+      "description: Offline cargo & desktop test commands",
+      "type: project",
+      "---",
+      "Step one: check packages.",
+      "Step one: check packages.",
+      "Final step: run checks."
+    ].join("\n")
+  });
+  assert.equal(created.ok, true);
+
+  // 重复 create 被拒绝
+  const dupCreate = executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/build.md",
+    file_text: "overwrite"
+  });
+  assert.equal(dupCreate.code, "EEXIST");
+
+  // 2. str_replace：0 命中 / 多命中报行号 / 唯一替换
+  assert.equal(
+    executeMemoryCommand(memRoot, {
+      command: "str_replace",
+      path: "notes/build.md",
+      old_str: "nonexistent text",
+      new_str: "x"
+    }).code,
+    "NO_MATCH"
+  );
+  const multi = executeMemoryCommand(memRoot, {
+    command: "str_replace",
+    path: "notes/build.md",
+    old_str: "Step one: check packages.",
+    new_str: "Updated"
+  });
+  assert.equal(multi.code, "MULTIPLE_MATCHES");
+  assert.deepEqual(multi.lines, [6, 7]);
+
+  const replaced = executeMemoryCommand(memRoot, {
+    command: "str_replace",
+    path: "notes/build.md",
+    old_str: "Final step: run checks.",
+    new_str: "Final step: run npm run check and cargo test --offline."
+  });
+  assert.equal(replaced.ok, true);
+
+  // 3. insert
+  const inserted = executeMemoryCommand(memRoot, {
+    command: "insert",
+    path: "notes/build.md",
+    insert_line: 8,
+    insert_text: "Added line eight."
+  });
+  assert.equal(inserted.ok, true);
+
+  // 4. view 目录与行范围 + 陈旧提示
+  const dirView = executeMemoryCommand(memRoot, { command: "view", path: "/memories" });
+  assert.equal(dirView.ok, true);
+  assert.match(dirView.output, /notes\/build\.md/);
+
+  const rangeView = executeMemoryCommand(memRoot, {
+    command: "view",
+    path: "notes/build.md",
+    view_range: [6, 9]
+  });
+  assert.equal(rangeView.ok, true);
+  assert.match(rangeView.output, /Final step: run npm run check/);
+  assert.match(rangeView.output, /Added line eight/);
+
+  const staleView = executeMemoryCommand(
+    memRoot,
+    { command: "view", path: "notes/build.md" },
+    { now: () => Date.now() + 5 * 86_400_000 }
+  );
+  assert.equal(staleView.age.stale, true);
+  assert.match(staleView.output, /treat as a hint/i);
+
+  // 5. rename & delete（含禁止删根目录）
+  const renamed = executeMemoryCommand(memRoot, {
+    command: "rename",
+    old_path: "notes/build.md",
+    new_path: "notes/build-guide.md"
+  });
+  assert.equal(renamed.ok, true);
+
+  assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "" }).code, "MISSING_ARGUMENT");
+  assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "/memories" }).code, "FORBIDDEN");
+  assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/build-guide.md" }).ok, true);
+});
+
+test("readMemoryIndex enforces 200-line and 25KB hard caps and describeMemoryAge formats freshness", (t) => {
+  const root = tempDir(t);
+  const memRoot = path.join(root, "mem");
+  fs.mkdirSync(memRoot, { recursive: true });
+
+  // 超过 200 行触发 lines 截断
+  const manyLines = Array.from({ length: 240 }, (_, i) => `- item ${i + 1}`).join("\n");
+  fs.writeFileSync(path.join(memRoot, "MEMORY.md"), manyLines, "utf8");
+  const idxLines = readMemoryIndex(memRoot);
+  assert.equal(idxLines.truncated, true);
+  assert.equal(idxLines.truncatedBy, "lines");
+  assert.equal(idxLines.content.split("\n").length, MEMORY_LIMITS.MAX_INDEX_LINES);
+  assert.match(idxLines.warning, /truncated/i);
+
+  // 超过 25 KB 但行数较少触发 bytes 截断
+  const bigLines = Array.from({ length: 40 }, () => `- ${"x".repeat(900)}`).join("\n");
+  fs.writeFileSync(path.join(memRoot, "MEMORY.md"), bigLines, "utf8");
+  const idxBytes = readMemoryIndex(memRoot);
+  assert.equal(idxBytes.truncated, true);
+  assert.equal(idxBytes.truncatedBy, "bytes");
+  assert.ok(Buffer.byteLength(idxBytes.content, "utf8") <= MEMORY_LIMITS.MAX_INDEX_BYTES);
+
+  // memoryAge 梯度校验
+  const now = 1_780_000_000_000;
+  assert.deepEqual(describeMemoryAge(now - 3600_000, now), {
+    days: 0,
+    label: "today",
+    stale: false,
+    warning: ""
+  });
+  assert.equal(describeMemoryAge(now - 26 * 3600_000, now).label, "yesterday");
+  const stale = describeMemoryAge(now - 4 * 86_400_000, now);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.label, "4 days ago");
+  assert.match(stale.warning, /4 days old/);
+});
+
+test("frontmatter scanner, bilingual lexical search, and sideQuery JIT selector enforce manifest-only & <=5 cap", async (t) => {
+  const root = tempDir(t);
+  const memRoot = path.join(root, "mem");
+  const port = createFileMemoryPort({ rootDir: memRoot });
+
+  for (let i = 1; i <= 7; i += 1) {
+    executeMemoryCommand(memRoot, {
+      command: "create",
+      path: `notes/topic-${i}.md`,
+      file_text: [
+        "---",
+        `name: Topic ${i}`,
+        `description: Note about sandbox isolator module ${i}`,
+        `type: ${i % 2 === 0 ? "feedback" : "project"}`,
+        "---",
+        `BODY_SECRET_TOKEN_${i}: detail text about沙箱隔离与记忆索引 ${i}`
+      ].join("\n")
+    });
+  }
+
+  const scanned = scanMemoryFiles(memRoot);
+  assert.equal(scanned.length, 7);
+
+  // 中英双语检索
+  const zhHits = searchMemories(memRoot, "沙箱隔离", { limit: 3 });
+  assert.equal(zhHits.length, 3);
+  assert.match(zhHits[0].content, /沙箱隔离/);
+
+  // sideQuery 只拿轻量 manifest（绝不泄露正文 BODY_SECRET_TOKEN_），过滤幻觉路径且封顶 5 篇
+  let receivedManifest = null;
+  const jitHits = await findRelevantMemories(memRoot, "sandbox isolator", {
+    maxFiles: 10,
+    alreadyLoaded: ["notes/topic-1.md"],
+    sideQuery: async ({ manifest, maxFiles }) => {
+      receivedManifest = { manifest, maxFiles };
+      return [
+        "notes/topic-1.md", // alreadyLoaded 应被排除
+        "notes/nonexistent.md", // 幻觉路径应被过滤
+        "notes/topic-2.md",
+        "notes/topic-3.md",
+        "notes/topic-4.md",
+        "notes/topic-5.md",
+        "notes/topic-6.md",
+        "notes/topic-7.md"
+      ];
+    }
+  });
+
+  assert.equal(receivedManifest.maxFiles, 5);
+  assert.equal(receivedManifest.manifest.some((m) => m.path === "notes/topic-1.md"), false);
+  assert.equal(JSON.stringify(receivedManifest.manifest).includes("BODY_SECRET_TOKEN"), false);
+  assert.equal(jitHits.length, 5);
+  assert.deepEqual(jitHits.map((m) => m.path), [
+    "notes/topic-2.md",
+    "notes/topic-3.md",
+    "notes/topic-4.md",
+    "notes/topic-5.md",
+    "notes/topic-6.md"
+  ]);
+
+  // sideQuery 抛错时无感降级为本地词法检索
+  const fallbackHits = await port.recall("Topic 7", {
+    limit: 2,
+    sideQuery: async () => {
+      throw new Error("side model unavailable");
+    }
+  });
+  assert.equal(fallbackHits[0].path, "notes/topic-7.md");
+});
+
+test("wiki-graph parses wikilinks, relative links, broken links and entity neighborhoods", async (t) => {
+  const root = tempDir(t);
+  const memRoot = path.join(root, "mem");
+  const port = createFileMemoryPort({ rootDir: memRoot });
+
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "wiki/runtime-kernel.md",
+    file_text: [
+      "---",
+      "name: Runtime Kernel",
+      "description: Core package boundaries",
+      "type: project",
+      "---",
+      "Depends on [[Memory System|memory]] and links to [[MissingConcept]]."
+    ].join("\n")
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "wiki/memory-system.md",
+    file_text: [
+      "---",
+      "name: Memory System",
+      "description: Four-layer markdown memory stack",
+      "type: project",
+      "---",
+      "See [Kernel Overview](runtime-kernel.md) and [Notes](../notes/workflow.md)."
+    ].join("\n")
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/workflow.md",
+    file_text: [
+      "---",
+      "name: Workflow Rule",
+      "description: Always run offline cargo tests",
+      "type: feedback",
+      "---",
+      "Refers to [[Runtime Kernel]]."
+    ].join("\n")
+  });
+
+  const graph = buildWikiGraph(memRoot);
+  assert.equal(graph.brokenLinks.length, 1);
+  assert.equal(graph.brokenLinks[0].target, "MissingConcept");
+  assert.ok(graph.nodes.some((n) => n.id === "wiki/runtime-kernel.md"));
+  assert.ok(graph.nodes.some((n) => n.id === "wiki/memory-system.md"));
+  assert.ok(graph.edges.some((e) => e.source === "wiki/runtime-kernel.md" && e.target === "wiki/memory-system.md"));
+
+  const detail = await port.queryEntity("Memory System");
+  assert.ok(detail);
+  assert.equal(detail.entity, "Memory System");
+  assert.equal(detail.incoming.length, 1);
+  assert.equal(detail.outgoing.length, 2);
+  assert.ok(detail.neighbors.some((n) => n.name === "Runtime Kernel"));
+  assert.ok(queryWikiEntity(memRoot, "Workflow Rule"));
+});
+
+test("transcripts redact secrets and Dreaming enforces 3 gates + 4 phases + MEMORY.md cap", async (t) => {
+  const root = tempDir(t);
+  const memRoot = path.join(root, "mem");
+  let fakeNow = 1_780_000_000_000;
+  const port = createFileMemoryPort({
+    rootDir: memRoot,
+    now: () => fakeNow
+  });
+
+  assert.equal(DREAM_DEFAULTS.MIN_INTERVAL_HOURS, 24);
+  assert.equal(DREAM_DEFAULTS.MIN_NEW_SESSIONS, 5);
+
+  // 记录带凭据的会话轮次 -> 脱敏写入 transcripts/
+  port.recordTurn({
+    sessionId: "sess-1",
+    userPrompt: `Use ${FAKE_BEARER} against staging`,
+    assistantSummary: `Never store ${FAKE_SECRET_SK}`,
+    toolsUsed: ["read", "memory"]
+  });
+  const transcriptText = fs.readFileSync(path.join(memRoot, "transcripts", "sess-1.jsonl"), "utf8");
+  assert.equal(transcriptText.includes(FAKE_SECRET_SK), false);
+  assert.match(transcriptText, /\[REDACTED\]/);
+
+  // 门禁 1：会话数不足 5 个 -> 跳过运行
+  const skippedSessions = await port.dream({ force: false });
+  assert.equal(skippedSessions.ran, false);
+  assert.match(skippedSessions.skippedReason, /insufficient_sessions/);
+
+  // 补齐到 5 个会话，且插入重复笔记、带置顶块的 MEMORY.md、与陈旧相对日期笔记
+  for (let i = 2; i <= 5; i += 1) {
+    port.recordTurn({ sessionId: `sess-${i}`, userPrompt: `Turn ${i}`, assistantSummary: `Done ${i}` });
+  }
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "MEMORY.md",
+    file_text: [
+      "# Custom Header",
+      "<!-- equaxis:pinned:start -->",
+      "- Pinned invariant rule: never break arch-deps.",
+      "<!-- equaxis:pinned:end -->"
+    ].join("\n")
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/dup-old.md",
+    file_text: "---\nname: Same Rule\ndescription: Deduplicate me\ntype: feedback\n---\nAlways test offline."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/dup-new.md",
+    file_text: "---\nname: Same Rule\ndescription: Deduplicate me\ntype: feedback\n---\nAlways test offline."
+  });
+  // 调整两个重复文件的 mtime 以及一个陈旧含相对日期的文件
+  const oldTime = new Date(fakeNow - 4 * 86_400_000);
+  const newTime = new Date(fakeNow - 1000);
+  fs.utimesSync(path.join(memRoot, "notes", "dup-old.md"), oldTime, oldTime);
+  fs.utimesSync(path.join(memRoot, "notes", "dup-new.md"), newTime, newTime);
+
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/stale-relative.md",
+    file_text: "---\nname: Stale Relative\ndescription: Uses unanchored relative date\ntype: project\n---\nDeployed yesterday without date."
+  });
+  fs.utimesSync(path.join(memRoot, "notes", "stale-relative.md"), oldTime, oldTime);
+
+  // 门禁 3：活跃 .dream.lock（当前活 PID）必须阻断执行
+  const liveLockPath = path.join(memRoot, ".dream.lock");
+  fs.writeFileSync(liveLockPath, JSON.stringify({ pid: process.pid, startedMs: fakeNow }), "utf8");
+  const lockedRes = await port.dream({ force: true });
+  assert.equal(lockedRes.ran, false);
+  assert.equal(lockedRes.skippedReason, "dream_locked");
+
+  // 过期锁（已超过 STALE_LOCK_MS 或死 PID）应自动回收并完成 4 阶段整合
+  fs.writeFileSync(
+    liveLockPath,
+    JSON.stringify({ pid: 9999999, startedMs: fakeNow - DREAM_DEFAULTS.STALE_LOCK_MS - 1000 }),
+    "utf8"
+  );
+
+  let modelSawTranscripts = 0;
+  const dreamRes = await runDreamCycle(memRoot, {
+    force: false,
+    now: () => fakeNow,
+    consolidateModel: async ({ transcripts, executeCommand }) => {
+      modelSawTranscripts = transcripts.length;
+      executeCommand({
+        command: "create",
+        path: "wiki/dream-digest.md",
+        file_text: "---\nname: Dream Digest\ndescription: Consolidated wiki summary\ntype: project\n---\nLinks [[Same Rule]]."
+      });
+      return { actions: 1 };
+    }
+  });
+
+  assert.equal(dreamRes.ran, true);
+  assert.equal(modelSawTranscripts, 5);
+  assert.equal(dreamRes.phases.consolidate.modelApplied, true);
+  assert.equal(dreamRes.phases.consolidate.dedupedCount, 1);
+  assert.deepEqual(dreamRes.phases.consolidate.dedupedPaths, ["notes/dup-old.md"]);
+  assert.ok(dreamRes.phases.consolidate.relativeDateWarnings.some((w) => w.path === "notes/stale-relative.md"));
+  assert.equal(fs.existsSync(liveLockPath), false, "dream lock must be released after cycle");
+
+  const rebuiltIndex = fs.readFileSync(path.join(memRoot, "MEMORY.md"), "utf8");
+  assert.match(rebuiltIndex, /Pinned invariant rule: never break arch-deps/);
+  assert.match(rebuiltIndex, /\[Same Rule\]\(notes\/dup-new\.md\)/);
+  assert.match(rebuiltIndex, /\[Dream Digest\]\(wiki\/dream-digest\.md\)/);
+  assert.equal(rebuiltIndex.includes("dup-old.md"), false);
+
+  // 门禁 2：不到 24 小时且无新增足够会话时应跳过
+  fakeNow += 2 * 3600_000;
+  const skippedInterval = await port.dream({ force: false });
+  assert.equal(skippedInterval.ran, false);
+  assert.match(skippedInterval.skippedReason, /interval_not_elapsed/);
+});
+
+test("memory regression: dangling symlink, EQUAXIS_HOME, CON.txt, protected dirs, quota guards, and pinned block integrity", async (t) => {
+  const root = tempDir(t, "equaxis-mem-sec-");
+  const memRoot = path.join(root, "mem");
+  const customHome = path.join(root, "eq-home");
+  fs.mkdirSync(memRoot, { recursive: true });
+
+  // 1. EQUAXIS_HOME 环境变量支持（与 observability 对齐）
+  const envMemRoot = resolveMemoryRoot({ cwd: root, env: { EQUAXIS_HOME: customHome } });
+  assert.ok(envMemRoot.startsWith(customHome));
+
+  // 2. 悬空符号链接（指向外部不存在目标）与 Windows 保留设备名拦截（fail-closed）
+  const missingOutside = path.join(root, "never-created-outside-dir");
+  const danglingLink = path.join(memRoot, "dangling-escape");
+  fs.symlinkSync(missingOutside, danglingLink, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => assertMemoryPathInside(memRoot, "dangling-escape/secret.md"));
+  assert.throws(() => assertMemoryPathInside(memRoot, "notes/CON.txt"));
+  assert.throws(() => assertMemoryPathInside(memRoot, "notes/NUL"));
+
+  // 3. delete / rename 禁止作用在 notes/wiki/transcripts/.dream* 上
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/valid.md",
+    file_text: "---\nname: Valid\n---\nBody"
+  });
+  fs.writeFileSync(path.join(memRoot, ".dream-state.json"), "{}\n", "utf8");
+  for (const target of ["notes", "wiki", "transcripts", ".dream-state.json", ".dream.lock"]) {
+    assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: target }).code, "FORBIDDEN");
+  }
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "rename", old_path: "notes", new_path: "notes-bak" }).code,
+    "FORBIDDEN"
+  );
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "create", path: ".dream.lock", file_text: "{}" }).code,
+    "FORBIDDEN"
+  );
+
+  // 4. 非 .md 文件、str_replace、insert、remember() 全写入口配额收口
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "create", path: "notes/nonmd.txt", file_text: "ok" }, { maxFiles: 1 }).code,
+    "LIMIT_EXCEEDED"
+  );
+  assert.equal(
+    executeMemoryCommand(
+      memRoot,
+      { command: "str_replace", path: "notes/valid.md", old_str: "Body", new_str: "x".repeat(200) },
+      { maxFileBytes: 64 }
+    ).code,
+    "LIMIT_EXCEEDED"
+  );
+  assert.equal(
+    executeMemoryCommand(
+      memRoot,
+      { command: "insert", path: "notes/valid.md", insert_line: 3, insert_text: "y".repeat(200) },
+      { maxFileBytes: 64 }
+    ).code,
+    "LIMIT_EXCEEDED"
+  );
+
+  const limitedPort = createFileMemoryPort({ rootDir: memRoot, maxFiles: 1, maxFileBytes: 120 });
+  const overCount = await limitedPort.remember({ content: "Another note" });
+  assert.equal(overCount.ok, false);
+  assert.equal(overCount.reason, "limit_exceeded");
+  const overSize = await limitedPort.remember({ path: "notes/big.md", content: "z".repeat(200) });
+  assert.equal(overSize.ok, false);
+  assert.equal(overSize.reason, "file_too_large");
+
+  // 5. buildMemoryIndexContent 严格保留 pinned 闭合块，绝不拦腰切断 end 标记
+  const builtIndex = buildMemoryIndexContent({
+    existingIndexRaw: [
+      "<!-- equaxis:pinned:start -->",
+      "- Keep line 1",
+      "- Keep line 2",
+      "- Keep line 3",
+      "<!-- equaxis:pinned:end -->"
+    ].join("\n"),
+    files: Array.from({ length: 15 }, (_, idx) => ({
+      relPath: `notes/item-${idx}.md`,
+      area: "notes",
+      type: "project",
+      name: `Item ${idx}`,
+      description: `Entry ${idx}`
+    })),
+    maxLines: 12,
+    maxBytes: 2048
+  });
+  assert.match(builtIndex, /<!-- equaxis:pinned:start -->[\s\S]*<!-- equaxis:pinned:end -->/);
+  assert.ok(builtIndex.trimEnd().split("\n").length <= 12);
+});
+
+test("memory regression: .dream.lock token ownership, transcript JWT/PAT/URI redaction, rotation & tail-slicing", async (t) => {
+  const root = tempDir(t, "equaxis-mem-dream-");
+  const memRoot = path.join(root, "mem");
+  const nowMs = 1_785_000_000_000;
+
+  // 1. 扩增凭据脱敏：JWT、github_pat_、postgres credential URI、AIza、PEM 私钥
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+  const ghPat = ["github_pat", "11ABCDEF0123456789_abcdefghijklmnop"].join("_");
+  const dbUri = "postgres://admin:VerySecretDbPwd99@db.example.internal:5432/prod";
+  const gcpKey = ["AIza", "SyAbCdEfGhIjKlMnOpQrStUvWxYz12345678"].join("");
+  const pem = ["-----BEGIN PRIVATE KEY-----", "MIIEvQIBADANBgkqhkiG", "-----END PRIVATE KEY-----"].join("\n");
+
+  const port = createFileMemoryPort({ rootDir: memRoot, now: () => nowMs });
+  port.recordTurn({
+    sessionId: "sess-sec",
+    userPrompt: `Check ${jwt} and ${ghPat} and ${dbUri}`,
+    assistantSummary: `Never leak ${gcpKey} or\n${pem}`,
+    toolsUsed: ["memory"]
+  });
+  const savedTranscript = fs.readFileSync(path.join(memRoot, "transcripts", "sess-sec.jsonl"), "utf8");
+  assert.doesNotMatch(savedTranscript, /VerySecretDbPwd99/);
+  assert.doesNotMatch(savedTranscript, /dozjgNryP4J3jVmNHl0w5N/);
+  assert.doesNotMatch(savedTranscript, /11ABCDEF0123456789/);
+  assert.doesNotMatch(savedTranscript, /SyAbCdEfGhIjKlMnOpQrStUvWxYz12345678/);
+  assert.doesNotMatch(savedTranscript, /MIIEvQIBADANBgkqhkiG/);
+
+  // 2. 单会话转录按体积轮转（不虚增会话数）+ readRecentTranscripts 从末尾保留最新轮次
+  for (let i = 1; i <= 8; i += 1) {
+    appendTranscriptTurn(memRoot, {
+      sessionId: "sess-long",
+      userPrompt: i === 1 ? `OLDEST_TURN_MARKER ${"a".repeat(160)}` : `Turn ${i} ${"b".repeat(140)}`,
+      assistantSummary: i === 8 ? "NEWEST_TURN_MARKER latest status ok" : `Reply ${i}`,
+      maxFileBytes: 600
+    });
+  }
+  const sessionList = listTranscriptSessions(memRoot);
+  assert.equal(sessionList.sessions.filter((s) => s.sessionId === "sess-long").length, 1);
+  assert.equal(fs.existsSync(path.join(memRoot, "transcripts", "sess-long.jsonl.1")), true);
+  const recent = readRecentTranscripts(memRoot, { maxSessions: 5, maxCharsPerSession: 240 });
+  const longSessionSummary = recent.find((item) => item.sessionId === "sess-long")?.summary ?? "";
+  assert.match(longSessionSummary, /NEWEST_TURN_MARKER/);
+  assert.equal(longSessionSummary.includes("OLDEST_TURN_MARKER"), false);
+
+  // 3. .dream.lock token 校验：持锁期间若外部接管新锁，旧周期 finally release() 绝不能误删他人锁
+  const lockPath = path.join(memRoot, ".dream.lock");
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 9999999, token: "dead-owner", startedMs: nowMs - DREAM_DEFAULTS.STALE_LOCK_MS - 5000 }),
+    "utf8"
+  );
+  const dreamOutcome = await runDreamCycle(memRoot, {
+    force: true,
+    now: () => nowMs,
+    consolidateModel: async () => {
+      // 模拟极端抢占下另一进程持有了新 token 的锁
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, token: "foreign-active-token", startedMs: nowMs }),
+        "utf8"
+      );
+      return { actions: 0 };
+    }
+  });
+  assert.equal(dreamOutcome.ran, true);
+  assert.equal(fs.existsSync(lockPath), true, "mismatching lock token must not be unlinked");
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, "foreign-active-token");
+  fs.unlinkSync(lockPath);
+});
+
+test("memory regression: searchMemories and findRelevantMemories surpass 200-file mtime truncation with stopwords/IDF", async (t) => {
+  const root = tempDir(t, "equaxis-mem-scale-");
+  const memRoot = path.join(root, "mem");
+  fs.mkdirSync(path.join(memRoot, "notes"), { recursive: true });
+
+  // 创建 205 篇笔记，其中第 0 篇拥有最老的 mtime，验证突破 mtime 前 200 篇盲截
+  const needleAbs = path.join(memRoot, "notes", "legacy-needle.md");
+  fs.writeFileSync(
+    needleAbs,
+    "---\nname: Legacy KVFlow Design\ndescription: Old invariant rule\ntype: project\n---\nUnique marker: quasar_kvflow_sentinel",
+    "utf8"
+  );
+  const oldTime = new Date(1_700_000_000_000);
+  fs.utimesSync(needleAbs, oldTime, oldTime);
+
+  for (let i = 1; i <= 204; i += 1) {
+    const p = path.join(memRoot, "notes", `noise-${String(i).padStart(3, "0")}.md`);
+    fs.writeFileSync(
+      p,
+      `---\nname: Noise ${i}\ndescription: 关于 的 了 在 the and for common note ${i}\ntype: project\n---\n的 了 在 the and for note body ${i}`,
+      "utf8"
+    );
+    const ts = new Date(1_700_010_000_000 + i * 1000);
+    fs.utimesSync(p, ts, ts);
+  }
+
+  const hits = searchMemories(memRoot, "的 quasar_kvflow_sentinel the", { limit: 3 });
+  assert.ok(hits.length >= 1);
+  assert.equal(hits[0].path, "notes/legacy-needle.md");
+
+  let sideManifest = null;
+  const relevant = await findRelevantMemories(memRoot, "quasar_kvflow_sentinel", {
+    sideQuery: async ({ manifest }) => {
+      sideManifest = manifest;
+      return ["notes/legacy-needle.md"];
+    }
+  });
+  assert.ok(sideManifest && sideManifest.length <= 30, "sideQuery must receive bounded prefiltered manifest");
+  assert.ok(sideManifest.some((item) => item.path === "notes/legacy-needle.md"));
+  assert.equal(relevant[0].path, "notes/legacy-needle.md");
+});

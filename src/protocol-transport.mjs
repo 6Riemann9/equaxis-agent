@@ -1,5 +1,5 @@
 import net from "node:net";
-import { killProcessTree, spawnTracked } from "./process-cleanup.mjs";
+import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
 
 function parseHeaders(text) {
   const headers = new Map();

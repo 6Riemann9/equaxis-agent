@@ -1,0 +1,1910 @@
+import { create } from "zustand";
+import {
+  PERMISSION_MODES,
+  type AgentStreamEvent,
+  type ApprovalItem,
+  type BootstrapPayload,
+  type ChatMessage,
+  type CompanionOverviewData,
+  type CompanionTaskSummary,
+  type DesktopSessionInfo,
+  type ExecutionEnv,
+  type FileReadResult,
+  type FileTreeNode,
+  type GitDiffResult,
+  type GitStatusResult,
+  type GitWorktreeInfo,
+  type HarnessSnapshotData,
+  type InlineReviewComment,
+  type MemoryGraphData,
+  type MemorySearchItem,
+  type MemoryStatsData,
+  type ModelDescriptor,
+  type PermissionMode,
+  type PreviewServerState,
+  type ScheduledTaskItem,
+  type SessionMetaOverride,
+  type SideChatMessage,
+  type SidebarView,
+  type SlashCommandItem,
+  type SshHostEntry,
+  type TopNavMode,
+  type VerbosityMode,
+  type WorkspacePaneId
+} from "@shared/protocol";
+import { getDesktopClient } from "../lib/client";
+import { translate, type Locale } from "../lib/i18n";
+
+export type RightTab = "diff" | "preview" | "governance" | "file";
+export type ThemeMode = "dark" | "light";
+export type SessionFilter = "active" | "archived";
+export type SessionGroupBy = "recent" | "project";
+
+export interface NavHistoryEntry {
+  topMode: TopNavMode;
+  sidebarView: SidebarView;
+}
+
+export interface TerminalTabItem {
+  id: string;
+  ptyId: string | null;
+  title: string;
+  cwd: string;
+  status: "connecting" | "ready" | "exited";
+  exitCode?: number | null;
+  recentOutput: string;
+}
+
+export const DEFAULT_PANE_ORDER: WorkspacePaneId[] = [
+  "chat",
+  "diff",
+  "files",
+  "terminal",
+  "preview",
+  "sidechat"
+];
+
+export const DEFAULT_PANE_WIDTHS: Record<WorkspacePaneId, number> = {
+  chat: 560,
+  diff: 460,
+  files: 540,
+  terminal: 420,
+  preview: 480,
+  sidechat: 340
+};
+
+const THEME_STORAGE_KEY = "equaxis.desktop.theme";
+const LOCALE_STORAGE_KEY = "equaxis.desktop.locale";
+const VERBOSITY_STORAGE_KEY = "equaxis.desktop.verbosity";
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore
+  }
+  return "dark";
+}
+
+function readInitialLocale(): Locale {
+  try {
+    const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (saved === "zh" || saved === "en") return saved;
+  } catch {
+    // ignore
+  }
+  return "zh";
+}
+
+function readInitialVerbosity(): VerbosityMode {
+  try {
+    const saved = localStorage.getItem(VERBOSITY_STORAGE_KEY);
+    if (saved === "normal" || saved === "verbose" || saved === "summary") return saved;
+  } catch {
+    // ignore
+  }
+  return "normal";
+}
+
+function applyThemeToDom(theme: ThemeMode) {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.classList.remove("dark", "light");
+  root.classList.add(theme);
+  root.style.backgroundColor = theme === "dark" ? "#1E1E1D" : "#FAF9F5";
+}
+
+function applyLocaleToDom(locale: Locale) {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+}
+
+function stripAnsi(input: string): string {
+  return input
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "");
+}
+
+function makeLocalId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function sortPanesByOrder(
+  panes: WorkspacePaneId[],
+  order: WorkspacePaneId[]
+): WorkspacePaneId[] {
+  const unique = Array.from(new Set(panes));
+  return unique.sort((a, b) => {
+    const ia = order.indexOf(a);
+    const ib = order.indexOf(b);
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+  });
+}
+
+let initializedOnce = false;
+let refreshGitDebounce: number | null = null;
+let workspaceEpoch = 0;
+let gitRefreshEpoch = 0;
+let fileTreeRefreshEpoch = 0;
+let governanceRefreshEpoch = 0;
+let sessionSelectEpoch = 0;
+
+export interface DesktopState {
+  // Shell & navigation
+  topMode: TopNavMode;
+  sidebarView: SidebarView;
+  navHistory: NavHistoryEntry[];
+  navHistoryIndex: number;
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  settingsOpen: boolean;
+  commandPaletteOpen: boolean;
+
+  // Preferences
+  theme: ThemeMode;
+  locale: Locale;
+  verbosity: VerbosityMode;
+
+  // Execution environment
+  executionEnv: ExecutionEnv;
+  sshHosts: SshHostEntry[];
+  selectedSshHost: string | null;
+
+  // Modular workspace panes (April 2026)
+  openPanes: WorkspacePaneId[];
+  paneOrder: WorkspacePaneId[];
+  paneWidths: Record<WorkspacePaneId, number>;
+  maximizedPane: WorkspacePaneId | null;
+
+  // Legacy layout fields retained temporarily until old components are removed
+  rightPanelOpen: boolean;
+  rightPanelWidth: number;
+  rightTab: RightTab;
+  terminalOpen: boolean;
+  terminalHeight: number;
+
+  // Engine & workspace
+  bootstrapping: boolean;
+  bootstrap: BootstrapPayload | null;
+  cwd: string;
+  recentWorkspaces: string[];
+  gitStatus: GitStatusResult | null;
+  gitDiff: GitDiffResult | null;
+  worktrees: GitWorktreeInfo[];
+  fileTree: FileTreeNode[];
+  treeLoading: boolean;
+  previewFile: FileReadResult | null;
+  previewFileLoading: boolean;
+
+  // Code editor drafts
+  activeEditorPath: string | null;
+  editorDrafts: Record<string, string>;
+  editorDirty: Record<string, boolean>;
+  editorSaving: boolean;
+
+  // Sessions & chat
+  sessions: DesktopSessionInfo[];
+  activeSessionId: string | null;
+  activeSessionPath: string | null;
+  splitSessionId: string | null;
+  sessionMeta: Record<string, SessionMetaOverride>;
+  sessionFilter: SessionFilter;
+  sessionGroupBy: SessionGroupBy;
+  messagesBySession: Record<string, ChatMessage[]>;
+  models: ModelDescriptor[];
+  activeModel: { provider: string; id: string } | null;
+  thinkingLevel: string;
+  slashCommands: SlashCommandItem[];
+  permissionMode: PermissionMode;
+  permissionNotice: string | null;
+  reviewComments: InlineReviewComment[];
+  composerDraft: string;
+
+  // Side chat scratchpad
+  sideChatMessages: SideChatMessage[];
+  sideChatLoading: boolean;
+
+  // Governance, Memory, Scheduled & Preview
+  harnessSnapshot: HarnessSnapshotData | null;
+  memoryStats: MemoryStatsData | null;
+  memoryResults: MemorySearchItem[];
+  memoryGraph: MemoryGraphData | null;
+  approvals: ApprovalItem[];
+  companionOverview: CompanionOverviewData | null;
+  previewState: PreviewServerState | null;
+  scheduledTasks: ScheduledTaskItem[];
+
+  // Terminal tabs
+  terminalTabs: TerminalTabItem[];
+  activeTerminalTabId: string | null;
+
+  // Shell & navigation actions
+  initDesktop: () => Promise<void>;
+  setTopMode: (mode: TopNavMode) => void;
+  setSidebarView: (view: SidebarView) => void;
+  navigateBack: () => void;
+  navigateForward: () => void;
+  setSidebarOpen: (open: boolean) => void;
+  setSidebarWidth: (width: number) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+
+  // Preferences actions
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
+  setLocale: (locale: Locale) => void;
+  toggleLocale: () => void;
+  setVerbosity: (mode: VerbosityMode) => void;
+  cycleVerbosity: () => void;
+
+  // Environment & SSH actions
+  setExecutionEnv: (env: ExecutionEnv) => void;
+  setSelectedSshHost: (alias: string | null) => void;
+  refreshSshHosts: () => Promise<void>;
+
+  // Modular pane actions
+  togglePane: (pane: WorkspacePaneId) => void;
+  openPane: (pane: WorkspacePaneId) => void;
+  closePane: (pane: WorkspacePaneId) => void;
+  reorderPanes: (fromPane: WorkspacePaneId, toPane: WorkspacePaneId) => void;
+  setPaneWidth: (pane: WorkspacePaneId, width: number) => void;
+  setMaximizedPane: (pane: WorkspacePaneId | null) => void;
+
+  // Legacy layout actions
+  setRightPanelOpen: (open: boolean) => void;
+  setRightPanelWidth: (width: number) => void;
+  setRightTab: (tab: RightTab) => void;
+  setTerminalOpen: (open: boolean) => void;
+  setTerminalHeight: (height: number) => void;
+  openFilePreview: (relPath: string) => Promise<void>;
+
+  // Workspace, git & file editor actions
+  switchWorkspace: (nextCwd: string) => Promise<void>;
+  pickWorkspaceDirectory: () => Promise<void>;
+  refreshWorkspace: (targetCwd?: string) => Promise<void>;
+  refreshGit: (targetCwd?: string) => Promise<void>;
+  refreshFileTree: (targetCwd?: string) => Promise<void>;
+  refreshGovernance: (targetCwd?: string) => Promise<void>;
+  openFileEditor: (relPath: string) => Promise<void>;
+  setEditorDraft: (relPath: string, content: string) => void;
+  saveFileEditor: (relPath: string) => Promise<boolean>;
+  discardGitFile: (filePath: string) => Promise<void>;
+  createWorktree: (branch: string, includeSync?: boolean) => Promise<void>;
+  removeWorktree: (worktreePath: string, force?: boolean) => Promise<void>;
+
+  // Session & meta actions
+  selectSession: (session: DesktopSessionInfo, opts?: { split?: boolean }) => Promise<void>;
+  setSplitSessionId: (sessionId: string | null) => void;
+  setSessionFilter: (filter: SessionFilter) => void;
+  setSessionGroupBy: (groupBy: SessionGroupBy) => void;
+  pinSession: (sessionId: string, pinned?: boolean) => Promise<void>;
+  archiveSession: (sessionId: string, archived?: boolean) => Promise<void>;
+  createSession: (opts?: { cwd?: string; isolatedWorktree?: boolean; branchName?: string }) => Promise<DesktopSessionInfo | null>;
+  setPermissionMode: (mode: PermissionMode) => Promise<void>;
+  cyclePermissionMode: () => Promise<void>;
+  clearPermissionNotice: () => void;
+
+  // Composer & agent actions
+  setComposerDraft: (value: string) => void;
+  appendToComposer: (snippet: string) => void;
+  sendPrompt: (text: string, overrideComments?: InlineReviewComment[]) => Promise<void>;
+  abortAgent: () => Promise<void>;
+  compactSession: () => Promise<void>;
+  setModel: (provider: string, modelId: string) => Promise<void>;
+  setThinkingLevel: (level: string) => Promise<void>;
+  handleAgentEvent: (event: AgentStreamEvent) => void;
+
+  // Side chat actions
+  askSideChat: (question: string) => Promise<void>;
+  clearSideChat: () => void;
+
+  // Review comments actions
+  addReviewComment: (comment: Omit<InlineReviewComment, "id" | "createdAt">) => void;
+  removeReviewComment: (id: string) => void;
+  clearReviewComments: () => void;
+
+  // Governance, Memory, Scheduled & Preview actions
+  resolveApproval: (id: string, decision: "approve" | "deny") => Promise<void>;
+  refreshCompanion: (targetCwd?: string) => Promise<void>;
+  submitCompanionTask: (params: {
+    teammate: string;
+    instruction: string;
+    priority?: number;
+  }) => Promise<CompanionTaskSummary | null>;
+  searchMemory: (query: string) => Promise<void>;
+  refreshScheduled: (targetCwd?: string) => Promise<void>;
+  upsertScheduledTask: (task: Omit<ScheduledTaskItem, "source">) => Promise<void>;
+  deleteScheduledTask: (id: string) => Promise<void>;
+  runScheduledNow: (
+    id: string,
+    targetCwd?: string
+  ) => Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] } | null>;
+  startPreview: (scriptName?: string) => Promise<void>;
+  stopPreview: () => Promise<void>;
+  setPreviewState: (state: PreviewServerState) => void;
+
+  // Terminal actions
+  addTerminalTab: (cwdOverride?: string) => void;
+  closeTerminalTab: (tabId: string) => Promise<void>;
+  setActiveTerminalTab: (tabId: string) => void;
+  setTerminalTabPty: (tabId: string, ptyId: string, title?: string) => void;
+  markTerminalTabExited: (ptyId: string, code: number | null) => void;
+  appendTerminalOutput: (ptyId: string, chunk: string) => void;
+}
+
+const initialTheme = readInitialTheme();
+const initialLocale = readInitialLocale();
+const initialVerbosity = readInitialVerbosity();
+applyThemeToDom(initialTheme);
+applyLocaleToDom(initialLocale);
+
+export const useDesktopStore = create<DesktopState>((set, get) => ({
+  topMode: "code",
+  sidebarView: "sessions",
+  navHistory: [{ topMode: "code", sidebarView: "sessions" }],
+  navHistoryIndex: 0,
+  sidebarOpen: true,
+  sidebarWidth: 240,
+  settingsOpen: false,
+  commandPaletteOpen: false,
+
+  theme: initialTheme,
+  locale: initialLocale,
+  verbosity: initialVerbosity,
+
+  executionEnv: "local",
+  sshHosts: [],
+  selectedSshHost: null,
+
+  openPanes: ["chat"],
+  paneOrder: [...DEFAULT_PANE_ORDER],
+  paneWidths: { ...DEFAULT_PANE_WIDTHS },
+  maximizedPane: null,
+
+  rightPanelOpen: true,
+  rightPanelWidth: 370,
+  rightTab: "diff",
+  terminalOpen: false,
+  terminalHeight: 240,
+
+  bootstrapping: true,
+  bootstrap: null,
+  cwd: "",
+  recentWorkspaces: [],
+  gitStatus: null,
+  gitDiff: null,
+  worktrees: [],
+  fileTree: [],
+  treeLoading: false,
+  previewFile: null,
+  previewFileLoading: false,
+
+  activeEditorPath: null,
+  editorDrafts: {},
+  editorDirty: {},
+  editorSaving: false,
+
+  sessions: [],
+  activeSessionId: null,
+  activeSessionPath: null,
+  splitSessionId: null,
+  sessionMeta: {},
+  sessionFilter: "active",
+  sessionGroupBy: "recent",
+  messagesBySession: {},
+  models: [],
+  activeModel: null,
+  thinkingLevel: "medium",
+  slashCommands: [],
+  permissionMode: "default",
+  permissionNotice: null,
+  reviewComments: [],
+  composerDraft: "",
+
+  sideChatMessages: [],
+  sideChatLoading: false,
+
+  harnessSnapshot: null,
+  memoryStats: null,
+  memoryResults: [],
+  memoryGraph: null,
+  approvals: [],
+  companionOverview: null,
+  previewState: null,
+  scheduledTasks: [],
+
+  terminalTabs: [],
+  activeTerminalTabId: null,
+
+  initDesktop: async () => {
+    if (initializedOnce) return;
+    initializedOnce = true;
+
+    const api = getDesktopClient();
+
+    api.onAgentEvent((event) => {
+      get().handleAgentEvent(event);
+    });
+
+    api.onPreviewEvent((state) => {
+      set({ previewState: state });
+    });
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("equaxis:ws-reconnected", () => {
+        const curCwd = get().cwd;
+        if (curCwd) {
+          void get().refreshGovernance(curCwd);
+          void get().refreshGit(curCwd);
+          void api
+            .sessionsList({ cwd: curCwd })
+            .then((sessions) => {
+              if (get().cwd === curCwd) {
+                set({ sessions });
+              }
+            })
+            .catch(() => undefined);
+        }
+        const activeId = get().activeSessionId;
+        const activePath = get().activeSessionPath;
+        if (activeId && activePath) {
+          void api
+            .sessionsRead({
+              sessionPath: activePath,
+              permissionMode: get().permissionMode
+            })
+            .then((detail) => {
+              if (get().activeSessionId !== detail.session.id) return;
+              set((state) => ({
+                messagesBySession: {
+                  ...state.messagesBySession,
+                  [detail.session.id]: detail.messages
+                }
+              }));
+            })
+            .catch(() => undefined);
+        }
+      });
+    }
+
+    try {
+      const [bootstrap, models, sessionMeta, sshHosts] = await Promise.all([
+        api.getBootstrap(),
+        api.modelsList().catch(() => [] as ModelDescriptor[]),
+        api.sessionMetaList().catch(() => ({} as Record<string, SessionMetaOverride>)),
+        api.sshHostsList().catch(() => [] as SshHostEntry[])
+      ]);
+
+      const initialCwd = bootstrap.defaultCwd || "";
+      const defaultModel =
+        models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null;
+
+      set({
+        bootstrapping: false,
+        bootstrap,
+        cwd: initialCwd,
+        recentWorkspaces: bootstrap.recentWorkspaces ?? (initialCwd ? [initialCwd] : []),
+        models,
+        activeModel: defaultModel,
+        sessionMeta: sessionMeta ?? {},
+        sshHosts: sshHosts ?? [],
+        selectedSshHost: sshHosts?.[0]?.alias ?? null
+      });
+
+      if (initialCwd) {
+        await get().refreshWorkspace(initialCwd);
+      }
+    } catch (err) {
+      set({
+        bootstrapping: false,
+        permissionNotice: err instanceof Error ? err.message : String(err)
+      });
+    }
+  },
+
+  setTopMode: (topMode) => {
+    set((state) => {
+      const targetView: SidebarView = "sessions";
+      if (state.topMode === topMode && state.sidebarView === targetView) {
+        return state;
+      }
+      const base = state.navHistory.slice(0, state.navHistoryIndex + 1);
+      const nextEntry: NavHistoryEntry = { topMode, sidebarView: targetView };
+      return {
+        topMode,
+        sidebarView: targetView,
+        navHistory: [...base, nextEntry].slice(-30),
+        navHistoryIndex: Math.min(base.length, 29)
+      };
+    });
+  },
+
+  setSidebarView: (sidebarView) => {
+    set((state) => {
+      if (state.sidebarView === sidebarView) return state;
+      const base = state.navHistory.slice(0, state.navHistoryIndex + 1);
+      const nextEntry: NavHistoryEntry = { topMode: state.topMode, sidebarView };
+      return {
+        sidebarView,
+        navHistory: [...base, nextEntry].slice(-30),
+        navHistoryIndex: Math.min(base.length, 29)
+      };
+    });
+  },
+
+  navigateBack: () => {
+    set((state) => {
+      if (state.navHistoryIndex <= 0) return state;
+      const nextIdx = state.navHistoryIndex - 1;
+      const entry = state.navHistory[nextIdx];
+      if (!entry) return state;
+      return {
+        topMode: entry.topMode,
+        sidebarView: entry.sidebarView,
+        navHistoryIndex: nextIdx
+      };
+    });
+  },
+
+  navigateForward: () => {
+    set((state) => {
+      if (state.navHistoryIndex >= state.navHistory.length - 1) return state;
+      const nextIdx = state.navHistoryIndex + 1;
+      const entry = state.navHistory[nextIdx];
+      if (!entry) return state;
+      return {
+        topMode: entry.topMode,
+        sidebarView: entry.sidebarView,
+        navHistoryIndex: nextIdx
+      };
+    });
+  },
+
+  setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+  setSidebarWidth: (sidebarWidth) =>
+    set({ sidebarWidth: Math.max(216, Math.min(420, Math.round(sidebarWidth))) }),
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+
+  setTheme: (theme) => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore
+    }
+    applyThemeToDom(theme);
+    set({ theme });
+  },
+
+  toggleTheme: () => {
+    get().setTheme(get().theme === "dark" ? "light" : "dark");
+  },
+
+  setLocale: (locale) => {
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    } catch {
+      // ignore
+    }
+    applyLocaleToDom(locale);
+    set({ locale });
+  },
+
+  toggleLocale: () => {
+    get().setLocale(get().locale === "zh" ? "en" : "zh");
+  },
+
+  setVerbosity: (verbosity) => {
+    try {
+      localStorage.setItem(VERBOSITY_STORAGE_KEY, verbosity);
+    } catch {
+      // ignore
+    }
+    set({ verbosity });
+  },
+
+  cycleVerbosity: () => {
+    const order: VerbosityMode[] = ["normal", "verbose", "summary"];
+    const idx = order.indexOf(get().verbosity);
+    get().setVerbosity(order[(idx + 1) % order.length]);
+  },
+
+  setExecutionEnv: (executionEnv) => {
+    set((state) => {
+      const sid = state.activeSessionId;
+      return {
+        executionEnv,
+        ...(sid
+          ? {
+              sessionMeta: {
+                ...state.sessionMeta,
+                [sid]: {
+                  ...state.sessionMeta[sid],
+                  env: executionEnv
+                }
+              }
+            }
+          : {})
+      };
+    });
+    const sid = get().activeSessionId;
+    if (sid) {
+      void getDesktopClient()
+        .sessionMetaUpdate({ sessionId: sid, patch: { env: executionEnv } })
+        .then((sessionMeta) => set({ sessionMeta }))
+        .catch(() => undefined);
+    }
+  },
+  setSelectedSshHost: (selectedSshHost) => {
+    set((state) => {
+      const sid = state.activeSessionId;
+      return {
+        selectedSshHost,
+        ...(sid
+          ? {
+              sessionMeta: {
+                ...state.sessionMeta,
+                [sid]: {
+                  ...state.sessionMeta[sid],
+                  sshHost: selectedSshHost ?? undefined
+                }
+              }
+            }
+          : {})
+      };
+    });
+    const sid = get().activeSessionId;
+    if (sid) {
+      void getDesktopClient()
+        .sessionMetaUpdate({
+          sessionId: sid,
+          patch: { sshHost: selectedSshHost ?? "" }
+        })
+        .then((sessionMeta) => set({ sessionMeta }))
+        .catch(() => undefined);
+    }
+  },
+  refreshSshHosts: async () => {
+    const sshHosts = await getDesktopClient()
+      .sshHostsList()
+      .catch(() => [] as SshHostEntry[]);
+    set((state) => ({
+      sshHosts,
+      selectedSshHost:
+        state.selectedSshHost && sshHosts.some((h) => h.alias === state.selectedSshHost)
+          ? state.selectedSshHost
+          : sshHosts[0]?.alias ?? null
+    }));
+  },
+
+  togglePane: (pane) => {
+    const isCurrentlyOpen = get().openPanes.includes(pane);
+    if (isCurrentlyOpen) {
+      get().closePane(pane);
+    } else {
+      get().openPane(pane);
+    }
+  },
+
+  openPane: (pane) => {
+    let shouldAddTerminal = false;
+    let shouldRefreshGit = false;
+
+    set((state) => {
+      if (pane === "terminal" && state.terminalTabs.length === 0) {
+        shouldAddTerminal = true;
+      }
+      if (pane === "diff" && !state.gitDiff && state.cwd) {
+        shouldRefreshGit = true;
+      }
+      const nextPanes = state.openPanes.includes(pane)
+        ? state.openPanes
+        : sortPanesByOrder([...state.openPanes, pane], state.paneOrder);
+      return {
+        openPanes: nextPanes,
+        maximizedPane: state.maximizedPane && state.maximizedPane !== pane ? null : state.maximizedPane
+      };
+    });
+
+    if (shouldAddTerminal) {
+      get().addTerminalTab();
+    }
+    if (shouldRefreshGit) {
+      void get().refreshGit();
+    }
+  },
+
+  closePane: (pane) => {
+    set((state) => {
+      const remaining = state.openPanes.filter((p) => p !== pane);
+      const nextPanes: WorkspacePaneId[] = remaining.length > 0 ? remaining : ["chat"];
+      return {
+        openPanes: nextPanes,
+        maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane
+      };
+    });
+  },
+
+  reorderPanes: (fromPane, toPane) => {
+    if (fromPane === toPane) return;
+    set((state) => {
+      const base = [...state.paneOrder];
+      const fromIdx = base.indexOf(fromPane);
+      const toIdx = base.indexOf(toPane);
+      if (fromIdx === -1 || toIdx === -1) return state;
+      base.splice(fromIdx, 1);
+      base.splice(toIdx, 0, fromPane);
+      return {
+        paneOrder: base,
+        openPanes: sortPanesByOrder(state.openPanes, base)
+      };
+    });
+  },
+
+  setPaneWidth: (pane, width) => {
+    set((state) => ({
+      paneWidths: {
+        ...state.paneWidths,
+        [pane]: Math.max(240, Math.min(1400, Math.round(width)))
+      }
+    }));
+  },
+
+  setMaximizedPane: (maximizedPane) => set({ maximizedPane }),
+
+  // Legacy panel setters retained until old components are deleted
+  setRightPanelOpen: (rightPanelOpen) => set({ rightPanelOpen }),
+  setRightPanelWidth: (rightPanelWidth) =>
+    set({ rightPanelWidth: Math.max(320, Math.min(780, rightPanelWidth)) }),
+  setRightTab: (rightTab) => set({ rightTab, rightPanelOpen: true }),
+  setTerminalOpen: (terminalOpen) => {
+    const tabs = get().terminalTabs;
+    set({ terminalOpen });
+    if (terminalOpen && tabs.length === 0) {
+      get().addTerminalTab();
+    }
+  },
+  setTerminalHeight: (terminalHeight) =>
+    set({ terminalHeight: Math.max(150, Math.min(520, terminalHeight)) }),
+  openFilePreview: async (relPath) => {
+    await get().openFileEditor(relPath);
+  },
+
+  switchWorkspace: async (nextCwd) => {
+    const trimmed = nextCwd.trim();
+    if (!trimmed) return;
+    const epoch = ++workspaceEpoch;
+    gitRefreshEpoch++;
+    fileTreeRefreshEpoch++;
+    governanceRefreshEpoch++;
+    sessionSelectEpoch++;
+    const prevRecent = get().recentWorkspaces.filter((p) => p !== trimmed);
+    set({
+      cwd: trimmed,
+      recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8),
+      previewFile: null,
+      activeEditorPath: null
+    });
+    await getDesktopClient()
+      .switchWorkspace?.({ cwd: trimmed })
+      .catch(() => undefined);
+    if (workspaceEpoch !== epoch) return;
+    await get().refreshWorkspace(trimmed);
+  },
+
+  pickWorkspaceDirectory: async () => {
+    const api = getDesktopClient();
+    const chosen = await api.pickDirectory();
+    if (chosen) {
+      await get().switchWorkspace(chosen);
+    }
+  },
+
+  refreshWorkspace: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const epoch = workspaceEpoch;
+    const api = getDesktopClient();
+
+    set({ treeLoading: true });
+    await Promise.all([
+      get().refreshGit(cwd),
+      get().refreshFileTree(cwd),
+      api
+        .sessionsList({ cwd })
+        .then(async (sessions) => {
+          if (workspaceEpoch !== epoch || get().cwd !== cwd) return;
+          set({ sessions });
+          const currentActive = get().activeSessionId;
+          const stillExists = currentActive && sessions.some((s) => s.id === currentActive);
+          if (!stillExists && sessions.length > 0) {
+            await get().selectSession(sessions[0]);
+          }
+        })
+        .catch(() => undefined),
+      api
+        .commandsList({ cwd })
+        .then((slashCommands) => {
+          if (workspaceEpoch !== epoch || get().cwd !== cwd) return;
+          set({ slashCommands });
+        })
+        .catch(() => undefined),
+      api
+        .previewState({ cwd })
+        .then((previewState) => {
+          if (workspaceEpoch !== epoch || get().cwd !== cwd) return;
+          set({ previewState });
+        })
+        .catch(() => undefined),
+      get().refreshScheduled(cwd),
+      get().refreshGovernance(cwd)
+    ]);
+  },
+
+  refreshGit: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = workspaceEpoch;
+    const gEpoch = ++gitRefreshEpoch;
+    const api = getDesktopClient();
+    const [gitStatus, gitDiff, worktrees] = await Promise.all([
+      api.gitStatus({ cwd }).catch(() => null),
+      api.gitDiff({ cwd }).catch(() => null),
+      api.gitWorktrees({ cwd }).catch(() => [] as GitWorktreeInfo[])
+    ]);
+    if (workspaceEpoch !== wEpoch || gitRefreshEpoch !== gEpoch || get().cwd !== cwd) return;
+    set({ gitStatus, gitDiff, worktrees });
+  },
+
+  refreshFileTree: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = workspaceEpoch;
+    const fEpoch = ++fileTreeRefreshEpoch;
+    const api = getDesktopClient();
+    set({ treeLoading: true });
+    try {
+      const fileTree = await api.fsTree({ root: cwd, depth: 3 });
+      if (workspaceEpoch !== wEpoch || fileTreeRefreshEpoch !== fEpoch || get().cwd !== cwd) return;
+      set({ fileTree, treeLoading: false });
+    } catch {
+      if (workspaceEpoch !== wEpoch || fileTreeRefreshEpoch !== fEpoch) return;
+      set({ treeLoading: false });
+    }
+  },
+
+  refreshGovernance: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = workspaceEpoch;
+    const govEpoch = ++governanceRefreshEpoch;
+    const api = getDesktopClient();
+    const [harnessSnapshot, memoryStats, memoryGraph, approvals, companionOverview] =
+      await Promise.all([
+        api.harnessSnapshot({ cwd }).catch(() => null),
+        api.memoryStats({ cwd }).catch(() => null),
+        api.memoryGraph({ cwd, limit: 36 }).catch(() => null),
+        api.approvalsList({ cwd }).catch(() => [] as ApprovalItem[]),
+        api.companionOverview({ cwd }).catch(() => null)
+      ]);
+    if (workspaceEpoch !== wEpoch || governanceRefreshEpoch !== govEpoch || get().cwd !== cwd) return;
+    set({ harnessSnapshot, memoryStats, memoryGraph, approvals, companionOverview });
+  },
+
+  openFileEditor: async (relPath) => {
+    const cwd = get().cwd;
+    if (!cwd || !relPath) return;
+    const api = getDesktopClient();
+
+    get().openPane("files");
+    set({
+      previewFileLoading: true,
+      activeEditorPath: relPath,
+      rightPanelOpen: true,
+      rightTab: "file"
+    });
+
+    try {
+      const previewFile = await api.fsRead({ root: cwd, relPath, maxBytes: 512 * 1024 });
+      set((state) => {
+        const keepDirty = Boolean(state.editorDirty[previewFile.relPath]);
+        return {
+          previewFile,
+          previewFileLoading: false,
+          activeEditorPath: previewFile.relPath,
+          editorDrafts: keepDirty
+            ? state.editorDrafts
+            : {
+                ...state.editorDrafts,
+                [previewFile.relPath]: previewFile.content
+              }
+        };
+      });
+    } catch {
+      set({ previewFileLoading: false });
+    }
+  },
+
+  setEditorDraft: (relPath, content) => {
+    set((state) => ({
+      editorDrafts: {
+        ...state.editorDrafts,
+        [relPath]: content
+      },
+      editorDirty: {
+        ...state.editorDirty,
+        [relPath]: true
+      }
+    }));
+  },
+
+  saveFileEditor: async (relPath) => {
+    const cwd = get().cwd;
+    const content = get().editorDrafts[relPath];
+    if (!cwd || !relPath || typeof content !== "string") return false;
+    const api = getDesktopClient();
+    set({ editorSaving: true });
+    try {
+      await api.fsWrite({ root: cwd, relPath, content });
+      set((state) => ({
+        editorSaving: false,
+        editorDirty: {
+          ...state.editorDirty,
+          [relPath]: false
+        },
+        previewFile:
+          state.previewFile && state.previewFile.relPath === relPath
+            ? { ...state.previewFile, content }
+            : state.previewFile
+      }));
+      void get().refreshGit(cwd);
+      return true;
+    } catch (err) {
+      set({
+        editorSaving: false,
+        permissionNotice: err instanceof Error ? err.message : String(err)
+      });
+      return false;
+    }
+  },
+
+  discardGitFile: async (filePath) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const api = getDesktopClient();
+    await api.gitDiscard({ cwd, filePath });
+    if (get().cwd === cwd) {
+      await get().refreshGit(cwd);
+    }
+  },
+
+  createWorktree: async (branch, includeSync = true) => {
+    const cwd = get().cwd;
+    if (!cwd || !branch.trim()) return;
+    const api = getDesktopClient();
+    await api.gitWorktreeCreate({ cwd, branch: branch.trim(), includeSync });
+    if (get().cwd === cwd) {
+      await get().refreshGit(cwd);
+    }
+  },
+
+  removeWorktree: async (worktreePath, force = false) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const api = getDesktopClient();
+    await api.gitWorktreeRemove({ cwd, worktreePath, force });
+    if (get().cwd === cwd) {
+      await get().refreshGit(cwd);
+    }
+  },
+
+  selectSession: async (session, opts) => {
+    const api = getDesktopClient();
+
+    if (opts?.split) {
+      if (session.id === get().activeSessionId) return;
+      set((state) => ({
+        splitSessionId: session.id,
+        topMode: "code",
+        sidebarView: "sessions",
+        openPanes: state.openPanes.includes("chat")
+          ? state.openPanes
+          : sortPanesByOrder([...state.openPanes, "chat"], state.paneOrder)
+      }));
+
+      try {
+        const detail = await api.sessionsRead({
+          sessionPath: session.path,
+          permissionMode: session.permissionMode
+        });
+        if (get().splitSessionId !== detail.session.id) return;
+        set((state) => ({
+          messagesBySession: {
+            ...state.messagesBySession,
+            [detail.session.id]: detail.messages
+          }
+        }));
+      } catch {
+        // ignore read errors on split compare
+      }
+      return;
+    }
+
+    const wEpoch = workspaceEpoch;
+    const sEpoch = ++sessionSelectEpoch;
+
+    set((state) => {
+      const meta = state.sessionMeta[session.id];
+      return {
+        activeSessionId: session.id,
+        activeSessionPath: session.path,
+        splitSessionId: state.splitSessionId === session.id ? null : state.splitSessionId,
+        sidebarView: "sessions",
+        permissionMode: session.permissionMode ?? state.permissionMode,
+        executionEnv: meta?.env ?? state.executionEnv,
+        selectedSshHost: meta?.sshHost ?? state.selectedSshHost
+      };
+    });
+
+    if (session.cwd && session.cwd !== get().cwd) {
+      const swEpoch = ++workspaceEpoch;
+      gitRefreshEpoch++;
+      fileTreeRefreshEpoch++;
+      governanceRefreshEpoch++;
+      set({ cwd: session.cwd });
+      await api.switchWorkspace?.({ cwd: session.cwd }).catch(() => undefined);
+      if (workspaceEpoch !== swEpoch || sessionSelectEpoch !== sEpoch || get().activeSessionId !== session.id) {
+        return;
+      }
+      void get().refreshGit(session.cwd);
+      void get().refreshFileTree(session.cwd);
+      void get().refreshScheduled(session.cwd);
+    }
+
+    try {
+      const detail = await api.sessionsRead({
+        sessionPath: session.path,
+        permissionMode: session.permissionMode
+      });
+      if (
+        (session.cwd === get().cwd ? false : workspaceEpoch !== wEpoch) ||
+        sessionSelectEpoch !== sEpoch ||
+        get().activeSessionId !== session.id
+      ) {
+        return;
+      }
+      set((state) => ({
+        messagesBySession: {
+          ...state.messagesBySession,
+          [detail.session.id]: detail.messages
+        },
+        activeModel: detail.model ?? state.activeModel,
+        thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
+        permissionMode: detail.session.permissionMode ?? state.permissionMode
+      }));
+    } catch {
+      // keep existing optimistic messages if read fails
+    }
+  },
+
+  setSplitSessionId: (splitSessionId) => {
+    set({ splitSessionId });
+    if (!splitSessionId) return;
+    const existing = get().messagesBySession[splitSessionId];
+    if (existing) return;
+    const target = get().sessions.find((s) => s.id === splitSessionId);
+    if (!target) return;
+    void getDesktopClient()
+      .sessionsRead({
+        sessionPath: target.path,
+        permissionMode: target.permissionMode
+      })
+      .then((detail) => {
+        if (get().splitSessionId !== detail.session.id) return;
+        set((state) => ({
+          messagesBySession: {
+            ...state.messagesBySession,
+            [detail.session.id]: detail.messages
+          }
+        }));
+      })
+      .catch(() => undefined);
+  },
+
+  setSessionFilter: (sessionFilter) => set({ sessionFilter }),
+  setSessionGroupBy: (sessionGroupBy) => set({ sessionGroupBy }),
+
+  pinSession: async (sessionId, pinned) => {
+    const current = Boolean(get().sessionMeta[sessionId]?.pinned);
+    const nextPinned = typeof pinned === "boolean" ? pinned : !current;
+    set((state) => ({
+      sessionMeta: {
+        ...state.sessionMeta,
+        [sessionId]: {
+          ...state.sessionMeta[sessionId],
+          pinned: nextPinned
+        }
+      }
+    }));
+    try {
+      const updated = await getDesktopClient().sessionMetaUpdate({
+        sessionId,
+        patch: { pinned: nextPinned }
+      });
+      set({ sessionMeta: updated });
+    } catch {
+      // retain optimistic update
+    }
+  },
+
+  archiveSession: async (sessionId, archived) => {
+    const current = Boolean(get().sessionMeta[sessionId]?.archived);
+    const nextArchived = typeof archived === "boolean" ? archived : !current;
+    set((state) => ({
+      splitSessionId: nextArchived && state.splitSessionId === sessionId ? null : state.splitSessionId,
+      sessionMeta: {
+        ...state.sessionMeta,
+        [sessionId]: {
+          ...state.sessionMeta[sessionId],
+          archived: nextArchived
+        }
+      }
+    }));
+    try {
+      const updated = await getDesktopClient().sessionMetaUpdate({
+        sessionId,
+        patch: { archived: nextArchived }
+      });
+      set({ sessionMeta: updated });
+    } catch {
+      // retain optimistic update
+    }
+  },
+
+  createSession: async (opts) => {
+    const cwd = opts?.cwd?.trim() || get().cwd;
+    if (!cwd) return null;
+    const api = getDesktopClient();
+    const { executionEnv, selectedSshHost, permissionMode } = get();
+    const detail = await api.sessionsCreate({
+      cwd,
+      isolatedWorktree: opts?.isolatedWorktree,
+      branchName: opts?.branchName,
+      permissionMode,
+      executionEnv,
+      ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
+    });
+
+    set((state) => ({
+      sessions: [detail.session, ...state.sessions.filter((s) => s.id !== detail.session.id)],
+      activeSessionId: detail.session.id,
+      activeSessionPath: detail.session.path,
+      sidebarView: "sessions",
+      messagesBySession: {
+        ...state.messagesBySession,
+        [detail.session.id]: detail.messages
+      },
+      activeModel: detail.model ?? state.activeModel,
+      thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
+      cwd: detail.session.cwd || state.cwd
+    }));
+
+    if (opts?.isolatedWorktree) {
+      await get().refreshWorkspace(detail.session.cwd || cwd);
+    }
+
+    return detail.session;
+  },
+
+  setPermissionMode: async (mode) => {
+    const { bootstrap, cwd, activeSessionId, locale } = get();
+    const sandboxed = Boolean(bootstrap?.sandboxed);
+    if (mode === "bypass" && !sandboxed) {
+      set({ permissionNotice: translate(locale, "sandboxOnlyBypass") });
+      return;
+    }
+
+    const api = getDesktopClient();
+    try {
+      const check = await api.setPermissionMode({
+        sessionId: activeSessionId ?? "preview",
+        cwd,
+        mode
+      });
+      if (!check.ok) {
+        set({ permissionNotice: check.reason || translate(locale, "sandboxOnlyBypass") });
+        return;
+      }
+      set((state) => ({
+        permissionMode: check.mode,
+        permissionNotice: null,
+        sessions: state.sessions.map((s) =>
+          s.id === state.activeSessionId ? { ...s, permissionMode: check.mode } : s
+        )
+      }));
+    } catch (err) {
+      set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  cyclePermissionMode: async () => {
+    const { permissionMode, bootstrap } = get();
+    const sandboxed = Boolean(bootstrap?.sandboxed);
+    const available = PERMISSION_MODES.filter((m) => !m.requiresSandbox || sandboxed).map(
+      (m) => m.id
+    );
+    const idx = available.indexOf(permissionMode);
+    const next = available[(idx + 1) % available.length] ?? "default";
+    await get().setPermissionMode(next);
+  },
+
+  clearPermissionNotice: () => set({ permissionNotice: null }),
+
+  setComposerDraft: (composerDraft) => set({ composerDraft }),
+
+  appendToComposer: (snippet) => {
+    set((state) => {
+      const cur = state.composerDraft;
+      const sep = cur && !cur.endsWith("\n") && !cur.endsWith(" ") ? "\n" : "";
+      return { composerDraft: `${cur}${sep}${snippet}` };
+    });
+  },
+
+  sendPrompt: async (text, overrideComments) => {
+    const trimmed = text.trim();
+    const commentsToSend = overrideComments ?? get().reviewComments;
+    if (!trimmed && commentsToSend.length === 0) return;
+
+    const api = getDesktopClient();
+    let sessionId = get().activeSessionId;
+    let sessionPath = get().activeSessionPath;
+
+    if (!sessionId) {
+      const created = await get().createSession();
+      if (!created) return;
+      sessionId = created.id;
+      sessionPath = created.path;
+    }
+
+    const cwd = get().cwd;
+    const permissionMode = get().permissionMode;
+    const userMessage: ChatMessage = {
+      id: makeLocalId("user"),
+      role: "user",
+      text:
+        trimmed ||
+        (get().locale === "zh"
+          ? "请处理以下行内代码评审意见："
+          : "Please address the following inline review comments:"),
+      reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+      timestamp: Date.now()
+    };
+
+    set((state) => ({
+      messagesBySession: {
+        ...state.messagesBySession,
+        [sessionId!]: [...(state.messagesBySession[sessionId!] ?? []), userMessage]
+      },
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              isRunning: true,
+              messageCount: s.messageCount + 1,
+              firstMessage: s.firstMessage || userMessage.text,
+              updatedAt: new Date().toISOString()
+            }
+          : s
+      ),
+      reviewComments: overrideComments ? state.reviewComments : []
+    }));
+
+    try {
+      const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
+      const meta = sessionId ? sessionMeta[sessionId] : undefined;
+      const effectiveEnv = meta?.env ?? executionEnv;
+      const effectiveSshHost =
+        effectiveEnv === "ssh" ? meta?.sshHost || selectedSshHost || undefined : undefined;
+      const result = await api.agentSend({
+        sessionId,
+        cwd,
+        sessionFile: sessionPath ?? undefined,
+        message: userMessage.text,
+        permissionMode,
+        reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+        ...(activeModel ? { model: { provider: activeModel.provider, modelId: activeModel.id } } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        executionEnv: effectiveEnv,
+        ...(effectiveSshHost ? { sshHost: effectiveSshHost } : {})
+      });
+
+      if (!result.accepted) {
+        const noticeMsg: ChatMessage = {
+          id: makeLocalId("sys"),
+          role: "system",
+          text: result.disposition || "Request was rejected by policy.",
+          timestamp: Date.now()
+        };
+        set((state) => ({
+          messagesBySession: {
+            ...state.messagesBySession,
+            [sessionId!]: [...(state.messagesBySession[sessionId!] ?? []), noticeMsg]
+          },
+          sessions: state.sessions.map((s) =>
+            s.id === sessionId ? { ...s, isRunning: false } : s
+          )
+        }));
+      }
+    } catch (err) {
+      const errMsg: ChatMessage = {
+        id: makeLocalId("err"),
+        role: "system",
+        text: err instanceof Error ? err.message : String(err),
+        timestamp: Date.now()
+      };
+      set((state) => ({
+        messagesBySession: {
+          ...state.messagesBySession,
+          [sessionId!]: [...(state.messagesBySession[sessionId!] ?? []), errMsg]
+        },
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, isRunning: false } : s
+        )
+      }));
+    }
+  },
+
+  abortAgent: async () => {
+    const sessionId = get().activeSessionId;
+    if (!sessionId) return;
+    await getDesktopClient().agentAbort({ sessionId });
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, isRunning: false } : s
+      )
+    }));
+  },
+
+  compactSession: async () => {
+    const sessionId = get().activeSessionId;
+    if (!sessionId) return;
+    await getDesktopClient().agentCompact({ sessionId });
+  },
+
+  setModel: async (provider, modelId) => {
+    set({ activeModel: { provider, id: modelId } });
+    const sessionId = get().activeSessionId;
+    if (sessionId) {
+      try {
+        await getDesktopClient().agentSetModel({ sessionId, provider, modelId });
+      } catch (err) {
+        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  },
+
+  setThinkingLevel: async (level) => {
+    set({ thinkingLevel: level });
+    const sessionId = get().activeSessionId;
+    if (sessionId) {
+      try {
+        await getDesktopClient().agentSetThinkingLevel({ sessionId, level });
+      } catch (err) {
+        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  },
+
+  handleAgentEvent: (event) => {
+    const { sessionId } = event;
+
+    set((state) => {
+      const prevMessages = state.messagesBySession[sessionId] ?? [];
+      let nextMessages = prevMessages;
+      let nextSessions = state.sessions;
+      let nextApprovals = state.approvals;
+
+      switch (event.type) {
+        case "status": {
+          nextSessions = state.sessions.map((s) =>
+            s.id === sessionId ? { ...s, isRunning: event.isRunning } : s
+          );
+          break;
+        }
+        case "message_start": {
+          const exists = prevMessages.some((m) => m.id === event.messageId);
+          if (!exists) {
+            nextMessages = [
+              ...prevMessages,
+              {
+                id: event.messageId,
+                role: "assistant",
+                text: "",
+                thinking: "",
+                tools: [],
+                timestamp: Date.now(),
+                streaming: true,
+                modelLabel: event.modelLabel
+              }
+            ];
+          }
+          break;
+        }
+        case "text_delta": {
+          const idx = prevMessages.findIndex((m) => m.id === event.messageId);
+          if (idx === -1) {
+            nextMessages = [
+              ...prevMessages,
+              {
+                id: event.messageId,
+                role: "assistant",
+                text: event.delta,
+                timestamp: Date.now(),
+                streaming: true
+              }
+            ];
+          } else {
+            nextMessages = prevMessages.map((m, i) =>
+              i === idx ? { ...m, text: `${m.text}${event.delta}`, streaming: true } : m
+            );
+          }
+          break;
+        }
+        case "thinking_delta": {
+          const idx = prevMessages.findIndex((m) => m.id === event.messageId);
+          if (idx === -1) {
+            nextMessages = [
+              ...prevMessages,
+              {
+                id: event.messageId,
+                role: "assistant",
+                text: "",
+                thinking: event.delta,
+                timestamp: Date.now(),
+                streaming: true
+              }
+            ];
+          } else {
+            nextMessages = prevMessages.map((m, i) =>
+              i === idx
+                ? { ...m, thinking: `${m.thinking ?? ""}${event.delta}`, streaming: true }
+                : m
+            );
+          }
+          break;
+        }
+        case "tool_start": {
+          const idx = prevMessages.findIndex((m) => m.id === event.messageId);
+          if (idx === -1) {
+            nextMessages = [
+              ...prevMessages,
+              {
+                id: event.messageId,
+                role: "assistant",
+                text: "",
+                tools: [event.tool],
+                timestamp: Date.now(),
+                streaming: true
+              }
+            ];
+          } else {
+            nextMessages = prevMessages.map((m, i) => {
+              if (i !== idx) return m;
+              const tools = m.tools ?? [];
+              const existing = tools.some((t) => t.id === event.tool.id);
+              return {
+                ...m,
+                tools: existing
+                  ? tools.map((t) => (t.id === event.tool.id ? event.tool : t))
+                  : [...tools, event.tool]
+              };
+            });
+          }
+          break;
+        }
+        case "tool_update": {
+          nextMessages = prevMessages.map((m) => {
+            if (m.id !== event.messageId || !m.tools) return m;
+            return {
+              ...m,
+              tools: m.tools.map((t) =>
+                t.id === event.toolId ? { ...t, output: event.output } : t
+              )
+            };
+          });
+          break;
+        }
+        case "tool_end": {
+          nextMessages = prevMessages.map((m) => {
+            if (m.id !== event.messageId || !m.tools) return m;
+            return {
+              ...m,
+              tools: m.tools.map((t) =>
+                t.id === event.toolId
+                  ? {
+                      ...t,
+                      status: event.status,
+                      output: event.output ?? t.output,
+                      durationMs: event.durationMs ?? t.durationMs
+                    }
+                  : t
+              )
+            };
+          });
+          break;
+        }
+        case "message_end": {
+          nextMessages = prevMessages.map((m) =>
+            m.id === event.messageId
+              ? { ...m, streaming: false, planPending: event.planPending ?? m.planPending }
+              : m
+          );
+          break;
+        }
+        case "error": {
+          nextMessages = [
+            ...prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+            {
+              id: makeLocalId("err"),
+              role: "system",
+              text: event.message,
+              timestamp: Date.now()
+            }
+          ];
+          nextSessions = state.sessions.map((s) =>
+            s.id === sessionId ? { ...s, isRunning: false } : s
+          );
+          break;
+        }
+        case "system_notice": {
+          nextMessages = [
+            ...prevMessages,
+            {
+              id: makeLocalId("notice"),
+              role: "system",
+              text: event.message,
+              timestamp: Date.now()
+            }
+          ];
+          break;
+        }
+        case "approval_requested": {
+          const exists = state.approvals.some((a) => a.id === event.approval.id);
+          nextApprovals = exists
+            ? state.approvals.map((a) => (a.id === event.approval.id ? event.approval : a))
+            : [event.approval, ...state.approvals];
+          break;
+        }
+        case "approval_resolved": {
+          nextApprovals = state.approvals.filter((a) => a.id !== event.id);
+          break;
+        }
+        case "agent_end": {
+          nextMessages = prevMessages.map((m) =>
+            m.streaming ? { ...m, streaming: false } : m
+          );
+          break;
+        }
+      }
+
+      return {
+        messagesBySession: {
+          ...state.messagesBySession,
+          [sessionId]: nextMessages
+        },
+        sessions: nextSessions,
+        ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {})
+      };
+    });
+
+    if (
+      event.type === "approval_requested" ||
+      event.type === "approval_resolved" ||
+      (event.type === "system_notice" && /approval/i.test(event.message))
+    ) {
+      const currentCwd = get().cwd;
+      if (currentCwd) {
+        void getDesktopClient()
+          .approvalsList({ cwd: currentCwd })
+          .then((approvals) => {
+            if (get().cwd === currentCwd) {
+              set({ approvals });
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    if (event.type === "tool_end" || event.type === "agent_end") {
+      if (refreshGitDebounce !== null) {
+        window.clearTimeout(refreshGitDebounce);
+      }
+      refreshGitDebounce = window.setTimeout(() => {
+        refreshGitDebounce = null;
+        void get().refreshGit();
+        if (event.type === "agent_end") {
+          void get().refreshFileTree();
+          void get().refreshGovernance();
+        }
+      }, 280);
+    }
+  },
+
+  askSideChat: async (question) => {
+    const trimmed = question.trim();
+    if (!trimmed || get().sideChatLoading) return;
+    const { cwd, activeSessionId, messagesBySession, gitStatus } = get();
+    const userMsg: SideChatMessage = {
+      id: makeLocalId("sc-u"),
+      role: "user",
+      text: trimmed,
+      timestamp: Date.now()
+    };
+
+    const mainMessages = activeSessionId ? messagesBySession[activeSessionId] ?? [] : [];
+    const recentSnippets = mainMessages
+      .slice(-5)
+      .map((m) => `${m.role}: ${m.text.slice(0, 220)}`)
+      .join("\n");
+    const mainContextSummary = [
+      `cwd=${cwd || "(none)"}`,
+      gitStatus?.isRepo ? `branch=${gitStatus.branch}` : "non-git",
+      recentSnippets ? `recent:\n${recentSnippets}` : ""
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    set((state) => ({
+      sideChatMessages: [...state.sideChatMessages, userMsg],
+      sideChatLoading: true
+    }));
+
+    try {
+      const res = await getDesktopClient().sideChatAsk({
+        cwd,
+        question: trimmed,
+        mainContextSummary
+      });
+      const fallbackTag = get().locale === "zh" ? "只读降级提示" : "Read-only fallback";
+      const replyText =
+        res.degraded && res.reason
+          ? `${res.reply}\n\n---\n> [${fallbackTag}] ${res.reason}`
+          : res.reply;
+      const replyMsg: SideChatMessage = {
+        id: makeLocalId("sc-a"),
+        role: "assistant",
+        text: replyText,
+        timestamp: Date.now()
+      };
+      set((state) => ({
+        sideChatMessages: [...state.sideChatMessages, replyMsg],
+        sideChatLoading: false
+      }));
+    } catch (err) {
+      const errMsg: SideChatMessage = {
+        id: makeLocalId("sc-e"),
+        role: "assistant",
+        text: err instanceof Error ? err.message : String(err),
+        timestamp: Date.now()
+      };
+      set((state) => ({
+        sideChatMessages: [...state.sideChatMessages, errMsg],
+        sideChatLoading: false
+      }));
+    }
+  },
+
+  clearSideChat: () => set({ sideChatMessages: [] }),
+
+  addReviewComment: (comment) => {
+    const newItem: InlineReviewComment = {
+      ...comment,
+      id: makeLocalId("rc"),
+      createdAt: Date.now()
+    };
+    set((state) => ({
+      reviewComments: [...state.reviewComments, newItem]
+    }));
+  },
+
+  removeReviewComment: (id) => {
+    set((state) => ({
+      reviewComments: state.reviewComments.filter((c) => c.id !== id)
+    }));
+  },
+
+  clearReviewComments: () => set({ reviewComments: [] }),
+
+  resolveApproval: async (id, decision) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    await getDesktopClient().approvalsResolve({ cwd, id, decision });
+    await get().refreshGovernance(cwd);
+  },
+
+  refreshCompanion: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = workspaceEpoch;
+    const companionOverview = await getDesktopClient()
+      .companionOverview({ cwd })
+      .catch(() => null);
+    if (workspaceEpoch !== wEpoch || get().cwd !== cwd) return;
+    set({ companionOverview });
+  },
+
+  submitCompanionTask: async ({ teammate, instruction, priority }) => {
+    const cwd = get().cwd;
+    if (!cwd) return null;
+    const res = await getDesktopClient().companionSubmitTask({
+      cwd,
+      teammate,
+      instruction,
+      priority
+    });
+    if (get().cwd === cwd) {
+      set({ companionOverview: res.overview });
+    }
+    return res.task;
+  },
+
+  searchMemory: async (query) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const memoryResults = await getDesktopClient().memorySearch({ cwd, query, limit: 20 });
+    set({ memoryResults });
+  },
+
+  refreshScheduled: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = workspaceEpoch;
+    const scheduledTasks = await getDesktopClient()
+      .scheduledList({ cwd })
+      .catch(() => [] as ScheduledTaskItem[]);
+    if (workspaceEpoch !== wEpoch || get().cwd !== cwd) return;
+    set({ scheduledTasks });
+  },
+
+  upsertScheduledTask: async (task) => {
+    const cwd = task.cwd || get().cwd;
+    if (!cwd) return;
+    const scheduledTasks = await getDesktopClient().scheduledUpsert({ cwd, task });
+    set({ scheduledTasks });
+  },
+
+  deleteScheduledTask: async (id) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const scheduledTasks = await getDesktopClient().scheduledDelete({ cwd, id });
+    set({ scheduledTasks });
+  },
+
+  runScheduledNow: async (id, targetCwd) => {
+    const cwd = targetCwd?.trim() || get().cwd;
+    if (!cwd || !id) return null;
+    const res = await getDesktopClient().schedulesRunNow({ cwd, id });
+    if (get().cwd === cwd) {
+      set({ scheduledTasks: res.tasks });
+    }
+    return res;
+  },
+
+  startPreview: async (scriptName) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const previewState = await getDesktopClient().previewStart({ cwd, scriptName });
+    set({ previewState });
+  },
+
+  stopPreview: async () => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const previewState = await getDesktopClient().previewStop({ cwd });
+    set({ previewState });
+  },
+
+  setPreviewState: (previewState) => set({ previewState }),
+
+  addTerminalTab: (cwdOverride) => {
+    const cwd = cwdOverride ?? get().cwd;
+    const id = makeLocalId("term");
+    const index = get().terminalTabs.length + 1;
+    const tab: TerminalTabItem = {
+      id,
+      ptyId: null,
+      title: `Shell ${index}`,
+      cwd,
+      status: "connecting",
+      recentOutput: ""
+    };
+    set((state) => ({
+      terminalOpen: true,
+      openPanes: state.openPanes.includes("terminal")
+        ? state.openPanes
+        : sortPanesByOrder([...state.openPanes, "terminal"], state.paneOrder),
+      terminalTabs: [...state.terminalTabs, tab],
+      activeTerminalTabId: id
+    }));
+  },
+
+  closeTerminalTab: async (tabId) => {
+    const tab = get().terminalTabs.find((t) => t.id === tabId);
+    if (tab?.ptyId) {
+      await getDesktopClient().ptyKill({ id: tab.ptyId }).catch(() => undefined);
+    }
+    set((state) => {
+      const remaining = state.terminalTabs.filter((t) => t.id !== tabId);
+      const nextActive =
+        state.activeTerminalTabId === tabId
+          ? remaining[remaining.length - 1]?.id ?? null
+          : state.activeTerminalTabId;
+      const nextPanes =
+        remaining.length === 0
+          ? state.openPanes.filter((p) => p !== "terminal")
+          : state.openPanes;
+      return {
+        terminalTabs: remaining,
+        activeTerminalTabId: nextActive,
+        terminalOpen: remaining.length > 0 ? state.terminalOpen : false,
+        openPanes: nextPanes.length > 0 ? nextPanes : ["chat"]
+      };
+    });
+  },
+
+  setActiveTerminalTab: (activeTerminalTabId) => set({ activeTerminalTabId }),
+
+  setTerminalTabPty: (tabId, ptyId, title) => {
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((t) =>
+        t.id === tabId ? { ...t, ptyId, title: title ?? t.title, status: "ready" } : t
+      )
+    }));
+  },
+
+  markTerminalTabExited: (ptyId, exitCode) => {
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((t) =>
+        t.ptyId === ptyId ? { ...t, status: "exited", exitCode } : t
+      )
+    }));
+  },
+
+  appendTerminalOutput: (ptyId, chunk) => {
+    const clean = stripAnsi(chunk);
+    if (!clean) return;
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((t) => {
+        if (t.ptyId !== ptyId) return t;
+        const combined = `${t.recentOutput}${clean}`;
+        const sliced =
+          combined.length > 4500 ? combined.slice(combined.length - 4500) : combined;
+        return { ...t, recentOutput: sliced };
+      })
+    }));
+  }
+}));

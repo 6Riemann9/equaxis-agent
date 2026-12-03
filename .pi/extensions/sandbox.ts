@@ -1,0 +1,361 @@
+import path from "node:path";
+import type { BashOperations, ExtensionAPI, ExtensionContext, PowerShellOperations } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
+import {
+  createSandboxSession,
+  generateWindowsSandboxUserSetupScript,
+  listSshHosts,
+  resolveDefaultPowerShell
+} from "#sandbox";
+import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
+
+interface SandboxConfigShape {
+  enabled?: boolean;
+  defaultTier?: string;
+  fallbackAllowed?: boolean;
+  network?: {
+    policy?: string;
+    allowedHosts?: string[];
+  };
+  escalation?: {
+    mode?: "prompt" | "deny";
+    rememberApprovedHosts?: boolean;
+  };
+  windows?: {
+    engine?: "auto" | "restricted-token" | "elevated-user" | "fallback";
+    elevatedUser?: string;
+    cleanupAclOnExit?: boolean;
+    maxProcesses?: number;
+    maxMemoryMb?: number;
+  };
+  container?: {
+    image?: string;
+    reuseSession?: boolean;
+    memoryMb?: number;
+    pidsLimit?: number;
+  };
+  ssh?: {
+    host?: string;
+    remoteCwd?: string;
+    connectTimeoutSec?: number;
+    controlPersistSec?: number;
+  };
+}
+
+/**
+ * Equaxis Sandbox 主执行面扩展：通过 Pi 1.3.0 原生 BashOperations / PowerShellOperations
+ * 将主会话命令纳入 5 层隔离与域名白名单过滤代理，并闭环 Sandbox-first 提权审批。
+ */
+export default function equaxisSandbox(pi: ExtensionAPI): void {
+  const services = createExtensionRuntimeServices({
+    cwd: process.cwd(),
+    extensionId: "sandbox",
+    pi
+  });
+
+  let session: ReturnType<typeof createSandboxSession> | null = null;
+  let tierOverride: string | null = null;
+  let networkOverride: string | null = null;
+  let latestCtx: ExtensionContext | null = null;
+
+  function sandboxCfg(): SandboxConfigShape {
+    return (services.config?.sandbox ?? {}) as SandboxConfigShape;
+  }
+
+  function ensureSession(cwd?: string) {
+    if (cwd) services.configure(cwd);
+    if (!session) {
+      const cfg = sandboxCfg();
+      session = createSandboxSession({
+        cwd: services.cwd,
+        projectRoot: services.cwd,
+        repoRoot: REPO_ROOT,
+        allowedHosts: cfg.network?.allowedHosts ?? [],
+        elevatedUser: cfg.windows?.elevatedUser ?? "equaxis-sandbox"
+      });
+    }
+    return session;
+  }
+
+  function resolveSpec(cwd: string) {
+    services.configure(cwd);
+    const cfg = sandboxCfg();
+    const enabled = cfg.enabled !== false;
+    const protectPaths = Array.isArray(services.config?.reliability?.protectPaths)
+      ? services.config.reliability.protectPaths
+      : [".env", ".git/", "*.pem", "*.key"];
+
+    const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
+
+    if (!enabled && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
+      return createSandboxSpec({
+        cwd,
+        projectRoot: services.cwd,
+        tier: "host",
+        fallbackAllowed: true,
+        writablePaths: [cwd],
+        readOnlyPaths: [services.cwd],
+        protectedPaths: protectPaths,
+        network: "full",
+        envPolicy: { scrub: false }
+      });
+    }
+
+    let tier = tierOverride ?? cfg.defaultTier ?? "os-sandbox";
+    let fallbackAllowed = cfg.fallbackAllowed !== false;
+    let desktopSshHost: string | null = null;
+
+    if (rawExecEnv === "ssh") {
+      const sshHost = process.env.EQUAXIS_DESKTOP_SSH_HOST?.trim() ?? "";
+      if (!sshHost || sshHost.startsWith("-") || !/^[A-Za-z0-9._@:\-\[\]]+$/.test(sshHost)) {
+        throw new Error(`Invalid or missing EQUAXIS_DESKTOP_SSH_HOST for ssh executionEnv: "${sshHost}"`);
+      }
+      tier = "ssh";
+      fallbackAllowed = false;
+      desktopSshHost = sshHost;
+    } else if (rawExecEnv === "cloud") {
+      tier = "container";
+      fallbackAllowed = false;
+    }
+
+    const netPolicy = networkOverride ?? cfg.network?.policy ?? "allowlist";
+    const winEngine = cfg.windows?.engine ?? "auto";
+    const resolvedSshHost = desktopSshHost ?? cfg.ssh?.host?.trim() ?? "";
+
+    return createSandboxSpec({
+      cwd,
+      projectRoot: services.cwd,
+      tier,
+      fallbackAllowed,
+      writablePaths: [cwd],
+      readOnlyPaths: [services.cwd],
+      protectedPaths: protectPaths,
+      network: netPolicy,
+      allowedHosts: cfg.network?.allowedHosts ?? [],
+      container: cfg.container
+        ? {
+            image: cfg.container.image,
+            reuseSession: cfg.container.reuseSession,
+            memoryMb: cfg.container.memoryMb,
+            pidsLimit: cfg.container.pidsLimit
+          }
+        : undefined,
+      ssh:
+        tier === "ssh" && resolvedSshHost
+          ? {
+              host: resolvedSshHost,
+              remoteCwd: cfg.ssh?.remoteCwd?.trim() || undefined,
+              connectTimeoutSec: cfg.ssh?.connectTimeoutSec,
+              controlPersistSec: cfg.ssh?.controlPersistSec
+            }
+          : undefined,
+      windowsSandbox: {
+        mode: winEngine === "fallback" ? "restricted-token" : winEngine,
+        elevatedUser: cfg.windows?.elevatedUser ?? "equaxis-sandbox",
+        cleanupAclOnExit: cfg.windows?.cleanupAclOnExit !== false,
+        maxProcesses: cfg.windows?.maxProcesses ?? 64,
+        maxMemoryMb: cfg.windows?.maxMemoryMb ?? 2048
+      }
+    });
+  }
+
+  async function handleEscalation(escalation: {
+    id: string;
+    kind: string;
+    reason: string;
+    blockedTarget?: string;
+    currentTier: string;
+    requestedTier: string;
+    escalatable?: boolean;
+  }) {
+    if (escalation.escalatable === false) {
+      return { approved: false, rememberForSession: false };
+    }
+    const cfg = sandboxCfg();
+    if (cfg.escalation?.mode === "deny" || !latestCtx?.hasUI) {
+      return { approved: false, rememberForSession: false };
+    }
+    // 默认仅单次网络授权或明确启用会话记住时才写入会话白名单，确保提示文案与实际行为一致
+    const canRememberHost = escalation.kind === "network" && cfg.escalation?.rememberApprovedHosts === true;
+    const title = `[sandbox-escalation] Sandbox Escalation (${escalation.kind})`;
+    const body = [
+      escalation.reason,
+      escalation.blockedTarget ? `Target: ${escalation.blockedTarget}` : null,
+      `Transition: ${escalation.currentTier} -> ${escalation.requestedTier}`,
+      canRememberHost
+        ? "Allow for this session and retry? (host will be remembered for this session)"
+        : "Allow once and retry?"
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const approved = await latestCtx.ui.confirm(title, body);
+    return {
+      approved: Boolean(approved),
+      rememberForSession: Boolean(approved && canRememberHost)
+    };
+  }
+
+  const recordExecutionEvent = ({
+    spec,
+    command: cmd,
+    result
+  }: {
+    spec: { tier: string; network: string };
+    command: string;
+    result: {
+      effectiveTier: string;
+      networkEnforcedByKernel?: boolean;
+      networkIsolationMode?: string | null;
+      exitCode: number;
+      durationMs: number;
+      blockedBySandbox: boolean;
+      escalated?: boolean;
+    };
+  }) => {
+    services.trace.record(latestCtx, "sandbox_exec", {
+      requestedTier: spec.tier,
+      effectiveTier: result.effectiveTier,
+      network: spec.network,
+      networkEnforcedByKernel: Boolean(result.networkEnforcedByKernel),
+      networkIsolationMode: result.networkIsolationMode ?? null,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      blockedBySandbox: result.blockedBySandbox,
+      escalated: Boolean(result.escalated),
+      commandPreview: String(cmd).slice(0, 160)
+    });
+  };
+
+  const bashOps: BashOperations = {
+    exec: async (command, execCwd, opts) => {
+      const sbx = ensureSession(execCwd);
+      const ops = sbx.createPiBashOperations({
+        resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
+        onEscalation: handleEscalation,
+        onExecutionEvent: recordExecutionEvent
+      });
+      return ops.exec(command, execCwd, opts);
+    }
+  };
+
+  const baseBashDef = createBashToolDefinition(process.cwd(), { operations: bashOps });
+  pi.registerTool({
+    ...baseBashDef,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      latestCtx = ctx;
+      const targetCwd = ctx?.cwd || services.cwd || process.cwd();
+      const runnerDef = targetCwd === process.cwd()
+        ? baseBashDef
+        : createBashToolDefinition(targetCwd, { operations: bashOps });
+      return runnerDef.execute(toolCallId, params, signal, onUpdate, ctx);
+    }
+  });
+
+  if (process.platform === "win32") {
+    const psOps: PowerShellOperations = {
+      exec: async (command, execCwd, opts) => {
+        const sbx = ensureSession(execCwd);
+        const ops = sbx.createPiBashOperations({
+          resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
+          resolveShell: () => resolveDefaultPowerShell(),
+          onEscalation: handleEscalation,
+          onExecutionEvent: recordExecutionEvent
+        });
+        return ops.exec(command, execCwd, opts);
+      }
+    };
+    const basePsDef = createPowerShellToolDefinition(process.cwd(), { operations: psOps });
+    pi.registerTool({
+      ...basePsDef,
+      defaultActive: false,
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
+        latestCtx = ctx;
+        const targetCwd = ctx?.cwd || services.cwd || process.cwd();
+        const runnerDef = targetCwd === process.cwd()
+          ? basePsDef
+          : createPowerShellToolDefinition(targetCwd, { operations: psOps });
+        return runnerDef.execute(toolCallId, params, signal, onUpdate, ctx);
+      }
+    });
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    latestCtx = ctx;
+    services.configure(ctx?.cwd);
+    tierOverride = null;
+    networkOverride = null;
+    services.status.set(ctx, "sandbox", `sbx:${sandboxCfg().defaultTier ?? "os-sandbox"}`);
+  });
+
+  pi.on("session_shutdown", async () => {
+    if (session) {
+      await session.dispose();
+      session = null;
+    }
+  });
+
+  pi.registerCommand("sandbox", {
+    description: "Inspect or control Equaxis sandbox (status | probe | tier <t> | network <n> | allow-host <h> | win-setup)",
+    handler: async (rawArgs, ctx) => {
+      latestCtx = ctx;
+      const sbx = ensureSession(ctx?.cwd);
+      const parts = String(rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
+      const sub = (parts[0] || "status").toLowerCase();
+
+      if (sub === "win-setup") {
+        const script = generateWindowsSandboxUserSetupScript({
+          username: sandboxCfg().windows?.elevatedUser ?? "equaxis-sandbox"
+        });
+        ctx.ui?.notify?.(script, "info");
+        return;
+      }
+
+      if (sub === "tier" && parts[1]) {
+        const target = parts[1];
+        if (!["host", "worktree", "os-sandbox", "container", "ssh"].includes(target)) {
+          ctx.ui?.notify?.(`Invalid tier "${target}". Use host | worktree | os-sandbox | container | ssh`, "warning");
+          return;
+        }
+        tierOverride = target;
+        services.status.set(ctx, "sandbox", `sbx:${target}`);
+        ctx.ui?.notify?.(`Sandbox tier set to ${target} for this session.`, "info");
+        return;
+      }
+
+      if (sub === "network" && parts[1]) {
+        const target = parts[1];
+        if (!["none", "loopback", "allowlist", "full"].includes(target)) {
+          ctx.ui?.notify?.(`Invalid network "${target}". Use none | loopback | allowlist | full`, "warning");
+          return;
+        }
+        networkOverride = target;
+        ctx.ui?.notify?.(`Sandbox network policy set to ${target} for this session.`, "info");
+        return;
+      }
+
+      if (sub === "allow-host" && parts[1]) {
+        sbx.allowHostForSession(parts[1]);
+        ctx.ui?.notify?.(`Added "${parts[1]}" to session sandbox allowlist.`, "info");
+        return;
+      }
+
+      const probe = sub === "probe" ? await sbx.refreshProbe() : await sbx.ensureProbe();
+      const st = sbx.status();
+      const sshHosts = listSshHosts();
+      const cfg = sandboxCfg();
+      const lines = [
+        `Sandbox: tier=${tierOverride ?? cfg.defaultTier ?? "os-sandbox"} | network=${networkOverride ?? cfg.network?.policy ?? "allowlist"} | enabled=${cfg.enabled !== false}`,
+        `Stats: exec=${st.stats.execCount}, blocked=${st.stats.blockedCount}, escalated=${st.stats.escalationCount}, containers=${st.activeContainers}, sshHosts=${sshHosts.length}`,
+        ...(st.proxy ? [`Proxy: ${st.proxy.url} (policy=${st.proxy.policy}, hosts=${st.proxy.allowedHosts.length})`] : []),
+        ...probe.tiers.map(
+          (t: { available: boolean; tier: string; kernelIsolated: boolean; detail: string }) =>
+            `  ${t.available ? "\u2713" : "\u2717"} ${t.tier.padEnd(11)} ${t.kernelIsolated ? "[kernel]" : "[proc]  "} ${t.detail}`
+        )
+      ];
+      ctx.ui?.notify?.(lines.join("\n"), "info");
+    }
+  });
+}

@@ -103,3 +103,77 @@ test("retireSkill flips frontmatter and keeps content for audit", (t) => {
   const { selected } = selectRelevantSkills(loaded, "review");
   assert.equal(selected.length, 0, "retired skill must not be selected for injection");
 });
+
+test("skills extension: agent_end stages candidates without auto-deploying and skill_learn respects guarded review", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-skill-lifecycle-"));
+  const prevCwd = process.cwd();
+  t.after(async () => {
+    process.chdir(prevCwd);
+    const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+    await resetTelemetryHubs();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    skills: { rootDir: ".pi/skills" }
+  }), "utf8");
+
+  const { default: equaxisSkills } = await import("../.pi/extensions/skills.ts");
+  const tools = new Map();
+  const handlers = new Map();
+  const mockPi = {
+    registerTool(def) { tools.set(def.name, def); },
+    registerCommand() {},
+    on(ev, fn) {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    }
+  };
+  process.chdir(root);
+
+  equaxisSkills(mockPi);
+  const ctx = {
+    cwd: root,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "skill-ext-sess" },
+    ui: { notify() {}, setStatus() {} }
+  };
+  for (const h of handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+
+  // 1) agent_end 工具失败只应登记 candidate，禁止自动落盘 SKILL.md
+  for (const h of handlers.get("turn_start") ?? []) await h({ turnIndex: 0 }, ctx);
+  for (const h of handlers.get("tool_call") ?? []) await h({ toolCallId: "tc-fail", toolName: "bash" }, ctx);
+  for (const h of handlers.get("tool_result") ?? []) await h({ toolCallId: "tc-fail", isError: true }, ctx);
+  for (const h of handlers.get("agent_end") ?? []) await h({ messages: [] }, ctx);
+
+  assert.equal(
+    fs.existsSync(path.join(root, ".pi", "skills", "reliability-tool-error", "SKILL.md")),
+    false,
+    "agent_end must not auto-activate SKILL.md without review"
+  );
+  const store = new VersionStore({ projectRoot: root });
+  assert.ok(store.list("skill").some((item) => item.status === "candidate"), "agent_end must record a candidate for review");
+
+  // 2) skill_learn 首次创建允许落盘，无证据新增行覆盖现有技能时必须被 delete-only 门禁阻断
+  const first = await tools.get("skill_learn").execute("sl-1", {
+    name: "deploy-check",
+    description: "Check deploy steps",
+    body: "Step 1: run checks."
+  }, undefined, undefined, ctx);
+  assert.equal(first.details.deployed, true);
+  assert.equal(fs.existsSync(path.join(root, ".pi", "skills", "deploy-check", "SKILL.md")), true);
+
+  const blocked = await tools.get("skill_learn").execute("sl-2", {
+    name: "deploy-check",
+    description: "Check deploy steps",
+    body: "Step 1: run checks.\nStep 2: unreviewed extra step."
+  }, undefined, undefined, ctx);
+  assert.equal(blocked.details.deployed, false);
+  assert.equal(blocked.details.blocked, true);
+  assert.equal(blocked.details.status, "needs_review");
+  assert.doesNotMatch(
+    fs.readFileSync(path.join(root, ".pi", "skills", "deploy-check", "SKILL.md"), "utf8"),
+    /unreviewed extra step/
+  );
+});

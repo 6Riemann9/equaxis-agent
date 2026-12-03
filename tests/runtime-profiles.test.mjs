@@ -11,7 +11,7 @@ test("profile extension sets follow the architecture reduction directive", () =>
   // standard: adds local in-process engineering tools, still no python/network/subagents.
   const standard = profileExtensionSelection("standard");
   for (const id of ["protocol-tools", "ast-tools", "tool-catalog", "tool-scheduler"]) assert.ok(standard.enabled.includes(id), id);
-  for (const id of ["memory", "skills", "subagent-engine", "web-crawler", "pi-web-command"]) assert.ok(!standard.enabled.includes(id), id);
+  for (const id of ["memory", "skills", "subagent-engine", "web-crawler", "desktop-command"]) assert.ok(!standard.enabled.includes(id), id);
   // full: empty enabled list means "every manifest contract".
   assert.deepEqual(profileExtensionSelection("full"), { enabled: [] });
   // raw: no Equaxis extensions at all.

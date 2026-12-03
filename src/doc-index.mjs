@@ -104,7 +104,7 @@ export function collectDocFiles(cwd, { includeDirs = ["docs"], extensions = DEFA
   const extSet = new Set(extensions.map((ext) => ext.toLowerCase()));
   const roots = includeDirs.length ? includeDirs.map((dir) => path.resolve(cwd, dir)) : [cwd];
   const files = [];
-  const ignored = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage", "pi-web", "vendor"]);
+  const ignored = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage", "desktop", "vendor"]);
   const visit = (directory) => {
     let entries;
     try { entries = fs.readdirSync(directory, { withFileTypes: true }); } catch { return; }

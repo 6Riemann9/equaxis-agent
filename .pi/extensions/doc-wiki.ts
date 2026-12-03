@@ -3,15 +3,7 @@ import path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
-import {
-  buildDocIndex,
-  collectDocFiles,
-  docGraphSearch,
-  docIndexPath,
-  loadDocIndex,
-  saveDocIndex,
-  searchDocIndex
-} from "../../src/doc-index.mjs";
+import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 interface WikiConfig {
   enabled: boolean;
@@ -57,20 +49,46 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "doc-wiki", pi });
   let config = services.config.wiki as WikiConfig;
 
+  // 延迟到首次工具/命令查询时再导入 doc-index.mjs
+  const docWikiService = createLazyService({
+    name: "doc-wiki",
+    owner: pi,
+    load: async () => await import("../../src/doc-index.mjs")
+  });
+
+  function syncWorkspace(ctx?: Pick<ExtensionContext, "cwd">): void {
+    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+      services.configure(ctx.cwd);
+      config = services.config.wiki as WikiConfig;
+    }
+  }
+
   function trace(ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}): void {
     services.trace.record(ctx, event, data);
   }
 
   function indexFile(): string {
-    return docIndexPath(services.paths.workspace, config.rootDir);
+    return path.join(path.resolve(services.paths.workspace), config.rootDir, "index.json");
   }
 
-  function loadIndex(): DocIndex | null {
+  function readIndexStatusMeta(): { stats?: DocIndex["stats"] } | null {
+    try {
+      const raw = JSON.parse(fs.readFileSync(indexFile(), "utf8")) as { schemaVersion?: number; stats?: DocIndex["stats"] };
+      if (!raw || raw.schemaVersion !== 1 || !raw.stats) return null;
+      return raw;
+    } catch {
+      return null;
+    }
+  }
+
+  type DocIndexModule = typeof import("../../src/doc-index.mjs");
+
+  function loadIndex(mod: DocIndexModule): DocIndex | null {
     if (!config.enabled) return null;
-    return loadDocIndex(indexFile());
+    return mod.loadDocIndex(mod.docIndexPath(services.paths.workspace, config.rootDir)) as DocIndex | null;
   }
 
-  function buildFromPaths(paths: string[]): DocIndex {
+  function buildFromPaths(mod: DocIndexModule, paths: string[]): DocIndex {
     const docs: Array<{ text: string; path: string }> = [];
     for (const relativePath of paths) {
       const absolute = path.resolve(services.paths.workspace, relativePath);
@@ -79,20 +97,20 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
       const text = fs.readFileSync(absolute, "utf8");
       docs.push({ text, path: relativePath.replaceAll("\\", "/") });
     }
-    const index = buildDocIndex(docs) as DocIndex;
-    saveDocIndex(index, indexFile());
+    const index = mod.buildDocIndex(docs) as DocIndex;
+    mod.saveDocIndex(index, mod.docIndexPath(services.paths.workspace, config.rootDir));
     return index;
   }
 
-  function ingestWorkspace(): DocIndex {
-    const files = collectDocFiles(services.paths.workspace, {
+  function ingestWorkspace(mod: DocIndexModule): DocIndex {
+    const files = mod.collectDocFiles(services.paths.workspace, {
       includeDirs: config.includeDirs,
       extensions: config.extensions,
       maxFiles: config.maxFiles
     });
     const docs = files.map((file) => ({ text: fs.readFileSync(file, "utf8"), path: path.relative(services.paths.workspace, file).replaceAll("\\", "/") }));
-    const index = buildDocIndex(docs) as DocIndex;
-    saveDocIndex(index, indexFile());
+    const index = mod.buildDocIndex(docs) as DocIndex;
+    mod.saveDocIndex(index, mod.docIndexPath(services.paths.workspace, config.rootDir));
     return index;
   }
 
@@ -110,17 +128,25 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
       query: Type.String({ minLength: 1, description: "Search query" }),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, default: 5 }))
     }),
-    async execute(_toolCallId, params): Promise<AgentToolResult<WikiDetails>> {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<WikiDetails>> {
+      syncWorkspace(ctx);
       if (!config.enabled) {
         return { content: [{ type: "text", text: "Wiki index is disabled (.pi/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
       }
-      let index = loadIndex();
+      const mod = await docWikiService.ensure();
+      let index = loadIndex(mod);
       if (!index) {
-        index = ingestWorkspace();
-        trace({} as ExtensionContext, "wiki_built", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges });
+        index = ingestWorkspace(mod);
+        trace(ctx ?? ({} as ExtensionContext), "wiki_built", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges });
       }
-      const results = searchDocIndex(index, params.query, { limit: params.limit ?? 5 });
-      trace({} as ExtensionContext, "wiki_searched", { query: params.query, hits: results.length });
+      const results = mod.searchDocIndex(index, params.query, { limit: params.limit ?? 5 }) as Array<{
+        pageId: string;
+        title: string;
+        path: string;
+        score: number;
+        snippet: string;
+      }>;
+      trace(ctx ?? ({} as ExtensionContext), "wiki_searched", { query: params.query, hits: results.length });
       const text = results.length
         ? results.map((hit) => `[${hit.pageId}] ${hit.title} (${hit.path}, score ${hit.score})\n  ${hit.snippet}`).join("\n")
         : "No matching pages.";
@@ -139,16 +165,21 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
       seeds: Type.Array(Type.String(), { description: "Seed page titles (e.g. ['overview']) or page ids" }),
       max_hops: Type.Optional(Type.Integer({ minimum: 1, maximum: 6, default: 2 }))
     }),
-    async execute(_toolCallId, params): Promise<AgentToolResult<WikiDetails>> {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<WikiDetails>> {
+      syncWorkspace(ctx);
       if (!config.enabled) {
         return { content: [{ type: "text", text: "Wiki index is disabled (.pi/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
       }
-      let index = loadIndex();
+      const mod = await docWikiService.ensure();
+      let index = loadIndex(mod);
       if (!index) {
-        index = ingestWorkspace();
-        trace({} as ExtensionContext, "wiki_built", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges });
+        index = ingestWorkspace(mod);
+        trace(ctx ?? ({} as ExtensionContext), "wiki_built", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges });
       }
-      const result = docGraphSearch(index, params.seeds, { maxHops: params.max_hops ?? 2 });
+      const result = mod.docGraphSearch(index, params.seeds, { maxHops: params.max_hops ?? 2 }) as {
+        visited: number;
+        nodes: Array<{ depth: number; title: string; path?: string; score: number }>;
+      };
       const text = result.visited
         ? `Wiki graph: ${result.visited} page(s) visited\n` + result.nodes.map((node) => `${"  ".repeat(node.depth)}${node.title} (${node.path ?? "?"}, score ${node.score})`).join("\n")
         : "No pages found from the given seeds.";
@@ -167,12 +198,14 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     parameters: Type.Object({
       paths: Type.Optional(Type.Array(Type.String(), { description: "Optional explicit markdown paths; default: configured includeDirs" }))
     }),
-    async execute(_toolCallId, params): Promise<AgentToolResult<WikiDetails>> {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<WikiDetails>> {
+      syncWorkspace(ctx);
       if (!config.enabled) {
         return { content: [{ type: "text", text: "Wiki index is disabled (.pi/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
       }
-      const index = params.paths?.length ? buildFromPaths(params.paths) : ingestWorkspace();
-      trace({} as ExtensionContext, "wiki_ingested", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges, dangling: index.stats.dangling });
+      const mod = await docWikiService.ensure();
+      const index = params.paths?.length ? buildFromPaths(mod, params.paths) : ingestWorkspace(mod);
+      trace(ctx ?? ({} as ExtensionContext), "wiki_ingested", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges, dangling: index.stats.dangling });
       return {
         content: [{ type: "text", text: `Wiki index rebuilt: ${index.stats.docs} docs, ${index.stats.pages} pages, ${index.stats.linkEdges} links, ${index.stats.dangling} dangling` }],
         details: { enabled: true, stats: index.stats, builtAt: index.builtAt, indexFile: indexFile() }
@@ -183,17 +216,19 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   pi.registerCommand("equaxis-wiki", {
     description: "Show wiki index status, or rebuild with: /equaxis-wiki rebuild",
     handler: async (args, ctx) => {
+      syncWorkspace(ctx);
       if (!config.enabled) {
         ctx.ui.notify("Wiki index is disabled (.pi/equaxis.json wiki.enabled)", "info");
         return;
       }
+      const mod = await docWikiService.ensure();
       if (args.trim() === "rebuild") {
-        const index = ingestWorkspace();
+        const index = ingestWorkspace(mod);
         trace(ctx, "wiki_ingested", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges });
         ctx.ui.notify(`Wiki index rebuilt: ${index.stats.docs} docs, ${index.stats.pages} pages, ${index.stats.linkEdges} links`, "info");
         return;
       }
-      const index = loadIndex();
+      const index = loadIndex(mod);
       ctx.ui.notify(
         index
           ? `Wiki index: ${index.stats.pages} pages from ${index.stats.docs} docs, ${index.stats.linkEdges} links (${index.stats.dangling} dangling), built ${index.builtAt}\nFile: ${indexFile()}`
@@ -206,12 +241,17 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     services.configure(ctx.cwd);
     config = services.config.wiki as WikiConfig;
-    const index = loadIndex();
+    const index = readIndexStatusMeta();
     trace(ctx, "wiki_status", {
       enabled: config.enabled,
       built: index !== null,
       stats: index?.stats ?? null,
-      indexFile: indexFile()
+      indexFile: indexFile(),
+      lazy: true
     });
+  });
+
+  pi.on("session_shutdown", async () => {
+    await docWikiService.dispose();
   });
 }

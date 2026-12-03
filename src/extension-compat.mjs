@@ -288,6 +288,62 @@ function samePath(left, right) {
   return path.resolve(left) === path.resolve(right);
 }
 
+const RUNTIME_CAPABILITY_RE = /^(?:tool|command|flag|event|provider):/;
+const INDEX_ENTRY_FILE_RE = /^index\.(?:ts|js|mjs)$/i;
+
+function normalizePosixPath(value) {
+  return String(value ?? "").replaceAll("\\", "/");
+}
+
+function extensionRelativeEntry(extPath) {
+  const norm = normalizePosixPath(extPath);
+  const marker = "/.pi/extensions/";
+  const idx = norm.lastIndexOf(marker);
+  if (idx >= 0) {
+    return norm.slice(idx + marker.length);
+  }
+  const base = path.posix.basename(norm);
+  if (INDEX_ENTRY_FILE_RE.test(base)) {
+    const parent = path.posix.basename(path.posix.dirname(norm));
+    return parent && parent !== "." ? `${parent}/${base}` : base;
+  }
+  return base;
+}
+
+function extensionSnapshotKey(extPath) {
+  const norm = normalizePosixPath(extPath);
+  const base = path.posix.basename(norm);
+  if (!INDEX_ENTRY_FILE_RE.test(base)) {
+    return base;
+  }
+  return extensionRelativeEntry(norm).replace(/\/index\.(?:ts|js|mjs)$/i, "");
+}
+
+function extensionLookupKeys(extPath) {
+  const norm = normalizePosixPath(extPath);
+  const rel = extensionRelativeEntry(norm);
+  const base = path.posix.basename(norm);
+  const keys = [rel];
+  if (INDEX_ENTRY_FILE_RE.test(rel) || rel.endsWith(`/${base}`)) {
+    if (/\/index\.(?:ts|js|mjs)$/i.test(rel)) {
+      keys.push(rel.replace(/\/index\.(?:ts|js|mjs)$/i, ""));
+    }
+  }
+  if (!INDEX_ENTRY_FILE_RE.test(base)) {
+    keys.push(base);
+  }
+  return [...new Set(keys.filter(Boolean))];
+}
+
+function contractLookupKeys(entry) {
+  const norm = normalizePosixPath(entry).replace(/^\.\/+/, "").replace(/\/+$/, "");
+  const keys = [norm, `${norm}/index.ts`, `${norm}/index.js`, `${norm}/index.mjs`];
+  if (!norm.includes("/")) {
+    keys.push(path.posix.basename(norm));
+  }
+  return [...new Set(keys.filter(Boolean))];
+}
+
 export function collectExtensionCapabilities(extension, providerRegistrations = []) {
   const capabilities = new Set();
   for (const name of extension.tools?.keys() ?? []) capabilities.add(`tool:${name}`);
@@ -310,7 +366,7 @@ export function extensionCapabilitySnapshot(loaded, providerRegistrations = [
   }))
 ]) {
   return Object.fromEntries((loaded?.extensions ?? []).map((extension) => [
-    path.basename(extension.path),
+    extensionSnapshotKey(extension.path),
     collectExtensionCapabilities(extension, providerRegistrations)
   ]));
 }
@@ -343,17 +399,32 @@ export function inspectLoadedExtensions(loaded, manifestReport) {
       extensionPath: item.extensionPath
     }))
   ];
-  const loadedByEntry = new Map((loaded?.extensions ?? []).map((extension) => [path.basename(extension.path), extension]));
-  const contractEntries = new Set(contracts.map((contract) => contract.entry));
+  const loadedByKey = new Map();
+  for (const extension of loaded?.extensions ?? []) {
+    for (const key of extensionLookupKeys(extension.path)) {
+      if (!loadedByKey.has(key)) {
+        loadedByKey.set(key, extension);
+      }
+    }
+  }
+  const errorByKey = new Map();
+  for (const loadError of loaded?.errors ?? []) {
+    for (const key of extensionLookupKeys(loadError.path)) {
+      if (!errorByKey.has(key)) {
+        errorByKey.set(key, loadError);
+      }
+    }
+  }
+  const matchedExtensions = new Set();
+  const matchedErrors = new Set();
   const capabilities = new Set();
 
   for (const contract of contracts) {
-    // Match by resolved basename first, then by the raw entry string: Pi's
-    // loader resolves directory entries (e.g. 'plugins/foo' -> index.ts), so
-    // the loaded path's basename may differ from the contract entry.
-    const extension = loadedByEntry.get(path.basename(contract.entry)) ?? loadedByEntry.get(contract.entry);
+    const keys = contractLookupKeys(contract.entry);
+    const extension = keys.map((key) => loadedByKey.get(key)).find(Boolean);
     if (!extension) {
-      const loadError = (loaded?.errors ?? []).find((item) => path.basename(item.path) === contract.entry);
+      const loadError = keys.map((key) => errorByKey.get(key)).find(Boolean);
+      if (loadError) matchedErrors.add(loadError);
       const message = loadError?.error ?? `extension was not loaded: ${contract.entry}`;
       const target = `${contract.id}: ${message}`;
       (contract.failureMode === "degrade" ? warnings : errors).push(issue(
@@ -363,11 +434,13 @@ export function inspectLoadedExtensions(loaded, manifestReport) {
       ));
       continue;
     }
+    matchedExtensions.add(extension);
 
     const actual = collectExtensionCapabilities(extension, registrations);
     for (const capability of actual) capabilities.add(capability);
     for (const expected of contract.provides ?? []) {
-      if (expected.startsWith("core:")) {
+      // 逻辑能力声明（如 core:policy / wiki:index / goal-state:store 等）不直接注册为 Pi tool/command/flag/event/provider
+      if (!RUNTIME_CAPABILITY_RE.test(expected)) {
         capabilities.add(expected);
         continue;
       }
@@ -387,12 +460,12 @@ export function inspectLoadedExtensions(loaded, manifestReport) {
   // treated as contract failures. Contracts only govern Equaxis' own bundled
   // extensions.
   for (const extension of loaded?.extensions ?? []) {
-    if (!contractEntries.has(path.basename(extension.path))) {
-      notes.push(issue("note", `loaded extension has no Equaxis contract (Pi ecosystem, not governed): ${path.basename(extension.path)}`));
+    if (!matchedExtensions.has(extension)) {
+      notes.push(issue("note", `loaded extension has no Equaxis contract (Pi ecosystem, not governed): ${extensionSnapshotKey(extension.path)}`));
     }
   }
   for (const loadError of loaded?.errors ?? []) {
-    if (!contractEntries.has(path.basename(loadError.path))) {
+    if (!matchedErrors.has(loadError)) {
       notes.push(issue("note", `uncontracted extension failed to load: ${loadError.path}`));
     }
   }
@@ -417,7 +490,7 @@ export function inspectLoadedExtensions(loaded, manifestReport) {
     notes,
     capabilities: [...capabilities].sort(),
     snapshot: extensionCapabilitySnapshot(loaded, registrations),
-    loadedExtensions: (loaded?.extensions ?? []).map((extension) => path.basename(extension.path))
+    loadedExtensions: (loaded?.extensions ?? []).map((extension) => extensionSnapshotKey(extension.path))
   };
 }
 

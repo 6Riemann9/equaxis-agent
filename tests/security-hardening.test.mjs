@@ -29,13 +29,23 @@ import {
   safeSkillName,
   skillRawUrl
 } from "../src/skill-install.mjs";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { compactToolInput } from "../src/harness/session-state.mjs";
+import {
+  createLoopGuardState,
+  evaluateConnectorPolicy,
+  evaluateToolResultContractFromEvent,
+  recordFileRead,
+  validateStaleEditAfterPolicy
+} from "../src/harness/loop-guard.mjs";
 import {
   killProcessTree,
   registerChild,
   registeredChildren,
   spawnTracked,
   sweepRegisteredChildren
-} from "../src/process-cleanup.mjs";
+} from "#sandbox/process-tree";
 
 const POLICY_CONFIG = {
   protectPaths: ["node_modules/", ".env", "*.pem", "*.key", ".git/", ".pi/runtime"],
@@ -415,12 +425,11 @@ test("killProcessTree validates PID/signal and handles Windows taskkill timeouts
 });
 
 test("registerChild, spawnTracked, and sweepRegisteredChildren enforce input checks and timeout isolation", async () => {
-  assert.equal(registerChild({ pid: 1, label: "init" }), null);
-  assert.equal(registerChild({ pid: process.pid, label: "self" }), null);
-  assert.equal(registerChild({ pid: 4444, token: "   " }), null);
+  assert.equal(registerChild(1, { label: "init" }), false);
+  assert.equal(registerChild(process.pid, { label: "self" }), false);
 
-  assert.throws(() => spawnTracked({ command: "   " }), /non-empty command/);
-  assert.throws(() => spawnTracked({ command: "node\0evil" }), /non-empty command/);
+  assert.throws(() => spawnTracked({ command: "   " }), /invalid command/);
+  assert.throws(() => spawnTracked({ command: "node\0evil" }), /invalid command/);
 
   // Error event cleans up leaked registry entry
   const fakeSpawn = () => {
@@ -434,13 +443,417 @@ test("registerChild, spawnTracked, and sweepRegisteredChildren enforce input che
   assert.equal(registeredChildren().some((c) => c.pid === 8888), false);
 
   // Hung killImpl times out cleanly during sweep and clears registry
-  registerChild({ pid: 9999, label: "hung" });
+  registerChild(9999, { label: "hung" });
   const swept = await sweepRegisteredChildren({
     timeoutMs: 60,
     killImpl: () => new Promise(() => {})
   });
-  assert.equal(swept.length, 1);
-  assert.equal(swept[0].killed, false);
-  assert.equal(swept[0].timedOut, true);
+  assert.equal(swept.swept, 1);
+  assert.equal(swept.results.length, 1);
+  assert.equal(swept.results[0].killed, false);
+  assert.equal(swept.results[0].timedOut, true);
   assert.equal(registeredChildren().length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Desktop PermissionMode projection, StaleEditGuard ordering, sandbox escalation & telemetry metadata
+// ---------------------------------------------------------------------------
+
+test("reliability-harness enforces EQUAXIS_DESKTOP_PERMISSION_MODE, delays StaleEditGuard until after policy, and preserves [approval:id]", async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-desktop-mode-ws-"));
+  const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-desktop-ext-"));
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevDesktopMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  const prevCwd = process.cwd();
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({
+      reliability: {
+        mode: "enforce",
+        approval: {
+          highRiskBash: true,
+          writesOutsideWorkspace: true,
+          externalEditPolicy: "auto",
+          externalEditRoots: [externalDir]
+        }
+      },
+      sandbox: {
+        enabled: true,
+        defaultTier: "host",
+        network: { policy: "allowlist", allowedHosts: [] },
+        escalation: { mode: "prompt", rememberApprovedHosts: false }
+      }
+    }),
+    "utf8"
+  );
+  process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  process.chdir(ws);
+
+  let harness;
+  let sbxExt;
+  let activeCtx = { cwd: ws, hasUI: false };
+
+  t.after(async () => {
+    for (const ext of [sbxExt, harness]) {
+      for (const h of ext?.handlers?.get("session_shutdown") ?? []) {
+        await h({}, activeCtx);
+      }
+    }
+    process.chdir(prevCwd);
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    if (prevDesktopMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopMode;
+    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(externalDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [
+      path.join(repoRoot, ".pi", "extensions", "reliability-harness.ts"),
+      path.join(repoRoot, ".pi", "extensions", "sandbox.ts")
+    ],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+
+  harness = loaded.extensions.find((e) => path.basename(e.path) === "reliability-harness.ts");
+  sbxExt = loaded.extensions.find((e) => path.basename(e.path) === "sandbox.ts");
+  const toolCallHandler = (harness.handlers.get("tool_call") ?? [])[0];
+  assert.ok(toolCallHandler);
+
+  const selectTitles = [];
+  const confirmTitles = [];
+  const ctx = {
+    cwd: ws,
+    hasUI: true,
+    sessionManager: { getSessionId: () => "sec-desktop-mode-sess", getBranch: () => [], getSessionFile: () => undefined },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async (title) => {
+        selectTitles.push(title);
+        return "Deny this call";
+      },
+      confirm: async (title, body) => {
+        confirmTitles.push({ title, body });
+        return false;
+      }
+    }
+  };
+  activeCtx = ctx;
+  for (const h of harness.handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+  for (const h of sbxExt.handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+
+  // 1) plan 模式强硬阻断 workspace 写文件与变更 bash，放行只读 bash
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "plan";
+  const planWrite = await toolCallHandler(
+    { toolCallId: "tc-plan-w", toolName: "write", input: { path: "app.ts", content: "x" } },
+    ctx
+  );
+  assert.equal(planWrite?.block, true);
+  assert.match(planWrite.reason, /Plan Mode/i);
+
+  const planGitCommit = await toolCallHandler(
+    { toolCallId: "tc-plan-b", toolName: "bash", input: { command: "git commit -m x" } },
+    ctx
+  );
+  assert.equal(planGitCommit?.block, true);
+
+  const planLs = await toolCallHandler(
+    { toolCallId: "tc-plan-ok", toolName: "bash", input: { command: "ls -la" } },
+    ctx
+  );
+  assert.equal(planLs, undefined);
+
+  // 2) default 模式要求写文件进审批队列且 UI 标题带 [approval:<toolCallId>]
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "default";
+  const defaultWrite = await toolCallHandler(
+    { toolCallId: "tc-def-123", toolName: "write", input: { path: "app.ts", content: "x" } },
+    ctx
+  );
+  assert.equal(defaultWrite?.block, true);
+  assert.ok(selectTitles.some((t) => t.startsWith("[approval:tc-def-123]")));
+
+  // 3) acceptEdits + externalEditPolicy=auto + externalEditRoots 允许合法外部路径而不被 StaleEditGuard 抢跑误杀
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "acceptEdits";
+  const extAllowed = await toolCallHandler(
+    { toolCallId: "tc-ext-ok", toolName: "write", input: { path: path.join(externalDir, "out.txt"), content: "ok" } },
+    ctx
+  );
+  assert.equal(extAllowed, undefined);
+
+  // 4) StaleEditGuard 仍拦截已读后被外部篡改的 externalEditRoots 文件
+  const watchedExt = path.join(externalDir, "watched.txt");
+  fs.writeFileSync(watchedExt, "v1\n", "utf8");
+  const loopState = createLoopGuardState();
+  recordFileRead(loopState, watchedExt, ws, { allowedRoots: [externalDir] });
+  fs.writeFileSync(watchedExt, "external-modified\n", "utf8");
+  const staleRes = validateStaleEditAfterPolicy(loopState, {
+    toolName: "edit",
+    input: { path: watchedExt },
+    cwd: ws,
+    config: { approval: { externalEditPolicy: "auto", externalEditRoots: [externalDir] } },
+    classification: { risk: "medium", reason: "external edit root auto-approved", approval: false },
+    desktopMode: null,
+    maxRepairAttemptsPerError: 2
+  });
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.validation.code, "STALE_EDIT");
+
+  // 5) bypass 在宿主机强拦截
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "bypass";
+  const bypassDenied = await toolCallHandler(
+    { toolCallId: "tc-bypass-host", toolName: "read", input: { path: "app.ts" } },
+    ctx
+  );
+  assert.equal(bypassDenied?.block, true);
+  assert.match(bypassDenied.reason, /Bypass mode execution denied/i);
+
+  // 6) sandbox.ts 提权弹窗标题以 [sandbox-escalation] 开头，且文案与行为一致
+  const bashTool = sbxExt.tools.get("bash");
+  const probeFile = path.join(ws, "probe-net.cjs");
+  fs.writeFileSync(
+    probeFile,
+    [
+      "const http = require('http');",
+      "const u = new URL(process.env.HTTP_PROXY);",
+      "const req = http.request({ host: u.hostname, port: u.port, path: 'http://blocked.example.com/' }, (r) => {",
+      "  r.resume();",
+      "  process.exit(r.statusCode === 200 ? 0 : 1);",
+      "});",
+      "req.on('error', () => process.exit(1));",
+      "req.end();"
+    ].join("\n"),
+    "utf8"
+  );
+  const probeCmd = `${JSON.stringify(process.execPath.replace(/\\/g, "/"))} "probe-net.cjs"`;
+  await bashTool.definition.execute("tc-sbx-esc", { command: probeCmd }, undefined, undefined, ctx);
+  assert.ok(confirmTitles.length >= 1);
+  assert.ok(confirmTitles[0].title.startsWith("[sandbox-escalation]"));
+  assert.match(confirmTitles[0].body, /Allow once and retry\?/);
+
+  // telemetry sink smoke check
+  assert.ok(getExtensionTelemetrySink("reliability", ws));
+});
+
+test("compactToolInput strips raw write/edit bodies to metadata and preserves raw command for TelemetryHub redactionMode", () => {
+  const token = ["sk", "proj", "abcdefghijklmnop123456"].join("-");
+  const writeMeta = compactToolInput({
+    toolName: "write",
+    input: { path: "src/secret.ts", content: "const SENSITIVE_BODY = 12345;" }
+  });
+  assert.equal(writeMeta.path, "src/secret.ts");
+  assert.equal(writeMeta.contentBytes, Buffer.byteLength("const SENSITIVE_BODY = 12345;", "utf8"));
+  assert.equal("content" in writeMeta, false);
+
+  const editMeta = compactToolInput({
+    toolName: "edit",
+    input: { path: "src/a.ts", oldText: "before", newText: "after-edit" }
+  });
+  assert.equal("oldText" in editMeta, false);
+  assert.equal("newText" in editMeta, false);
+  assert.equal(editMeta.oldTextBytes, 6);
+  assert.equal(editMeta.newTextBytes, 10);
+
+  const bashMeta = compactToolInput({
+    toolName: "bash",
+    input: { command: `curl -H "Authorization: Bearer ${token}" https://example.com` }
+  });
+  assert.equal(bashMeta.command.includes(token), true, "TelemetryHub handles redactionMode without pre-redaction");
+  assert.equal(compactToolInput({ toolName: "write", input: { content: token } }, true), "[REDACTED]");
+});
+
+test("evaluateConnectorPolicy and evaluateToolResultContractFromEvent enforce connector rules and result contracts", async (t) => {
+  // 1) evaluateConnectorPolicy: Record 与 Array 格式、非法 JSON 降级、类别及 MCP 前缀匹配
+  const policies = JSON.stringify({
+    browser: "block",
+    search: "ask",
+    filesystem: "allow",
+    github: "block",
+    custom_srv: "ask"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("browser_navigate", policies), {
+    matched: true,
+    connector: "browser",
+    policy: "block"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("playwright_click", policies), {
+    matched: true,
+    connector: "browser",
+    policy: "block"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("web_search", policies), {
+    matched: true,
+    connector: "search",
+    policy: "ask"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("read", policies), {
+    matched: true,
+    connector: "filesystem",
+    policy: "allow"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("gh_pr_view", policies), {
+    matched: true,
+    connector: "github",
+    policy: "block"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("mcp__custom_srv__run", policies), {
+    matched: true,
+    connector: "custom_srv",
+    policy: "ask"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("mcp_custom_srv_run", JSON.stringify([{ id: "custom_srv", policy: "block" }])), {
+    matched: true,
+    connector: "custom_srv",
+    policy: "block"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("bash", JSON.stringify([{ id: "shell", policy: "ask" }])), {
+    matched: true,
+    connector: "shell",
+    policy: "ask"
+  });
+  assert.deepEqual(evaluateConnectorPolicy("browser_open", "{bad-json"), { matched: false });
+
+  // 2) evaluateToolResultContractFromEvent: details / content JSON / contractMap / isError
+  assert.equal(evaluateToolResultContractFromEvent({ toolName: "fetch", isError: true, details: { resultContract: { required: ["ok"] } } }), null);
+  assert.equal(evaluateToolResultContractFromEvent({ toolName: "fetch", isError: false, details: { ok: true } }), null);
+
+  const okDetails = evaluateToolResultContractFromEvent({
+    toolName: "lsp_probe",
+    isError: false,
+    details: { resultContract: { required: ["ok", "items"], nonEmptyArrays: ["items"] }, ok: true, items: ["a"] }
+  });
+  assert.equal(okDetails?.complete, true);
+
+  const failFromContent = evaluateToolResultContractFromEvent(
+    {
+      toolName: "custom_search",
+      isError: false,
+      content: [{ type: "text", text: JSON.stringify({ items: [] }) }]
+    },
+    { custom_search: { required: ["ok", "items"], nonEmptyArrays: ["items"] } }
+  );
+  assert.equal(failFromContent?.complete, false);
+  assert.deepEqual(failFromContent?.missing, ["ok", "items"]);
+
+  // 3) reliability-harness 端到端接入 ConnectorPolicy (block/ask/不放宽 RISK.BLOCKED) 与 resultContract 校验
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-connector-harness-"));
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevDesktopMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  const prevConnectorPolicies = process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
+  const prevCwd = process.cwd();
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({
+      reliability: {
+        mode: "enforce",
+        protectPaths: [".env"],
+        approval: { highRiskBash: true, writesOutsideWorkspace: true }
+      }
+    }),
+    "utf8"
+  );
+  process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  process.chdir(ws);
+
+  let harness;
+  let activeCtx = { cwd: ws, hasUI: false };
+  t.after(async () => {
+    for (const h of harness?.handlers?.get("session_shutdown") ?? []) {
+      await h({}, activeCtx);
+    }
+    process.chdir(prevCwd);
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    if (prevDesktopMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopMode;
+    if (prevConnectorPolicies === undefined) delete process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
+    else process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES = prevConnectorPolicies;
+    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "reliability-harness.ts")],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  harness = loaded.extensions.find((e) => path.basename(e.path) === "reliability-harness.ts");
+  const toolCallHandler = (harness.handlers.get("tool_call") ?? [])[0];
+  const toolResultHandler = (harness.handlers.get("tool_result") ?? [])[0];
+  assert.ok(toolCallHandler && toolResultHandler);
+
+  const selectPrompts = [];
+  const ctx = {
+    cwd: ws,
+    hasUI: true,
+    sessionManager: { getSessionId: () => "sec-connector-sess", getBranch: () => [], getSessionFile: () => undefined },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async (title) => {
+        selectPrompts.push(title);
+        return "Deny this call";
+      }
+    }
+  };
+  activeCtx = ctx;
+  for (const h of harness.handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+
+  process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES = JSON.stringify({
+    browser: "block",
+    search: "ask",
+    filesystem: "allow"
+  });
+  delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+
+  // block -> fail-closed
+  const blockedConn = await toolCallHandler(
+    { toolCallId: "tc-conn-blk", toolName: "browser_open", input: { url: "https://example.com" } },
+    ctx
+  );
+  assert.equal(blockedConn?.block, true);
+  assert.match(blockedConn.reason, /Connector "browser" policy blocked/i);
+
+  // ask -> 强制触发人工审批弹窗
+  const askConn = await toolCallHandler(
+    { toolCallId: "tc-conn-ask", toolName: "web_search", input: { query: "equaxis" } },
+    ctx
+  );
+  assert.equal(askConn?.block, true);
+  assert.ok(selectPrompts.some((p) => p.includes("tc-conn-ask")));
+
+  // allow 不得放宽 RISK.BLOCKED（例如写入受保护 .env）
+  const envWrite = await toolCallHandler(
+    { toolCallId: "tc-conn-allow-protected", toolName: "write", input: { path: ".env", content: "X=1" } },
+    ctx
+  );
+  assert.equal(envWrite?.block, true);
+  assert.match(envWrite.reason, /protected/i);
+
+  // tool_result 语义契约失败 -> 记录 tool_result_contract_failed
+  await toolResultHandler(
+    {
+      toolCallId: "tc-res-contract",
+      toolName: "custom_probe",
+      isError: false,
+      details: { ok: true, resultContract: { required: ["ok", "items"], nonEmptyArrays: ["items"] }, items: [] },
+      content: []
+    },
+    ctx
+  );
+
+  const events = getExtensionTelemetrySink("reliability", ws)?.query() ?? [];
+  assert.ok(events.some((e) => e.event === "tool_blocked" && e.data?.connector === "browser"));
+  assert.ok(events.some((e) => e.event === "tool_result_contract_failed" && e.data?.toolName === "custom_probe"));
 });

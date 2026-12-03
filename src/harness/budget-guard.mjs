@@ -1,20 +1,43 @@
 import { RISK, shouldBlockForLimits } from "../policy.mjs";
 
 /**
- * 统计当前会话分支中助手消息的累计用量成本（USD）。
+ * 统计当前会话分支中助手消息的累计用量与成本（USD / input / output / cache）。
  */
-export function sessionCost(ctx) {
-  let cost = 0;
+export function sessionUsageSummary(ctx) {
+  let costUsd = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
   try {
     for (const entry of ctx?.sessionManager?.getBranch?.() ?? []) {
       if (entry.type === "message" && entry.message?.role === "assistant") {
-        cost += Number(entry.message.usage?.cost?.total ?? 0);
+        const usage = entry.message.usage ?? {};
+        costUsd += Number(usage.cost?.total ?? 0);
+        inputTokens += Number(usage.input ?? usage.inputTokens ?? 0);
+        outputTokens += Number(usage.output ?? usage.outputTokens ?? 0);
+        cacheReadTokens += Number(usage.cacheRead ?? usage.cacheReadTokens ?? 0);
+        cacheCreationTokens += Number(usage.cacheWrite ?? usage.cacheCreationTokens ?? 0);
       }
     }
   } catch {
     // best-effort：统计失败不阻断工具调用
   }
-  return cost;
+  return {
+    costUsd,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens
+  };
+}
+
+/**
+ * 统计当前会话分支中助手消息的累计用量成本（USD）。
+ */
+export function sessionCost(ctx) {
+  return sessionUsageSummary(ctx).costUsd;
 }
 
 /**

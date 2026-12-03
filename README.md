@@ -6,52 +6,54 @@
 
 **被治理的 Agent 运行时 · The governed agent runtime**
 
-> 🇨🇳 **衡枢 Equaxis** — 不重写 Pi:通过 Extension API 在 Pi 内核之上,加确定性护栏、受治理的记忆、代码知识图谱与诚实的评估闭环。
+> 🇨🇳 **衡枢 Equaxis** — 不重写 Pi：通过 Extension API、四包微内核与 Electron Desktop，在 Pi 内核之上提供确定性安全治理、5 层沙箱隔离、纯 Node 文件式记忆与统一可观测性。
 >
-> 🇬🇧 **Equaxis** — doesn't rewrite [Pi](https://pi.dev/). It rides on `@earendil-works/pi-coding-agent` via the extension API, adding deterministic guardrails, governed memory, a code knowledge graph, and an honest evaluation loop.
+> 🇬🇧 **Equaxis** — doesn't rewrite [Pi](https://pi.dev/). It layers a 4-package microkernel (`#protocol`, `#sandbox`, `#memory`, `#observability`), Electron Desktop, and a Rust native engine (`equaxis-native`) onto `@earendil-works/pi-coding-agent` via the Extension API.
 
 ![Node](https://img.shields.io/badge/node-%3E%3D22.19-339933?logo=node.js&logoColor=white)
-![Python](https://img.shields.io/badge/python-%3E%3D3.10-3776AB?logo=python&logoColor=white)
 ![Pi](https://img.shields.io/badge/pi-1.3.0-111111)
+![Rust](https://img.shields.io/badge/rust-equaxis--native-orange)
 ![CI](https://img.shields.io/github/actions/workflow/status/6Riemann9/equaxis-agent/verify.yml?branch=main&label=CI)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
 
 ```text
-┌──────────────────────────────────────────────────────────────┐
-│                       Pi Kernel 1.3.0                        │
-│               models · sessions · TUI · tools                │
-└──────────────────────────────┬───────────────────────────────┘
-                               │  extension events
-┌──────────────────────────────▼───────────────────────────────┐
-│        Equaxis Harness (profiles: raw / minimal / std / full)│
-│      policy · approval · trace · unified tool contract       │
-└───┬────────┬──────────┬──────────┬────────┬────────┬─────────┘
-    ▼        ▼          ▼          ▼        ▼        ▼
- Memory  Companion  CodeGraph  Subagents   Eval   Pi-Web
- SQLite  teammates   symbols     DAG     holdout  Memory Atlas
-  + KG   (M0–M20+)   / calls   no-replay  gates   + KG + audit
+┌─────────────────────────────────────────────────────────────────────────┐
+│             Pi Kernel 1.3.0 (CLI / RPC)   +   Equaxis Desktop           │
+│         models · sessions · TUI · tools · Electron + Rust native        │
+└────────────────────────────────────┬────────────────────────────────────┘
+                                     │  extension events / RPC
+┌────────────────────────────────────▼────────────────────────────────────┐
+│        Equaxis Orchestration (`src/` + `.pi/extensions/`, 4 profiles)   │
+│     policy · approval-flow · loop/budget guards · lazy-lifecycle        │
+└───┬──────────────────┬──────────────────┬──────────────────┬────────────┘
+    ▼                  ▼                  ▼                  ▼
+#protocol          #sandbox           #memory         #observability
+contracts       5-tier isolation   4-layer Markdown   TelemetryHub + OTLP
+permission      network proxy      memory_20250818    redactWithStats
+secrets/paths   Rust Win32/POSIX   Dreaming + Wiki    Doctor + Prefix
 ```
 
 ## What you get
 
 | Domain | Capabilities |
 |---|---|
-| 🛡️ **Governance** | Deterministic risk tiers (`low`/`medium`/`high`/`blocked`), protected paths, HITL approvals, L1 audit trail, cost brake |
-| 🧩 **Runtime Profiles** | 4 startup profiles (`raw`, `minimal`, `standard`, `full`), lazy extension lifecycle, unified `ToolDescriptor`/`ToolInvocation`/`ToolOutcome` contract |
-| 🤝 **Companion (M0–M20+)** | Persistent AI teammates (`workspaces/<name>`, isolated `HOME`), `DELEGATE`/`MESSAGE`/`HIRE` collaboration, `directory`/`bwrap`/`container`/`microvm` backends, diff/patch/revert, scoped credentials, budget caps, SSE live stream & zero-build web app |
-| 🧠 **Memory & KG** | Pure Node native backend (`node:sqlite` + ONNX embeddings) or optional Python/Chroma bridge; `wing`/`room`/`hall` structure, Dream consolidation, Pi-Web entity drill-down, shortest-path tracing & audit rollback |
-| 🗺️ **CodeGraph** | Symbol / import / call index from the TS compiler — callers, callees, change-impact, dead code, edit overlay |
-| 🤖 **Subagents** | DAG scheduling, per-model concurrency, machine-checkable evidence, no-replay retry policy |
-| 🎯 **Eval** | Holdout acceptance gates, capability × version delta matrix, offline trace-derived provenance |
-| 📚 **Skills** | SKILL.md lifecycle, negative-space routing, verified GitHub remote install, refine ledger with rollback |
-| 🎯 **Long tasks** | Durable goal state, token quotas, gates, leases, handoffs, scheduled auto-wake |
-| 📡 **Observability** | JSONL traces, provider prefix-cache stability, live dashboards in pi-web |
+| 🛡️ **Governance & Policy** | Deterministic risk tiers (`low`/`medium`/`high`/`blocked`), `protectPaths`, 6 permission modes (`default`/`acceptEdits`/`plan`/`auto`/`dontAsk`/`bypass`), HITL approvals, checkpoint/rollback, cost brake |
+| 📦 **Microkernel Packages** | Strictly acyclic dependency boundary (`#protocol` zero internal deps; `#sandbox`, `#memory`, `#observability` only depend on `#protocol/*`, gated by `scripts/check-arch-deps.mjs`) |
+| 🧱 **5-Tier Sandbox & Native** | `host` / `worktree` / `os-sandbox` (Linux `bwrap`, macOS `seatbelt`, Windows Restricted Token via `crates/equaxis-native`) / `container` / `ssh`, plus SSRF-hardened DNS-pinning HTTP/CONNECT proxy |
+| 🖥️ **Equaxis Desktop** | Electron + React workspace (`desktop/`) + Rust native sidecar (`crates/equaxis-native`) for file/Git/ConPTY/Win32 sandbox acceleration, launched via `npm run desktop` or `/desktop` |
+| 🧩 **Runtime Profiles** | 4 startup profiles (`raw`, `minimal`, `standard`, `full`) and lazy extension loading (`src/lazy-lifecycle.mjs`) |
+| 🤝 **Companion (M0–M20+)** | Persistent AI teammates (`workspaces/<name>`), `DELEGATE`/`MESSAGE`/`HIRE` collaboration, `directory`/`bwrap`/`container`/`ssh` backends, diff/patch/revert, approvals, budgets, SSE stream & PWA |
+| 🧠 **Pure-Node File Memory** | Zero-Python 4-layer Markdown memory (`MEMORY.md`, `notes/`, `wiki/`, `transcripts/`), `memory_20250818` 6 commands, bilingual lexical recall, Wiki graph & offline Dreaming (`~/.equaxis/projects/<slug>/memory/`) |
+| 🗺️ **CodeGraph & DocWiki** | TypeScript AST symbol/import/call index + deterministic Markdown doc index & wikilink graph |
+| 🤖 **Subagents** | Isolated child-process DAG scheduling, per-model concurrency buckets, evidence checks, no-replay retries |
+| 📚 **Skills & Long Tasks** | `SKILL.md` lifecycle with guarded candidate review, verified GitHub remote install, durable `goal-state` quotas & auto-wake |
+| 📡 **Observability** | `TelemetryHub` project-global JSONL (`events.jsonl` with size rotation), `redactWithStats`, GenAI OTLP/HTTP trace export, KV prefix-stability tracking |
 
 ## Quick Start
 
-Install the CLI from npm (ships the runtime, memory core, and the bundled pi-web dashboards):
+Install from npm:
 
 ```powershell
 npm install -g equaxis-agent
@@ -59,18 +61,31 @@ $env:OPENAI_API_KEY = "<your-key>"   # or configure a provider key (see docs/PRO
 equaxis --approve                    # first run only
 ```
 
-Run it from any project directory — Equaxis auto-detects `./.pi/equaxis.json` (walking up from the working directory) and falls back to the bundled template config. Open the dashboards inside the agent with `/pi-web`.
+Run from any project directory — Equaxis walks up to detect `./.pi/equaxis.json` (plus `~/.equaxis/config.json`) and falls back to the bundled template config.
 
-**From source** (for contributors or pi-web customization):
+**From source**:
 
 ```powershell
 git clone https://github.com/6Riemann9/equaxis-agent.git
 cd equaxis-agent
-npm run setup          # toolchain check + install + doctor
+npm run setup          # toolchain check + npm install + config + doctor
 npm run equaxis -- --approve
 ```
 
-`npm run verify:full` = TypeScript check + Node tests + protocol + memory + evaluation suites (CI also verifies `pi-web` type-check/tests and `scripts/equaxis.mjs` `100755` executable mode across `ubuntu-latest` and `windows-latest`).
+**Desktop & Rust native engine**:
+
+```powershell
+npm run desktop:build  # cargo build --release (equaxis-native) + Electron/Vite build
+npm run desktop        # launch Equaxis Desktop
+```
+
+Run verification suites:
+
+```powershell
+npm run check          # TypeScript checks + AST architecture dependency gate
+npm test               # Node.js test suite
+npm run desktop:test   # Rust cargo test + Desktop typecheck + Desktop tests
+```
 
 ## Runtime Profiles
 
@@ -79,17 +94,19 @@ Configured via `runtime.profile` in `.pi/equaxis.json` (`src/runtime-profiles.mj
 | Profile | Loaded scope | Typical use |
 |---|---|---|
 | `raw` | No Equaxis extensions (`pi:raw`) | Baseline Pi isolation & compatibility check |
-| `minimal` | Governance core (`reliability`, `provider`, `harness-panel`, `dashboard-command`) | Everyday coding with zero Python/network startup overhead |
+| `minimal` | Governance core (`provider`, `reliability`, `harness-panel`, `dashboard-command`) | Everyday coding with minimal startup overhead |
 | `standard` | `minimal` + local engineering tools (`protocol-tools`, `ast-tools`, `tool-catalog`, `tool-scheduler`) | Default coding profile with lazy tool initialization |
-| `full` | All manifest-enabled extensions (`memory`, `skills`, `subagent-engine`, `companion`, `web-crawler`, `code-graph`, `doc-wiki`, `goal-state`, `refine`, etc.) | Full feature set, multi-agent orchestration, and evaluation |
+| `full` | All manifest-enabled extensions (`sandbox`, `skills`, `memory`, `subagent-engine`, `companion`, `web-crawler`, `code-graph`, `doc-wiki`, `goal-state`, `refine`, `desktop-command`, `prefix-stability`, `intent-gate`, `settings-panel`) | Full feature set, multi-agent orchestration, and desktop integration |
 
 ## Mission Control
 
 | Command / Tool | What it does |
 |---|---|
 | `/equaxis` · `/equaxis-mode enforce\|audit\|off` | Governance state, switch policy mode |
-| `/companion` · `npm run companion` | Manage persistent teammates, queue tasks, inspect diffs/patches/reverts, topology, budgets, approvals, credentials, and `serve` |
-| `/memory` · `recall` · `memory_graph_search` | Memory status, semantic recall, graph retrieval |
+| `/desktop` · `npm run desktop` | Inspect or launch Equaxis Desktop + Rust native status |
+| `/sandbox` · `bash` / `powershell` | Inspect sandbox tier/network policy and run isolated shell commands |
+| `/companion` · `npm run companion` | Manage persistent teammates, queue tasks, inspect diffs/patches/reverts, approvals, credentials |
+| `/memory` · `/memory-search` · `/memory-dream` · `memory` | File-based memory status, search, dreaming, and `memory_20250818` ops |
 | `/equaxis-code-graph` · `code_graph_query` | Code index status, callers/impact/dead-code queries |
 | `/equaxis-goal status\|wake\|schedule` | Durable goal, quota probe, scheduled auto-wake |
 | `/equaxis-wiki search\|graph\|ingest` | Doc index, wikilink graph, rebuild |
@@ -99,23 +116,21 @@ Configured via `runtime.profile` in `.pi/equaxis.json` (`src/runtime-profiles.mj
 
 ## Safety
 
-- **Deterministic policy over model judgment**: high-risk calls are blocked or routed to human approval (`enforce` mode fails closed without interactive UI).
-- **Command & path guardrails**: restricted read-only shell allowlist rejects `$()`/backtick command substitution, `&`/`&&`/`||`/`;`/`|` chaining, and file redirects; `policy.mjs` defends against PowerShell `-EncodedCommand`/`iex`/`Start-Process`, CMD chained writes, and cross-platform path tricks (Windows backslashes, case variations, `.`/`..` traversal, NTFS ADS, drive-relative paths).
-- **Network & supply-chain checks**: `web-crawler.mjs` blocks private/reserved CIDRs, IPv4-mapped IPv6 (`::ffff:*`), octal/hex/integer IPv4 literals, cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, `metadata.google.internal`), and enforces per-hop DNS rebinding re-checks; `skill-install.mjs` blocks `-`-prefixed option injection, traversal/`%2e%2e`, non-HTTPS/non-`raw.githubusercontent.com` sources, HTTP redirects, and out-of-root `skillsDir` writes.
-- **Process & credential hygiene**: `process-cleanup.mjs` bounds PID/signal inputs and timeouts (`taskkill /T /F` on Windows, `-pid` process group on POSIX); secrets never enter memory or traces, and write/edit file bodies never enter the trace stream.
-- **Trust boundary**: Equaxis is an application-layer engineering harness around Pi, **not** an OS-level sandbox (use Companion `bwrap` or `container` backends when OS isolation is required). See [Security Audit](docs/SECURITY_AUDIT_REPORT.md).
+- **Shared security primitives (`#protocol`)**: secret detection/redaction rules (`secrets.mjs`), cross-platform path jail with dangling-symlink traversal checks (`path-safety.mjs`), and 6-tier permission mode semantics (`permission.mjs`) share a single protocol authority.
+- **Command & path guardrails**: restricted read-only shell allowlist rejects command substitution, unapproved chaining, and protected-path redirects; `policy.mjs` and `sandbox` defend against PowerShell/CMD tricks, traversal, NTFS ADS (`:stream`), trailing dots/spaces, and Windows reserved device names.
+- **5-tier sandbox & network egress proxy**: `network-proxy.mjs` enforces domain allowlists, SSRF private/metadata IP checks with DNS pinning, while platform backends enforce `bwrap` / `seatbelt` / Windows Restricted Token / `container` isolation.
+- **Process & credential hygiene**: `process-tree.mjs` bounds PID/signal cleanup (`taskkill /T /F` on Windows, `-pid` process group on POSIX); credentials never persist unredacted into memory transcripts or telemetry events.
 
 ## Docs
 
-[Architecture](docs/ARCHITECTURE.md) · [Architecture Reduction](docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md) · [Companion](docs/COMPANION.md) · [Policy](docs/POLICY.md) · [Memory](docs/MEMORY.md) · [Security Audit](docs/SECURITY_AUDIT_REPORT.md) · [Evaluation](docs/EVALUATION_ARCHITECTURE.md) · [Extension Interop](docs/EXTENSION_PACKAGING.md) · [Optimization Plan](docs/EQUAXIS_OPTIMIZATION_PLAN.md) · [中文版](README.zh-CN.md)
+[Architecture](docs/ARCHITECTURE.md) · [Unified Runtime](docs/UNIFIED_RUNTIME.md) · [File Architecture](docs/FILE_ARCHITECTURE.md) · [Sandbox](docs/SANDBOX.md) · [Companion](docs/COMPANION.md) · [Policy](docs/POLICY.md) · [Memory](docs/MEMORY.md) · [Architecture Reduction](docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md) · [Extension Interop](docs/EXTENSION_PACKAGING.md) · [Provider Setup](docs/PROVIDER.md) · [中文版](README.zh-CN.md)
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development loop
-(the three verification suites), commit conventions, and the pull-request process.
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks, commit conventions, and pull-request workflow.
 
-- 🐛 Bugs & feature ideas → [issues](https://github.com/6Riemann9/equaxis-agent/issues) (templates provided)
-- 🔒 Security issues → [SECURITY.md](SECURITY.md) (never a public issue)
+- 🐛 Bugs & feature ideas → [issues](https://github.com/6Riemann9/equaxis-agent/issues)
+- 🔒 Security issues → [SECURITY.md](SECURITY.md) (never open a public issue)
 - 🆘 Help → [SUPPORT.md](SUPPORT.md)
 
 ## License

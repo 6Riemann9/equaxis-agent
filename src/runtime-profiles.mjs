@@ -18,6 +18,7 @@ export const RUNTIME_PROFILES = Object.freeze({
   standard: {
     label: "standard",
     extensionIds: [
+      "sandbox",
       "harness-panel",
       "dashboard-command",
       "protocol-tools",

@@ -4,8 +4,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { buildLinuxBwrapInvocation } from "#sandbox/os-backends";
 import { CompanionStore } from "../src/companion-store.mjs";
-import { buildBwrapArgs } from "../src/companion-sandbox.mjs";
 import { startCompanionWebhook } from "../src/companion-webhook.mjs";
 
 function tmpRoot() {
@@ -29,38 +30,53 @@ function seededStore(root) {
 
 // ---- isolated HOME sandbox ----
 
-test("m2 sandbox: homeDir mode binds a private writable HOME and seeds only credential files", () => {
-  const args = buildBwrapArgs({
-    workspace: "/proj/.pi/companion/workspaces/scout",
+test("m2 sandbox: homeDir mode binds a private writable HOME and strips auth.json unless shareAuth is enabled", () => {
+  const spec = createSandboxSpec({
+    cwd: "/proj/.pi/companion/workspaces/scout",
     projectRoot: "/proj",
-    home: "/home/user",
+    tier: "os-sandbox",
+    writablePaths: ["/proj/.pi/companion/workspaces/scout"],
     homeDir: "/proj/.pi/companion/home/scout"
   });
+  const { args } = buildLinuxBwrapInvocation(spec, "node", ["cli.js"], { hostHome: "/home/user" });
   const joined = args.join(" ");
-  // The real HOME must NOT be bound at all in isolated mode.
   assert.ok(!joined.includes("--ro-bind /home/user /home/user"), "real HOME must be invisible in isolated mode");
   assert.ok(!joined.includes("--bind /home/user/.pi"), "real ~/.pi must not be writable in isolated mode");
-  // The private HOME is writable and seeded read-only with the three Pi files.
   assert.match(joined, /--bind \/proj\/\.pi\/companion\/home\/scout \/proj\/\.pi\/companion\/home\/scout/);
-  assert.match(joined, /--ro-bind-try \/home\/user\/\.pi\/agent\/auth\.json/);
+  assert.ok(!joined.includes("auth.json"), "auth.json must not be exposed unless shareAuth is explicitly enabled");
   assert.match(joined, /--ro-bind-try \/home\/user\/\.pi\/agent\/models\.json/);
   assert.match(joined, /--ro-bind-try \/home\/user\/\.pi\/agent\/settings\.json/);
-  // Workspace still writable on top of the ro project root.
   assert.match(joined, /--bind \/proj\/\.pi\/companion\/workspaces\/scout/);
-  // Bind order: the ro project root must precede the writable homeDir bind,
-  // which must precede the workspace bind (later binds shadow earlier ones).
   const projectBind = args.findIndex((a, i) => a === "--ro-bind" && args[i + 1] === "/proj");
   const homeBind = args.findIndex((a, i) => a === "--bind" && args[i + 1] === "/proj/.pi/companion/home/scout");
   const workspaceBind = args.findIndex((a, i) => a === "--bind" && args[i + 1] === "/proj/.pi/companion/workspaces/scout");
   assert.ok(projectBind >= 0 && homeBind > projectBind, "private HOME bind must shadow the read-only project root");
   assert.ok(workspaceBind > homeBind, "workspace bind comes last");
+
+  const sharedAuthSpec = createSandboxSpec({
+    cwd: "/proj/.pi/companion/workspaces/scout",
+    projectRoot: "/proj",
+    tier: "os-sandbox",
+    writablePaths: ["/proj/.pi/companion/workspaces/scout"],
+    homeDir: "/proj/.pi/companion/home/scout",
+    shareAuth: true
+  });
+  const sharedJoined = buildLinuxBwrapInvocation(sharedAuthSpec, "node", ["cli.js"], { hostHome: "/home/user" }).args.join(" ");
+  assert.match(sharedJoined, /--ro-bind-try \/home\/user\/\.pi\/agent\/auth\.json/);
 });
 
-test("m2 sandbox: shared mode (no homeDir) keeps the M1 behavior", () => {
-  const args = buildBwrapArgs({ workspace: "/w", projectRoot: "/proj", home: "/home/user" });
+test("m2 sandbox: shared mode without homeDir keeps host HOME unmounted and workspace writable", () => {
+  const spec = createSandboxSpec({
+    cwd: "/w",
+    projectRoot: "/proj",
+    tier: "os-sandbox",
+    writablePaths: ["/w"]
+  });
+  const { args } = buildLinuxBwrapInvocation(spec, "node", ["cli.js"], { hostHome: "/home/user" });
   const joined = args.join(" ");
-  assert.match(joined, /--ro-bind \/home\/user \/home\/user/);
-  assert.match(joined, /--bind \/home\/user\/\.pi \/home\/user\/\.pi/);
+  assert.ok(!joined.includes("auth.json"));
+  assert.match(joined, /--ro-bind \/proj \/proj/);
+  assert.match(joined, /--bind \/w \/w/);
 });
 
 // ---- store: teammate home + webhook credential ----

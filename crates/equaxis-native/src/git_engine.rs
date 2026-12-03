@@ -1,0 +1,1557 @@
+use crate::path_guard;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const MAX_UNTRACKED_DIFF_FILES: usize = 50;
+const MAX_UNTRACKED_DIFF_BYTES: usize = 512 * 1024;
+const MAX_GIT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DIFF_FILES: usize = 500;
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCwdParams {
+    pub cwd: String,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileChange {
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusResult {
+    pub is_repo: bool,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub dirty: bool,
+    pub files: Vec<GitFileChange>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffParams {
+    pub cwd: String,
+    pub file_path: Option<String>,
+    pub staged: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffLine {
+    #[serde(rename = "type")]
+    pub line_type: &'static str,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub lines: Vec<GitDiffLine>,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFile {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: &'static str,
+    pub added: usize,
+    pub removed: usize,
+    pub binary: bool,
+    pub hunks: Vec<GitDiffHunk>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffResult {
+    pub cwd: String,
+    pub files: Vec<GitDiffFile>,
+    pub added: usize,
+    pub removed: usize,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeInfo {
+    pub path: String,
+    pub branch: String,
+    pub head: String,
+    pub is_main: bool,
+    pub bare: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    pub dirty: bool,
+    pub changed_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeCreateParams {
+    pub cwd: String,
+    pub branch: String,
+    pub dir_name: Option<String>,
+    pub include_sync: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeCreateResult {
+    pub ok: bool,
+    pub path: String,
+    pub branch: String,
+    pub copied_includes: Vec<String>,
+    pub skipped_includes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeRemoveParams {
+    pub cwd: String,
+    pub worktree_path: String,
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiscardParams {
+    pub cwd: String,
+    pub file_path: String,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OkResult {
+    pub ok: bool,
+}
+
+fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("LC_ALL", "C");
+    cmd.arg("-c").arg("core.quotepath=false");
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn read_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                } else {
+                    // 已达到内存安全上限，停止继续读取避免 OOM
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
+    let mut cmd = build_git_command(cwd, args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn git {:?}: {}", args, e))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || match stdout_pipe {
+        Some(r) => read_pipe_bounded(r, MAX_GIT_OUTPUT_BYTES),
+        None => Vec::new(),
+    });
+    let err_handle = std::thread::spawn(move || match stderr_pipe {
+        Some(r) => read_pipe_bounded(r, 256 * 1024),
+        None => Vec::new(),
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= GIT_CMD_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait().map_err(|e| format!("git {:?} timed out: {}", args, e))?;
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("git {:?} timed out after {:?}", args, GIT_CMD_TIMEOUT));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Failed waiting for git {:?}: {}", args, e));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<Output, String> {
+    let out = run_git(cwd, args)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("git {:?} failed: {}", args, detail));
+    }
+    Ok(out)
+}
+
+fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
+    let out = run_git(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    path_guard::canonical_path(Path::new(&raw))
+        .ok()
+        .or_else(|| Some(path_guard::strip_windows_verbatim(Path::new(&raw))))
+}
+
+fn elapsed_ms_rounded(start: Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
+
+fn parse_numstat_z(stdout: &[u8]) -> HashMap<String, (usize, usize)> {
+    let mut map: HashMap<String, (usize, usize)> = HashMap::new();
+    let tokens: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.is_empty() {
+            idx += 1;
+            continue;
+        }
+        let s = String::from_utf8_lossy(tok);
+        let mut parts = s.splitn(3, '\t');
+        let added_str = parts.next().unwrap_or("0");
+        let removed_str = parts.next().unwrap_or("0");
+        let path_part = parts.next().unwrap_or("");
+
+        let added = added_str.parse::<usize>().unwrap_or(0);
+        let removed = removed_str.parse::<usize>().unwrap_or(0);
+
+        let path = if path_part.is_empty() && idx + 2 < tokens.len() {
+            // Rename format in `git diff --numstat -z`: "<add>\t<del>\t\0<old>\0<new>\0"
+            let new_path = String::from_utf8_lossy(tokens[idx + 2]).into_owned();
+            idx += 3;
+            new_path
+        } else {
+            idx += 1;
+            path_part.to_string()
+        };
+
+        if !path.is_empty() {
+            let entry = map.entry(path).or_insert((0, 0));
+            entry.0 += added;
+            entry.1 += removed;
+        }
+    }
+    map
+}
+
+fn count_untracked_file_lines(repo_root: &Path, rel_path: &str) -> usize {
+    let Ok(safe_path) = path_guard::resolve_sandboxed_existing_path(repo_root, rel_path) else {
+        return 0;
+    };
+    let Ok(meta) = fs::metadata(&safe_path) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() > MAX_UNTRACKED_DIFF_BYTES as u64 {
+        return 0;
+    }
+    let Ok(mut file) = File::open(&safe_path) else {
+        return 0;
+    };
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    if file
+        .by_ref()
+        .take((MAX_UNTRACKED_DIFF_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return 0;
+    }
+    let probe = buf.len().min(8192);
+    if buf[..probe].contains(&0) {
+        return 0;
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return 0;
+    };
+    if text.is_empty() {
+        0
+    } else {
+        text.lines().count()
+    }
+}
+
+fn porcelain_xy_to_status(xy: &str) -> String {
+    let mut chars = xy.chars();
+    let x = chars.next().unwrap_or('.');
+    let y = chars.next().unwrap_or('.');
+    match (x, y) {
+        ('?', '?') => "?".to_string(),
+        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => "U".to_string(),
+        ('R', _) | (_, 'R') => "R".to_string(),
+        ('A', _) => "A".to_string(),
+        ('D', _) | (_, 'D') => "D".to_string(),
+        ('M', _) | (_, 'M') => "M".to_string(),
+        _ => xy.trim_matches('.').to_string(),
+    }
+}
+
+/// Inspect repository status: branch, head, ahead/behind, line +/- totals, and changed files.
+pub fn git_status(params: GitCwdParams) -> Result<GitStatusResult, String> {
+    let start = Instant::now();
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+
+    let status_out = run_git(
+        &canon_cwd,
+        &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+    )?;
+
+    if !status_out.status.success() {
+        let stderr = String::from_utf8_lossy(&status_out.stderr).to_lowercase();
+        if stderr.contains("not a git repository") {
+            return Ok(GitStatusResult {
+                is_repo: false,
+                branch: String::new(),
+                head: None,
+                ahead: 0,
+                behind: 0,
+                added: 0,
+                removed: 0,
+                dirty: false,
+                files: Vec::new(),
+                elapsed_ms: elapsed_ms_rounded(start),
+            });
+        }
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&status_out.stderr).trim()
+        ));
+    }
+
+    let repo_root = git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone());
+
+    let mut branch = String::new();
+    let mut head: Option<String> = None;
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+
+    // Collect numstats for unstaged + staged changes.
+    let mut numstats: HashMap<String, (usize, usize)> = HashMap::new();
+    if let Ok(unstaged) = run_git(&canon_cwd, &["diff", "--numstat", "-z"]) {
+        if unstaged.status.success() {
+            for (k, (a, r)) in parse_numstat_z(&unstaged.stdout) {
+                let entry = numstats.entry(k).or_insert((0, 0));
+                entry.0 += a;
+                entry.1 += r;
+            }
+        }
+    }
+    if let Ok(staged) = run_git(&canon_cwd, &["diff", "--cached", "--numstat", "-z"]) {
+        if staged.status.success() {
+            for (k, (a, r)) in parse_numstat_z(&staged.stdout) {
+                let entry = numstats.entry(k).or_insert((0, 0));
+                entry.0 += a;
+                entry.1 += r;
+            }
+        }
+    }
+
+    let mut files_map: HashMap<String, GitFileChange> = HashMap::new();
+    let mut file_order: Vec<String> = Vec::new();
+
+    let tokens: Vec<&[u8]> = status_out.stdout.split(|&b| b == 0).collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        i += 1;
+        if tok.is_empty() {
+            continue;
+        }
+
+        let line = String::from_utf8_lossy(tok);
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            let oid = oid.trim();
+            if oid != "(initial)" && !oid.is_empty() {
+                head = Some(oid.to_string());
+            }
+        } else if let Some(b) = line.strip_prefix("# branch.head ") {
+            branch = b.trim().to_string();
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            for part in ab.split_whitespace() {
+                if let Some(n) = part.strip_prefix('+') {
+                    ahead = n.parse::<usize>().unwrap_or(0);
+                } else if let Some(n) = part.strip_prefix('-') {
+                    behind = n.parse::<usize>().unwrap_or(0);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("1 ") {
+            let mut parts = rest.splitn(8, ' ');
+            let xy = parts.next().unwrap_or("..");
+            let _sub = parts.next();
+            let _mh = parts.next();
+            let _mi = parts.next();
+            let _mw = parts.next();
+            let _hh = parts.next();
+            let _hi = parts.next();
+            if let Some(path) = parts.next() {
+                let staged = !xy.starts_with('.');
+                let status = porcelain_xy_to_status(xy);
+                let (added, removed) = numstats.get(path).copied().unwrap_or((0, 0));
+                if !files_map.contains_key(path) {
+                    file_order.push(path.to_string());
+                }
+                files_map.insert(
+                    path.to_string(),
+                    GitFileChange {
+                        path: path.to_string(),
+                        status,
+                        staged,
+                        added,
+                        removed,
+                    },
+                );
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            let mut parts = rest.splitn(9, ' ');
+            let xy = parts.next().unwrap_or("..");
+            let _sub = parts.next();
+            let _mh = parts.next();
+            let _mi = parts.next();
+            let _mw = parts.next();
+            let _hh = parts.next();
+            let _hi = parts.next();
+            let _score = parts.next();
+            // Next NUL token is origPath, consume it.
+            if i < tokens.len() {
+                i += 1;
+            }
+            if let Some(path) = parts.next() {
+                let staged = !xy.starts_with('.');
+                let status = porcelain_xy_to_status(xy);
+                let (added, removed) = numstats.get(path).copied().unwrap_or((0, 0));
+                if !files_map.contains_key(path) {
+                    file_order.push(path.to_string());
+                }
+                files_map.insert(
+                    path.to_string(),
+                    GitFileChange {
+                        path: path.to_string(),
+                        status,
+                        staged,
+                        added,
+                        removed,
+                    },
+                );
+            }
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            let mut parts = rest.splitn(10, ' ');
+            let xy = parts.next().unwrap_or("UU");
+            for _ in 0..8 {
+                let _ = parts.next();
+            }
+            if let Some(path) = parts.next() {
+                if !files_map.contains_key(path) {
+                    file_order.push(path.to_string());
+                }
+                files_map.insert(
+                    path.to_string(),
+                    GitFileChange {
+                        path: path.to_string(),
+                        status: porcelain_xy_to_status(xy),
+                        staged: false,
+                        added: 0,
+                        removed: 0,
+                    },
+                );
+            }
+        } else if let Some(path) = line.strip_prefix("? ") {
+            let added = count_untracked_file_lines(&repo_root, path);
+            if !files_map.contains_key(path) {
+                file_order.push(path.to_string());
+            }
+            files_map.insert(
+                path.to_string(),
+                GitFileChange {
+                    path: path.to_string(),
+                    status: "?".to_string(),
+                    staged: false,
+                    added,
+                    removed: 0,
+                },
+            );
+        }
+    }
+
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let mut files = Vec::with_capacity(file_order.len());
+    for key in file_order {
+        if let Some(item) = files_map.remove(&key) {
+            total_added += item.added;
+            total_removed += item.removed;
+            files.push(item);
+        }
+    }
+
+    let dirty = !files.is_empty();
+
+    Ok(GitStatusResult {
+        is_repo: true,
+        branch,
+        head,
+        ahead,
+        behind,
+        added: total_added,
+        removed: total_removed,
+        dirty,
+        files,
+        elapsed_ms: elapsed_ms_rounded(start),
+    })
+}
+
+fn parse_hunk_range_part(token: &str, prefix: char) -> Option<(usize, usize)> {
+    let rest = token.strip_prefix(prefix)?;
+    if let Some((start_s, count_s)) = rest.split_once(',') {
+        let start = start_s.parse::<usize>().ok()?;
+        let count = count_s.parse::<usize>().ok()?;
+        Some((start, count))
+    } else {
+        let start = rest.parse::<usize>().ok()?;
+        Some((start, 1))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let inner = line.strip_prefix("@@ ")?;
+    let end_idx = inner.find(" @@")?;
+    let range_str = &inner[..end_idx];
+    let mut parts = range_str.split_whitespace();
+    let old_tok = parts.next()?;
+    let new_tok = parts.next()?;
+    let (old_start, old_lines) = parse_hunk_range_part(old_tok, '-')?;
+    let (new_start, new_lines) = parse_hunk_range_part(new_tok, '+')?;
+    Some((old_start, old_lines, new_start, new_lines))
+}
+
+fn parse_diff_git_fallback_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?;
+    let rest = rest.strip_prefix("a/")?;
+    // Prefer exact midpoint match when a/X and b/X are identical.
+    for (idx, _) in rest.match_indices(" b/") {
+        let left = &rest[..idx];
+        let right = &rest[idx + 3..];
+        if left == right {
+            return Some(right.to_string());
+        }
+    }
+    rest.rsplit_once(" b/").map(|(_, r)| r.to_string())
+}
+
+struct DiffFileBuilder {
+    path: String,
+    old_path: Option<String>,
+    status: &'static str,
+    added: usize,
+    removed: usize,
+    binary: bool,
+    hunks: Vec<GitDiffHunk>,
+    current_hunk: Option<HunkBuilder>,
+}
+
+struct HunkBuilder {
+    header: String,
+    old_start: usize,
+    old_lines: usize,
+    new_start: usize,
+    new_lines: usize,
+    old_cursor: usize,
+    new_cursor: usize,
+    lines: Vec<GitDiffLine>,
+}
+
+impl DiffFileBuilder {
+    fn new(fallback_path: String) -> Self {
+        Self {
+            path: fallback_path,
+            old_path: None,
+            status: "modified",
+            added: 0,
+            removed: 0,
+            binary: false,
+            hunks: Vec::new(),
+            current_hunk: None,
+        }
+    }
+
+    fn flush_hunk(&mut self) {
+        if let Some(hb) = self.current_hunk.take() {
+            self.hunks.push(GitDiffHunk {
+                header: hb.header,
+                old_start: hb.old_start,
+                old_lines: hb.old_lines,
+                new_start: hb.new_start,
+                new_lines: hb.new_lines,
+                lines: hb.lines,
+            });
+        }
+    }
+
+    fn finish(mut self) -> GitDiffFile {
+        self.flush_hunk();
+        GitDiffFile {
+            path: self.path,
+            old_path: self.old_path,
+            status: self.status,
+            added: self.added,
+            removed: self.removed,
+            binary: self.binary,
+            hunks: self.hunks,
+        }
+    }
+}
+
+/// Parse unified `git diff` output into structured `GitDiffFile` -> `GitDiffHunk` -> `GitDiffLine`.
+pub fn parse_unified_diff(diff_text: &str) -> Vec<GitDiffFile> {
+    let mut files: Vec<GitDiffFile> = Vec::new();
+    let mut current: Option<DiffFileBuilder> = None;
+
+    for raw_line in diff_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+
+        if line.starts_with("diff --git ") {
+            if let Some(prev) = current.take() {
+                files.push(prev.finish());
+            }
+            let fallback = parse_diff_git_fallback_path(line).unwrap_or_default();
+            current = Some(DiffFileBuilder::new(fallback));
+            continue;
+        }
+
+        let Some(ref mut file) = current else {
+            continue;
+        };
+
+        if let Some(hb) = file.current_hunk.as_mut() {
+            if line.starts_with("@@ ") {
+                // Start of next hunk
+            } else if let Some(rest) = line.strip_prefix('+') {
+                let new_line = hb.new_cursor;
+                hb.new_cursor += 1;
+                file.added += 1;
+                hb.lines.push(GitDiffLine {
+                    line_type: "add",
+                    old_line: None,
+                    new_line: Some(new_line),
+                    content: rest.to_string(),
+                });
+                continue;
+            } else if let Some(rest) = line.strip_prefix('-') {
+                let old_line = hb.old_cursor;
+                hb.old_cursor += 1;
+                file.removed += 1;
+                hb.lines.push(GitDiffLine {
+                    line_type: "del",
+                    old_line: Some(old_line),
+                    new_line: None,
+                    content: rest.to_string(),
+                });
+                continue;
+            } else if let Some(rest) = line.strip_prefix(' ') {
+                let old_line = hb.old_cursor;
+                let new_line = hb.new_cursor;
+                hb.old_cursor += 1;
+                hb.new_cursor += 1;
+                hb.lines.push(GitDiffLine {
+                    line_type: "context",
+                    old_line: Some(old_line),
+                    new_line: Some(new_line),
+                    content: rest.to_string(),
+                });
+                continue;
+            } else if line.starts_with('\\') {
+                // `\ No newline at end of file` — metadata marker, does not consume line numbers.
+                continue;
+            } else if line.is_empty() {
+                let old_consumed = hb.old_cursor.saturating_sub(hb.old_start);
+                let new_consumed = hb.new_cursor.saturating_sub(hb.new_start);
+                if old_consumed < hb.old_lines && new_consumed < hb.new_lines {
+                    let old_line = hb.old_cursor;
+                    let new_line = hb.new_cursor;
+                    hb.old_cursor += 1;
+                    hb.new_cursor += 1;
+                    hb.lines.push(GitDiffLine {
+                        line_type: "context",
+                        old_line: Some(old_line),
+                        new_line: Some(new_line),
+                        content: String::new(),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(line) {
+            file.flush_hunk();
+            file.current_hunk = Some(HunkBuilder {
+                header: line.to_string(),
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                old_cursor: old_start,
+                new_cursor: new_start,
+                lines: Vec::new(),
+            });
+        } else if line.starts_with("new file mode ") {
+            file.status = "added";
+        } else if line.starts_with("deleted file mode ") {
+            file.status = "deleted";
+        } else if let Some(old) = line.strip_prefix("rename from ") {
+            file.status = "renamed";
+            file.old_path = Some(old.to_string());
+        } else if let Some(new_p) = line.strip_prefix("rename to ") {
+            file.status = "renamed";
+            file.path = new_p.to_string();
+        } else if let Some(old_p) = line.strip_prefix("--- ") {
+            let trimmed_old = old_p.trim_end_matches('\t');
+            if trimmed_old == "/dev/null" {
+                file.status = "added";
+            } else if let Some(stripped) = trimmed_old.strip_prefix("a/") {
+                if file.status == "renamed" && file.old_path.is_none() {
+                    file.old_path = Some(stripped.to_string());
+                } else if file.path.is_empty() {
+                    file.path = stripped.to_string();
+                }
+            }
+        } else if let Some(new_p) = line.strip_prefix("+++ ") {
+            let trimmed_new = new_p.trim_end_matches('\t');
+            if trimmed_new == "/dev/null" {
+                file.status = "deleted";
+            } else if let Some(stripped) = trimmed_new.strip_prefix("b/") {
+                file.path = stripped.to_string();
+            }
+        } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
+            file.binary = true;
+            let body = line
+                .strip_prefix("Binary files ")
+                .and_then(|s| s.strip_suffix(" differ"))
+                .unwrap_or("");
+            if let Some((left, right)) = body.split_once(" and ") {
+                if left == "/dev/null" {
+                    file.status = "added";
+                }
+                if right == "/dev/null" {
+                    file.status = "deleted";
+                    if let Some(lp) = left.strip_prefix("a/") {
+                        file.path = lp.to_string();
+                    }
+                } else if let Some(rp) = right.strip_prefix("b/") {
+                    file.path = rp.to_string();
+                }
+            }
+        } else if line == "GIT binary patch" {
+            file.binary = true;
+        }
+    }
+
+    if let Some(last) = current.take() {
+        files.push(last.finish());
+    }
+
+    files
+}
+
+fn build_untracked_diff_file(repo_root: &Path, rel_path: &str) -> Option<GitDiffFile> {
+    let safe_path = path_guard::resolve_sandboxed_existing_path(repo_root, rel_path).ok()?;
+    let meta = fs::metadata(&safe_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+
+    if meta.len() > MAX_UNTRACKED_DIFF_BYTES as u64 {
+        return Some(GitDiffFile {
+            path: rel_path.to_string(),
+            old_path: None,
+            status: "added",
+            added: 0,
+            removed: 0,
+            binary: true,
+            hunks: Vec::new(),
+        });
+    }
+
+    let mut file = File::open(&safe_path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take((MAX_UNTRACKED_DIFF_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+
+    let probe = buf.len().min(8192);
+    let is_binary = buf[..probe].contains(&0) || std::str::from_utf8(&buf).is_err();
+    if is_binary {
+        return Some(GitDiffFile {
+            path: rel_path.to_string(),
+            old_path: None,
+            status: "added",
+            added: 0,
+            removed: 0,
+            binary: true,
+            hunks: Vec::new(),
+        });
+    }
+
+    let text = String::from_utf8(buf).ok()?;
+    let raw_lines: Vec<&str> = text.lines().collect();
+    if raw_lines.is_empty() {
+        return Some(GitDiffFile {
+            path: rel_path.to_string(),
+            old_path: None,
+            status: "added",
+            added: 0,
+            removed: 0,
+            binary: false,
+            hunks: Vec::new(),
+        });
+    }
+
+    let count = raw_lines.len();
+    let lines = raw_lines
+        .into_iter()
+        .enumerate()
+        .map(|(idx, line)| GitDiffLine {
+            line_type: "add",
+            old_line: None,
+            new_line: Some(idx + 1),
+            content: line.trim_end_matches('\r').to_string(),
+        })
+        .collect();
+
+    Some(GitDiffFile {
+        path: rel_path.to_string(),
+        old_path: None,
+        status: "added",
+        added: count,
+        removed: 0,
+        binary: false,
+        hunks: vec![GitDiffHunk {
+            header: format!("@@ -0,0 +1,{} @@", count),
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: count,
+            lines,
+        }],
+    })
+}
+
+/// Generate structured diffs (`files[] -> hunks[] -> lines[]`) with exact `oldLine`/`newLine`.
+pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
+    let start = Instant::now();
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+
+    let safe_file_spec = if let Some(ref fp) = params.file_path {
+        let rel = path_guard::validate_non_empty_rel_path(fp)?;
+        Some(path_guard::normalize_rel_slashes(&rel))
+    } else {
+        None
+    };
+
+    let has_head = run_git(&canon_cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let mut args: Vec<&str> = vec!["diff", "--unified=3", "--no-color", "--no-ext-diff"];
+    match params.staged {
+        Some(true) => args.push("--cached"),
+        Some(false) => {}
+        None => {
+            if has_head {
+                args.push("HEAD");
+            } else {
+                args.push("--cached");
+            }
+        }
+    }
+
+    if let Some(ref fp) = safe_file_spec {
+        args.push("--");
+        args.push(fp.as_str());
+    }
+
+    let diff_out = run_git(&canon_cwd, &args)?;
+    if !diff_out.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_out.stderr).to_lowercase();
+        if stderr.contains("not a git repository") {
+            return Ok(GitDiffResult {
+                cwd: canon_cwd.to_string_lossy().into_owned(),
+                files: Vec::new(),
+                added: 0,
+                removed: 0,
+                elapsed_ms: elapsed_ms_rounded(start),
+            });
+        }
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    let mut files = parse_unified_diff(&diff_text);
+    if files.len() > MAX_DIFF_FILES {
+        files.truncate(MAX_DIFF_FILES);
+    }
+
+    // Include untracked files when not strictly requesting staged-only diff.
+    if params.staged != Some(true) {
+        let repo_root = git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone());
+        let mut ls_args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+        if let Some(ref fp) = safe_file_spec {
+            ls_args.push("--");
+            ls_args.push(fp.as_str());
+        }
+        if let Ok(untracked_out) = run_git(&canon_cwd, &ls_args) {
+            if untracked_out.status.success() {
+                let mut seen: std::collections::HashSet<String> =
+                    files.iter().map(|f| f.path.clone()).collect();
+                for tok in untracked_out
+                    .stdout
+                    .split(|&b| b == 0)
+                    .take(MAX_UNTRACKED_DIFF_FILES)
+                {
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    let rel = String::from_utf8_lossy(tok).into_owned();
+                    if seen.contains(&rel) {
+                        continue;
+                    }
+                    if let Some(df) = build_untracked_diff_file(&repo_root, &rel) {
+                        seen.insert(rel);
+                        files.push(df);
+                    }
+                }
+            }
+        }
+    }
+
+    let added = files.iter().map(|f| f.added).sum();
+    let removed = files.iter().map(|f| f.removed).sum();
+
+    Ok(GitDiffResult {
+        cwd: canon_cwd.to_string_lossy().into_owned(),
+        files,
+        added,
+        removed,
+        elapsed_ms: elapsed_ms_rounded(start),
+    })
+}
+
+fn worktree_dirty_count(wt_path: &Path) -> (bool, usize) {
+    if !wt_path.is_dir() {
+        return (false, 0);
+    }
+    let Ok(out) = run_git(wt_path, &["status", "--porcelain", "-z", "-uall"]) else {
+        return (false, 0);
+    };
+    if !out.status.success() {
+        return (false, 0);
+    }
+    let tokens: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        i += 1;
+        if tok.is_empty() {
+            continue;
+        }
+        count += 1;
+        // Rename/copy entries (`R ` or `C `) have an extra NUL-separated orig path.
+        if tok.len() >= 2 && (tok[0] == b'R' || tok[0] == b'C') {
+            if i < tokens.len() {
+                i += 1;
+            }
+        }
+    }
+    (count > 0, count)
+}
+
+/// List all git worktrees with branch, head, lock/prunable flags, and dirty counts.
+pub fn git_worktrees(params: GitCwdParams) -> Result<Vec<GitWorktreeInfo>, String> {
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+    let out = run_git(&canon_cwd, &["worktree", "list", "--porcelain", "-z"])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        if stderr.contains("not a git repository") {
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let mut list = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_head = String::new();
+    let mut cur_branch = String::new();
+    let mut cur_bare = false;
+    let mut cur_locked = false;
+    let mut cur_prunable = false;
+
+    let flush = |idx: usize,
+                 path_opt: &mut Option<String>,
+                 head: &mut String,
+                 branch: &mut String,
+                 bare: &mut bool,
+                 locked: &mut bool,
+                 prunable: &mut bool,
+                 out_list: &mut Vec<GitWorktreeInfo>| {
+        if let Some(raw_p) = path_opt.take() {
+            let p_buf = PathBuf::from(&raw_p);
+            let display_path = path_guard::canonical_path(&p_buf)
+                .unwrap_or_else(|_| path_guard::strip_windows_verbatim(&p_buf));
+            let (dirty, changed_count) = if !*bare && !*prunable {
+                worktree_dirty_count(&display_path)
+            } else {
+                (false, 0)
+            };
+
+            out_list.push(GitWorktreeInfo {
+                path: display_path.to_string_lossy().into_owned(),
+                branch: if branch.is_empty() {
+                    "(detached)".to_string()
+                } else {
+                    std::mem::take(branch)
+                },
+                head: std::mem::take(head),
+                is_main: idx == 0,
+                bare: *bare,
+                locked: *locked,
+                prunable: *prunable,
+                dirty,
+                changed_count,
+            });
+            *bare = false;
+            *locked = false;
+            *prunable = false;
+        }
+    };
+
+    for tok in out.stdout.split(|&b| b == 0) {
+        if tok.is_empty() {
+            let idx = list.len();
+            flush(
+                idx,
+                &mut cur_path,
+                &mut cur_head,
+                &mut cur_branch,
+                &mut cur_bare,
+                &mut cur_locked,
+                &mut cur_prunable,
+                &mut list,
+            );
+            continue;
+        }
+
+        let line = String::from_utf8_lossy(tok);
+        if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = Some(p.to_string());
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            cur_head = h.to_string();
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            cur_branch = b
+                .strip_prefix("refs/heads/")
+                .unwrap_or(b)
+                .to_string();
+        } else if line == "detached" {
+            cur_branch = "(detached)".to_string();
+        } else if line == "bare" {
+            cur_bare = true;
+        } else if line == "locked" || line.starts_with("locked ") {
+            cur_locked = true;
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            cur_prunable = true;
+        }
+    }
+
+    let idx = list.len();
+    flush(
+        idx,
+        &mut cur_path,
+        &mut cur_head,
+        &mut cur_branch,
+        &mut cur_bare,
+        &mut cur_locked,
+        &mut cur_prunable,
+        &mut list,
+    );
+
+    Ok(list)
+}
+
+fn sanitize_branch_for_dir(branch: &str) -> String {
+    let cleaned: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    cleaned.trim_matches('.').trim_matches('-').to_string()
+}
+
+/// Create a new git worktree and optionally sync `.worktreeinclude` files.
+pub fn git_worktree_create(
+    params: GitWorktreeCreateParams,
+) -> Result<GitWorktreeCreateResult, String> {
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+    let branch = params.branch.trim();
+    if branch.is_empty()
+        || branch.contains('\0')
+        || branch.contains("..")
+        || branch.starts_with('-')
+    {
+        return Err(format!("Invalid branch name: '{}'", params.branch));
+    }
+
+    run_git_checked(&canon_cwd, &["check-ref-format", "--branch", branch])?;
+
+    let main_root = git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone());
+    let parent_dir = main_root
+        .parent()
+        .ok_or_else(|| "Cannot determine parent directory for worktree".to_string())?;
+    let repo_name = main_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_string());
+
+    let folder_name = if let Some(ref dn) = params.dir_name {
+        path_guard::validate_single_dir_name(dn)?
+    } else {
+        let slug = sanitize_branch_for_dir(branch);
+        if slug.is_empty() {
+            return Err("Unable to derive worktree directory name from branch".to_string());
+        }
+        format!("{}-wt-{}", repo_name, slug)
+    };
+
+    let target_path = parent_dir.join(&folder_name);
+    if target_path.exists() {
+        return Err(format!(
+            "Target worktree path already exists: {}",
+            target_path.display()
+        ));
+    }
+
+    let ref_name = format!("refs/heads/{}", branch);
+    let branch_exists = run_git(&main_root, &["show-ref", "--verify", "--quiet", &ref_name])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let target_str = target_path.to_string_lossy().into_owned();
+    if branch_exists {
+        run_git_checked(&main_root, &["worktree", "add", &target_str, branch])?;
+    } else {
+        run_git_checked(&main_root, &["worktree", "add", "-b", branch, &target_str])?;
+    }
+
+    let canon_target = path_guard::canonical_path(&target_path)
+        .unwrap_or_else(|_| path_guard::strip_windows_verbatim(&target_path));
+
+    let (copied_includes, skipped_includes) = if params.include_sync.unwrap_or(true) {
+        path_guard::sync_worktree_includes(&main_root, &canon_target)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(GitWorktreeCreateResult {
+        ok: true,
+        path: canon_target.to_string_lossy().into_owned(),
+        branch: branch.to_string(),
+        copied_includes,
+        skipped_includes,
+    })
+}
+
+/// Remove a non-main git worktree registered under the repository.
+pub fn git_worktree_remove(params: GitWorktreeRemoveParams) -> Result<OkResult, String> {
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+    if params.worktree_path.contains('\0') || params.worktree_path.trim().is_empty() {
+        return Err("Invalid worktreePath".to_string());
+    }
+
+    let req_path = Path::new(&params.worktree_path);
+    let req_norm = path_guard::canonical_path(req_path)
+        .unwrap_or_else(|_| path_guard::strip_windows_verbatim(req_path));
+
+    let existing = git_worktrees(GitCwdParams {
+        cwd: canon_cwd.to_string_lossy().into_owned(),
+    })?;
+
+    let matched = existing.into_iter().find(|wt| {
+        let wt_p = Path::new(&wt.path);
+        #[cfg(windows)]
+        {
+            wt_p.to_string_lossy()
+                .eq_ignore_ascii_case(&req_norm.to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        {
+            wt_p == req_norm
+        }
+    });
+
+    let wt = matched.ok_or_else(|| {
+        format!(
+            "Path is not a registered git worktree: {}",
+            params.worktree_path
+        )
+    })?;
+    if wt.is_main {
+        return Err("Cannot remove the main git worktree".to_string());
+    }
+
+    let mut args = vec!["worktree", "remove"];
+    if params.force.unwrap_or(false) {
+        args.push("--force");
+    }
+    args.push("--");
+    args.push(&wt.path);
+
+    run_git_checked(&canon_cwd, &args)?;
+    Ok(OkResult { ok: true })
+}
+
+/// Discard uncommitted changes for a file inside the repository sandbox.
+pub fn git_discard(params: GitDiscardParams) -> Result<OkResult, String> {
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+    let clean_rel = path_guard::validate_non_empty_rel_path(&params.file_path)?;
+    let rel_slash = path_guard::normalize_rel_slashes(&clean_rel);
+
+    // Ensure the target path (even if missing/deleted in working tree) stays inside sandbox.
+    let safe_target = path_guard::resolve_sandboxed_path_allow_missing(&canon_cwd, &rel_slash)?;
+
+    let head_spec = format!("HEAD:{}", rel_slash);
+    let in_head = run_git(&canon_cwd, &["cat-file", "-e", &head_spec])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if in_head {
+        let _ = run_git(&canon_cwd, &["reset", "-q", "HEAD", "--", &rel_slash]);
+        run_git_checked(&canon_cwd, &["checkout", "--", &rel_slash])?;
+        return Ok(OkResult { ok: true });
+    }
+
+    let in_index = run_git(
+        &canon_cwd,
+        &["ls-files", "--error-unmatch", "--", &rel_slash],
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false);
+
+    if in_index {
+        run_git_checked(&canon_cwd, &["rm", "-f", "--", &rel_slash])?;
+        return Ok(OkResult { ok: true });
+    }
+
+    // Untracked path: remove safely if it exists.
+    if let Ok(meta) = fs::symlink_metadata(&safe_target) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(&safe_target)
+                .map_err(|e| format!("Failed to discard directory '{}': {}", rel_slash, e))?;
+        } else {
+            fs::remove_file(&safe_target)
+                .map_err(|e| format!("Failed to discard file '{}': {}", rel_slash, e))?;
+        }
+    }
+
+    Ok(OkResult { ok: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{}-{}", prefix, Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self { path: dir }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn parses_unified_diff_hunks_with_exact_old_and_new_lines() {
+        let sample = "\
+diff --git a/src/app.ts b/src/app.ts
+index 1111111..2222222 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -10,4 +10,5 @@ export function demo() {
+   const a = 1;
+-  const b = 2;
++  const b = 20;
++  const c = 30;
+   return a + b;
+ }
+diff --git a/assets/logo.png b/assets/logo.png
+new file mode 100644
+index 0000000..3333333
+Binary files /dev/null and b/assets/logo.png differ
+diff --git a/old name.txt b/new name.txt
+similarity index 100%
+rename from old name.txt
+rename to new name.txt
+";
+
+        let files = parse_unified_diff(sample);
+        assert_eq!(files.len(), 3);
+
+        let f0 = &files[0];
+        assert_eq!(f0.path, "src/app.ts");
+        assert_eq!(f0.status, "modified");
+        assert_eq!(f0.added, 2);
+        assert_eq!(f0.removed, 1);
+        assert!(!f0.binary);
+        assert_eq!(f0.hunks.len(), 1);
+
+        let h0 = &f0.hunks[0];
+        assert_eq!(h0.old_start, 10);
+        assert_eq!(h0.old_lines, 4);
+        assert_eq!(h0.new_start, 10);
+        assert_eq!(h0.new_lines, 5);
+        assert_eq!(h0.lines.len(), 6);
+
+        assert_eq!(h0.lines[0].line_type, "context");
+        assert_eq!(h0.lines[0].old_line, Some(10));
+        assert_eq!(h0.lines[0].new_line, Some(10));
+
+        assert_eq!(h0.lines[1].line_type, "del");
+        assert_eq!(h0.lines[1].old_line, Some(11));
+        assert_eq!(h0.lines[1].new_line, None);
+        assert_eq!(h0.lines[1].content, "  const b = 2;");
+
+        assert_eq!(h0.lines[2].line_type, "add");
+        assert_eq!(h0.lines[2].old_line, None);
+        assert_eq!(h0.lines[2].new_line, Some(11));
+        assert_eq!(h0.lines[2].content, "  const b = 20;");
+
+        assert_eq!(h0.lines[3].line_type, "add");
+        assert_eq!(h0.lines[3].old_line, None);
+        assert_eq!(h0.lines[3].new_line, Some(12));
+
+        assert_eq!(h0.lines[4].line_type, "context");
+        assert_eq!(h0.lines[4].old_line, Some(12));
+        assert_eq!(h0.lines[4].new_line, Some(13));
+
+        let f1 = &files[1];
+        assert_eq!(f1.path, "assets/logo.png");
+        assert_eq!(f1.status, "added");
+        assert!(f1.binary);
+
+        let f2 = &files[2];
+        assert_eq!(f2.status, "renamed");
+        assert_eq!(f2.old_path.as_deref(), Some("old name.txt"));
+        assert_eq!(f2.path, "new name.txt");
+    }
+
+    #[test]
+    fn parses_single_line_hunk_omitted_counts_and_no_newline_marker() {
+        let sample = "\
+diff --git a/single.txt b/single.txt
+--- a/single.txt
++++ b/single.txt
+@@ -1 +1,2 @@
+-old
+\\ No newline at end of file
++new
++extra
+";
+        let files = parse_unified_diff(sample);
+        assert_eq!(files.len(), 1);
+        let h = &files[0].hunks[0];
+        assert_eq!(h.old_start, 1);
+        assert_eq!(h.old_lines, 1);
+        assert_eq!(h.new_start, 1);
+        assert_eq!(h.new_lines, 2);
+        assert_eq!(h.lines.len(), 3);
+        assert_eq!(h.lines[0].old_line, Some(1));
+        assert_eq!(h.lines[1].new_line, Some(1));
+        assert_eq!(h.lines[2].new_line, Some(2));
+    }
+
+    #[test]
+    fn git_status_diff_worktrees_and_discard_end_to_end() {
+        let guard = TempDirGuard::new("equaxis-git-e2e");
+        let repo = &guard.path;
+
+        run_git_checked(repo, &["init", "-b", "main"]).unwrap();
+        run_git_checked(repo, &["config", "user.email", "test@equaxis.dev"]).unwrap();
+        run_git_checked(repo, &["config", "user.name", "Equaxis Test"]).unwrap();
+        run_git_checked(repo, &["config", "core.autocrlf", "false"]).unwrap();
+
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
+        fs::write(repo.join("hello.txt"), "line1\nline2\n").unwrap();
+        run_git_checked(repo, &["add", "."]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init"]).unwrap();
+
+        // Create gitignored .env + modify tracked file + add untracked file
+        fs::write(repo.join(".env"), "SECRET=abc\n").unwrap();
+        fs::write(repo.join("hello.txt"), "line1\nline2-edited\nline3\n").unwrap();
+        fs::write(repo.join("untracked.txt"), "u1\nu2\n").unwrap();
+
+        let status = git_status(GitCwdParams {
+            cwd: repo.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        assert!(status.is_repo);
+        assert_eq!(status.branch, "main");
+        assert!(status.dirty);
+        assert!(status.added >= 4);
+        assert_eq!(status.removed, 1);
+
+        let diff = git_diff(GitDiffParams {
+            cwd: repo.to_string_lossy().into_owned(),
+            file_path: None,
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(diff.files.len(), 2);
+
+        // Create worktree and verify .worktreeinclude sync + removal
+        let wt_res = git_worktree_create(GitWorktreeCreateParams {
+            cwd: repo.to_string_lossy().into_owned(),
+            branch: "feat/wt-test".to_string(),
+            dir_name: Some(format!("wt-{}", Uuid::new_v4())),
+            include_sync: Some(true),
+        })
+        .unwrap();
+        assert!(wt_res.ok);
+        assert_eq!(wt_res.copied_includes, vec![".env".to_string()]);
+        assert_eq!(
+            fs::read_to_string(Path::new(&wt_res.path).join(".env")).unwrap(),
+            "SECRET=abc\n"
+        );
+
+        let wts = git_worktrees(GitCwdParams {
+            cwd: repo.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        assert_eq!(wts.len(), 2);
+
+        let rm_res = git_worktree_remove(GitWorktreeRemoveParams {
+            cwd: repo.to_string_lossy().into_owned(),
+            worktree_path: wt_res.path.clone(),
+            force: Some(true),
+        })
+        .unwrap();
+        assert!(rm_res.ok);
+
+        // Discard modified and untracked files
+        git_discard(GitDiscardParams {
+            cwd: repo.to_string_lossy().into_owned(),
+            file_path: "hello.txt".to_string(),
+        })
+        .unwrap();
+        git_discard(GitDiscardParams {
+            cwd: repo.to_string_lossy().into_owned(),
+            file_path: "untracked.txt".to_string(),
+        })
+        .unwrap();
+
+        let clean_status = git_status(GitCwdParams {
+            cwd: repo.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        assert!(!clean_status.dirty);
+    }
+}

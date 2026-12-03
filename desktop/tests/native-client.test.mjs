@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+
+const { NativeClient, resolveNativeBinaryPath } = await loadMainModule("native-client");
+
+test("NativeClient degrades gracefully when equaxis-native binary is missing", async (t) => {
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: path.join(os.tmpdir(), `missing-equaxis-native-${Date.now()}.exe`)
+  });
+  t.after(async () => {
+    await client.dispose();
+  });
+
+  const health = await client.health();
+  assert.equal(health.ok, false);
+  assert.equal(health.engine, "unavailable");
+  assert.match(health.error ?? "", /not built|not found/i);
+
+  await assert.rejects(
+    () => client.fsSearch({ root: repoRoot, query: "package.json" }),
+    /not found/i
+  );
+});
+
+test("NativeClient correlates concurrent JSON-RPC responses, timeouts, and pty events", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-mock-"));
+  const mockScript = path.join(tempDir, "mock-native.mjs");
+
+  // 模拟 equaxis-native 乱序返回并发响应与 PTY 推送事件
+  fs.writeFileSync(
+    mockScript,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "health.ping") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { version: "0.1.0-mock" } }) + "\\n");
+  } else if (req.method === "fs.search") {
+    const delay = req.params.query === "slow" ? 80 : 10;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        id: req.id,
+        ok: true,
+        result: { root: req.params.root, query: req.params.query, matches: [], totalScanned: 1, elapsedMs: delay, engine: "rust" }
+      }) + "\\n");
+    }, delay);
+  } else if (req.method === "pty.spawn") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { id: "pty-1", shell: "mock", cwd: req.params.cwd, cols: 80, rows: 24 } }) + "\\n");
+    process.stdout.write(JSON.stringify({ event: "pty.data", payload: { id: "pty-1", dataBase64: Buffer.from("hello").toString("base64") } }) + "\\n");
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ event: "pty.exit", payload: { id: "pty-1", code: 0 } }) + "\\n");
+    }, 25);
+  } else if (req.method === "hang") {
+    // intentionally never reply to verify timeout handling
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  // 创建一个占位文件以满足 binaryPath 存在性检查
+  const dummyBin = path.join(tempDir, "mock-native.bin");
+  fs.writeFileSync(dummyBin, "mock", "utf8");
+
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: dummyBin,
+    spawnImpl: (_cmd, _args, opts) => spawn(process.execPath, [mockScript], opts)
+  });
+
+  t.after(async () => {
+    await client.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const health = await client.health();
+  assert.equal(health.ok, true);
+  assert.equal(health.engine, "rust");
+  assert.equal(health.version, "0.1.0-mock");
+
+  // 并发乱序响应验证
+  const [slowRes, fastRes] = await Promise.all([
+    client.fsSearch({ root: repoRoot, query: "slow" }),
+    client.fsSearch({ root: repoRoot, query: "fast" })
+  ]);
+  assert.equal(slowRes.query, "slow");
+  assert.equal(fastRes.query, "fast");
+
+  // PTY 事件订阅转发
+  const ptyEvents = [];
+  const offData = client.onPtyData((ev) => ptyEvents.push({ kind: "data", ev }));
+  const offExit = client.onPtyExit((ev) => ptyEvents.push({ kind: "exit", ev }));
+  const spawned = await client.ptySpawn({ cwd: repoRoot, cols: 80, rows: 24 });
+  assert.equal(spawned.id, "pty-1");
+
+  await new Promise((r) => setTimeout(r, 80));
+  offData();
+  offExit();
+
+  assert.equal(ptyEvents.length, 2);
+  assert.equal(Buffer.from(ptyEvents[0].ev.dataBase64, "base64").toString("utf8"), "hello");
+  assert.equal(ptyEvents[1].ev.code, 0);
+
+  // 超时处理验证
+  await assert.rejects(() => client.request("hang", {}, 60), /timed out/i);
+});
+
+test("NativeClient emits pty.exit for orphaned PTYs and rejects pending RPC when native process crashes", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-crash-"));
+  const mockScript = path.join(tempDir, "mock-crash.mjs");
+
+  fs.writeFileSync(
+    mockScript,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "pty.spawn") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { id: "pty-crash", shell: "mock", cwd: req.params.cwd, cols: 80, rows: 24 } }) + "\\n");
+  } else if (req.method === "trigger.crash") {
+    process.exit(1);
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const dummyBin = path.join(tempDir, "mock-crash.bin");
+  fs.writeFileSync(dummyBin, "mock", "utf8");
+
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: dummyBin,
+    spawnImpl: (_cmd, _args, opts) => spawn(process.execPath, [mockScript], opts)
+  });
+
+  t.after(async () => {
+    await client.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const exits = [];
+  const offExit = client.onPtyExit((ev) => exits.push(ev));
+
+  const spawned = await client.ptySpawn({ cwd: repoRoot, cols: 80, rows: 24 });
+  assert.equal(spawned.id, "pty-crash");
+
+  await assert.rejects(() => client.request("trigger.crash", {}, 2000), /exited unexpectedly/i);
+  offExit();
+
+  assert.equal(exits.length, 1);
+  assert.equal(exits[0].id, "pty-crash");
+  assert.equal(exits[0].code, 1);
+});
+
+const realResolution = resolveNativeBinaryPath(desktopRoot, undefined, repoRoot);
+
+test(
+  "NativeClient integration against real equaxis-native binary",
+  { skip: !realResolution.path },
+  async (t) => {
+    const client = new NativeClient({ desktopRoot, repoRoot });
+    t.after(async () => {
+      await client.dispose();
+    });
+
+    const health = await client.health();
+    assert.equal(health.ok, true);
+    assert.equal(health.engine, "rust");
+
+    const searchRes = await client.fsSearch({ root: repoRoot, query: "protocol.ts", limit: 5 });
+    assert.equal(searchRes.engine, "rust");
+    assert.ok(searchRes.matches.some((m) => m.relPath.endsWith("protocol.ts")));
+
+    const statusRes = await client.gitStatus({ cwd: repoRoot });
+    assert.equal(statusRes.isRepo, true);
+    assert.ok(statusRes.branch.length > 0);
+
+    // 真实 equaxis-native.exe fsWrite 正常写入与越界拒绝验证
+    const sandboxParent = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-fswrite-"));
+    const sandboxRoot = path.join(sandboxParent, "workspace");
+    fs.mkdirSync(sandboxRoot, { recursive: true });
+    t.after(() => {
+      fs.rmSync(sandboxParent, { recursive: true, force: true });
+    });
+
+    const content = "你好 Equaxis Native\nline2\n";
+    const writeRes = await client.fsWrite({
+      root: sandboxRoot,
+      relPath: "nested/sub/note.txt",
+      content
+    });
+    assert.equal(writeRes.ok, true);
+    assert.equal(writeRes.relPath, "nested/sub/note.txt");
+    assert.equal(writeRes.bytes, Buffer.byteLength(content, "utf8"));
+
+    const readBack = await client.fsRead({
+      root: sandboxRoot,
+      relPath: "nested/sub/note.txt"
+    });
+    assert.equal(readBack.content, content);
+
+    await assert.rejects(
+      () =>
+        client.fsWrite({
+          root: sandboxRoot,
+          relPath: "../escape.txt",
+          content: "blocked"
+        }),
+      /traversal|outside|sandbox|\.\./i
+    );
+    await assert.rejects(
+      () =>
+        client.fsWrite({
+          root: sandboxRoot,
+          relPath: "nested/../../escape.txt",
+          content: "blocked"
+        }),
+      /traversal|outside|sandbox|\.\./i
+    );
+    assert.equal(fs.existsSync(path.join(sandboxParent, "escape.txt")), false);
+  }
+);

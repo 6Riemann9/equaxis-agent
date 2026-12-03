@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadEquaxisConfig, loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
-import { getAtPath, setAtPath } from "../src/config-sections.mjs";
+import { CONFIG_SECTIONS, getAtPath, setAtPath } from "../src/config-sections.mjs";
 
 test("defaults → global → project merge order and provenance", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-layers-"));
@@ -123,4 +123,13 @@ test("reliability.checkpoints is configurable and advisor.mode follows the valid
     advisor: { mode: "review" }
   }), "utf8");
   assert.throws(() => loadEquaxisConfig(root), /advisor\.mode/);
+});
+
+test("CONFIG_SECTIONS matches validator enums and exposes desktop.home", () => {
+  const allRows = CONFIG_SECTIONS.flatMap((section) => section.keys);
+  const byKey = Object.fromEntries(allRows.map((row) => [row.key, row]));
+  assert.deepEqual(byKey["runtime.profile"].options, ["raw", "minimal", "standard", "full"]);
+  assert.deepEqual(byKey["advisor.mode"].options, ["recommend", "block_on_negative"]);
+  assert.deepEqual(byKey["memory.backend"].options, ["file", "unconfigured"]);
+  assert.equal(byKey["desktop.home"].type, "string");
 });

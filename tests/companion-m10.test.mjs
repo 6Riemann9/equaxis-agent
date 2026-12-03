@@ -1,207 +1,186 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
 import {
-  buildMicrovmArgs,
-  createBackendSpawnWrapper,
-  detectBackend,
-  resolveBackend
-} from "../src/companion-backends.mjs";
-import { execFile } from "node:child_process";
+  buildSshInvocation,
+  createContainerSession,
+  listSshHosts,
+  parseSshConfigContent,
+  probeSandboxEnvironments,
+  probeSshBackend,
+  shellQuotePosix
+} from "#sandbox";
 
-/** A fake execFile answering `command -v`/`--version` from a table. */
-function fakeExecFile({ present = [] }) {
+function fakeExecFile({ present = [], sshVersion = "OpenSSH_9.6p1" }) {
   return (command, args, optionsOrCb, maybeCb) => {
     const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
-    if (command === "sh") {
-      const binary = String(args?.[1] ?? "").split(" ").pop();
-      return present.includes(binary) ? cb(null, `/usr/bin/${binary}\n`) : cb(new Error("not found"));
+    if (command === "which" || command === "where") {
+      const binary = String(args?.[0] ?? "").trim();
+      return present.includes(binary) ? cb(null, `/usr/bin/${binary}\n`, "") : cb(new Error("not found"), "", "");
     }
-    if (args?.includes("--version")) return cb(null, `${command} version\n`);
-    if (args?.includes("version")) return cb(new Error("no daemon"));
-    return cb(new Error("unexpected"));
+    if (args?.includes("-V") && String(command).includes("ssh")) {
+      return cb(null, "", `${sshVersion}\n`);
+    }
+    if (args?.includes("--version")) return cb(null, `${command} version\n`, "");
+    if (args?.includes("version")) return cb(new Error("no daemon"), "", "");
+    return cb(new Error("unexpected"), "", "");
   };
 }
 
-function images() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "m10-images-"));
-  const kernel = path.join(dir, "vmlinuz");
-  const rootfs = path.join(dir, "rootfs.img");
-  fs.writeFileSync(kernel, "kernel", "utf8");
-  fs.writeFileSync(rootfs, "rootfs", "utf8");
-  return { dir, kernel, rootfs };
-}
+test("m10 ssh backend: parses ~/.ssh/config, quotes POSIX args, and guards against option injection", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "m10-ssh-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-const HAS_KVM = fs.existsSync("/dev/kvm");
-
-// ---- prerequisite gating: "available" must mean "can actually run" ----
-
-test("m10 microvm: a hypervisor alone is not enough — images and KVM are required", async () => {
-  const withKvm = (targetPath) => targetPath === "/dev/kvm" || fs.existsSync(targetPath);
-
-  const bare = await detectBackend("microvm", { execFileImpl: fakeExecFile({ present: [] }), existsSyncImpl: withKvm });
-  assert.equal(bare.available, false);
-  assert.match(bare.detail, /no hypervisor binary found/);
-
-  const noImages = await detectBackend("microvm", {
-    execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] }),
-    existsSyncImpl: withKvm
-  });
-  assert.equal(noImages.available, false);
-  assert.match(noImages.detail, /kernel image not configured/);
-
-  const onlyKernel = await detectBackend("microvm", {
-    execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] }),
-    existsSyncImpl: withKvm,
-    microvm: { kernel: images().kernel }
-  });
-  assert.equal(onlyKernel.available, false);
-  assert.match(onlyKernel.detail, /root filesystem image not configured/);
-});
-
-test("m10 microvm: configured hypervisor + kernel + rootfs still needs /dev/kvm", async () => {
-  const { kernel, rootfs } = images();
-  const entry = await detectBackend("microvm", {
-    execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] }),
-    microvm: { kernel, rootfs }
-  });
-  if (HAS_KVM) {
-    assert.equal(entry.available, true);
-    assert.match(entry.detail, /qemu-system-x86_64 \+ \/dev\/kvm/);
-  } else {
-    assert.equal(entry.available, false);
-    assert.match(entry.detail, /\/dev\/kvm is missing/);
-  }
-
-  // 即使在无 KVM 的宿主机上，通过注入探测也可覆盖“镜像齐全但缺少 /dev/kvm”与“KVM 就绪”双分支
-  const noKvm = await detectBackend("microvm", {
-    execFileImpl: fakeExecFile({ present: ["qemu-system-x86_64"] }),
-    existsSyncImpl: (targetPath) => targetPath !== "/dev/kvm" && fs.existsSync(targetPath),
-    microvm: { kernel, rootfs }
-  });
-  assert.equal(noKvm.available, false);
-  assert.match(noKvm.detail, /\/dev\/kvm is missing/);
-});
-
-test("m10 microvm: an explicit request for an unavailable tier is still an error", async () => {
-  await assert.rejects(
-    () => resolveBackend("microvm", { execFileImpl: fakeExecFile({ present: [] }) }),
-    /backend "microvm" is not available/
+  const cfgPath = path.join(dir, "config");
+  fs.writeFileSync(
+    cfgPath,
+    [
+      "# comment",
+      "Host * !bastion",
+      "  ServerAliveInterval 60",
+      "Host prod-gpu staging-gpu",
+      "  HostName 10.0.1.42",
+      "  User deploy",
+      "  Port 2222",
+      "  IdentityFile ~/.ssh/id_ed25519",
+      "Host -evil-alias",
+      "  HostName 1.2.3.4"
+    ].join("\n"),
+    "utf8"
   );
-  // auto with a microvm ceiling still stops at the strongest available tier.
-  const auto = await resolveBackend("auto", {
-    execFileImpl: fakeExecFile({ present: [] }),
-    ceiling: "microvm"
+
+  const hosts = listSshHosts(cfgPath);
+  assert.equal(hosts.length, 2);
+  assert.deepEqual(hosts.map((h) => h.alias), ["prod-gpu", "staging-gpu"]);
+  assert.equal(hosts[0].hostName, "10.0.1.42");
+  assert.equal(hosts[0].user, "deploy");
+  assert.equal(hosts[0].port, 2222);
+  assert.equal(hosts[0].identityFile, "~/.ssh/id_ed25519");
+
+  assert.equal(parseSshConfigContent("Host web\n  Port 99999\n")[0].port, undefined);
+  assert.equal(shellQuotePosix("it's clean"), "'it'\\''s clean'");
+
+  const spec = createSandboxSpec({
+    cwd: "/local",
+    projectRoot: "/local",
+    tier: "ssh",
+    network: "full",
+    ssh: { host: "prod-gpu", user: "deploy", port: 2222, remoteCwd: "/srv/app" },
+    envPolicy: { scrub: true, extra: { SAFE_FLAG: "1", OPENAI_API_KEY: "must-drop" } }
   });
-  assert.equal(auto.backend.id, "directory");
-  assert.equal(auto.fallbackFrom, "microvm");
-  assert.match(auto.reason, /microvm: no hypervisor binary found/);
-});
 
-// ---- argv ----
+  // POSIX 启用 ControlMaster，Windows 禁用 ControlMaster（无 Unix socket）
+  const posixInv = buildSshInvocation(spec, "npm", ["test"], { platform: "linux", sshPath: "/usr/bin/ssh" });
+  assert.equal(posixInv.command, "/usr/bin/ssh");
+  assert.ok(posixInv.args.includes("BatchMode=yes"));
+  assert.ok(posixInv.args.some((a) => a.includes("ControlMaster=auto")));
+  const sepIdx = posixInv.args.indexOf("--");
+  assert.ok(sepIdx > 0);
+  assert.equal(posixInv.args[sepIdx + 1], "deploy@prod-gpu");
+  assert.match(posixInv.args[sepIdx + 2], /^sh -lc '/);
+  assert.match(posixInv.args[sepIdx + 2], /cd '\\''\/srv\/app'\\''/);
+  assert.match(posixInv.args[sepIdx + 2], /export SAFE_FLAG='\\''1'\\''/);
+  assert.ok(!posixInv.args[sepIdx + 2].includes("must-drop"));
 
-test("m10 microvm: qemu argv shares the workspace and carries the command in the cmdline", () => {
-  const { kernel, rootfs } = images();
-  const argv = buildMicrovmArgs({
-    runtime: "qemu-system-x86_64",
-    kernel,
-    rootfs,
-    workspace: "/proj/.pi/companion/workspaces/scout",
-    projectRoot: "/proj",
-    homeDir: "/proj/.pi/companion/home/scout",
-    command: "/usr/bin/node",
-    args: ["/app/cli.js", "--json"],
-    memoryMb: 1024,
-    cpus: 4
-  });
-  const joined = argv.join(" ");
+  const winInv = buildSshInvocation(spec, "npm", ["test"], { platform: "win32", sshPath: "ssh.exe" });
+  assert.ok(!winInv.args.some((a) => a.includes("ControlMaster")));
 
-  assert.equal(argv[0], "-kernel");
-  assert.equal(argv[1], path.resolve(kernel));
-  assert.match(joined, /-drive file=.*rootfs\.img,format=raw,if=virtio/);
-  assert.match(joined, /-m 1024/);
-  assert.match(joined, /-smp 4/);
-  assert.match(joined, /-enable-kvm/, "a microVM without KVM acceleration is not the point of this tier");
-  assert.match(joined, /-nographic/, "console must reach stdout so the host sees the JSON stream");
-  assert.match(joined, /mount_tag=equaxis_ws/);
-  assert.match(joined, /mount_tag=equaxis_home/);
-  assert.match(joined, /console=ttyS0 root=\/dev\/vda rw/);
-
-  // The command is encoded, not spliced raw into the cmdline.
-  const cmdParam = joined.match(/equaxis\.cmd=([A-Za-z0-9+/=]+)/);
-  assert.ok(cmdParam, "cmdline must carry equaxis.cmd");
-  const decoded = JSON.parse(Buffer.from(cmdParam[1], "base64").toString("utf8"));
-  assert.equal(decoded.command, "/usr/bin/node");
-  assert.deepEqual(decoded.args, ["/app/cli.js", "--json"]);
-  assert.equal(decoded.cwd, path.resolve("/proj/.pi/companion/workspaces/scout"));
-});
-
-test("m10 microvm: cloud-hypervisor argv needs a virtiofs socket and says so", () => {
-  const { kernel, rootfs } = images();
-  const base = {
-    runtime: "cloud-hypervisor",
-    kernel,
-    rootfs,
-    workspace: "/w",
-    projectRoot: "/p",
-    command: "/usr/bin/node"
-  };
-  assert.throws(() => buildMicrovmArgs(base), /needs a virtiofsd socket/);
-
-  const argv = buildMicrovmArgs({ ...base, virtiofsSocket: "/run/virtiofsd.sock" });
-  const joined = argv.join(" ");
-  assert.match(joined, /--kernel /);
-  assert.match(joined, /--disk path=/);
-  assert.match(joined, /--fs tag=equaxis_ws,socket=\/run\/virtiofsd\.sock/);
-  assert.match(joined, /--memory size=2048M/);
-  assert.match(joined, /--console off/);
-});
-
-test("m10 microvm: required inputs are validated", () => {
-  const { kernel, rootfs } = images();
-  assert.throws(() => buildMicrovmArgs({ rootfs, workspace: "/w", command: "n" }), /kernel is required/);
-  assert.throws(() => buildMicrovmArgs({ kernel, workspace: "/w", command: "n" }), /rootfs is required/);
-  assert.throws(() => buildMicrovmArgs({ kernel, rootfs, command: "n" }), /workspace is required/);
-  assert.throws(() => buildMicrovmArgs({ kernel, rootfs, workspace: "/w" }), /command is required/);
-});
-
-test("m10 microvm: the spawn wrapper refuses without images and builds argv with them", () => {
-  const calls = [];
-  const spawnImpl = (command, args) => {
-    calls.push({ command, args });
-    return { pid: 1 };
-  };
+  // 手工篡改绕过 createSandboxSpec 的危险 host 仍被 buildSshInvocation 拦截
   assert.throws(
-    () => createBackendSpawnWrapper({ backend: "microvm", workspace: "/w", projectRoot: "/p", spawnImpl }),
-    /needs a kernel and rootfs image/
+    () => buildSshInvocation({ ...spec, ssh: { host: "-oProxyCommand=calc" } }, "ls", []),
+    /Unsafe|Invalid/i
   );
-
-  const { kernel, rootfs } = images();
-  const wrap = createBackendSpawnWrapper({
-    backend: { id: "microvm", binary: "/usr/bin/qemu-system-x86_64", runtime: "qemu-system-x86_64" },
-    workspace: "/w",
-    projectRoot: "/p",
-    microvm: { kernel, rootfs },
-    spawnImpl
-  });
-  wrap("/usr/bin/node", ["-e", "1"], {});
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].command, "/usr/bin/qemu-system-x86_64");
-  assert.equal(calls[0].args[0], "-kernel");
 });
 
-// A live probe only runs where the tier is genuinely available; otherwise the
-// honest answer is that it cannot be verified here.
-test("m10 microvm: availability on this host is reported, not assumed", async () => {
-  const { kernel, rootfs } = images();
-  const entry = await detectBackend("microvm", { execFileImpl: execFile, microvm: { kernel, rootfs } });
-  assert.equal(typeof entry.available, "boolean");
-  assert.ok(entry.detail.length > 0);
-  if (!entry.available) {
-    // Document what is missing rather than failing: this test asserts the
-    // contract (a reason is always given), not the host's capability.
-    assert.match(entry.detail, /hypervisor|kernel|rootfs|\/dev\/kvm/);
-  }
+test("m10 probe & ContainerSession: detects ssh hosts and reuses single daemon container", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "m10-ctr-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sshCfg = path.join(dir, "ssh_config");
+  fs.writeFileSync(sshCfg, "Host dev-box\n  HostName 198.51.100.10\n", "utf8");
+
+  const sshProbe = await probeSshBackend({
+    platform: "linux",
+    execFileImpl: fakeExecFile({ present: ["ssh"] }),
+    sshConfigPath: sshCfg
+  });
+  assert.equal(sshProbe.available, true);
+  assert.equal(sshProbe.engine, "openssh");
+  assert.equal(sshProbe.configuredHosts, 1);
+  assert.match(sshProbe.detail, /1 configured host/);
+
+  const fullProbe = await probeSandboxEnvironments({
+    platform: "linux",
+    execFileImpl: fakeExecFile({ present: ["git", "bwrap", "ssh"] }),
+    sshConfigPath: sshCfg
+  });
+  assert.deepEqual(
+    fullProbe.tiers.map((x) => x.tier),
+    ["host", "worktree", "os-sandbox", "container", "ssh"]
+  );
+  assert.equal(fullProbe.byTier.ssh.available, true);
+
+  // ContainerSession 单飞 run -d -> 两次 exec -> rm -f
+  const cliCalls = [];
+  const spawnCalls = [];
+  const spec = createSandboxSpec({
+    cwd: dir,
+    projectRoot: dir,
+    tier: "container",
+    writablePaths: [dir],
+    network: "allowlist",
+    allowedHosts: ["registry.npmjs.org"],
+    container: { image: "node:22-alpine", reuseSession: true, memoryMb: 1024, pidsLimit: 128 }
+  });
+
+  const ctr = createContainerSession({
+    spec,
+    engine: "docker",
+    proxyPort: 45123,
+    execFileImpl: (_cmd, args, _opts, cb) => {
+      cliCalls.push(args);
+      if (args[0] === "run") return cb(null, "ctr-deadbeef1234\n", "");
+      if (args[0] === "rm") return cb(null, "ctr-deadbeef1234\n", "");
+      return cb(new Error(`unexpected cli: ${args[0]}`));
+    },
+    spawnImpl: (cmd, args) => {
+      spawnCalls.push({ cmd, args });
+      const callIdx = spawnCalls.length;
+      const child = new EventEmitter();
+      child.pid = 9100 + callIdx;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.once("end", () => {
+          child.emit("close", 0, null);
+        });
+        child.stdout.end(`ok-${callIdx}\n`);
+        child.stderr.end("");
+      });
+      return child;
+    }
+  });
+
+  const streamed = [];
+  const [r1, r2] = await Promise.all([
+    ctr.exec("node", ["-v"], { onData: (b) => streamed.push(b.toString("utf8")) }),
+    ctr.exec("npm", ["-v"])
+  ]);
+  assert.equal(r1.exitCode, 0);
+  assert.equal(r2.exitCode, 0);
+  assert.equal(cliCalls.filter((c) => c[0] === "run").length, 1, "concurrent calls must reuse one docker run -d");
+  assert.ok(cliCalls[0].includes("--pids-limit=128"));
+  assert.ok(cliCalls[0].includes("--memory=1024m"));
+  assert.ok(cliCalls[0].includes("HTTP_PROXY=http://host.docker.internal:45123"));
+  assert.equal(spawnCalls.length, 2);
+  assert.equal(spawnCalls[0].args[0], "exec");
+  assert.ok(streamed.join("").includes("ok-1"));
+
+  await ctr.dispose();
+  assert.equal(cliCalls.filter((c) => c[0] === "rm").length, 1);
+  assert.deepEqual(cliCalls.at(-1), ["rm", "-f", "ctr-deadbeef1234"]);
 });

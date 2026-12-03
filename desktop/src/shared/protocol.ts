@@ -1,0 +1,690 @@
+/**
+ * Shared typed protocol between Renderer (React), Electron Main / Bridge Server,
+ * and Rust Native Engine (equaxis-native).
+ *
+ * Single source of truth across all desktop layers.
+ */
+
+export type PermissionMode =
+  | "default"
+  | "acceptEdits"
+  | "plan"
+  | "auto"
+  | "dontAsk"
+  | "bypass";
+
+export interface PermissionModeMeta {
+  id: PermissionMode;
+  label: string;
+  labelZh: string;
+  description: string;
+  descriptionZh: string;
+  readOnly?: boolean;
+  requiresSandbox?: boolean;
+}
+
+export const PERMISSION_MODES: readonly PermissionModeMeta[] = [
+  {
+    id: "default",
+    label: "Default",
+    labelZh: "默认审批",
+    description: "Prompts on high-risk actions and sensitive path writes.",
+    descriptionZh: "常规操作放行，高风险命令与敏感路径写入需审批。"
+  },
+  {
+    id: "acceptEdits",
+    label: "Accept Edits",
+    labelZh: "自动接受编辑",
+    description: "Auto-approves workspace edits; high-risk shell & protected paths stay guarded.",
+    descriptionZh: "自动放行工作区内文件编辑；受保护路径与高风险 Bash 仍拦截。"
+  },
+  {
+    id: "plan",
+    label: "Plan Mode",
+    labelZh: "只读规划",
+    description: "Strict read-only exploration; produces an execution plan for confirmation.",
+    descriptionZh: "强制只读探索，拦截一切写入与变更命令，输出计划卡片待确认。",
+    readOnly: true
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    labelZh: "受控自治",
+    description: "Low-friction execution bounded by Equaxis deterministic policy and cost brake.",
+    descriptionZh: "受确定性安全策略与成本熔断保护的低摩擦自治执行。"
+  },
+  {
+    id: "dontAsk",
+    label: "Don't Ask",
+    labelZh: "静默拒批",
+    description: "Headless-strict: rejects any operation requiring interactive approval.",
+    descriptionZh: "严格无头模式：自动拒绝所有需要人工审批的高风险动作。"
+  },
+  {
+    id: "bypass",
+    label: "Bypass",
+    labelZh: "沙箱跳过",
+    description: "Allowed only inside isolated bwrap/container/os-sandbox environments; blocked on host.",
+    descriptionZh: "仅限隔离沙箱（bwrap/container/os-sandbox）内允许启用，宿主机强制禁止。",
+    requiresSandbox: true
+  }
+] as const;
+
+export interface PermissionCheckResult {
+  ok: boolean;
+  mode: PermissionMode;
+  reason?: string;
+  policyRuleVersion: string;
+  sandboxed: boolean;
+}
+
+export interface NativeHealthResult {
+  ok: boolean;
+  engine: "rust" | "unavailable";
+  binaryPath?: string;
+  version?: string;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface BootstrapPayload {
+  defaultCwd: string;
+  equaxisVersion: string;
+  piVersion: string;
+  sandboxed: boolean;
+  engineHealth: NativeHealthResult;
+  recentWorkspaces: string[];
+}
+
+export interface FileTreeNode {
+  name: string;
+  relPath: string;
+  kind: "file" | "dir";
+  size?: number;
+  children?: FileTreeNode[];
+}
+
+export interface FileSearchMatch {
+  relPath: string;
+  score: number;
+}
+
+export interface FileSearchResult {
+  root: string;
+  query: string;
+  matches: FileSearchMatch[];
+  totalScanned: number;
+  elapsedMs: number;
+  engine: "rust";
+}
+
+export interface FileReadResult {
+  relPath: string;
+  content: string;
+  bytes: number;
+  lines: number;
+  truncated: boolean;
+  binary?: boolean;
+}
+
+export interface GitFileChange {
+  path: string;
+  status: string;
+  staged: boolean;
+  added: number;
+  removed: number;
+}
+
+export interface GitStatusResult {
+  isRepo: boolean;
+  branch: string;
+  head?: string;
+  ahead: number;
+  behind: number;
+  added: number;
+  removed: number;
+  dirty: boolean;
+  files: GitFileChange[];
+  elapsedMs: number;
+}
+
+export interface GitDiffLine {
+  type: "context" | "add" | "del";
+  oldLine: number | null;
+  newLine: number | null;
+  content: string;
+}
+
+export interface GitDiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: GitDiffLine[];
+}
+
+export interface GitDiffFile {
+  path: string;
+  oldPath?: string;
+  status: "modified" | "added" | "deleted" | "renamed";
+  added: number;
+  removed: number;
+  binary: boolean;
+  hunks: GitDiffHunk[];
+}
+
+export interface GitDiffResult {
+  cwd: string;
+  files: GitDiffFile[];
+  added: number;
+  removed: number;
+  elapsedMs: number;
+}
+
+export interface GitWorktreeInfo {
+  path: string;
+  branch: string;
+  head: string;
+  isMain: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+  dirty: boolean;
+  changedCount: number;
+}
+
+export interface GitWorktreeCreateResult {
+  ok: boolean;
+  path: string;
+  branch: string;
+  copiedIncludes: string[];
+  skippedIncludes: string[];
+}
+
+export interface PtySpawnResult {
+  id: string;
+  shell: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+}
+
+export interface PtyDataEvent {
+  id: string;
+  dataBase64: string;
+}
+
+export interface PtyExitEvent {
+  id: string;
+  code: number | null;
+}
+
+export interface InlineReviewComment {
+  id: string;
+  filePath: string;
+  side: "old" | "new";
+  line: number;
+  body: string;
+  codeSnippet?: string;
+  createdAt: number;
+}
+
+export interface ToolExecutionCard {
+  id: string;
+  name: string;
+  argsSummary: string;
+  status: "running" | "done" | "error";
+  output?: string;
+  durationMs?: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  thinking?: string;
+  tools?: ToolExecutionCard[];
+  reviewComments?: InlineReviewComment[];
+  planPending?: boolean;
+  timestamp: number;
+  streaming?: boolean;
+  modelLabel?: string;
+}
+
+export interface DesktopSessionInfo {
+  id: string;
+  path: string;
+  cwd: string;
+  name: string;
+  branch?: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  firstMessage: string;
+  isRunning: boolean;
+  permissionMode: PermissionMode;
+}
+
+export interface SessionDetailPayload {
+  session: DesktopSessionInfo;
+  messages: ChatMessage[];
+  model?: { provider: string; id: string };
+  thinkingLevel?: string;
+}
+
+export interface ModelDescriptor {
+  provider: string;
+  id: string;
+  name: string;
+  contextWindow?: number;
+  reasoning?: boolean;
+}
+
+export interface SlashCommandItem {
+  name: string;
+  description: string;
+  source: "builtin" | "extension" | "prompt" | "skill";
+}
+
+export type AgentStreamEvent =
+  | { sessionId: string; type: "status"; isRunning: boolean }
+  | { sessionId: string; type: "message_start"; messageId: string; modelLabel?: string }
+  | { sessionId: string; type: "text_delta"; messageId: string; delta: string }
+  | { sessionId: string; type: "thinking_delta"; messageId: string; delta: string }
+  | { sessionId: string; type: "tool_start"; messageId: string; tool: ToolExecutionCard }
+  | { sessionId: string; type: "tool_update"; messageId: string; toolId: string; output: string }
+  | { sessionId: string; type: "tool_end"; messageId: string; toolId: string; status: "done" | "error"; output?: string; durationMs?: number }
+  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean }
+  | { sessionId: string; type: "error"; message: string }
+  | { sessionId: string; type: "agent_end" }
+  | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string }
+  | { sessionId: string; type: "approval_requested"; approval: ApprovalItem }
+  | { sessionId: string; type: "approval_resolved"; id: string; decision: "approve" | "deny" };
+
+export interface HarnessSnapshotData {
+  ok: boolean;
+  profile: string;
+  reliabilityMode: string;
+  policyRuleVersion: string;
+  doctor: {
+    ok: boolean;
+    checks: Array<{ id: string; label: string; ok: boolean; detail: string }>;
+  };
+  runtime: {
+    activeExtensions: number;
+    traceCount: number;
+    costUsd?: number;
+    approvalsPending?: number;
+  };
+  eval: {
+    samples: number;
+    successRate: number | null;
+    avgLatencyMs: number | null;
+  };
+  observability?: {
+    storage: string;
+    telemetryFile?: string;
+    otlpEnabled: boolean;
+    otlpEndpoint?: string;
+    p95ToolLatencyMs: number | null;
+    prefixAvgRatio: number | null;
+    usage: {
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheCreationTokens: number;
+      totalTokens: number;
+    };
+  };
+  timestamp: string;
+}
+
+export interface MemoryStatsData {
+  ok: boolean;
+  backend: string;
+  totalMemories: number;
+  totalEntities: number;
+  totalFacts: number;
+  wings: number;
+  error?: string;
+}
+
+export interface MemorySearchItem {
+  id: string;
+  content: string;
+  wing?: string;
+  room?: string;
+  hall?: string;
+  score?: number;
+  createdAt?: string;
+}
+
+export interface MemoryGraphNode {
+  id: string;
+  label: string;
+  kind: string;
+  degree: number;
+}
+
+export interface MemoryGraphEdge {
+  source: string;
+  target: string;
+  predicate: string;
+  weight?: number;
+}
+
+export interface MemoryGraphData {
+  ok: boolean;
+  nodes: MemoryGraphNode[];
+  edges: MemoryGraphEdge[];
+  error?: string;
+}
+
+export interface MemoryEntityDetail {
+  ok: boolean;
+  entity: string;
+  incoming: Array<{ subject: string; predicate: string; source?: string }>;
+  outgoing: Array<{ predicate: string; object: string; source?: string }>;
+  neighbors: Array<{ name: string; degree: number }>;
+  error?: string;
+}
+
+export interface ApprovalItem {
+  id: string;
+  toolName: string;
+  summary: string;
+  risk: string;
+  createdAt: string;
+  status: string;
+}
+
+export interface PreviewScriptOption {
+  name: string;
+  command: string;
+}
+
+export interface PreviewLogEntry {
+  id: string;
+  stream: "stdout" | "stderr" | "system";
+  text: string;
+  timestamp: number;
+}
+
+export type TopNavMode = "chat" | "cowork" | "code";
+
+export type SidebarView = "sessions" | "scheduled" | "customize";
+
+export type WorkspacePaneId =
+  | "chat"
+  | "diff"
+  | "files"
+  | "terminal"
+  | "preview"
+  | "sidechat";
+
+export type VerbosityMode = "normal" | "verbose" | "summary";
+
+export type ExecutionEnv = "local" | "cloud" | "ssh";
+
+export type ToolPolicyDecision = "allow" | "ask" | "block";
+
+export type ConnectorPolicyMap = Record<string, ToolPolicyDecision>;
+
+export interface CompanionTeammateSummary {
+  id: string;
+  name: string;
+  persona: string;
+  workspace: string;
+  model: string | null;
+  budgetUsd: number | null;
+  hiredBy: string | null;
+  sessionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  stats: {
+    completed: number;
+    failed: number;
+    totalTokens: number;
+    totalCostUsd: number;
+  };
+}
+
+export interface CompanionTaskSummary {
+  id: string;
+  teammateId: string;
+  teammateName?: string;
+  instruction: string;
+  status: "pending" | "running" | "cancelling" | "done" | "failed" | "cancelled";
+  priority: number;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  result: string | null;
+  error: string | null;
+  attempts: number;
+  runSource: string;
+}
+
+export interface CompanionFeedEntry {
+  kind?: string;
+  from?: string;
+  to?: string;
+  teammate?: string;
+  message?: string;
+  text?: string;
+  at?: string;
+  timestamp?: string;
+  [key: string]: unknown;
+}
+
+export interface CompanionRoutineSummary {
+  id: string;
+  teammate: string;
+  instruction: string;
+  everyMs: number;
+  enabled: boolean;
+  lastRunAt: string | null;
+  lastTaskId: string | null;
+  createdAt: string;
+}
+
+export interface CompanionBudgetSummary {
+  teamBudgetUsd: number | null;
+  teamSpendUsd: number;
+  teamRemainingUsd: number | null;
+  teamExceeded: boolean;
+  updatedAt: string | null;
+  teammates: Array<{
+    name: string;
+    budgetUsd: number | null;
+    spendUsd: number;
+    remainingUsd: number | null;
+    exceeded: boolean;
+  }>;
+}
+
+export interface CompanionOverviewData {
+  available: boolean;
+  dir: string;
+  teammates: CompanionTeammateSummary[];
+  tasks: CompanionTaskSummary[];
+  feed: CompanionFeedEntry[];
+  routines: CompanionRoutineSummary[];
+  budget: CompanionBudgetSummary;
+}
+
+export interface FileWriteResult {
+  ok: boolean;
+  relPath: string;
+  bytes: number;
+}
+
+export interface SshHostEntry {
+  alias: string;
+  hostName?: string;
+  user?: string;
+  port?: number;
+}
+
+export interface ScheduledTaskItem {
+  id: string;
+  name: string;
+  schedule: string;
+  prompt: string;
+  cwd: string;
+  isolatedWorktree: boolean;
+  enabled: boolean;
+  source: "goal" | "routine" | "desktop";
+  lastRunAt?: string;
+  lastStatus?: "ok" | "error" | "running";
+  lastError?: string;
+  nextRunAt?: string;
+}
+
+export interface SessionMetaOverride {
+  pinned?: boolean;
+  archived?: boolean;
+  customName?: string;
+  env?: ExecutionEnv;
+  sshHost?: string;
+}
+
+export interface SideChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  timestamp: number;
+}
+
+export interface PreviewServerState {
+  cwd: string;
+  status: "stopped" | "starting" | "running" | "error";
+  scriptName?: string;
+  url?: string;
+  pid?: number;
+  scripts: PreviewScriptOption[];
+  logs: PreviewLogEntry[];
+  error?: string;
+}
+
+export interface EquaxisDesktopApi {
+  readonly isElectron: boolean;
+  readonly platform: string;
+
+  getBootstrap(): Promise<BootstrapPayload>;
+  pickDirectory(): Promise<string | null>;
+  switchWorkspace?(params: { cwd: string }): Promise<{ ok: boolean; cwd: string }>;
+
+  fsTree(params: { root: string; relPath?: string; depth?: number }): Promise<FileTreeNode[]>;
+  fsSearch(params: { root: string; query: string; limit?: number }): Promise<FileSearchResult>;
+  fsRead(params: { root: string; relPath: string; maxBytes?: number }): Promise<FileReadResult>;
+  fsWrite(params: { root: string; relPath: string; content: string }): Promise<FileWriteResult>;
+
+  gitStatus(params: { cwd: string }): Promise<GitStatusResult>;
+  gitDiff(params: { cwd: string; filePath?: string; staged?: boolean }): Promise<GitDiffResult>;
+  gitWorktrees(params: { cwd: string }): Promise<GitWorktreeInfo[]>;
+  gitWorktreeCreate(params: {
+    cwd: string;
+    branch: string;
+    dirName?: string;
+    includeSync?: boolean;
+  }): Promise<GitWorktreeCreateResult>;
+  gitWorktreeRemove(params: {
+    cwd: string;
+    worktreePath: string;
+    force?: boolean;
+  }): Promise<{ ok: boolean }>;
+  gitDiscard(params: { cwd: string; filePath: string }): Promise<{ ok: boolean }>;
+
+  ptySpawn(params: { cwd: string; cols: number; rows: number; shell?: string }): Promise<PtySpawnResult>;
+  ptyWrite(params: { id: string; dataBase64: string }): Promise<void>;
+  ptyResize(params: { id: string; cols: number; rows: number }): Promise<void>;
+  ptyKill(params: { id: string }): Promise<void>;
+  onPtyData(listener: (event: PtyDataEvent) => void): () => void;
+  onPtyExit(listener: (event: PtyExitEvent) => void): () => void;
+
+  setPermissionMode(params: {
+    sessionId: string;
+    cwd: string;
+    mode: PermissionMode;
+  }): Promise<PermissionCheckResult>;
+
+  sessionsList(params?: { cwd?: string }): Promise<DesktopSessionInfo[]>;
+  sessionsRead(params: { sessionPath: string; permissionMode?: PermissionMode }): Promise<SessionDetailPayload>;
+  sessionsCreate(params: {
+    cwd: string;
+    isolatedWorktree?: boolean;
+    branchName?: string;
+    permissionMode?: PermissionMode;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+  }): Promise<SessionDetailPayload>;
+
+  agentSend(params: {
+    sessionId: string;
+    cwd: string;
+    sessionFile?: string;
+    message: string;
+    permissionMode: PermissionMode;
+    reviewComments?: InlineReviewComment[];
+    model?: { provider: string; modelId: string };
+    thinkingLevel?: string;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+  }): Promise<{ accepted: boolean; disposition?: string }>;
+  agentAbort(params: { sessionId: string }): Promise<void>;
+  agentCompact(params: { sessionId: string; customInstructions?: string }): Promise<void>;
+  agentSetModel(params: { sessionId: string; provider: string; modelId: string }): Promise<void>;
+  agentSetThinkingLevel(params: { sessionId: string; level: string }): Promise<void>;
+  modelsList(): Promise<ModelDescriptor[]>;
+  commandsList(params: { cwd: string }): Promise<SlashCommandItem[]>;
+  onAgentEvent(listener: (event: AgentStreamEvent) => void): () => void;
+
+  harnessSnapshot(params: { cwd: string }): Promise<HarnessSnapshotData>;
+  memoryStats(params: { cwd: string }): Promise<MemoryStatsData>;
+  memorySearch(params: { cwd: string; query: string; limit?: number }): Promise<MemorySearchItem[]>;
+  memoryGraph(params: { cwd: string; limit?: number }): Promise<MemoryGraphData>;
+  memoryEntity(params: { cwd: string; entity: string }): Promise<MemoryEntityDetail>;
+  approvalsList(params: { cwd: string }): Promise<ApprovalItem[]>;
+  approvalsResolve(params: { cwd: string; id: string; decision: "approve" | "deny" }): Promise<{ ok: boolean }>;
+
+  previewState(params: { cwd: string }): Promise<PreviewServerState>;
+  previewStart(params: { cwd: string; scriptName?: string }): Promise<PreviewServerState>;
+  previewStop(params: { cwd: string }): Promise<PreviewServerState>;
+  onPreviewEvent(listener: (state: PreviewServerState) => void): () => void;
+
+  sessionMetaList(): Promise<Record<string, SessionMetaOverride>>;
+  sessionMetaUpdate(params: {
+    sessionId: string;
+    patch: SessionMetaOverride;
+  }): Promise<Record<string, SessionMetaOverride>>;
+  sshHostsList(): Promise<SshHostEntry[]>;
+  scheduledList(params: { cwd: string }): Promise<ScheduledTaskItem[]>;
+  scheduledUpsert(params: {
+    cwd: string;
+    task: Omit<ScheduledTaskItem, "source">;
+  }): Promise<ScheduledTaskItem[]>;
+  scheduledDelete(params: { cwd: string; id: string }): Promise<ScheduledTaskItem[]>;
+  schedulesRunNow(params: {
+    cwd: string;
+    id: string;
+  }): Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] }>;
+  companionOverview(params: { cwd: string }): Promise<CompanionOverviewData>;
+  companionSubmitTask(params: {
+    cwd: string;
+    teammate: string;
+    instruction: string;
+    priority?: number;
+  }): Promise<{ ok: boolean; task: CompanionTaskSummary; overview: CompanionOverviewData }>;
+  connectorPoliciesGet(): Promise<ConnectorPolicyMap>;
+  connectorPoliciesSet(params: { policies: ConnectorPolicyMap }): Promise<ConnectorPolicyMap>;
+  sideChatAsk(params: {
+    cwd: string;
+    question: string;
+    mainContextSummary: string;
+  }): Promise<{ reply: string; degraded?: boolean; reason?: string }>;
+
+  windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
+  openExternal?(url: string): Promise<void>;
+}

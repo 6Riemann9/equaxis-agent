@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { killProcessTree } from "../src/process-cleanup.mjs";
+import { killProcessTree } from "#sandbox/process-tree";
 import { connectProtocolSocket, spawnProtocolProcess } from "../src/protocol-transport.mjs";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");

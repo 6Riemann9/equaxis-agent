@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { RotatingJsonlTrace } from "./trace-store.mjs";
+import { createMemoryTelemetrySink } from "#observability";
 import { discoverProtocolAdapters } from "./protocol-adapters.mjs";
 
 /**
@@ -40,14 +40,10 @@ function npmInvocation(options = {}) {
   return { command: process.execPath, args: ["--test", ...options.testFiles] };
 }
 
-function tracePath(projectRoot, options = {}) {
-  return path.join(projectRoot, options.traceDir ?? ".pi/runtime/protocols", "traces.jsonl");
-}
-
 export function runProtocolRegression(options = {}) {
   const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
   const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
-  const trace = new RotatingJsonlTrace(tracePath(projectRoot, options), options.trace ?? {});
+  const telemetry = options.telemetry ?? createMemoryTelemetrySink();
   const startedAt = new Date().toISOString();
   const adapters = options.config ? discoverProtocolAdapters(options.config, { cwd: projectRoot, env: options.env, spawnSyncImpl: options.adapterSpawnSyncImpl }) : null;
   const files = resolveProtocolTestFiles(projectRoot, options);
@@ -58,14 +54,19 @@ export function runProtocolRegression(options = {}) {
   // has named the command it wants run, so resolution is not ours to second-guess.
   if (!options.invocation && files.present.length === 0) {
     const reason = `no protocol test files present (expected ${files.candidates.join(", ")})`;
-    trace.append({ event: "protocol_regression_skipped", startedAt, projectRoot, reason, missing: files.missing, adapters });
+    telemetry.emit({
+      source: "protocol-regression",
+      event: "protocol_regression_skipped",
+      level: "warn",
+      data: { startedAt, projectRoot, reason, missing: files.missing, adapters }
+    });
     return {
       ok: true,
       skipped: true,
       status: 0,
       reason,
       missing: files.missing,
-      traceFile: trace.filePath,
+      events: telemetry.query(),
       adapters,
       stdout: "",
       stderr: ""
@@ -73,14 +74,18 @@ export function runProtocolRegression(options = {}) {
   }
 
   const invocation = options.invocation ?? npmInvocation({ ...options, testFiles: files.present });
-  trace.append({
+  telemetry.emit({
+    source: "protocol-regression",
     event: "protocol_regression_started",
-    startedAt,
-    projectRoot,
-    command: invocation.command,
-    args: invocation.args,
-    missing: files.missing,
-    adapters
+    level: "info",
+    data: {
+      startedAt,
+      projectRoot,
+      command: invocation.command,
+      args: invocation.args,
+      missing: files.missing,
+      adapters
+    }
   });
 
   const result = spawnSyncImpl(invocation.command, invocation.args, {
@@ -91,25 +96,28 @@ export function runProtocolRegression(options = {}) {
   });
   const status = result.status ?? (result.error ? 1 : 0);
   const completedAt = new Date().toISOString();
-  const record = {
+  telemetry.emit({
+    source: "protocol-regression",
     event: status === 0 ? "protocol_regression_passed" : "protocol_regression_failed",
-    startedAt,
-    completedAt,
-    status,
-    command: invocation.command,
-    args: invocation.args,
-    missing: files.missing,
-    adapters,
-    stdout: truncate(result.stdout),
-    stderr: truncate(result.stderr ?? result.error?.message)
-  };
-  trace.append(record);
+    level: status === 0 ? "info" : "error",
+    data: {
+      startedAt,
+      completedAt,
+      status,
+      command: invocation.command,
+      args: invocation.args,
+      missing: files.missing,
+      adapters,
+      stdout: truncate(result.stdout),
+      stderr: truncate(result.stderr ?? result.error?.message)
+    }
+  });
   return {
     ok: status === 0,
     skipped: false,
     status,
     missing: files.missing,
-    traceFile: trace.filePath,
+    events: telemetry.query(),
     adapters,
     stdout: String(result.stdout ?? ""),
     stderr: String(result.stderr ?? result.error?.message ?? "")
@@ -118,11 +126,11 @@ export function runProtocolRegression(options = {}) {
 
 export function formatProtocolRegressionReport(report) {
   if (report.skipped) {
-    const lines = ["Protocol regression SKIPPED (not a pass)", `Reason: ${report.reason}`, `Trace: ${report.traceFile}`];
+    const lines = ["Protocol regression SKIPPED (not a pass)", `Reason: ${report.reason}`];
     if (report.missing?.length) lines.push("", `Not yet written: ${report.missing.join(", ")}`);
     return lines.join("\n");
   }
-  const lines = [report.ok ? "Protocol regression passed" : "Protocol regression failed", `Trace: ${report.traceFile}`];
+  const lines = [report.ok ? "Protocol regression passed" : "Protocol regression failed"];
   if (report.missing?.length) lines.push(`Note: additional protocol tests not present: ${report.missing.join(", ")}`);
   if (!report.ok) {
     const detail = report.stderr.trim() || report.stdout.trim() || `exit ${report.status}`;

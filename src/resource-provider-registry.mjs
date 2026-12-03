@@ -1,5 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { resolveMemoryRoot } from "#memory";
+import { resolveTelemetryRoot } from "#observability";
+import { isSameOrInside } from "#protocol/path-safety";
 import { parseResourceUri } from "./resource-uri.mjs";
 
 function asList(value) {
@@ -25,18 +28,21 @@ function mapLookup(resources, normalized) {
 
 const RUNTIME_ARTIFACTS = new Map([
   ["release/manifest", ".pi/runtime/release-manifest.json"],
-  ["protocols/traces", ".pi/runtime/protocols/traces.jsonl"],
   ["eval/events", ".pi/runtime/eval-loop/events.jsonl"],
-  ["eval/harbor-manifest", ".pi/runtime/eval-loop/harbor/harbor-manifest.json"],
-  ["subagents/events", ".pi/runtime/subagents/events.jsonl"],
+  ["subagents/events", ".pi/runtime/subagents/events.jsonl"]
+]);
+
+const LEGACY_RUNTIME_FALLBACKS = new Map([
+  ["protocols/traces", ".pi/runtime/protocols/traces.jsonl"],
   ["memory/governance", ".pi/runtime/memory-governance/memories.jsonl"]
 ]);
 
 function workspacePath(root, target, label) {
   const base = path.resolve(root);
   const absolute = path.resolve(base, target);
-  const relative = path.relative(base, absolute);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`${label} must stay inside artifact root: ${target}`);
+  if (!isSameOrInside(base, absolute)) {
+    throw new Error(`${label} must stay inside artifact root: ${target}`);
+  }
   return absolute;
 }
 
@@ -49,7 +55,9 @@ export class ResourceProviderRegistry {
   register(scheme, provider, permissions = {}) {
     const normalizedScheme = String(scheme ?? "").toLowerCase();
     if (!normalizedScheme) throw new Error("resource provider scheme is required");
-    if (!provider || typeof provider.read !== "function") throw new Error(`resource provider ${normalizedScheme} must expose read(resource, context)`);
+    if (!provider || typeof provider.read !== "function") {
+      throw new Error(`resource provider ${normalizedScheme} must expose read(resource, context)`);
+    }
     this.providers.set(normalizedScheme, {
       provider,
       permissions: {
@@ -85,9 +93,58 @@ export class ResourceProviderRegistry {
       metadata: normalized.metadata,
       evidence: [{ uri: resource.normalized, scheme: resource.scheme, authority: resource.authority, provider: resource.scheme }]
     };
-    this.trace("resource_read", { uri: resource.normalized, scheme: resource.scheme, authority: resource.authority, startedAt, bytes: Buffer.byteLength(result.text, "utf8") });
+    this.trace("resource_read", {
+      uri: resource.normalized,
+      scheme: resource.scheme,
+      authority: resource.authority,
+      startedAt,
+      bytes: Buffer.byteLength(result.text, "utf8")
+    });
     return result;
   }
+}
+
+function resolveManagedArtifactPath(key, projectRoot, artifactRoot, options) {
+  const resolveTelemetryEvents = () => {
+    const telemetryDir = resolveTelemetryRoot({
+      cwd: projectRoot,
+      storage: options.observabilityStorage,
+      rootDir: options.observabilityRootDir
+    });
+    return path.join(telemetryDir, "events.jsonl");
+  };
+
+  const resolveMemoryIndex = () => {
+    const memoryDir = resolveMemoryRoot({
+      cwd: projectRoot,
+      storage: options.memoryStorage,
+      rootDir: options.memoryRootDir
+    });
+    return path.join(memoryDir, "MEMORY.md");
+  };
+
+  if (key === "telemetry/events") return resolveTelemetryEvents();
+  if (key === "memory/index") return resolveMemoryIndex();
+
+  if (key === "protocols/traces") {
+    const modern = resolveTelemetryEvents();
+    if (fs.existsSync(modern)) return modern;
+    const legacy = workspacePath(projectRoot, LEGACY_RUNTIME_FALLBACKS.get(key), "runtime artifact");
+    return fs.existsSync(legacy) ? legacy : modern;
+  }
+
+  if (key === "memory/governance") {
+    const modern = resolveMemoryIndex();
+    if (fs.existsSync(modern)) return modern;
+    const legacy = workspacePath(projectRoot, LEGACY_RUNTIME_FALLBACKS.get(key), "runtime artifact");
+    return fs.existsSync(legacy) ? legacy : modern;
+  }
+
+  const mapped = RUNTIME_ARTIFACTS.get(key);
+  if (mapped) {
+    return workspacePath(projectRoot, mapped, "runtime artifact");
+  }
+  return workspacePath(artifactRoot, key.split("/").join(path.sep), "artifact resource");
 }
 
 export function createDefaultResourceProviderRegistry(options = {}) {
@@ -95,34 +152,53 @@ export function createDefaultResourceProviderRegistry(options = {}) {
   const artifactRoot = path.resolve(projectRoot, options.artifactRoot ?? ".pi/runtime/artifacts");
   const registry = new ResourceProviderRegistry({ trace: options.trace });
 
-  registry.register("agent", {
-    read: async (resource) => {
-      const value = mapLookup(options.agentResources, resource.normalized);
-      if (value === null) throw new Error(`agent resource not found: ${resource.normalized}`);
-      return normalizeProviderResult(value);
-    }
-  }, { authorities: options.agentAuthorities ?? [] });
+  registry.register(
+    "agent",
+    {
+      read: async (resource) => {
+        const value = mapLookup(options.agentResources, resource.normalized);
+        if (value === null) throw new Error(`agent resource not found: ${resource.normalized}`);
+        return normalizeProviderResult(value);
+      }
+    },
+    { authorities: options.agentAuthorities ?? [] }
+  );
 
-  registry.register("history", {
-    read: async (resource) => {
-      const value = mapLookup(options.historyResources, resource.normalized);
-      if (value === null) throw new Error(`history resource not found: ${resource.normalized}`);
-      return normalizeProviderResult(value);
-    }
-  }, { authorities: options.historyAuthorities ?? [] });
+  registry.register(
+    "history",
+    {
+      read: async (resource) => {
+        const value = mapLookup(options.historyResources, resource.normalized);
+        if (value === null) throw new Error(`history resource not found: ${resource.normalized}`);
+        return normalizeProviderResult(value);
+      }
+    },
+    { authorities: options.historyAuthorities ?? [] }
+  );
 
-  registry.register("artifact", {
-    read: async (resource) => {
-      const key = [resource.authority, ...resource.segments].filter(Boolean).join("/");
-      const mapped = RUNTIME_ARTIFACTS.get(key);
-      const absolute = mapped
-        ? workspacePath(projectRoot, mapped, "runtime artifact")
-        : workspacePath(artifactRoot, key.split("/").join(path.sep), "artifact resource");
-      const text = fs.readFileSync(absolute, "utf8");
-      const stat = fs.statSync(absolute);
-      return { text, metadata: { path: path.relative(projectRoot, absolute).replaceAll("\\", "/"), bytes: stat.size, modifiedAt: stat.mtime.toISOString() } };
-    }
-  }, { authorities: options.artifactAuthorities ?? [] });
+  registry.register(
+    "artifact",
+    {
+      read: async (resource) => {
+        const key = [resource.authority, ...resource.segments].filter(Boolean).join("/");
+        const absolute = resolveManagedArtifactPath(key, projectRoot, artifactRoot, options);
+        const text = fs.readFileSync(absolute, "utf8");
+        const stat = fs.statSync(absolute);
+        const displayPath = isSameOrInside(projectRoot, absolute)
+          ? path.relative(projectRoot, absolute).replaceAll("\\", "/")
+          : absolute.replaceAll("\\", "/");
+        return {
+          text,
+          metadata: {
+            path: displayPath,
+            bytes: stat.size,
+            modifiedAt: stat.mtime.toISOString()
+          }
+        };
+      }
+    },
+    { authorities: options.artifactAuthorities ?? [] }
+  );
 
   return registry;
 }

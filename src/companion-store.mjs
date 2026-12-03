@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { assertPathInsideBase, assertSafePathSegments } from "#protocol/path-safety";
 
 /**
  * Companion store: persistent AI teammates + a crash-safe FIFO task queue.
@@ -42,12 +43,21 @@ function digestOf(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-/** Atomic write: write to <file>.tmp then rename over the target. */
+/** Atomic write: write to unique per-writer temp file then rename over the target. */
 function atomicWriteJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // 清理临时文件尽力而为
+    }
+    throw err;
+  }
 }
 
 /** mtime+size stamp: the cheapest reliable "did this file change" probe. */
@@ -96,13 +106,16 @@ function sanitizeTeammate(input, existing = null) {
   const hasHiredBy = input && Object.prototype.hasOwnProperty.call(input, "hiredBy") && input.hiredBy !== undefined;
   const rawHiredBy = hasHiredBy ? input.hiredBy : existing?.hiredBy;
   const hiredBy = typeof rawHiredBy === "string" && rawHiredBy.trim() ? rawHiredBy.trim() : null;
+  const workspace = String(input?.workspace ?? existing?.workspace ?? name).trim();
+  if (!workspace) throw new Error("teammate workspace is required");
+  assertSafePathSegments(workspace, { allowAbsolute: false, rejectTraversal: true, rejectUnc: true });
   return {
     // Preserve the id across reloads (input.id from disk); only a genuinely
     // new teammate gets a fresh UUID.
     id: existing?.id ?? (typeof input?.id === "string" && input.id ? input.id : randomUUID()),
     name,
     persona: String(input?.persona ?? existing?.persona ?? "").trim(),
-    workspace: String(input?.workspace ?? existing?.workspace ?? name).trim(),
+    workspace,
     model: input?.model ?? existing?.model ?? null,
     budgetUsd: parseOptionalBudgetUsd(rawBudget, "teammate budgetUsd"),
     hiredBy,
@@ -425,10 +438,30 @@ export class CompanionStore {
   }
 
   teammateDirectory(teammate, projectRoot) {
-    // Workspace is a project-relative directory (or name) under
-    // .pi/companion/workspaces unless it is an absolute path.
-    if (path.isAbsolute(teammate.workspace)) return teammate.workspace;
-    return path.join(projectRoot, ".pi", "companion", "workspaces", teammate.workspace);
+    // 强制校验 teammate.workspace 落在受控 .pi/companion/workspaces 目录内，禁止任意绝对路径与 .. 逃逸
+    const raw = String(teammate?.workspace ?? teammate?.name ?? "").trim();
+    if (!raw) throw new Error("teammate workspace is required");
+    const workspacesRoot = path.join(projectRoot, ".pi", "companion", "workspaces");
+    if (path.isAbsolute(raw)) {
+      const checked = assertPathInsideBase(raw, workspacesRoot, {
+        allowAbsolute: true,
+        rejectTraversal: true,
+        rejectUnc: true
+      });
+      return /^[A-Za-z]:/.test(projectRoot) || !projectRoot.startsWith("/") ? checked.absPath : raw;
+    }
+    const segs = assertSafePathSegments(raw, {
+      allowAbsolute: false,
+      rejectTraversal: true,
+      rejectUnc: true
+    });
+    const relJoined = segs.join("/");
+    assertPathInsideBase(relJoined, workspacesRoot, {
+      allowAbsolute: false,
+      rejectTraversal: true,
+      rejectUnc: true
+    });
+    return segs.length ? path.join(workspacesRoot, ...segs) : workspacesRoot;
   }
 
   /**

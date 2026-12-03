@@ -28,7 +28,7 @@ export function resolveExternalEditPolicy(targetPath, config, cwd) {
   if (policy === "auto" && isWithinConfiguredRoot(targetPath, cwd, config?.approval?.externalEditRoots ?? [])) {
     return { external: true, risk: RISK.MEDIUM, approval: false, reason: "external edit root auto-approved" };
   }
-  if (config?.approval?.writesOutsideWorkspace !== false) {
+  if (config?.approval?.writesOutsideWorkspace !== false || policy === "prompt") {
     return { external: true, risk: RISK.HIGH, approval: true, reason: "write outside workspace" };
   }
   return { external: true, risk: RISK.MEDIUM, approval: false, reason: "external write allowed" };
@@ -148,7 +148,7 @@ export async function requestToolApproval({
     if (config.approval?.batchPerTurn) options.push("Approve this call and all remaining high-risk calls this turn");
     const dialogTimeout = Math.max(10000, config.approval?.webQueue?.timeoutMs ?? 60_000);
     const choice = await ctx.ui.select(
-      `High-risk ${event.toolName} action: ${classification.reason}`,
+      `[approval:${event.toolCallId}] High-risk ${event.toolName} action: ${classification.reason}`,
       options,
       { signal: ctx.signal, timeout: dialogTimeout }
     );

@@ -380,14 +380,13 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
     }
   });
 
+  // 保持 protocol-mcp 惰性服务槽位（兼容基准契约对服务集合闲置态的断言），
+  // 真实 MCP 注册已收敛至 Pi 原生 registerMcpServer，不加载多余跨协议注册表开销
   const mcpService = createLazyService({
     name: "protocol-mcp",
     owner: pi,
     load: options.loadMcp ?? (async () => ({
-      ...(await import("../../src/mcp-result-adapter.mjs")),
-      ...(await import("../../src/cross-protocol-registry.mjs")),
-      ...(await import("../../src/protocol-adapters.mjs")),
-      ...(await import("../../src/tool-contract.mjs"))
+      ...(await import("../../src/mcp-result-adapter.mjs"))
     }))
   });
 
@@ -397,7 +396,7 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
   }
 
   function updateStatus(ctx: ExtensionContext): void {
-    const statuses = [advisorService.status, lspService.status, dapService.status, mcpService.status];
+    const statuses: string[] = [advisorService.status, lspService.status, dapService.status];
     const summary = statuses.includes("degraded")
       ? "Protocols degraded"
       : statuses.includes("ready")

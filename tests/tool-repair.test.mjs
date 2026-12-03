@@ -23,7 +23,7 @@ test("bounds retries for the same tool error and field", () => {
 
 test("non-retryable validation never becomes retryable", () => {
   const attempts = new Map();
-  const result = registerRepairAttempt(attempts, "memory_remember", { ...validation, retryable: false }, 2);
+  const result = registerRepairAttempt(attempts, "memory", { ...validation, retryable: false }, 2);
   assert.equal(result.allowed, false);
-  assert.equal(validationFeedback("memory_remember", { ...validation, retryable: false }, result).retryable, false);
+  assert.equal(validationFeedback("memory", { ...validation, retryable: false }, result).retryable, false);
 });

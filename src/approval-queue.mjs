@@ -1,11 +1,11 @@
 /**
- * Web approval bridge for the reliability harness.
+ * Headless approval bridge for the reliability harness.
  *
- * High-risk tool calls in headless sessions (pi-web-driven, subagents,
- * --mode json) currently get blocked because there is no TUI to confirm them.
- * This module persists approval requests as files and lets a web panel write
- * decisions back; the harness polls for the decision while the request is
- * pending.
+ * High-risk tool calls in headless sessions (Equaxis Desktop, headless
+ * --mode json, subagents) currently get blocked because there is no TUI to
+ * confirm them. This module persists approval requests as files and lets a
+ * controller panel (such as Equaxis Desktop) write decisions back; the harness
+ * polls for the decision while the request is pending.
  *
  * Layout (under the reliability trace dir):
  *   approvals/requests/<requestId>.json   { requestId, toolName, summary, reason, requestedAt }

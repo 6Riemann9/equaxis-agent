@@ -1,9 +1,47 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { killProcessTree, spawnTracked } from "./process-cleanup.mjs";
-import { prepareRuntimeIsolation } from "./runtime-isolation.mjs";
-import { prepareWorktreeSandbox, removeWorktree } from "./worktree-sandbox.mjs";
+import { extractTraceEnv, injectTraceEnv } from "#observability";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { executeInSandbox } from "#sandbox/executor";
+import { buildSanitizedEnv } from "#sandbox/os-backends";
+import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
+import { prepareWorktreeSandbox, removeWorktree } from "#sandbox/worktree";
+
+function resolveSubagentTraceContext(baseEnv, optionsTrace, taskTrace) {
+  const fromEnv = extractTraceEnv(baseEnv);
+  const opt = typeof optionsTrace === "function" ? optionsTrace() : optionsTrace;
+  const t = taskTrace && typeof taskTrace === "object" ? taskTrace : {};
+  const traceId = t.traceId ?? opt?.traceId ?? fromEnv.traceId;
+  const parentSpanId = t.parentSpanId ?? t.spanId ?? opt?.parentSpanId ?? opt?.spanId ?? fromEnv.parentSpanId;
+  const sessionId = t.sessionId ?? opt?.sessionId ?? fromEnv.sessionId;
+  return {
+    ...(traceId ? { traceId } : {}),
+    ...(parentSpanId ? { parentSpanId } : {}),
+    ...(sessionId ? { sessionId } : {})
+  };
+}
+
+function prepareSubagentIsolation({ projectRoot, cwd, baseEnv, id, isolation = {}, traceContext = {} }) {
+  const safeId = String(id ?? "subagent").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "subagent";
+  const outputRoot = isolation.outputRoot ?? path.join(".pi", "runtime", "isolated");
+  const outputDir = path.resolve(projectRoot, outputRoot, "subagent", safeId);
+  fs.mkdirSync(outputDir, { recursive: true });
+  const env = buildSanitizedEnv(
+    baseEnv,
+    {
+      scrub: isolation.scrubEnv !== false,
+      allowlist: isolation.extraEnvAllowlist,
+      extra: isolation.extraEnv,
+      allowSecretExtra: isolation.allowSecretExtraEnv
+    },
+    outputDir
+  );
+  env.EQUAXIS_ISOLATED_RUN = "1";
+  env.EQUAXIS_ISOLATION_OUTPUT_DIR = outputDir;
+  injectTraceEnv(env, traceContext);
+  return { cwd, env };
+}
 
 /**
  * Real subagent executor that runs Pi in JSON mode as a subprocess per agent.
@@ -20,8 +58,12 @@ export function createPiJsonExecutor(options = {}) {
   if (!piEntry) throw new Error("piEntry is required");
   const spawnImpl = options.spawnImpl ?? spawn;
   const baseArgs = options.args ?? [];
-  const projectRoot = options.projectRoot ?? process.cwd();
-  const cwd = options.cwd ?? projectRoot;
+  const noExtensions = options.noExtensions !== false;
+  const controlledExtensions = Array.isArray(options.extensions)
+    ? options.extensions.filter((entry) => typeof entry === "string" && entry.trim().length > 0)
+    : [];
+  const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
+  const cwd = options.cwd ? path.resolve(projectRoot, options.cwd) : projectRoot;
   const baseEnv = { ...process.env, ...(options.env ?? {}) };
   const isolation = options.isolation ?? { enabled: true };
   // Failed subagent output is spilled to this directory (DSH-style): the
@@ -46,9 +88,31 @@ export function createPiJsonExecutor(options = {}) {
     }
   }
 
+const PI_TOOL_ALIAS = {
+  read: "read",
+  grep: "grep",
+  glob: "find",
+  find: "find",
+  ls: "ls",
+  bash: "bash",
+  write: "write",
+  edit: "edit"
+};
+
   return async function piJsonExecutor(task, { signal } = {}) {
     if (!task?.prompt) throw new Error("subagent prompt is required");
-    const args = [piEntry, ...baseArgs, "--mode", "json", task.prompt];
+    // 默认启用 --no-extensions（可叠加受控白名单扩展），防止子进程隐式继承全部项目扩展
+    const hasNoExtFlag = baseArgs.includes("--no-extensions") || baseArgs.includes("-ne");
+    const extArgs = [
+      ...(noExtensions && !hasNoExtFlag ? ["--no-extensions"] : []),
+      ...controlledExtensions.flatMap((extPath) => ["--extension", extPath])
+    ];
+    const hasToolsFlag = baseArgs.includes("--tools") || baseArgs.includes("-t");
+    const mappedTools = Array.isArray(task.allowedTools) && task.allowedTools.length > 0 && !hasToolsFlag
+      ? [...new Set(task.allowedTools.map((t) => PI_TOOL_ALIAS[String(t).toLowerCase()] ?? "").filter(Boolean))]
+      : [];
+    const toolArgs = mappedTools.length > 0 ? ["--tools", mappedTools.join(",")] : [];
+    const args = [piEntry, ...extArgs, ...toolArgs, ...baseArgs, "--mode", "json", task.prompt];
     // Optional worktree sandbox: run the subagent in a detached git worktree
     // when isolation.worktree is enabled. Falls back to the normal cwd when
     // the project is not a git repository or git fails.
@@ -61,20 +125,69 @@ export function createPiJsonExecutor(options = {}) {
     // Without this, removeWorktree can race against a dying process tree.
     let killPromise = null;
     try {
+      const traceContext = resolveSubagentTraceContext(baseEnv, options.traceContext, task.traceContext);
+      const requestedTier = typeof isolation?.tier === "string" && isolation.tier !== "host" && isolation.tier !== "worktree"
+        ? isolation.tier
+        : null;
+      if (requestedTier && !options.spawnImpl) {
+        const sbxExtraEnv = injectTraceEnv({ ...(isolation.extraEnv ?? {}) }, traceContext);
+        const sbxSpec = createSandboxSpec({
+          cwd: runCwd,
+          projectRoot,
+          tier: requestedTier,
+          fallbackAllowed: isolation.fallbackAllowed !== false,
+          writablePaths: [runCwd],
+          readOnlyPaths: [projectRoot],
+          protectedPaths: Array.isArray(isolation.protectedPaths) ? isolation.protectedPaths : [],
+          network: isolation.network ?? "allowlist",
+          allowedHosts: isolation.allowedHosts ?? [],
+          timeoutMs: Number.isFinite(Number(task?.timeoutMs)) ? Number(task.timeoutMs) : 60_000,
+          containerImage: isolation.containerImage,
+          ssh: isolation.ssh,
+          envPolicy: {
+            scrub: isolation.scrubEnv !== false,
+            allowlist: isolation.extraEnvAllowlist,
+            extra: sbxExtraEnv,
+            allowSecretExtra: isolation.allowSecretExtraEnv
+          }
+        });
+        const sbxOutcome = await executeInSandbox(sbxSpec, {
+          command: nodePath,
+          args,
+          baseEnv,
+          signal,
+          onData: (buf) => {
+            if (onOutput) {
+              try {
+                onOutput(buf);
+              } catch {
+                // an observer must never break the run
+              }
+            }
+          }
+        });
+        if (signal?.aborted || sbxOutcome.aborted) throw new Error("cancelled");
+        if (sbxOutcome.exitCode === 0) {
+          return { ok: true, id: task.id, label: task.label, output: sbxOutcome.stdout.trim(), stderr: sbxOutcome.stderr.trim() };
+        }
+        const artifact = spillFailure(task, { code: sbxOutcome.exitCode, stdout: sbxOutcome.stdout, stderr: sbxOutcome.stderr });
+        const tail = sbxOutcome.stderr.trim().slice(-400);
+        const detail = artifact ? ` (full output: ${artifact})` : "";
+        const error = new Error(`pi json subprocess exited ${sbxOutcome.exitCode}: ${tail}${detail}`);
+        error.code = "SUBAGENT_EXIT";
+        throw error;
+      }
+
       return await new Promise((resolve, reject) => {
         const spawnOptions = isolation.enabled === false
-          ? { cwd: runCwd, env: baseEnv }
-          : prepareRuntimeIsolation({
+          ? { cwd: runCwd, env: injectTraceEnv({ ...baseEnv }, traceContext) }
+          : prepareSubagentIsolation({
               projectRoot,
               cwd: runCwd,
-              env: baseEnv,
-              kind: "subagent",
+              baseEnv,
               id: task.id,
-              outputRoot: isolation.outputRoot ?? path.join(".pi", "runtime", "isolated"),
-              scrubEnv: isolation.scrubEnv,
-              extraEnvAllowlist: isolation.extraEnvAllowlist,
-              extraEnv: isolation.extraEnv,
-              allowSecretExtraEnv: isolation.allowSecretExtraEnv
+              isolation,
+              traceContext
             });
       const child = spawnTracked({
         command: nodePath,
@@ -133,8 +246,8 @@ export function createPiJsonExecutor(options = {}) {
         if (signal.aborted) {
           done(new Error("cancelled"), { spill: true });
         } else {
+          // 统一经由 done() 触发并记录 killPromise，由 finally 等待进程树彻底退出，避免派生双份未等待的 taskkill
           signal.addEventListener("abort", () => {
-            if (child?.pid) void killProcessTree(child.pid, { signal: "SIGTERM" });
             done(new Error("cancelled"), { spill: true });
           }, { once: true });
         }

@@ -5,7 +5,7 @@ import { ROLE_TEMPLATES, buildRolePrompt, resolveRole, roleTools } from "../src/
 test("built-in roles resolve with system prompts and tool whitelists", () => {
   assert.equal(resolveRole("architect").description, "System design: decompose, choose patterns, weigh tradeoffs");
   assert.ok(ROLE_TEMPLATES.engineer.systemPrompt.includes("smallest correct change"));
-  assert.ok(roleTools("analyst").includes("recall"));
+  assert.ok(roleTools("analyst").includes("memory"));
   assert.equal(resolveRole("nonexistent"), null);
   assert.equal(resolveRole("ARCHITECT").description, ROLE_TEMPLATES.architect.description, "case-insensitive");
 });

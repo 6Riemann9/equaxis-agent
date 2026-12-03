@@ -1,0 +1,1152 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { test } from "node:test";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import {
+  CheckpointStore,
+  SandboxPolicyError,
+  StaleEditGuard,
+  assertPathInside,
+  buildContainerInvocation,
+  buildLinuxBwrapInvocation,
+  buildMacosSeatbeltInvocation,
+  buildSanitizedEnv,
+  buildSshInvocation,
+  buildWindowsRestrictedInvocation,
+  classifySandboxDenial,
+  compileSandboxSpecFromPolicy,
+  createContainerSession,
+  createNetworkFilterProxy,
+  createSandboxAccelerator,
+  createSandboxSession,
+  createWorktree,
+  detectCurrentSandbox,
+  executeInSandbox,
+  inspectWorktreeDirty,
+  isLoopbackIp,
+  isPrivateOrReservedIp,
+  matchAllowedHost,
+  prepareWorktreeSandbox,
+  probeSandboxEnvironments,
+  probeSshBackend,
+  removeWorktree,
+  resolveNativeAccelerator,
+  resolveNetworkIsolationMetadata,
+  syncWorktreeIncludes
+} from "#sandbox";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+
+test("compileSandboxSpecFromPolicy enforces plan, bypass host guard, blocked policy and path boundaries", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sbx-policy-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  assert.throws(
+    () => compileSandboxSpecFromPolicy({
+      policyDecision: { decision: "deny", reason: "secret access blocked" },
+      cwd: root,
+      projectRoot: root
+    }),
+    SandboxPolicyError
+  );
+
+  // host 环境禁止 bypass
+  assert.throws(
+    () => compileSandboxSpecFromPolicy({
+      permissionMode: "bypass",
+      cwd: root,
+      projectRoot: root,
+      currentEnv: {}
+    }),
+    /strictly forbidden outside an isolated sandbox/i
+  );
+
+  // 拒绝轻信可伪造的裸环境变量（需真实容器/内核特征）
+  assert.equal(detectCurrentSandbox({ EQUAXIS_SANDBOXED: "1" }, { platform: "win32", fileExists: () => false }), false);
+  assert.equal(detectCurrentSandbox({ EQUAXIS_SANDBOX_BACKEND: "container" }, { platform: "win32", fileExists: () => false }), false);
+  assert.equal(detectCurrentSandbox({ EQUAXIS_SANDBOX_BACKEND: "ssh" }, { platform: "linux", fileExists: () => true }), false);
+  assert.equal(detectCurrentSandbox({}), false);
+  assert.throws(
+    () => compileSandboxSpecFromPolicy({
+      permissionMode: "bypass",
+      cwd: root,
+      projectRoot: root,
+      currentEnv: { EQUAXIS_SANDBOXED: "1" },
+      platform: "win32",
+      fileExists: () => false
+    }),
+    /strictly forbidden outside an isolated sandbox/i
+  );
+
+  // 处于真实容器环境标记（如 Linux /.dockerenv）时允许 bypass
+  assert.equal(
+    detectCurrentSandbox({ EQUAXIS_SANDBOX_BACKEND: "container" }, { platform: "linux", fileExists: (p) => p === "/.dockerenv" }),
+    true
+  );
+  const bypassSpec = compileSandboxSpecFromPolicy({
+    permissionMode: "bypass",
+    cwd: root,
+    projectRoot: root,
+    currentEnv: { EQUAXIS_SANDBOX_BACKEND: "container" },
+    platform: "linux",
+    fileExists: (p) => p === "/.dockerenv"
+  });
+  assert.equal(bypassSpec.cwd, path.resolve(root));
+
+  // plan 模式强制零可写 + 断网 + os-sandbox
+  const planSpec = compileSandboxSpecFromPolicy({
+    permissionMode: "plan",
+    cwd: root,
+    projectRoot: root,
+    currentEnv: {}
+  });
+  assert.deepEqual(planSpec.writablePaths, []);
+  assert.equal(planSpec.network, "none");
+  assert.equal(planSpec.tier, "os-sandbox");
+
+  // 越界可写路径未审批直接拒
+  assert.throws(
+    () => compileSandboxSpecFromPolicy({
+      permissionMode: "default",
+      cwd: root,
+      projectRoot: root,
+      writablePaths: [path.resolve(root, "..", "outside")],
+      currentEnv: {}
+    }),
+    /escapes sandbox root/i
+  );
+});
+
+test("OS backend invocation builders & env sanitization compile accurate args for Linux/macOS/Windows/Container/SSH", () => {
+  const cleanEnv = buildSanitizedEnv(
+    { PATH: "/usr/bin", OPENAI_API_KEY: "secret", CUSTOM_VAR: "allowed", AWS_SECRET: "nope" },
+    { scrub: true, allowlist: ["CUSTOM_VAR"], extra: { EXTRA_OK: "yes", SECRET_EXTRA: "blocked" } },
+    "/tmp/isolated"
+  );
+  assert.equal(cleanEnv.PATH, "/usr/bin");
+  assert.equal(cleanEnv.CUSTOM_VAR, "allowed");
+  assert.equal(cleanEnv.EXTRA_OK, "yes");
+  assert.equal("OPENAI_API_KEY" in cleanEnv, false);
+  assert.equal("AWS_SECRET" in cleanEnv, false);
+  assert.equal("SECRET_EXTRA" in cleanEnv, false);
+  assert.equal(cleanEnv.TMPDIR, "/tmp/isolated");
+
+  const spec = createSandboxSpec({
+    cwd: "/proj/app",
+    projectRoot: "/proj",
+    tier: "os-sandbox",
+    writablePaths: ["/proj/app"],
+    protectedPaths: [".env", ".git/"],
+    network: "allowlist",
+    allowedHosts: ["registry.npmjs.org"],
+    container: { image: "node:22-alpine", memoryMb: 1024, pidsLimit: 128 }
+  });
+
+  const mac = buildMacosSeatbeltInvocation(spec, "node", ["index.js"], { proxyPort: 41234 });
+  assert.equal(mac.command, "/usr/bin/sandbox-exec");
+  assert.match(mac.profile, /\(deny default\)/);
+  assert.match(mac.profile, /file-write\* \(subpath "\/proj\/app"\)/);
+  assert.match(mac.profile, /\(deny file-write\* \(subpath "\/proj\/\.env"\)\)/);
+  assert.match(mac.profile, /\(allow network-outbound \(remote ip "127\.0\.0\.1:41234"\)\)/);
+  assert.equal(mac.env.HTTP_PROXY, "http://127.0.0.1:41234");
+
+  const win = buildWindowsRestrictedInvocation(spec, "node.exe", ["index.js"], {
+    isolatedTempDir: "C:\\temp\\sbx",
+    proxyPort: 41234
+  });
+  assert.equal(win.command, "node.exe");
+  assert.equal(win.env.EQUAXIS_SANDBOX_TIER, "win-restricted");
+  assert.equal(win.env.EQUAXIS_SANDBOX_NETWORK, "allowlist");
+  assert.equal(win.env.HTTPS_PROXY, "http://127.0.0.1:41234");
+  assert.equal(win.env.TEMP, "C:\\temp\\sbx");
+
+  const bwrap = buildLinuxBwrapInvocation(spec, "node", ["index.js"], { proxyPort: 41234 });
+  assert.equal(bwrap.command, "bwrap");
+  assert.ok(bwrap.args.includes("--ro-bind-try"));
+  assert.equal(bwrap.env.HTTP_PROXY, "http://127.0.0.1:41234");
+
+  const container = buildContainerInvocation(spec, "node", ["index.js"], { engine: "podman", proxyPort: 41234 });
+  assert.equal(container.command, "podman");
+  assert.ok(container.args.includes("--pids-limit=128"));
+  assert.ok(container.args.includes("--add-host=host.docker.internal:host-gateway"));
+
+  const sshSpec = createSandboxSpec({
+    cwd: "/proj/app",
+    projectRoot: "/proj",
+    tier: "ssh",
+    network: "full",
+    ssh: { host: "dev-box", user: "ops", port: 2222 }
+  });
+  const sshInv = buildSshInvocation(sshSpec, "npm", ["test"], { platform: "linux", sshPath: "/usr/bin/ssh" });
+  assert.equal(sshInv.command, "/usr/bin/ssh");
+  assert.ok(sshInv.args.includes("BatchMode=yes"));
+  assert.ok(sshInv.args.includes("ops@dev-box"));
+});
+
+test("NetworkFilterProxy enforces domain allowlist, blocks SSRF private/metadata IPs, and emits precise denials", async (t) => {
+  // 起一个真实本地测试目标 HTTP 服务器（测试白名单域名放行 vs SSRF 私网/元数据阻断）
+  const targetSrv = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end(`echo:${req.headers.host}${req.url}`);
+  });
+  await new Promise((resolve) => targetSrv.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => targetSrv.close(() => resolve())));
+  const targetPort = targetSrv.address().port;
+
+  // 默认不允许回环私有 IP 的代理：测试 DNS 返回 127.0.0.1/169.254.169.254 时必须按 SSRF 阻断；允许 93.184.216.34 时先不真实建 TCP，通过 DNS mock 测 CONNECT 与 HTTP
+  const proxy = createNetworkFilterProxy({
+    policy: "allowlist",
+    allowedHosts: [`allowed.test:${targetPort}`, "meta.test", "169.254.169.254"],
+    allowLoopback: false,
+    lookupImpl: async (hostname) => {
+      if (hostname === "allowed.test") return [{ address: "127.0.0.1", family: 4 }];
+      if (hostname === "meta.test") return [{ address: "169.254.169.254", family: 4 }];
+      return [{ address: "93.184.216.34", family: 4 }];
+    }
+  });
+  const addr = await proxy.start();
+  t.after(() => proxy.close());
+
+  const proxyFetch = (targetUrl, method = "GET") =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: addr.host,
+          port: addr.port,
+          method,
+          path: targetUrl
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => { body += c; });
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+  // 1. 非白名单域名 -> 403 且产生精准 HOST_NOT_ALLOWED 阻断事件
+  const blockedRes = await proxyFetch("http://blocked.example.com/pkg.tgz");
+  assert.equal(blockedRes.status, 403);
+  assert.equal(blockedRes.headers["x-equaxis-sandbox-deny"], "HOST_NOT_ALLOWED");
+  const denials1 = proxy.drainDenials();
+  assert.equal(denials1.length, 1);
+  assert.equal(denials1[0].host, "blocked.example.com");
+
+  const escAllow = classifySandboxDenial({
+    exitCode: 1,
+    stderr: "",
+    spec: createSandboxSpec({ cwd: os.tmpdir(), tier: "os-sandbox", network: "allowlist", allowedHosts: ["github.com"] }),
+    proxyDenials: denials1
+  });
+  assert.equal(escAllow?.kind, "network");
+  assert.equal(escAllow?.escalatable, true);
+  assert.deepEqual(escAllow?.suggestedSpec?.allowedHosts, ["github.com", "blocked.example.com"]);
+
+  // 2. 即使域名在 allowlist，若解析为私网 / 169.254.169.254 云元数据，仍强制 SSRF 拦截且不可提权！
+  const ssrfRes = await proxyFetch("http://meta.test/latest/meta-data/");
+  assert.equal(ssrfRes.status, 403);
+  assert.equal(ssrfRes.headers["x-equaxis-sandbox-deny"], "PRIVATE_IP_BLOCKED");
+  const denials2 = proxy.drainDenials();
+  const escSsrf = classifySandboxDenial({
+    exitCode: 1,
+    stderr: "",
+    spec: createSandboxSpec({ cwd: os.tmpdir(), tier: "os-sandbox", network: "allowlist", allowedHosts: ["meta.test"] }),
+    proxyDenials: denials2
+  });
+  assert.equal(escSsrf?.kind, "network");
+  assert.equal(escSsrf?.escalatable, false);
+  assert.equal(escSsrf?.suggestedSpec, null);
+
+  // 3. 开启 allowLoopback 后，allowed.test 经 DNS Pinning 直连测试服务器并成功放行
+  proxy.updatePolicy({ allowLoopback: true });
+  const okRes = await proxyFetch(`http://allowed.test:${targetPort}/ok`);
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.body, `echo:allowed.test:${targetPort}/ok`);
+});
+
+test("executeInSandbox handles denial -> EscalationRequest -> suggestedSpec retry, plus protectedPaths & timeout/abort", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-exec-sbx-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const fakeProbe = async () => ({
+    platform: "linux",
+    currentlySandboxed: false,
+    tiers: [],
+    byTier: {
+      host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+      "os-sandbox": { tier: "os-sandbox", engine: "bwrap", binary: "/usr/bin/bwrap", available: true, kernelIsolated: true }
+    }
+  });
+
+  // 1. Filesystem denial -> EscalationRequest -> retry with suggestedSpec succeeds
+  let attempt = 0;
+  const fakeSpawn = () => {
+    attempt += 1;
+    const child = new EventEmitter();
+    child.pid = 7000 + attempt;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    queueMicrotask(() => {
+      if (attempt === 1) {
+        child.stderr.end("open '/outside/cache.json': EROFS: Read-only file system");
+        child.stdout.end("");
+        child.emit("close", 1, null);
+      } else {
+        child.stderr.end("");
+        child.stdout.end("written-ok");
+        child.emit("close", 0, null);
+      }
+    });
+    return child;
+  };
+
+  const initialSpec = createSandboxSpec({
+    cwd: root,
+    projectRoot: root,
+    tier: "os-sandbox",
+    writablePaths: [root],
+    protectedPaths: [".env", ".git/"],
+    network: "full"
+  });
+
+  const denied = await executeInSandbox(initialSpec, {
+    command: "node",
+    args: ["write.js"],
+    spawnImpl: fakeSpawn,
+    probeImpl: fakeProbe,
+    platform: "linux",
+    toolCallId: "tc-fs-1"
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.blockedBySandbox, true);
+  assert.equal(denied.escalation?.escalatable, true);
+  assert.equal(denied.escalation?.kind, "filesystem");
+  assert.equal(denied.escalation?.blockedTarget, "/outside/cache.json");
+  assert.ok(denied.escalation?.suggestedSpec?.writablePaths.includes("/outside/cache.json"));
+
+  const retried = await executeInSandbox(denied.escalation.suggestedSpec, {
+    command: "node",
+    args: ["write.js"],
+    spawnImpl: fakeSpawn,
+    probeImpl: fakeProbe,
+    platform: "linux"
+  });
+  assert.equal(retried.ok, true);
+  assert.equal(retried.stdout, "written-ok");
+
+  // 1b. Protected path (.env) denial must set escalatable=false & suggestedSpec=null
+  const protectedDenial = classifySandboxDenial({
+    exitCode: 1,
+    stderr: `open '${path.join(root, ".env")}': EACCES: permission denied`,
+    spec: initialSpec,
+    command: "echo SECRET=x > .env"
+  });
+  assert.equal(protectedDenial?.kind, "filesystem");
+  assert.equal(protectedDenial?.escalatable, false);
+  assert.equal(protectedDenial?.suggestedSpec, null);
+
+  // 2. Network denial when network=none
+  const netSpec = createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none" });
+  const netDenied = await executeInSandbox(netSpec, {
+    command: "curl",
+    args: ["https://example.com"],
+    probeImpl: fakeProbe,
+    platform: "linux",
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 7010;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stderr.end("connect ENETUNREACH");
+        child.stdout.end("");
+        child.emit("close", 1, null);
+      });
+      return child;
+    }
+  });
+  assert.equal(netDenied.blockedBySandbox, true);
+  assert.equal(netDenied.escalation?.kind, "network");
+  assert.equal(netDenied.escalation?.suggestedSpec?.network, "allowlist");
+  assert.deepEqual(netDenied.escalation?.suggestedSpec?.allowedHosts, ["example.com"]);
+
+  // 3. Real process timeout triggers timedOut=true and terminates
+  const timeoutSpec = createSandboxSpec({ cwd: root, projectRoot: root, tier: "host", timeoutMs: 120 });
+  const timedOutRes = await executeInSandbox(timeoutSpec, {
+    command: process.execPath,
+    args: ["-e", "setTimeout(() => {}, 5000)"]
+  });
+  assert.equal(timedOutRes.ok, false);
+  assert.equal(timedOutRes.timedOut, true);
+
+  // 4. AbortSignal cancels immediately
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 80);
+  const abortedRes = await executeInSandbox(createSandboxSpec({ cwd: root, projectRoot: root, tier: "host", timeoutMs: 5000 }), {
+    command: process.execPath,
+    args: ["-e", "setTimeout(() => {}, 5000)"],
+    signal: ac.signal
+  });
+  assert.equal(abortedRes.ok, false);
+  assert.equal(abortedRes.aborted, true);
+});
+
+test(
+  "Windows live native Restricted Token + NTFS ACL enforces workspace write, blocks outside/protected, and streams onData",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-win-live-"));
+    const ws = path.join(base, "workspace");
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const envPath = path.join(ws, ".env");
+    fs.writeFileSync(envPath, "TOKEN=secret\n", "utf8");
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+    const acc = resolveNativeAccelerator({ repoRoot });
+    assert.equal(acc.available, true, "expected release equaxis-native.exe to be built");
+
+    const probe = await probeSandboxEnvironments({ repoRoot });
+    assert.equal(probe.byTier["os-sandbox"].kernelIsolated, true);
+    assert.equal(probe.byTier["os-sandbox"].engine, "windows-restricted-token");
+
+    const spec = createSandboxSpec({
+      cwd: ws,
+      projectRoot: ws,
+      tier: "os-sandbox",
+      writablePaths: [ws],
+      protectedPaths: [".env", ".git/"],
+      network: "full",
+      timeoutMs: 15_000
+    });
+
+    // 1. 工作区内写入允许 + onData 流式输出
+    const chunks = [];
+    const okRes = await executeInSandbox(spec, {
+      repoRoot,
+      command: "cmd.exe",
+      args: ["/C", "echo win-ok>inside.txt && echo stream-ping"],
+      onData: (buf) => chunks.push(buf)
+    });
+    assert.equal(okRes.exitCode, 0, `stderr=${okRes.stderr}`);
+    assert.equal(okRes.kernelIsolated, true);
+    assert.equal(fs.readFileSync(path.join(ws, "inside.txt"), "utf8").trim(), "win-ok");
+    assert.match(Buffer.concat(chunks).toString("utf8"), /stream-ping/);
+
+    // 2. 尝试写工作区外 -> 被 Windows 内核拒绝
+    const outFile = path.join(outside, "escape.txt");
+    const outRes = await executeInSandbox(spec, {
+      repoRoot,
+      command: "cmd.exe",
+      args: ["/C", "echo escape>..\\outside\\escape.txt"]
+    });
+    assert.notEqual(outRes.exitCode, 0);
+    assert.equal(fs.existsSync(outFile), false);
+
+    // 3. 尝试篡改 workspace/.env -> 被 DENY ACE 拒绝，且 Escalation 拒绝自动提权！
+    const envRes = await executeInSandbox(spec, {
+      repoRoot,
+      command: "cmd.exe",
+      args: ["/C", "echo pwn>.env"]
+    });
+    assert.notEqual(envRes.exitCode, 0);
+    assert.equal(fs.readFileSync(envPath, "utf8"), "TOKEN=secret\n");
+    assert.equal(envRes.blockedBySandbox, true);
+    assert.equal(envRes.escalation?.kind, "filesystem");
+    assert.equal(envRes.escalation?.escalatable, false);
+    assert.equal(envRes.escalation?.suggestedSpec, null);
+  }
+);
+
+test("SandboxSession caches probe, closes single-retry escalation loop, and exposes Pi BashOperations", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-session-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  let probeCount = 0;
+  let spawnAttempt = 0;
+  const session = createSandboxSession({
+    platform: "linux",
+    probeImpl: async () => {
+      probeCount += 1;
+      return {
+        platform: "linux",
+        currentlySandboxed: false,
+        tiers: [],
+        byTier: {
+          host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+          "os-sandbox": { tier: "os-sandbox", engine: "bwrap", binary: "/usr/bin/bwrap", available: true, kernelIsolated: true }
+        }
+      };
+    },
+    spawnImpl: () => {
+      spawnAttempt += 1;
+      const child = new EventEmitter();
+      child.pid = 8100 + spawnAttempt;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        if (spawnAttempt === 1) {
+          child.stderr.end("open '/outside/out.log': EROFS: Read-only file system");
+          child.stdout.end("");
+          child.emit("close", 1, null);
+        } else {
+          child.stderr.end("");
+          child.stdout.end("retried-ok\n");
+          child.emit("close", 0, null);
+        }
+      });
+      return child;
+    }
+  });
+  t.after(() => session.dispose());
+
+  let escalationPrompts = 0;
+  const streamed = [];
+  const ops = session.createPiBashOperations({
+    resolveSpec: (cwd) =>
+      createSandboxSpec({
+        cwd,
+        projectRoot: root,
+        tier: "os-sandbox",
+        writablePaths: [root],
+        network: "full"
+      }),
+    resolveShell: () => ({ shell: "/bin/sh", args: ["-c"], kind: "sh" }),
+    onEscalation: async (esc) => {
+      escalationPrompts += 1;
+      assert.equal(esc.blockedTarget, "/outside/out.log");
+      return { approved: true, rememberForSession: false };
+    }
+  });
+
+  const out1 = await ops.exec("echo hi > /outside/out.log", root, {
+    onData: (b) => streamed.push(b.toString("utf8"))
+  });
+  assert.equal(out1.exitCode, 0);
+  assert.equal(escalationPrompts, 1);
+  assert.equal(spawnAttempt, 2);
+  assert.match(streamed.join(""), /retried-ok/);
+
+  // 第二次执行应直接复用缓存 probe，不重新触发 probeImpl
+  const out2 = await ops.exec("echo second", root, {});
+  assert.equal(out2.exitCode, 0);
+  assert.equal(probeCount, 1, "SandboxSession must cache probe per session");
+  assert.equal(session.status().stats.execCount, 3);
+  assert.equal(session.status().stats.escalationCount, 1);
+});
+
+test("Pi sandbox extension (.pi/extensions/sandbox.ts) loads cleanly and registers bash + /sandbox", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sbx-ext-"));
+  const agentHome = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sbx-home-"));
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(agentHome, { recursive: true, force: true });
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "sandbox.ts")],
+    workspace,
+    agentHome
+  );
+  assert.deepEqual(loaded.errors, []);
+  const ext = loaded.extensions[0];
+  assert.ok(ext.tools.has("bash"));
+  assert.ok(ext.commands.has("sandbox"));
+  if (process.platform === "win32") {
+    assert.ok(ext.tools.has("powershell"));
+    assert.equal(ext.tools.get("powershell").definition.defaultActive, false);
+  }
+
+  const notifications = [];
+  const ctx = {
+    cwd: workspace,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "sbx-ext-test" },
+    ui: { notify: (msg) => notifications.push(msg), setStatus: () => {} }
+  };
+  for (const h of ext.handlers.get("session_start") ?? []) {
+    await h({ reason: "startup" }, ctx);
+  }
+  await ext.commands.get("sandbox").handler("status", ctx);
+  assert.ok(notifications.length >= 1);
+  assert.match(notifications[0], /Sandbox: tier=/);
+
+  for (const h of ext.handlers.get("session_shutdown") ?? []) {
+    await h({}, ctx);
+  }
+});
+
+test("worktree sandbox prepares git worktree, syncs .worktreeinclude with negations, inspects dirty and cleans up", async (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wt-repo-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+  execFileSync("git", ["init"], { cwd: repo, windowsHide: true });
+  execFileSync("git", ["config", "user.email", "test@equaxis.local"], { cwd: repo, windowsHide: true });
+  execFileSync("git", ["config", "user.name", "Equaxis Test"], { cwd: repo, windowsHide: true });
+
+  fs.writeFileSync(path.join(repo, "README.md"), "# repo\n", "utf8");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".pi/\nsecrets/\n", "utf8");
+  execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: repo, windowsHide: true });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repo, windowsHide: true });
+
+  // 未跟踪白名单与否定排除
+  fs.mkdirSync(path.join(repo, "secrets", "sub"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "secrets", "keep.env"), "KEEP=1\n", "utf8");
+  fs.writeFileSync(path.join(repo, "secrets", "sub", "skip.key"), "SKIP=1\n", "utf8");
+  fs.writeFileSync(path.join(repo, ".worktreeinclude"), "secrets\n!secrets/sub\n", "utf8");
+
+  const wt = await prepareWorktreeSandbox(repo, "task-alpha", { includeSync: true });
+  assert.ok(wt && fs.existsSync(wt));
+  assert.equal(fs.readFileSync(path.join(wt, "secrets", "keep.env"), "utf8"), "KEEP=1\n");
+  assert.equal(fs.existsSync(path.join(wt, "secrets", "sub", "skip.key")), false);
+
+  fs.writeFileSync(path.join(wt, "new-file.txt"), "dirty\n", "utf8");
+  const dirty = await inspectWorktreeDirty(wt);
+  assert.equal(dirty.isRepo, true);
+  assert.equal(dirty.dirty, true);
+  assert.ok(dirty.untracked >= 1);
+
+  await removeWorktree(repo, "task-alpha");
+  assert.equal(fs.existsSync(wt), false);
+});
+
+test("workspace-guard rejects path/ADS/symlink escapes and supports CheckpointStore & StaleEditGuard", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-guard-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-outside-"));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+
+  assert.throws(() => assertPathInside("foo\0bar", root), /NUL/);
+  assert.throws(() => assertPathInside("C:relative.txt", root), /drive-relative/);
+  assert.throws(() => assertPathInside("note.txt:Zone.Identifier", root), /alternate data stream/);
+  assert.throws(() => assertPathInside("trailing-dot.", root), /trailing dot/);
+  assert.throws(() => assertPathInside("../escape.txt", root), /escapes sandbox root/);
+
+  // Symlink / Junction 逃逸拦截
+  const linkPath = path.join(root, "escape-link");
+  fs.symlinkSync(outside, linkPath, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => assertPathInside("escape-link/pwn.txt", root), /Symlink escapes sandbox root/);
+
+  // CheckpointStore 创建 -> 修改 -> 列举 -> 回滚 -> 裁剪
+  const fileA = path.join(root, "app.txt");
+  fs.writeFileSync(fileA, "v1\n", "utf8");
+  const store = new CheckpointStore({ projectRoot: root, keep: 2 });
+  const cp1 = store.capture([fileA, path.join(root, "created-later.txt")], {
+    id: "cp-1",
+    reason: "before edit"
+  });
+  assert.equal(cp1.files.length, 2);
+
+  fs.writeFileSync(fileA, "v2\n", "utf8");
+  fs.writeFileSync(path.join(root, "created-later.txt"), "new\n", "utf8");
+  store.capture([fileA], { id: "cp-2", reason: "second" });
+  store.capture([fileA], { id: "cp-3", reason: "third" });
+  assert.equal(store.list({ limit: 10 }).length, 2, "keep=2 prunes cp-1");
+
+  // 另建 keep=10 验证 restore
+  const cpRestore = store.capture([fileA, path.join(root, "transient.txt")], { id: "cp-r" });
+  assert.equal(cpRestore.id, "cp-r");
+  fs.writeFileSync(fileA, "mutated\n", "utf8");
+  fs.writeFileSync(path.join(root, "transient.txt"), "should-delete\n", "utf8");
+  const restored = store.restore("cp-r");
+  assert.equal(restored.restored.length, 2);
+  assert.equal(fs.readFileSync(fileA, "utf8"), "v2\n");
+  assert.equal(fs.existsSync(path.join(root, "transient.txt")), false);
+
+  // StaleEditGuard 检测外部并发改动
+  const guard = new StaleEditGuard();
+  guard.recordRead("app.txt", root);
+  assert.equal(guard.validateBeforeEdit("edit", { path: "app.txt" }, { cwd: root }), null);
+  fs.writeFileSync(fileA, "external edit\n", "utf8");
+  const stale = guard.validateBeforeEdit("edit", { path: "app.txt" }, { cwd: root });
+  assert.equal(stale?.code, "STALE_EDIT");
+});
+
+test("native-accelerator falls back cleanly to pure Node when Rust binary is absent", async () => {
+  const res = resolveNativeAccelerator({
+    repoRoot: os.tmpdir(),
+    explicitPath: path.join(os.tmpdir(), "nonexistent-equaxis-native.exe"),
+    env: {}
+  });
+  assert.equal(res.available, false);
+  assert.equal(res.profile, "missing");
+
+  const acc = createSandboxAccelerator({
+    repoRoot: os.tmpdir(),
+    explicitPath: path.join(os.tmpdir(), "nonexistent-equaxis-native.exe"),
+    env: {}
+  });
+  assert.equal(acc.mode, "node");
+  const health = await acc.health();
+  assert.equal(health.ok, true);
+  assert.equal(health.mode, "node");
+  assert.equal(health.accelerated, false);
+});
+
+test("NetworkFilterProxy blocks IPv6 transition/4in6 SSRF variants, matches [ipv6]:port, and rejects https absolute URLs", async (t) => {
+  // 完整 8 组 IPv6 回环、4in6、NAT64、6to4、Teredo、site-local 与文档段拦截
+  assert.equal(isLoopbackIp("0:0:0:0:0:0:0:1"), true);
+  assert.equal(isLoopbackIp("::ffff:7f00:1"), true);
+  assert.equal(isLoopbackIp("::127.0.0.1"), true);
+  assert.equal(isLoopbackIp("::ffff:0:127.0.0.1"), true);
+
+  for (const reservedIp of [
+    "0:0:0:0:0:0:0:1",
+    "::127.0.0.1",
+    "::ffff:0:127.0.0.1",
+    "0:0:0:0:0:ffff:169.254.169.254",
+    "64:ff9b::169.254.169.254",
+    "2002:a9fe:a9fe::",
+    "2001::1",
+    "fec0::1",
+    "2001:0db8::1",
+    "fe80::1%eth0"
+  ]) {
+    assert.equal(isPrivateOrReservedIp(reservedIp), true, `expected blocked IPv6 SSRF: ${reservedIp}`);
+  }
+  assert.equal(isPrivateOrReservedIp("::ffff:93.184.216.34"), false);
+  assert.equal(isPrivateOrReservedIp("2606:4700:4700::1111"), false);
+
+  assert.equal(matchAllowedHost("::1", 8080, ["[::1]:8080"]), true);
+  assert.equal(matchAllowedHost("::1", 9090, ["[::1]:8080"]), false);
+  assert.equal(matchAllowedHost("2606:4700:4700:0:0:0:0:1111", 443, ["[2606:4700:4700::1111]:443"]), true);
+
+  const proxy = createNetworkFilterProxy({
+    policy: "allowlist",
+    allowedHosts: ["v6meta.test", "ok.example"],
+    allowLoopback: false,
+    lookupImpl: async (hostname) => {
+      if (hostname === "v6meta.test") return [{ address: "64:ff9b::169.254.169.254", family: 6 }];
+      return [{ address: "93.184.216.34", family: 4 }];
+    }
+  });
+  const addr = await proxy.start();
+  t.after(() => proxy.close());
+
+  const reqProxy = (targetUrl) =>
+    new Promise((resolve, reject) => {
+      const req = http.request({ host: addr.host, port: addr.port, method: "GET", path: targetUrl }, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => { body += c; });
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+
+  const nat64Res = await reqProxy("http://v6meta.test/latest/meta-data/");
+  assert.equal(nat64Res.status, 403);
+  assert.equal(nat64Res.headers["x-equaxis-sandbox-deny"], "PRIVATE_IP_BLOCKED");
+
+  const httpsForwardRes = await reqProxy("https://ok.example/secret");
+  assert.equal(httpsForwardRes.status, 400);
+});
+
+test("assertPathInside blocks dangling symlinks escaping sandbox root", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-dangling-sbx-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-dangling-ext-"));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+  const missingOutsideDir = path.join(outside, "nonexistent-dir");
+  const danglingLink = path.join(root, "dangling-link");
+  fs.symlinkSync(missingOutsideDir, danglingLink, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => assertPathInside("dangling-link/pwn.txt", root), /Symlink escapes sandbox root/);
+  assert.throws(() => assertPathInside("dangling-link", root), /Symlink escapes sandbox root/);
+});
+
+test("5-tier sandbox hardening: honest Windows/SSH probes, fail-closed denials, wildcard protected targets, bwrap/container/worktree", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-hardened-tiers-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "certs"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".env"), "SECRET=1\n", "utf8");
+  fs.writeFileSync(path.join(root, "certs", "priv.key"), "KEY\n", "utf8");
+
+  // 1. Windows 无原生二进制时 probe.available=false，executeInSandbox 明确退回 host/fallbackUsed=true
+  const winMissingProbe = await probeSandboxEnvironments({
+    platform: "win32",
+    repoRoot: os.tmpdir(),
+    nativeBinaryPath: path.join(os.tmpdir(), "absent-equaxis-native.exe"),
+    existsSyncImpl: () => false,
+    execFileImpl: (_cmd, _args, _opts, cb) => cb(new Error("missing"), "", "")
+  });
+  assert.equal(winMissingProbe.byTier["os-sandbox"].available, false);
+  assert.equal(winMissingProbe.byTier["os-sandbox"].kernelIsolated, false);
+
+  const fallbackRes = await executeInSandbox(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none", fallbackAllowed: true }),
+    {
+      platform: "win32",
+      probe: winMissingProbe,
+      command: process.execPath,
+      args: ["-e", "console.log('ok')"]
+    }
+  );
+  assert.equal(fallbackRes.effectiveTier, "host");
+  assert.equal(fallbackRes.fallbackUsed, true);
+  assert.equal(fallbackRes.kernelIsolated, false);
+
+  await assert.rejects(
+    () =>
+      executeInSandbox(
+        createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", fallbackAllowed: false }),
+        { platform: "win32", probe: winMissingProbe, command: "node", args: ["-v"] }
+      ),
+    /unavailable/
+  );
+
+  // 2. SSH 恒报 kernelIsolated=false，rawCommand 使用子 shell 包裹防 `;` 逃出 cd
+  const sshProbe = await probeSshBackend({
+    platform: "linux",
+    execFileImpl: (cmd, _args, _opts, cb) => {
+      if (cmd === "which") cb(null, "/usr/bin/ssh\n", "");
+      else cb(null, "", "OpenSSH_9.0\n");
+    }
+  });
+  assert.equal(sshProbe.available, true);
+  assert.equal(sshProbe.kernelIsolated, false);
+
+  const sshSpec = createSandboxSpec({ cwd: root, projectRoot: root, tier: "ssh", network: "full", ssh: { host: "dev" } });
+  const sshInv = buildSshInvocation(sshSpec, "pwd; id", [], { platform: "linux", rawCommand: true });
+  assert.match(sshInv.args[sshInv.args.length - 1], /\( pwd; id/);
+
+  // 3. bwrap 包含 --unshare-pid、剥离 auth.json、展开 *.key 并以 /dev/null 遮蔽敏感文件
+  const homeDir = path.join(root, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const sbxSpec = createSandboxSpec({
+    cwd: root,
+    projectRoot: root,
+    tier: "os-sandbox",
+    writablePaths: [root],
+    protectedPaths: [".env", "*.key"],
+    network: "allowlist",
+    allowedHosts: ["registry.npmjs.org"],
+    homeDir,
+    envPolicy: { scrub: true, allowlist: [], extra: { MY_OK: "1", OPENAI_API_KEY: "secret" } }
+  });
+  const bwrapInv = buildLinuxBwrapInvocation(sbxSpec, "node", ["-v"], { hostHome: "/home/user", proxyPort: 45678 });
+  assert.equal(bwrapInv.args.includes("--unshare-pid"), true);
+  assert.equal(bwrapInv.args.some((a) => a.includes("auth.json")), false);
+  const devNullIdx = bwrapInv.args.indexOf("/dev/null");
+  assert.ok(devNullIdx !== -1, "sensitive .env/*.key files must be masked via /dev/null");
+
+  // 4. Container 对存在受保护文件叠加 :ro、禁止暴露 secrets 在 argv、拒绝危险挂载
+  const containerInv = buildContainerInvocation(sbxSpec, "node", ["-v"], { proxyPort: 45678 });
+  assert.ok(containerInv.args.some((a) => a.endsWith(":ro") && a.includes("priv.key")));
+  assert.equal(containerInv.args.some((a) => a.includes("OPENAI_API_KEY")), false);
+  assert.throws(
+    () =>
+      buildContainerInvocation(
+        createSandboxSpec({ cwd: "/", projectRoot: "/", tier: "container", writablePaths: ["/"] })
+      ),
+    /Unsafe container/
+  );
+
+  // 5. classifySandboxDenial 拒绝盲提权至 network=full / private IP / host
+  const netNoHost = classifySandboxDenial({
+    exitCode: 1,
+    stderr: "connect ENETUNREACH",
+    spec: createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none" }),
+    command: "custom-bin"
+  });
+  assert.equal(netNoHost?.escalatable, false);
+  assert.equal(netNoHost?.suggestedSpec, null);
+
+  const netPrivateIp = classifySandboxDenial({
+    exitCode: 1,
+    stderr: "connect ENETUNREACH",
+    spec: createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none" }),
+    command: "curl http://169.254.169.254/latest"
+  });
+  assert.equal(netPrivateIp?.escalatable, false);
+  assert.equal(netPrivateIp?.suggestedSpec, null);
+
+  const containerFsDenial = classifySandboxDenial({
+    exitCode: 1,
+    stderr: "open '/etc/shadow': Permission denied",
+    spec: createSandboxSpec({ cwd: root, projectRoot: root, tier: "container", network: "none" })
+  });
+  assert.equal(containerFsDenial?.escalatable, false);
+  assert.equal(containerFsDenial?.suggestedSpec, null);
+
+  // 6. worktree 拒绝 `-` 开头分支名注入并支持 .worktreeinclude 通配符
+  await assert.rejects(
+    () => createWorktree(root, "bad-wt", { branch: "-c core.fsmonitor=evil", execImpl: () => { throw new Error("must not invoke git"); } }),
+    /Invalid or unsafe git branch name/
+  );
+
+  const wtTarget = path.join(root, ".pi", "runtime", "worktrees", "glob-wt");
+  fs.mkdirSync(wtTarget, { recursive: true });
+  fs.writeFileSync(path.join(root, ".worktreeinclude"), "*.key\n.env\n!certs/skip.key\n", "utf8");
+  fs.writeFileSync(path.join(root, "certs", "skip.key"), "SKIP\n", "utf8");
+  const copied = syncWorktreeIncludes(root, wtTarget);
+  assert.ok(copied.includes("certs/priv.key"));
+  assert.ok(copied.includes(".env"));
+  assert.equal(copied.includes("certs/skip.key"), false);
+});
+
+test("sandbox extension consumes EQUAXIS_DESKTOP_EXECUTION_ENV=ssh/cloud and fails closed on invalid sshHost", async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sbx-exec-env-"));
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevExecEnv = process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
+  const prevSshHost = process.env.EQUAXIS_DESKTOP_SSH_HOST;
+  const prevCwd = process.cwd();
+
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({
+      sandbox: {
+        enabled: true,
+        defaultTier: "host",
+        fallbackAllowed: true,
+        network: { policy: "none", allowedHosts: [] },
+        ssh: { host: "fallback-cfg-host", connectTimeoutSec: 1 },
+        container: { image: "nonexistent-equaxis-check:0" }
+      }
+    }),
+    "utf8"
+  );
+  process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  process.chdir(ws);
+
+  let sbxExt;
+  let activeCtx = { cwd: ws, hasUI: false };
+  t.after(async () => {
+    for (const h of sbxExt?.handlers?.get("session_shutdown") ?? []) {
+      await h({}, activeCtx);
+    }
+    process.chdir(prevCwd);
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    if (prevExecEnv === undefined) delete process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
+    else process.env.EQUAXIS_DESKTOP_EXECUTION_ENV = prevExecEnv;
+    if (prevSshHost === undefined) delete process.env.EQUAXIS_DESKTOP_SSH_HOST;
+    else process.env.EQUAXIS_DESKTOP_SSH_HOST = prevSshHost;
+    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "sandbox.ts")],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  sbxExt = loaded.extensions.find((e) => path.basename(e.path) === "sandbox.ts");
+  assert.ok(sbxExt);
+
+  const bashTool = sbxExt.tools.get("bash");
+  const sandboxCmd = sbxExt.commands.get("sandbox");
+  const ctx = {
+    cwd: ws,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "sbx-exec-env-sess", getBranch: () => [], getSessionFile: () => undefined },
+    ui: { notify: () => {}, setStatus: () => {} }
+  };
+  activeCtx = ctx;
+  for (const h of sbxExt.handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+
+  // 1) EQUAXIS_DESKTOP_EXECUTION_ENV=ssh 缺少或非法 sshHost 时 fail-closed（绝不回退宿主机）
+  process.env.EQUAXIS_DESKTOP_EXECUTION_ENV = "ssh";
+  process.env.EQUAXIS_DESKTOP_SSH_HOST = "";
+  await assert.rejects(
+    () => bashTool.definition.execute("tc-ssh-empty", { command: "echo hi" }, undefined, undefined, ctx),
+    /Invalid or missing EQUAXIS_DESKTOP_SSH_HOST/
+  );
+
+  process.env.EQUAXIS_DESKTOP_SSH_HOST = "-oProxyCommand=calc";
+  await assert.rejects(
+    () => bashTool.definition.execute("tc-ssh-opt-inj", { command: "echo hi" }, undefined, undefined, ctx),
+    /Invalid or missing EQUAXIS_DESKTOP_SSH_HOST/
+  );
+
+  // 2) EQUAXIS_DESKTOP_EXECUTION_ENV=cloud 强制 tier=container 且 fallbackAllowed=false（不会静默回退 host）
+  process.env.EQUAXIS_DESKTOP_EXECUTION_ENV = "cloud";
+  delete process.env.EQUAXIS_DESKTOP_SSH_HOST;
+  await assert.rejects(
+    () => bashTool.definition.execute("tc-cloud-no-fallback", { command: "echo cloud-check" }, undefined, undefined, ctx),
+    (err) => !String(err).includes("cloud-check")
+  );
+
+  // 3) 手动 /sandbox tier host 覆盖优先，且 sandbox_exec trace 含 networkEnforcedByKernel / networkIsolationMode
+  await sandboxCmd.handler("tier host", ctx);
+  await bashTool.definition.execute("tc-host-trace", { command: "echo trace-ok" }, undefined, undefined, ctx);
+  const events = getExtensionTelemetrySink("sandbox", ws)?.query() ?? [];
+  const traceEvt = events.find((e) => e.event === "sandbox_exec" && String(e.data?.commandPreview ?? "").includes("trace-ok"));
+  assert.ok(traceEvt);
+  assert.equal(traceEvt.data.networkEnforcedByKernel, false);
+  assert.equal(traceEvt.data.networkIsolationMode, "unrestricted");
+});
+
+test("cross-platform networkEnforcedByKernel/networkIsolationMode matrix and container allowHostGateway tightening", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-net-matrix-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const makeMockSpawn = () => () => {
+    const child = new EventEmitter();
+    child.pid = 9123;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    queueMicrotask(() => {
+      child.stdout.end("ok\n");
+      child.stderr.end("");
+      child.emit("close", 0, null);
+    });
+    return child;
+  };
+
+  // Linux bwrap: none -> kernel-none (true), allowlist -> proxy-env (false), fallback host -> unrestricted (false)
+  const linuxProbe = {
+    platform: "linux",
+    currentlySandboxed: false,
+    tiers: [],
+    byTier: {
+      host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+      "os-sandbox": { tier: "os-sandbox", engine: "bwrap", binary: "/usr/bin/bwrap", available: true, kernelIsolated: true }
+    }
+  };
+  const bwrapNone = await executeInSandbox(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none" }),
+    { platform: "linux", probe: linuxProbe, spawnImpl: makeMockSpawn(), command: "echo", args: ["1"] }
+  );
+  assert.equal(bwrapNone.networkEnforcedByKernel, true);
+  assert.equal(bwrapNone.networkIsolationMode, "kernel-none");
+
+  const bwrapAllow = await executeInSandbox(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "allowlist", allowedHosts: ["example.com"] }),
+    { platform: "linux", probe: linuxProbe, spawnImpl: makeMockSpawn(), command: "echo", args: ["1"] }
+  );
+  assert.equal(bwrapAllow.networkEnforcedByKernel, false);
+  assert.equal(bwrapAllow.networkIsolationMode, "proxy-env");
+
+  const bwrapFallback = await executeInSandbox(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none", fallbackAllowed: true }),
+    {
+      platform: "linux",
+      probe: {
+        platform: "linux",
+        currentlySandboxed: false,
+        tiers: [],
+        byTier: {
+          host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+          "os-sandbox": { tier: "os-sandbox", engine: "bwrap", available: false, kernelIsolated: false, detail: "no bwrap" }
+        }
+      },
+      spawnImpl: makeMockSpawn(),
+      command: "echo",
+      args: ["1"]
+    }
+  );
+  assert.equal(bwrapFallback.effectiveTier, "host");
+  assert.equal(bwrapFallback.networkEnforcedByKernel, false);
+  assert.equal(bwrapFallback.networkIsolationMode, "unrestricted");
+
+  // Windows os-sandbox with network=none -> kernel does NOT drop network -> false / unrestricted
+  const winProbe = {
+    platform: "win32",
+    currentlySandboxed: false,
+    tiers: [],
+    byTier: {
+      host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+      "os-sandbox": { tier: "os-sandbox", engine: "windows-restricted-token", binary: "equaxis-native.exe", available: true, kernelIsolated: true }
+    }
+  };
+  const winNone = await executeInSandbox(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none" }),
+    { platform: "win32", probe: winProbe, spawnImpl: makeMockSpawn(), command: "echo", args: ["1"] }
+  );
+  assert.equal(winNone.networkEnforcedByKernel, false);
+  assert.equal(winNone.networkIsolationMode, "unrestricted");
+
+  // Container: none -> kernel-none (true), allowlist -> proxy-env (false)
+  const containerProbe = {
+    platform: "linux",
+    currentlySandboxed: false,
+    tiers: [],
+    byTier: {
+      host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+      container: { tier: "container", engine: "docker", binary: "/usr/bin/docker", available: true, kernelIsolated: true }
+    }
+  };
+  const ctrNone = await executeInSandbox(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "container", network: "none" }),
+    { platform: "linux", probe: containerProbe, spawnImpl: makeMockSpawn(), command: "echo", args: ["1"] }
+  );
+  assert.equal(ctrNone.networkEnforcedByKernel, true);
+  assert.equal(ctrNone.networkIsolationMode, "kernel-none");
+
+  const ctrAllow = await executeInSandbox(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "container", network: "allowlist", allowedHosts: ["example.com"] }),
+    { platform: "linux", probe: containerProbe, spawnImpl: makeMockSpawn(), command: "echo", args: ["1"] }
+  );
+  assert.equal(ctrAllow.networkEnforcedByKernel, false);
+  assert.equal(ctrAllow.networkIsolationMode, "proxy-env");
+
+  // macOS seatbelt none vs allowlist metadata check
+  const macSpecNone = createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "none" });
+  assert.deepEqual(resolveNetworkIsolationMetadata({ spec: macSpecNone, backend: "seatbelt" }), {
+    networkEnforcedByKernel: true,
+    networkIsolationMode: "kernel-none"
+  });
+  const macAllowInv = buildMacosSeatbeltInvocation(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "allowlist" }),
+    "echo",
+    ["1"],
+    { proxyPort: 45123 }
+  );
+  assert.equal(macAllowInv.networkEnforcedByKernel, false);
+  assert.equal(macAllowInv.networkIsolationMode, "proxy-env");
+
+  // Container allowHostGateway tighten in protocol/sandbox-spec, os-backends.mjs & container-session.mjs
+  const specGatewayDisabled = createSandboxSpec({
+    cwd: root,
+    projectRoot: root,
+    tier: "container",
+    network: "allowlist",
+    container: { reuseSession: true, allowHostGateway: false }
+  });
+  assert.equal(specGatewayDisabled.container?.allowHostGateway, false);
+  const noGatewayInv = buildContainerInvocation(specGatewayDisabled, "node", ["-v"], { proxyPort: 45678 });
+  assert.equal(noGatewayInv.args.includes("--add-host=host.docker.internal:host-gateway"), false);
+
+  const noPortInv = buildContainerInvocation(
+    createSandboxSpec({ cwd: root, projectRoot: root, tier: "container", network: "allowlist" }),
+    "node",
+    ["-v"],
+    { proxyPort: null }
+  );
+  assert.equal(noPortInv.args.includes("--add-host=host.docker.internal:host-gateway"), false);
+
+  const daemonCalls = [];
+  const ctrSessNoGw = createContainerSession({
+    spec: specGatewayDisabled,
+    proxyPort: 45678,
+    execFileImpl: (_bin, args, _opts, cb) => {
+      daemonCalls.push(args);
+      cb(null, "cid-123\n", "");
+    },
+    spawnImpl: makeMockSpawn()
+  });
+  const sessRes = await ctrSessNoGw.exec("echo", ["hi"]);
+  assert.equal(daemonCalls[0].includes("--add-host=host.docker.internal:host-gateway"), false);
+  assert.equal(sessRes.networkEnforcedByKernel, false);
+  assert.equal(sessRes.networkIsolationMode, "proxy-env");
+  await ctrSessNoGw.dispose();
+});

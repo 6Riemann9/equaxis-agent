@@ -17,6 +17,7 @@ import {
   shouldRunGoal,
   spendGoalTokens
 } from "../src/goal-state.mjs";
+import { initialHarnessState, registerHarnessCommands } from "../src/harness/session-state.mjs";
 
 function workspace(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-state-test-"));
@@ -214,4 +215,100 @@ test("saveGoalState round-trips through goalStatePath", (t) => {
   const state = { schemaVersion: 1, activeGoalId: "g1", goals: { g1: { id: "g1", objective: "x" } } };
   saveGoalState(file, state);
   assert.equal(loadGoalState(file).goals.g1.objective, "x");
+});
+
+test("registerHarnessCommands /goal syncs /goal <text>, /goal status, /goal clear with GoalState and degrades gracefully", async (t) => {
+  const root = workspace(t);
+  const commands = new Map();
+  const notifications = [];
+  const traces = [];
+  let goalRootDir = ".pi/runtime/goals";
+  let saveCount = 0;
+  const state = initialHarnessState("enforce");
+  const mockPi = {
+    registerCommand(name, def) {
+      commands.set(name, def);
+    }
+  };
+  const mockCtx = {
+    cwd: root,
+    ui: {
+      notify(message, level = "info") {
+        notifications.push({ message, level });
+      }
+    }
+  };
+
+  registerHarnessCommands(mockPi, {
+    getState: () => state,
+    getConfig: () => ({
+      traceDir: ".pi/runtime",
+      goalState: { rootDir: goalRootDir, defaultQuota: { tokenBudget: 5000, windowHours: 12 } }
+    }),
+    getTraceFile: () => "",
+    getTelemetry: () => null,
+    getWorkspace: () => root,
+    saveState: () => { saveCount += 1; },
+    trace: (_ctx, ev, data) => { traces.push({ ev, data }); },
+    updateStatus: () => {}
+  });
+
+  const goalCmd = commands.get("goal");
+  assert.ok(goalCmd);
+
+  // 1) /goal <text> 同时激活 GoalState 并同步内存 mission
+  await goalCmd.handler("Ship Equaxis v0.6.0", mockCtx);
+  assert.equal(state.mission.objective, "Ship Equaxis v0.6.0");
+  assert.equal(state.mission.status, "active");
+  assert.equal(saveCount, 1);
+
+  const stateFile = goalStatePath(root, ".pi/runtime/goals");
+  const packetAfterSet = loadGoalState(stateFile);
+  assert.ok(packetAfterSet?.activeGoalId);
+  const activeId = packetAfterSet.activeGoalId;
+  const activeOnDisk = packetAfterSet.goals[activeId];
+  assert.equal(activeOnDisk.objective, "Ship Equaxis v0.6.0");
+  assert.ok(activeOnDisk.updatedAt);
+  assert.equal(activeOnDisk.quota.tokenBudget, 5000);
+
+  // 2) 通过 store 修改 gate / spend / nextAction 后，/goal status 与 /goal 展示统一视图
+  const store = createGoalStore({ projectRoot: root });
+  store.updateGoal(activeId, { nextAction: "Run release check" });
+  store.setGate(activeId, "qa", { status: "open", question: "Pass full suite?" });
+  store.spendTokens(activeId, 1200);
+
+  notifications.length = 0;
+  await goalCmd.handler("status", mockCtx);
+  assert.match(notifications.at(-1).message, /Ship Equaxis v0\.6\.0/);
+  assert.match(notifications.at(-1).message, /openGates=1/);
+  assert.match(notifications.at(-1).message, /quotaRemaining=3800/);
+  assert.match(notifications.at(-1).message, /nextAction=Run release check/);
+
+  await goalCmd.handler("", mockCtx);
+  assert.match(notifications.at(-1).message, /openGates=1/);
+
+  // 3) 包含密钥的输入被拦截，不改写内存或磁盘目标
+  await goalCmd.handler("sk-live-secret1234567890abcdef1234567890", mockCtx);
+  assert.equal(notifications.at(-1).level, "warning");
+  assert.equal(state.mission.objective, "Ship Equaxis v0.6.0");
+
+  // 4) /goal clear 清空内存目标并在 goal-state.json 清除 activeGoalId 但保留历史记录
+  await goalCmd.handler("clear", mockCtx);
+  assert.equal(state.mission.objective, "");
+  assert.equal(state.mission.status, "idle");
+  const packetAfterClear = loadGoalState(stateFile);
+  assert.equal(packetAfterClear.activeGoalId, null);
+  assert.ok(packetAfterClear.goals[activeId].history.some((entry) => entry.kind === "completed"));
+  assert.ok(packetAfterClear.goals[activeId].completedAt);
+
+  // 5) 磁盘持久化路径非法/写入失败时，优雅降级为内存态且不抛异常
+  goalRootDir = "../outside-goals";
+  await goalCmd.handler("Memory fallback goal", mockCtx);
+  assert.equal(state.mission.objective, "Memory fallback goal");
+  assert.equal(notifications.at(-1).level, "warning");
+  assert.match(notifications.at(-1).message, /memory-only/);
+
+  await goalCmd.handler("status", mockCtx);
+  assert.match(notifications.at(-1).message, /Memory fallback goal/);
+  assert.equal(traces.some((entry) => entry.ev === "goal_set" && entry.data.persisted === false), true);
 });

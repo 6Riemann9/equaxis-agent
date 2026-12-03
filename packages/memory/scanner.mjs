@@ -1,0 +1,350 @@
+import fs from "node:fs";
+import path from "node:path";
+import { MEMORY_LIMITS, isValidMemoryType } from "#protocol/memory-port";
+
+const ONE_DAY_MS = 86_400_000;
+
+function stripQuotes(value) {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseListValue(rawValue) {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return [];
+  const inner = trimmed.startsWith("[") && trimmed.endsWith("]")
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  return inner
+    .split(",")
+    .map((item) => stripQuotes(item))
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function firstHeadingOrStem(body, relPath) {
+  const headingMatch = String(body ?? "").match(/^\s{0,3}#+\s+(.+)$/m);
+  if (headingMatch?.[1]) return headingMatch[1].trim().slice(0, 120);
+  const stem = path.posix.basename(String(relPath || "note.md"), path.posix.extname(String(relPath || "note.md")));
+  return stem || "note";
+}
+
+function firstSummaryLine(body) {
+  for (const line of String(body ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("```") || trimmed === "---") continue;
+    return trimmed.slice(0, 160);
+  }
+  return "";
+}
+
+/**
+ * 解析记忆笔记前 FRONTMATTER_MAX_LINES（30）行内的 YAML frontmatter。
+ */
+export function parseFrontmatter(raw, relPath = "") {
+  const text = String(raw ?? "");
+  const lines = text.split(/\r?\n/);
+  let meta = {};
+  let body = text;
+  let hasFrontmatter = false;
+
+  if (lines[0]?.trim() === "---") {
+    const searchLimit = Math.min(lines.length - 1, MEMORY_LIMITS.FRONTMATTER_MAX_LINES - 1);
+    let closeLine = -1;
+    for (let i = 1; i <= searchLimit; i += 1) {
+      if (lines[i].trim() === "---") {
+        closeLine = i;
+        break;
+      }
+    }
+    if (closeLine > 0) {
+      hasFrontmatter = true;
+      let currentArrayKey = null;
+      for (const line of lines.slice(1, closeLine)) {
+        const listItemMatch = line.match(/^\s*-\s+(.+)$/);
+        if (listItemMatch && currentArrayKey) {
+          const prev = Array.isArray(meta[currentArrayKey]) ? meta[currentArrayKey] : [];
+          prev.push(stripQuotes(listItemMatch[1]));
+          meta[currentArrayKey] = prev;
+          continue;
+        }
+        const kvMatch = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+        if (!kvMatch) {
+          currentArrayKey = null;
+          continue;
+        }
+        const key = kvMatch[1].trim();
+        const val = kvMatch[2].trim();
+        if (!val && (key === "tags" || key === "links")) {
+          meta[key] = [];
+          currentArrayKey = key;
+        } else if (key === "tags" || key === "links") {
+          meta[key] = parseListValue(val);
+          currentArrayKey = null;
+        } else {
+          meta[key] = stripQuotes(val);
+          currentArrayKey = null;
+        }
+      }
+      body = lines.slice(closeLine + 1).join("\n").replace(/^\r?\n/, "");
+    }
+  }
+
+  const rawType = typeof meta.type === "string" ? meta.type.trim().toLowerCase() : "";
+  const validType = isValidMemoryType(rawType);
+  const type = validType ? rawType : "project";
+  const name = typeof meta.name === "string" && meta.name.trim()
+    ? meta.name.trim()
+    : firstHeadingOrStem(body, relPath);
+  const description = typeof meta.description === "string" && meta.description.trim()
+    ? meta.description.trim()
+    : firstSummaryLine(body);
+  const updatedAt = typeof meta.updatedAt === "string" && meta.updatedAt.trim()
+    ? meta.updatedAt.trim()
+    : "";
+  const tags = Array.isArray(meta.tags) ? meta.tags : [];
+  const links = Array.isArray(meta.links) ? meta.links : [];
+
+  return {
+    hasFrontmatter,
+    name,
+    description,
+    type,
+    validType,
+    rawType,
+    updatedAt,
+    tags,
+    links,
+    body
+  };
+}
+
+/**
+ * 计算 Anthropic `memoryAge` 相对鲜度描述与陈旧警告。
+ */
+export function describeMemoryAge(mtimeMs, now = Date.now()) {
+  const ts = Number.isFinite(mtimeMs) ? mtimeMs : now;
+  const elapsedMs = Math.max(0, Number(now) - ts);
+  const days = Math.floor(elapsedMs / ONE_DAY_MS);
+  if (days === 0) {
+    return { days: 0, label: "today", stale: false, warning: "" };
+  }
+  if (days === 1) {
+    return { days: 1, label: "yesterday", stale: false, warning: "" };
+  }
+  return {
+    days,
+    label: `${days} days ago`,
+    stale: true,
+    warning: `Memory is ${days} days old — treat as a hint and verify against live code/git state before relying on it.`
+  };
+}
+
+/**
+ * 纯只读加载 `MEMORY.md` 索引并执行 200 行 / 25 KB 双重硬截断。
+ */
+export function readMemoryIndex(
+  memoryRoot,
+  { maxLines = MEMORY_LIMITS.MAX_INDEX_LINES, maxBytes = MEMORY_LIMITS.MAX_INDEX_BYTES } = {}
+) {
+  const indexPath = path.join(path.resolve(String(memoryRoot || "")), "MEMORY.md");
+  if (!fs.existsSync(indexPath)) {
+    return {
+      exists: false,
+      path: indexPath,
+      content: "",
+      rawLines: 0,
+      rawBytes: 0,
+      truncated: false,
+      truncatedBy: null,
+      warning: ""
+    };
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(indexPath);
+  } catch {
+    return {
+      exists: false,
+      path: indexPath,
+      content: "",
+      rawLines: 0,
+      rawBytes: 0,
+      truncated: false,
+      truncatedBy: null,
+      warning: ""
+    };
+  }
+  if (!stat.isFile()) {
+    return {
+      exists: false,
+      path: indexPath,
+      content: "",
+      rawLines: 0,
+      rawBytes: 0,
+      truncated: false,
+      truncatedBy: null,
+      warning: ""
+    };
+  }
+
+  const raw = fs.readFileSync(indexPath, "utf8");
+  const lines = raw.split(/\r?\n/);
+  const rawLines = lines.length;
+  const rawBytes = Buffer.byteLength(raw, "utf8");
+
+  const lineLimited = rawLines > maxLines;
+  const byteLimited = rawBytes > maxBytes;
+  if (!lineLimited && !byteLimited) {
+    return {
+      exists: true,
+      path: indexPath,
+      content: raw,
+      rawLines,
+      rawBytes,
+      truncated: false,
+      truncatedBy: null,
+      warning: ""
+    };
+  }
+
+  const kept = [];
+  let usedBytes = 0;
+  let stoppedByBytes = false;
+  const lineCap = Math.min(rawLines, maxLines);
+
+  for (let i = 0; i < lineCap; i += 1) {
+    const candidateLine = lines[i];
+    const lineBytes = Buffer.byteLength(candidateLine, "utf8") + (kept.length > 0 ? 1 : 0);
+    if (usedBytes + lineBytes > maxBytes) {
+      stoppedByBytes = true;
+      if (kept.length === 0) {
+        // 单行即超过字节上限时按 UTF-8 切片保留安全前缀
+        const budget = Math.max(0, maxBytes);
+        kept.push(Buffer.from(candidateLine, "utf8").subarray(0, budget).toString("utf8"));
+      }
+      break;
+    }
+    kept.push(candidateLine);
+    usedBytes += lineBytes;
+  }
+
+  const truncatedBy = lineLimited && (byteLimited || stoppedByBytes)
+    ? "both"
+    : lineLimited
+      ? "lines"
+      : "bytes";
+
+  const warning = `WARNING: MEMORY.md exceeded limit (${rawLines} lines / ${rawBytes} bytes; cap ${maxLines} lines / ${maxBytes} bytes) and was truncated. Run /memory-dream or prune MEMORY.md into focused notes.`;
+  return {
+    exists: true,
+    path: indexPath,
+    content: kept.join("\n"),
+    rawLines,
+    rawBytes,
+    truncated: true,
+    truncatedBy,
+    warning
+  };
+}
+
+function areaOfRelPath(relPath) {
+  const first = relPath.split("/")[0];
+  if (first === "wiki") return "wiki";
+  if (first === "notes") return "notes";
+  return first && relPath.includes("/") ? first : "notes";
+}
+
+function collectMarkdownFiles(rootDir, { includeWiki = true } = {}) {
+  const results = [];
+  if (!fs.existsSync(rootDir)) return results;
+
+  const walk = (absDir, relPrefix) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (entry.name === "transcripts") continue;
+        if (!includeWiki && rel === "wiki") continue;
+        walk(path.join(absDir, entry.name), rel);
+      } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+        if (rel === "MEMORY.md") continue;
+        results.push({ absPath: path.join(absDir, entry.name), relPath: rel });
+      }
+    }
+  };
+
+  walk(rootDir, "");
+  return results;
+}
+
+/**
+ * 纯只读扫描记忆根目录下的全部 Markdown 笔记与 Wiki 页，按 mtime 降序排列；
+ * 当传入有限正整数 maxFiles 时按需截断，传 Infinity / null 则返回全量快照。
+ */
+export function scanMemoryFiles(
+  memoryRoot,
+  { maxFiles = MEMORY_LIMITS.MAX_MEMORY_FILES, includeWiki = true, now = Date.now() } = {}
+) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  if (!resolvedRoot || !fs.existsSync(resolvedRoot)) return [];
+
+  const collected = collectMarkdownFiles(resolvedRoot, { includeWiki });
+  const items = [];
+
+  for (const { absPath, relPath } of collected) {
+    let stat;
+    let raw;
+    try {
+      stat = fs.statSync(absPath);
+      if (!stat.isFile()) continue;
+      raw = fs.readFileSync(absPath, "utf8");
+    } catch {
+      continue;
+    }
+
+    const parsed = parseFrontmatter(raw, relPath);
+    const updatedAt = parsed.updatedAt || new Date(stat.mtimeMs).toISOString();
+    const age = describeMemoryAge(stat.mtimeMs, now);
+    items.push({
+      relPath,
+      absPath,
+      area: areaOfRelPath(relPath),
+      name: parsed.name,
+      description: parsed.description,
+      type: parsed.type,
+      validType: parsed.validType,
+      tags: parsed.tags,
+      links: parsed.links,
+      updatedAt,
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+      age,
+      body: parsed.body,
+      raw
+    });
+  }
+
+  items.sort((left, right) => right.mtimeMs - left.mtimeMs || left.relPath.localeCompare(right.relPath));
+  if (maxFiles === null || maxFiles === Infinity) {
+    return items;
+  }
+  const numericCap = Number(maxFiles);
+  if (Number.isFinite(numericCap) && numericCap > 0) {
+    return items.slice(0, numericCap);
+  }
+  return items;
+}

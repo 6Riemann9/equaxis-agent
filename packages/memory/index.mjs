@@ -1,0 +1,545 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  DREAM_DEFAULTS,
+  MEMORY_LIMITS,
+  MEMORY_PORT_VERSION,
+  MEMORY_TYPES,
+  assertMemoryPort,
+  createEmptyMemoryStats,
+  isValidMemoryType
+} from "#protocol/memory-port";
+import { buildMemoryIndexContent, checkDreamGates, runDreamCycle } from "./dreamer.mjs";
+import { assertMemoryPathInside, projectSlugForRoot, resolveGitCommonRoot, resolveMemoryRoot } from "./paths.mjs";
+import { findRelevantMemories, searchMemories } from "./retriever.mjs";
+import { describeMemoryAge, readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
+import { containsSecretText, redactSecretText } from "./secrets.mjs";
+import {
+  atomicWriteFile,
+  checkMemoryFileByteLimit,
+  countMemoryFiles,
+  ensureMemoryLayout,
+  executeMemoryCommand,
+  isCountedMemoryPath,
+  isProtectedMemoryTarget
+} from "./store.mjs";
+import { appendTranscriptTurn, listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
+import { buildWikiGraph, queryWikiEntity } from "./wiki-graph.mjs";
+
+export {
+  appendTranscriptTurn,
+  assertMemoryPathInside,
+  buildMemoryIndexContent,
+  buildWikiGraph,
+  checkDreamGates,
+  containsSecretText,
+  describeMemoryAge,
+  executeMemoryCommand,
+  findRelevantMemories,
+  listTranscriptSessions,
+  projectSlugForRoot,
+  queryWikiEntity,
+  readMemoryIndex,
+  readRecentTranscripts,
+  redactSecretText,
+  resolveGitCommonRoot,
+  resolveMemoryRoot,
+  runDreamCycle,
+  scanMemoryFiles,
+  searchMemories
+};
+
+function mapHallToMemoryType(rawType, rawHall) {
+  const candidate = String(rawType ?? "").trim().toLowerCase();
+  if (isValidMemoryType(candidate)) return candidate;
+  switch (String(rawHall ?? "").trim().toLowerCase()) {
+    case "hall_preferences":
+      return "user";
+    case "hall_advice":
+      return "feedback";
+    case "hall_events":
+      return "reference";
+    case "hall_facts":
+    case "hall_discoveries":
+    case "hall_general":
+    default:
+      return "project";
+  }
+}
+
+function slugifyNoteName(raw) {
+  const slug = String(raw ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (slug) return slug;
+  return `note-${crypto.randomBytes(4).toString("hex")}`;
+}
+
+function formatRelevantNote(item) {
+  const ageLabel = item.age?.label ?? "today";
+  const staleLine = item.age?.stale && item.age?.warning ? `\nNote: ${item.age.warning}` : "";
+  return `### ${item.name} (${item.path} · type=${item.type} · updated ${ageLabel})${staleLine}\n${item.content}`;
+}
+
+/**
+ * 极简 MemoryPort 空实现（零磁盘副作用）。
+ */
+export function createNullMemoryPort({ rootDir = "" } = {}) {
+  const port = {
+    version: MEMORY_PORT_VERSION,
+    backend: "unconfigured",
+    rootDir: String(rootDir ?? ""),
+    ready: false,
+    status() {
+      return {
+        ...createEmptyMemoryStats("unconfigured"),
+        rootDir: port.rootDir,
+        note: "Memory subsystem unconfigured"
+      };
+    },
+    inspectHealth() {
+      return {
+        ok: true,
+        initialized: false,
+        rootDir: port.rootDir,
+        backend: "unconfigured",
+        totalMemories: 0,
+        notesCount: 0,
+        wikiCount: 0,
+        totalEntities: 0,
+        totalFacts: 0,
+        brokenLinks: 0,
+        indexExists: false,
+        indexLines: 0,
+        indexBytes: 0,
+        indexTruncated: false,
+        indexWarning: "",
+        locked: false,
+        staleLock: false,
+        newSessionsSinceDream: 0,
+        lastDreamAt: null,
+        warnings: [],
+        detail: "backend=unconfigured"
+      };
+    },
+    async recall() {
+      return [];
+    },
+    async remember() {
+      return {
+        ok: false,
+        stored: false,
+        reason: "memory_not_configured"
+      };
+    },
+    async search() {
+      return [];
+    },
+    async graphSnapshot() {
+      return {
+        nodes: [],
+        edges: []
+      };
+    },
+    async queryEntity() {
+      return null;
+    },
+    executeToolCommand() {
+      return {
+        ok: false,
+        code: "UNCONFIGURED",
+        error: "Memory backend is unconfigured."
+      };
+    },
+    async loadInjectedContext() {
+      return {
+        empty: true,
+        index: { exists: false, content: "", rawLines: 0, rawBytes: 0, truncated: false, truncatedBy: null, warning: "" },
+        relevant: [],
+        text: "",
+        truncated: false,
+        chars: 0
+      };
+    },
+    recordTurn() {
+      return { ok: false, skipped: true, reason: "memory_not_configured" };
+    },
+    checkDreamGates() {
+      return {
+        shouldRun: false,
+        timeOk: false,
+        sessionOk: false,
+        lockOk: true,
+        reasons: ["memory_not_configured"],
+        locked: false,
+        staleLock: false,
+        newSessions: 0,
+        lastDreamAt: null,
+        lastDreamMs: 0
+      };
+    },
+    async dream() {
+      return { ok: true, ran: false, skippedReason: "memory_not_configured" };
+    },
+    async dispose() {
+      // no-op
+    }
+  };
+  return assertMemoryPort(port);
+}
+
+/**
+ * 创建符合 Anthropic Engineering 四层架构的纯文件式 MemoryPort：
+ * Layer 1 Transcripts → Layer 2 Notes (YAML frontmatter) → Layer 3 Markdown Wiki → Layer 4 MEMORY.md 索引。
+ * 所有只读查询在目录尚未初始化时零磁盘副作用。
+ */
+export function createFileMemoryPort(options = {}) {
+  const {
+    cwd = process.cwd(),
+    rootDir = "",
+    storage = "project-global",
+    homeDir,
+    env = process.env,
+    execFileSyncImpl,
+    sideQuery = null,
+    consolidateModel = null,
+    minIntervalHours = DREAM_DEFAULTS.MIN_INTERVAL_HOURS,
+    minNewSessions = DREAM_DEFAULTS.MIN_NEW_SESSIONS,
+    staleLockMs = DREAM_DEFAULTS.STALE_LOCK_MS,
+    maxFiles = MEMORY_LIMITS.MAX_MEMORY_FILES,
+    maxFileBytes = MEMORY_LIMITS.MAX_FILE_BYTES,
+    now = () => Date.now()
+  } = options;
+
+  const memoryRoot = resolveMemoryRoot({
+    cwd,
+    rootDir,
+    storage,
+    homeDir,
+    env,
+    execFileSyncImpl
+  });
+
+  const getNowMs = () => (typeof now === "function" ? Number(now()) : Number(now) || Date.now());
+
+  const inspectHealth = () => {
+    const nowMs = getNowMs();
+    const initialized = fs.existsSync(memoryRoot);
+    const index = readMemoryIndex(memoryRoot);
+    const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
+    const graph = buildWikiGraph(memoryRoot, { limit: 500, maxFiles: Infinity, now: nowMs });
+    const gates = checkDreamGates(memoryRoot, {
+      minIntervalHours,
+      minNewSessions,
+      staleLockMs,
+      now: nowMs
+    });
+
+    const notesCount = files.filter((f) => f.area !== "wiki").length;
+    const wikiCount = files.filter((f) => f.area === "wiki").length;
+    const warnings = [];
+    if (index.truncated) warnings.push(index.warning);
+    if (gates.staleLock) warnings.push("stale .dream.lock detected");
+    if (graph.brokenLinks.length > 0) warnings.push(`${graph.brokenLinks.length} broken wiki link(s)`);
+
+    return {
+      ok: true,
+      initialized,
+      rootDir: memoryRoot,
+      backend: "file",
+      totalMemories: files.length,
+      notesCount,
+      wikiCount,
+      totalEntities: graph.nodes.length,
+      totalFacts: graph.edges.length,
+      brokenLinks: graph.brokenLinks.length,
+      indexExists: index.exists,
+      indexLines: index.rawLines,
+      indexBytes: index.rawBytes,
+      indexTruncated: index.truncated,
+      indexWarning: index.warning,
+      locked: gates.locked,
+      staleLock: gates.staleLock,
+      newSessionsSinceDream: gates.newSessions,
+      lastDreamAt: gates.lastDreamAt,
+      warnings,
+      detail: initialized
+        ? `backend=file · notes=${notesCount} · wiki=${wikiCount} · index=${index.rawLines}L/${index.rawBytes}B`
+        : `backend=file · not initialized yet (${memoryRoot})`
+    };
+  };
+
+  const port = {
+    version: MEMORY_PORT_VERSION,
+    backend: "file",
+    rootDir: memoryRoot,
+    ready: true,
+
+    status() {
+      const nowMs = getNowMs();
+      const initialized = fs.existsSync(memoryRoot);
+      const index = readMemoryIndex(memoryRoot);
+      const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
+      const graph = buildWikiGraph(memoryRoot, { limit: 500, maxFiles: Infinity, now: nowMs });
+      const { sessions } = listTranscriptSessions(memoryRoot);
+      const gates = checkDreamGates(memoryRoot, {
+        minIntervalHours,
+        minNewSessions,
+        staleLockMs,
+        now: nowMs
+      });
+
+      const types = new Set(files.map((f) => f.type));
+      return {
+        ...createEmptyMemoryStats("file"),
+        ok: true,
+        ready: true,
+        rootDir: memoryRoot,
+        initialized,
+        totalMemories: files.length,
+        notesCount: files.filter((f) => f.area !== "wiki").length,
+        wikiCount: files.filter((f) => f.area === "wiki").length,
+        totalEntities: graph.nodes.length,
+        totalFacts: graph.edges.length,
+        brokenLinks: graph.brokenLinks.length,
+        wings: types.size,
+        indexLines: index.rawLines,
+        indexBytes: index.rawBytes,
+        indexTruncated: index.truncated,
+        sessionsCount: sessions.length,
+        newSessionsSinceDream: gates.newSessions,
+        lastDreamAt: gates.lastDreamAt
+      };
+    },
+
+    async recall(query, opts = {}) {
+      return await findRelevantMemories(memoryRoot, query, {
+        maxFiles: opts.limit ?? MEMORY_LIMITS.MAX_RELEVANT_FILES,
+        sideQuery: opts.sideQuery ?? sideQuery,
+        alreadyLoaded: opts.alreadyLoaded,
+        now: opts.now ?? getNowMs()
+      });
+    },
+
+    async search(query, opts = {}) {
+      return searchMemories(memoryRoot, query, {
+        limit: opts.limit ?? 10,
+        types: opts.types ?? (opts.wing ? [opts.wing] : null),
+        now: opts.now ?? getNowMs()
+      });
+    },
+
+    async remember(entry = {}) {
+      const content = String(entry.content ?? entry.file_text ?? "").trim();
+      if (!content) {
+        return { ok: false, stored: false, reason: "empty_content" };
+      }
+      if (containsSecretText(content)) {
+        return { ok: false, stored: false, reason: "secret_detected" };
+      }
+
+      const type = mapHallToMemoryType(entry.type, entry.hall);
+      const title = String(entry.name ?? entry.title ?? content.split(/\r?\n/)[0].slice(0, 64)).trim();
+      const description = String(entry.description ?? content.replace(/\s+/g, " ").slice(0, 140)).trim();
+      const targetRel = entry.path
+        ? String(entry.path)
+        : `notes/${slugifyNoteName(title)}.md`;
+      const nowIso = new Date(getNowMs()).toISOString().slice(0, 10);
+
+      const prechecked = assertMemoryPathInside(memoryRoot, targetRel);
+      if (isProtectedMemoryTarget(prechecked.relPath)) {
+        return { ok: false, stored: false, reason: "forbidden_path" };
+      }
+
+      const tagsLine = Array.isArray(entry.tags) && entry.tags.length
+        ? `\ntags: [${entry.tags.map((t) => JSON.stringify(String(t))).join(", ")}]`
+        : "";
+      const fileText = [
+        "---",
+        `name: ${JSON.stringify(title)}`,
+        `description: ${JSON.stringify(description)}`,
+        `type: ${type}`,
+        `updatedAt: ${nowIso}${tagsLine}`,
+        "---",
+        "",
+        content,
+        ""
+      ].join("\n");
+
+      const byteLimit = Number(entry.maxFileBytes ?? maxFileBytes);
+      const byteCheck = checkMemoryFileByteLimit(fileText, byteLimit);
+      if (!byteCheck.ok) {
+        return { ok: false, stored: false, reason: "file_too_large" };
+      }
+
+      const fileLimit = Number(entry.maxFiles ?? maxFiles);
+      const alreadyExists = fs.existsSync(prechecked.realPath);
+      if (!alreadyExists && isCountedMemoryPath(prechecked.relPath)) {
+        if (countMemoryFiles(memoryRoot) >= fileLimit) {
+          return { ok: false, stored: false, reason: "limit_exceeded" };
+        }
+      }
+
+      ensureMemoryLayout(memoryRoot);
+      const checked = assertMemoryPathInside(memoryRoot, prechecked.relPath);
+      atomicWriteFile(checked.realPath, fileText);
+      const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: getNowMs() });
+      const existingIdx = readMemoryIndex(memoryRoot);
+      const nextIndex = buildMemoryIndexContent({
+        existingIndexRaw: existingIdx.content,
+        files
+      });
+      atomicWriteFile(path.join(memoryRoot, "MEMORY.md"), nextIndex);
+
+      return {
+        ok: true,
+        stored: true,
+        path: `/memories/${checked.relPath}`,
+        relPath: checked.relPath,
+        type
+      };
+    },
+
+    async graphSnapshot(opts = {}) {
+      return buildWikiGraph(memoryRoot, {
+        limit: opts.limit ?? 120,
+        maxFiles: opts.maxFiles ?? Infinity,
+        now: opts.now ?? getNowMs()
+      });
+    },
+
+    async queryEntity(name) {
+      return queryWikiEntity(memoryRoot, name, { now: getNowMs() });
+    },
+
+    executeToolCommand(input) {
+      return executeMemoryCommand(memoryRoot, input, {
+        now: getNowMs,
+        maxFiles,
+        maxFileBytes
+      });
+    },
+
+    async loadInjectedContext({
+      prompt = "",
+      maxLines = MEMORY_LIMITS.MAX_INDEX_LINES,
+      maxBytes = MEMORY_LIMITS.MAX_INDEX_BYTES,
+      maxRelevant = MEMORY_LIMITS.MAX_RELEVANT_FILES,
+      maxChars = 8000,
+      alreadyLoaded = [],
+      sideQuery: turnSideQuery = sideQuery
+    } = {}) {
+      const nowMs = getNowMs();
+      const index = readMemoryIndex(memoryRoot, { maxLines, maxBytes });
+      // 单次扫描全量记忆快照并传入 findRelevantMemories，消除重复扫盘和 200 篇盲截
+      const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
+
+      if (!index.exists && files.length === 0) {
+        return {
+          empty: true,
+          index,
+          relevant: [],
+          text: "",
+          truncated: false,
+          chars: 0
+        };
+      }
+
+      const relevant = String(prompt ?? "").trim() && files.length > 0
+        ? await findRelevantMemories(memoryRoot, prompt, {
+            maxFiles: maxRelevant,
+            sideQuery: turnSideQuery,
+            alreadyLoaded,
+            files,
+            now: nowMs
+          })
+        : [];
+
+      const hasIndex = Boolean(index.exists && index.content.trim());
+      if (!hasIndex && relevant.length === 0) {
+        return {
+          empty: true,
+          index,
+          relevant: [],
+          text: "",
+          truncated: false,
+          chars: 0
+        };
+      }
+
+      const parts = [
+        "<equaxis_memory>",
+        `Persistent project memory lives at ${memoryRoot} (tool path prefix: /memories).`,
+        `Note types: ${MEMORY_TYPES.join(" | ")}. Use the \`memory\` tool (view, create, str_replace, insert, delete, rename) to maintain concise notes and cross-linked wiki pages.`,
+        "Memory is a hint, not live truth — verify past claims against current files, symbols, and git state before relying on them."
+      ];
+
+      if (index.exists && index.content.trim()) {
+        parts.push("", "## MEMORY.md", index.content.trim());
+        if (index.truncated) {
+          parts.push("", index.warning);
+        }
+      }
+
+      if (relevant.length > 0) {
+        parts.push("", "## Relevant Notes", ...relevant.map(formatRelevantNote));
+      }
+
+      parts.push("</equaxis_memory>");
+
+      let text = parts.join("\n");
+      const budget = Math.max(256, Number(maxChars) || 8000);
+      let truncatedByBudget = false;
+      if (text.length > budget) {
+        truncatedByBudget = true;
+        const closing = "\n[truncated to memory context budget]\n</equaxis_memory>";
+        text = `${text.slice(0, Math.max(0, budget - closing.length))}${closing}`;
+      }
+
+      return {
+        empty: false,
+        index,
+        relevant,
+        text,
+        truncated: index.truncated || truncatedByBudget,
+        chars: text.length
+      };
+    },
+
+    recordTurn(turn) {
+      return appendTranscriptTurn(memoryRoot, turn);
+    },
+
+    checkDreamGates(opts = {}) {
+      return checkDreamGates(memoryRoot, {
+        minIntervalHours,
+        minNewSessions,
+        staleLockMs,
+        now: getNowMs(),
+        ...opts
+      });
+    },
+
+    async dream(opts = {}) {
+      return await runDreamCycle(memoryRoot, {
+        minIntervalHours,
+        minNewSessions,
+        staleLockMs,
+        consolidateModel,
+        now: getNowMs,
+        ...opts
+      });
+    },
+
+    inspectHealth,
+
+    async dispose() {
+      // 无常驻后台进程需要释放
+    }
+  };
+
+  return assertMemoryPort(port);
+}

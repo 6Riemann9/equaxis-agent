@@ -1,0 +1,92 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import type {
+  AgentStreamEvent,
+  EquaxisDesktopApi,
+  PreviewServerState,
+  PtyDataEvent,
+  PtyExitEvent
+} from "../shared/protocol.js";
+
+function subscribeEvent<T>(channel: string, listener: (payload: T) => void): () => void {
+  const wrapped = (_event: IpcRendererEvent, payload: T) => {
+    listener(payload);
+  };
+  ipcRenderer.on(channel, wrapped);
+  return () => {
+    ipcRenderer.removeListener(channel, wrapped);
+  };
+}
+
+const api: EquaxisDesktopApi = {
+  isElectron: true,
+  platform: process.platform,
+
+  getBootstrap: () => ipcRenderer.invoke("equaxis:getBootstrap"),
+  pickDirectory: () => ipcRenderer.invoke("equaxis:pickDirectory"),
+
+  fsTree: (params) => ipcRenderer.invoke("equaxis:fsTree", params),
+  fsSearch: (params) => ipcRenderer.invoke("equaxis:fsSearch", params),
+  fsRead: (params) => ipcRenderer.invoke("equaxis:fsRead", params),
+  fsWrite: (params) => ipcRenderer.invoke("equaxis:fsWrite", params),
+
+  gitStatus: (params) => ipcRenderer.invoke("equaxis:gitStatus", params),
+  gitDiff: (params) => ipcRenderer.invoke("equaxis:gitDiff", params),
+  gitWorktrees: (params) => ipcRenderer.invoke("equaxis:gitWorktrees", params),
+  gitWorktreeCreate: (params) => ipcRenderer.invoke("equaxis:gitWorktreeCreate", params),
+  gitWorktreeRemove: (params) => ipcRenderer.invoke("equaxis:gitWorktreeRemove", params),
+  gitDiscard: (params) => ipcRenderer.invoke("equaxis:gitDiscard", params),
+
+  ptySpawn: (params) => ipcRenderer.invoke("equaxis:ptySpawn", params),
+  ptyWrite: (params) => ipcRenderer.invoke("equaxis:ptyWrite", params),
+  ptyResize: (params) => ipcRenderer.invoke("equaxis:ptyResize", params),
+  ptyKill: (params) => ipcRenderer.invoke("equaxis:ptyKill", params),
+  onPtyData: (listener) => subscribeEvent<PtyDataEvent>("equaxis:event:pty.data", listener),
+  onPtyExit: (listener) => subscribeEvent<PtyExitEvent>("equaxis:event:pty.exit", listener),
+
+  setPermissionMode: (params) => ipcRenderer.invoke("equaxis:setPermissionMode", params),
+
+  sessionsList: (params) => ipcRenderer.invoke("equaxis:sessionsList", params),
+  sessionsRead: (params) => ipcRenderer.invoke("equaxis:sessionsRead", params),
+  sessionsCreate: (params) => ipcRenderer.invoke("equaxis:sessionsCreate", params),
+
+  agentSend: (params) => ipcRenderer.invoke("equaxis:agentSend", params),
+  agentAbort: (params) => ipcRenderer.invoke("equaxis:agentAbort", params),
+  agentCompact: (params) => ipcRenderer.invoke("equaxis:agentCompact", params),
+  agentSetModel: (params) => ipcRenderer.invoke("equaxis:agentSetModel", params),
+  agentSetThinkingLevel: (params) => ipcRenderer.invoke("equaxis:agentSetThinkingLevel", params),
+  modelsList: () => ipcRenderer.invoke("equaxis:modelsList"),
+  commandsList: (params) => ipcRenderer.invoke("equaxis:commandsList", params),
+  onAgentEvent: (listener) => subscribeEvent<AgentStreamEvent>("equaxis:event:agent.event", listener),
+
+  harnessSnapshot: (params) => ipcRenderer.invoke("equaxis:harnessSnapshot", params),
+  memoryStats: (params) => ipcRenderer.invoke("equaxis:memoryStats", params),
+  memorySearch: (params) => ipcRenderer.invoke("equaxis:memorySearch", params),
+  memoryGraph: (params) => ipcRenderer.invoke("equaxis:memoryGraph", params),
+  memoryEntity: (params) => ipcRenderer.invoke("equaxis:memoryEntity", params),
+  approvalsList: (params) => ipcRenderer.invoke("equaxis:approvalsList", params),
+  approvalsResolve: (params) => ipcRenderer.invoke("equaxis:approvalsResolve", params),
+
+  previewState: (params) => ipcRenderer.invoke("equaxis:previewState", params),
+  previewStart: (params) => ipcRenderer.invoke("equaxis:previewStart", params),
+  previewStop: (params) => ipcRenderer.invoke("equaxis:previewStop", params),
+  onPreviewEvent: (listener) =>
+    subscribeEvent<PreviewServerState>("equaxis:event:preview.event", listener),
+
+  sessionMetaList: () => ipcRenderer.invoke("equaxis:sessionMetaList"),
+  sessionMetaUpdate: (params) => ipcRenderer.invoke("equaxis:sessionMetaUpdate", params),
+  sshHostsList: () => ipcRenderer.invoke("equaxis:sshHostsList"),
+  scheduledList: (params) => ipcRenderer.invoke("equaxis:scheduledList", params),
+  scheduledUpsert: (params) => ipcRenderer.invoke("equaxis:scheduledUpsert", params),
+  scheduledDelete: (params) => ipcRenderer.invoke("equaxis:scheduledDelete", params),
+  schedulesRunNow: (params) => ipcRenderer.invoke("equaxis:schedulesRunNow", params),
+  companionOverview: (params) => ipcRenderer.invoke("equaxis:companionOverview", params),
+  companionSubmitTask: (params) => ipcRenderer.invoke("equaxis:companionSubmitTask", params),
+  connectorPoliciesGet: () => ipcRenderer.invoke("equaxis:connectorPoliciesGet"),
+  connectorPoliciesSet: (params) => ipcRenderer.invoke("equaxis:connectorPoliciesSet", params),
+  sideChatAsk: (params) => ipcRenderer.invoke("equaxis:sideChatAsk", params),
+
+  windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
+  openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url)
+};
+
+contextBridge.exposeInMainWorld("equaxis", api);

@@ -11,7 +11,7 @@ function workspace(t) {
   return root;
 }
 
-test("runs the protocol regression test set and writes a passing trace", (t) => {
+test("runs the protocol regression test set and emits in-memory passing telemetry", (t) => {
   const root = workspace(t);
   const calls = [];
   const report = runProtocolRegression({
@@ -28,12 +28,13 @@ test("runs the protocol regression test set and writes a passing trace", (t) => 
   assert.deepEqual(calls[0].args, ["--test", "tests/lsp-client.test.mjs"]);
   assert.match(formatProtocolRegressionReport(report), /Protocol regression passed/);
 
-  const trace = fs.readFileSync(path.join(root, ".pi", "runtime", "protocols", "traces.jsonl"), "utf8");
-  assert.match(trace, /protocol_regression_started/);
-  assert.match(trace, /protocol_regression_passed/);
+  const eventNames = report.events.map((e) => e.event);
+  assert.ok(eventNames.includes("protocol_regression_started"));
+  assert.ok(eventNames.includes("protocol_regression_passed"));
+  assert.equal(fs.existsSync(path.join(root, ".pi", "runtime", "protocols", "traces.jsonl")), false);
 });
 
-test("includes protocol adapter discovery in regression traces when config is provided", (t) => {
+test("includes protocol adapter discovery in regression events when config is provided", (t) => {
   const root = workspace(t);
   const report = runProtocolRegression({
     projectRoot: root,
@@ -42,11 +43,12 @@ test("includes protocol adapter discovery in regression traces when config is pr
     spawnSyncImpl: () => ({ status: 0, stdout: "ok", stderr: "" })
   });
   assert.equal(report.adapters.lsp.status, "skipped");
-  const trace = fs.readFileSync(path.join(root, ".pi", "runtime", "protocols", "traces.jsonl"), "utf8");
-  assert.match(trace, /"adapters"/);
+  const passedEvent = report.events.find((e) => e.event === "protocol_regression_passed");
+  assert.ok(passedEvent?.data?.adapters);
+  assert.equal(passedEvent.data.adapters.lsp.status, "skipped");
 });
 
-test("preserves redacted protocol failure diagnostics", (t) => {
+test("preserves redacted protocol failure diagnostics in telemetry events", (t) => {
   const root = workspace(t);
   const marker = "fixture" + "credential";
   const report = runProtocolRegression({
@@ -63,8 +65,9 @@ test("preserves redacted protocol failure diagnostics", (t) => {
   assert.match(formatProtocolRegressionReport(report), /Protocol regression failed/);
   assert.match(formatProtocolRegressionReport(report), /adapter failed/);
 
-  const trace = fs.readFileSync(path.join(root, ".pi", "runtime", "protocols", "traces.jsonl"), "utf8");
-  assert.match(trace, /protocol_regression_failed/);
-  assert.match(trace, /\[REDACTED\]/);
-  assert.doesNotMatch(trace, new RegExp(marker));
+  const failed = report.events.find((e) => e.event === "protocol_regression_failed");
+  assert.ok(failed);
+  const serialized = JSON.stringify(failed);
+  assert.match(serialized, /\[REDACTED\]/);
+  assert.doesNotMatch(serialized, new RegExp(marker));
 });

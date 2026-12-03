@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -8,12 +9,10 @@ import {
   deriveSkillFromRun,
   loadSkillsFromDirectory,
   renderSkillBlock,
-  selectRelevantSkills,
-  writeSkillFile
+  selectRelevantSkills
 } from "../../src/skill-store.mjs";
-import { createSkillCandidate } from "../../src/skill-lifecycle.mjs";
+import { applySkillCandidateGuarded, createSkillCandidate } from "../../src/skill-lifecycle.mjs";
 import { installSkillFromGithub } from "../../src/skill-install.mjs";
-import { reflectRun } from "../../src/reflection.mjs";
 
 interface SkillsConfig {
   enabled: boolean;
@@ -67,6 +66,13 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
   const turnSteps: Array<{ id: string; toolName: string; status: string; errorCode?: string }> = [];
   const runGoal = { current: "" };
 
+  function syncWorkspace(ctx?: Pick<ExtensionContext, "cwd">): void {
+    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+      config = services.configure(ctx.cwd).skills as SkillsConfig;
+      skillsDir = path.join(services.paths.workspace, config.rootDir);
+    }
+  }
+
   function loadSkills(): LoadedSkill[] {
     if (!config.enabled) return [];
     try {
@@ -88,6 +94,7 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    syncWorkspace(ctx);
     const promptText = beforeAgentStartText(event);
     runGoal.current = promptText.slice(0, 120);
     if (!config.enabled || !config.autoInject) return;
@@ -183,23 +190,44 @@ async function ensureSkillMcpServers(
   });
 
   pi.on("agent_end", async (_event, ctx) => {
+    syncWorkspace(ctx);
     if (!config.enabled || !turnSteps.length) return;
-    const reflection = reflectRun({ goal: runGoal.current, status: "completed", steps: turnSteps });
+    const failed = turnSteps.filter((step) => step.status === "failed");
+    if (!failed.length) return;
+    const reflection = {
+      goal: runGoal.current,
+      status: "completed",
+      lessons: [{
+        type: failed[0].errorCode ?? "tool_recovery",
+        lesson: `Recover carefully after failure in tool "${failed[0].toolName ?? "unknown"}".`,
+        evidence: failed.map((step) => step.id || step.toolName || "step").slice(0, 5)
+      }]
+    };
     const draft = deriveSkillFromRun(reflection);
     if (!draft) return;
     const exists = loadSkills().some((skill) => skill.name === draft.name);
     if (exists) return;
-    const filePath = writeSkillFile(skillsDir, {
-      name: draft.name,
-      description: draft.description,
-      triggers: draft.triggers,
-      body: draft.body,
-      evidence: draft.evidence,
-      source: draft.sourceRun
+    // 严禁在 agent_end 自动落盘激活 SKILL.md：仅写入 candidate 版本库供后续审核激活
+    const candidate = createSkillCandidate({
+      id: `${draft.name}-${Date.now()}-${randomUUID().slice(0, 6)}`,
+      projectRoot: services.paths.workspace,
+      skillsDir: config.rootDir,
+      skill: {
+        name: draft.name,
+        description: draft.description,
+        triggers: draft.triggers,
+        body: draft.body,
+        evidence: draft.evidence,
+        source: draft.sourceRun
+      },
+      evidence: draft.evidence ?? [],
+      provenance: { source: "agent_end", autoExtracted: true }
     });
-    services.trace.record(ctx, "skill_auto_extracted", {
+    services.trace.record(ctx, "skill_candidate_created", {
       name: draft.name,
-      filePath,
+      candidateId: candidate.id,
+      status: candidate.status,
+      versionArtifact: candidate.path,
       evidenceCount: (draft.evidence ?? []).length
     });
   });
@@ -217,7 +245,8 @@ async function ensureSkillMcpServers(
       query: Type.String({ minLength: 1, description: "Task or capability to search for" }),
       maxTokens: Type.Optional(Type.Integer({ minimum: 100, maximum: 100000, default: 3000 }))
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      syncWorkspace(ctx);
       const skills = loadSkills();
       const { selected, omitted } = selectRelevantSkills(skills, params.query, { maxTokens: params.maxTokens ?? 3000 });
       // Skills surfaced by search become active too: bring up any MCP servers
@@ -256,7 +285,8 @@ async function ensureSkillMcpServers(
     label: "Skill List",
     description: "List available procedural skills with their name, description, and triggers.",
     parameters: Type.Object({}),
-    async execute() {
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      syncWorkspace(ctx);
       const skills = loadSkills();
       const views: SkillView[] = skills.map((s) => ({
         name: s.name,
@@ -279,12 +309,13 @@ async function ensureSkillMcpServers(
   pi.registerTool({
     name: "skill_learn",
     label: "Skill Learn",
-    description: "Create or update a procedural skill (SKILL.md) under the Equaxis skills directory.",
+    description: "Create or update a procedural skill (SKILL.md) through the versioned candidate & delete-only review gate under the Equaxis skills directory.",
     parameters: Type.Object({
       name: Type.String({ minLength: 1, description: "Unique skill name (lowercase, hyphens)" }),
       description: Type.String({ minLength: 1, description: "When to use this skill" }),
       body: Type.String({ minLength: 1, description: "Procedure or guidance body (Markdown)" }),
       triggers: Type.Optional(Type.Array(Type.String(), { description: "Optional trigger keywords" })),
+      evidence: Type.Optional(Type.Array(Type.String(), { description: "Optional evidence ids supporting edits to an existing skill" })),
       mcp: Type.Optional(Type.Array(Type.Object({
         name: Type.String({ minLength: 1, maxLength: 64, description: "MCP server name (letters, digits, _ -)" }),
         command: Type.Optional(Type.String({ description: "Stdio server executable" })),
@@ -294,7 +325,8 @@ async function ensureSkillMcpServers(
         description: Type.Optional(Type.String({ description: "One sentence: what the server offers" }))
       }), { description: "Optional MCP servers this skill should bring up when it becomes active" })),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      syncWorkspace(ctx);
       const secret = containsSecretLikeInput({ name: params.name, body: params.body, description: params.description });
       if (secret) throw new Error("skill body may contain raw credentials; not writing");
       const skill = {
@@ -302,20 +334,71 @@ async function ensureSkillMcpServers(
         description: params.description,
         triggers: params.triggers ?? [],
         body: params.body,
+        evidence: params.evidence ?? [],
         mcpServers: params.mcp ?? []
       };
       const candidate = createSkillCandidate({
+        id: `${params.name}-${Date.now()}-${randomUUID().slice(0, 6)}`,
         projectRoot: services.paths.workspace,
         skillsDir: config.rootDir,
         skill,
+        evidence: params.evidence ?? [],
         provenance: { source: "skill_learn" }
       });
-      const filePath = writeSkillFile(skillsDir, skill);
-      services.trace.record({} as ExtensionContext, "skill_learned", { name: params.name, filePath, versionArtifact: candidate.path });
-      return {
-        content: [{ type: "text", text: `Skill written: ${filePath}` }],
-        details: { name: params.name, filePath, versionArtifact: candidate.path, versionSha: candidate.sha }
-      };
+      try {
+        const applied = applySkillCandidateGuarded({
+          projectRoot: services.paths.workspace,
+          skillsDir: config.rootDir,
+          id: candidate.id,
+          evidence: params.evidence ?? []
+        });
+        const relPath = applied.changes?.[0]?.path ?? path.join(config.rootDir, params.name, "SKILL.md");
+        const filePath = path.resolve(services.paths.workspace, relPath);
+        if (ctx) updateStatus(ctx, loadSkills().length);
+        services.trace.record(ctx ?? ({} as ExtensionContext), "skill_learned", {
+          name: params.name,
+          candidateId: candidate.id,
+          status: applied.status,
+          filePath,
+          versionArtifact: candidate.path
+        });
+        return {
+          content: [{ type: "text", text: `Skill deployed: ${filePath}` }],
+          details: {
+            name: params.name,
+            status: applied.status,
+            deployed: true,
+            blocked: false,
+            candidateId: candidate.id,
+            filePath,
+            versionArtifact: candidate.path,
+            versionSha: candidate.sha
+          }
+        };
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code !== "SKILL_REVIEW_BLOCKED") throw err;
+        const reason = (err as Error).message;
+        services.trace.record(ctx ?? ({} as ExtensionContext), "skill_learn_blocked", {
+          name: params.name,
+          candidateId: candidate.id,
+          reason
+        });
+        return {
+          content: [{ type: "text", text: `Skill candidate staged for review (not deployed): ${reason}` }],
+          details: {
+            name: params.name,
+            status: "needs_review",
+            deployed: false,
+            blocked: true,
+            candidateId: candidate.id,
+            filePath: null as string | null,
+            versionArtifact: candidate.path,
+            versionSha: candidate.sha,
+            reason
+          }
+        };
+      }
     }
   });
 
@@ -331,7 +414,8 @@ async function ensureSkillMcpServers(
       }),
       branch: Type.Optional(Type.String({ description: "Branch (default main, falls back to master)" }))
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      syncWorkspace(ctx);
       if (signal?.aborted) throw new Error("skill_install aborted");
       const secret = containsSecretLikeInput({ ref: params.ref });
       if (secret) throw new Error("skill ref may contain credential-like input; not installing");
@@ -357,6 +441,7 @@ async function ensureSkillMcpServers(
   pi.registerCommand("skills", {
     description: "Show Equaxis skill status and registered skills",
     handler: async (_args, ctx) => {
+      syncWorkspace(ctx);
       const skills = loadSkills();
       const views: SkillView[] = skills.map((s) => ({
         name: s.name,

@@ -7,10 +7,6 @@ vendor/agent-memory/.pytest_cache
 vendor/agent-memory/.pytest_cache/**
 
 # Runtime / generated data that must never ship
-harbor_eval/jobs/
-harbor_eval/jobs/**
-harbor_eval/reports/
-harbor_eval/reports/**
 .pi/runtime/
 .pi/runtime/**
 .pi/sessions/
@@ -28,6 +24,10 @@ harbor_eval/reports/**
 **/.git/**
 **/node_modules/
 **/node_modules/**
+
+# Build / compiled native caches
+**/target/
+**/target/**
 
 # Local tooling artifacts
 **/*.code

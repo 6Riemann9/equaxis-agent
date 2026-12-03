@@ -96,3 +96,23 @@ test("isolates subagent cwd, env, and output directory by default", async (t) =>
   calls[0].child.emit("close", 0);
   await promise;
 });
+
+test("enforces --no-extensions by default, controlled extensions list, and role tool allowlist", async () => {
+  const calls = [];
+  const executor = createPiJsonExecutor({
+    piEntry: "/pi/cli.js",
+    extensions: ["/controlled/ext-a.ts"],
+    spawnImpl: fakeSpawnCollector(calls)
+  });
+
+  const p1 = executor({ id: "r1", label: "r1", prompt: "review", allowedTools: ["read", "glob", "bash", "lsp"] });
+  await new Promise((resolve) => setImmediate(resolve));
+  const args = calls[0].args;
+  assert.ok(args.includes("--no-extensions"), "subagent spawn must pass --no-extensions by default");
+  const extIdx = args.indexOf("--extension");
+  assert.ok(extIdx > 0 && args[extIdx + 1] === "/controlled/ext-a.ts");
+  const toolsIdx = args.indexOf("--tools");
+  assert.ok(toolsIdx > 0 && args[toolsIdx + 1] === "read,find,bash");
+  calls[0].child.emit("close", 0);
+  await p1;
+});

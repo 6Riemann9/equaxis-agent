@@ -19,9 +19,13 @@ export function shouldShowBanner({
   args = process.argv.slice(2)
 } = {}) {
   if (!isTTY) return false;
-  if (args.includes("--mode") && args[args.indexOf("--mode") + 1] === "json") return false;
-  if (args.some((arg) => arg === "--mode=json")) return false;
-  return !args.includes("--no-banner");
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--no-banner") return false;
+    if (arg === "--mode=json" || arg === "--mode=rpc") return false;
+    if (arg === "--mode" && (args[i + 1] === "json" || args[i + 1] === "rpc")) return false;
+  }
+  return true;
 }
 
 export function formatEquaxisBanner({ color = true } = {}) {

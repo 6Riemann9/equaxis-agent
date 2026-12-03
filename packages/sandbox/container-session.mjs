@@ -1,0 +1,281 @@
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { buildProxyEnv } from "./network-proxy.mjs";
+import {
+  assertSafeContainerMounts,
+  buildSanitizedEnv,
+  resolveNetworkIsolationMetadata,
+  resolveProtectedTargets
+} from "./os-backends.mjs";
+import { killProcessTree, spawnTracked } from "./process-tree.mjs";
+
+function resolvePosix(target) {
+  const normalized = String(target).replaceAll("\\", "/");
+  if (normalized.startsWith("/")) return path.posix.resolve(normalized);
+  if (/^[A-Za-z]:\//.test(normalized)) return path.posix.normalize(normalized);
+  return path.resolve(target).replaceAll("\\", "/");
+}
+
+/**
+ * 构建支持会话级复用的 OCI 容器隔离运行器（docker run -d -> docker exec -> docker rm -f）。
+ */
+export function createContainerSession({
+  spec,
+  engine = "docker",
+  proxyPort = null,
+  spawnImpl = spawn,
+  execFileImpl = execFile,
+  platform = process.platform
+} = {}) {
+  const cCfg = spec?.container ?? {};
+  const image = cCfg.image || spec?.containerImage || "node:22-alpine";
+  const memoryMb = cCfg.memoryMb ?? 2048;
+  const pidsLimit = cCfg.pidsLimit ?? 256;
+  const validProxyPort =
+    Number.isInteger(Number(proxyPort)) && Number(proxyPort) > 0 && Number(proxyPort) <= 65535
+      ? Number(proxyPort)
+      : null;
+  const allowHostGateway = cCfg.allowHostGateway !== false;
+  const networkMeta = resolveNetworkIsolationMetadata({
+    spec,
+    backend: "container",
+    proxyPort: validProxyPort
+  });
+
+  let containerId = null;
+  let startPromise = null;
+  let disposed = false;
+
+  function runCli(args, timeout = 15_000) {
+    return new Promise((resolve, reject) => {
+      execFileImpl(engine, args, { timeout, windowsHide: true }, (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(String(stderr || err.message || `${engine} ${args[0]} failed`).trim()));
+        } else {
+          resolve(String(stdout ?? "").trim());
+        }
+      });
+    });
+  }
+
+  function buildRunDaemonArgs() {
+    assertSafeContainerMounts(spec);
+    const args = [
+      "run",
+      "-d",
+      "--init",
+      "--label", "equaxis.sandbox=1",
+      "--read-only",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      `--pids-limit=${pidsLimit}`,
+      `--memory=${memoryMb}m`,
+      "--tmpfs", "/tmp:rw,noexec,nosuid"
+    ];
+
+    if (spec.network === "none") {
+      args.push("--network=none");
+    } else if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+      // 仅当存在有效代理端口且未禁用 allowHostGateway 时才向容器暴露宿主机网关
+      if (allowHostGateway) {
+        args.push("--add-host=host.docker.internal:host-gateway");
+      }
+      const proxyEnv = buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, { containerHost: true });
+      for (const [k, v] of Object.entries(proxyEnv)) {
+        args.push("-e", `${k}=${v}`);
+      }
+    }
+
+    for (const hostEntry of cCfg.extraHosts ?? []) {
+      args.push("--add-host", hostEntry);
+    }
+
+    const rootNorm = resolvePosix(spec.projectRoot || spec.cwd);
+    args.push("-v", `${rootNorm}:${rootNorm}:ro`);
+
+    for (const rw of spec.writablePaths ?? []) {
+      const rwNorm = resolvePosix(rw);
+      args.push("-v", `${rwNorm}:${rwNorm}:rw`);
+    }
+
+    // 对真实存在的受保护路径加挂 :ro 只读覆盖，防止写入 .env / .git / *.pem / *.key
+    for (const prot of resolveProtectedTargets(spec)) {
+      try {
+        if (fs.existsSync(prot) && !fs.lstatSync(prot).isSymbolicLink()) {
+          args.push("-v", `${prot}:${prot}:ro`);
+        }
+      } catch {
+        // ignore stat errors
+      }
+    }
+
+    args.push("-w", resolvePosix(spec.cwd), image, "sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done");
+    return args;
+  }
+
+  async function ensureStarted() {
+    if (disposed) throw new Error("ContainerSession has been disposed");
+    if (containerId) return containerId;
+    if (!startPromise) {
+      startPromise = (async () => {
+        const id = await runCli(buildRunDaemonArgs(), 20_000);
+        if (!id) throw new Error(`${engine} run -d did not return container ID`);
+        containerId = id.split(/\r?\n/)[0].trim();
+        return containerId;
+      })().finally(() => {
+        startPromise = null;
+      });
+    }
+    return startPromise;
+  }
+
+  function killInContainerExec(id, execRunId) {
+    const cleanToken = String(execRunId).replace(/[^A-Za-z0-9_-]/g, "");
+    if (!cleanToken) return;
+    const sweepScript = `for p in /proc/[0-9]*; do grep -qa EQUAXIS_CONTAINER_EXEC_ID=${cleanToken} "$p/environ" 2>/dev/null && kill -KILL "\${p##*/}" 2>/dev/null; done; true`;
+    void runCli(["exec", id, "sh", "-c", sweepScript], 4000).catch(() => {});
+  }
+
+  async function exec(command, args = [], { cwd, env, timeoutMs = 60_000, signal, onData, baseEnv = process.env } = {}) {
+    const id = await ensureStarted();
+    const cleanEnv = buildSanitizedEnv(baseEnv, spec.envPolicy);
+    if (env && typeof env === "object") {
+      Object.assign(cleanEnv, env);
+    }
+    if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+      Object.assign(cleanEnv, buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, { containerHost: true }));
+    }
+
+    const execRunId = `eqx_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 8)}`;
+    cleanEnv.EQUAXIS_CONTAINER_EXEC_ID = execRunId;
+
+    const spawnEnv = { ...baseEnv };
+    const execArgs = ["exec", "-w", resolvePosix(cwd || spec.cwd)];
+    for (const [k, v] of Object.entries(cleanEnv)) {
+      if (v === undefined) continue;
+      // 避免覆盖容器内部 PATH 与 HOME 基础系统变量（除非用户显式 allowlist/extra）
+      if ((k === "PATH" || k === "Path" || k === "COMSPEC" || k === "ComSpec" || k === "SYSTEMROOT" || k === "SystemRoot") && !env?.[k]) {
+        continue;
+      }
+      spawnEnv[k] = String(v);
+      // 仅传递变量名，由 docker/podman 从 spawnEnv 读取值，防止命令行泄露秘钥
+      execArgs.push("-e", k);
+    }
+    execArgs.push(id, command, ...args);
+
+    const startMs = Date.now();
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+
+      const child = spawnTracked({
+        command: engine,
+        args: execArgs,
+        options: {
+          cwd: spec.cwd,
+          env: spawnEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: platform !== "win32",
+          windowsHide: true
+        },
+        label: `sandbox:container:${id.slice(0, 12)}`,
+        spawnImpl
+      });
+
+      let stdout = "";
+      let stderr = "";
+
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      };
+
+      const terminateBothSides = () => {
+        killInContainerExec(id, execRunId);
+        if (child?.pid) void killProcessTree(child.pid, { platform }).catch(() => {});
+      };
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        terminateBothSides();
+      }, timeoutMs);
+      timer.unref?.();
+
+      const onAbort = () => {
+        aborted = true;
+        terminateBothSides();
+      };
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      child.stdout?.on?.("data", (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        stdout += buf.toString("utf8");
+        if (typeof onData === "function") onData(buf);
+      });
+
+      child.stderr?.on?.("data", (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        stderr += buf.toString("utf8");
+        if (typeof onData === "function") onData(buf);
+      });
+
+      child.once?.("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(err);
+      });
+
+      child.once?.("close", (code, sig) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolve({
+          exitCode: typeof code === "number" ? code : 1,
+          signal: sig ?? null,
+          timedOut,
+          aborted,
+          durationMs: Date.now() - startMs,
+          stdout,
+          stderr,
+          networkEnforcedByKernel: networkMeta.networkEnforcedByKernel,
+          networkIsolationMode: networkMeta.networkIsolationMode
+        });
+      });
+    });
+  }
+
+  async function dispose() {
+    if (disposed) return;
+    disposed = true;
+    const id = containerId;
+    containerId = null;
+    if (!id) return;
+    try {
+      await runCli(["rm", "-f", id], 8000);
+    } catch {
+      // ignore already removed container
+    }
+  }
+
+  return {
+    image,
+    engine,
+    networkEnforcedByKernel: networkMeta.networkEnforcedByKernel,
+    networkIsolationMode: networkMeta.networkIsolationMode,
+    get containerId() {
+      return containerId;
+    },
+    get started() {
+      return Boolean(containerId);
+    },
+    ensureStarted,
+    exec,
+    dispose
+  };
+}

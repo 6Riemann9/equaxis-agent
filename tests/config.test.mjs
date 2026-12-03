@@ -5,7 +5,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { loadConfig } from "../src/config.mjs";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfig, mergeConfig, validateEquaxisConfig } from "../src/equaxis-config.mjs";
-import { loadMemoryConfig } from "../src/memory-config.mjs";
 
 function workspace(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-config-"));
@@ -34,9 +33,9 @@ test("rejects unsafe or nonsensical reliability settings", (t) => {
 test("rejects invalid memory bounds and external roots", (t) => {
   const root = workspace(t);
   fs.writeFileSync(path.join(root, ".pi", "memory.json"), JSON.stringify({ recallLimit: 0 }));
-  assert.throws(() => loadMemoryConfig(root), /recallLimit/);
+  assert.throws(() => loadEquaxisConfig(root), /recallLimit/);
   fs.writeFileSync(path.join(root, ".pi", "memory.json"), JSON.stringify({ rootDir: "../shared-memory" }));
-  assert.throws(() => loadMemoryConfig(root), /must stay inside the workspace/);
+  assert.throws(() => loadEquaxisConfig(root), /must stay inside the workspace/);
 });
 
 test("merges and validates memory governance configuration", (t) => {
@@ -315,4 +314,111 @@ test("known keys including recent additions still load", (t) => {
   assert.equal(config.unified.subagents.evidence.enabled, false);
   assert.equal(config.unified.reliability.eval.cohort, "train");
   assert.equal(config.unified.memory.segmentation.threshold, 0.7);
+});
+
+test("merges and validates sandbox section and blocks unsafe ssh host", (t) => {
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    sandbox: {
+      defaultTier: "os-sandbox",
+      network: { policy: "allowlist", allowedHosts: ["registry.npmjs.org"] },
+      windows: { maxMemoryMb: 1024 }
+    }
+  }));
+  const config = loadEquaxisConfig(root);
+  assert.equal(config.sandbox.enabled, true);
+  assert.equal(config.sandbox.defaultTier, "os-sandbox");
+  assert.deepEqual(config.sandbox.network.allowedHosts, ["registry.npmjs.org"]);
+  assert.equal(config.sandbox.windows.maxMemoryMb, 1024);
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    sandbox: { ssh: { host: "-oProxyCommand=evil" } }
+  }));
+  assert.throws(() => loadEquaxisConfig(root), /sandbox\.ssh\.host/);
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    sandbox: { unknownOption: true }
+  }));
+  assert.throws(() => loadEquaxisConfig(root), /unknown key/);
+});
+
+test("merges and validates observability and otlp configuration", (t) => {
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    observability: {
+      storage: "workspace",
+      redactionMode: "preview",
+      otlp: {
+        enabled: true,
+        endpoint: "http://127.0.0.1:4318",
+        serviceName: "equaxis-demo",
+        flushIntervalMs: 2500,
+        maxBatchSize: 16
+      }
+    }
+  }));
+  const config = loadEquaxisConfig(root);
+  assert.equal(config.observability.enabled, true);
+  assert.equal(config.observability.persist, true);
+  assert.equal(config.observability.storage, "workspace");
+  assert.equal(config.observability.redactionMode, "preview");
+  assert.equal(config.observability.otlp.enabled, true);
+  assert.equal(config.observability.otlp.endpoint, "http://127.0.0.1:4318");
+  assert.equal(config.observability.otlp.serviceName, "equaxis-demo");
+  assert.equal(config.observability.otlp.flushIntervalMs, 2500);
+  assert.equal(config.observability.otlp.maxBatchSize, 16);
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    observability: { otlp: { endpoint: "ftp://invalid-collector" } }
+  }));
+  assert.throws(() => loadEquaxisConfig(root), /observability\.otlp\.endpoint/);
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    observability: { redactionMode: "unsafe" }
+  }));
+  assert.throws(() => loadEquaxisConfig(root), /observability\.redactionMode/);
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    observability: { unknownObsKey: 1 }
+  }));
+  assert.throws(() => loadEquaxisConfig(root), /unknown key/);
+});
+
+test("supports custom absolute memory.rootDir, desktop config, and repo equaxis.json matches schema", (t) => {
+  const root = workspace(t);
+  const absMemory = path.join(os.tmpdir(), "equaxis-custom-mem");
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    memory: { rootDir: absMemory },
+    desktop: { home: path.join(os.tmpdir(), "equaxis-desktop-home") }
+  }));
+  const config = loadEquaxisConfig(root);
+  assert.equal(config.memory.rootDir, absMemory);
+  assert.ok(config.desktop.home.includes("equaxis-desktop-home"));
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    unknownTopSection: true
+  }));
+  assert.throws(() => loadEquaxisConfig(root), /unknown key/);
+
+  // 仓内 .pi/equaxis.json 必须满足 .pi/equaxis.schema.json 校验（无未知字段、无缺失必填项、memory.backend 不含 native）
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const repoConfig = JSON.parse(fs.readFileSync(path.join(repoRoot, ".pi", "equaxis.json"), "utf8"));
+  const repoSchema = JSON.parse(fs.readFileSync(path.join(repoRoot, ".pi", "equaxis.schema.json"), "utf8"));
+  for (const reqKey of repoSchema.required ?? []) {
+    assert.ok(reqKey in repoConfig, `missing required top-level key ${reqKey} in .pi/equaxis.json`);
+  }
+  for (const key of Object.keys(repoConfig)) {
+    assert.ok(key in repoSchema.properties, `unknown top-level key ${key} in .pi/equaxis.json`);
+  }
+  assert.equal("desktop" in repoSchema.properties, true);
+  assert.deepEqual(repoSchema.properties.memory.properties.backend.enum, ["file", "unconfigured"]);
 });

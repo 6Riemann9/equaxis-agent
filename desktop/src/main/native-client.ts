@@ -1,0 +1,537 @@
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  FileReadResult,
+  FileSearchResult,
+  FileTreeNode,
+  FileWriteResult,
+  GitDiffResult,
+  GitStatusResult,
+  GitWorktreeCreateResult,
+  GitWorktreeInfo,
+  NativeHealthResult,
+  PtyDataEvent,
+  PtyExitEvent,
+  PtySpawnResult
+} from "../shared/protocol.js";
+import { killProcessTreeSafe, resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
+
+export interface NativeClientOptions {
+  desktopRoot?: string;
+  repoRoot?: string;
+  binaryPath?: string;
+  requestTimeoutMs?: number;
+  spawnImpl?: (
+    command: string,
+    args: readonly string[],
+    options: SpawnOptionsWithoutStdio
+  ) => ChildProcessWithoutNullStreams;
+}
+
+interface PendingRpc {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const HEALTH_PING_TIMEOUT_MS = 5_000;
+const MAX_STDERR_BYTES = 8 * 1024;
+
+/**
+ * 查找 equaxis-native(.exe) 可执行文件路径：
+ * 优先 release 构建，回退 debug 构建，并兼容打包后的 resources/native。
+ */
+export function resolveNativeBinaryPath(
+  desktopRoot: string = resolveDesktopRoot(),
+  explicitPath?: string,
+  repoRoot: string = resolveRepoRoot()
+): { path: string | null; candidates: string[]; explicitMissing?: string } {
+  const exeName = process.platform === "win32" ? "equaxis-native.exe" : "equaxis-native";
+  const override = explicitPath?.trim() || process.env.EQUAXIS_NATIVE_BIN?.trim();
+  if (override) {
+    const resolved = path.resolve(override);
+    if (fs.existsSync(resolved)) {
+      return { path: resolved, candidates: [resolved] };
+    }
+    return { path: null, candidates: [resolved], explicitMissing: resolved };
+  }
+
+  const candidates = [
+    path.join(repoRoot, "crates", "equaxis-native", "target", "release", exeName),
+    path.join(repoRoot, "crates", "equaxis-native", "target", "debug", exeName),
+    path.join(path.dirname(desktopRoot), "crates", "equaxis-native", "target", "release", exeName),
+    path.join(path.dirname(desktopRoot), "crates", "equaxis-native", "target", "debug", exeName),
+    path.join(desktopRoot, "native", "target", "release", exeName),
+    path.join(desktopRoot, "native", "target", "debug", exeName)
+  ];
+
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, "native", exeName));
+  }
+
+  const seen = new Set<string>();
+  const uniqueCandidates: string[] = [];
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    uniqueCandidates.push(resolved);
+  }
+
+  for (const candidate of uniqueCandidates) {
+    if (fs.existsSync(candidate)) {
+      return { path: candidate, candidates: uniqueCandidates };
+    }
+  }
+
+  return { path: null, candidates: uniqueCandidates };
+}
+
+/**
+ * 管理独立 Rust 原生引擎子进程（equaxis-native），通过 stdin/stdout NDJSON-RPC 通信，
+ * 并在二进制缺失时支持优雅降级。
+ */
+export class NativeClient {
+  private readonly desktopRoot: string;
+  private readonly repoRoot: string;
+  private readonly explicitBinaryPath?: string;
+  private readonly requestTimeoutMs: number;
+  private readonly spawnImpl: NonNullable<NativeClientOptions["spawnImpl"]>;
+
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private activeBinaryPath: string | null = null;
+  private startPromise: Promise<void> | null = null;
+  private disposed = false;
+  private nextRequestId = 0;
+  private stdoutBuffer = "";
+  private stderrBuffer = "";
+  private readonly pending = new Map<string, PendingRpc>();
+  private readonly activePtyIds = new Set<string>();
+  private readonly ptyDataListeners = new Set<(event: PtyDataEvent) => void>();
+  private readonly ptyExitListeners = new Set<(event: PtyExitEvent) => void>();
+
+  constructor(options: NativeClientOptions = {}) {
+    this.desktopRoot = options.desktopRoot ?? resolveDesktopRoot();
+    this.repoRoot = options.repoRoot ?? resolveRepoRoot();
+    this.explicitBinaryPath = options.binaryPath;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    this.spawnImpl = options.spawnImpl ?? spawn;
+  }
+
+  getBinaryResolution() {
+    return resolveNativeBinaryPath(this.desktopRoot, this.explicitBinaryPath, this.repoRoot);
+  }
+
+  isRunning(): boolean {
+    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null);
+  }
+
+  private appendStderr(chunk: string): void {
+    this.stderrBuffer += chunk;
+    if (this.stderrBuffer.length > MAX_STDERR_BYTES) {
+      this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BYTES);
+    }
+  }
+
+  private rejectAllPending(error: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.reject(error);
+    }
+  }
+
+  private handleStdoutChunk(chunk: string): void {
+    this.stdoutBuffer += chunk;
+    while (true) {
+      const newlineIndex = this.stdoutBuffer.indexOf("\n");
+      if (newlineIndex === -1) break;
+      const rawLine = this.stdoutBuffer.slice(0, newlineIndex).replace(/\r$/, "").trim();
+      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
+      if (!rawLine) continue;
+      this.handleLine(rawLine);
+    }
+  }
+
+  private handleLine(line: string): void {
+    let message: Record<string, unknown>;
+    try {
+      message = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (typeof message !== "object" || message === null) return;
+
+    if (message.id !== undefined && message.id !== null) {
+      const key = String(message.id);
+      const pending = this.pending.get(key);
+      if (!pending) return;
+      this.pending.delete(key);
+      clearTimeout(pending.timer);
+
+      if (message.ok === true) {
+        pending.resolve(message.result);
+      } else {
+        const errText =
+          typeof message.error === "string" && message.error.trim()
+            ? message.error
+            : `Native RPC method "${pending.method}" failed`;
+        pending.reject(new Error(errText));
+      }
+      return;
+    }
+
+    if (message.event === "pty.data" && message.payload && typeof message.payload === "object") {
+      const payload = message.payload as PtyDataEvent;
+      for (const listener of [...this.ptyDataListeners]) {
+        try {
+          listener(payload);
+        } catch {
+          // 单个监听器异常不影响其它订阅方
+        }
+      }
+      return;
+    }
+
+    if (message.event === "pty.exit" && message.payload && typeof message.payload === "object") {
+      const payload = message.payload as PtyExitEvent;
+      this.activePtyIds.delete(payload.id);
+      this.emitPtyExit(payload);
+    }
+  }
+
+  private emitPtyExit(payload: PtyExitEvent): void {
+    for (const listener of [...this.ptyExitListeners]) {
+      try {
+        listener(payload);
+      } catch {
+        // 单个监听器异常不影响其它订阅方
+      }
+    }
+  }
+
+  private flushOrphanedPtys(code: number | null): void {
+    if (this.activePtyIds.size === 0) return;
+    const orphaned = [...this.activePtyIds];
+    this.activePtyIds.clear();
+    if (this.disposed) return;
+    for (const id of orphaned) {
+      this.emitPtyExit({ id, code });
+    }
+  }
+
+  private async ensureStarted(): Promise<void> {
+    if (this.disposed) {
+      throw new Error("NativeClient has been disposed");
+    }
+    if (this.isRunning()) return;
+    if (this.startPromise) return this.startPromise;
+
+    this.startPromise = (async () => {
+      const resolution = this.getBinaryResolution();
+      if (!resolution.path) {
+        const expected = resolution.explicitMissing ?? resolution.candidates[0] ?? "equaxis-native";
+        throw new Error(
+          `equaxis-native binary not found (checked: ${expected}). Run "npm --prefix desktop run build:native" to compile it.`
+        );
+      }
+
+      const binaryPath = resolution.path;
+      this.stdoutBuffer = "";
+      this.stderrBuffer = "";
+      this.activeBinaryPath = binaryPath;
+
+      const child = this.spawnImpl(binaryPath, [], {
+        cwd: this.desktopRoot,
+        env: process.env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+
+      this.child = child;
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+
+      child.stdout.on("data", (data: string) => {
+        this.handleStdoutChunk(data);
+      });
+
+      child.stderr.on("data", (data: string) => {
+        this.appendStderr(data);
+      });
+
+      child.stdin.on("error", (err) => {
+        if (this.child !== child) return;
+        this.rejectAllPending(new Error(`Native engine stdin error: ${err.message}`));
+      });
+
+      const startupResult = await new Promise<Error | null>((resolve) => {
+        let settled = false;
+        const done = (err: Error | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(err);
+        };
+
+        child.once("error", (err) => {
+          if (this.child === child) {
+            this.child = null;
+          }
+          const wrapped = new Error(`Failed to spawn equaxis-native (${binaryPath}): ${err.message}`);
+          this.rejectAllPending(wrapped);
+          this.flushOrphanedPtys(null);
+          done(wrapped);
+        });
+
+        child.once("exit", (code, signal) => {
+          if (this.child === child) {
+            this.child = null;
+          }
+          const stderrNote = this.stderrBuffer.trim() ? ` | stderr: ${this.stderrBuffer.trim()}` : "";
+          const exitErr = new Error(
+            `equaxis-native exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrNote}`
+          );
+          this.rejectAllPending(exitErr);
+          this.flushOrphanedPtys(typeof code === "number" ? code : null);
+          done(exitErr);
+        });
+
+        // spawn 事件（Node 15+）或微延时确认未立即失败退出
+        child.once("spawn", () => {
+          setTimeout(() => done(null), 15).unref?.();
+        });
+      });
+
+      if (startupResult) {
+        throw startupResult;
+      }
+    })();
+
+    try {
+      await this.startPromise;
+    } finally {
+      this.startPromise = null;
+    }
+  }
+
+  async request<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs: number = this.requestTimeoutMs
+  ): Promise<T> {
+    await this.ensureStarted();
+    const child = this.child;
+    if (!child || !child.stdin.writable || child.stdin.destroyed) {
+      throw new Error("equaxis-native process is not available");
+    }
+
+    const id = `rpc_${++this.nextRequestId}`;
+    const payload = JSON.stringify({ id, method, params }) + "\n";
+
+    return await new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        const stderrNote = this.stderrBuffer.trim() ? ` (stderr: ${this.stderrBuffer.trim()})` : "";
+        reject(new Error(`Native RPC "${method}" timed out after ${timeoutMs}ms${stderrNote}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.pending.set(id, {
+        method,
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer
+      });
+
+      try {
+        const flushed = child.stdin.write(payload, "utf8");
+        if (!flushed) {
+          this.appendStderr(`[NativeClient] stdin backpressure on "${method}"\n`);
+        }
+      } catch (err) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pending.delete(id);
+        }
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async health(): Promise<NativeHealthResult> {
+    const resolution = this.getBinaryResolution();
+    if (!resolution.path) {
+      return {
+        ok: false,
+        engine: "unavailable",
+        binaryPath: resolution.explicitMissing ?? resolution.candidates[0],
+        error: "equaxis-native binary not built yet"
+      };
+    }
+
+    const startedAt = performance.now();
+    try {
+      const res = await this.request<{ version?: string; engine?: string }>(
+        "health.ping",
+        {},
+        HEALTH_PING_TIMEOUT_MS
+      );
+      const latencyMs = Number((performance.now() - startedAt).toFixed(2));
+      return {
+        ok: true,
+        engine: "rust",
+        binaryPath: this.activeBinaryPath ?? resolution.path,
+        version: typeof res?.version === "string" ? res.version : "0.1.0",
+        latencyMs
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        engine: "unavailable",
+        binaryPath: this.activeBinaryPath ?? resolution.path,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  async fsTree(params: { root: string; relPath?: string; depth?: number }): Promise<FileTreeNode[]> {
+    const result = await this.request<FileTreeNode[] | { nodes?: FileTreeNode[] }>("fs.tree", params);
+    if (Array.isArray(result)) return result;
+    return Array.isArray(result?.nodes) ? result.nodes : [];
+  }
+
+  async fsSearch(params: { root: string; query: string; limit?: number }): Promise<FileSearchResult> {
+    return await this.request<FileSearchResult>("fs.search", params);
+  }
+
+  async fsRead(params: { root: string; relPath: string; maxBytes?: number }): Promise<FileReadResult> {
+    return await this.request<FileReadResult>("fs.read", params);
+  }
+
+  async fsWrite(params: { root: string; relPath: string; content: string }): Promise<FileWriteResult> {
+    return await this.request<FileWriteResult>("fs.write", params);
+  }
+
+  async gitStatus(params: { cwd: string }): Promise<GitStatusResult> {
+    return await this.request<GitStatusResult>("git.status", params);
+  }
+
+  async gitDiff(params: { cwd: string; filePath?: string; staged?: boolean }): Promise<GitDiffResult> {
+    return await this.request<GitDiffResult>("git.diff", params);
+  }
+
+  async gitWorktrees(params: { cwd: string }): Promise<GitWorktreeInfo[]> {
+    const result = await this.request<GitWorktreeInfo[] | { worktrees?: GitWorktreeInfo[] }>(
+      "git.worktrees",
+      params
+    );
+    if (Array.isArray(result)) return result;
+    return Array.isArray(result?.worktrees) ? result.worktrees : [];
+  }
+
+  async gitWorktreeCreate(params: {
+    cwd: string;
+    branch: string;
+    dirName?: string;
+    includeSync?: boolean;
+  }): Promise<GitWorktreeCreateResult> {
+    return await this.request<GitWorktreeCreateResult>("git.worktree.create", params);
+  }
+
+  async gitWorktreeRemove(params: {
+    cwd: string;
+    worktreePath: string;
+    force?: boolean;
+  }): Promise<{ ok: boolean }> {
+    return await this.request<{ ok: boolean }>("git.worktree.remove", params);
+  }
+
+  async gitDiscard(params: { cwd: string; filePath: string }): Promise<{ ok: boolean }> {
+    return await this.request<{ ok: boolean }>("git.discard", params);
+  }
+
+  async ptySpawn(params: {
+    cwd: string;
+    cols: number;
+    rows: number;
+    shell?: string;
+  }): Promise<PtySpawnResult> {
+    const res = await this.request<PtySpawnResult>("pty.spawn", params);
+    this.activePtyIds.add(res.id);
+    return res;
+  }
+
+  async ptyWrite(params: { id: string; dataBase64: string }): Promise<void> {
+    await this.request("pty.write", params);
+  }
+
+  async ptyResize(params: { id: string; cols: number; rows: number }): Promise<void> {
+    await this.request("pty.resize", params);
+  }
+
+  async ptyKill(params: { id: string }): Promise<void> {
+    try {
+      await this.request("pty.kill", params);
+    } finally {
+      this.activePtyIds.delete(params.id);
+    }
+  }
+
+  onPtyData(listener: (event: PtyDataEvent) => void): () => void {
+    this.ptyDataListeners.add(listener);
+    return () => {
+      this.ptyDataListeners.delete(listener);
+    };
+  }
+
+  onPtyExit(listener: (event: PtyExitEvent) => void): () => void {
+    this.ptyExitListeners.add(listener);
+    return () => {
+      this.ptyExitListeners.delete(listener);
+    };
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.activePtyIds.clear();
+    this.rejectAllPending(new Error("NativeClient disposed"));
+
+    const child = this.child;
+    this.child = null;
+    if (!child) return;
+
+    const pid = child.pid;
+    try {
+      // 关闭 stdin 触发 Rust 侧 stdin EOF 自动清理所有活跃 PTY
+      if (!child.stdin.destroyed) {
+        child.stdin.end();
+      }
+    } catch {
+      // ignore
+    }
+
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          resolve();
+        }, 300);
+        timer.unref?.();
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    if (child.exitCode === null && child.signalCode === null && pid) {
+      await killProcessTreeSafe(pid, { repoRoot: this.repoRoot });
+    }
+  }
+}

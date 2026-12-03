@@ -5,25 +5,18 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schemaVersion",
-    "providers",
-    "runtime",
-    "extensions",
-    "reliability",
-    "memory",
-    "skills",
-    "codeGraph",
-    "goalState",
-    "refine",
-    "wiki",
-    "evaluation",
-    "subagents",
-    "protocols",
-    "compaction"
+    "schemaVersion"
   ],
   "properties": {
     "schemaVersion": {
       "const": 1
+    },
+    "desktop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "home": { "type": "string" }
+      }
     },
     "providers": {
       "type": "object",
@@ -430,30 +423,22 @@
     "memory": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "enabled",
-        "pythonCommand",
-        "rootDir",
-        "autoRecall",
-        "defaultWing",
-        "defaultRoom",
-        "recallLimit",
-        "maxContextChars",
-        "maxStoredMessageChars",
-        "requestTimeoutMs",
-        "governance"
-      ],
       "properties": {
         "enabled": {
           "type": "boolean"
         },
         "backend": {
           "type": "string",
-          "enum": ["native", "python"]
+          "enum": ["file", "unconfigured"]
+        },
+        "storage": {
+          "type": "string",
+          "enum": ["project-global", "workspace"]
         },
         "pythonCommand": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "deprecated": true
         },
         "rootDir": {
           "type": "string",
@@ -464,11 +449,13 @@
         },
         "defaultWing": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "deprecated": true
         },
         "defaultRoom": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "deprecated": true
         },
         "recallLimit": {
           "type": "integer",
@@ -488,7 +475,8 @@
         "requestTimeoutMs": {
           "type": "integer",
           "minimum": 100,
-          "maximum": 600000
+          "maximum": 600000,
+          "deprecated": true
         },
         "governance": {
           "type": "object",
@@ -543,6 +531,16 @@
             },
             "onShutdown": {
               "type": "boolean"
+            },
+            "minIntervalHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720
+            },
+            "minNewSessions": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
             },
             "maxEntries": {
               "type": "integer",
@@ -914,6 +912,10 @@
             },
             "worktree": {
               "type": "boolean"
+            },
+            "tier": {
+              "type": "string",
+              "enum": ["host", "worktree", "os-sandbox", "container", "ssh"]
             }
           }
         },
@@ -1079,6 +1081,102 @@
                 "type": "string"
               }
             }
+          }
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "defaultTier": {
+          "type": "string",
+          "enum": ["host", "worktree", "os-sandbox", "container", "ssh"]
+        },
+        "fallbackAllowed": { "type": "boolean" },
+        "network": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "policy": {
+              "type": "string",
+              "enum": ["none", "loopback", "allowlist", "full"]
+            },
+            "allowedHosts": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "escalation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "type": "string", "enum": ["prompt", "deny"] },
+            "rememberApprovedHosts": { "type": "boolean" }
+          }
+        },
+        "windows": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": { "type": "string", "enum": ["auto", "restricted-token", "elevated-user", "fallback"] },
+            "elevatedUser": { "type": "string", "minLength": 1 },
+            "cleanupAclOnExit": { "type": "boolean" },
+            "maxProcesses": { "type": "integer", "minimum": 1, "maximum": 1024 },
+            "maxMemoryMb": { "type": "integer", "minimum": 64, "maximum": 65536 }
+          }
+        },
+        "container": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "image": { "type": "string", "minLength": 1 },
+            "reuseSession": { "type": "boolean" },
+            "memoryMb": { "type": "integer", "minimum": 64, "maximum": 65536 },
+            "pidsLimit": { "type": "integer", "minimum": 8, "maximum": 4096 }
+          }
+        },
+        "ssh": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "host": { "type": "string" },
+            "remoteCwd": { "type": "string" },
+            "connectTimeoutSec": { "type": "integer", "minimum": 1, "maximum": 300 },
+            "controlPersistSec": { "type": "integer", "minimum": 0, "maximum": 86400 }
+          }
+        }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "storage": { "type": "string", "enum": ["project-global", "workspace"] },
+        "rootDir": { "type": "string" },
+        "persist": { "type": "boolean" },
+        "redactionMode": { "type": "string", "enum": ["full", "preview", "disabled"] },
+        "maxBufferEvents": { "type": "integer", "minimum": 10, "maximum": 50000 },
+        "maxFileBytes": { "type": "integer", "minimum": 4096, "maximum": 1073741824 },
+        "maxFiles": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "otlp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "endpoint": { "type": "string" },
+            "tracesEndpoint": { "type": "string" },
+            "serviceName": { "type": "string", "minLength": 1 },
+            "headers": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "flushIntervalMs": { "type": "integer", "minimum": 200, "maximum": 300000 },
+            "maxBatchSize": { "type": "integer", "minimum": 1, "maximum": 1000 },
+            "timeoutMs": { "type": "integer", "minimum": 200, "maximum": 120000 }
           }
         }
       }
