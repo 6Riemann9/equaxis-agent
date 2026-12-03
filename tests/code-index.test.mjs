@@ -290,3 +290,30 @@ test("collectEditedFilesFromCheckpoints reads recent edits newest-first", (t) =>
   assert.deepEqual(collectEditedFilesFromCheckpoints(path.join(root, "nope")), []);
 });
 
+test("collectEditedFilesFromCheckpoints stays deterministic when checkpoints share the same millisecond", (t) => {
+  const root = workspace(t);
+  const fileA = path.join(root, "src", "a.ts");
+  const fileB = path.join(root, "src", "b.ts");
+  fs.writeFileSync(fileA, "export const a = 1;\n");
+  fs.writeFileSync(fileB, "export const b = 2;\n");
+
+  const cp1 = createCheckpoint({ projectRoot: root, id: "cp-1", files: [fileA], reason: "edit a" });
+  const cp2 = createCheckpoint({ projectRoot: root, id: "cp-2", files: [fileA, fileB], reason: "edit a+b" });
+  assert.ok(cp2.createdSeq > cp1.createdSeq);
+
+  // 强制覆写为同一毫秒时间但保留 createdSeq，验证同毫秒平手时仍严格最新优先
+  const sharedTimestamp = "2026-12-03T12:00:00.000Z";
+  for (const id of ["cp-1", "cp-2"]) {
+    const metaPath = path.join(root, ".pi", "runtime", "checkpoints", id, "meta.json");
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    meta.createdAt = sharedTimestamp;
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
+  }
+
+  const edits = collectEditedFilesFromCheckpoints(root);
+  assert.equal(edits.length, 2);
+  assert.equal(edits[0].checkpointId, "cp-2", "newest checkpoint first on same-millisecond tie");
+  assert.equal(edits[1].checkpointId, "cp-2");
+  assert.equal(edits[1].file, "src/b.ts");
+});
+
