@@ -7,9 +7,60 @@ mod windows_sandbox;
 use pty_engine::{PtyEvent, PtyEventSink, PtyManager};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{self, BufRead, BufReader, Stdout, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Stdout, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use windows_sandbox::{SandboxEvent, SandboxEventSink, SandboxManager};
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run { suppress_tty_notice: bool },
+    ShowHelp,
+    ShowVersion,
+    UnknownArg(String),
+}
+
+fn parse_cli_action(args: &[String]) -> CliAction {
+    let mut suppress_tty_notice = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return CliAction::ShowHelp,
+            "-V" | "--version" => return CliAction::ShowVersion,
+            "--stdio" => suppress_tty_notice = true,
+            other => return CliAction::UnknownArg(other.to_string()),
+        }
+    }
+    CliAction::Run {
+        suppress_tty_notice,
+    }
+}
+
+fn format_help_text() -> String {
+    format!(
+        "equaxis-native v{ver}\n\
+Equaxis Desktop 无界面后台原生引擎（通过 stdin/stdout 收发 NDJSON-RPC 帧，并非图形界面客户端）。\n\
+\n\
+用法:\n\
+  equaxis-native [--stdio]     启动 NDJSON-RPC 循环（--stdio 显式静默交互终端提示）\n\
+  equaxis-native --version     显示版本号\n\
+  equaxis-native --help        显示本帮助信息\n\
+\n\
+启动桌面图形界面:\n\
+  请在 Equaxis 仓库根目录运行 `npm run desktop`（或安装 Equaxis Desktop 安装包）。\n\
+\n\
+手动测试示例:\n\
+  输入 {{\"id\":1,\"method\":\"health.ping\"}} 回车即可返回 JSON 响应，关闭窗口或按 Ctrl+C 退出。\n",
+        ver = env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn format_interactive_notice() -> String {
+    format!(
+        "[equaxis-native v{ver}] 这是无界面 Rust 原生引擎（NDJSON-RPC 后台服务，由 Equaxis Desktop 自动调用）。\n\
+         若需打开图形桌面界面，请使用 Equaxis Desktop 客户端或运行 `npm run desktop`。\n\
+         当前正在等待 stdin 的 NDJSON 请求 — 可输入 {{\"id\":1,\"method\":\"health.ping\"}} 回车测试，或按 Ctrl+C / 关闭窗口退出。",
+        ver = env!("CARGO_PKG_VERSION")
+    )
+}
 
 #[derive(Debug, Deserialize)]
 struct RpcRequest {
@@ -188,6 +239,33 @@ fn spawn_rpc_worker_pool(
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let suppress_tty_notice = match parse_cli_action(&args) {
+        CliAction::ShowHelp => {
+            print!("{}", format_help_text());
+            return;
+        }
+        CliAction::ShowVersion => {
+            println!("equaxis-native {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        CliAction::UnknownArg(flag) => {
+            eprintln!(
+                "equaxis-native: 未知参数 `{}`，请使用 `--help` 查看用法。",
+                flag
+            );
+            std::process::exit(2);
+        }
+        CliAction::Run {
+            suppress_tty_notice,
+        } => suppress_tty_notice,
+    };
+
+    if !suppress_tty_notice && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        // 仅在直接交互式终端（如双击 .exe 打开黑窗）时向 stderr 打印引导提示，管道通信保持完全静默。
+        eprintln!("{}", format_interactive_notice());
+    }
+
     let writer = RpcWriter::new();
     let event_writer = writer.clone();
     let sink: PtyEventSink = Arc::new(move |ev| match ev {
@@ -328,5 +406,45 @@ mod tests {
 
         let bad_write = dispatch_request("fs.write", serde_json::json!({}), &pty, &sbx).unwrap_err();
         assert!(bad_write.contains("Invalid params"));
+    }
+
+    #[test]
+    fn cli_action_and_tty_notice_behave_as_expected() {
+        assert_eq!(
+            parse_cli_action(&[]),
+            CliAction::Run {
+                suppress_tty_notice: false
+            }
+        );
+        assert_eq!(
+            parse_cli_action(&["--stdio".to_string()]),
+            CliAction::Run {
+                suppress_tty_notice: true
+            }
+        );
+        assert_eq!(parse_cli_action(&["-h".to_string()]), CliAction::ShowHelp);
+        assert_eq!(
+            parse_cli_action(&["--help".to_string()]),
+            CliAction::ShowHelp
+        );
+        assert_eq!(
+            parse_cli_action(&["-V".to_string()]),
+            CliAction::ShowVersion
+        );
+        assert_eq!(
+            parse_cli_action(&["--version".to_string()]),
+            CliAction::ShowVersion
+        );
+        assert_eq!(
+            parse_cli_action(&["--bogus".to_string()]),
+            CliAction::UnknownArg("--bogus".to_string())
+        );
+
+        let help = format_help_text();
+        assert!(help.contains("Equaxis Desktop"));
+        assert!(help.contains("health.ping"));
+        let notice = format_interactive_notice();
+        assert!(notice.contains("Equaxis Desktop"));
+        assert!(notice.contains("health.ping"));
     }
 }
