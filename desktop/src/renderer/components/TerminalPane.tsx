@@ -1,8 +1,8 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Eraser, Plus, Send, X } from "lucide-react";
+import { Check, ChevronRight, Eraser, MoreHorizontal, Plus, Send, X } from "lucide-react";
 import {
   decodeBase64ToUint8Array,
   encodeUtf8ToBase64,
@@ -10,6 +10,57 @@ import {
 } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { buildCodeFontStack, useDesktopStore, type TerminalTabItem } from "../store/useDesktopStore";
+
+export interface TerminalPrefs {
+  cursorStyle: "block" | "bar" | "underline";
+  cursorBlink: boolean;
+  copyOnSelect: boolean;
+  scrollback: 1000 | 4000 | 10000 | 25000;
+}
+
+const TERMINAL_PREFS_KEY = "equaxis.desktop.terminalPrefs.v1";
+
+const DEFAULT_TERMINAL_PREFS: TerminalPrefs = {
+  cursorStyle: "block",
+  cursorBlink: true,
+  copyOnSelect: false,
+  scrollback: 4000
+};
+
+function readTerminalPrefs(): TerminalPrefs {
+  try {
+    const raw = localStorage.getItem(TERMINAL_PREFS_KEY);
+    if (!raw) return DEFAULT_TERMINAL_PREFS;
+    const parsed = JSON.parse(raw) as Partial<TerminalPrefs>;
+    const cursorStyle =
+      parsed.cursorStyle === "bar" || parsed.cursorStyle === "underline"
+        ? parsed.cursorStyle
+        : "block";
+    const scrollback =
+      parsed.scrollback === 1000 ||
+      parsed.scrollback === 4000 ||
+      parsed.scrollback === 10000 ||
+      parsed.scrollback === 25000
+        ? parsed.scrollback
+        : 4000;
+    return {
+      cursorStyle,
+      cursorBlink: typeof parsed.cursorBlink === "boolean" ? parsed.cursorBlink : true,
+      copyOnSelect: Boolean(parsed.copyOnSelect),
+      scrollback
+    };
+  } catch {
+    return DEFAULT_TERMINAL_PREFS;
+  }
+}
+
+function writeTerminalPrefs(prefs: TerminalPrefs): void {
+  try {
+    localStorage.setItem(TERMINAL_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 const DARK_XTERM_THEME = {
   background: "#111418",
@@ -59,10 +110,15 @@ const LIGHT_XTERM_THEME = {
   brightWhite: "#FFFFFF"
 };
 
+// 防止跨组件切换或 StrictMode 重复创建 PTY
+const pendingPtySpawns = new Set<string>();
+
 interface TerminalSurfaceProps {
   tab: TerminalTabItem;
   active: boolean;
   paneVisible: boolean;
+  compact?: boolean;
+  prefs: TerminalPrefs;
   registerClearHandler: (tabId: string, fn: () => void) => void;
 }
 
@@ -70,6 +126,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   tab,
   active,
   paneVisible,
+  compact = false,
+  prefs,
   registerClearHandler
 }) => {
   const theme = useDesktopStore((s) => s.theme);
@@ -83,23 +141,31 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const ptyIdRef = useRef<string | null>(tab.ptyId);
+  const prefsRef = useRef<TerminalPrefs>(prefs);
+  prefsRef.current = prefs;
 
   useEffect(() => {
     ptyIdRef.current = tab.ptyId;
   }, [tab.ptyId]);
+
+  const effectiveFontSize = compact
+    ? Math.max(10, Math.min(13, (codeFontSize || 13) - 2))
+    : Math.max(11, Math.min(18, codeFontSize || 13));
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     const api = getDesktopClient();
+    const initialPrefs = prefsRef.current;
     const term = new Terminal({
-      cursorBlink: true,
-      fontSize: Math.max(11, Math.min(18, codeFontSize || 13)),
-      lineHeight: 1.4,
+      cursorStyle: initialPrefs.cursorStyle,
+      cursorBlink: initialPrefs.cursorBlink,
+      fontSize: effectiveFontSize,
+      lineHeight: compact ? 1.32 : 1.4,
       fontFamily: buildCodeFontStack(codeFont),
       theme: theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
-      scrollback: 4000,
+      scrollback: initialPrefs.scrollback,
       allowProposedApi: true
     });
     const fitAddon = new FitAddon();
@@ -183,6 +249,14 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       });
     });
 
+    const selectionDisposable = term.onSelectionChange(() => {
+      if (!prefsRef.current.copyOnSelect) return;
+      const selected = term.getSelection();
+      if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(selected).catch(() => undefined);
+      }
+    });
+
     const resizeDisposable = term.onResize(({ cols, rows }) => {
       const pid = ptyIdRef.current;
       if (!pid) return;
@@ -198,24 +272,54 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       }
     };
 
+    // 如果 tab 已携带活跃 PTY（如缩小预览与分屏之间切换），直接复用并回放近期输出
+    const latestTab =
+      useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id) ?? tab;
+
+    if (latestTab.recentOutput) {
+      const normalized = latestTab.recentOutput.replace(/\r?\n/g, "\r\n");
+      term.write(normalized);
+    }
+
     window.requestAnimationFrame(() => {
       safeFit();
+      const liveTab =
+        useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id) ?? latestTab;
+
+      if (liveTab.ptyId && liveTab.status !== "exited") {
+        ptyIdRef.current = liveTab.ptyId;
+        void api
+          .ptyResize({
+            id: liveTab.ptyId,
+            cols: Math.max(40, term.cols || 80),
+            rows: Math.max(10, term.rows || 24)
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      if (liveTab.status === "exited" || pendingPtySpawns.has(tab.id)) {
+        return;
+      }
+
+      pendingPtySpawns.add(tab.id);
       const cols = Math.max(40, term.cols || 80);
       const rows = Math.max(12, term.rows || 24);
       void api
-        .ptySpawn({ cwd: tab.cwd, cols, rows })
+        .ptySpawn({ cwd: liveTab.cwd, cols, rows })
         .then((res) => {
-          if (disposed) {
-            void api.ptyKill({ id: res.id }).catch(() => undefined);
-            return;
-          }
-          ptyIdRef.current = res.id;
+          pendingPtySpawns.delete(tab.id);
           const shellBase = res.shell.split(/[/\\]/).pop() || "shell";
           setTerminalTabPty(tab.id, res.id, shellBase);
+          if (disposed) return;
+          ptyIdRef.current = res.id;
           safeFit();
-          void api.ptyResize({ id: res.id, cols: term.cols, rows: term.rows }).catch(() => undefined);
+          void api
+            .ptyResize({ id: res.id, cols: term.cols, rows: term.rows })
+            .catch(() => undefined);
         })
         .catch((err) => {
+          pendingPtySpawns.delete(tab.id);
           if (!disposed) {
             term.writeln(
               `\r\n[PTY spawn failed: ${err instanceof Error ? err.message : String(err)}]`
@@ -234,22 +338,20 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       flushPendingOutput();
       ro.disconnect();
       inputDisposable.dispose();
+      selectionDisposable.dispose();
       resizeDisposable.dispose();
       unsubData();
       unsubExit();
-      const pid = ptyIdRef.current;
-      if (pid) {
-        void api.ptyKill({ id: pid }).catch(() => undefined);
-      }
+      // 不在这里 kill PTY，保证缩小化悬浮与分屏布局调整时保留终端会话；仅关闭标签/窗口时由 store 销毁
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
     };
-    // Intentionally mount once per tab ID
+    // Intentionally mount once per tab ID / surface mode
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id]);
+  }, [tab.id, compact]);
 
-  // Sync theme, font family and font size dynamically
+  // Sync theme, font family, font size and terminal options dynamically
   useEffect(() => {
     if (termRef.current) {
       termRef.current.options.theme = theme === "dark" ? DARK_XTERM_THEME : LIGHT_XTERM_THEME;
@@ -259,7 +361,15 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
-    term.options.fontSize = Math.max(11, Math.min(18, codeFontSize || 13));
+    term.options.cursorStyle = prefs.cursorStyle;
+    term.options.cursorBlink = prefs.cursorBlink;
+    term.options.scrollback = prefs.scrollback;
+  }, [prefs]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontSize = effectiveFontSize;
     term.options.fontFamily = buildCodeFontStack(codeFont);
     if (active && paneVisible) {
       try {
@@ -268,7 +378,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
         // ignore
       }
     }
-  }, [codeFont, codeFontSize, active, paneVisible]);
+  }, [codeFont, effectiveFontSize, active, paneVisible]);
 
   // Refit & focus when tab becomes visible
   useEffect(() => {
@@ -276,13 +386,15 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       window.requestAnimationFrame(() => {
         try {
           fitRef.current?.fit();
-          termRef.current?.focus();
+          if (!compact) {
+            termRef.current?.focus();
+          }
         } catch {
           // ignore
         }
       });
     }
-  }, [active, paneVisible]);
+  }, [active, paneVisible, compact]);
 
   return (
     <div
@@ -292,10 +404,15 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   );
 };
 
-export const TerminalPane: React.FC = () => {
+export interface TerminalPaneProps {
+  compact?: boolean;
+}
+
+export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false }) => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
   const openPanes = useDesktopStore((s) => s.openPanes);
+  const minimizedPanes = useDesktopStore((s) => s.minimizedPanes);
   const maximizedPane = useDesktopStore((s) => s.maximizedPane);
   const terminalTabs = useDesktopStore((s) => s.terminalTabs);
   const activeTerminalTabId = useDesktopStore((s) => s.activeTerminalTabId);
@@ -305,10 +422,48 @@ export const TerminalPane: React.FC = () => {
   const setActiveTerminalTab = useDesktopStore((s) => s.setActiveTerminalTab);
   const appendToComposer = useDesktopStore((s) => s.appendToComposer);
 
+  const [prefs, setPrefs] = useState<TerminalPrefs>(() => readTerminalPrefs());
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [subMenu, setSubMenu] = useState<"cursor" | "scrollback" | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const clearHandlersRef = useRef<Record<string, () => void>>({});
+
+  const isZh = locale === "zh";
   const activeTab = terminalTabs.find((t) => t.id === activeTerminalTabId) ?? null;
-  const paneVisible =
-    openPanes.includes("terminal") && (!maximizedPane || maximizedPane === "terminal");
+  const paneVisible = compact
+    ? minimizedPanes.includes("terminal")
+    : openPanes.includes("terminal") && (!maximizedPane || maximizedPane === "terminal");
+
+  useEffect(() => {
+    if (!menuOpen) {
+      setSubMenu(null);
+      return;
+    }
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
+
+  const updatePrefs = (patch: Partial<TerminalPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      writeTerminalPrefs(next);
+      return next;
+    });
+  };
 
   const handleClear = () => {
     if (!activeTab) return;
@@ -320,16 +475,42 @@ export const TerminalPane: React.FC = () => {
     const tail = activeTab.recentOutput.trim().slice(-2400);
     appendToComposer(
       `${
-        locale === "zh"
+        isZh
           ? "以下是我集成终端的近期输出，请帮我分析："
           : "Recent output from my integrated terminal:"
       }\n\`\`\`terminal\n${tail}\n\`\`\``
     );
   };
 
+  if (compact) {
+    return (
+      <div className="h-full w-full overflow-hidden bg-[var(--bg-canvas)] p-2">
+        {terminalTabs.length === 0 ? (
+          <div className="flex h-full items-center justify-center font-mono text-[11px] text-[var(--text-muted)]">
+            {isZh ? "等待启动终端..." : "Terminal idle"}
+          </div>
+        ) : (
+          terminalTabs.map((tab) => (
+            <TerminalSurface
+              key={`${tab.id}-compact`}
+              tab={tab}
+              active={tab.id === activeTerminalTabId}
+              paneVisible={paneVisible}
+              compact
+              prefs={prefs}
+              registerClearHandler={(id, fn) => {
+                clearHandlersRef.current[id] = fn;
+              }}
+            />
+          ))
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Sub-toolbar: Tabs & Actions */}
+      {/* Sub-toolbar: Tabs, Actions & Terminal More Menu */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5">
         <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
           {terminalTabs.map((tab) => {
@@ -380,9 +561,9 @@ export const TerminalPane: React.FC = () => {
           </button>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
           {activeTab && (
-            <span className="hidden max-w-[160px] truncate font-mono text-[10px] text-[var(--text-muted)] xl:inline">
+            <span className="hidden max-w-[140px] truncate font-mono text-[10px] text-[var(--text-muted)] xl:inline">
               {activeTab.cwd}
             </span>
           )}
@@ -407,11 +588,136 @@ export const TerminalPane: React.FC = () => {
             <Send className="h-3 w-3 text-[var(--accent-primary)]" />
             <span>{translate(locale, "terminalSendOutput")}</span>
           </button>
+
+          <button
+            type="button"
+            data-testid="terminal-more-menu-btn"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            title={isZh ? "终端选项" : "Terminal options"}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              menuOpen
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" />
+          </button>
+
+          {menuOpen && (
+            <div
+              role="menu"
+              aria-label={isZh ? "终端选项" : "Terminal options"}
+              className="absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+              style={{ boxShadow: "var(--shadow-popover)" }}
+            >
+              {/* Cursor style */}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => setSubMenu(subMenu === "cursor" ? null : "cursor")}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "光标样式" : "Cursor style"}</span>
+                <span className="flex items-center gap-1 font-mono text-[11px] capitalize text-[var(--text-muted)]">
+                  {prefs.cursorStyle}
+                  <ChevronRight
+                    className={`h-3 w-3 transition-transform ${subMenu === "cursor" ? "rotate-90" : ""}`}
+                  />
+                </span>
+              </button>
+
+              {subMenu === "cursor" && (
+                <div className="mx-1 mb-1 grid grid-cols-3 gap-1 rounded-lg bg-[var(--bg-canvas)] p-1">
+                  {(["block", "bar", "underline"] as const).map((styleOpt) => (
+                    <button
+                      key={styleOpt}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={prefs.cursorStyle === styleOpt}
+                      onClick={() => updatePrefs({ cursorStyle: styleOpt })}
+                      className={`rounded-md py-1 text-center font-mono text-[11px] capitalize transition-colors ${
+                        prefs.cursorStyle === styleOpt
+                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      {styleOpt}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Blink cursor */}
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={prefs.cursorBlink}
+                onClick={() => updatePrefs({ cursorBlink: !prefs.cursorBlink })}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "光标闪烁" : "Blink cursor"}</span>
+                {prefs.cursorBlink && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+              </button>
+
+              {/* Copy on select */}
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={prefs.copyOnSelect}
+                onClick={() => updatePrefs({ copyOnSelect: !prefs.copyOnSelect })}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "选中即复制" : "Copy on select"}</span>
+                {prefs.copyOnSelect && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+              </button>
+
+              {/* Scrollback */}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => setSubMenu(subMenu === "scrollback" ? null : "scrollback")}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "回滚行数" : "Scrollback"}</span>
+                <span className="flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)]">
+                  {prefs.scrollback.toLocaleString()} {isZh ? "行" : "lines"}
+                  <ChevronRight
+                    className={`h-3 w-3 transition-transform ${
+                      subMenu === "scrollback" ? "rotate-90" : ""
+                    }`}
+                  />
+                </span>
+              </button>
+
+              {subMenu === "scrollback" && (
+                <div className="mx-1 mt-0.5 grid grid-cols-2 gap-1 rounded-lg bg-[var(--bg-canvas)] p-1">
+                  {([1000, 4000, 10000, 25000] as const).map((lines) => (
+                    <button
+                      key={lines}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={prefs.scrollback === lines}
+                      onClick={() => updatePrefs({ scrollback: lines })}
+                      className={`rounded-md py-1 text-center font-mono text-[11px] transition-colors ${
+                        prefs.scrollback === lines
+                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      {lines.toLocaleString()}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Terminal Viewport */}
-      <div className="min-h-0 flex-1 bg-[var(--bg-canvas)]">
+      <div className="min-h-0 flex-1 bg-[var(--bg-canvas)] p-1.5">
         {terminalTabs.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
             <p>{translate(locale, "terminalNoTabs")}</p>
@@ -431,6 +737,7 @@ export const TerminalPane: React.FC = () => {
               tab={tab}
               active={tab.id === activeTerminalTabId}
               paneVisible={paneVisible}
+              prefs={prefs}
               registerClearHandler={(id, fn) => {
                 clearHandlersRef.current[id] = fn;
               }}

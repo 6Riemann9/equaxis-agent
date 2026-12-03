@@ -1,14 +1,20 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   CheckCircle2,
-  Columns2,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   FilePenLine,
   GitCompare,
+  ListTree,
   MessageSquarePlus,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
-  Rows2,
+  Search,
   Send,
   Sparkles,
   Trash2,
@@ -20,6 +26,7 @@ import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 type DiffLayoutMode = "unified" | "split";
+type FileListPosition = "auto" | "left" | "right";
 
 interface SplitRow {
   left: GitDiffLine | null;
@@ -68,6 +75,7 @@ interface ActiveDraft {
 
 export const ChangesPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const gitStatus = useDesktopStore((s) => s.gitStatus);
   const gitDiff = useDesktopStore((s) => s.gitDiff);
   const reviewComments = useDesktopStore((s) => s.reviewComments);
   const addReviewComment = useDesktopStore((s) => s.addReviewComment);
@@ -75,24 +83,96 @@ export const ChangesPane: React.FC = () => {
   const discardGitFile = useDesktopStore((s) => s.discardGitFile);
   const refreshGit = useDesktopStore((s) => s.refreshGit);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
 
+  const isZh = locale === "zh";
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>("unified");
+  const [showFiles, setShowFiles] = useState(true);
+  const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
+  const [wordWrap, setWordWrap] = useState(false);
+  const [hideWhitespace, setHideWhitespace] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [draft, setDraft] = useState<ActiveDraft | null>(null);
   const [commentBody, setCommentBody] = useState("");
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [paneWidth, setPaneWidth] = useState(720);
 
-  const files = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
-  const activeFile: GitDiffFile | null = useMemo(() => {
-    if (files.length === 0) return null;
-    if (selectedFilePath) {
-      const found = files.find((f) => f.path === selectedFilePath);
-      if (found) return found;
-    }
-    return files[0];
-  }, [files, selectedFilePath]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const fileSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    setPaneWidth(el.clientWidth || 720);
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.width > 0) {
+          setPaneWidth(entry.contentRect.width);
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
+
+  const rawFiles = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
+
+  const processedFiles = useMemo<GitDiffFile[]>(() => {
+    const q = findQuery.trim().toLowerCase();
+    return rawFiles
+      .map((file) => {
+        const hunks = file.hunks
+          .map((hunk) => {
+            const filteredLines = hunk.lines.filter((line) => {
+              if (hideWhitespace && line.type !== "context" && line.content.trim() === "") {
+                return false;
+              }
+              return true;
+            });
+            return { ...hunk, lines: filteredLines };
+          })
+          .filter((hunk) => {
+            if (!q) return hunk.lines.length > 0 || file.binary;
+            if (file.path.toLowerCase().includes(q)) return true;
+            return hunk.lines.some((l) => l.content.toLowerCase().includes(q));
+          });
+        return { ...file, hunks };
+      })
+      .filter((file) => {
+        if (!q) return true;
+        return file.path.toLowerCase().includes(q) || file.hunks.length > 0;
+      });
+  }, [rawFiles, findQuery, hideWhitespace]);
+
+  const activeFilePath = selectedFilePath ?? processedFiles[0]?.path ?? null;
 
   const openDraftForLine = (
     filePath: string,
@@ -131,6 +211,30 @@ export const ChangesPane: React.FC = () => {
     } finally {
       setRefreshing(false);
     }
+  };
+
+  const handleCollapseAll = () => {
+    const next: Record<string, boolean> = {};
+    for (const f of rawFiles) {
+      next[f.path] = true;
+    }
+    setCollapsedFiles(next);
+  };
+
+  const handleExpandAll = () => {
+    setCollapsedFiles({});
+  };
+
+  const handleSelectFile = (filePath: string) => {
+    setSelectedFilePath(filePath);
+    setCollapsedFiles((prev) => ({ ...prev, [filePath]: false }));
+    window.requestAnimationFrame(() => {
+      fileSectionRefs.current[filePath]?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
+
+  const cycleFileListPosition = () => {
+    setFileListPos((prev) => (prev === "auto" ? "left" : prev === "left" ? "right" : "auto"));
   };
 
   const renderCommentBoxes = (filePath: string, side: "old" | "new", lineNum: number | null) => {
@@ -216,147 +320,39 @@ export const ChangesPane: React.FC = () => {
       <div className="flex h-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-center">
         <RefreshCw className="mb-2.5 h-6 w-6 animate-spin text-[var(--accent-primary)]/85" />
         <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-          {locale === "zh" ? "正在扫描 Git 变更..." : "Scanning Git changes..."}
+          {isZh ? "正在扫描 Git 变更..." : "Scanning Git changes..."}
         </p>
       </div>
     );
   }
 
-  if (files.length === 0) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-center">
-        <CheckCircle2 className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/85" />
-        <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-          {translate(locale, "diffNoChanges")}
-        </p>
-        <button
-          type="button"
-          onClick={() => void handleRefresh()}
-          className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-        >
-          <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
-          <span>{locale === "zh" ? "刷新变更" : "Refresh"}</span>
-        </button>
-      </div>
-    );
-  }
+  const effectivePos: "left" | "right" | "top" =
+    fileListPos === "right"
+      ? "right"
+      : fileListPos === "left"
+        ? "left"
+        : paneWidth >= 560
+          ? "left"
+          : "top";
 
-  return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 py-2">
-        <div className="flex items-center gap-2">
-          <span className="tabular-nums text-[11.5px] font-medium text-[var(--text-secondary)]">
-            {files.length} {translate(locale, "diffFilesCount")}
-          </span>
-          <span className="tabular-nums font-mono text-[11px] font-medium text-[var(--diff-add-text)]">
-            +{gitDiff?.added ?? 0}
-          </span>
-          <span className="tabular-nums font-mono text-[11px] font-medium text-[var(--diff-del-text)]">
-            -{gitDiff?.removed ?? 0}
-          </span>
-          <button
-            type="button"
-            onClick={() => void handleRefresh()}
-            title={locale === "zh" ? "刷新 Git Diff" : "Refresh Git Diff"}
-            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {/* Unified / Side-by-Side Toggle */}
-          <div className="flex overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-            <button
-              type="button"
-              onClick={() => setLayoutMode("unified")}
-              className={`inline-flex items-center gap-1 px-2 py-1 text-[10.5px] font-medium transition-colors ${
-                layoutMode === "unified"
-                  ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Rows2 className="h-3 w-3" />
-              <span>{translate(locale, "diffUnified")}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setLayoutMode("split")}
-              className={`inline-flex items-center gap-1 border-l border-[var(--border-subtle)] px-2 py-1 text-[10.5px] font-medium transition-colors ${
-                layoutMode === "split"
-                  ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Columns2 className="h-3 w-3" />
-              <span>{translate(locale, "diffSplit")}</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() =>
-              void sendPrompt(
-                locale === "zh"
-                  ? "/code-review 请审查当前工作区全部 Git Diff 变更，重点排查逻辑缺陷、边界与安全问题。"
-                  : "/code-review Please review all current Git diff changes for bugs, edge cases, and security issues."
-              )
-            }
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]"
-          >
-            <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" />
-            <span>/code-review</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              void sendPrompt(
-                locale === "zh"
-                  ? "/ultrareview 请对当前工作区 Git Diff 执行深度多维度审查（并发安全、边界条件、性能瓶颈与架构一致性）。"
-                  : "/ultrareview Perform a deep multi-angle code review of the current Git diff covering concurrency, edge cases, performance, and architecture."
-              )
-            }
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50 hover:bg-[var(--bg-elevated)]"
-          >
-            <Zap className="h-3 w-3 text-[var(--status-warn)]" />
-            <span>/ultrareview</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Queued Inline Comments Immediate Send Bar */}
-      {reviewComments.length > 0 && (
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--accent-primary)]/25 bg-[var(--accent-soft)] px-3 py-1.5">
-          <span className="text-[11px] font-medium text-[var(--text-primary)]">
-            {reviewComments.length} {translate(locale, "queuedReviewComments")}
-          </span>
-          <button
-            type="button"
-            onClick={() =>
-              void sendPrompt(
-                locale === "zh"
-                  ? "请根据以下精确到代码行的评审意见定向修改代码："
-                  : "Please update the code according to these line-level review comments:"
-              )
-            }
-            className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
-          >
-            <Send className="h-3 w-3" />
-            {translate(locale, "diffSendCommentsNow", { count: reviewComments.length })}
-          </button>
-        </div>
-      )}
-
-      {/* Changed File Strip */}
-      <div className="max-h-36 space-y-0.5 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/30 p-1.5">
-        {files.map((file) => {
-          const active = activeFile?.path === file.path;
+  const fileSidebarNode =
+    showFiles && rawFiles.length > 0 ? (
+    <aside
+      className={`flex shrink-0 flex-col overflow-hidden bg-[var(--bg-sidebar)] ${
+        effectivePos === "top"
+          ? "max-h-36 border-b border-[var(--border-subtle)]"
+          : effectivePos === "right"
+            ? "w-52 border-l border-[var(--border-subtle)]"
+            : "w-52 border-r border-[var(--border-subtle)]"
+      }`}
+    >
+      <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
+        {processedFiles.map((file) => {
+          const active = activeFilePath === file.path;
           return (
             <div
               key={file.path}
-              className={`group flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] transition-colors ${
+              className={`group flex items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11.5px] transition-colors ${
                 active
                   ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -364,37 +360,27 @@ export const ChangesPane: React.FC = () => {
             >
               <button
                 type="button"
-                onClick={() => setSelectedFilePath(file.path)}
+                onClick={() => handleSelectFile(file.path)}
                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
               >
                 <GitCompare className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
                 <span className="truncate font-mono text-[11px]">{file.path}</span>
               </button>
 
-              <div className="flex shrink-0 items-center gap-1.5">
-                <span className="tabular-nums font-mono text-[10.5px]">
+              <div className="flex shrink-0 items-center gap-1">
+                <span className="tabular-nums font-mono text-[10px]">
                   <span className="text-[var(--diff-add-text)]">+{file.added}</span>{" "}
                   <span className="text-[var(--diff-del-text)]">-{file.removed}</span>
                 </span>
-                {file.status !== "deleted" && (
-                  <button
-                    type="button"
-                    onClick={() => void openFileEditor(file.path)}
-                    title={locale === "zh" ? "在编辑器中打开" : "Open in editor"}
-                    className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100"
-                  >
-                    <FilePenLine className="h-3 w-3" />
-                  </button>
-                )}
                 {confirmDiscardPath === file.path ? (
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-0.5">
                     <button
                       type="button"
                       onClick={() => {
                         setConfirmDiscardPath(null);
                         void discardGitFile(file.path);
                       }}
-                      className="rounded bg-[var(--status-danger)] px-1.5 py-0.5 text-[10px] font-medium text-white"
+                      className="rounded bg-[var(--status-danger)] px-1 py-0.5 text-[9.5px] font-medium text-white"
                     >
                       {translate(locale, "diffDiscard")}
                     </button>
@@ -403,7 +389,7 @@ export const ChangesPane: React.FC = () => {
                       onClick={() => setConfirmDiscardPath(null)}
                       className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     >
-                      <X className="h-3 w-3" />
+                      <X className="h-2.5 w-2.5" />
                     </button>
                   </div>
                 ) : (
@@ -422,152 +408,564 @@ export const ChangesPane: React.FC = () => {
         })}
       </div>
 
-      {/* Diff Hunks Area */}
-      <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-input)]/40 font-mono text-[11.5px] leading-[1.58]">
-        {activeFile && activeFile.binary ? (
-          <div className="p-4 text-[12px] text-[var(--text-muted)]">
-            {translate(locale, "diffBinary")}
-          </div>
-        ) : activeFile ? (
-          activeFile.hunks.map((hunk, hIdx) => (
-            <div key={`${activeFile.path}-hunk-${hIdx}`} className="border-b border-[var(--border-subtle)]">
-              <div className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-1 text-[10.5px] text-[var(--accent-primary)]">
-                {hunk.header}
-              </div>
+      {/* Uncommitted Summary Footer */}
+      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-2.5 py-1.5 text-[10.5px] text-[var(--text-muted)]">
+        <span>{isZh ? "未提交变更" : "Uncommitted changes"}</span>
+        <span className="tabular-nums font-mono">
+          {processedFiles.length}/{rawFiles.length}
+        </span>
+      </div>
+    </aside>
+  ) : null;
 
-              {layoutMode === "unified" ? (
-                <div>
-                  {hunk.lines.map((line, lIdx) => {
-                    const side: "old" | "new" = line.type === "del" ? "old" : "new";
-                    const targetLine = side === "old" ? line.oldLine : line.newLine;
-                    const rowBg =
-                      line.type === "add"
-                        ? "bg-[var(--diff-add-bg)]"
-                        : line.type === "del"
-                          ? "bg-[var(--diff-del-bg)]"
-                          : "";
-                    const sign =
-                      line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
-                    const signColor =
-                      line.type === "add"
-                        ? "text-[var(--diff-add-text)]"
-                        : line.type === "del"
-                          ? "text-[var(--diff-del-text)]"
-                          : "text-[var(--text-muted)]";
+  return (
+    <div ref={rootRef} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* Compact Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowFiles((v) => !v)}
+            title={isZh ? "显隐变更文件列表" : "Toggle file list"}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              showFiles
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <ListTree className="h-3.5 w-3.5" />
+          </button>
 
-                    return (
-                      <React.Fragment key={`${hIdx}-${lIdx}`}>
-                        <div className={`group flex items-stretch hover:brightness-105 ${rowBg}`}>
-                          <span className="tabular-nums w-10 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
-                            {line.oldLine ?? ""}
-                          </span>
-                          <span className="tabular-nums w-10 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
-                            {line.newLine ?? ""}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openDraftForLine(activeFile.path, side, targetLine, line.content)
-                            }
-                            title={translate(locale, "diffAddComment")}
-                            className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 transition-opacity hover:bg-[var(--accent-soft)] group-hover:opacity-100"
-                          >
-                            <Plus className="h-3 w-3" />
-                          </button>
-                          <span className={`w-4 shrink-0 select-none text-center ${signColor}`}>
-                            {sign}
-                          </span>
-                          <pre className="m-0 flex-1 overflow-x-auto whitespace-pre pr-3 text-[var(--text-primary)]">
-                            {line.content}
-                          </pre>
-                        </div>
-                        {renderCommentBoxes(activeFile.path, side, targetLine)}
-                      </React.Fragment>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div>
-                  {buildSplitRows(hunk.lines).map((row, rIdx) => (
-                    <React.Fragment key={`${hIdx}-split-${rIdx}`}>
-                      <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
-                        {/* Left (old) */}
-                        <div
-                          className={`group flex min-w-0 items-stretch ${
-                            row.left?.type === "del" ? "bg-[var(--diff-del-bg)]" : ""
-                          }`}
-                        >
-                          <span className="tabular-nums w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
-                            {row.left?.oldLine ?? ""}
-                          </span>
-                          {row.left ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openDraftForLine(
-                                  activeFile.path,
-                                  "old",
-                                  row.left?.oldLine ?? null,
-                                  row.left?.content ?? ""
-                                )
-                              }
-                              title={translate(locale, "diffAddComment")}
-                              className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
-                            >
-                              <Plus className="h-3 w-3" />
-                            </button>
-                          ) : (
-                            <span className="w-5 shrink-0" />
-                          )}
-                          <pre className="m-0 min-w-0 flex-1 overflow-x-auto whitespace-pre pr-2 text-[var(--text-primary)]">
-                            {row.left?.content ?? ""}
-                          </pre>
-                        </div>
+          {gitStatus?.branch && (
+            <span className="max-w-[140px] truncate font-mono text-[11px] font-medium text-[var(--text-secondary)]">
+              {gitStatus.branch}
+            </span>
+          )}
+          <span className="tabular-nums font-mono text-[11px]">
+            <span className="text-[var(--diff-add-text)]">+{gitDiff?.added ?? 0}</span>{" "}
+            <span className="text-[var(--diff-del-text)]">-{gitDiff?.removed ?? 0}</span>
+          </span>
+        </div>
 
-                        {/* Right (new) */}
-                        <div
-                          className={`group flex min-w-0 items-stretch ${
-                            row.right?.type === "add" ? "bg-[var(--diff-add-bg)]" : ""
-                          }`}
-                        >
-                          <span className="tabular-nums w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
-                            {row.right?.newLine ?? ""}
-                          </span>
-                          {row.right ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openDraftForLine(
-                                  activeFile.path,
-                                  "new",
-                                  row.right?.newLine ?? null,
-                                  row.right?.content ?? ""
-                                )
-                              }
-                              title={translate(locale, "diffAddComment")}
-                              className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
-                            >
-                              <Plus className="h-3 w-3" />
-                            </button>
-                          ) : (
-                            <span className="w-5 shrink-0" />
-                          )}
-                          <pre className="m-0 min-w-0 flex-1 overflow-x-auto whitespace-pre pr-2 text-[var(--text-primary)]">
-                            {row.right?.content ?? ""}
-                          </pre>
-                        </div>
-                      </div>
-                      {row.left && renderCommentBoxes(activeFile.path, "old", row.left.oldLine)}
-                      {row.right &&
-                        row.right.type !== "context" &&
-                        renderCommentBoxes(activeFile.path, "new", row.right.newLine)}
-                    </React.Fragment>
-                  ))}
-                </div>
-              )}
+        <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setFindOpen((v) => {
+                const next = !v;
+                if (next) {
+                  window.requestAnimationFrame(() => findInputRef.current?.focus());
+                }
+                return next;
+              });
+            }}
+            title={isZh ? "在变更中搜索" : "Find in changes"}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              findOpen
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              void sendPrompt(
+                isZh
+                  ? "/code-review 请审查当前工作区全部 Git Diff 变更，重点排查逻辑缺陷、边界与安全问题。"
+                  : "/code-review Please review all current Git diff changes for bugs, edge cases, and security issues."
+              )
+            }
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]"
+          >
+            <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" />
+            <span>/code-review</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              void sendPrompt(
+                isZh
+                  ? "/ultrareview 请对当前工作区 Git Diff 执行深度多维度审查（并发安全、边界条件、性能瓶颈与架构一致性）。"
+                  : "/ultrareview Perform a deep multi-angle code review of the current Git diff covering concurrency, edge cases, performance, and architecture."
+              )
+            }
+            className="hidden sm:inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50"
+          >
+            <Zap className="h-3 w-3 text-[var(--status-warn)]" />
+            <span>/ultrareview</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="changes-more-menu-btn"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            title={isZh ? "更多变更选项" : "More diff options"}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              menuOpen
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" />
+          </button>
+
+          {menuOpen && (
+            <div
+              role="menu"
+              aria-label={isZh ? "Changes 选项" : "Changes options"}
+              className="absolute right-0 top-full z-50 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+              style={{ boxShadow: "var(--shadow-popover)" }}
+            >
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={showFiles}
+                onClick={() => setShowFiles((v) => !v)}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "显示文件列表" : "Show files"}</span>
+                {showFiles && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={cycleFileListPosition}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "文件列表位置" : "File list position"}</span>
+                <span className="font-mono text-[11px] capitalize text-[var(--text-muted)]">
+                  {fileListPos === "auto"
+                    ? isZh
+                      ? "自动"
+                      : "Automatic"
+                    : fileListPos === "left"
+                      ? isZh
+                        ? "左侧"
+                        : "Left"
+                      : isZh
+                        ? "右侧"
+                        : "Right"}
+                </span>
+              </button>
+
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setFindOpen(true);
+                  setMenuOpen(false);
+                  window.requestAnimationFrame(() => findInputRef.current?.focus());
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "在变更中搜索" : "Find in changes"}</span>
+                <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleCollapseAll();
+                  setMenuOpen(false);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "折叠所有文件" : "Collapse all files"}</span>
+                <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleExpandAll();
+                  setMenuOpen(false);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "展开所有文件" : "Expand all files"}</span>
+                <ChevronsUpDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              </button>
+
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={layoutMode === "split"}
+                onClick={() => setLayoutMode((m) => (m === "split" ? "unified" : "split"))}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "并排对比视图" : "Side by side"}</span>
+                {layoutMode === "split" && (
+                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={wordWrap}
+                onClick={() => setWordWrap((w) => !w)}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "代码自动换行" : "Word wrap"}</span>
+                {wordWrap && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+              </button>
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={hideWhitespace}
+                onClick={() => setHideWhitespace((v) => !v)}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "隐藏纯空白变更" : "Hide whitespace changes"}</span>
+                {hideWhitespace && (
+                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                )}
+              </button>
+
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  openSettingsAt("code");
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "更多代码设置" : "More settings"}</span>
+                <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  void handleRefresh();
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span>{isZh ? "刷新 Git Diff" : "Refresh"}</span>
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-[var(--text-muted)] ${refreshing ? "animate-spin" : ""}`}
+                />
+              </button>
             </div>
-          ))
-        ) : null}
+          )}
+        </div>
+      </div>
+
+      {/* Find in changes bar */}
+      {findOpen && (
+        <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 px-2.5 py-1.5">
+          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <input
+            ref={findInputRef}
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            placeholder={isZh ? "过滤文件路径或 Diff 内容..." : "Filter file path or diff lines..."}
+            className="min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          />
+          {findQuery && (
+            <button
+              type="button"
+              onClick={() => setFindQuery("")}
+              className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Queued Inline Comments Immediate Send Bar */}
+      {reviewComments.length > 0 && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--accent-primary)]/25 bg-[var(--accent-soft)] px-3 py-1.5">
+          <span className="text-[11px] font-medium text-[var(--text-primary)]">
+            {reviewComments.length} {translate(locale, "queuedReviewComments")}
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              void sendPrompt(
+                isZh
+                  ? "请根据以下精确到代码行的评审意见定向修改代码："
+                  : "Please update the code according to these line-level review comments:"
+              )
+            }
+            className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+          >
+            <Send className="h-3 w-3" />
+            {translate(locale, "diffSendCommentsNow", { count: reviewComments.length })}
+          </button>
+        </div>
+      )}
+
+      {/* Main Split Stage: File list + Diff Hunks */}
+      <div
+        className={`flex min-h-0 flex-1 overflow-hidden ${
+          effectivePos === "top"
+            ? "flex-col"
+            : effectivePos === "right"
+              ? "flex-row-reverse"
+              : "flex-row"
+        }`}
+      >
+        {fileSidebarNode}
+
+        <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--bg-input)]/40 font-mono text-[11.5px] leading-[1.58]">
+          {rawFiles.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center font-sans">
+              <CheckCircle2 className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/85" />
+              <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                {translate(locale, "diffNoChanges")}
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleRefresh()}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+                <span>{isZh ? "刷新变更" : "Refresh"}</span>
+              </button>
+            </div>
+          ) : processedFiles.length === 0 ? (
+            <div className="p-6 text-center font-sans text-[12px] text-[var(--text-muted)]">
+              {isZh ? "没有匹配的变更行" : "No matching diff changes"}
+            </div>
+          ) : (
+            processedFiles.map((file) => {
+              const isCollapsed = Boolean(collapsedFiles[file.path]);
+              return (
+                <div
+                  key={file.path}
+                  ref={(el) => {
+                    fileSectionRefs.current[file.path] = el;
+                  }}
+                  className="border-b border-[var(--border-subtle)]"
+                >
+                  {/* Per-file Collapsible Header */}
+                  <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2.5 py-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedFiles((prev) => ({ ...prev, [file.path]: !isCollapsed }))
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      )}
+                      <span className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                        {file.path}
+                      </span>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="tabular-nums font-mono text-[10.5px]">
+                        <span className="text-[var(--diff-add-text)]">+{file.added}</span>{" "}
+                        <span className="text-[var(--diff-del-text)]">-{file.removed}</span>
+                      </span>
+                      {file.status !== "deleted" && (
+                        <button
+                          type="button"
+                          onClick={() => void openFileEditor(file.path)}
+                          title={isZh ? "在编辑器中打开" : "Open in editor"}
+                          className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <FilePenLine className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {!isCollapsed &&
+                    (file.binary ? (
+                      <div className="p-4 text-[12px] text-[var(--text-muted)]">
+                        {translate(locale, "diffBinary")}
+                      </div>
+                    ) : (
+                      file.hunks.map((hunk, hIdx) => (
+                        <div key={`${file.path}-hunk-${hIdx}`}>
+                          <div className="border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/45 px-3 py-0.5 text-[10.5px] text-[var(--accent-primary)]">
+                            {hunk.header}
+                          </div>
+
+                          {layoutMode === "unified" ? (
+                            <div>
+                              {hunk.lines.map((line, lIdx) => {
+                                const side: "old" | "new" = line.type === "del" ? "old" : "new";
+                                const targetLine = side === "old" ? line.oldLine : line.newLine;
+                                const rowBg =
+                                  line.type === "add"
+                                    ? "bg-[var(--diff-add-bg)]"
+                                    : line.type === "del"
+                                      ? "bg-[var(--diff-del-bg)]"
+                                      : "";
+                                const sign =
+                                  line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+                                const signColor =
+                                  line.type === "add"
+                                    ? "text-[var(--diff-add-text)]"
+                                    : line.type === "del"
+                                      ? "text-[var(--diff-del-text)]"
+                                      : "text-[var(--text-muted)]";
+
+                                return (
+                                  <React.Fragment key={`${hIdx}-${lIdx}`}>
+                                    <div
+                                      className={`group flex items-stretch hover:brightness-105 ${rowBg}`}
+                                    >
+                                      <span className="tabular-nums w-10 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
+                                        {line.oldLine ?? ""}
+                                      </span>
+                                      <span className="tabular-nums w-10 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
+                                        {line.newLine ?? ""}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          openDraftForLine(file.path, side, targetLine, line.content)
+                                        }
+                                        title={translate(locale, "diffAddComment")}
+                                        className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 transition-opacity hover:bg-[var(--accent-soft)] group-hover:opacity-100"
+                                      >
+                                        <Plus className="h-3 w-3" />
+                                      </button>
+                                      <span
+                                        className={`w-4 shrink-0 select-none text-center ${signColor}`}
+                                      >
+                                        {sign}
+                                      </span>
+                                      <pre
+                                        className={`m-0 min-w-0 flex-1 pr-3 text-[var(--text-primary)] ${
+                                          wordWrap
+                                            ? "whitespace-pre-wrap break-words"
+                                            : "overflow-x-auto whitespace-pre"
+                                        }`}
+                                      >
+                                        {line.content}
+                                      </pre>
+                                    </div>
+                                    {renderCommentBoxes(file.path, side, targetLine)}
+                                  </React.Fragment>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div>
+                              {buildSplitRows(hunk.lines).map((row, rIdx) => (
+                                <React.Fragment key={`${hIdx}-split-${rIdx}`}>
+                                  <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
+                                    <div
+                                      className={`group flex min-w-0 items-stretch ${
+                                        row.left?.type === "del" ? "bg-[var(--diff-del-bg)]" : ""
+                                      }`}
+                                    >
+                                      <span className="tabular-nums w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
+                                        {row.left?.oldLine ?? ""}
+                                      </span>
+                                      {row.left ? (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            openDraftForLine(
+                                              file.path,
+                                              "old",
+                                              row.left?.oldLine ?? null,
+                                              row.left?.content ?? ""
+                                            )
+                                          }
+                                          title={translate(locale, "diffAddComment")}
+                                          className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
+                                        >
+                                          <Plus className="h-3 w-3" />
+                                        </button>
+                                      ) : (
+                                        <span className="w-5 shrink-0" />
+                                      )}
+                                      <pre
+                                        className={`m-0 min-w-0 flex-1 pr-2 text-[var(--text-primary)] ${
+                                          wordWrap
+                                            ? "whitespace-pre-wrap break-words"
+                                            : "overflow-x-auto whitespace-pre"
+                                        }`}
+                                      >
+                                        {row.left?.content ?? ""}
+                                      </pre>
+                                    </div>
+
+                                    <div
+                                      className={`group flex min-w-0 items-stretch ${
+                                        row.right?.type === "add" ? "bg-[var(--diff-add-bg)]" : ""
+                                      }`}
+                                    >
+                                      <span className="tabular-nums w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
+                                        {row.right?.newLine ?? ""}
+                                      </span>
+                                      {row.right ? (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            openDraftForLine(
+                                              file.path,
+                                              "new",
+                                              row.right?.newLine ?? null,
+                                              row.right?.content ?? ""
+                                            )
+                                          }
+                                          title={translate(locale, "diffAddComment")}
+                                          className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
+                                        >
+                                          <Plus className="h-3 w-3" />
+                                        </button>
+                                      ) : (
+                                        <span className="w-5 shrink-0" />
+                                      )}
+                                      <pre
+                                        className={`m-0 min-w-0 flex-1 pr-2 text-[var(--text-primary)] ${
+                                          wordWrap
+                                            ? "whitespace-pre-wrap break-words"
+                                            : "overflow-x-auto whitespace-pre"
+                                        }`}
+                                      >
+                                        {row.right?.content ?? ""}
+                                      </pre>
+                                    </div>
+                                  </div>
+                                  {row.left &&
+                                    renderCommentBoxes(file.path, "old", row.left.oldLine)}
+                                  {row.right &&
+                                    row.right.type !== "context" &&
+                                    renderCommentBoxes(file.path, "new", row.right.newLine)}
+                                </React.Fragment>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))
+                    ))}
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
     </div>
   );

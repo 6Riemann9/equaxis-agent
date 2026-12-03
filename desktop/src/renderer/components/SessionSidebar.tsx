@@ -3,12 +3,15 @@ import {
   Archive,
   ArchiveRestore,
   Clock,
+  Code2,
+  MessageSquare,
   Pin,
   Plus,
   Search,
   Settings,
   SlidersHorizontal,
   SplitSquareHorizontal,
+  Users,
   X
 } from "lucide-react";
 import type { DesktopSessionInfo } from "@shared/protocol";
@@ -35,7 +38,7 @@ function formatRelativeTime(isoOrMs: string | number, locale: Locale): string {
 
 export const SessionSidebar: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
-  const bootstrap = useDesktopStore((s) => s.bootstrap);
+  const topMode = useDesktopStore((s) => s.topMode);
   const sidebarView = useDesktopStore((s) => s.sidebarView);
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
@@ -44,7 +47,9 @@ export const SessionSidebar: React.FC = () => {
   const sessionFilter = useDesktopStore((s) => s.sessionFilter);
   const sessionGroupBy = useDesktopStore((s) => s.sessionGroupBy);
   const scheduledTasks = useDesktopStore((s) => s.scheduledTasks);
+  const approvals = useDesktopStore((s) => s.approvals);
 
+  const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarView = useDesktopStore((s) => s.setSidebarView);
   const createSession = useDesktopStore((s) => s.createSession);
   const selectSession = useDesktopStore((s) => s.selectSession);
@@ -57,8 +62,6 @@ export const SessionSidebar: React.FC = () => {
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
 
-  const engineOk = Boolean(bootstrap?.engineHealth?.ok);
-  const latencyMs = bootstrap?.engineHealth?.latencyMs;
   const enabledSchedulesCount = scheduledTasks.filter((t) => t.enabled).length;
 
   const filteredSessions = useMemo(() => {
@@ -113,7 +116,47 @@ export const SessionSidebar: React.FC = () => {
 
   return (
     <aside className="flex h-full w-full flex-col overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
-      {/* Top Action Block: + New session, Scheduled, Customize */}
+      {/* Top Mode Switcher: [ Chat | Code ] above New session & Sessions */}
+      <div className="border-b border-[var(--border-subtle)] px-2.5 pt-2.5 pb-2">
+        <div
+          role="tablist"
+          aria-label="Workspace mode"
+          className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-0.5"
+        >
+          {(
+            [
+              { id: "chat" as const, labelKey: "navChat" as const, icon: MessageSquare },
+              { id: "code" as const, labelKey: "navCode" as const, icon: Code2 }
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = sidebarView === "sessions" && topMode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setTopMode(item.id)}
+                className={`flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-all ${
+                  active
+                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.22)] ring-1 ring-[var(--border-strong)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Icon
+                  className={`h-3.5 w-3.5 ${
+                    active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
+                  }`}
+                />
+                <span>{translate(locale, item.labelKey)}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Top Action Block: + New session, Cowork, Scheduled, Customize */}
       <div className="space-y-1 border-b border-[var(--border-subtle)] p-2.5">
         <button
           type="button"
@@ -133,6 +176,32 @@ export const SessionSidebar: React.FC = () => {
         </button>
 
         <div className="pt-1 space-y-0.5">
+          <button
+            type="button"
+            onClick={() => setSidebarView(sidebarView === "cowork" ? "sessions" : "cowork")}
+            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[12.5px] transition-colors ${
+              sidebarView === "cowork"
+                ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Users
+                className={`h-3.5 w-3.5 ${
+                  sidebarView === "cowork"
+                    ? "text-[var(--accent-primary)]"
+                    : "text-[var(--text-muted)]"
+                }`}
+              />
+              <span>{translate(locale, "navCowork")}</span>
+            </span>
+            {approvals.length > 0 && (
+              <span className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--status-warn)]">
+                {approvals.length}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => setSidebarView(sidebarView === "scheduled" ? "sessions" : "scheduled")}
@@ -400,34 +469,14 @@ export const SessionSidebar: React.FC = () => {
         )}
       </div>
 
-      {/* Bottom Status Bar: Rust Engine status + Settings trigger */}
-      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-3 py-2 text-[11.5px]">
-        <div
-          title={
-            engineOk
-              ? `${bootstrap?.engineHealth?.version ?? "equaxis-native"} (${latencyMs ?? "<1"}ms)`
-              : bootstrap?.engineHealth?.error ?? translate(locale, "engineUnavailable")
-          }
-          className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]"
-        >
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              engineOk ? "bg-[var(--status-ok)]" : "bg-[var(--status-warn)]"
-            }`}
-          />
-          <span className="truncate font-medium">
-            {engineOk
-              ? translate(locale, "engineStatusReady")
-              : translate(locale, "engineStatusOffline")}
-          </span>
-        </div>
-
+      {/* Bottom Bar: Settings trigger */}
+      <div className="border-t border-[var(--border-subtle)] p-2">
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          className="flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          <Settings className="h-3.5 w-3.5" />
+          <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           <span>{translate(locale, "settingsLabel")}</span>
         </button>
       </div>

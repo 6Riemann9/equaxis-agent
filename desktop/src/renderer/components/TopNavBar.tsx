@@ -8,27 +8,17 @@ import {
   Settings,
   X
 } from "lucide-react";
-import type { TopNavMode } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
-const TOP_MODES: Array<{ id: TopNavMode; labelKey: "navChat" | "navCowork" | "navCode" }> = [
-  { id: "chat", labelKey: "navChat" },
-  { id: "cowork", labelKey: "navCowork" },
-  { id: "code", labelKey: "navCode" }
-];
-
 export const TopNavBar: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
-  const topMode = useDesktopStore((s) => s.topMode);
-  const sidebarView = useDesktopStore((s) => s.sidebarView);
   const sidebarOpen = useDesktopStore((s) => s.sidebarOpen);
   const navHistory = useDesktopStore((s) => s.navHistory);
   const navHistoryIndex = useDesktopStore((s) => s.navHistoryIndex);
   const permissionNotice = useDesktopStore((s) => s.permissionNotice);
 
-  const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarOpen = useDesktopStore((s) => s.setSidebarOpen);
   const navigateBack = useDesktopStore((s) => s.navigateBack);
   const navigateForward = useDesktopStore((s) => s.navigateForward);
@@ -88,30 +78,6 @@ export const TopNavBar: React.FC = () => {
           </button>
         </div>
       </div>
-
-      {/* Center: 3-way workspace mode pill [ Chat | Cowork | Code ] */}
-      <nav
-        aria-label="Workspace mode"
-        className="app-no-drag absolute left-1/2 -translate-x-1/2 flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-0.5"
-      >
-        {TOP_MODES.map((item) => {
-          const active = sidebarView === "sessions" && topMode === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTopMode(item.id)}
-              className={`rounded-full px-3.5 py-0.5 text-[12px] font-medium transition-all ${
-                active
-                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.22)] ring-1 ring-[var(--border-strong)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {translate(locale, item.labelKey)}
-            </button>
-          );
-        })}
-      </nav>
 
       {/* Right: Restrained Search & Settings icons */}
       <div className="app-no-drag flex items-center gap-0.5">
