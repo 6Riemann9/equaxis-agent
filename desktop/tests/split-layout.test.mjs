@@ -203,3 +203,23 @@ test("toggleParentSplitDirection, resetPaneLayout, and validateAndNormalizeLayou
   assert.equal(corrupt.type, "leaf");
   assert.equal(corrupt.pane, "chat");
 });
+
+test("getPaneDockSide resolves direct parent split side accurately", async () => {
+  const m = await loadSplitLayout();
+
+  const single = m.createDefaultLayout();
+  assert.equal(m.getPaneDockSide(single, "chat"), null);
+
+  const twoPanes = m.insertPane(single, "diff");
+  assert.equal(m.getPaneDockSide(twoPanes, "chat"), "left");
+  assert.equal(m.getPaneDockSide(twoPanes, "diff"), "right");
+
+  const threePanes = m.insertPane(twoPanes, "terminal");
+  assert.equal(m.getPaneDockSide(threePanes, "chat"), "left");
+  assert.equal(m.getPaneDockSide(threePanes, "diff"), "top");
+  assert.equal(m.getPaneDockSide(threePanes, "terminal"), "bottom");
+
+  const rootBottom = m.movePane(threePanes, "terminal", null, "root-bottom");
+  assert.equal(m.getPaneDockSide(rootBottom, "terminal"), "bottom");
+  assert.equal(m.getPaneDockSide(rootBottom, "files"), null);
+});

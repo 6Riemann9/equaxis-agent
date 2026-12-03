@@ -1,10 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDownToLine,
   ArrowLeftRight,
-  ArrowLeftToLine,
-  ArrowRightToLine,
-  ArrowUpToLine,
   Check,
   Columns2,
   FileCode2,
@@ -25,10 +21,38 @@ import {
 import type { WorkspacePaneId } from "@shared/protocol";
 import {
   clampRatio,
+  getPaneDockSide,
+  type DockSide,
   type PaneDropZone,
   type SplitDirection,
   type SplitLayoutNode
 } from "../lib/split-layout";
+
+const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
+  const fillProps =
+    side === "left"
+      ? { x: 3.5, y: 3.5, width: 6.5, height: 8 }
+      : side === "right"
+        ? { x: 10, y: 3.5, width: 6.5, height: 8 }
+        : side === "top"
+          ? { x: 3.5, y: 3.5, width: 13, height: 4 }
+          : { x: 3.5, y: 7.5, width: 13, height: 4 };
+
+  return (
+    <svg width="20" height="15" viewBox="0 0 20 15" fill="none" aria-hidden="true">
+      <rect
+        x="1.5"
+        y="1.5"
+        width="17"
+        height="12"
+        rx="2.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+      />
+      <rect {...fillProps} rx="1" fill="currentColor" />
+    </svg>
+  );
+};
 import { useDesktopStore } from "../store/useDesktopStore";
 import { AppPreviewPane } from "./AppPreviewPane";
 import { ChangesPane } from "./ChangesPane";
@@ -632,15 +656,16 @@ export const CodeWorkspace: React.FC = () => {
     const showHeader = paneId !== "chat" || isMultiPane || isMax;
     const isSourceDragging = paneDrag?.active && paneDrag.sourcePane === paneId;
     const isDockMenuOpen = dockMenuPane === paneId;
+    const activeDockSide = isDockMenuOpen ? getPaneDockSide(paneLayout, paneId) : null;
 
     return (
       <div
         ref={registerPaneElement(paneId)}
         data-pane-id={paneId}
         data-testid={`pane-wrapper-${paneId}`}
-        className={`relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden transition-opacity ${
-          isSourceDragging ? "opacity-55" : ""
-        }`}
+        className={`relative flex h-full w-full min-h-0 min-w-0 flex-col transition-opacity ${
+          isDockMenuOpen ? "z-30 overflow-visible" : "overflow-hidden"
+        } ${isSourceDragging ? "opacity-55" : ""}`}
       >
         {showHeader && (
           <div
@@ -682,7 +707,7 @@ export const CodeWorkspace: React.FC = () => {
                     onClick={() => setDockMenuPane(isDockMenuOpen ? null : paneId)}
                     aria-haspopup="menu"
                     aria-expanded={isDockMenuOpen}
-                    title={isZh ? "停靠位置与分屏方向" : "Dock position & split direction"}
+                    title={isZh ? "停靠位置与布局" : "Move to & layout"}
                     className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                       isDockMenuOpen
                         ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -695,59 +720,113 @@ export const CodeWorkspace: React.FC = () => {
                   {isDockMenuOpen && (
                     <div
                       role="menu"
-                      aria-label={isZh ? "停靠位置与分屏方向" : "Dock position"}
-                      className="absolute right-0 top-full z-50 mt-1 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1"
+                      aria-label={isZh ? "移动到" : "Move to"}
+                      className="absolute right-0 top-full z-50 mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
                       style={{ boxShadow: "var(--shadow-popover)" }}
                     >
-                      <div className="px-2 py-1 text-[10px] font-medium text-[var(--text-muted)]">
-                        {isZh ? "自由停靠位置" : "Dock pane"}
+                      <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                        {isZh ? "移动到" : "Move to"}
                       </div>
-                      {(
-                        [
-                          {
-                            label: isZh ? "停靠左侧" : "Dock Left",
-                            icon: ArrowLeftToLine,
-                            onSelect: () => movePane(paneId, null, "root-left")
-                          },
-                          {
-                            label: isZh ? "停靠右侧" : "Dock Right",
-                            icon: ArrowRightToLine,
-                            onSelect: () => movePane(paneId, null, "root-right")
-                          },
-                          {
-                            label: isZh ? "停靠顶部" : "Dock Top",
-                            icon: ArrowUpToLine,
-                            onSelect: () => movePane(paneId, null, "root-top")
-                          },
-                          {
-                            label: isZh ? "停靠底部" : "Dock Bottom",
-                            icon: ArrowDownToLine,
-                            onSelect: () => movePane(paneId, null, "root-bottom")
-                          },
-                          {
-                            label: isZh ? "切换横/竖分屏" : "Toggle Split Axis",
-                            icon: ArrowLeftRight,
-                            onSelect: () => togglePaneSplitDirection(paneId)
-                          }
-                        ] as const
-                      ).map((action) => {
-                        const Icon = action.icon;
-                        return (
-                          <button
-                            key={action.label}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              action.onSelect();
-                              setDockMenuPane(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          >
-                            <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                            <span>{action.label}</span>
-                          </button>
-                        );
-                      })}
+
+                      {/* 四向可视化停靠缩略图栏 */}
+                      <div className="grid grid-cols-4 gap-1 pb-1">
+                        {(
+                          [
+                            {
+                              side: "left" as const,
+                              zone: "root-left" as const,
+                              tip: isZh ? "移动到左侧" : "Move to left"
+                            },
+                            {
+                              side: "right" as const,
+                              zone: "root-right" as const,
+                              tip: isZh ? "移动到右侧" : "Move to right"
+                            },
+                            {
+                              side: "top" as const,
+                              zone: "root-top" as const,
+                              tip: isZh ? "移动到顶部" : "Move to top"
+                            },
+                            {
+                              side: "bottom" as const,
+                              zone: "root-bottom" as const,
+                              tip: isZh ? "移动到底部" : "Move to bottom"
+                            }
+                          ] as const
+                        ).map((opt) => {
+                          const isActiveSide = activeDockSide === opt.side;
+                          return (
+                            <button
+                              key={opt.side}
+                              type="button"
+                              role="menuitem"
+                              data-testid={`pane-dock-side-${opt.side}`}
+                              aria-label={opt.tip}
+                              aria-current={isActiveSide ? "true" : undefined}
+                              onClick={() => {
+                                movePane(paneId, null, opt.zone);
+                                setDockMenuPane(null);
+                              }}
+                              className={`group relative flex h-8 items-center justify-center rounded-lg transition-colors ${
+                                isActiveSide
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40"
+                                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              <DockPositionIcon side={opt.side} />
+                              <span
+                                style={{ boxShadow: "var(--shadow-popover)" }}
+                                className="pointer-events-none absolute -top-7 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                              >
+                                {opt.tip}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+
+                      <div className="space-y-0.5">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMaximizedPane(paneId);
+                            setDockMenuPane(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          <span>{isZh ? "展开窗格" : "Expand"}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            togglePaneSplitDirection(paneId);
+                            setDockMenuPane(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          <span>{isZh ? "切换横/竖分屏" : "Toggle split axis"}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            resetPaneLayout();
+                            setDockMenuPane(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          <span>{isZh ? "重置分屏布局" : "Reset layout"}</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

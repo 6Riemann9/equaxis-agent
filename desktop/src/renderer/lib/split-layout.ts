@@ -386,3 +386,21 @@ export function validateAndNormalizeLayout(raw: unknown): SplitLayoutNode {
 
   return walk(raw) ?? createDefaultLayout();
 }
+
+export type DockSide = "left" | "right" | "top" | "bottom";
+
+export function getPaneDockSide(
+  root: SplitLayoutNode,
+  pane: WorkspacePaneId
+): DockSide | null {
+  if (root.type === "leaf") {
+    return null;
+  }
+  if (root.first.type === "leaf" && root.first.pane === pane) {
+    return root.direction === "horizontal" ? "left" : "top";
+  }
+  if (root.second.type === "leaf" && root.second.pane === pane) {
+    return root.direction === "horizontal" ? "right" : "bottom";
+  }
+  return getPaneDockSide(root.first, pane) ?? getPaneDockSide(root.second, pane);
+}
