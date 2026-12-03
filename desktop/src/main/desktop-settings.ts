@@ -1257,50 +1257,108 @@ function resolveRealPathBestEffort(targetPath: string): string {
   }
 }
 
+function parseSkillMarkdownLocal(
+  content: string,
+  filePath: string,
+  scope: "user" | "project"
+): SkillItem | null {
+  const text = String(content ?? "");
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
+  const fallbackName = path.basename(path.dirname(filePath)) || "untitled";
+  let updatedAt = new Date().toISOString();
+  try {
+    updatedAt = fs.statSync(filePath).mtime.toISOString();
+  } catch {
+    // ignore
+  }
+
+  if (!match) {
+    return {
+      name: fallbackName,
+      description: "",
+      triggers: [],
+      category: "",
+      scope,
+      filePath,
+      updatedAt,
+      body: text.trim()
+    };
+  }
+
+  const meta: Record<string, unknown> = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const sep = line.indexOf(":");
+    if (sep === -1) continue;
+    const key = line.slice(0, sep).trim().toLowerCase();
+    const val = line.slice(sep + 1).trim();
+    if (key === "triggers") {
+      meta[key] = val
+        .replace(/^\[|\]$/g, "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (key === "retired") {
+      meta[key] = val.toLowerCase() === "true";
+    } else {
+      meta[key] = val;
+    }
+  }
+  if (meta.retired === true) return null;
+
+  return {
+    name: typeof meta.name === "string" && meta.name.trim() ? meta.name.trim() : fallbackName,
+    description: typeof meta.description === "string" ? meta.description : "",
+    triggers: Array.isArray(meta.triggers) ? (meta.triggers as string[]) : [],
+    category: typeof meta.category === "string" ? meta.category : "",
+    scope,
+    filePath,
+    updatedAt,
+    body: (match[2] ?? "").trim()
+  };
+}
+
+function loadSkillsFromDirectoryLocal(dir: string, scope: "user" | "project"): SkillItem[] {
+  if (!dir || !fs.existsSync(dir)) return [];
+  const items: SkillItem[] = [];
+  const walk = (current: string, depth: number): void => {
+    if (depth > 6) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry.isFile() && entry.name.toLowerCase() === "skill.md") {
+        try {
+          const parsed = parseSkillMarkdownLocal(fs.readFileSync(full, "utf8"), full, scope);
+          if (parsed) items.push(parsed);
+        } catch {
+          // ignore malformed skill file
+        }
+      }
+    }
+  };
+  walk(dir, 0);
+  return items;
+}
+
 export async function listDesktopSkills(
   cwd: string,
-  repoRoot: string = resolveRepoRoot(),
+  _repoRoot: string = resolveRepoRoot(),
   userSkillsDir: string = defaultUserSkillsDir()
 ): Promise<SkillItem[]> {
   const resolvedCwd = path.resolve(cwd);
   const projectSkillsDir = path.join(resolvedCwd, ".pi", "skills");
-  const skillStore = await importRepoModule<{
-    loadSkillsFromDirectory: (dir: string) => Array<{
-      name: string;
-      description: string;
-      triggers: string[];
-      category?: string;
-      body: string;
-      filePath: string;
-    }>;
-  }>("src/skill-store.mjs", repoRoot);
 
-  const collect = (dir: string, scope: "user" | "project"): SkillItem[] => {
-    const loaded = skillStore.loadSkillsFromDirectory(dir);
-    return loaded.map((item) => {
-      let updatedAt = new Date().toISOString();
-      try {
-        updatedAt = fs.statSync(item.filePath).mtime.toISOString();
-      } catch {
-        // ignore
-      }
-      return {
-        name: String(item.name || path.basename(path.dirname(item.filePath))),
-        description: String(item.description ?? ""),
-        triggers: Array.isArray(item.triggers) ? item.triggers.map(String) : [],
-        category: String(item.category ?? ""),
-        scope,
-        filePath: item.filePath,
-        updatedAt,
-        body: String(item.body ?? "")
-      };
-    });
-  };
-
-  const userItems = collect(userSkillsDir, "user");
+  const userItems = loadSkillsFromDirectoryLocal(userSkillsDir, "user");
   const projectItems =
     resolveRealPathBestEffort(projectSkillsDir) !== resolveRealPathBestEffort(userSkillsDir)
-      ? collect(projectSkillsDir, "project")
+      ? loadSkillsFromDirectoryLocal(projectSkillsDir, "project")
       : [];
 
   return [...userItems, ...projectItems].sort((a, b) => a.name.localeCompare(b.name));
