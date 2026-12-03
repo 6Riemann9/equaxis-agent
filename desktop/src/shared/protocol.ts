@@ -411,9 +411,9 @@ export interface PreviewLogEntry {
   timestamp: number;
 }
 
-export type TopNavMode = "chat" | "cowork" | "code";
+export type TopNavMode = "chat" | "code";
 
-export type SidebarView = "sessions" | "scheduled" | "customize";
+export type SidebarView = "sessions" | "cowork" | "scheduled" | "customize";
 
 export type WorkspacePaneId =
   | "chat"
