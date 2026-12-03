@@ -71,11 +71,6 @@ export const SideChatPane: React.FC = () => {
             <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
               {translate(locale, "sideChatTitle")}
             </div>
-            <p className="mt-1 max-w-[240px] text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-              {locale === "zh"
-                ? "随手追问、速查语法或整理思路，对话记录不会写入主会话上下文。"
-                : "Ask quick side questions or brainstorm without polluting your main thread context."}
-            </p>
             <div className="mt-4 flex w-full max-w-[260px] flex-col gap-1.5">
               {quickChips.map((chip) => (
                 <button

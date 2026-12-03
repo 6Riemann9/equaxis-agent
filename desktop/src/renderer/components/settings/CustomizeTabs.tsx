@@ -305,9 +305,7 @@ export const SkillsTab: React.FC = () => {
 
         {filteredSkills.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
-            {isZh
-              ? "暂无自定义 SKILL.md；点击右上角「+ 新建 Skill」创建。"
-              : "No SKILL.md skills yet. Click '+ Add' above to create one."}
+            {isZh ? "暂无自定义 Skill" : "No custom skills yet"}
           </div>
         ) : (
           <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
@@ -511,22 +509,22 @@ export const ConnectorsTab: React.FC = () => {
   const builtinTools = [
     {
       key: "builtin:web-search",
-      label: isZh ? "Web search（网页搜索）" : "Web search",
+      label: isZh ? "网页搜索" : "Web search",
       icon: <Globe className="h-4 w-4 text-[var(--accent-primary)]" />
     },
     {
       key: "builtin:web-fetch",
-      label: isZh ? "Web fetch（网页抓取）" : "Web fetch",
+      label: isZh ? "网页抓取" : "Web fetch",
       icon: <Link2 className="h-4 w-4 text-[var(--accent-primary)]" />
     },
     {
       key: "builtin:shell",
-      label: isZh ? "Shell / Bash 命令" : "Shell / Bash",
+      label: isZh ? "Shell 命令" : "Shell / Bash",
       icon: <Terminal className="h-4 w-4 text-[var(--accent-primary)]" />
     },
     {
       key: "builtin:file-write",
-      label: isZh ? "工作区文件写入与修改" : "File writes",
+      label: isZh ? "工作区文件写入" : "File writes",
       icon: <Shield className="h-4 w-4 text-[var(--accent-primary)]" />
     }
   ].filter((item) => !query.trim() || item.label.toLowerCase().includes(query.trim().toLowerCase()));
@@ -615,7 +613,7 @@ export const ConnectorsTab: React.FC = () => {
       {/* Built-in tools section */}
       <section className="space-y-2.5">
         <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
-          {isZh ? "Built-in tools · 内建工具策略" : "Built-in tools"}
+          {isZh ? "内建工具" : "Built-in tools"}
         </h3>
         <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
           {builtinTools.map((tool) => {
@@ -645,11 +643,6 @@ export const ConnectorsTab: React.FC = () => {
             );
           })}
         </div>
-        <p className="text-[11.5px] text-[var(--text-muted)]">
-          {isZh
-            ? "选择「默认」将跟随会话当前权限护栏模式；策略实时持久到 ~/.equaxis/desktop-connector-policies.json。"
-            : "Default follows your active permission mode. Changes persist immediately to ~/.equaxis/desktop-connector-policies.json."}
-        </p>
       </section>
 
       {/* Equaxis Runtime Connectors */}
@@ -786,12 +779,6 @@ export const PluginsTab: React.FC = () => {
             {cwd}
           </span>
         </div>
-      </div>
-
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-4 py-3 text-[12px] text-[var(--text-secondary)]">
-        {isZh
-          ? "以下插件直接映射自 .pi/extensions/contracts.json。核心安全扩展（fatal）受系统锁定保护不可禁用；其余扩展变更写入 ~/.equaxis/config.json 并作用于所有工作区。"
-          : "Extensions loaded from .pi/extensions/contracts.json. Fatal security contracts are protected; toggles persist in ~/.equaxis/config.json."}
       </div>
 
       {errorMsg && (

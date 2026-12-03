@@ -233,14 +233,9 @@ export const CoworkModeView: React.FC = () => {
                 <Users className="h-4.5 w-4.5" />
               </span>
               <h1 className="font-display-equaxis text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
-                {isZh ? "Cowork · 持久队友协同台" : "Cowork · Companion Console"}
+                Cowork
               </h1>
             </div>
-            <p className="mt-1.5 text-[13px] text-[var(--text-secondary)]">
-              {isZh
-                ? "统一调度待决审批队列、后台 Agent 会话、定时守护例程与 Equaxis 成本/策略守卫。"
-                : "Monitor pending approval queues, background agent sessions, scheduled routines, and Equaxis cost & policy guards."}
-            </p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -376,7 +371,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2.5">
                   <ShieldAlert className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "Approval Queue · 一键人工审批队列" : "Approval Queue"}
+                    {isZh ? "待审批" : "Pending Approvals"}
                   </h2>
                 </div>
                 <span className="tabular-nums rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
@@ -388,12 +383,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-10 text-center">
                   <ShieldCheck className="mb-2.5 h-8 w-8 text-emerald-400/90" />
                   <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                    {isZh ? "当前无待审批的高风险操作" : "No pending approval requests"}
-                  </p>
-                  <p className="mt-1 max-w-md text-[12px] text-[var(--text-muted)]">
-                    {isZh
-                      ? "当队友或后台会话触发高风险 Bash 命令、受保护路径写入或跨工作区操作时，请求会实时显示在这里。"
-                      : "High-risk commands, protected path edits, or cross-workspace mutations from companions will appear here for one-click review."}
+                    {isZh ? "暂无待审批项" : "No pending requests"}
                   </p>
                 </div>
               ) : (
@@ -509,7 +499,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <Layers className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "运行态守卫与 Harness 指标" : "Runtime Guardrails & Harness"}
+                    {isZh ? "运行状态" : "Runtime & Harness"}
                   </h2>
                 </div>
                 <button
@@ -517,7 +507,7 @@ export const CoworkModeView: React.FC = () => {
                   onClick={() => setSidebarView("customize")}
                   className="inline-flex items-center gap-1 text-[12px] text-[var(--accent-primary)] hover:underline"
                 >
-                  <span>{isZh ? "查看全部 23 项体检" : "Open Harness"}</span>
+                  <span>{isZh ? "查看详情" : "Details"}</span>
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -562,7 +552,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <Users className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "Companion 持久队友与 FIFO 队列" : "Companion Teammates & Queue"}
+                    {isZh ? "队友与队列" : "Teammates & Queue"}
                   </h2>
                 </div>
                 <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
@@ -571,16 +561,16 @@ export const CoworkModeView: React.FC = () => {
                         companionOverview.budget?.teamSpendUsd ?? 0
                       ).toFixed(3)}`
                     : isZh
-                      ? "未初始化 .pi/companion"
-                      : "No .pi/companion store"}
+                      ? "未启用"
+                      : "Inactive"}
                 </span>
               </div>
 
               {!companionOverview?.available || companionOverview.teammates.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-6 text-center text-[12px] text-[var(--text-muted)]">
                   {isZh
-                    ? "当前工作区尚未配置 .pi/companion 持久队友；可通过 /companion 命令创建队友，或点击右上角“新建隔离协同任务”直接开启独立 Worktree 会话。"
-                    : "No persisted .pi/companion teammates in this workspace yet. Use /companion or launch an isolated worktree task above."}
+                    ? "暂无队友，可通过 /companion 创建"
+                    : "No teammates yet. Use /companion to create one."}
                 </div>
               ) : (
                 <div className="space-y-4">

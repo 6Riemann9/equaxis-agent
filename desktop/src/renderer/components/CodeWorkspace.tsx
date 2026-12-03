@@ -1,59 +1,141 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
   Check,
   Columns2,
   FileCode2,
   GitCompare,
   Globe,
   GripVertical,
+  LayoutGrid,
+  Layers,
   Maximize2,
+  MessageSquare,
   Minimize2,
   PanelRight,
+  PictureInPicture2,
+  RotateCcw,
   ShieldAlert,
   StickyNote,
   TerminalSquare,
   X
 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
-import { useDesktopStore } from "../store/useDesktopStore";
+import {
+  clampRatio,
+  getPaneDockSide,
+  type DockSide,
+  type PaneDropZone,
+  type SplitDirection,
+  type SplitLayoutNode
+} from "../lib/split-layout";
+import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { AppPreviewPane } from "./AppPreviewPane";
 import { ChangesPane } from "./ChangesPane";
 import { ChatThreadPane } from "./ChatThreadPane";
+import { ContextInspectorPane } from "./ContextInspectorPane";
 import { FilesEditorPane } from "./FilesEditorPane";
 import { SideChatPane } from "./SideChatPane";
 import { TerminalPane } from "./TerminalPane";
 
-interface SplitDragState {
-  leftPane: WorkspacePaneId;
-  rightPane: WorkspacePaneId;
-  startX: number;
-  startLeftWidth: number;
-  startRightWidth: number;
+const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
+  const fillProps =
+    side === "left"
+      ? { x: 3.5, y: 3.5, width: 6.5, height: 8 }
+      : side === "right"
+        ? { x: 10, y: 3.5, width: 6.5, height: 8 }
+        : side === "top"
+          ? { x: 3.5, y: 3.5, width: 13, height: 4 }
+          : { x: 3.5, y: 7.5, width: 13, height: 4 };
+
+  return (
+    <svg width="20" height="15" viewBox="0 0 20 15" fill="none" aria-hidden="true">
+      <rect
+        x="1.5"
+        y="1.5"
+        width="17"
+        height="12"
+        rx="2.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+      />
+      <rect {...fillProps} rx="1" fill="currentColor" />
+    </svg>
+  );
+};
+
+interface ResizeDragState {
+  kind: "tree" | "compare";
+  splitId: string;
+  direction: SplitDirection;
+  containerEl: HTMLElement;
+  currentRatio: number;
+  startClientX: number;
+  startClientY: number;
+  active: boolean;
 }
+
+interface PaneDragState {
+  sourcePane: WorkspacePaneId;
+  startX: number;
+  startY: number;
+  currentX: number;
+  currentY: number;
+  active: boolean;
+}
+
+interface MiniPaneGeometry {
+  x?: number;
+  y?: number;
+  w: number;
+  h: number;
+}
+
+interface MiniPaneInteraction {
+  kind: "move" | "resize";
+  pane: SecondaryPaneId;
+  startClientX: number;
+  startClientY: number;
+  startLeft: number;
+  startTop: number;
+  startWidth: number;
+  startHeight: number;
+}
+
+interface DropTargetPreview {
+  targetPane: WorkspacePaneId | null;
+  zone: PaneDropZone;
+  rect: { left: number; top: number; width: number; height: number };
+}
+
+const ROOT_EDGE_THRESHOLD_PX = 28;
+const PANE_EDGE_RATIO = 0.28;
+const DEFAULT_MINI_WIDTH = 340;
+const DEFAULT_MINI_HEIGHT = 214;
 
 function getPaneMeta(
   pane: WorkspacePaneId,
-  locale: "zh" | "en"
+  _locale: "zh" | "en"
 ): { title: string; icon: React.ReactNode } {
   switch (pane) {
     case "diff":
       return {
-        title: locale === "zh" ? "Changes · 代码变更" : "Changes",
+        title: "Changes",
         icon: <GitCompare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "files":
       return {
-        title: locale === "zh" ? "Files · 文件与编辑" : "Files",
+        title: "Files",
         icon: <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "terminal":
       return {
-        title: locale === "zh" ? "Terminal · 集成终端" : "Terminal",
+        title: "Terminal",
         icon: <TerminalSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "preview":
       return {
-        title: locale === "zh" ? "Preview · 应用预览" : "Preview",
+        title: "Preview",
         icon: <Globe className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "sidechat":
@@ -61,12 +143,188 @@ function getPaneMeta(
         title: "Side chat",
         icon: <StickyNote className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
+    case "inspector":
+      return {
+        title: "Context",
+        icon: <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+      };
     case "chat":
       return {
         title: "Chat",
-        icon: null
+        icon: <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
   }
+}
+
+function getZoneLabel(zone: PaneDropZone, locale: "zh" | "en"): string {
+  const isZh = locale === "zh";
+  switch (zone) {
+    case "left":
+      return isZh ? "停靠到该区域左侧" : "Split left";
+    case "right":
+      return isZh ? "停靠到该区域右侧" : "Split right";
+    case "top":
+      return isZh ? "停靠到该区域上方" : "Split top";
+    case "bottom":
+      return isZh ? "停靠到该区域下方" : "Split bottom";
+    case "center":
+      return isZh ? "交换两个面板位置" : "Swap positions";
+    case "root-left":
+      return isZh ? "停靠到工作区最左侧" : "Dock workspace left";
+    case "root-right":
+      return isZh ? "停靠到工作区最右侧" : "Dock workspace right";
+    case "root-top":
+      return isZh ? "停靠到工作区顶部" : "Dock workspace top";
+    case "root-bottom":
+      return isZh ? "停靠到工作区底部" : "Dock workspace bottom";
+  }
+}
+
+function computeDropTarget(
+  clientX: number,
+  clientY: number,
+  sourcePane: WorkspacePaneId,
+  containerEl: HTMLElement | null,
+  paneEls: Map<WorkspacePaneId, HTMLElement>
+): DropTargetPreview | null {
+  if (!containerEl) return null;
+  const rootRect = containerEl.getBoundingClientRect();
+  if (
+    clientX < rootRect.left ||
+    clientX > rootRect.right ||
+    clientY < rootRect.top ||
+    clientY > rootRect.bottom
+  ) {
+    return null;
+  }
+
+  const distLeft = clientX - rootRect.left;
+  const distRight = rootRect.right - clientX;
+  const distTop = clientY - rootRect.top;
+  const distBottom = rootRect.bottom - clientY;
+
+  const rootEdgeCandidates: Array<{ zone: PaneDropZone; d: number }> = [
+    { zone: "root-left", d: distLeft },
+    { zone: "root-right", d: distRight },
+    { zone: "root-top", d: distTop },
+    { zone: "root-bottom", d: distBottom }
+  ];
+  rootEdgeCandidates.sort((a, b) => a.d - b.d);
+  const nearestRoot = rootEdgeCandidates[0];
+  if (nearestRoot.d <= ROOT_EDGE_THRESHOLD_PX) {
+    const w = rootRect.width;
+    const h = rootRect.height;
+    switch (nearestRoot.zone) {
+      case "root-left":
+        return {
+          targetPane: null,
+          zone: "root-left",
+          rect: { left: 0, top: 0, width: Math.round(w * 0.36), height: h }
+        };
+      case "root-right":
+        return {
+          targetPane: null,
+          zone: "root-right",
+          rect: {
+            left: Math.round(w * 0.64),
+            top: 0,
+            width: Math.round(w * 0.36),
+            height: h
+          }
+        };
+      case "root-top":
+        return {
+          targetPane: null,
+          zone: "root-top",
+          rect: { left: 0, top: 0, width: w, height: Math.round(h * 0.34) }
+        };
+      case "root-bottom":
+        return {
+          targetPane: null,
+          zone: "root-bottom",
+          rect: {
+            left: 0,
+            top: Math.round(h * 0.66),
+            width: w,
+            height: Math.round(h * 0.34)
+          }
+        };
+    }
+  }
+
+  for (const [paneId, el] of paneEls.entries()) {
+    if (paneId === sourcePane) continue;
+    const r = el.getBoundingClientRect();
+    if (
+      clientX < r.left ||
+      clientX > r.right ||
+      clientY < r.top ||
+      clientY > r.bottom ||
+      r.width <= 0 ||
+      r.height <= 0
+    ) {
+      continue;
+    }
+
+    const relX = (clientX - r.left) / r.width;
+    const relY = (clientY - r.top) / r.height;
+    const edges: Array<{ zone: "left" | "right" | "top" | "bottom"; d: number }> = [
+      { zone: "left", d: relX },
+      { zone: "right", d: 1 - relX },
+      { zone: "top", d: relY },
+      { zone: "bottom", d: 1 - relY }
+    ];
+    edges.sort((a, b) => a.d - b.d);
+    const closest = edges[0];
+    const zone: PaneDropZone = closest.d < PANE_EDGE_RATIO ? closest.zone : "center";
+
+    const baseLeft = r.left - rootRect.left;
+    const baseTop = r.top - rootRect.top;
+    switch (zone) {
+      case "left":
+        return {
+          targetPane: paneId,
+          zone,
+          rect: { left: baseLeft, top: baseTop, width: r.width * 0.5, height: r.height }
+        };
+      case "right":
+        return {
+          targetPane: paneId,
+          zone,
+          rect: {
+            left: baseLeft + r.width * 0.5,
+            top: baseTop,
+            width: r.width * 0.5,
+            height: r.height
+          }
+        };
+      case "top":
+        return {
+          targetPane: paneId,
+          zone,
+          rect: { left: baseLeft, top: baseTop, width: r.width, height: r.height * 0.5 }
+        };
+      case "bottom":
+        return {
+          targetPane: paneId,
+          zone,
+          rect: {
+            left: baseLeft,
+            top: baseTop + r.height * 0.5,
+            width: r.width,
+            height: r.height * 0.5
+          }
+        };
+      case "center":
+        return {
+          targetPane: paneId,
+          zone,
+          rect: { left: baseLeft, top: baseTop, width: r.width, height: r.height }
+        };
+    }
+  }
+
+  return null;
 }
 
 export const CodeWorkspace: React.FC = () => {
@@ -80,26 +338,58 @@ export const CodeWorkspace: React.FC = () => {
   const splitSessionId = useDesktopStore((s) => s.splitSessionId);
   const previewState = useDesktopStore((s) => s.previewState);
   const openPanes = useDesktopStore((s) => s.openPanes);
-  const paneOrder = useDesktopStore((s) => s.paneOrder);
-  const paneWidths = useDesktopStore((s) => s.paneWidths);
+  const minimizedPanes = useDesktopStore((s) => s.minimizedPanes);
+  const paneLayout = useDesktopStore((s) => s.paneLayout);
   const maximizedPane = useDesktopStore((s) => s.maximizedPane);
+  const splitCompareRatio = useDesktopStore((s) => s.splitCompareRatio);
   const approvals = useDesktopStore((s) => s.approvals);
+  const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
+  const fileTree = useDesktopStore((s) => s.fileTree);
+  const sideChatMessages = useDesktopStore((s) => s.sideChatMessages);
 
   const togglePane = useDesktopStore((s) => s.togglePane);
   const closePane = useDesktopStore((s) => s.closePane);
-  const reorderPanes = useDesktopStore((s) => s.reorderPanes);
-  const setPaneWidth = useDesktopStore((s) => s.setPaneWidth);
+  const minimizePane = useDesktopStore((s) => s.minimizePane);
+  const restoreMinimizedPane = useDesktopStore((s) => s.restoreMinimizedPane);
+  const movePane = useDesktopStore((s) => s.movePane);
+  const setSplitRatio = useDesktopStore((s) => s.setSplitRatio);
+  const commitPaneLayout = useDesktopStore((s) => s.commitPaneLayout);
+  const togglePaneSplitDirection = useDesktopStore((s) => s.togglePaneSplitDirection);
+  const resetPaneLayout = useDesktopStore((s) => s.resetPaneLayout);
+  const setSplitCompareRatio = useDesktopStore((s) => s.setSplitCompareRatio);
   const setMaximizedPane = useDesktopStore((s) => s.setMaximizedPane);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const paneMenuRef = useRef<HTMLDivElement>(null);
-  const [paneMenuOpen, setPaneMenuOpen] = useState(false);
-  const [containerWidth, setContainerWidth] = useState<number>(1100);
-  const [splitDrag, setSplitDrag] = useState<SplitDragState | null>(null);
-  const [draggingPane, setDraggingPane] = useState<WorkspacePaneId | null>(null);
-  const [dropTargetPane, setDropTargetPane] = useState<WorkspacePaneId | null>(null);
+  const dockMenuRef = useRef<HTMLDivElement>(null);
+  const paneElementRefs = useRef<Map<WorkspacePaneId, HTMLElement>>(new Map());
 
+  const [paneMenuOpen, setPaneMenuOpen] = useState(false);
+  const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
+  const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
+  const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
+  const [miniGeometries, setMiniGeometries] = useState<Partial<Record<SecondaryPaneId, MiniPaneGeometry>>>({});
+  const [miniInteraction, setMiniInteraction] = useState<MiniPaneInteraction | null>(null);
+
+  const resizeDragRef = useRef<ResizeDragState | null>(null);
+  resizeDragRef.current = resizeDrag;
+  const hasResizeSession = resizeDrag !== null;
+
+  const isZh = locale === "zh";
+
+  const registerPaneElement = useCallback(
+    (paneId: WorkspacePaneId) => (el: HTMLElement | null) => {
+      if (el) {
+        paneElementRefs.current.set(paneId, el);
+      } else {
+        paneElementRefs.current.delete(paneId);
+      }
+    },
+    []
+  );
+
+  // 关闭顶部工作区面板下拉菜单
   useEffect(() => {
     if (!paneMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -120,91 +410,201 @@ export const CodeWorkspace: React.FC = () => {
     };
   }, [paneMenuOpen]);
 
+  // 关闭单个窗格停靠位置菜单
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    setContainerWidth(el.clientWidth || 1100);
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.contentRect.width > 0) {
-          setContainerWidth(entry.contentRect.width);
+    if (!dockMenuPane) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (dockMenuRef.current && !dockMenuRef.current.contains(e.target as Node)) {
+        setDockMenuPane(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDockMenuPane(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [dockMenuPane]);
+
+  // 横纵分屏条自由缩放（移动 >= 2px 再进入拖拽态，保证双击归中不被全屏遮罩拦截）
+  useEffect(() => {
+    if (!hasResizeSession) return;
+
+    const onPointerMove = (e: PointerEvent) => {
+      const current = resizeDragRef.current;
+      if (!current) return;
+      const axisDelta =
+        current.direction === "horizontal"
+          ? Math.abs(e.clientX - current.startClientX)
+          : Math.abs(e.clientY - current.startClientY);
+      const isNowActive = current.active || axisDelta >= 2;
+      if (!isNowActive) return;
+
+      const rect = current.containerEl.getBoundingClientRect();
+      const rawRatio =
+        current.direction === "horizontal"
+          ? (e.clientX - rect.left) / Math.max(1, rect.width)
+          : (e.clientY - rect.top) / Math.max(1, rect.height);
+      const nextRatio =
+        current.kind === "compare"
+          ? clampRatio(rawRatio, 0.2, 0.8)
+          : clampRatio(rawRatio);
+
+      const updated: ResizeDragState = {
+        ...current,
+        active: true,
+        currentRatio: nextRatio
+      };
+      resizeDragRef.current = updated;
+      setResizeDrag(updated);
+
+      if (current.kind === "compare") {
+        setSplitCompareRatio(nextRatio);
+      } else {
+        setSplitRatio(current.splitId, nextRatio, false);
+      }
+    };
+
+    const onPointerUp = () => {
+      const current = resizeDragRef.current;
+      if (current?.active && current.kind === "tree") {
+        commitPaneLayout();
+      }
+      resizeDragRef.current = null;
+      setResizeDrag(null);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, [commitPaneLayout, hasResizeSession, setSplitCompareRatio, setSplitRatio]);
+
+  // 窗格标题栏自由拖拽与停靠检测
+  useEffect(() => {
+    if (!paneDrag) return;
+
+    const onPointerMove = (e: PointerEvent) => {
+      setPaneDrag((prev) => {
+        if (!prev) return null;
+        const moved = Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY);
+        const active = prev.active || moved >= 6;
+        return {
+          ...prev,
+          currentX: e.clientX,
+          currentY: e.clientY,
+          active
+        };
+      });
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (paneDrag.active) {
+        const preview = computeDropTarget(
+          e.clientX,
+          e.clientY,
+          paneDrag.sourcePane,
+          containerRef.current,
+          paneElementRefs.current
+        );
+        if (preview) {
+          movePane(paneDrag.sourcePane, preview.targetPane, preview.zone);
         }
       }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+      setPaneDrag(null);
+    };
 
-  const orderedOpenPanes = useMemo(() => {
-    const base = openPanes.length > 0 ? openPanes : (["chat"] as WorkspacePaneId[]);
-    return [...base].sort((a, b) => {
-      const ia = paneOrder.indexOf(a);
-      const ib = paneOrder.indexOf(b);
-      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
-    });
-  }, [openPanes, paneOrder]);
-
-  const renderedPanes = useMemo(() => {
-    if (maximizedPane && orderedOpenPanes.includes(maximizedPane)) {
-      return [maximizedPane];
-    }
-    return orderedOpenPanes;
-  }, [maximizedPane, orderedOpenPanes]);
-
-  // Identify which single pane acts as flex-1 fluid center
-  const flexPane: WorkspacePaneId | null = useMemo(() => {
-    if (renderedPanes.length <= 1) return renderedPanes[0] ?? "chat";
-    if (renderedPanes.includes("chat")) return "chat";
-    return renderedPanes[0];
-  }, [renderedPanes]);
-
-  // Compute clamped pixel widths for fixed panes so flexPane keeps >= 320px
-  const effectiveFixedWidths = useMemo(() => {
-    const map: Partial<Record<WorkspacePaneId, number>> = {};
-    if (renderedPanes.length <= 1) return map;
-
-    const fixedPanes = renderedPanes.filter((p) => p !== flexPane);
-    const splitterSpace = (renderedPanes.length - 1) * 4;
-    const minFlexWidth = flexPane === "chat" ? 340 : 280;
-    const maxFixedTotal = Math.max(240, containerWidth - minFlexWidth - splitterSpace);
-    const requestedTotal = fixedPanes.reduce((sum, p) => sum + (paneWidths[p] ?? 420), 0);
-
-    if (requestedTotal <= maxFixedTotal || requestedTotal === 0) {
-      for (const p of fixedPanes) {
-        map[p] = paneWidths[p] ?? 420;
-      }
-      return map;
-    }
-
-    const scale = maxFixedTotal / requestedTotal;
-    for (const p of fixedPanes) {
-      map[p] = Math.max(240, Math.floor((paneWidths[p] ?? 420) * scale));
-    }
-    return map;
-  }, [containerWidth, flexPane, paneWidths, renderedPanes]);
-
-  // Splitter drag mouse handlers
-  useEffect(() => {
-    if (!splitDrag) return;
-    const onMouseMove = (e: MouseEvent) => {
-      const dx = e.clientX - splitDrag.startX;
-      if (splitDrag.leftPane === flexPane) {
-        setPaneWidth(splitDrag.rightPane, splitDrag.startRightWidth - dx);
-      } else if (splitDrag.rightPane === flexPane) {
-        setPaneWidth(splitDrag.leftPane, splitDrag.startLeftWidth + dx);
-      } else {
-        setPaneWidth(splitDrag.leftPane, splitDrag.startLeftWidth + dx);
-        setPaneWidth(splitDrag.rightPane, splitDrag.startRightWidth - dx);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPaneDrag(null);
       }
     };
-    const onMouseUp = () => setSplitDrag(null);
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("keydown", onKeyDown);
     };
-  }, [flexPane, setPaneWidth, splitDrag]);
+  }, [movePane, paneDrag]);
+
+  // 悬浮缩小化预览窗格拖动位置与边角调尺寸
+  useEffect(() => {
+    if (!miniInteraction) return;
+
+    const onPointerMove = (e: PointerEvent) => {
+      const containerRect = containerRef.current?.getBoundingClientRect();
+      const maxW = containerRect ? Math.max(240, containerRect.width - 16) : 560;
+      const maxH = containerRect ? Math.max(150, containerRect.height - 16) : 380;
+      const dx = e.clientX - miniInteraction.startClientX;
+      const dy = e.clientY - miniInteraction.startClientY;
+
+      setMiniGeometries((prev) => {
+        if (miniInteraction.kind === "move") {
+          const w = miniInteraction.startWidth;
+          const h = miniInteraction.startHeight;
+          const nextX = Math.max(
+            8,
+            Math.min(Math.max(8, (containerRect?.width ?? 1000) - w - 8), miniInteraction.startLeft + dx)
+          );
+          const nextY = Math.max(
+            8,
+            Math.min(Math.max(8, (containerRect?.height ?? 600) - h - 8), miniInteraction.startTop + dy)
+          );
+          return {
+            ...prev,
+            [miniInteraction.pane]: { x: Math.round(nextX), y: Math.round(nextY), w, h }
+          };
+        }
+
+        const nextW = Math.max(240, Math.min(Math.min(560, maxW), miniInteraction.startWidth + dx));
+        const nextH = Math.max(150, Math.min(Math.min(380, maxH), miniInteraction.startHeight + dy));
+        return {
+          ...prev,
+          [miniInteraction.pane]: {
+            x: miniInteraction.startLeft,
+            y: miniInteraction.startTop,
+            w: Math.round(nextW),
+            h: Math.round(nextH)
+          }
+        };
+      });
+    };
+
+    const onPointerUp = () => setMiniInteraction(null);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, [miniInteraction]);
+
+  const dropTarget = useMemo(() => {
+    if (!paneDrag?.active) return null;
+    return computeDropTarget(
+      paneDrag.currentX,
+      paneDrag.currentY,
+      paneDrag.sourcePane,
+      containerRef.current,
+      paneElementRefs.current
+    );
+  }, [paneDrag]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const splitSession = splitSessionId
@@ -216,7 +616,7 @@ export const CodeWorkspace: React.FC = () => {
       activeSession.name ||
       activeSession.firstMessage ||
       activeSession.id.slice(0, 8)
-    : locale === "zh"
+    : isZh
       ? "新建会话"
       : "New session";
 
@@ -236,7 +636,8 @@ export const CodeWorkspace: React.FC = () => {
   const removedCount = gitDiff?.removed ?? gitStatus?.removed ?? 0;
   const hasDiffChanges = addedCount > 0 || removedCount > 0 || (gitDiff?.files?.length ?? 0) > 0;
 
-  const hasSecondaryOpen = openPanes.some((p) => p !== "chat");
+  const hasSecondaryOpen = openPanes.some((p) => p !== "chat") || minimizedPanes.length > 0;
+  const isMultiPane = openPanes.length > 1;
   const paneMenuItems: Array<{
     id: Exclude<WorkspacePaneId, "chat">;
     label: string;
@@ -257,7 +658,8 @@ export const CodeWorkspace: React.FC = () => {
       label: "Side chat",
       icon: <StickyNote className="h-3.5 w-3.5" />,
       shortcut: "Ctrl+;"
-    }
+    },
+    { id: "inspector", label: "Context", icon: <Layers className="h-3.5 w-3.5" /> }
   ];
 
   const renderPaneContent = (pane: WorkspacePaneId) => {
@@ -265,11 +667,57 @@ export const CodeWorkspace: React.FC = () => {
       case "chat":
         if (splitSessionId) {
           return (
-            <div className="flex h-full min-w-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-hidden">
-              <div className="flex min-w-0 flex-1 overflow-hidden">
+            <div className="relative flex h-full min-w-0 flex-1 overflow-hidden">
+              <div
+                style={{ flex: `${splitCompareRatio} 1 0%`, minWidth: 160 }}
+                className="flex min-w-0 overflow-hidden"
+              >
                 <ChatThreadPane />
               </div>
-              <div className="flex min-w-0 flex-1 overflow-hidden">
+
+              {/* 可自由拖拽调节对比分屏宽度的分隔条 */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                onDoubleClick={() => setSplitCompareRatio(0.5)}
+                onPointerDown={(e) => {
+                  const parentEl = e.currentTarget.parentElement;
+                  if (!parentEl || e.button !== 0) return;
+                  e.preventDefault();
+                  setResizeDrag({
+                    kind: "compare",
+                    splitId: "split-compare",
+                    direction: "horizontal",
+                    containerEl: parentEl,
+                    currentRatio: splitCompareRatio,
+                    startClientX: e.clientX,
+                    startClientY: e.clientY,
+                    active: false
+                  });
+                }}
+                title={isZh ? "拖拽调节分屏宽度，双击恢复 50%" : "Drag to resize, double-click to reset"}
+                className="group relative z-10 w-[1px] shrink-0 cursor-col-resize bg-[var(--border-subtle)] select-none"
+              >
+                <div className="absolute inset-y-0 -left-[5px] -right-[5px] flex items-center justify-center">
+                  <div
+                    className={`h-full transition-colors ${
+                      resizeDrag?.active && resizeDrag.splitId === "split-compare"
+                        ? "w-[2px] bg-[var(--accent-primary)]"
+                        : "w-0 bg-[var(--accent-primary)]/75 group-hover:w-[2px]"
+                    }`}
+                  />
+                </div>
+                {resizeDrag?.active && resizeDrag.splitId === "split-compare" && (
+                  <div className="pointer-events-none absolute top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)] shadow-md">
+                    {Math.round(resizeDrag.currentRatio * 100)}% / {100 - Math.round(resizeDrag.currentRatio * 100)}%
+                  </div>
+                )}
+              </div>
+
+              <div
+                style={{ flex: `${1 - splitCompareRatio} 1 0%`, minWidth: 160 }}
+                className="flex min-w-0 overflow-hidden"
+              >
                 <ChatThreadPane
                   sessionId={splitSessionId}
                   isSplitCompare
@@ -290,8 +738,486 @@ export const CodeWorkspace: React.FC = () => {
         return <AppPreviewPane />;
       case "sidechat":
         return <SideChatPane />;
+      case "inspector":
+        return <ContextInspectorPane />;
     }
   };
+
+  const renderMiniPreviewContent = (paneId: SecondaryPaneId): React.ReactNode => {
+    switch (paneId) {
+      case "terminal":
+        return <TerminalPane compact />;
+      case "diff": {
+        const diffFiles = gitDiff?.files ?? [];
+        return (
+          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
+            <div className="space-y-1.5 overflow-hidden">
+              <div className="flex items-center justify-between font-mono text-[11px]">
+                <span className="text-[var(--text-secondary)]">
+                  {diffFiles.length} {isZh ? "个变更文件" : "changed file(s)"}
+                </span>
+                <span>
+                  <span className="text-[var(--diff-add-text)]">+{addedCount}</span>{" "}
+                  <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
+                </span>
+              </div>
+              {diffFiles.length === 0 ? (
+                <div className="pt-4 text-center text-[var(--text-muted)]">
+                  {isZh ? "工作区干净，暂无未提交改动" : "Working tree clean"}
+                </div>
+              ) : (
+                diffFiles.slice(0, 5).map((f) => (
+                  <div
+                    key={f.path}
+                    className="flex items-center justify-between gap-2 rounded-md bg-[var(--bg-surface)]/75 px-2 py-1 font-mono text-[10.5px]"
+                  >
+                    <span className="truncate text-[var(--text-primary)]">{f.path}</span>
+                    <span className="shrink-0 text-[var(--text-muted)]">
+                      +{f.added}/-{f.removed}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="pt-1 text-[10.5px] text-[var(--text-muted)]">
+              {isZh ? "点击右上角 ⤢ 展开查看完整 Diff" : "Click ⤢ to inspect full diff"}
+            </div>
+          </div>
+        );
+      }
+      case "files": {
+        const topEntries = fileTree.slice(0, 6);
+        return (
+          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
+            <div className="space-y-1.5 overflow-hidden">
+              <div className="truncate font-mono text-[11px] text-[var(--accent-primary)]">
+                {activeEditorPath ?? (isZh ? "未打开文件" : "No file opened")}
+              </div>
+              {topEntries.map((node) => (
+                <div
+                  key={node.relPath}
+                  className="truncate rounded-md bg-[var(--bg-surface)]/75 px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
+                >
+                  {node.kind === "dir" ? `📁 ${node.name}` : `📄 ${node.name}`}
+                </div>
+              ))}
+            </div>
+            <div className="pt-1 text-[10.5px] text-[var(--text-muted)]">
+              {isZh ? "点击右上角 ⤢ 回到文件编辑视图" : "Click ⤢ to open Files editor"}
+            </div>
+          </div>
+        );
+      }
+      case "preview":
+        return <AppPreviewPane compact />;
+      case "sidechat": {
+        const latest = sideChatMessages[sideChatMessages.length - 1];
+        return (
+          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
+            <div className="line-clamp-5 text-[var(--text-secondary)]">
+              {latest ? latest.text : isZh ? "便签侧聊空闲中" : "Side chat ready"}
+            </div>
+            <div className="text-[10.5px] text-[var(--text-muted)]">
+              {isZh ? "点击 ⤢ 继续对话" : "Click ⤢ to continue"}
+            </div>
+          </div>
+        );
+      }
+      case "inspector":
+        return (
+          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <span>{isZh ? "环境与上下文预算" : "Environment & Context"}</span>
+              </div>
+              <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                {gitStatus?.branch
+                  ? `${gitStatus.branch} · ${cwd.split(/[/\\]/).filter(Boolean).pop() || cwd}`
+                  : cwd}
+              </div>
+            </div>
+            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+              <span>
+                {isZh
+                  ? `工作区产出 ${gitDiff?.files?.length ?? gitStatus?.files?.length ?? 0} 项`
+                  : `${gitDiff?.files?.length ?? gitStatus?.files?.length ?? 0} outputs`}
+              </span>
+              <span>{isZh ? "点击 ⤢ 展开" : "Restore"}</span>
+            </div>
+          </div>
+        );
+    }
+  };
+
+  const renderLeafPane = (paneId: WorkspacePaneId) => {
+    const meta = getPaneMeta(paneId, locale);
+    const isMax = maximizedPane === paneId;
+    const isCardShell = isMultiPane || isMax;
+    const showHeader = paneId !== "chat" || isCardShell;
+    const isSourceDragging = paneDrag?.active && paneDrag.sourcePane === paneId;
+    const isDockMenuOpen = dockMenuPane === paneId;
+    const activeDockSide = isDockMenuOpen ? getPaneDockSide(paneLayout, paneId) : null;
+
+    return (
+      <div
+        ref={registerPaneElement(paneId)}
+        data-pane-id={paneId}
+        data-testid={`pane-wrapper-${paneId}`}
+        className={`relative flex h-full w-full min-h-0 min-w-0 flex-col transition-opacity ${
+          isDockMenuOpen ? "z-30 overflow-visible" : "overflow-hidden"
+        } ${
+          isCardShell
+            ? "rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 shadow-sm"
+            : ""
+        } ${isSourceDragging ? "opacity-55" : ""}`}
+      >
+        {showHeader && (
+          <div
+            data-testid={`pane-header-${paneId}`}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || isMax) return;
+              const target = e.target as HTMLElement | null;
+              if (target?.closest("button, a, input, select, [role='menuitem']")) {
+                return;
+              }
+              setDockMenuPane(null);
+              setPaneDrag({
+                sourcePane: paneId,
+                startX: e.clientX,
+                startY: e.clientY,
+                currentX: e.clientX,
+                currentY: e.clientY,
+                active: false
+              });
+            }}
+            className={`relative flex h-[34px] shrink-0 items-center justify-between gap-2 px-2.5 select-none ${
+              isCardShell
+                ? "bg-transparent"
+                : "border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
+            } ${isMax ? "" : "cursor-grab active:cursor-grabbing"}`}
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              {!isMax && <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />}
+              {meta.icon}
+              <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                {meta.title}
+              </span>
+            </div>
+
+            <div className="relative flex shrink-0 items-center gap-0.5">
+              {paneId !== "chat" && !isMax && (
+                <button
+                  type="button"
+                  data-testid={`pane-minimize-btn-${paneId}`}
+                  onClick={() => minimizePane(paneId as SecondaryPaneId)}
+                  title={isZh ? "缩小为悬浮预览" : "Minimize to floating preview"}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <PictureInPicture2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              {isMultiPane && !isMax && (
+                <div ref={isDockMenuOpen ? dockMenuRef : undefined} className="relative">
+                  <button
+                    type="button"
+                    data-testid={`pane-dock-btn-${paneId}`}
+                    onClick={() => setDockMenuPane(isDockMenuOpen ? null : paneId)}
+                    aria-haspopup="menu"
+                    aria-expanded={isDockMenuOpen}
+                    title={isZh ? "停靠位置与布局" : "Move to & layout"}
+                    className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                      isDockMenuOpen
+                        ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                        : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                  </button>
+
+                  {isDockMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label={isZh ? "移动到" : "Move to"}
+                      className="absolute right-0 top-full z-50 mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
+                      style={{ boxShadow: "var(--shadow-popover)" }}
+                    >
+                      <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                        {isZh ? "移动到" : "Move to"}
+                      </div>
+
+                      {/* 四向可视化停靠缩略图栏 */}
+                      <div className="grid grid-cols-4 gap-1 pb-1">
+                        {(
+                          [
+                            {
+                              side: "left" as const,
+                              zone: "root-left" as const,
+                              tip: isZh ? "移动到左侧" : "Move to left"
+                            },
+                            {
+                              side: "right" as const,
+                              zone: "root-right" as const,
+                              tip: isZh ? "移动到右侧" : "Move to right"
+                            },
+                            {
+                              side: "top" as const,
+                              zone: "root-top" as const,
+                              tip: isZh ? "移动到顶部" : "Move to top"
+                            },
+                            {
+                              side: "bottom" as const,
+                              zone: "root-bottom" as const,
+                              tip: isZh ? "移动到底部" : "Move to bottom"
+                            }
+                          ] as const
+                        ).map((opt) => {
+                          const isActiveSide = activeDockSide === opt.side;
+                          return (
+                            <button
+                              key={opt.side}
+                              type="button"
+                              role="menuitem"
+                              data-testid={`pane-dock-side-${opt.side}`}
+                              aria-label={opt.tip}
+                              aria-current={isActiveSide ? "true" : undefined}
+                              onClick={() => {
+                                movePane(paneId, null, opt.zone);
+                                setDockMenuPane(null);
+                              }}
+                              className={`group relative flex h-8 items-center justify-center rounded-lg transition-colors ${
+                                isActiveSide
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40"
+                                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              <DockPositionIcon side={opt.side} />
+                              <span
+                                style={{ boxShadow: "var(--shadow-popover)" }}
+                                className="pointer-events-none absolute -top-7 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                              >
+                                {opt.tip}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+
+                      <div className="space-y-0.5">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMaximizedPane(paneId);
+                            setDockMenuPane(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          <span>{isZh ? "展开窗格" : "Expand"}</span>
+                        </button>
+
+                        {paneId !== "chat" && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              minimizePane(paneId as SecondaryPaneId);
+                              setDockMenuPane(null);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <PictureInPicture2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                            <span>{isZh ? "缩小为悬浮预览" : "Minimize preview"}</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            togglePaneSplitDirection(paneId);
+                            setDockMenuPane(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          <span>{isZh ? "切换横/竖分屏" : "Toggle split axis"}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            resetPaneLayout();
+                            setDockMenuPane(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          <span>{isZh ? "重置分屏布局" : "Reset layout"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setMaximizedPane(isMax ? null : paneId)}
+                title={
+                  isMax
+                    ? isZh
+                      ? "还原窗格"
+                      : "Restore pane"
+                    : isZh
+                      ? "最大化窗格"
+                      : "Maximize pane"
+                }
+                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </button>
+
+              {isMultiPane && (
+                <button
+                  type="button"
+                  onClick={() => closePane(paneId)}
+                  title={isZh ? "关闭窗格" : "Close pane"}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div
+          className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${
+            isCardShell
+              ? "mx-1.5 mb-1.5 rounded-[10px] border border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]"
+              : ""
+          }`}
+        >
+          {renderPaneContent(paneId)}
+        </div>
+      </div>
+    );
+  };
+
+  const renderSplitNode = (node: SplitLayoutNode): React.ReactNode => {
+    if (node.type === "leaf") {
+      return renderLeafPane(node.pane);
+    }
+
+    const isHorizontal = node.direction === "horizontal";
+    const isActivelyResizing = Boolean(
+      resizeDrag?.active && resizeDrag.kind === "tree" && resizeDrag.splitId === node.id
+    );
+    const leftPct = Math.round((isActivelyResizing && resizeDrag ? resizeDrag.currentRatio : node.ratio) * 100);
+
+    return (
+      <div
+        key={node.id}
+        data-split-id={node.id}
+        data-split-direction={node.direction}
+        className={`relative flex h-full w-full min-h-0 min-w-0 overflow-hidden ${
+          isHorizontal ? "flex-row" : "flex-col"
+        }`}
+      >
+        <div
+          style={{
+            flex: `${node.ratio} 1 0%`,
+            minWidth: isHorizontal ? 140 : 0,
+            minHeight: isHorizontal ? 0 : 110
+          }}
+          className="flex min-h-0 min-w-0 overflow-hidden"
+        >
+          {renderSplitNode(node.first)}
+        </div>
+
+        {/* 卡片间隐形 11px 拖拽热区与柔和 6px 间距，悬停/拖拽高亮强调线，双击归中 50/50 */}
+        <div
+          role="separator"
+          aria-orientation={isHorizontal ? "vertical" : "horizontal"}
+          data-testid={`pane-splitter-${node.id}`}
+          onDoubleClick={() => setSplitRatio(node.id, 0.5, true)}
+          onPointerDown={(e) => {
+            const parentEl = e.currentTarget.parentElement;
+            if (!parentEl || e.button !== 0) return;
+            e.preventDefault();
+            setDockMenuPane(null);
+            setResizeDrag({
+              kind: "tree",
+              splitId: node.id,
+              direction: node.direction,
+              containerEl: parentEl,
+              currentRatio: node.ratio,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              active: false
+            });
+          }}
+          title={
+            isZh
+              ? "拖拽自由调整尺寸，双击恢复 50% / 50%"
+              : "Drag to resize freely, double-click to reset 50/50"
+          }
+          className={`group relative z-10 shrink-0 select-none bg-transparent ${
+            isHorizontal ? "w-1.5 cursor-col-resize" : "h-1.5 cursor-row-resize"
+          }`}
+        >
+          <div
+            className={`absolute flex items-center justify-center ${
+              isHorizontal
+                ? "inset-y-0 -left-[3px] -right-[3px]"
+                : "inset-x-0 -top-[3px] -bottom-[3px]"
+            }`}
+          >
+            <div
+              className={`rounded-full transition-colors ${
+                isHorizontal
+                  ? `h-full ${
+                      isActivelyResizing
+                        ? "w-[2px] bg-[var(--accent-primary)]"
+                        : "w-0 bg-[var(--accent-primary)]/75 group-hover:w-[2px]"
+                    }`
+                  : `w-full ${
+                      isActivelyResizing
+                        ? "h-[2px] bg-[var(--accent-primary)]"
+                        : "h-0 bg-[var(--accent-primary)]/75 group-hover:h-[2px]"
+                    }`
+              }`}
+            />
+          </div>
+
+          {isActivelyResizing && (
+            <div className="pointer-events-none absolute top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)] shadow-md">
+              {leftPct}% / {100 - leftPct}%
+            </div>
+          )}
+        </div>
+
+        <div
+          style={{
+            flex: `${1 - node.ratio} 1 0%`,
+            minWidth: isHorizontal ? 140 : 0,
+            minHeight: isHorizontal ? 0 : 110
+          }}
+          className="flex min-h-0 min-w-0 overflow-hidden"
+        >
+          {renderSplitNode(node.second)}
+        </div>
+      </div>
+    );
+  };
+
+  const draggingMeta = paneDrag?.active ? getPaneMeta(paneDrag.sourcePane, locale) : null;
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -314,7 +1240,7 @@ export const CodeWorkspace: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setSplitSessionId(null)}
-                title={locale === "zh" ? "退出分屏对比" : "Close split comparison"}
+                title={isZh ? "退出分屏对比" : "Close split comparison"}
                 className="ml-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-3 w-3" />
@@ -323,14 +1249,14 @@ export const CodeWorkspace: React.FC = () => {
           )}
         </div>
 
-        {/* Right: Restrained Diff indicator + Pending Approvals Badge + Folded Workspace Panes Popover */}
+        {/* Right: Diff indicator + Pending Approvals + Workspace Panes Popover */}
         <div ref={paneMenuRef} className="relative flex shrink-0 items-center gap-1">
           {approvals.length > 0 && (
             <button
               type="button"
               onClick={() => togglePane("chat")}
               title={
-                locale === "zh"
+                isZh
                   ? `存在 ${approvals.length} 项高危/沙箱提权待审批`
                   : `${approvals.length} pending approval(s)`
               }
@@ -338,7 +1264,7 @@ export const CodeWorkspace: React.FC = () => {
             >
               <ShieldAlert className="h-3.5 w-3.5" />
               <span className="tabular-nums">
-                {locale === "zh" ? `${approvals.length} 待审批` : `${approvals.length} pending`}
+                {isZh ? `${approvals.length} 待审批` : `${approvals.length} pending`}
               </span>
             </button>
           )}
@@ -346,7 +1272,7 @@ export const CodeWorkspace: React.FC = () => {
             <button
               type="button"
               onClick={() => togglePane("diff")}
-              title={locale === "zh" ? "查看代码变更 Diff" : "View Changes Diff"}
+              title={isZh ? "查看代码变更 Diff" : "View Changes Diff"}
               className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[11.5px] tabular-nums transition-colors ${
                 openPanes.includes("diff")
                   ? "bg-[var(--bg-active)]"
@@ -364,7 +1290,7 @@ export const CodeWorkspace: React.FC = () => {
             onClick={() => setPaneMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={paneMenuOpen}
-            title={locale === "zh" ? "工作区面板" : "Workspace panes"}
+            title={isZh ? "工作区面板" : "Workspace panes"}
             className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
               paneMenuOpen || hasSecondaryOpen
                 ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
@@ -380,17 +1306,18 @@ export const CodeWorkspace: React.FC = () => {
           {paneMenuOpen && (
             <div
               role="menu"
-              aria-label={locale === "zh" ? "工作区面板" : "Workspace panes"}
+              aria-label={isZh ? "工作区面板" : "Workspace panes"}
               className="absolute right-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
               style={{ boxShadow: "var(--shadow-popover)" }}
             >
               <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                {locale === "zh" ? "工作区面板" : "Workspace panes"}
+                {isZh ? "工作区面板" : "Workspace panes"}
               </div>
 
               <div className="space-y-0.5">
                 {paneMenuItems.map((item) => {
                   const active = openPanes.includes(item.id);
+                  const isMinimized = minimizedPanes.includes(item.id as SecondaryPaneId);
                   return (
                     <button
                       key={item.id}
@@ -408,7 +1335,7 @@ export const CodeWorkspace: React.FC = () => {
                       }`}
                     >
                       <span className="flex items-center gap-2">
-                        <span className={active ? "text-[var(--accent-primary)]" : ""}>
+                        <span className={active || isMinimized ? "text-[var(--accent-primary)]" : ""}>
                           {item.icon}
                         </span>
                         <span className="font-medium">{item.label}</span>
@@ -418,13 +1345,18 @@ export const CodeWorkspace: React.FC = () => {
                       </span>
 
                       <span className="flex items-center gap-1.5">
+                        {isMinimized && (
+                          <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
+                            {isZh ? "悬浮中" : "Floating"}
+                          </span>
+                        )}
                         {item.id === "diff" && hasDiffChanges && (
                           <span className="font-mono text-[10.5px] tabular-nums">
                             <span className="text-[var(--diff-add-text)]">+{addedCount}</span>{" "}
                             <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
                           </span>
                         )}
-                        {item.shortcut && (
+                        {item.shortcut && !isMinimized && (
                           <span className="font-mono text-[10px] text-[var(--text-muted)]">
                             {item.shortcut}
                           </span>
@@ -437,148 +1369,204 @@ export const CodeWorkspace: React.FC = () => {
                   );
                 })}
               </div>
+
+              {isMultiPane && (
+                <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
+                  <button
+                    type="button"
+                    data-testid="reset-pane-layout-btn"
+                    role="menuitem"
+                    onClick={() => {
+                      resetPaneLayout();
+                      setPaneMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <span>{isZh ? "重置分屏布局" : "Reset split layout"}</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
       </header>
 
-      {/* Modular Horizontal Drag-Reorderable & Resizable Panes Container */}
+      {/* Recursive Binary Split Workspace Container */}
       <div
         ref={containerRef}
         className={`relative flex min-h-0 flex-1 overflow-hidden ${
-          splitDrag ? "select-none" : ""
-        }`}
+          isMultiPane || maximizedPane ? "p-1.5" : ""
+        } ${resizeDrag?.active || paneDrag?.active || miniInteraction ? "select-none" : ""}`}
       >
-        {renderedPanes.map((paneId, idx) => {
-          const isFlex = renderedPanes.length === 1 || paneId === flexPane;
-          const isMax = maximizedPane === paneId;
-          const fixedWidth = !isFlex ? effectiveFixedWidths[paneId] ?? 420 : undefined;
-          const meta = getPaneMeta(paneId, locale);
-          const isDropTarget = dropTargetPane === paneId && draggingPane !== paneId;
+        {maximizedPane && openPanes.includes(maximizedPane)
+          ? renderLeafPane(maximizedPane)
+          : renderSplitNode(paneLayout)}
 
-          const nextPane = renderedPanes[idx + 1];
+        {/* 悬浮缩小化实时预览卡片浮层 */}
+        {!maximizedPane &&
+          minimizedPanes.map((miniPaneId, idx) => {
+            const meta = getPaneMeta(miniPaneId, locale);
+            const geo = miniGeometries[miniPaneId] ?? {
+              w: DEFAULT_MINI_WIDTH,
+              h: DEFAULT_MINI_HEIGHT
+            };
+            const hasPos = typeof geo.x === "number" && typeof geo.y === "number";
 
-          return (
-            <React.Fragment key={paneId}>
+            return (
               <div
-                style={isFlex ? undefined : { width: fixedWidth }}
-                onDragOver={(e) => {
-                  if (draggingPane && draggingPane !== paneId) {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = "move";
-                    if (dropTargetPane !== paneId) {
-                      setDropTargetPane(paneId);
-                    }
-                  }
+                key={`mini-${miniPaneId}`}
+                data-testid={`mini-pane-card-${miniPaneId}`}
+                style={{
+                  width: geo.w,
+                  height: geo.h,
+                  ...(hasPos
+                    ? { left: geo.x, top: geo.y }
+                    : { right: 16, bottom: 16 + idx * (DEFAULT_MINI_HEIGHT + 12) }),
+                  boxShadow: "0 18px 40px -12px rgba(0, 0, 0, 0.55)"
                 }}
-                onDragLeave={() => {
-                  if (dropTargetPane === paneId) {
-                    setDropTargetPane(null);
-                  }
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const from =
-                    (e.dataTransfer.getData("text/plain") as WorkspacePaneId) || draggingPane;
-                  if (from && from !== paneId) {
-                    reorderPanes(from, paneId);
-                  }
-                  setDraggingPane(null);
-                  setDropTargetPane(null);
-                }}
-                className={`relative flex h-full min-w-0 flex-col overflow-hidden ${
-                  isFlex ? "flex-1" : "shrink-0"
-                } ${
-                  isDropTarget ? "ring-2 ring-inset ring-[var(--accent-primary)]/75" : ""
-                }`}
+                className="absolute z-30 flex flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 backdrop-blur-md"
               >
-                {/* Non-chat Panes get sleek Draggable Header Bar */}
-                {paneId !== "chat" && (
-                  <div
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData("text/plain", paneId);
-                      e.dataTransfer.effectAllowed = "move";
-                      setDraggingPane(paneId);
-                    }}
-                    onDragEnd={() => {
-                      setDraggingPane(null);
-                      setDropTargetPane(null);
-                    }}
-                    className="flex h-9 shrink-0 cursor-grab items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2.5 select-none active:cursor-grabbing"
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                      {meta.icon}
-                      <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                        {meta.title}
-                      </span>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setMaximizedPane(isMax ? null : paneId)}
-                        title={
-                          isMax
-                            ? locale === "zh"
-                              ? "还原窗格"
-                              : "Restore pane"
-                            : locale === "zh"
-                              ? "最大化窗格"
-                              : "Maximize pane"
-                        }
-                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        {isMax ? (
-                          <Minimize2 className="h-3.5 w-3.5" />
-                        ) : (
-                          <Maximize2 className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => closePane(paneId)}
-                        title={locale === "zh" ? "关闭窗格" : "Close pane"}
-                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Pane Body */}
-                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                  {renderPaneContent(paneId)}
-                </div>
-              </div>
-
-              {/* Resizable Vertical Splitter between Adjacent Panes */}
-              {nextPane && (
                 <div
-                  role="separator"
-                  aria-orientation="vertical"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    setSplitDrag({
-                      leftPane: paneId,
-                      rightPane: nextPane,
-                      startX: e.clientX,
-                      startLeftWidth: effectiveFixedWidths[paneId] ?? paneWidths[paneId] ?? 500,
-                      startRightWidth:
-                        effectiveFixedWidths[nextPane] ?? paneWidths[nextPane] ?? 440
+                  data-testid={`mini-pane-header-${miniPaneId}`}
+                  onDoubleClick={() => restoreMinimizedPane(miniPaneId)}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    const target = e.target as HTMLElement | null;
+                    if (target?.closest("button")) return;
+                    const cardEl = e.currentTarget.parentElement;
+                    const rootEl = containerRef.current;
+                    if (!cardEl || !rootEl) return;
+                    const cardRect = cardEl.getBoundingClientRect();
+                    const rootRect = rootEl.getBoundingClientRect();
+                    setMiniInteraction({
+                      kind: "move",
+                      pane: miniPaneId,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      startLeft: Math.round(cardRect.left - rootRect.left),
+                      startTop: Math.round(cardRect.top - rootRect.top),
+                      startWidth: Math.round(cardRect.width),
+                      startHeight: Math.round(cardRect.height)
                     });
                   }}
-                  className="w-1 shrink-0 cursor-col-resize bg-[var(--border-subtle)]/70 transition-colors hover:bg-[var(--accent-primary)]/70"
-                />
-              )}
-            </React.Fragment>
-          );
-        })}
+                  className="flex h-[34px] shrink-0 cursor-grab items-center justify-between gap-2 px-3 select-none active:cursor-grabbing"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    {meta.icon}
+                    <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                      {meta.title}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      data-testid={`mini-pane-restore-${miniPaneId}`}
+                      onClick={() => restoreMinimizedPane(miniPaneId)}
+                      title={isZh ? "恢复到主分屏" : "Restore to workspace"}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`mini-pane-close-${miniPaneId}`}
+                      onClick={() => closePane(miniPaneId)}
+                      title={isZh ? "关闭窗格" : "Close pane"}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
 
-        {/* Transparent overlay while dragging splitters so iframes/xterm don't capture pointer */}
-        {splitDrag && <div className="fixed inset-0 z-40 cursor-col-resize" />}
+                {/* 内凹圆角实时内容预览区 */}
+                <div className="mx-2 mb-2 flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)]/75 bg-[var(--bg-canvas)]">
+                  {renderMiniPreviewContent(miniPaneId)}
+                </div>
+
+                {/* 右下角自由缩放手柄 */}
+                <div
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    e.preventDefault();
+                    const cardEl = e.currentTarget.parentElement;
+                    const rootEl = containerRef.current;
+                    if (!cardEl || !rootEl) return;
+                    const cardRect = cardEl.getBoundingClientRect();
+                    const rootRect = rootEl.getBoundingClientRect();
+                    setMiniInteraction({
+                      kind: "resize",
+                      pane: miniPaneId,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      startLeft: Math.round(cardRect.left - rootRect.left),
+                      startTop: Math.round(cardRect.top - rootRect.top),
+                      startWidth: Math.round(cardRect.width),
+                      startHeight: Math.round(cardRect.height)
+                    });
+                  }}
+                  title={isZh ? "拖拽调整小窗尺寸" : "Drag to resize floating preview"}
+                  className="absolute right-0.5 bottom-0.5 h-3.5 w-3.5 cursor-nwse-resize rounded-br-2xl"
+                />
+              </div>
+            );
+          })}
+
+        {/* Drag-to-Dock Zone Preview Overlay */}
+        {dropTarget && (
+          <div
+            style={{
+              left: dropTarget.rect.left + 4,
+              top: dropTarget.rect.top + 4,
+              width: Math.max(0, dropTarget.rect.width - 8),
+              height: Math.max(0, dropTarget.rect.height - 8)
+            }}
+            className="pointer-events-none absolute z-30 flex items-center justify-center rounded-xl border-2 border-[var(--accent-primary)] bg-[var(--accent-primary)]/14 backdrop-blur-[1px] transition-all duration-75"
+          >
+            <span className="rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)]/95 px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] shadow-lg">
+              {getZoneLabel(dropTarget.zone, locale)}
+            </span>
+          </div>
+        )}
+
+        {/* Floating Drag Pill near Pointer */}
+        {paneDrag?.active && draggingMeta && (
+          <div
+            style={{
+              left: paneDrag.currentX + 14,
+              top: paneDrag.currentY + 14,
+              boxShadow: "var(--shadow-popover)"
+            }}
+            className="pointer-events-none fixed z-50 flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+          >
+            {draggingMeta.icon}
+            <span className="font-medium">{draggingMeta.title}</span>
+            {dropTarget && (
+              <span className="text-[11px] text-[var(--accent-primary)]">
+                · {getZoneLabel(dropTarget.zone, locale)}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Fullscreen Pointer Capture Overlay while resizing or dragging panes */}
+        {resizeDrag?.active && (
+          <div
+            className={`fixed inset-0 z-40 ${
+              resizeDrag.direction === "horizontal" ? "cursor-col-resize" : "cursor-row-resize"
+            }`}
+          />
+        )}
+        {paneDrag?.active && <div className="fixed inset-0 z-40 cursor-grabbing" />}
+        {miniInteraction && (
+          <div
+            className={`fixed inset-0 z-40 ${
+              miniInteraction.kind === "resize" ? "cursor-nwse-resize" : "cursor-grabbing"
+            }`}
+          />
+        )}
       </div>
     </div>
   );

@@ -122,21 +122,16 @@ export const App: React.FC = () => {
     : 0;
 
   const renderMainRoute = () => {
+    if (sidebarView === "cowork") {
+      return <CoworkModeView />;
+    }
     if (sidebarView === "scheduled") {
       return <ScheduledTasksView />;
     }
     if (sidebarView === "customize") {
       return <CustomizeView />;
     }
-    switch (topMode) {
-      case "chat":
-        return <ChatModeView />;
-      case "cowork":
-        return <CoworkModeView />;
-      case "code":
-      default:
-        return <CodeWorkspace />;
-    }
+    return topMode === "chat" ? <ChatModeView /> : <CodeWorkspace />;
   };
 
   return (

@@ -38,6 +38,22 @@ import {
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { translate, type Locale } from "../lib/i18n";
+import {
+  clampRatio,
+  collectPanes,
+  containsPane,
+  createDefaultLayout,
+  insertPane,
+  movePane as moveSplitLayoutPane,
+  removePane as removeSplitLayoutPane,
+  resetPaneLayout as buildResetPaneLayout,
+  setSplitRatio as updateSplitLayoutRatio,
+  toggleParentSplitDirection,
+  validateAndNormalizeLayout,
+  type PaneDropZone,
+  type SplitDirection,
+  type SplitLayoutNode
+} from "../lib/split-layout";
 
 export type RightTab = "diff" | "preview" | "governance" | "file";
 export type ThemeMode = "dark" | "light";
@@ -59,23 +75,68 @@ export interface TerminalTabItem {
   recentOutput: string;
 }
 
-export const DEFAULT_PANE_ORDER: WorkspacePaneId[] = [
-  "chat",
+export type SecondaryPaneId = Exclude<WorkspacePaneId, "chat">;
+
+const PANE_LAYOUT_STORAGE_KEY = "equaxis.desktop.paneLayout.v1";
+const MINIMIZED_PANES_STORAGE_KEY = "equaxis.desktop.minimizedPanes.v1";
+const VALID_SECONDARY_PANES = new Set<string>([
   "diff",
   "files",
   "terminal",
   "preview",
-  "sidechat"
-];
+  "sidechat",
+  "inspector"
+]);
 
-export const DEFAULT_PANE_WIDTHS: Record<WorkspacePaneId, number> = {
-  chat: 560,
-  diff: 460,
-  files: 540,
-  terminal: 420,
-  preview: 480,
-  sidechat: 340
-};
+function readInitialPaneLayout(): SplitLayoutNode {
+  try {
+    const raw = localStorage.getItem(PANE_LAYOUT_STORAGE_KEY);
+    if (raw) {
+      return validateAndNormalizeLayout(JSON.parse(raw));
+    }
+  } catch {
+    // ignore
+  }
+  return createDefaultLayout();
+}
+
+function persistPaneLayout(layout: SplitLayoutNode): void {
+  try {
+    localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function readInitialMinimizedPanes(openPanes: WorkspacePaneId[]): SecondaryPaneId[] {
+  try {
+    const raw = localStorage.getItem(MINIMIZED_PANES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<SecondaryPaneId>();
+    for (const item of parsed) {
+      if (
+        typeof item === "string" &&
+        VALID_SECONDARY_PANES.has(item) &&
+        !openPanes.includes(item as WorkspacePaneId)
+      ) {
+        seen.add(item as SecondaryPaneId);
+      }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
+
+function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
+  try {
+    localStorage.setItem(MINIMIZED_PANES_STORAGE_KEY, JSON.stringify(panes));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 const THEME_STORAGE_KEY = "equaxis.desktop.theme";
 const LOCALE_STORAGE_KEY = "equaxis.desktop.locale";
@@ -278,18 +339,6 @@ function makeLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function sortPanesByOrder(
-  panes: WorkspacePaneId[],
-  order: WorkspacePaneId[]
-): WorkspacePaneId[] {
-  const unique = Array.from(new Set(panes));
-  return unique.sort((a, b) => {
-    const ia = order.indexOf(a);
-    const ib = order.indexOf(b);
-    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
-  });
-}
-
 let initializedOnce = false;
 let refreshGitDebounce: number | null = null;
 let workspaceEpoch = 0;
@@ -322,11 +371,12 @@ export interface DesktopState {
   sshHosts: SshHostEntry[];
   selectedSshHost: string | null;
 
-  // Modular workspace panes (April 2026)
+  // Modular workspace panes (binary split tree)
+  paneLayout: SplitLayoutNode;
   openPanes: WorkspacePaneId[];
-  paneOrder: WorkspacePaneId[];
-  paneWidths: Record<WorkspacePaneId, number>;
+  minimizedPanes: SecondaryPaneId[];
   maximizedPane: WorkspacePaneId | null;
+  splitCompareRatio: number;
 
   // Legacy layout fields retained temporarily until old components are removed
   rightPanelOpen: boolean;
@@ -419,10 +469,28 @@ export interface DesktopState {
 
   // Modular pane actions
   togglePane: (pane: WorkspacePaneId) => void;
-  openPane: (pane: WorkspacePaneId) => void;
+  openPane: (
+    pane: WorkspacePaneId,
+    opts?: {
+      direction?: SplitDirection;
+      position?: "first" | "second";
+      ratio?: number;
+      targetPane?: WorkspacePaneId;
+    }
+  ) => void;
   closePane: (pane: WorkspacePaneId) => void;
-  reorderPanes: (fromPane: WorkspacePaneId, toPane: WorkspacePaneId) => void;
-  setPaneWidth: (pane: WorkspacePaneId, width: number) => void;
+  minimizePane: (pane: SecondaryPaneId) => void;
+  restoreMinimizedPane: (pane: SecondaryPaneId) => void;
+  movePane: (
+    sourcePane: WorkspacePaneId,
+    targetPane: WorkspacePaneId | null,
+    zone: PaneDropZone
+  ) => void;
+  setSplitRatio: (splitId: string, ratio: number, persist?: boolean) => void;
+  commitPaneLayout: () => void;
+  togglePaneSplitDirection: (pane: WorkspacePaneId) => void;
+  resetPaneLayout: () => void;
+  setSplitCompareRatio: (ratio: number) => void;
   setMaximizedPane: (pane: WorkspacePaneId | null) => void;
 
   // Legacy layout actions
@@ -454,6 +522,7 @@ export interface DesktopState {
   setSessionGroupBy: (groupBy: SessionGroupBy) => void;
   pinSession: (sessionId: string, pinned?: boolean) => Promise<void>;
   archiveSession: (sessionId: string, archived?: boolean) => Promise<void>;
+  renameSession: (sessionId: string, customName: string) => Promise<void>;
   createSession: (opts?: { cwd?: string; isolatedWorktree?: boolean; branchName?: string }) => Promise<DesktopSessionInfo | null>;
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   cyclePermissionMode: () => Promise<void>;
@@ -511,6 +580,9 @@ const initialThemePref = DEFAULT_CLIENT_SETTINGS.appearance.theme;
 const initialTheme = applySettingsToDom(DEFAULT_CLIENT_SETTINGS);
 const initialLocale = DEFAULT_CLIENT_SETTINGS.appearance.locale;
 const initialVerbosity = readInitialVerbosity();
+const initialPaneLayout = readInitialPaneLayout();
+const initialOpenPanes = collectPanes(initialPaneLayout);
+const initialMinimizedPanes = readInitialMinimizedPanes(initialOpenPanes);
 
 export const useDesktopStore = create<DesktopState>((set, get) => ({
   topMode: "code",
@@ -533,10 +605,11 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   sshHosts: [],
   selectedSshHost: null,
 
-  openPanes: ["chat"],
-  paneOrder: [...DEFAULT_PANE_ORDER],
-  paneWidths: { ...DEFAULT_PANE_WIDTHS },
+  paneLayout: initialPaneLayout,
+  openPanes: initialOpenPanes,
+  minimizedPanes: initialMinimizedPanes,
   maximizedPane: null,
+  splitCompareRatio: 0.5,
 
   rightPanelOpen: true,
   rightPanelWidth: 370,
@@ -567,7 +640,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   splitSessionId: null,
   sessionMeta: {},
   sessionFilter: "active",
-  sessionGroupBy: "recent",
+  sessionGroupBy: "project",
   messagesBySession: {},
   models: [],
   activeModel: null,
@@ -917,7 +990,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     }
   },
 
-  openPane: (pane) => {
+  openPane: (pane, opts) => {
     let shouldAddTerminal = false;
     let shouldRefreshGit = false;
 
@@ -928,11 +1001,18 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       if (pane === "diff" && !state.gitDiff && state.cwd) {
         shouldRefreshGit = true;
       }
-      const nextPanes = state.openPanes.includes(pane)
-        ? state.openPanes
-        : sortPanesByOrder([...state.openPanes, pane], state.paneOrder);
+      const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
+      const nextLayout = insertPane(state.paneLayout, pane, opts);
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
       return {
-        openPanes: nextPanes,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
         maximizedPane: state.maximizedPane && state.maximizedPane !== pane ? null : state.maximizedPane
       };
     });
@@ -946,40 +1026,109 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   },
 
   closePane: (pane) => {
+    const tabsToKill = pane === "terminal" ? [...get().terminalTabs] : [];
     set((state) => {
-      const remaining = state.openPanes.filter((p) => p !== pane);
-      const nextPanes: WorkspacePaneId[] = remaining.length > 0 ? remaining : ["chat"];
+      const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+      persistPaneLayout(nextLayout);
+      const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
       return {
-        openPanes: nextPanes,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
+        maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane,
+        ...(pane === "terminal"
+          ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
+          : {})
+      };
+    });
+    if (tabsToKill.length > 0) {
+      const api = getDesktopClient();
+      for (const tab of tabsToKill) {
+        if (tab.ptyId) {
+          void api.ptyKill({ id: tab.ptyId }).catch(() => undefined);
+        }
+      }
+    }
+  },
+
+  minimizePane: (pane) => {
+    set((state) => {
+      const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+      persistPaneLayout(nextLayout);
+      const nextMinimized = state.minimizedPanes.includes(pane)
+        ? state.minimizedPanes
+        : [...state.minimizedPanes, pane];
+      persistMinimizedPanes(nextMinimized);
+      return {
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
         maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane
       };
     });
   },
 
-  reorderPanes: (fromPane, toPane) => {
-    if (fromPane === toPane) return;
+  restoreMinimizedPane: (pane) => {
+    get().openPane(pane);
+  },
+
+  movePane: (sourcePane, targetPane, zone) => {
     set((state) => {
-      const base = [...state.paneOrder];
-      const fromIdx = base.indexOf(fromPane);
-      const toIdx = base.indexOf(toPane);
-      if (fromIdx === -1 || toIdx === -1) return state;
-      base.splice(fromIdx, 1);
-      base.splice(toIdx, 0, fromPane);
+      const nextLayout = moveSplitLayoutPane(state.paneLayout, sourcePane, targetPane, zone);
+      if (nextLayout === state.paneLayout) return state;
+      persistPaneLayout(nextLayout);
       return {
-        paneOrder: base,
-        openPanes: sortPanesByOrder(state.openPanes, base)
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout)
       };
     });
   },
 
-  setPaneWidth: (pane, width) => {
-    set((state) => ({
-      paneWidths: {
-        ...state.paneWidths,
-        [pane]: Math.max(240, Math.min(1400, Math.round(width)))
+  setSplitRatio: (splitId, ratio, persist = false) => {
+    set((state) => {
+      const nextLayout = updateSplitLayoutRatio(state.paneLayout, splitId, ratio);
+      if (nextLayout === state.paneLayout) return state;
+      if (persist) {
+        persistPaneLayout(nextLayout);
       }
-    }));
+      return {
+        paneLayout: nextLayout
+      };
+    });
   },
+
+  commitPaneLayout: () => {
+    persistPaneLayout(get().paneLayout);
+  },
+
+  togglePaneSplitDirection: (pane) => {
+    set((state) => {
+      const nextLayout = toggleParentSplitDirection(state.paneLayout, pane);
+      if (nextLayout === state.paneLayout) return state;
+      persistPaneLayout(nextLayout);
+      return {
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout)
+      };
+    });
+  },
+
+  resetPaneLayout: () => {
+    set((state) => {
+      const nextLayout = buildResetPaneLayout(state.openPanes);
+      persistPaneLayout(nextLayout);
+      return {
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        maximizedPane: null
+      };
+    });
+  },
+
+  setSplitCompareRatio: (ratio) => set({ splitCompareRatio: clampRatio(ratio, 0.2, 0.8) }),
 
   setMaximizedPane: (maximizedPane) => set({ maximizedPane }),
 
@@ -1254,14 +1403,19 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
     if (opts?.split) {
       if (session.id === get().activeSessionId) return;
-      set((state) => ({
-        splitSessionId: session.id,
-        topMode: "code",
-        sidebarView: "sessions",
-        openPanes: state.openPanes.includes("chat")
-          ? state.openPanes
-          : sortPanesByOrder([...state.openPanes, "chat"], state.paneOrder)
-      }));
+      set((state) => {
+        const nextLayout = insertPane(state.paneLayout, "chat");
+        if (nextLayout !== state.paneLayout) {
+          persistPaneLayout(nextLayout);
+        }
+        return {
+          splitSessionId: session.id,
+          topMode: "code",
+          sidebarView: "sessions",
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout)
+        };
+      });
 
       try {
         const detail = await api.sessionsRead({
@@ -1405,6 +1559,28 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       const updated = await getDesktopClient().sessionMetaUpdate({
         sessionId,
         patch: { archived: nextArchived }
+      });
+      set({ sessionMeta: updated });
+    } catch {
+      // retain optimistic update
+    }
+  },
+
+  renameSession: async (sessionId, customName) => {
+    const trimmed = customName.trim();
+    set((state) => ({
+      sessionMeta: {
+        ...state.sessionMeta,
+        [sessionId]: {
+          ...state.sessionMeta[sessionId],
+          customName: trimmed || undefined
+        }
+      }
+    }));
+    try {
+      const updated = await getDesktopClient().sessionMetaUpdate({
+        sessionId,
+        patch: { customName: trimmed }
       });
       set({ sessionMeta: updated });
     } catch {
@@ -2078,14 +2254,21 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       status: "connecting",
       recentOutput: ""
     };
-    set((state) => ({
-      terminalOpen: true,
-      openPanes: state.openPanes.includes("terminal")
-        ? state.openPanes
-        : sortPanesByOrder([...state.openPanes, "terminal"], state.paneOrder),
-      terminalTabs: [...state.terminalTabs, tab],
-      activeTerminalTabId: id
-    }));
+    set((state) => {
+      const nextLayout = containsPane(state.paneLayout, "terminal")
+        ? state.paneLayout
+        : insertPane(state.paneLayout, "terminal");
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
+      return {
+        terminalOpen: true,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        terminalTabs: [...state.terminalTabs, tab],
+        activeTerminalTabId: id
+      };
+    });
   },
 
   closeTerminalTab: async (tabId) => {
@@ -2099,15 +2282,19 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         state.activeTerminalTabId === tabId
           ? remaining[remaining.length - 1]?.id ?? null
           : state.activeTerminalTabId;
-      const nextPanes =
+      const nextLayout =
         remaining.length === 0
-          ? state.openPanes.filter((p) => p !== "terminal")
-          : state.openPanes;
+          ? removeSplitLayoutPane(state.paneLayout, "terminal")
+          : state.paneLayout;
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
       return {
         terminalTabs: remaining,
         activeTerminalTabId: nextActive,
         terminalOpen: remaining.length > 0 ? state.terminalOpen : false,
-        openPanes: nextPanes.length > 0 ? nextPanes : ["chat"]
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout)
       };
     });
   },

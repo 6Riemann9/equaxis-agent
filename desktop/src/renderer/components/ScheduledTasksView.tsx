@@ -266,14 +266,9 @@ export const ScheduledTasksView: React.FC = () => {
                 <CalendarClock className="h-4.5 w-4.5" />
               </span>
               <h1 className="font-display-equaxis text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
-                {isZh ? "定时任务 · Scheduled" : "Scheduled Tasks"}
+                {isZh ? "定时任务" : "Scheduled"}
               </h1>
             </div>
-            <p className="mt-1.5 text-[13px] text-[var(--text-secondary)]">
-              {isZh
-                ? "管理按工作区隔离的 Cron / 例程配置，由桌面后端 DesktopScheduleRunner 在运行期间按周期调度执行，也支持手动立即执行并记录状态与下次触发时间。"
-                : "Manage workspace-scoped cron and routine schedules executed by DesktopScheduleRunner while running, with manual trigger and persisted run telemetry."}
-            </p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -293,7 +288,7 @@ export const ScheduledTasksView: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-4 w-4" />
-              <span>{isZh ? "+ 新建定时任务" : "+ New scheduled task"}</span>
+              <span>{isZh ? "新建定时任务" : "New task"}</span>
             </button>
           </div>
         </div>
@@ -483,11 +478,6 @@ export const ScheduledTasksView: React.FC = () => {
                       <GitFork className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                       <span>{isZh ? "隔离 Worktree 运行" : "Run in isolated worktree"}</span>
                     </div>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      {isZh
-                        ? "自动创建独立 Git Worktree 并同步 .worktreeinclude 文件，避免污染当前工作分支。"
-                        : "Spawns an isolated git worktree and syncs .worktreeinclude files without touching your main tree."}
-                    </p>
                   </div>
                 </div>
 
@@ -570,10 +560,6 @@ export const ScheduledTasksView: React.FC = () => {
               </button>
             ))}
           </div>
-
-          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-            {isZh ? "来源支持" : "Sources"}: desktop · goal · routine
-          </span>
         </div>
 
         {/* 已有定时任务列表 */}
@@ -583,17 +569,12 @@ export const ScheduledTasksView: React.FC = () => {
             <h3 className="text-[14.5px] font-medium text-[var(--text-primary)]">
               {scheduledTasks.length === 0
                 ? isZh
-                  ? "还没有任何定时任务"
-                  : "No scheduled tasks yet"
+                  ? "暂无定时任务"
+                  : "No scheduled tasks"
                 : isZh
-                  ? "当前筛选条件下无匹配任务"
-                  : "No tasks match the current filter"}
+                  ? "无匹配任务"
+                  : "No matching tasks"}
             </h3>
-            <p className="mt-1 max-w-md text-[12.5px] text-[var(--text-muted)]">
-              {isZh
-                ? "点击右上角“+ 新建定时任务”，即可按 Cron 周期自动拉起隔离 Worktree 执行检查或构建任务。"
-                : "Click “+ New scheduled task” above to automate recurring checks or builds in isolated worktrees."}
-            </p>
             {scheduledTasks.length === 0 && !formOpen && (
               <button
                 type="button"
@@ -601,7 +582,7 @@ export const ScheduledTasksView: React.FC = () => {
                 className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
               >
                 <Plus className="h-4 w-4" />
-                <span>{isZh ? "新建定时任务" : "Create scheduled task"}</span>
+                <span>{isZh ? "新建定时任务" : "New task"}</span>
               </button>
             )}
           </div>
@@ -730,11 +711,7 @@ export const ScheduledTasksView: React.FC = () => {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleRunNow(task)}
-                        title={
-                          isZh
-                            ? "通过 DesktopScheduleRunner 立即执行一次"
-                            : "Execute once now via DesktopScheduleRunner"
-                        }
+                        title={isZh ? "立即执行" : "Run now"}
                         className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
                       >
                         {isBusy ? (

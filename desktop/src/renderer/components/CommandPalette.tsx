@@ -128,7 +128,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "mode-cowork",
         label: translate(locale, "cmdModeCowork"),
-        run: () => setTopMode("cowork")
+        run: () => setSidebarView("cowork")
       },
       {
         id: "mode-chat",

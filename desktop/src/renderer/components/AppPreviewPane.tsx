@@ -1,19 +1,27 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
+  Check,
+  ChevronDown,
   ExternalLink,
   Globe,
   Monitor,
   Play,
+  Radar,
   RefreshCw,
   Send,
+  Settings,
   Smartphone,
   Square,
-  Tablet
+  Tablet,
+  TerminalSquare,
+  Trash2
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
-import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
+
+export interface AppPreviewPaneProps {
+  compact?: boolean;
+}
 
 type ViewportKind = "desktop" | "tablet" | "mobile";
 
@@ -23,107 +31,341 @@ const VIEWPORT_WIDTHS: Record<ViewportKind, string> = {
   mobile: "390px"
 };
 
-export const AppPreviewPane: React.FC = () => {
+export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const previewState = useDesktopStore((s) => s.previewState);
   const startPreview = useDesktopStore((s) => s.startPreview);
   const stopPreview = useDesktopStore((s) => s.stopPreview);
+  const setPreviewState = useDesktopStore((s) => s.setPreviewState);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
+  const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
+  const isZh = locale === "zh";
   const scripts = previewState?.scripts ?? [];
-  const [selectedScript, setSelectedScript] = useState<string>(
-    previewState?.scriptName ?? scripts[0]?.name ?? ""
-  );
+  const rawLogs = previewState?.logs ?? [];
+
+  const [selectedScript, setSelectedScript] = useState<string>(scripts[0]?.name ?? "dev");
   const [viewport, setViewport] = useState<ViewportKind>("desktop");
-  const [reloadTick, setReloadTick] = useState(0);
+  const [reloadEpoch, setReloadEpoch] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [clearedLogCount, setClearedLogCount] = useState(0);
+  const [detecting, setDetecting] = useState(false);
+
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (previewState?.scriptName) {
       setSelectedScript(previewState.scriptName);
-    } else if (!selectedScript && scripts.length > 0) {
+    } else if (scripts.length > 0 && !scripts.some((item) => item.name === selectedScript)) {
       setSelectedScript(scripts[0].name);
     }
   }, [previewState?.scriptName, scripts, selectedScript]);
 
-  const isRunning = previewState?.status === "running" || previewState?.status === "starting";
-  const logs = previewState?.logs ?? [];
-  const errorLogs = logs.filter(
-    (l) => l.stream === "stderr" || /error|exception|failed|uncaught/i.test(l.text)
+  useEffect(() => {
+    if (rawLogs.length < clearedLogCount) {
+      setClearedLogCount(0);
+    }
+  }, [rawLogs.length, clearedLogCount]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [menuOpen]);
+
+  const visibleLogs = useMemo(
+    () => rawLogs.slice(Math.min(clearedLogCount, rawLogs.length)),
+    [rawLogs, clearedLogCount]
   );
 
-  const feedErrorsToAgent = async () => {
-    const relevant = (errorLogs.length > 0 ? errorLogs : logs).slice(-20);
-    if (relevant.length === 0) return;
-    const formatted = relevant.map((l) => `[${l.stream}] ${l.text}`).join("\n");
-    await sendPrompt(
-      locale === "zh"
-        ? `请诊断并修复预览 Dev Server 控制台输出中的错误：\n\`\`\`\n${formatted}\n\`\`\``
-        : `Please diagnose and fix the following App Preview Dev Server errors:\n\`\`\`\n${formatted}\n\`\`\``
-    );
+  const status = previewState?.status ?? "stopped";
+  const isRunning = status === "running";
+  const isStarting = status === "starting";
+  const hasUrl = Boolean(previewState?.url);
+
+  const handleDetectServer = async () => {
+    if (!cwd || detecting) return;
+    setDetecting(true);
+    try {
+      const next = await getDesktopClient().previewState({ cwd });
+      setPreviewState(next);
+    } finally {
+      setDetecting(false);
+    }
   };
+
+  const handleStart = async (scriptOverride?: string) => {
+    const targetScript = scriptOverride || selectedScript || scripts[0]?.name || "dev";
+    setSelectedScript(targetScript);
+    await startPreview(targetScript);
+  };
+
+  const handleFeedLogs = async () => {
+    const recent = visibleLogs.slice(-25);
+    if (recent.length === 0) return;
+    const formatted = recent.map((entry) => `[${entry.stream}] ${entry.text}`).join("\n");
+    const prompt = isZh
+      ? `请结合以下本地预览服务的最近输出，诊断异常或确认运行状态：\n\n\`\`\`\n${formatted}\n\`\`\``
+      : `Review the recent preview server logs below and diagnose any issue or verify status:\n\n\`\`\`\n${formatted}\n\`\`\``;
+    await sendPrompt(prompt);
+  };
+
+  if (compact) {
+    if (isRunning && previewState?.url) {
+      return (
+        <div className="h-full w-full overflow-hidden bg-white">
+          <iframe
+            key={`compact-${previewState.url}-${reloadEpoch}`}
+            src={previewState.url}
+            title="App Preview Mini"
+            className="h-full w-full border-0 bg-white"
+            sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
+          />
+        </div>
+      );
+    }
+    return (
+      <div className="flex h-full flex-col items-center justify-center p-3 text-center">
+        <div className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)]">
+          <Globe className="h-4 w-4" />
+        </div>
+        <div className="max-w-full truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+          {previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
+        </div>
+        <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+          {isStarting
+            ? isZh
+              ? "正在启动..."
+              : "Starting..."
+            : status === "error"
+              ? isZh
+                ? "启动失败"
+                : "Error"
+              : isZh
+                ? "点击 ⤢ 还原并检测服务"
+                : "Restore to detect server"}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Controls Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 py-2">
-        <div className="flex items-center gap-1.5">
-          <select
-            value={selectedScript}
-            onChange={(e) => setSelectedScript(e.target.value)}
-            disabled={scripts.length === 0 || isRunning}
-            className="h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+      {/* Compact Browser-Style Control Bar */}
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2.5 py-1.5">
+        {/* Globe Options Dropdown */}
+        <div ref={menuRef} className="relative shrink-0">
+          <button
+            type="button"
+            data-testid="preview-globe-menu-btn"
+            onClick={() => setMenuOpen((prev) => !prev)}
+            title={isZh ? "预览选项与服务脚本" : "Preview options and scripts"}
+            className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           >
-            {scripts.length === 0 ? (
-              <option value="">{translate(locale, "previewNoScripts")}</option>
-            ) : (
-              scripts.map((s) => (
-                <option key={s.name} value={s.name}>
-                  {s.name}
-                </option>
-              ))
-            )}
-          </select>
+            <Globe className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <ChevronDown className="h-3 w-3 opacity-75" />
+          </button>
 
-          {isRunning ? (
+          {menuOpen ? (
+            <div
+              data-testid="preview-globe-menu"
+              className="absolute left-0 top-8 z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-xl"
+            >
+              {scripts.length > 0 ? (
+                <>
+                  <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+                    {isZh ? "启动脚本" : "Dev script"}
+                  </div>
+                  <div className="max-h-36 overflow-y-auto">
+                    {scripts.map((item) => {
+                      const active = selectedScript === item.name;
+                      return (
+                        <button
+                          key={item.name}
+                          type="button"
+                          onClick={() => {
+                            setSelectedScript(item.name);
+                            setMenuOpen(false);
+                            if (isRunning) {
+                              void handleStart(item.name);
+                            }
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-medium">{item.name}</div>
+                            <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                              {item.command}
+                            </div>
+                          </div>
+                          {active ? (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="my-1 h-px bg-[var(--border-subtle)]" />
+                </>
+              ) : null}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  void handleDetectServer();
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+              >
+                <Radar className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <span>{isZh ? "检测开发服务器" : "Detect dev server"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLogs((prev) => !prev);
+                  setMenuOpen(false);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+              >
+                <span className="flex items-center gap-2">
+                  <TerminalSquare className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                  <span>{isZh ? "显示输出日志" : "Show logs"}</span>
+                </span>
+                {showLogs ? <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" /> : null}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setClearedLogCount(rawLogs.length);
+                  setMenuOpen(false);
+                }}
+                disabled={visibleLogs.length === 0}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                <Trash2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                <span>{isZh ? "清空日志视图" : "Clear visible logs"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  if (previewState?.url) {
+                    void getDesktopClient().openExternal?.(previewState.url);
+                  }
+                }}
+                disabled={!hasUrl}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                <span>{isZh ? "在外部浏览器中打开" : "Open in external browser"}</span>
+              </button>
+
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  openSettingsAt("code");
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+              >
+                <Settings className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                <span>{isZh ? "更多设置..." : "More settings"}</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Address Bar Pill */}
+        <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              isRunning
+                ? "bg-[var(--accent-primary)]"
+                : isStarting
+                  ? "animate-pulse bg-amber-400"
+                  : status === "error"
+                    ? "bg-rose-400"
+                    : "bg-[var(--text-muted)]/50"
+            }`}
+          />
+          <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+            {previewState?.url || (isZh ? "未检测到服务" : "No server running")}
+          </span>
+          {previewState?.url ? (
+            <button
+              type="button"
+              onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
+              title={isZh ? "在系统浏览器中打开" : "Open externally"}
+              className="ml-auto shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          ) : null}
+        </div>
+
+        {/* Right Controls: Start/Stop, Viewport, Refresh, Feed Logs */}
+        <div className="flex shrink-0 items-center gap-1">
+          {isRunning || isStarting ? (
             <button
               type="button"
               onClick={() => void stopPreview()}
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 text-[11px] font-medium text-[var(--status-danger)] hover:opacity-90"
+              title={isZh ? "停止预览服务" : "Stop dev server"}
+              className="flex h-7 items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/20"
             >
               <Square className="h-3 w-3 fill-current" />
-              {translate(locale, "previewStop")}
+              <span className="hidden sm:inline">{isZh ? "停止" : "Stop"}</span>
             </button>
           ) : (
             <button
               type="button"
-              disabled={!selectedScript}
-              onClick={() => void startPreview(selectedScript)}
-              className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              onClick={() => void handleStart()}
+              disabled={scripts.length === 0}
+              title={isZh ? "启动预览服务" : "Start dev server"}
+              className="flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <Play className="h-3 w-3" />
-              {translate(locale, "previewStart")}
+              <Play className="h-3 w-3 fill-current" />
+              <span className="hidden sm:inline">{isZh ? "启动" : "Start"}</span>
             </button>
           )}
-        </div>
 
-        {/* Viewport Switcher */}
-        <div className="flex items-center gap-1">
-          <div className="flex overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          <div className="flex h-7 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
             {(
               [
-                ["desktop", Monitor],
-                ["tablet", Tablet],
-                ["mobile", Smartphone]
+                { id: "desktop", icon: Monitor, label: isZh ? "桌面端" : "Desktop" },
+                { id: "tablet", icon: Tablet, label: isZh ? "平板" : "Tablet" },
+                { id: "mobile", icon: Smartphone, label: isZh ? "移动端" : "Mobile" }
               ] as const
-            ).map(([kind, Icon]) => (
+            ).map(({ id, icon: Icon, label }) => (
               <button
-                key={kind}
+                key={id}
                 type="button"
-                onClick={() => setViewport(kind)}
-                title={kind}
-                className={`flex h-7 w-7 items-center justify-center transition-colors ${
-                  viewport === kind
-                    ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                onClick={() => setViewport(id)}
+                title={label}
+                className={`rounded p-1 transition ${
+                  viewport === id
+                    ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 }`}
               >
@@ -134,119 +376,153 @@ export const AppPreviewPane: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setReloadTick((v) => v + 1)}
-            disabled={!previewState?.url}
-            title={translate(locale, "previewRefresh")}
-            className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            onClick={() => setReloadEpoch((v) => v + 1)}
+            disabled={!hasUrl}
+            title={isZh ? "刷新预览视图" : "Reload preview"}
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
 
-          {previewState?.url && (
-            <button
-              type="button"
-              onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
-              title={translate(locale, "previewOpenExternal")}
-              className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => void handleFeedLogs()}
+            disabled={visibleLogs.length === 0}
+            title={isZh ? "发送最近日志给 Agent 排查" : "Send logs to Agent"}
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)] disabled:opacity-40"
+          >
+            <Send className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
 
-      {/* URL Address Bar */}
-      <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[11px]">
-        <span
-          className={`h-2 w-2 shrink-0 rounded-full ${
-            previewState?.status === "running"
-              ? "bg-[var(--status-ok)]"
-              : previewState?.status === "starting"
-                ? "animate-pulse bg-[var(--status-warn)]"
-                : previewState?.status === "error"
-                  ? "bg-[var(--status-danger)]"
-                  : "bg-[var(--text-muted)]"
-          }`}
-        />
-        <Globe className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-        <span className="truncate font-mono text-[var(--text-secondary)]">
-          {previewState?.url || "http://localhost:..."}
-        </span>
-      </div>
-
-      {/* Live iframe stage */}
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[var(--bg-canvas)] p-2.5">
-        {previewState?.url ? (
+      {/* Main Preview Canvas or Empty State */}
+      <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto bg-[var(--bg-canvas)] p-3">
+        {isRunning && previewState?.url ? (
           <div
-            style={{ width: VIEWPORT_WIDTHS[viewport] }}
-            className="h-full max-w-full overflow-hidden rounded-xl border border-[var(--border-strong)] bg-white shadow-lg transition-[width] duration-200"
+            style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}
+            className="h-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-white shadow-lg transition-all duration-200"
           >
             <iframe
-              key={`${previewState.url}-${reloadTick}`}
+              key={`${previewState.url}-${reloadEpoch}`}
               src={previewState.url}
-              title="Equaxis App Preview"
+              title="App Live Preview"
+              className="h-full w-full border-0 bg-white"
               sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
-              referrerPolicy="no-referrer"
-              className="h-full w-full border-0"
             />
           </div>
         ) : (
-          <div className="max-w-sm text-center">
-            <Globe className="mx-auto mb-2.5 h-8 w-8 text-[var(--accent-primary)]/75" />
-            <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-              {translate(locale, "previewEmptyTitle")}
+          <div className="mx-auto flex max-w-sm flex-col items-center text-center">
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-sm">
+              <Globe className="h-5 w-5" />
             </div>
-            <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-              {translate(locale, "previewEmptyDesc")}
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              {isZh ? "预览你的应用" : "Preview your app"}
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+              {isZh ? "启动开发服务器以预览页面" : "Start a dev server to preview."}
             </p>
-            {previewState?.error && (
-              <div className="mt-3 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] p-2.5 text-[11px] text-[var(--status-danger)]">
-                {previewState.error}
+
+            {status === "error" && previewState?.error ? (
+              <div className="mt-3 w-full rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-left text-[11px] text-rose-300">
+                <div className="font-medium">{previewState.error}</div>
+                {rawLogs.length > 0 && !showLogs ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowLogs(true)}
+                    className="mt-1 text-[var(--accent-primary)] underline underline-offset-2"
+                  >
+                    {isZh ? "展开输出日志查看详情" : "Show logs"}
+                  </button>
+                ) : null}
               </div>
-            )}
+            ) : null}
+
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {scripts.length > 0 && !isStarting ? (
+                <button
+                  type="button"
+                  onClick={() => void handleStart()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-hover)]"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  <span>{isZh ? `启动 ${selectedScript}` : `Start ${selectedScript}`}</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                data-testid="preview-detect-server-btn"
+                onClick={() => void handleDetectServer()}
+                disabled={detecting}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                <Radar className={`h-3.5 w-3.5 text-[var(--accent-primary)] ${detecting ? "animate-spin" : ""}`} />
+                <span>
+                  {detecting
+                    ? isZh
+                      ? "正在检测..."
+                      : "Detecting..."
+                    : isZh
+                      ? "检测开发服务器"
+                      : "Detect dev server"}
+                </span>
+              </button>
+            </div>
           </div>
         )}
       </div>
 
-      {/* Console Logs Drawer */}
-      <div className="flex h-40 shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]">
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5">
-          <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
-            {errorLogs.length > 0 && (
-              <AlertTriangle className="h-3 w-3 text-[var(--status-warn)]" />
-            )}
-            <span>{translate(locale, "previewLogsTitle")}</span>
-            <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
-              ({logs.length})
+      {/* Collapsible Output Logs Drawer (collapsed by default) */}
+      {showLogs ? (
+        <div
+          data-testid="preview-logs-drawer"
+          className="flex h-36 shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
+        >
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+            <span className="font-medium text-[var(--text-secondary)]">
+              {isZh ? `服务输出日志 (${visibleLogs.length})` : `Server logs (${visibleLogs.length})`}
             </span>
-          </span>
-          <button
-            type="button"
-            disabled={logs.length === 0}
-            onClick={() => void feedErrorsToAgent()}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50 disabled:opacity-40"
-          >
-            <Send className="h-3 w-3 text-[var(--accent-primary)]" />
-            <span>{translate(locale, "previewFeedErrors")}</span>
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg-input)] p-2 font-mono text-[10.5px] leading-relaxed">
-          {logs.slice(-80).map((entry) => (
-            <div
-              key={entry.id}
-              className={
-                entry.stream === "stderr"
-                  ? "text-[var(--status-danger)]"
-                  : entry.stream === "system"
-                    ? "text-[var(--accent-primary)]"
-                    : "text-[var(--text-secondary)]"
-              }
-            >
-              {entry.text}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setClearedLogCount(rawLogs.length)}
+                className="hover:text-[var(--text-primary)]"
+              >
+                {isZh ? "清空视图" : "Clear"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowLogs(false)}
+                className="hover:text-[var(--text-primary)]"
+              >
+                {isZh ? "收起" : "Hide"}
+              </button>
             </div>
-          ))}
+          </div>
+          <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed">
+            {visibleLogs.length === 0 ? (
+              <div className="text-[var(--text-muted)]">
+                {isZh ? "暂无预览服务日志输出" : "No server log output yet"}
+              </div>
+            ) : (
+              visibleLogs.map((entry) => (
+                <div
+                  key={entry.id}
+                  className={
+                    entry.stream === "stderr"
+                      ? "text-rose-400"
+                      : entry.stream === "system"
+                        ? "text-[var(--accent-primary)]"
+                        : "text-[var(--text-secondary)]"
+                  }
+                >
+                  {entry.text}
+                </div>
+              ))
+            )}
+          </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 };
