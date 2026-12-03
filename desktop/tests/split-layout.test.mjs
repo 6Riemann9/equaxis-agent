@@ -172,8 +172,8 @@ test("toggleParentSplitDirection, resetPaneLayout, and validateAndNormalizeLayou
   assert.equal(toggled.direction, "vertical");
   assert.deepEqual(m.collectPanes(toggled), ["chat", "diff"]);
 
-  const reset = m.resetPaneLayout(["chat", "diff", "terminal", "diff"]);
-  assert.deepEqual(m.collectPanes(reset), ["chat", "diff", "terminal"]);
+  const reset = m.resetPaneLayout(["terminal", "files", "chat", "files"]);
+  assert.deepEqual(m.collectPanes(reset), ["chat", "files", "terminal"]);
 
   // Malformed persistence recovery: duplicate pane, invalid pane, out-of-range ratio
   const normalized = m.validateAndNormalizeLayout({

@@ -43,6 +43,9 @@ interface ResizeDragState {
   direction: SplitDirection;
   containerEl: HTMLElement;
   currentRatio: number;
+  startClientX: number;
+  startClientY: number;
+  active: boolean;
 }
 
 interface PaneDragState {
@@ -309,6 +312,10 @@ export const CodeWorkspace: React.FC = () => {
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
 
+  const resizeDragRef = useRef<ResizeDragState | null>(null);
+  resizeDragRef.current = resizeDrag;
+  const hasResizeSession = resizeDrag !== null;
+
   const isZh = locale === "zh";
 
   const registerPaneElement = useCallback(
@@ -364,33 +371,51 @@ export const CodeWorkspace: React.FC = () => {
     };
   }, [dockMenuPane]);
 
-  // 横纵分屏条自由缩放（按所在 Split 容器实际宽高 1:1 计算 ratio）
+  // 横纵分屏条自由缩放（移动 >= 2px 再进入拖拽态，保证双击归中不被全屏遮罩拦截）
   useEffect(() => {
-    if (!resizeDrag) return;
+    if (!hasResizeSession) return;
 
     const onPointerMove = (e: PointerEvent) => {
-      const rect = resizeDrag.containerEl.getBoundingClientRect();
+      const current = resizeDragRef.current;
+      if (!current) return;
+      const axisDelta =
+        current.direction === "horizontal"
+          ? Math.abs(e.clientX - current.startClientX)
+          : Math.abs(e.clientY - current.startClientY);
+      const isNowActive = current.active || axisDelta >= 2;
+      if (!isNowActive) return;
+
+      const rect = current.containerEl.getBoundingClientRect();
       const rawRatio =
-        resizeDrag.direction === "horizontal"
+        current.direction === "horizontal"
           ? (e.clientX - rect.left) / Math.max(1, rect.width)
           : (e.clientY - rect.top) / Math.max(1, rect.height);
       const nextRatio =
-        resizeDrag.kind === "compare"
+        current.kind === "compare"
           ? clampRatio(rawRatio, 0.2, 0.8)
           : clampRatio(rawRatio);
 
-      setResizeDrag((prev) => (prev ? { ...prev, currentRatio: nextRatio } : null));
-      if (resizeDrag.kind === "compare") {
+      const updated: ResizeDragState = {
+        ...current,
+        active: true,
+        currentRatio: nextRatio
+      };
+      resizeDragRef.current = updated;
+      setResizeDrag(updated);
+
+      if (current.kind === "compare") {
         setSplitCompareRatio(nextRatio);
       } else {
-        setSplitRatio(resizeDrag.splitId, nextRatio, false);
+        setSplitRatio(current.splitId, nextRatio, false);
       }
     };
 
     const onPointerUp = () => {
-      if (resizeDrag.kind === "tree") {
+      const current = resizeDragRef.current;
+      if (current?.active && current.kind === "tree") {
         commitPaneLayout();
       }
+      resizeDragRef.current = null;
       setResizeDrag(null);
     };
 
@@ -402,7 +427,7 @@ export const CodeWorkspace: React.FC = () => {
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
     };
-  }, [commitPaneLayout, resizeDrag, setSplitCompareRatio, setSplitRatio]);
+  }, [commitPaneLayout, hasResizeSession, setSplitCompareRatio, setSplitRatio]);
 
   // 窗格标题栏自由拖拽与停靠检测
   useEffect(() => {
@@ -542,14 +567,17 @@ export const CodeWorkspace: React.FC = () => {
                 onDoubleClick={() => setSplitCompareRatio(0.5)}
                 onPointerDown={(e) => {
                   const parentEl = e.currentTarget.parentElement;
-                  if (!parentEl) return;
+                  if (!parentEl || e.button !== 0) return;
                   e.preventDefault();
                   setResizeDrag({
                     kind: "compare",
                     splitId: "split-compare",
                     direction: "horizontal",
                     containerEl: parentEl,
-                    currentRatio: splitCompareRatio
+                    currentRatio: splitCompareRatio,
+                    startClientX: e.clientX,
+                    startClientY: e.clientY,
+                    active: false
                   });
                 }}
                 title={isZh ? "拖拽调节分屏宽度，双击恢复 50%" : "Drag to resize, double-click to reset"}
@@ -558,13 +586,13 @@ export const CodeWorkspace: React.FC = () => {
                 <div className="absolute inset-y-0 -left-[5px] -right-[5px] flex items-center justify-center">
                   <div
                     className={`h-full transition-colors ${
-                      resizeDrag?.splitId === "split-compare"
+                      resizeDrag?.active && resizeDrag.splitId === "split-compare"
                         ? "w-[2px] bg-[var(--accent-primary)]"
                         : "w-0 bg-[var(--accent-primary)]/75 group-hover:w-[2px]"
                     }`}
                   />
                 </div>
-                {resizeDrag?.splitId === "split-compare" && (
+                {resizeDrag?.active && resizeDrag.splitId === "split-compare" && (
                   <div className="pointer-events-none absolute top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)] shadow-md">
                     {Math.round(resizeDrag.currentRatio * 100)}% / {100 - Math.round(resizeDrag.currentRatio * 100)}%
                   </div>
@@ -769,8 +797,10 @@ export const CodeWorkspace: React.FC = () => {
     }
 
     const isHorizontal = node.direction === "horizontal";
-    const isActivelyResizing = resizeDrag?.kind === "tree" && resizeDrag.splitId === node.id;
-    const leftPct = Math.round((isActivelyResizing ? resizeDrag.currentRatio : node.ratio) * 100);
+    const isActivelyResizing = Boolean(
+      resizeDrag?.active && resizeDrag.kind === "tree" && resizeDrag.splitId === node.id
+    );
+    const leftPct = Math.round((isActivelyResizing && resizeDrag ? resizeDrag.currentRatio : node.ratio) * 100);
 
     return (
       <div
@@ -808,7 +838,10 @@ export const CodeWorkspace: React.FC = () => {
               splitId: node.id,
               direction: node.direction,
               containerEl: parentEl,
-              currentRatio: node.ratio
+              currentRatio: node.ratio,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              active: false
             });
           }}
           title={
@@ -1038,7 +1071,7 @@ export const CodeWorkspace: React.FC = () => {
       <div
         ref={containerRef}
         className={`relative flex min-h-0 flex-1 overflow-hidden ${
-          resizeDrag || paneDrag?.active ? "select-none" : ""
+          resizeDrag?.active || paneDrag?.active ? "select-none" : ""
         }`}
       >
         {maximizedPane && openPanes.includes(maximizedPane)
@@ -1083,7 +1116,7 @@ export const CodeWorkspace: React.FC = () => {
         )}
 
         {/* Fullscreen Pointer Capture Overlay while resizing or dragging panes */}
-        {resizeDrag && (
+        {resizeDrag?.active && (
           <div
             className={`fixed inset-0 z-40 ${
               resizeDrag.direction === "horizontal" ? "cursor-col-resize" : "cursor-row-resize"

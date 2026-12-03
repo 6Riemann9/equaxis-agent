@@ -39,6 +39,15 @@ const VALID_PANES: ReadonlySet<string> = new Set<WorkspacePaneId>([
   "sidechat"
 ]);
 
+const CANONICAL_PANE_ORDER: readonly WorkspacePaneId[] = [
+  "chat",
+  "diff",
+  "files",
+  "terminal",
+  "preview",
+  "sidechat"
+];
+
 export function clampRatio(ratio: number, min = 0.12, max = 0.88): number {
   if (typeof ratio !== "number" || !Number.isFinite(ratio)) return 0.5;
   const clamped = Math.min(max, Math.max(min, ratio));
@@ -332,6 +341,7 @@ export function resetPaneLayout(openPanes: WorkspacePaneId[]): SplitLayoutNode {
   if (unique.length === 0) {
     return createDefaultLayout();
   }
+  unique.sort((a, b) => CANONICAL_PANE_ORDER.indexOf(a) - CANONICAL_PANE_ORDER.indexOf(b));
   let layout: SplitLayoutNode = createLeaf(unique[0]);
   for (let i = 1; i < unique.length; i += 1) {
     layout = insertPane(layout, unique[i]);
