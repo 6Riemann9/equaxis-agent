@@ -277,7 +277,7 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "Environment · 运行环境" : "Environment"}</span>
+              <span>{isZh ? "运行环境" : "Environment"}</span>
             </div>
             <button
               type="button"
@@ -372,7 +372,7 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <Cpu className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "Context · 上下文预算" : "Context"}</span>
+              <span>{isZh ? "上下文" : "Context"}</span>
             </div>
             <button
               type="button"
@@ -440,11 +440,11 @@ export const ContextInspectorPane: React.FC = () => {
             <span>
               {hasKnownContextWindow
                 ? isZh
-                  ? "~按可见文本本地估算"
-                  : "~Estimated from local payload"
+                  ? "~估算"
+                  : "~Estimated"
                 : isZh
-                  ? "~本地估算（按 128k 窗口参考）"
-                  : "~Estimated vs 128k fallback window"}
+                  ? "~估算 (128k)"
+                  : "~Estimated (128k)"}
             </span>
             {observedUsage && observedUsage.totalTokens > 0 ? (
               <span className="inline-flex items-center gap-1 font-mono text-[var(--text-secondary)]">
@@ -463,7 +463,7 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <Plug className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "Connectors · 连接器与 MCP" : "Connectors"}</span>
+              <span>{isZh ? "连接器" : "Connectors"}</span>
             </div>
             <button
               type="button"
@@ -563,7 +563,7 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "Outputs · 工作区产出" : "Outputs"}</span>
+              <span>{isZh ? "变更文件" : "Outputs"}</span>
             </div>
             <span className="rounded bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
               {outputFiles.length}
@@ -572,9 +572,7 @@ export const ContextInspectorPane: React.FC = () => {
 
           {outputFiles.length === 0 ? (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-center text-[11px] text-[var(--text-muted)]">
-              {isZh
-                ? "当前工作区暂无未提交的变更或新增文件"
-                : "No modified or untracked workspace outputs yet"}
+              {isZh ? "暂无变更文件" : "No outputs yet"}
             </div>
           ) : (
             <div className="space-y-1">

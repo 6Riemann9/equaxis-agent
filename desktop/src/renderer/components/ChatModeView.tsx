@@ -274,11 +274,7 @@ export const ChatModeView: React.FC = () => {
               void handleSend();
             }
           }}
-          placeholder={
-            isZh
-              ? "输入任何问题、方案探讨或写作任务… (Enter 发送，Shift+Enter 换行)"
-              : "Ask anything, brainstorm ideas, or draft text… (Enter to send, Shift+Enter for newline)"
-          }
+          placeholder={isZh ? "输入问题..." : "Ask anything..."}
           className="max-h-[200px] min-h-[48px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none"
         />
 
@@ -391,14 +387,9 @@ export const ChatModeView: React.FC = () => {
             <EquaxisMark className="h-6 w-6" />
           </div>
 
-          <h1 className="font-display-equaxis text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
+          <h1 className="font-display-equaxis mb-7 text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
             {isZh ? "今天想探讨点什么？" : "How can I help you today?"}
           </h1>
-          <p className="mt-2 mb-7 text-center text-[13.5px] text-[var(--text-secondary)]">
-            {isZh
-              ? "专注通用问答、方案推演与文字创作 · 无代码工具栏干扰"
-              : "Focused general conversation, reasoning & writing — free of workspace clutter"}
-          </p>
 
           {composerCard}
         </div>
