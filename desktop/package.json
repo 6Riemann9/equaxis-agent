@@ -19,10 +19,17 @@
     "dev:web": "node dist/main/bridge-server.mjs",
     "start": "electron dist/main/index.mjs",
     "stage:package": "node scripts/stage-package.mjs",
-    "dist:dir": "node scripts/stage-package.mjs && electron-builder --dir",
-    "dist:win": "node scripts/stage-package.mjs && electron-builder --win",
-    "dist:mac": "node scripts/stage-package.mjs && electron-builder --mac",
-    "dist:linux": "node scripts/stage-package.mjs && electron-builder --linux"
+    "verify:signing": "node scripts/verify-release-signing.mjs",
+    "dist:dir": "node scripts/stage-package.mjs && electron-builder --dir --publish never",
+    "dist:win": "node scripts/stage-package.mjs && electron-builder --win --publish never",
+    "dist:win:x64": "node scripts/stage-package.mjs --target-arch x64 && electron-builder --win --x64 --publish never",
+    "dist:win:arm64": "node scripts/stage-package.mjs --target-arch arm64 && electron-builder --win --arm64 --publish never",
+    "dist:mac": "node scripts/stage-package.mjs && electron-builder --mac --publish never",
+    "dist:linux": "node scripts/stage-package.mjs && electron-builder --linux --publish never"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/6Riemann9/equaxis-agent.git"
   },
   "build": {
     "appId": "dev.equaxis.desktop",
@@ -32,6 +39,15 @@
     },
     "asar": true,
     "forceCodeSigning": false,
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "6Riemann9",
+        "repo": "equaxis-agent",
+        "releaseType": "release",
+        "vPrefixedTagName": true
+      }
+    ],
     "files": [
       "dist/**/*",
       "package.json"
@@ -58,21 +74,25 @@
         {
           "target": "nsis",
           "arch": [
-            "x64"
+            "x64",
+            "arm64"
           ]
         },
         {
           "target": "zip",
           "arch": [
-            "x64"
+            "x64",
+            "arm64"
           ]
         }
       ],
+      "verifyUpdateCodeSignature": true,
       "artifactName": "Equaxis-Desktop-${version}-win-${arch}.${ext}"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
+      "differentialPackage": true,
       "artifactName": "Equaxis-Desktop-${version}-win-${arch}-setup.${ext}"
     },
     "mac": {
@@ -80,11 +100,19 @@
         {
           "target": "dmg",
           "arch": [
-            "arm64"
+            "universal"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "universal"
           ]
         }
       ],
-      "identity": null,
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "mergeASARs": true,
       "artifactName": "Equaxis-Desktop-${version}-mac-${arch}.${ext}"
     },
     "linux": {

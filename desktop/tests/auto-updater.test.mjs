@@ -1,0 +1,679 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
+import { build } from "esbuild";
+import {
+  inspectNativeBinaryArch,
+  parseArgs as parseStageArgs,
+  resolveNativeSource
+} from "../scripts/stage-package.mjs";
+import {
+  parseLatestUpdateYaml,
+  parseSha256SumsText,
+  runReleaseSigningVerification,
+  verifyDesktopBuildConfig,
+  verifyReleaseArtifactsDirectory,
+  verifyReleaseWorkflowConfig,
+  verifySha256SumsDirectory
+} from "../scripts/verify-release-signing.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
+
+const RETRY_FS_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
+
+function removeDirWithRetrySync(targetDir) {
+  if (!targetDir || !fs.existsSync(targetDir)) return;
+  try {
+    fs.rmSync(targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  } catch (err) {
+    if (!RETRY_FS_CODES.has(err?.code)) throw err;
+  }
+}
+
+const tmpBuildDir = fs.mkdtempSync(
+  path.join(os.tmpdir(), `equaxis-auto-updater-test-${process.pid}-`)
+);
+process.on("exit", () => {
+  removeDirWithRetrySync(tmpBuildDir);
+});
+
+async function compileAutoUpdater() {
+  const outfile = path.join(tmpBuildDir, "auto-updater.mjs");
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "main", "auto-updater.ts")],
+    outfile,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    external: ["electron"],
+    logLevel: "silent"
+  });
+  return await import(pathToFileURL(outfile).href);
+}
+
+const updaterMod = await compileAutoUpdater();
+const {
+  AutoUpdaterError,
+  EquaxisAutoUpdater,
+  assertNoDowngrade,
+  assertPublicDnsResolution,
+  compareSemVer,
+  computeBlockChecksum,
+  fetchTrustedResource,
+  isPrivateOrReservedIp,
+  isVersionAllowedForChannel,
+  normalizeUpdateChannel,
+  parseBlockmap,
+  parseStrictSemVer,
+  parseUpdateManifestYaml,
+  planDifferentialBlocks,
+  resolveMetadataFilename,
+  selectUpdateArtifact,
+  validateTrustedUpdateUrl,
+  verifyArtifactDigest
+} = updaterMod;
+
+function makeTempDir(t, prefix = "equaxis-updater-work-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => {
+    removeDirWithRetrySync(dir);
+  });
+  return dir;
+}
+
+function makeFakePeHeader(machine) {
+  const buf = Buffer.alloc(256, 0);
+  buf[0] = 0x4d; // M
+  buf[1] = 0x5a; // Z
+  buf.writeUInt32LE(0x80, 0x3c); // e_lfanew
+  buf.writeUInt32LE(0x00004550, 0x80); // PE\0\0
+  buf.writeUInt16LE(machine, 0x84);
+  return buf;
+}
+
+function makeFakeMachoFatHeader(cputypes) {
+  const buf = Buffer.alloc(256, 0);
+  buf.writeUInt32BE(0xcafebabe, 0);
+  buf.writeUInt32BE(cputypes.length, 4);
+  cputypes.forEach((cpu, idx) => {
+    buf.writeUInt32BE(cpu, 8 + idx * 20);
+  });
+  return buf;
+}
+
+function buildUpdateYaml({ version, files, releaseDate = "2026-12-04T12:00:00.000Z" }) {
+  const lines = [`version: ${version}`, "files:"];
+  for (const file of files) {
+    lines.push(`  - url: ${file.url}`);
+    lines.push(`    sha512: ${file.sha512}`);
+    if (file.size !== undefined) lines.push(`    size: ${file.size}`);
+    if (file.blockMapSize !== undefined) lines.push(`    blockMapSize: ${file.blockMapSize}`);
+  }
+  lines.push(`path: ${files[0].url}`);
+  lines.push(`sha512: ${files[0].sha512}`);
+  lines.push(`releaseDate: '${releaseDate}'`);
+  return `${lines.join("\n")}\n`;
+}
+
+function createMockResponse({ status = 200, body = Buffer.alloc(0), headers = {} }) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
+  const normalizedHeaders = new Map(
+    Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)])
+  );
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : status === 206 ? "Partial Content" : "Error",
+    headers: {
+      get(name) {
+        return normalizedHeaders.get(String(name).toLowerCase()) ?? null;
+      }
+    },
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+    async text() {
+      return buf.toString("utf8");
+    }
+  };
+}
+
+const publicDnsResolver = async () => [{ address: "140.82.114.4", family: 4 }];
+
+test("严格 SemVer 解析、优先级比较、通道隔离与防降级拦截", () => {
+  assert.equal(compareSemVer("0.6.0", "1.0.0"), -1);
+  assert.equal(compareSemVer("1.0.0", "1.0.0-beta.1"), 1);
+  assert.equal(compareSemVer("1.0.0-beta.2", "1.0.0-beta.10"), -1);
+  assert.equal(compareSemVer("1.0.0-beta.1", "1.0.0-rc.1"), -1);
+  assert.equal(compareSemVer("v1.2.3", "1.2.3"), 0);
+
+  for (const invalid of ["", "01.0.0", "1.0.0/../evil", "1.0\n", "1.0.0-01"]) {
+    assert.throws(
+      () => parseStrictSemVer(invalid),
+      (err) => err instanceof AutoUpdaterError && err.code === "ERR_INVALID_SEMVER"
+    );
+  }
+
+  assert.equal(normalizeUpdateChannel(undefined), "stable");
+  assert.equal(normalizeUpdateChannel("BETA"), "beta");
+  assert.throws(
+    () => normalizeUpdateChannel("nightly"),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_INVALID_CHANNEL"
+  );
+
+  assert.equal(resolveMetadataFilename("win32", "stable"), "latest.yml");
+  assert.equal(resolveMetadataFilename("win32", "beta"), "beta.yml");
+  assert.equal(resolveMetadataFilename("darwin", "stable"), "latest-mac.yml");
+  assert.equal(resolveMetadataFilename("darwin", "beta"), "beta-mac.yml");
+  assert.equal(resolveMetadataFilename("linux", "stable"), "latest-linux.yml");
+
+  assert.equal(isVersionAllowedForChannel("1.0.0", "stable"), true);
+  assert.equal(isVersionAllowedForChannel("1.0.0-beta.1", "stable"), false);
+  assert.equal(isVersionAllowedForChannel("1.0.0-beta.1", "beta"), true);
+  assert.equal(isVersionAllowedForChannel("1.0.0-rc.1", "beta"), true);
+  assert.equal(isVersionAllowedForChannel("1.0.0-alpha.1", "beta"), false);
+
+  // 防降级阻断
+  assert.throws(
+    () => assertNoDowngrade("1.0.0", "0.6.0"),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_DOWNGRADE_BLOCKED"
+  );
+  assert.throws(
+    () => assertNoDowngrade("1.0.0", "1.0.0-beta.9", { channel: "beta" }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_DOWNGRADE_BLOCKED"
+  );
+  assert.throws(
+    () => assertNoDowngrade("0.6.0", "1.0.0-beta.1", { channel: "stable" }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_CHANNEL_MISMATCH"
+  );
+
+  const up = assertNoDowngrade("0.6.0", "1.0.0", { channel: "stable" });
+  assert.equal(up.isNewer, true);
+  assert.equal(up.comparison, 1);
+});
+
+test("HTTPS + GitHub Releases 可信源校验与防 SSRF（含重定向链与 DNS Rebinding 阻断）", async () => {
+  const validUrl = validateTrustedUpdateUrl(
+    "https://github.com/6Riemann9/equaxis-agent/releases/download/v1.0.0/latest.yml"
+  );
+  assert.equal(validUrl.hostname, "github.com");
+
+  const cdnUrl = validateTrustedUpdateUrl(
+    "https://objects.githubusercontent.com/github-production-release-asset/12345/setup.exe"
+  );
+  assert.equal(cdnUrl.hostname, "objects.githubusercontent.com");
+
+  const untrustedCases = [
+    "http://github.com/6Riemann9/equaxis-agent/releases/download/v1.0.0/latest.yml",
+    "file:///etc/passwd",
+    "https://user:pass@github.com/6Riemann9/equaxis-agent/releases/latest",
+    "https://github.com:8443/6Riemann9/equaxis-agent/releases/latest",
+    "https://github.com/attacker/evil-fork/releases/download/v9.9.9/latest.yml",
+    "https://evil.example.com/latest.yml"
+  ];
+  for (const url of untrustedCases) {
+    assert.throws(
+      () => validateTrustedUpdateUrl(url),
+      (err) => err instanceof AutoUpdaterError && err.code === "ERR_UNTRUSTED_ORIGIN",
+      `Should reject untrusted URL: ${url}`
+    );
+  }
+
+  for (const ssrfUrl of [
+    "https://127.0.0.1/latest.yml",
+    "https://169.254.169.254/latest/meta-data/",
+    "https://localhost/latest.yml",
+    "https://metadata.internal/latest.yml"
+  ]) {
+    assert.throws(
+      () => validateTrustedUpdateUrl(ssrfUrl),
+      (err) => err instanceof AutoUpdaterError && err.code === "ERR_SSRF_BLOCKED"
+    );
+  }
+
+  for (const privateIp of [
+    "127.0.0.1",
+    "10.0.0.1",
+    "172.16.5.4",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.100.100.200",
+    "0x7f000001",
+    "2130706433",
+    "::1",
+    "fe80::1",
+    "fd00:ec2::254",
+    "::ffff:127.0.0.1"
+  ]) {
+    assert.equal(isPrivateOrReservedIp(privateIp), true, `Must block private IP: ${privateIp}`);
+  }
+  assert.equal(isPrivateOrReservedIp("140.82.114.4"), false);
+
+  // DNS 解析返回内网 IP 时拦截 SSRF
+  await assert.rejects(
+    () =>
+      assertPublicDnsResolution("objects.githubusercontent.com", async () => [
+        { address: "169.254.169.254", family: 4 }
+      ]),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_SSRF_BLOCKED"
+  );
+
+  // 恶意 302 重定向到内网/HTTP 必须被拦截
+  await assert.rejects(
+    () =>
+      fetchTrustedResource(
+        "https://github.com/6Riemann9/equaxis-agent/releases/download/v1.0.0/latest.yml",
+        {
+          resolveHostImpl: publicDnsResolver,
+          fetchImpl: async () =>
+            createMockResponse({
+              status: 302,
+              headers: { location: "http://169.254.169.254/latest/meta-data" }
+            })
+        }
+      ),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_UNTRUSTED_ORIGIN"
+  );
+});
+
+test("元数据解析、多平台产物匹配与 SHA-256 / SHA-512 篡改拦截", async (t) => {
+  const downloadDir = makeTempDir(t);
+  const winX64Bytes = Buffer.from("equaxis-win-x64-installer-v1.0.0-payload", "utf8");
+  const winArm64Bytes = Buffer.from("equaxis-win-arm64-installer-v1.0.0-payload", "utf8");
+
+  const winX64Sha512 = crypto.createHash("sha512").update(winX64Bytes).digest("base64");
+  const winArm64Sha512 = crypto.createHash("sha512").update(winArm64Bytes).digest("base64");
+  const winArm64Sha256 = crypto.createHash("sha256").update(winArm64Bytes).digest("hex");
+
+  const latestYml = buildUpdateYaml({
+    version: "1.0.0",
+    files: [
+      {
+        url: "Equaxis-Desktop-1.0.0-win-x64-setup.exe",
+        sha512: winX64Sha512,
+        size: winX64Bytes.byteLength,
+        blockMapSize: 1024
+      },
+      {
+        url: "Equaxis-Desktop-1.0.0-win-arm64-setup.exe",
+        sha512: winArm64Sha512,
+        size: winArm64Bytes.byteLength,
+        blockMapSize: 1024
+      }
+    ]
+  });
+
+  const manifest = parseUpdateManifestYaml(latestYml);
+  assert.equal(manifest.version, "1.0.0");
+  assert.equal(
+    selectUpdateArtifact(manifest, { platform: "win32", arch: "arm64" }).url,
+    "Equaxis-Desktop-1.0.0-win-arm64-setup.exe"
+  );
+  assert.equal(
+    selectUpdateArtifact(manifest, { platform: "win32", arch: "x64" }).url,
+    "Equaxis-Desktop-1.0.0-win-x64-setup.exe"
+  );
+
+  // 路径穿越文件名拒绝
+  assert.throws(
+    () =>
+      parseUpdateManifestYaml(
+        buildUpdateYaml({
+          version: "1.0.0",
+          files: [{ url: "../evil.exe", sha512: winX64Sha512, size: 100 }]
+        })
+      ),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_INVALID_MANIFEST"
+  );
+
+  const shaSumsText = [
+    `${crypto.createHash("sha256").update(winX64Bytes).digest("hex")}  Equaxis-Desktop-1.0.0-win-x64-setup.exe`,
+    `${winArm64Sha256}  Equaxis-Desktop-1.0.0-win-arm64-setup.exe`
+  ].join("\n");
+
+  // 正常校验与下载落盘
+  const updater = new EquaxisAutoUpdater({
+    currentVersion: "0.6.0",
+    channel: "stable",
+    platform: "win32",
+    arch: "arm64",
+    downloadDir,
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/latest.yml")) {
+        return createMockResponse({ status: 200, body: latestYml });
+      }
+      if (url.endsWith("/SHA256SUMS.txt")) {
+        return createMockResponse({ status: 200, body: shaSumsText });
+      }
+      if (url.endsWith("/Equaxis-Desktop-1.0.0-win-arm64-setup.exe")) {
+        return createMockResponse({ status: 200, body: winArm64Bytes });
+      }
+      return createMockResponse({ status: 404 });
+    }
+  });
+
+  const checkRes = await updater.checkForUpdates();
+  assert.equal(checkRes.updateAvailable, true);
+  assert.equal(checkRes.expectedSha256Hex, winArm64Sha256);
+
+  const downloaded = await updater.downloadAndVerifyUpdate(checkRes, { requireSha256: true });
+  assert.equal(downloaded.sha256Hex, winArm64Sha256);
+  assert.equal(fs.existsSync(downloaded.filePath), true);
+  assert.equal(updater.getState().status, "verified");
+
+  // 篡改单字节：必须触发 ERR_CHECKSUM_MISMATCH 且不得写入被篡改的安装包
+  const tamperedBytes = Buffer.from(winArm64Bytes);
+  tamperedBytes[0] ^= 0xff;
+  assert.throws(
+    () =>
+      verifyArtifactDigest(tamperedBytes, {
+        expectedSha256Hex: winArm64Sha256,
+        expectedSha512Base64: winArm64Sha512,
+        expectedSize: winArm64Bytes.byteLength
+      }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_CHECKSUM_MISMATCH"
+  );
+
+  const tamperedDownloadDir = makeTempDir(t);
+  const tamperedUpdater = new EquaxisAutoUpdater({
+    currentVersion: "0.6.0",
+    channel: "stable",
+    platform: "win32",
+    arch: "arm64",
+    downloadDir: tamperedDownloadDir,
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/latest.yml")) return createMockResponse({ status: 200, body: latestYml });
+      if (url.endsWith("/SHA256SUMS.txt")) return createMockResponse({ status: 200, body: shaSumsText });
+      if (url.endsWith("/Equaxis-Desktop-1.0.0-win-arm64-setup.exe")) {
+        return createMockResponse({ status: 200, body: tamperedBytes });
+      }
+      return createMockResponse({ status: 404 });
+    }
+  });
+  const checkRes2 = await tamperedUpdater.checkForUpdates();
+  await assert.rejects(
+    () => tamperedUpdater.downloadAndVerifyUpdate(checkRes2, { requireSha256: true }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_CHECKSUM_MISMATCH"
+  );
+  assert.equal(fs.readdirSync(tamperedDownloadDir).length, 0);
+});
+
+test("分块增量 diff 下载复用未变更块并拦截篡改块", async (t) => {
+  const workDir = makeTempDir(t);
+  const blockSize = 4096;
+  const block0 = Buffer.alloc(blockSize, 0x41);
+  const block1Old = Buffer.alloc(blockSize, 0x42);
+  const block1New = Buffer.alloc(blockSize, 0x58); // 仅第 2 块发生变化
+  const block2 = Buffer.alloc(blockSize, 0x43);
+
+  const oldBytes = Buffer.concat([block0, block1Old, block2]);
+  const newBytes = Buffer.concat([block0, block1New, block2]);
+  const baseFilePath = path.join(workDir, "Equaxis-Desktop-0.6.0-win-x64-setup.exe");
+  fs.writeFileSync(baseFilePath, oldBytes);
+
+  const blockmapJson = {
+    version: "2",
+    files: [
+      {
+        name: "Equaxis-Desktop-1.0.0-win-x64-setup.exe",
+        offset: 0,
+        sizes: [blockSize, blockSize, blockSize],
+        checksums: [
+          computeBlockChecksum(block0),
+          computeBlockChecksum(block1New),
+          computeBlockChecksum(block2)
+        ]
+      }
+    ]
+  };
+  const gzippedBlockmap = zlib.gzipSync(Buffer.from(JSON.stringify(blockmapJson), "utf8"));
+  const parsedBlockmap = parseBlockmap(gzippedBlockmap);
+  const plan = planDifferentialBlocks(oldBytes, parsedBlockmap.files[0]);
+  assert.equal(plan.reusedBlocks, 2);
+  assert.equal(plan.downloadBlocks, 1);
+  assert.deepEqual(plan.downloadRanges, [{ start: blockSize, end: blockSize * 2 - 1, blockIndices: [1] }]);
+
+  const newSha512 = crypto.createHash("sha512").update(newBytes).digest("base64");
+  const newSha256 = crypto.createHash("sha256").update(newBytes).digest("hex");
+  const latestYml = buildUpdateYaml({
+    version: "1.0.0",
+    files: [
+      {
+        url: "Equaxis-Desktop-1.0.0-win-x64-setup.exe",
+        sha512: newSha512,
+        size: newBytes.byteLength,
+        blockMapSize: gzippedBlockmap.byteLength
+      }
+    ]
+  });
+  const sumsText = `${newSha256}  Equaxis-Desktop-1.0.0-win-x64-setup.exe\n`;
+
+  const rangeRequests = [];
+  const updater = new EquaxisAutoUpdater({
+    currentVersion: "0.6.0",
+    channel: "stable",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "downloads"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/latest.yml")) return createMockResponse({ status: 200, body: latestYml });
+      if (url.endsWith("/SHA256SUMS.txt")) return createMockResponse({ status: 200, body: sumsText });
+      if (url.endsWith(".blockmap")) return createMockResponse({ status: 200, body: gzippedBlockmap });
+      if (url.endsWith("/Equaxis-Desktop-1.0.0-win-x64-setup.exe")) {
+        const rangeHeader = init?.headers?.Range ?? init?.headers?.range;
+        rangeRequests.push(rangeHeader);
+        assert.equal(rangeHeader, `bytes=${blockSize}-${blockSize * 2 - 1}`);
+        return createMockResponse({ status: 206, body: block1New });
+      }
+      return createMockResponse({ status: 404 });
+    }
+  });
+
+  const checkRes = await updater.checkForUpdates();
+  const dlRes = await updater.downloadAndVerifyUpdate(checkRes, { baseFilePath, requireSha256: true });
+  assert.equal(dlRes.differentialUsed, true);
+  assert.equal(dlRes.reusedBytes, blockSize * 2);
+  assert.equal(dlRes.downloadedBytes, blockSize);
+  assert.equal(rangeRequests.length, 1);
+  assert.deepEqual(fs.readFileSync(dlRes.filePath), newBytes);
+
+  // 增量分块返回恶意篡改字节时必须在分块校验阶段直接拦截
+  const badDeltaUpdater = new EquaxisAutoUpdater({
+    currentVersion: "0.6.0",
+    channel: "stable",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "downloads-bad"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/latest.yml")) return createMockResponse({ status: 200, body: latestYml });
+      if (url.endsWith("/SHA256SUMS.txt")) return createMockResponse({ status: 200, body: sumsText });
+      if (url.endsWith(".blockmap")) return createMockResponse({ status: 200, body: gzippedBlockmap });
+      if (url.endsWith("/Equaxis-Desktop-1.0.0-win-x64-setup.exe")) {
+        return createMockResponse({ status: 206, body: Buffer.alloc(blockSize, 0x99) });
+      }
+      return createMockResponse({ status: 404 });
+    }
+  });
+  const checkResBad = await badDeltaUpdater.checkForUpdates();
+  await assert.rejects(
+    () => badDeltaUpdater.downloadAndVerifyUpdate(checkResBad, { baseFilePath }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_DELTA_BLOCK_MISMATCH"
+  );
+});
+
+test("stage-package.mjs 支持跨架构 native 暂存与架构头错配防护", (t) => {
+  const tempRepo = makeTempDir(t, "equaxis-stage-arch-");
+  const targetDir = path.join(tempRepo, "crates", "equaxis-native", "target");
+  const arm64Path = path.join(targetDir, "aarch64-pc-windows-msvc", "release", "equaxis-native.exe");
+  const x64Path = path.join(targetDir, "x86_64-pc-windows-msvc", "release", "equaxis-native.exe");
+  const universalMacPath = path.join(targetDir, "release", "equaxis-native-macos-universal");
+
+  fs.mkdirSync(path.dirname(arm64Path), { recursive: true });
+  fs.mkdirSync(path.dirname(x64Path), { recursive: true });
+  fs.mkdirSync(path.dirname(universalMacPath), { recursive: true });
+  fs.writeFileSync(arm64Path, makeFakePeHeader(0xaa64));
+  fs.writeFileSync(x64Path, makeFakePeHeader(0x8664));
+  fs.writeFileSync(universalMacPath, makeFakeMachoFatHeader([0x01000007, 0x0100000c]));
+
+  assert.deepEqual(inspectNativeBinaryArch(arm64Path), { format: "pe", archs: ["arm64"] });
+  assert.deepEqual(inspectNativeBinaryArch(x64Path), { format: "pe", archs: ["x64"] });
+  assert.deepEqual(inspectNativeBinaryArch(universalMacPath), {
+    format: "macho-fat",
+    archs: ["x64", "arm64"]
+  });
+
+  const parsed = parseStageArgs(["--target-arch", "aarch64", "--native-bin", arm64Path]);
+  assert.equal(parsed.targetArch, "arm64");
+  assert.equal(parsed.nativeBin, arm64Path);
+
+  const armRes = resolveNativeSource({
+    targetArch: "arm64",
+    targetPlatform: "win32",
+    baseRepoRoot: tempRepo
+  });
+  assert.equal(armRes.nativeSrc, arm64Path);
+
+  const macRes = resolveNativeSource({
+    targetArch: "universal",
+    targetPlatform: "darwin",
+    baseRepoRoot: tempRepo
+  });
+  assert.equal(macRes.nativeSrc, universalMacPath);
+
+  // 禁止把 x64 native 二进制误打进 arm64 安装包
+  assert.throws(
+    () =>
+      resolveNativeSource({
+        targetArch: "arm64",
+        nativeBin: x64Path,
+        targetPlatform: "win32",
+        baseRepoRoot: tempRepo
+      }),
+    /architecture mismatch/i
+  );
+});
+
+test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS 完整性核验", (t) => {
+  // 1. 实时仓库静态校验通过
+  const staticReport = runReleaseSigningVerification({ repoRoot, mode: "static" });
+  assert.equal(staticReport.ok, true);
+  assert.equal(staticReport.build.macArch, "universal");
+  assert.deepEqual(staticReport.build.winArches, ["x64", "arm64"]);
+
+  // 2. 不安全配置必须被静态门禁拦截
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(desktopRoot, "package.json"), "utf8"));
+  const badMacPkg = structuredClone(desktopPkg);
+  badMacPkg.build.mac.hardenedRuntime = false;
+  assert.throws(() => verifyDesktopBuildConfig(badMacPkg), /hardenedRuntime/);
+
+  const badWinPkg = structuredClone(desktopPkg);
+  badWinPkg.build.win.verifyUpdateCodeSignature = false;
+  assert.throws(() => verifyDesktopBuildConfig(badWinPkg), /verifyUpdateCodeSignature/);
+
+  const workflowText = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+  verifyReleaseWorkflowConfig(workflowText);
+  assert.throws(
+    () => verifyReleaseWorkflowConfig(workflowText.replace("lipo -create", "cp")),
+    /lipo -create/
+  );
+
+  // 3. 模拟完整 1.0 release-assets 目录（含 latest*.yml、blockmap、SHA256SUMS.txt）
+  const releaseDir = makeTempDir(t, "equaxis-release-dir-");
+  const version = desktopPkg.version;
+  const payloads = {
+    [`Equaxis-Desktop-${version}-win-x64-setup.exe`]: Buffer.from("win-x64-setup"),
+    [`Equaxis-Desktop-${version}-win-x64-setup.exe.blockmap`]: Buffer.from("win-x64-blockmap"),
+    [`Equaxis-Desktop-${version}-win-x64.zip`]: Buffer.from("win-x64-zip"),
+    [`Equaxis-Desktop-${version}-win-arm64-setup.exe`]: Buffer.from("win-arm64-setup"),
+    [`Equaxis-Desktop-${version}-win-arm64-setup.exe.blockmap`]: Buffer.from("win-arm64-blockmap"),
+    [`Equaxis-Desktop-${version}-win-arm64.zip`]: Buffer.from("win-arm64-zip"),
+    [`Equaxis-Desktop-${version}-mac-universal.dmg`]: Buffer.from("mac-universal-dmg"),
+    [`Equaxis-Desktop-${version}-mac-universal.zip`]: Buffer.from("mac-universal-zip"),
+    [`Equaxis-Desktop-${version}-mac-universal.zip.blockmap`]: Buffer.from("mac-universal-blockmap"),
+    [`Equaxis-Desktop-${version}-linux-x64.AppImage`]: Buffer.from("linux-appimage"),
+    "equaxis-native-linux-x64": Buffer.from("native-linux"),
+    "equaxis-native-windows-x64.exe": Buffer.from("native-win-x64"),
+    "equaxis-native-windows-arm64.exe": Buffer.from("native-win-arm64"),
+    "equaxis-native-macos-universal": Buffer.from("native-mac-universal"),
+    [`equaxis-agent-${version}.tgz`]: Buffer.from("npm-tarball")
+  };
+
+  for (const [name, buf] of Object.entries(payloads)) {
+    fs.writeFileSync(path.join(releaseDir, name), buf);
+  }
+
+  const sha512Of = (name) => crypto.createHash("sha512").update(payloads[name]).digest("base64");
+  fs.writeFileSync(
+    path.join(releaseDir, "latest.yml"),
+    buildUpdateYaml({
+      version,
+      files: [
+        {
+          url: `Equaxis-Desktop-${version}-win-x64-setup.exe`,
+          sha512: sha512Of(`Equaxis-Desktop-${version}-win-x64-setup.exe`),
+          size: payloads[`Equaxis-Desktop-${version}-win-x64-setup.exe`].byteLength
+        },
+        {
+          url: `Equaxis-Desktop-${version}-win-arm64-setup.exe`,
+          sha512: sha512Of(`Equaxis-Desktop-${version}-win-arm64-setup.exe`),
+          size: payloads[`Equaxis-Desktop-${version}-win-arm64-setup.exe`].byteLength
+        }
+      ]
+    })
+  );
+  fs.writeFileSync(
+    path.join(releaseDir, "latest-mac.yml"),
+    buildUpdateYaml({
+      version,
+      files: [
+        {
+          url: `Equaxis-Desktop-${version}-mac-universal.zip`,
+          sha512: sha512Of(`Equaxis-Desktop-${version}-mac-universal.zip`),
+          size: payloads[`Equaxis-Desktop-${version}-mac-universal.zip`].byteLength
+        }
+      ]
+    })
+  );
+  fs.writeFileSync(
+    path.join(releaseDir, "latest-linux.yml"),
+    buildUpdateYaml({
+      version,
+      files: [
+        {
+          url: `Equaxis-Desktop-${version}-linux-x64.AppImage`,
+          sha512: sha512Of(`Equaxis-Desktop-${version}-linux-x64.AppImage`),
+          size: payloads[`Equaxis-Desktop-${version}-linux-x64.AppImage`].byteLength
+        }
+      ]
+    })
+  );
+
+  const allFiles = fs.readdirSync(releaseDir).sort();
+  const shaLines = allFiles.map((name) => {
+    const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(releaseDir, name))).digest("hex");
+    return `${hash}  ${name}`;
+  });
+  fs.writeFileSync(path.join(releaseDir, "SHA256SUMS.txt"), `${shaLines.join("\n")}\n`, "utf8");
+
+  assert.equal(parseSha256SumsText(shaLines.join("\n")).size, allFiles.length);
+  assert.equal(parseLatestUpdateYaml(fs.readFileSync(path.join(releaseDir, "latest.yml"), "utf8")).files.length, 2);
+
+  const releaseReport = verifyReleaseArtifactsDirectory({ dir: releaseDir, version });
+  assert.equal(releaseReport.sha256VerifiedCount, allFiles.length);
+
+  // 篡改任一安装器文件必须被 SHA256SUMS 门禁捕获
+  fs.writeFileSync(path.join(releaseDir, `Equaxis-Desktop-${version}-linux-x64.AppImage`), "tampered!");
+  assert.throws(() => verifySha256SumsDirectory(releaseDir), /SHA-256 不匹配/);
+});

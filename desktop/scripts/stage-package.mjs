@@ -3,29 +3,294 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopRoot, "..");
 
-function parseArgs(argv) {
+const SUPPORTED_ARCHES = new Set(["x64", "arm64", "universal"]);
+
+/**
+ * 规范化目标架构名称（兼容 Rust target 与 Node/electron-builder 命名）。
+ * @param {string | undefined | null} rawArch
+ * @returns {string | null}
+ */
+export function normalizeTargetArch(rawArch) {
+  if (rawArch === undefined || rawArch === null) return null;
+  const trimmed = String(rawArch).trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === "x86_64" || trimmed === "amd64" || trimmed === "x64") return "x64";
+  if (trimmed === "aarch64" || trimmed === "arm64") return "arm64";
+  if (trimmed === "universal" || trimmed === "fat") return "universal";
+  throw new Error(`Unsupported --target-arch "${rawArch}" (expected x64 | arm64 | universal)`);
+}
+
+function readNextFlagValue(argv, index, flagName) {
+  const next = argv[index + 1];
+  if (!next || next.startsWith("--")) {
+    throw new Error(`Missing value for ${flagName}`);
+  }
+  return next;
+}
+
+/**
+ * 解析打包资源暂存脚本参数，保持默认无参调用 100% 向后兼容。
+ * @param {string[]} argv
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function parseArgs(argv = [], env = process.env) {
   let outDir = path.join(desktopRoot, "build-resources");
   let skipNpmInstall = false;
+  let targetArch = normalizeTargetArch(env.EQUAXIS_TARGET_ARCH ?? env.TARGET_ARCH ?? null);
+  let nativeBin = env.EQUAXIS_NATIVE_BIN?.trim() || null;
+  let targetPlatform = process.platform;
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--out-dir") {
-      const next = argv[i + 1];
-      if (!next) throw new Error("Missing value for --out-dir");
-      outDir = path.resolve(next);
+      outDir = path.resolve(readNextFlagValue(argv, i, "--out-dir"));
       i += 1;
+    } else if (arg.startsWith("--out-dir=")) {
+      const value = arg.slice("--out-dir=".length).trim();
+      if (!value) throw new Error("Missing value for --out-dir");
+      outDir = path.resolve(value);
+    } else if (arg === "--target-arch") {
+      targetArch = normalizeTargetArch(readNextFlagValue(argv, i, "--target-arch"));
+      i += 1;
+    } else if (arg.startsWith("--target-arch=")) {
+      targetArch = normalizeTargetArch(arg.slice("--target-arch=".length));
+    } else if (arg === "--native-bin") {
+      nativeBin = readNextFlagValue(argv, i, "--native-bin").trim();
+      i += 1;
+    } else if (arg.startsWith("--native-bin=")) {
+      const value = arg.slice("--native-bin=".length).trim();
+      if (!value) throw new Error("Missing value for --native-bin");
+      nativeBin = value;
+    } else if (arg === "--target-platform") {
+      targetPlatform = readNextFlagValue(argv, i, "--target-platform").trim();
+      i += 1;
+    } else if (arg.startsWith("--target-platform=")) {
+      const value = arg.slice("--target-platform=".length).trim();
+      if (!value) throw new Error("Missing value for --target-platform");
+      targetPlatform = value;
     } else if (arg === "--skip-npm-install") {
       skipNpmInstall = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { outDir, skipNpmInstall };
+
+  if (targetArch && !SUPPORTED_ARCHES.has(targetArch)) {
+    throw new Error(`Unsupported target arch: ${targetArch}`);
+  }
+
+  return { outDir, skipNpmInstall, targetArch, nativeBin, targetPlatform };
+}
+
+/**
+ * 轻量读取 PE/Mach-O/ELF 二进制头以识别真实可执行架构，避免跨架构打包错配。
+ * 若为非标准可执行占位文件（如单元测试桩文件）则返回 null。
+ * @param {string} filePath
+ * @returns {{ format: string; archs: string[] } | null}
+ */
+export function inspectNativeBinaryArch(filePath) {
+  let fd;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 64) return null;
+    const readLen = Math.min(stat.size, 4096);
+    const buf = Buffer.alloc(readLen);
+    fd = fs.openSync(filePath, "r");
+    fs.readSync(fd, buf, 0, readLen, 0);
+
+    // 1. Windows PE/COFF: "MZ" + e_lfanew -> "PE\0\0" + Machine (u16 LE)
+    if (buf[0] === 0x4d && buf[1] === 0x5a) {
+      const peOffset = buf.readUInt32LE(0x3c);
+      if (peOffset + 6 <= readLen && buf.readUInt32LE(peOffset) === 0x00004550) {
+        const machine = buf.readUInt16LE(peOffset + 4);
+        if (machine === 0x8664) return { format: "pe", archs: ["x64"] };
+        if (machine === 0xaa64) return { format: "pe", archs: ["arm64"] };
+        return { format: "pe", archs: [`0x${machine.toString(16)}`] };
+      }
+    }
+
+    // 2. macOS Fat / Universal Mach-O: 0xCAFEBABE (BE) or 0xCAFEBABF (64-bit fat)
+    const magicBe = buf.readUInt32BE(0);
+    if (magicBe === 0xcafebabe || magicBe === 0xcafebabf) {
+      const nfat = buf.readUInt32BE(4);
+      const entrySize = magicBe === 0xcafebabe ? 20 : 32;
+      const archs = [];
+      for (let i = 0; i < nfat && 8 + (i + 1) * entrySize <= readLen; i += 1) {
+        const cputype = buf.readUInt32BE(8 + i * entrySize);
+        if (cputype === 0x01000007) archs.push("x64");
+        else if (cputype === 0x0100000c) archs.push("arm64");
+        else archs.push(`0x${cputype.toString(16)}`);
+      }
+      return { format: "macho-fat", archs };
+    }
+
+    // 3. macOS Single-arch Mach-O 64-bit LE: 0xFEEDFACF -> cputype at offset 4 (LE)
+    const magicLe = buf.readUInt32LE(0);
+    if (magicLe === 0xfeedfacf) {
+      const cputype = buf.readUInt32LE(4);
+      if (cputype === 0x01000007) return { format: "macho", archs: ["x64"] };
+      if (cputype === 0x0100000c) return { format: "macho", archs: ["arm64"] };
+      return { format: "macho", archs: [`0x${cputype.toString(16)}`] };
+    }
+
+    // 4. Linux ELF: 0x7F "ELF", e_machine at offset 18 (u16 LE on little-endian)
+    if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+      const eMachine = buf.readUInt16LE(18);
+      if (eMachine === 62) return { format: "elf", archs: ["x64"] };
+      if (eMachine === 183) return { format: "elf", archs: ["arm64"] };
+      return { format: "elf", archs: [String(eMachine)] };
+    }
+
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭句柄异常
+      }
+    }
+  }
+}
+
+function assertBinaryMatchesTargetArch(filePath, targetArch) {
+  if (!targetArch) return;
+  const detected = inspectNativeBinaryArch(filePath);
+  if (!detected) return;
+  if (targetArch === "universal") {
+    if (!detected.archs.includes("x64") || !detected.archs.includes("arm64")) {
+      throw new Error(
+        `Native binary "${filePath}" (${detected.format}: [${detected.archs.join(", ")}]) is not a macOS universal binary containing both x64 and arm64 slices.`
+      );
+    }
+    return;
+  }
+  if (!detected.archs.includes(targetArch)) {
+    throw new Error(
+      `Native binary architecture mismatch for "${filePath}": expected "${targetArch}", detected [${detected.archs.join(", ")}] (${detected.format}).`
+    );
+  }
+}
+
+function resolveExistingExplicitPath(rawPath, baseRepoRoot = repoRoot) {
+  const candidates = path.isAbsolute(rawPath)
+    ? [rawPath]
+    : [
+        path.resolve(process.cwd(), rawPath),
+        path.resolve(baseRepoRoot, rawPath),
+        path.resolve(desktopRoot, rawPath)
+      ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+/**
+ * 解析待暂存的 equaxis-native(.exe) 源路径，支持显式路径、跨架构交叉编译产物与默认本地构建回退。
+ */
+export function resolveNativeSource({
+  targetArch = null,
+  nativeBin = null,
+  targetPlatform = process.platform,
+  hostArch = process.arch,
+  baseRepoRoot = repoRoot
+} = {}) {
+  const exeName = targetPlatform === "win32" ? "equaxis-native.exe" : "equaxis-native";
+  const targetBaseDir = path.join(baseRepoRoot, "crates", "equaxis-native", "target");
+  const defaultReleasePath = path.join(targetBaseDir, "release", exeName);
+
+  if (nativeBin) {
+    const resolved = resolveExistingExplicitPath(nativeBin, baseRepoRoot);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Specified --native-bin / EQUAXIS_NATIVE_BIN not found: ${resolved}`);
+    }
+    assertBinaryMatchesTargetArch(resolved, targetArch);
+    return { nativeSrc: resolved, exeName };
+  }
+
+  if (!targetArch) {
+    if (!fs.existsSync(defaultReleasePath)) {
+      throw new Error(
+        `Missing compiled Rust release binary at ${defaultReleasePath}. Run "cargo build --release --manifest-path crates/equaxis-native/Cargo.toml" first.`
+      );
+    }
+    return { nativeSrc: defaultReleasePath, exeName };
+  }
+
+  const archCandidates = [];
+  if (targetPlatform === "win32") {
+    if (targetArch === "arm64") {
+      archCandidates.push(
+        path.join(targetBaseDir, "aarch64-pc-windows-msvc", "release", "equaxis-native.exe"),
+        path.join(targetBaseDir, "release", "equaxis-native-windows-arm64.exe")
+      );
+    } else if (targetArch === "x64") {
+      archCandidates.push(
+        path.join(targetBaseDir, "x86_64-pc-windows-msvc", "release", "equaxis-native.exe"),
+        path.join(targetBaseDir, "release", "equaxis-native-windows-x64.exe")
+      );
+    }
+  } else if (targetPlatform === "darwin") {
+    if (targetArch === "universal") {
+      archCandidates.push(path.join(targetBaseDir, "release", "equaxis-native-macos-universal"));
+    } else if (targetArch === "arm64") {
+      archCandidates.push(
+        path.join(targetBaseDir, "aarch64-apple-darwin", "release", "equaxis-native"),
+        path.join(targetBaseDir, "release", "equaxis-native-macos-arm64")
+      );
+    } else if (targetArch === "x64") {
+      archCandidates.push(
+        path.join(targetBaseDir, "x86_64-apple-darwin", "release", "equaxis-native"),
+        path.join(targetBaseDir, "release", "equaxis-native-macos-x64")
+      );
+    }
+  } else {
+    if (targetArch === "arm64") {
+      archCandidates.push(
+        path.join(targetBaseDir, "aarch64-unknown-linux-gnu", "release", "equaxis-native"),
+        path.join(targetBaseDir, "release", "equaxis-native-linux-arm64")
+      );
+    } else if (targetArch === "x64") {
+      archCandidates.push(
+        path.join(targetBaseDir, "x86_64-unknown-linux-gnu", "release", "equaxis-native"),
+        path.join(targetBaseDir, "release", "equaxis-native-linux-x64")
+      );
+    }
+  }
+
+  for (const candidate of archCandidates) {
+    if (fs.existsSync(candidate)) {
+      assertBinaryMatchesTargetArch(candidate, targetArch);
+      return { nativeSrc: candidate, exeName };
+    }
+  }
+
+  // 若默认路径存在且与目标架构一致（或非交叉编译同架构构建），允许直接回退使用
+  if (fs.existsSync(defaultReleasePath)) {
+    const detected = inspectNativeBinaryArch(defaultReleasePath);
+    if (detected) {
+      assertBinaryMatchesTargetArch(defaultReleasePath, targetArch);
+      return { nativeSrc: defaultReleasePath, exeName };
+    }
+    if (targetArch === hostArch || targetArch === "universal") {
+      return { nativeSrc: defaultReleasePath, exeName };
+    }
+  }
+
+  throw new Error(
+    `Missing compiled Rust release binary for target-arch="${targetArch}" (platform=${targetPlatform}). Checked: ${[...archCandidates, defaultReleasePath].join(", ")}`
+  );
 }
 
 function shouldCopyRuntimePath(srcPath) {
@@ -73,14 +338,20 @@ function copyTree(src, dst) {
   });
 }
 
-function stageDesktopResources({ outDir, skipNpmInstall } = parseArgs(process.argv.slice(2))) {
-  const exeName = process.platform === "win32" ? "equaxis-native.exe" : "equaxis-native";
-  const nativeSrc = path.join(repoRoot, "crates", "equaxis-native", "target", "release", exeName);
-  if (!fs.existsSync(nativeSrc)) {
-    throw new Error(
-      `Missing compiled Rust release binary at ${nativeSrc}. Run "cargo build --release --manifest-path crates/equaxis-native/Cargo.toml" first.`
-    );
-  }
+export function stageDesktopResources(options = {}) {
+  const {
+    outDir = path.join(desktopRoot, "build-resources"),
+    skipNpmInstall = false,
+    targetArch = null,
+    nativeBin = null,
+    targetPlatform = process.platform
+  } = options;
+
+  const { nativeSrc, exeName } = resolveNativeSource({
+    targetArch,
+    nativeBin,
+    targetPlatform
+  });
 
   fs.rmSync(outDir, { recursive: true, force: true });
   const nativeOutDir = path.join(outDir, "native");
@@ -91,7 +362,7 @@ function stageDesktopResources({ outDir, skipNpmInstall } = parseArgs(process.ar
   // 1. 暂存 Rust 原生引擎二进制
   const nativeDst = path.join(nativeOutDir, exeName);
   fs.copyFileSync(nativeSrc, nativeDst);
-  if (process.platform !== "win32") {
+  if (targetPlatform !== "win32") {
     fs.chmodSync(nativeDst, 0o755);
   }
 
@@ -151,8 +422,22 @@ function stageDesktopResources({ outDir, skipNpmInstall } = parseArgs(process.ar
   }
 
   console.log(
-    `Staged desktop packaging resources in ${outDir} (native=${exeName}, runtime=${runtimeOutDir})`
+    `Staged desktop packaging resources in ${outDir} (arch=${targetArch ?? "host"}, nativeSrc=${nativeSrc}, native=${exeName}, runtime=${runtimeOutDir})`
   );
+
+  return {
+    outDir,
+    nativeSrc,
+    nativeDst,
+    exeName,
+    targetArch: targetArch ?? "host"
+  };
 }
 
-stageDesktopResources();
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  stageDesktopResources(parseArgs(process.argv.slice(2)));
+}

@@ -1,0 +1,633 @@
+#!/usr/bin/env node
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const defaultRepoRoot = path.resolve(desktopRoot, "..");
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SAFE_ARTIFACT_NAME_RE = /^[A-Za-z0-9._-]+$/;
+
+function isSafeArtifactFilename(name) {
+  return (
+    typeof name === "string" &&
+    name.length > 0 &&
+    name.length <= 255 &&
+    !name.includes("..") &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.startsWith("-") &&
+    SAFE_ARTIFACT_NAME_RE.test(name)
+  );
+}
+
+function cleanYamlScalar(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function assertValidSha512Base64(value, contextLabel) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`${contextLabel}: 缺少 sha512 摘要`);
+  }
+  const normalized = value.trim();
+  const decoded = Buffer.from(normalized, "base64");
+  if (decoded.length !== 64 || decoded.toString("base64").replace(/=+$/, "") !== normalized.replace(/=+$/, "")) {
+    throw new Error(`${contextLabel}: 非法 sha512 Base64 摘要`);
+  }
+  return normalized;
+}
+
+/**
+ * 解析并校验 electron-builder 生成的 latest*.yml 更新元数据文件。
+ * @param {string} yamlText
+ */
+export function parseLatestUpdateYaml(yamlText) {
+  if (typeof yamlText !== "string" || !yamlText.trim()) {
+    throw new Error("更新元数据 YAML 为空");
+  }
+  const lines = yamlText.split(/\r?\n/);
+  let version = "";
+  let mainPath = "";
+  let mainSha512 = "";
+  let releaseDate = "";
+  const files = [];
+
+  let inFiles = false;
+  let currentFile = null;
+  let skippingBlockScalarIndent = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    if (/^\t/.test(line)) {
+      throw new Error(`latest*.yml 第 ${i + 1} 行包含非法 Tab 缩进`);
+    }
+
+    const indent = line.search(/\S/);
+    if (skippingBlockScalarIndent !== null) {
+      if (indent > skippingBlockScalarIndent) continue;
+      skippingBlockScalarIndent = null;
+    }
+
+    if (indent === 0) {
+      if (currentFile) {
+        files.push(currentFile);
+        currentFile = null;
+      }
+      inFiles = false;
+
+      const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line.trim());
+      if (!kv) continue;
+      const [, key, rest] = kv;
+      if (key === "files") {
+        inFiles = true;
+        continue;
+      }
+      if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+        skippingBlockScalarIndent = 0;
+        continue;
+      }
+      const val = cleanYamlScalar(rest);
+      if (key === "version") version = val;
+      else if (key === "path") mainPath = val;
+      else if (key === "sha512") mainSha512 = val;
+      else if (key === "releaseDate") releaseDate = val;
+      continue;
+    }
+
+    if (inFiles) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("- ")) {
+        if (currentFile) files.push(currentFile);
+        currentFile = {};
+        const afterDash = trimmed.slice(2).trim();
+        const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(afterDash);
+        if (kv) {
+          const [, k, r] = kv;
+          currentFile[k] = k === "size" || k === "blockMapSize" ? Number(cleanYamlScalar(r)) : cleanYamlScalar(r);
+        }
+        continue;
+      }
+      if (currentFile) {
+        const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(trimmed);
+        if (kv) {
+          const [, k, r] = kv;
+          currentFile[k] = k === "size" || k === "blockMapSize" ? Number(cleanYamlScalar(r)) : cleanYamlScalar(r);
+        }
+      }
+    }
+  }
+  if (currentFile) files.push(currentFile);
+
+  if (!version) {
+    throw new Error("latest*.yml 缺少 version 字段");
+  }
+  if (files.length === 0) {
+    throw new Error("latest*.yml 缺少 files 列表");
+  }
+
+  const normalizedFiles = files.map((item, idx) => {
+    const label = `latest*.yml files[${idx}]`;
+    if (!isSafeArtifactFilename(item.url)) {
+      throw new Error(`${label} 包含非法产物文件名: ${String(item.url ?? "")}`);
+    }
+    const sha512 = assertValidSha512Base64(item.sha512, `${label} (${item.url})`);
+    const size = item.size !== undefined ? Number(item.size) : undefined;
+    if (size !== undefined && (!Number.isSafeInteger(size) || size <= 0)) {
+      throw new Error(`${label} (${item.url}) size 非法: ${String(item.size)}`);
+    }
+    const blockMapSize = item.blockMapSize !== undefined ? Number(item.blockMapSize) : undefined;
+    if (blockMapSize !== undefined && (!Number.isSafeInteger(blockMapSize) || blockMapSize <= 0)) {
+      throw new Error(`${label} (${item.url}) blockMapSize 非法: ${String(item.blockMapSize)}`);
+    }
+    return {
+      url: item.url,
+      sha512,
+      ...(size !== undefined ? { size } : {}),
+      ...(blockMapSize !== undefined ? { blockMapSize } : {})
+    };
+  });
+
+  if (mainPath && !isSafeArtifactFilename(mainPath)) {
+    throw new Error(`latest*.yml path 字段包含非法文件名: ${mainPath}`);
+  }
+  if (mainSha512) {
+    assertValidSha512Base64(mainSha512, "latest*.yml path/sha512");
+  }
+
+  return {
+    version,
+    files: normalizedFiles,
+    path: mainPath || normalizedFiles[0].url,
+    sha512: mainSha512 || normalizedFiles[0].sha512,
+    releaseDate
+  };
+}
+
+/**
+ * 解析并校验 SHA256SUMS.txt 清单文本。
+ * @param {string} text
+ * @returns {Map<string, string>}
+ */
+export function parseSha256SumsText(text) {
+  if (typeof text !== "string" || !text.trim()) {
+    throw new Error("SHA256SUMS.txt 为空");
+  }
+  const map = new Map();
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    if (!rawLine.trim()) continue;
+    const match = /^([0-9a-fA-F]{64})\s{2}(.+)$/.exec(rawLine.trimEnd());
+    if (!match) {
+      throw new Error(`SHA256SUMS.txt 第 ${i + 1} 行格式非法（必须为 "<64-hex>  <filename>"）`);
+    }
+    const digest = match[1].toLowerCase();
+    const fileName = match[2];
+    if (!SHA256_HEX_RE.test(digest)) {
+      throw new Error(`SHA256SUMS.txt 第 ${i + 1} 行摘要格式非法`);
+    }
+    if (!isSafeArtifactFilename(fileName)) {
+      throw new Error(`SHA256SUMS.txt 第 ${i + 1} 行文件名非法或存在路径穿越: ${fileName}`);
+    }
+    if (map.has(fileName)) {
+      throw new Error(`SHA256SUMS.txt 存在重复条目: ${fileName}`);
+    }
+    map.set(fileName, digest);
+  }
+  if (map.size === 0) {
+    throw new Error("SHA256SUMS.txt 未包含任何校验条目");
+  }
+  return map;
+}
+
+/**
+ * 核对目录内全部发布产物与 SHA256SUMS.txt 摘要一致，且无未登记的遗漏产物。
+ * @param {string} dir
+ * @param {string} [sumsTextOverride]
+ */
+export function verifySha256SumsDirectory(dir, sumsTextOverride) {
+  const sumsPath = path.join(dir, "SHA256SUMS.txt");
+  const rawSums = sumsTextOverride ?? (fs.existsSync(sumsPath) ? fs.readFileSync(sumsPath, "utf8") : "");
+  if (!rawSums) {
+    throw new Error(`缺少 SHA256SUMS.txt: ${sumsPath}`);
+  }
+  const expectedMap = parseSha256SumsText(rawSums);
+
+  const actualFiles = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name !== "SHA256SUMS.txt")
+    .map((entry) => entry.name)
+    .sort();
+
+  const missingFromDir = [];
+  const mismatched = [];
+  for (const [fileName, expectedHex] of expectedMap.entries()) {
+    const targetPath = path.join(dir, fileName);
+    if (!fs.existsSync(targetPath)) {
+      missingFromDir.push(fileName);
+      continue;
+    }
+    const actualHex = crypto.createHash("sha256").update(fs.readFileSync(targetPath)).digest("hex");
+    if (!crypto.timingSafeEqual(Buffer.from(actualHex, "hex"), Buffer.from(expectedHex, "hex"))) {
+      mismatched.push(`${fileName} (expected=${expectedHex}, actual=${actualHex})`);
+    }
+  }
+
+  const unlistedFiles = actualFiles.filter((name) => !expectedMap.has(name));
+  if (missingFromDir.length > 0 || mismatched.length > 0 || unlistedFiles.length > 0) {
+    const reasons = [];
+    if (missingFromDir.length > 0) reasons.push(`缺失产物: ${missingFromDir.join(", ")}`);
+    if (mismatched.length > 0) reasons.push(`SHA-256 不匹配: ${mismatched.join("; ")}`);
+    if (unlistedFiles.length > 0) reasons.push(`未纳入 SHA256SUMS.txt 的产物: ${unlistedFiles.join(", ")}`);
+    throw new Error(`SHA256SUMS 校验失败: ${reasons.join(" | ")}`);
+  }
+
+  return {
+    verifiedCount: expectedMap.size,
+    files: [...expectedMap.keys()].sort()
+  };
+}
+
+/**
+ * 校验指定 latest*.yml 中的版本与文件 SHA-512 / size 是否与本地目录真实一致。
+ */
+export function verifyLatestMetadataMatchesFiles(dir, yamlFilename, expectedVersion) {
+  const yamlPath = path.join(dir, yamlFilename);
+  if (!fs.existsSync(yamlPath)) {
+    throw new Error(`缺少更新元数据文件: ${yamlPath}`);
+  }
+  const parsed = parseLatestUpdateYaml(fs.readFileSync(yamlPath, "utf8"));
+  if (expectedVersion && parsed.version !== expectedVersion) {
+    throw new Error(`${yamlFilename} 版本不匹配: expected=${expectedVersion}, got=${parsed.version}`);
+  }
+
+  for (const entry of parsed.files) {
+    const targetPath = path.join(dir, entry.url);
+    if (!fs.existsSync(targetPath)) {
+      throw new Error(`${yamlFilename} 引用的安装器产物不存在: ${entry.url}`);
+    }
+    const bytes = fs.readFileSync(targetPath);
+    if (entry.size !== undefined && bytes.byteLength !== entry.size) {
+      throw new Error(
+        `${yamlFilename} 产物 ${entry.url} 字节大小不匹配: expected=${entry.size}, actual=${bytes.byteLength}`
+      );
+    }
+    const actualSha512 = crypto.createHash("sha512").update(bytes).digest("base64");
+    const expectedBuf = Buffer.from(entry.sha512, "base64");
+    const actualBuf = Buffer.from(actualSha512, "base64");
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      throw new Error(`${yamlFilename} 产物 ${entry.url} SHA-512 摘要校验失败`);
+    }
+  }
+  return parsed;
+}
+
+function normalizeTargets(targetConfig) {
+  if (!targetConfig) return [];
+  const items = Array.isArray(targetConfig) ? targetConfig : [targetConfig];
+  return items.map((item) => {
+    if (typeof item === "string") return { target: item, arch: [] };
+    const arches = Array.isArray(item.arch) ? item.arch : item.arch ? [item.arch] : [];
+    return { target: item.target, arch: arches };
+  });
+}
+
+/**
+ * 静态门禁校验 desktop/package.json 的 1.0 三端多架构、签名与 GitHub publish 配置。
+ */
+export function verifyDesktopBuildConfig(
+  desktopPkg,
+  expectedRepo = { owner: "6Riemann9", repo: "equaxis-agent" }
+) {
+  const errors = [];
+  const build = desktopPkg?.build;
+  if (!build || typeof build !== "object") {
+    throw new Error("desktop/package.json 缺少 build 配置节点");
+  }
+  if (!build.appId || !build.productName) {
+    errors.push("build.appId 与 build.productName 不能为空");
+  }
+
+  // 1. Windows: x64 + arm64 (nsis + zip) & verifyUpdateCodeSignature: true
+  const winTargets = normalizeTargets(build.win?.target);
+  for (const targetName of ["nsis", "zip"]) {
+    const found = winTargets.find((t) => t.target === targetName);
+    if (!found) {
+      errors.push(`build.win.target 缺少 "${targetName}"`);
+    } else {
+      for (const arch of ["x64", "arm64"]) {
+        if (!found.arch.includes(arch)) {
+          errors.push(`build.win.target(${targetName}).arch 缺少 "${arch}"`);
+        }
+      }
+    }
+  }
+  if (build.win?.verifyUpdateCodeSignature !== true) {
+    errors.push("build.win.verifyUpdateCodeSignature 必须显式为 true");
+  }
+
+  // 2. macOS: universal (dmg + zip), hardenedRuntime: true, gatekeeperAssess: false, 不硬编码 identity: null
+  const macTargets = normalizeTargets(build.mac?.target);
+  for (const targetName of ["dmg", "zip"]) {
+    const found = macTargets.find((t) => t.target === targetName);
+    if (!found) {
+      errors.push(`build.mac.target 缺少 "${targetName}"`);
+    } else if (!found.arch.includes("universal")) {
+      errors.push(`build.mac.target(${targetName}).arch 必须包含 "universal"`);
+    }
+  }
+  if (build.mac?.hardenedRuntime !== true) {
+    errors.push("build.mac.hardenedRuntime 必须为 true");
+  }
+  if (build.mac?.gatekeeperAssess !== false) {
+    errors.push("build.mac.gatekeeperAssess 必须为 false");
+  }
+  if (build.mac?.identity === null) {
+    errors.push("build.mac.identity 严禁写死为 null（否则会阻止 CSC_LINK 条件签名）");
+  }
+
+  // 3. Linux: AppImage
+  const linuxTargets = normalizeTargets(build.linux?.target);
+  if (!linuxTargets.some((t) => t.target === "AppImage" && t.arch.includes("x64"))) {
+    errors.push("build.linux.target 必须配置 x64 AppImage");
+  }
+
+  // 4. GitHub Releases publish 通道
+  const publishers = Array.isArray(build.publish)
+    ? build.publish
+    : build.publish
+      ? [build.publish]
+      : [];
+  const ghPub = publishers.find((p) => p && typeof p === "object" && p.provider === "github");
+  if (!ghPub) {
+    errors.push('build.publish 必须配置 provider: "github"');
+  } else {
+    if (ghPub.owner !== expectedRepo.owner || ghPub.repo !== expectedRepo.repo) {
+      errors.push(
+        `build.publish GitHub 仓库配置错误（expected=${expectedRepo.owner}/${expectedRepo.repo}, got=${ghPub.owner}/${ghPub.repo}）`
+      );
+    }
+    if (ghPub.protocol && ghPub.protocol !== "https") {
+      errors.push("build.publish.protocol 不允许降级为非 https");
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`desktop/package.json 打包签名配置校验失败:\n- ${errors.join("\n- ")}`);
+  }
+
+  return {
+    appId: build.appId,
+    winArches: ["x64", "arm64"],
+    macArch: "universal",
+    linuxTarget: "AppImage",
+    publish: { owner: ghPub.owner, repo: ghPub.repo }
+  };
+}
+
+/**
+ * 静态门禁校验 .github/workflows/release.yml 多架构编译、条件签名与校验门禁。
+ */
+export function verifyReleaseWorkflowConfig(workflowYamlText) {
+  const errors = [];
+  if (typeof workflowYamlText !== "string" || !workflowYamlText.trim()) {
+    throw new Error("release.yml 内容为空");
+  }
+
+  if (/^\s+CSC_IDENTITY_AUTO_DISCOVERY:\s*["']?false["']?\s*$/m.test(workflowYamlText)) {
+    errors.push('release.yml 禁止在 env 中无条件写死 CSC_IDENTITY_AUTO_DISCOVERY: "false"');
+  }
+
+  const requiredSnippets = [
+    ["aarch64-pc-windows-msvc", "缺少 Windows ARM64 Rust 交叉编译目标"],
+    ["equaxis-native-windows-arm64.exe", "缺少 equaxis-native-windows-arm64.exe 产物"],
+    ["equaxis-native-windows-x64.exe", "缺少 equaxis-native-windows-x64.exe 产物"],
+    ["aarch64-apple-darwin", "缺少 macOS arm64 编译目标"],
+    ["x86_64-apple-darwin", "缺少 macOS x64 编译目标"],
+    ["lipo -create", "缺少 macOS universal 二进制 lipo -create 合成命令"],
+    ["equaxis-native-macos-universal", "缺少 equaxis-native-macos-universal 产物"],
+    ["equaxis-native-linux-x64", "缺少 equaxis-native-linux-x64 产物"],
+    ["WIN_CSC_LINK", "缺少 WIN_CSC_LINK 条件签名变量"],
+    ["CSC_LINK", "缺少 CSC_LINK 条件签名变量"],
+    ["APPLE_ID", "缺少 APPLE_ID 公证凭据变量"],
+    ["latest*.yml", "缺少 latest*.yml 更新元数据收集"],
+    ["*.blockmap", "缺少 *.blockmap 增量差分文件收集"],
+    ["SHA256SUMS.txt", "缺少 SHA256SUMS.txt 生成步骤"],
+    ["verify-release-signing.mjs", "缺少 verify-release-signing.mjs 门禁执行"]
+  ];
+
+  for (const [needle, msg] of requiredSnippets) {
+    if (!workflowYamlText.includes(needle)) {
+      errors.push(msg);
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`release.yml 发布签名门禁校验失败:\n- ${errors.join("\n- ")}`);
+  }
+
+  return { ok: true };
+}
+
+/**
+ * 发布态门禁：校验 staged release 目录具备全量三端多架构安装包、native 二进制、
+ * latest*.yml 更新元数据、blockmap 与全量 SHA256SUMS.txt 一致性。
+ */
+export function verifyReleaseArtifactsDirectory({
+  dir,
+  version,
+  requireSigned = false
+}) {
+  if (!dir || !fs.existsSync(dir)) {
+    throw new Error(`发布产物目录不存在: ${dir}`);
+  }
+  if (!version) {
+    throw new Error("发布态校验必须指定 version");
+  }
+
+  const requiredFiles = [
+    `Equaxis-Desktop-${version}-win-x64-setup.exe`,
+    `Equaxis-Desktop-${version}-win-x64-setup.exe.blockmap`,
+    `Equaxis-Desktop-${version}-win-x64.zip`,
+    `Equaxis-Desktop-${version}-win-arm64-setup.exe`,
+    `Equaxis-Desktop-${version}-win-arm64-setup.exe.blockmap`,
+    `Equaxis-Desktop-${version}-win-arm64.zip`,
+    `Equaxis-Desktop-${version}-mac-universal.dmg`,
+    `Equaxis-Desktop-${version}-mac-universal.zip`,
+    `Equaxis-Desktop-${version}-mac-universal.zip.blockmap`,
+    `Equaxis-Desktop-${version}-linux-x64.AppImage`,
+    "equaxis-native-linux-x64",
+    "equaxis-native-windows-x64.exe",
+    "equaxis-native-windows-arm64.exe",
+    "equaxis-native-macos-universal",
+    `equaxis-agent-${version}.tgz`,
+    "latest.yml",
+    "latest-mac.yml",
+    "latest-linux.yml",
+    "SHA256SUMS.txt"
+  ];
+
+  const missing = requiredFiles.filter((name) => !fs.existsSync(path.join(dir, name)));
+  if (missing.length > 0) {
+    throw new Error(`发布产物完整性门禁失败，缺少必需文件:\n- ${missing.join("\n- ")}`);
+  }
+
+  const sha256Report = verifySha256SumsDirectory(dir);
+  const winMeta = verifyLatestMetadataMatchesFiles(dir, "latest.yml", version);
+  const macMeta = verifyLatestMetadataMatchesFiles(dir, "latest-mac.yml", version);
+  const linuxMeta = verifyLatestMetadataMatchesFiles(dir, "latest-linux.yml", version);
+
+  const winUrls = new Set(winMeta.files.map((f) => f.url));
+  for (const expectedWinInstaller of [
+    `Equaxis-Desktop-${version}-win-x64-setup.exe`,
+    `Equaxis-Desktop-${version}-win-arm64-setup.exe`
+  ]) {
+    if (!winUrls.has(expectedWinInstaller)) {
+      throw new Error(`latest.yml 必须同时覆盖 x64 与 arm64 安装器（缺少 ${expectedWinInstaller}）`);
+    }
+  }
+
+  const macUrls = new Set(macMeta.files.map((f) => f.url));
+  if (!macUrls.has(`Equaxis-Desktop-${version}-mac-universal.zip`)) {
+    throw new Error(`latest-mac.yml 必须包含 Equaxis-Desktop-${version}-mac-universal.zip`);
+  }
+
+  const linuxUrls = new Set(linuxMeta.files.map((f) => f.url));
+  if (!linuxUrls.has(`Equaxis-Desktop-${version}-linux-x64.AppImage`)) {
+    throw new Error(`latest-linux.yml 必须包含 Equaxis-Desktop-${version}-linux-x64.AppImage`);
+  }
+
+  if (requireSigned) {
+    // 非零签名占位检查：仅当流水线明确传入 --require-signed 时检查是否存在显式签名回执标记
+    const winSigOk = process.env.WIN_CSC_LINK || process.env.CSC_LINK;
+    if (!winSigOk) {
+      throw new Error("--require-signed 已启用，但环境变量未检测到 WIN_CSC_LINK / CSC_LINK 签名证书配置");
+    }
+  }
+
+  return {
+    version,
+    sha256VerifiedCount: sha256Report.verifiedCount,
+    winFiles: [...winUrls],
+    macFiles: [...macUrls],
+    linuxFiles: [...linuxUrls]
+  };
+}
+
+/**
+ * 执行静态配置门禁（可选附加发布产物目录校验）。
+ */
+export function runReleaseSigningVerification({
+  repoRoot = defaultRepoRoot,
+  mode = "static",
+  dir = null,
+  version = null,
+  requireSigned = false
+} = {}) {
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
+  const cargoToml = fs.readFileSync(path.join(repoRoot, "crates", "equaxis-native", "Cargo.toml"), "utf8");
+  const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1] ?? "";
+
+  if (rootPkg.version !== desktopPkg.version || rootPkg.version !== cargoVersion) {
+    throw new Error(
+      `三端版本号未对齐: root=${rootPkg.version}, desktop=${desktopPkg.version}, cargo=${cargoVersion}`
+    );
+  }
+
+  const buildReport = verifyDesktopBuildConfig(desktopPkg);
+  const releaseWorkflowText = fs.readFileSync(
+    path.join(repoRoot, ".github", "workflows", "release.yml"),
+    "utf8"
+  );
+  verifyReleaseWorkflowConfig(releaseWorkflowText);
+
+  let releaseReport = null;
+  if (mode === "release") {
+    const resolvedDir = dir ? path.resolve(dir) : path.join(repoRoot, "release-assets");
+    releaseReport = verifyReleaseArtifactsDirectory({
+      dir: resolvedDir,
+      version: version || rootPkg.version,
+      requireSigned
+    });
+  } else if (mode !== "static") {
+    throw new Error(`未知校验模式: ${mode}（仅支持 static | release）`);
+  }
+
+  return {
+    ok: true,
+    mode,
+    version: rootPkg.version,
+    build: buildReport,
+    release: releaseReport
+  };
+}
+
+export function parseCliArgs(argv = []) {
+  let mode = "static";
+  let dir = null;
+  let version = null;
+  let json = false;
+  let requireSigned = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--mode") {
+      mode = argv[i + 1] ?? "";
+      i += 1;
+    } else if (arg.startsWith("--mode=")) {
+      mode = arg.slice("--mode=".length);
+    } else if (arg === "--dir") {
+      dir = argv[i + 1] ?? "";
+      i += 1;
+    } else if (arg.startsWith("--dir=")) {
+      dir = arg.slice("--dir=".length);
+    } else if (arg === "--version") {
+      version = argv[i + 1] ?? "";
+      i += 1;
+    } else if (arg.startsWith("--version=")) {
+      version = arg.slice("--version=".length);
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--require-signed") {
+      requireSigned = true;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+
+  return { mode, dir, version, json, requireSigned };
+}
+
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  try {
+    const opts = parseCliArgs(process.argv.slice(2));
+    const result = runReleaseSigningVerification(opts);
+    if (opts.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(
+        `release-signing: OK (mode=${result.mode}, version=${result.version}, win=[${result.build.winArches.join(",")}], mac=${result.build.macArch}, linux=${result.build.linuxTarget}, publish=${result.build.publish.owner}/${result.build.publish.repo}${result.release ? `, artifacts=${result.release.sha256VerifiedCount}` : ""})`
+      );
+    }
+  } catch (err) {
+    console.error(`release-signing: FAILED - ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}

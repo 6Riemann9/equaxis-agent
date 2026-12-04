@@ -92,6 +92,7 @@ jobs:
           npm test
           npm run eval:bench -- --json
           npm run test:protocols
+          node desktop/scripts/verify-release-signing.mjs --mode static
 
       - name: Build npm release tarball
         shell: bash
@@ -111,7 +112,7 @@ jobs:
   build-native:
     name: Build equaxis-native (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -119,12 +120,23 @@ jobs:
           - os: ubuntu-latest
             asset: equaxis-native-linux-x64
             bin: equaxis-native
+            rustTarget: x86_64-unknown-linux-gnu
+            crossCompile: "false"
           - os: windows-latest
             asset: equaxis-native-windows-x64.exe
             bin: equaxis-native.exe
+            rustTarget: x86_64-pc-windows-msvc
+            crossCompile: "false"
+          - os: windows-latest
+            asset: equaxis-native-windows-arm64.exe
+            bin: equaxis-native.exe
+            rustTarget: aarch64-pc-windows-msvc
+            crossCompile: "true"
           - os: macos-latest
-            asset: equaxis-native-macos-arm64
+            asset: equaxis-native-macos-universal
             bin: equaxis-native
+            rustTarget: universal
+            crossCompile: "true"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -133,23 +145,59 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/equaxis-native -> target
+          key: ${{ matrix.asset }}
 
-      - name: Test & build native release binary
+      - name: Install Rust cross-compile targets
+        if: matrix.crossCompile == 'true'
+        shell: bash
+        run: |
+          if [ "${{ matrix.rustTarget }}" = "universal" ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          else
+            rustup target add "${{ matrix.rustTarget }}"
+          fi
+
+      - name: Test & build native universal binary (macOS)
+        if: matrix.rustTarget == 'universal'
+        shell: bash
         run: |
           cargo test --manifest-path crates/equaxis-native/Cargo.toml
-          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --target aarch64-apple-darwin --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --target x86_64-apple-darwin --manifest-path crates/equaxis-native/Cargo.toml
+          mkdir -p crates/equaxis-native/target/release
+          lipo -create \
+            crates/equaxis-native/target/aarch64-apple-darwin/release/equaxis-native \
+            crates/equaxis-native/target/x86_64-apple-darwin/release/equaxis-native \
+            -output crates/equaxis-native/target/release/equaxis-native
+          lipo -info crates/equaxis-native/target/release/equaxis-native
+
+      - name: Test & build native release binary
+        if: matrix.rustTarget != 'universal' && matrix.crossCompile != 'true'
+        run: |
+          cargo test --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --target ${{ matrix.rustTarget }} --manifest-path crates/equaxis-native/Cargo.toml
+
+      - name: Cross-compile native release binary
+        if: matrix.rustTarget != 'universal' && matrix.crossCompile == 'true'
+        run: |
+          cargo check --tests --target ${{ matrix.rustTarget }} --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --target ${{ matrix.rustTarget }} --manifest-path crates/equaxis-native/Cargo.toml
 
       - name: Stage native binary artifact
         shell: bash
         env:
           BIN_NAME: ${{ matrix.bin }}
           ASSET_NAME: ${{ matrix.asset }}
+          RUST_TARGET: ${{ matrix.rustTarget }}
         run: |
           node --input-type=module <<'EOF'
           import fs from "node:fs";
           import path from "node:path";
 
-          const src = path.join("crates", "equaxis-native", "target", "release", process.env.BIN_NAME);
+          const rustTarget = process.env.RUST_TARGET;
+          const src = rustTarget === "universal"
+            ? path.join("crates", "equaxis-native", "target", "release", process.env.BIN_NAME)
+            : path.join("crates", "equaxis-native", "target", rustTarget, "release", process.env.BIN_NAME);
           const dstDir = "release-assets";
           const dst = path.join(dstDir, process.env.ASSET_NAME);
           if (!fs.existsSync(src)) {
@@ -171,7 +219,7 @@ jobs:
           if-no-files-found: error
 
   build-desktop:
-    name: Build Equaxis Desktop (${{ matrix.os }})
+    name: Build Equaxis Desktop (${{ matrix.os }} / ${{ matrix.targetArch }})
     needs: [verify-and-pack, build-native]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -180,30 +228,54 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            targetArch: x64
             nativeAsset: equaxis-native-windows-x64.exe
             nativeBin: equaxis-native.exe
             electronCache: ~/AppData/Local/electron/Cache
             electronBuilderCache: ~/AppData/Local/electron-builder/Cache
-            distScript: dist:win
+            distScript: dist:win:x64
             artifactGlob: |
               desktop/release/*.exe
               desktop/release/*.zip
-            artifactName: release-desktop-windows
+              desktop/release/*.blockmap
+              desktop/release/latest*.yml
+            artifactName: release-desktop-windows-x64
+          - os: windows-latest
+            targetArch: arm64
+            nativeAsset: equaxis-native-windows-arm64.exe
+            nativeBin: equaxis-native.exe
+            electronCache: ~/AppData/Local/electron/Cache
+            electronBuilderCache: ~/AppData/Local/electron-builder/Cache
+            distScript: dist:win:arm64
+            artifactGlob: |
+              desktop/release/*.exe
+              desktop/release/*.zip
+              desktop/release/*.blockmap
+              desktop/release/latest*.yml
+            artifactName: release-desktop-windows-arm64
           - os: macos-latest
-            nativeAsset: equaxis-native-macos-arm64
+            targetArch: universal
+            nativeAsset: equaxis-native-macos-universal
             nativeBin: equaxis-native
             electronCache: ~/Library/Caches/electron
             electronBuilderCache: ~/Library/Caches/electron-builder
             distScript: dist:mac
-            artifactGlob: desktop/release/*.dmg
+            artifactGlob: |
+              desktop/release/*.dmg
+              desktop/release/*.zip
+              desktop/release/*.blockmap
+              desktop/release/latest*.yml
             artifactName: release-desktop-macos
           - os: ubuntu-latest
+            targetArch: x64
             nativeAsset: equaxis-native-linux-x64
             nativeBin: equaxis-native
             electronCache: ~/.cache/electron
             electronBuilderCache: ~/.cache/electron-builder
             distScript: dist:linux
-            artifactGlob: desktop/release/*.AppImage
+            artifactGlob: |
+              desktop/release/*.AppImage
+              desktop/release/latest*.yml
             artifactName: release-desktop-linux
     steps:
       - uses: actions/checkout@v5
@@ -240,12 +312,13 @@ jobs:
             throw new Error(`Missing downloaded native artifact: ${src}`);
           }
           if (src !== dst) {
-            fs.renameSync(src, dst);
+            fs.copyFileSync(src, dst);
           }
           if (process.platform !== "win32") {
+            fs.chmodSync(src, 0o755);
             fs.chmodSync(dst, 0o755);
           }
-          console.log(`Ready for desktop packaging: ${dst}`);
+          console.log(`Ready for desktop packaging: ${src} -> ${dst}`);
           EOF
 
       - name: Cache Electron & electron-builder
@@ -254,8 +327,9 @@ jobs:
           path: |
             ${{ matrix.electronCache }}
             ${{ matrix.electronBuilderCache }}
-          key: ${{ runner.os }}-electron-builder-${{ hashFiles('desktop/package-lock.json') }}
+          key: ${{ runner.os }}-${{ matrix.targetArch }}-electron-builder-${{ hashFiles('desktop/package-lock.json') }}
           restore-keys: |
+            ${{ runner.os }}-${{ matrix.targetArch }}-electron-builder-
             ${{ runner.os }}-electron-builder-
 
       - name: Install desktop dependencies, typecheck & build bundles
@@ -265,9 +339,44 @@ jobs:
           npm --prefix desktop run build
 
       - name: Package Equaxis Desktop installer
+        shell: bash
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npm --prefix desktop run ${{ matrix.distScript }}
+          EQUAXIS_TARGET_ARCH: ${{ matrix.targetArch }}
+          EQUAXIS_NATIVE_BIN: ${{ github.workspace }}/crates/equaxis-native/target/release/${{ matrix.nativeAsset }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${WIN_CSC_LINK:-}" ] || [ -n "${CSC_LINK:-}" ]; then
+              echo "[signing-audit] Windows Authenticode code signing enabled via repository secret."
+            else
+              echo "::warning::[signing-audit] WIN_CSC_LINK/CSC_LINK secret not provided; degrading Windows (${{ matrix.targetArch }}) installer to unsigned build."
+              export CSC_IDENTITY_AUTO_DISCOVERY="false"
+            fi
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            if [ -n "${CSC_LINK:-}" ]; then
+              echo "[signing-audit] macOS Developer ID code signing enabled via CSC_LINK secret."
+              if [ -n "${APPLE_ID:-}" ] || [ -n "${APPLE_API_KEY:-}" ]; then
+                echo "[signing-audit] Apple notarization credentials detected; notarization enabled."
+              else
+                echo "::warning::[signing-audit] APPLE_ID / APPLE_API_KEY secret not provided; macOS universal build will be signed without notarization."
+              fi
+            else
+              echo "::warning::[signing-audit] CSC_LINK secret not provided; degrading macOS universal installer to unsigned build (notarization skipped)."
+              export CSC_IDENTITY_AUTO_DISCOVERY="false"
+            fi
+          else
+            echo "[signing-audit] Linux AppImage relies on SHA-256 / SHA-512 release manifest verification."
+          fi
+          npm --prefix desktop run ${{ matrix.distScript }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -291,10 +400,9 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          path: release-assets
-          merge-multiple: true
+          path: release-artifacts-raw
 
-      - name: Generate SHA256SUMS.txt & extract release notes
+      - name: Merge release assets, unify Windows latest.yml & generate SHA256SUMS.txt
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -304,18 +412,132 @@ jobs:
           import fs from "node:fs";
           import path from "node:path";
 
-          const dir = "release-assets";
-          const files = fs.readdirSync(dir)
-            .filter((name) => name !== "SHA256SUMS.txt" && fs.statSync(path.join(dir, name)).isFile())
+          const rawDir = "release-artifacts-raw";
+          const outDir = "release-assets";
+          fs.rmSync(outDir, { recursive: true, force: true });
+          fs.mkdirSync(outDir, { recursive: true });
+
+          const winLatestYamls = [];
+
+          const walk = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                walk(full);
+                continue;
+              }
+              if (!entry.isFile()) continue;
+              if (entry.name === "latest.yml") {
+                winLatestYamls.push({ sourceDir: dir, text: fs.readFileSync(full, "utf8") });
+                continue;
+              }
+              const dst = path.join(outDir, entry.name);
+              if (fs.existsSync(dst)) {
+                throw new Error(`Duplicate release artifact collision: ${entry.name}`);
+              }
+              fs.copyFileSync(full, dst);
+            }
+          };
+
+          walk(rawDir);
+
+          if (winLatestYamls.length === 1) {
+            fs.writeFileSync(path.join(outDir, "latest.yml"), winLatestYamls[0].text, "utf8");
+          } else if (winLatestYamls.length > 1) {
+            const parseSimpleLatest = (text) => {
+              const lines = text.split(/\r?\n/);
+              let version = "";
+              let mainPath = "";
+              let mainSha512 = "";
+              let releaseDate = "";
+              const files = [];
+              let inFiles = false;
+              let currentFile = null;
+              for (const line of lines) {
+                if (/^files:\s*$/.test(line)) {
+                  inFiles = true;
+                  continue;
+                }
+                if (inFiles && /^\S/.test(line)) {
+                  if (currentFile) files.push(currentFile);
+                  currentFile = null;
+                  inFiles = false;
+                }
+                if (inFiles) {
+                  const startMatch = /^\s+-\s+url:\s*(.+)$/.exec(line);
+                  if (startMatch) {
+                    if (currentFile) files.push(currentFile);
+                    currentFile = { url: startMatch[1].trim().replace(/^['"]|['"]$/g, "") };
+                    continue;
+                  }
+                  const propMatch = /^\s+(sha512|size|blockMapSize):\s*(.+)$/.exec(line);
+                  if (propMatch && currentFile) {
+                    const val = propMatch[2].trim().replace(/^['"]|['"]$/g, "");
+                    currentFile[propMatch[1]] = propMatch[1] === "sha512" ? val : Number(val);
+                  }
+                  continue;
+                }
+                const topMatch = /^(version|path|sha512|releaseDate):\s*(.+)$/.exec(line);
+                if (topMatch) {
+                  const val = topMatch[2].trim().replace(/^['"]|['"]$/g, "");
+                  if (topMatch[1] === "version") version = val;
+                  else if (topMatch[1] === "path") mainPath = val;
+                  else if (topMatch[1] === "sha512") mainSha512 = val;
+                  else if (topMatch[1] === "releaseDate") releaseDate = val;
+                }
+              }
+              if (currentFile) files.push(currentFile);
+              return { version, mainPath, mainSha512, releaseDate, files };
+            };
+
+            const parsed = winLatestYamls.map((item) => parseSimpleLatest(item.text));
+            const versions = new Set(parsed.map((p) => p.version).filter(Boolean));
+            if (versions.size !== 1) {
+              throw new Error(`Windows latest.yml version mismatch across arch builds: ${[...versions].join(", ")}`);
+            }
+            const version = [...versions][0];
+            const mergedFiles = [];
+            const seenUrls = new Set();
+            for (const item of parsed) {
+              for (const file of item.files) {
+                if (!seenUrls.has(file.url)) {
+                  seenUrls.add(file.url);
+                  mergedFiles.push(file);
+                }
+              }
+            }
+            mergedFiles.sort((a, b) => {
+              const aX64 = a.url.includes("-x64-") ? 0 : 1;
+              const bX64 = b.url.includes("-x64-") ? 0 : 1;
+              if (aX64 !== bX64) return aX64 - bX64;
+              return a.url.localeCompare(b.url);
+            });
+            const primary = parsed.find((p) => p.mainPath.includes("-x64-")) ?? parsed[0];
+            const yamlLines = [`version: ${version}`, "files:"];
+            for (const f of mergedFiles) {
+              yamlLines.push(`  - url: ${f.url}`);
+              yamlLines.push(`    sha512: ${f.sha512}`);
+              if (Number.isFinite(f.size)) yamlLines.push(`    size: ${f.size}`);
+              if (Number.isFinite(f.blockMapSize)) yamlLines.push(`    blockMapSize: ${f.blockMapSize}`);
+            }
+            yamlLines.push(`path: ${primary.mainPath || mergedFiles[0]?.url || ""}`);
+            yamlLines.push(`sha512: ${primary.mainSha512 || mergedFiles[0]?.sha512 || ""}`);
+            yamlLines.push(`releaseDate: '${primary.releaseDate || new Date().toISOString()}'`);
+            fs.writeFileSync(path.join(outDir, "latest.yml"), `${yamlLines.join("\n")}\n`, "utf8");
+            console.log(`Merged ${winLatestYamls.length} Windows latest.yml files (${mergedFiles.length} entries).`);
+          }
+
+          const files = fs.readdirSync(outDir)
+            .filter((name) => name !== "SHA256SUMS.txt" && fs.statSync(path.join(outDir, name)).isFile())
             .sort();
           if (files.length === 0) {
             throw new Error("No downloaded release assets found");
           }
           const lines = files.map((name) => {
-            const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
+            const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(outDir, name))).digest("hex");
             return `${hash}  ${name}`;
           });
-          fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${lines.join("\n")}\n`, "utf8");
+          fs.writeFileSync(path.join(outDir, "SHA256SUMS.txt"), `${lines.join("\n")}\n`, "utf8");
           console.log(lines.join("\n"));
 
           const tag = process.env.TAG.trim();
@@ -327,6 +549,14 @@ jobs:
             console.log(`Extracted CHANGELOG section for ${tag}`);
           }
           EOF
+
+      - name: Verify release signing, metadata & SHA256SUMS gate
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VER="${TAG#v}"
+          node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --version "$VER"
 
       - name: Upload assets to existing or new GitHub Release
         shell: bash

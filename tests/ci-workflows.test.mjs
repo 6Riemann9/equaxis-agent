@@ -617,7 +617,7 @@ test("pr.yml configures concurrency cancellation and 5-minute timeout", () => {
   assert.equal(pr.jobs["semantic-title"]?.timeoutMinutes, 5);
 });
 
-test("release.yml enforces artifact retention, matching handoffs, desktop cache + typecheck, and tri-manifest check", () => {
+test("release.yml enforces multi-arch matrix, conditional signing, update metadata, and signing gates", () => {
   const { "release.yml": release } = loadAllWorkflows();
   const {
     "verify-and-pack": verifyPack,
@@ -640,14 +640,37 @@ test("release.yml enforces artifact retention, matching handoffs, desktop cache 
     assert.equal(step.with["retention-days"], "7", `release.yml:${job} upload-artifact must set retention-days: 7`);
   }
 
-  // 三端原生二进制 upload / download 命名精确配对
+  // 四路原生二进制（Linux x64、Windows x64/arm64、macOS universal）upload / download 命名精确配对
   const nativeAssets = new Set(buildNative.matrixInclude.map((item) => item.asset));
   const desktopNativeAssets = new Set(buildDesktop.matrixInclude.map((item) => item.nativeAsset));
   assert.deepEqual(
     [...nativeAssets].sort(),
-    ["equaxis-native-linux-x64", "equaxis-native-macos-arm64", "equaxis-native-windows-x64.exe"]
+    [
+      "equaxis-native-linux-x64",
+      "equaxis-native-macos-universal",
+      "equaxis-native-windows-arm64.exe",
+      "equaxis-native-windows-x64.exe"
+    ]
   );
   assert.deepEqual([...desktopNativeAssets].sort(), [...nativeAssets].sort());
+
+  const winArm64Native = buildNative.matrixInclude.find(
+    (item) => item.asset === "equaxis-native-windows-arm64.exe"
+  );
+  assert.equal(winArm64Native?.os, "windows-latest");
+  assert.equal(winArm64Native?.rustTarget, "aarch64-pc-windows-msvc");
+  assert.equal(winArm64Native?.crossCompile, "true");
+
+  const macUniversalNative = buildNative.matrixInclude.find(
+    (item) => item.asset === "equaxis-native-macos-universal"
+  );
+  assert.equal(macUniversalNative?.os, "macos-latest");
+  assert.equal(macUniversalNative?.rustTarget, "universal");
+
+  const nativeRuns = buildNative.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(nativeRuns.includes("aarch64-apple-darwin"));
+  assert.ok(nativeRuns.includes("x86_64-apple-darwin"));
+  assert.ok(nativeRuns.includes("lipo -create"));
 
   // npm tarball 产物 upload / download 命名精确配对
   const packUpload = verifyPack.steps.find((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"));
@@ -655,15 +678,32 @@ test("release.yml enforces artifact retention, matching handoffs, desktop cache 
   assert.equal(packUpload?.with.name, "release-npm-tarball");
   assert.equal(npmDownload?.with.name, "release-npm-tarball");
 
-  // build-desktop 补齐 Electron / electron-builder 缓存、offline ci 与 typecheck（且位于 build 前）
+  // build-desktop 矩阵覆盖 Win x64/arm64、macOS universal、Linux x64 且收集 latest*.yml 与 blockmap
+  assert.deepEqual(
+    buildDesktop.matrixInclude.map((m) => m.artifactName).sort(),
+    [
+      "release-desktop-linux",
+      "release-desktop-macos",
+      "release-desktop-windows-arm64",
+      "release-desktop-windows-x64"
+    ]
+  );
+  for (const m of buildDesktop.matrixInclude) {
+    assert.ok(m.electronCache && m.electronBuilderCache, `${m.artifactName} must define Electron caches`);
+    assert.ok(m.targetArch, `${m.artifactName} must define targetArch`);
+    assert.ok((m.artifactGlob ?? "").includes("latest*.yml"), `${m.artifactName} must upload latest*.yml`);
+    if (m.os !== "ubuntu-latest") {
+      assert.ok((m.artifactGlob ?? "").includes("*.blockmap"), `${m.artifactName} must upload *.blockmap`);
+    }
+    if (m.os === "macos-latest") {
+      assert.ok((m.artifactGlob ?? "").includes("*.dmg") && (m.artifactGlob ?? "").includes("*.zip"));
+    }
+  }
+
   const desktopCache = buildDesktop.steps.find(
     (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("electronCache")
   );
   assert.ok(desktopCache, "release.yml build-desktop must cache Electron and electron-builder");
-  assert.ok(
-    buildDesktop.matrixInclude.every((m) => m.electronCache && m.electronBuilderCache),
-    "every OS matrix entry in build-desktop must define electronCache and electronBuilderCache"
-  );
 
   const desktopRuns = buildDesktop.steps.map((s) => s.run ?? "").join("\n");
   assert.ok(desktopRuns.includes("npm --prefix desktop ci --prefer-offline --no-audit --no-fund"));
@@ -671,12 +711,45 @@ test("release.yml enforces artifact retention, matching handoffs, desktop cache 
   const buildIdx = desktopRuns.indexOf("npm --prefix desktop run build");
   assert.ok(typecheckIdx !== -1 && buildIdx !== -1 && typecheckIdx < buildIdx, "desktop typecheck must run before build");
 
-  // verify-and-pack 校验三端版本号（root package.json / desktop/package.json / Cargo.toml）与 tag 对齐
+  // 条件式代码签名与 Apple 公证（禁止在 env 写死 CSC_IDENTITY_AUTO_DISCOVERY: "false"）
+  const packageStep = buildDesktop.steps.find((s) => (s.name ?? "").includes("Package Equaxis Desktop"));
+  assert.ok(packageStep, "release.yml build-desktop must define Package Equaxis Desktop step");
+  assert.equal(
+    packageStep.env.CSC_IDENTITY_AUTO_DISCOVERY,
+    undefined,
+    "release.yml must not hardcode CSC_IDENTITY_AUTO_DISCOVERY in step env"
+  );
+  assert.equal(packageStep.env.WIN_CSC_LINK, "${{ secrets.WIN_CSC_LINK }}");
+  assert.equal(packageStep.env.CSC_LINK, "${{ secrets.CSC_LINK }}");
+  assert.equal(packageStep.env.APPLE_ID, "${{ secrets.APPLE_ID }}");
+  assert.equal(packageStep.env.APPLE_API_KEY, "${{ secrets.APPLE_API_KEY }}");
+  assert.ok((packageStep.run ?? "").includes("[signing-audit]"));
+  assert.ok((packageStep.run ?? "").includes('export CSC_IDENTITY_AUTO_DISCOVERY="false"'));
+
+  // verify-and-pack 校验三端版本号（root / desktop / Cargo.toml）对齐与静态签名门禁
   const versionStep = verifyPack.steps.find((s) => (s.name ?? "").includes("tri-manifest version"));
   assert.ok(versionStep, "release.yml verify-and-pack must include tri-manifest version alignment step");
   assert.ok(versionStep.run.includes("package.json"));
   assert.ok(versionStep.run.includes("desktop/package.json"));
   assert.ok(versionStep.run.includes("crates/equaxis-native/Cargo.toml"));
+
+  const verifyPackRuns = verifyPack.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(
+    verifyPackRuns.includes("node desktop/scripts/verify-release-signing.mjs"),
+    "verify-and-pack must run verify-release-signing.mjs"
+  );
+
+  // publish-release 汇总产物、合并 Windows latest.yml、生成 SHA256SUMS.txt 并通过发布态门禁校验
+  const publishDownload = publishRelease.steps.find((s) => (s.uses ?? "").startsWith("actions/download-artifact@"));
+  assert.ok(publishDownload);
+  assert.notEqual(
+    publishDownload.with["merge-multiple"],
+    "true",
+    "publish-release must download into per-artifact subdirectories so Windows x64/arm64 latest.yml do not clobber"
+  );
+  const publishRuns = publishRelease.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(publishRuns.includes("SHA256SUMS.txt"));
+  assert.ok(publishRuns.includes("verify-release-signing.mjs --mode release"));
 });
 
 test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 100755 git mode", () => {
