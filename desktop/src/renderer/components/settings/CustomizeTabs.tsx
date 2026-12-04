@@ -441,7 +441,7 @@ function defaultDecisionForConnector(
   if (permissionMode === "dontAsk") {
     return id === "web-crawler" || id === "companion" ? "block" : "allow";
   }
-  if (id === "web-crawler" || id === "dap-adapter") return "ask";
+  if (id === "web-crawler" || id === "browser" || id === "dap-adapter") return "ask";
   return "allow";
 }
 
@@ -563,6 +563,12 @@ export const ConnectorsTab: React.FC = () => {
         name: "Equaxis Rust Native Engine",
         status: engineOk ? "connected" : "offline",
         tools: ["fs.tree", "fs.search", "git.diff", "pty.spawn"]
+      },
+      {
+        id: "browser",
+        name: "Managed / CDP Interactive Browser",
+        status: "configured",
+        tools: ["browser_action"]
       },
       {
         id: "web-crawler",

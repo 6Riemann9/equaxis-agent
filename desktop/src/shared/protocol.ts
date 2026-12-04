@@ -722,6 +722,24 @@ export type WorkbenchShortcutActionId =
 
 export type DesktopShortcutBindings = Record<WorkbenchShortcutActionId, string>;
 
+export type BrowserMode = "managed" | "cdp" | "disabled";
+
+export interface DesktopBrowserSettings {
+  mode: BrowserMode;
+  executablePath: string;
+  cdpEndpoint: string;
+  headless: boolean;
+  persistProfile: boolean;
+  profileDir: string;
+  allowLocalhost: boolean;
+  allowedDomains: string[];
+  blockedDomains: string[];
+  useSystemProxy: boolean;
+  timeoutMs: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
 export interface DesktopSettings {
   version: 1;
   profile: DesktopProfileSettings;
@@ -732,6 +750,7 @@ export interface DesktopSettings {
   system: DesktopSystemSettings;
   notifications: DesktopNotificationSettings;
   shortcuts: DesktopShortcutBindings;
+  browser: DesktopBrowserSettings;
 }
 
 export interface DesktopSettingsPatch {
@@ -746,6 +765,7 @@ export interface DesktopSettingsPatch {
     channels?: Partial<DesktopNotificationChannels>;
   };
   shortcuts?: Partial<DesktopShortcutBindings>;
+  browser?: Partial<DesktopBrowserSettings>;
 }
 
 export interface PrivacyOverviewData {
@@ -1181,6 +1201,17 @@ export interface EquaxisDesktopApi {
   }): Promise<NotificationDispatchResult>;
   systemCheckUpdates(): Promise<UpdateCheckResult>;
 
+  browserStatus(): Promise<BrowserRuntimeStatus>;
+  browserDetect(): Promise<DetectedBrowserEntry[]>;
+  browserTestConnection(params?: {
+    override?: Partial<DesktopBrowserSettings>;
+  }): Promise<BrowserConnectionTestResult>;
+  browserLaunch(): Promise<BrowserRuntimeStatus>;
+  browserStop(): Promise<BrowserRuntimeStatus>;
+  browserNavigate(params: { url: string }): Promise<BrowserNavigateResult>;
+  browserScreenshot(params?: { fullPage?: boolean }): Promise<BrowserScreenshotResult>;
+  browserClearProfile(): Promise<{ cleared: boolean; profileDir: string }>;
+
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;
   openPath?(targetPath: string): Promise<void>;
@@ -1293,4 +1324,64 @@ export interface UpdateCheckResult {
   releaseNotes?: string;
   checkedAt: string;
   error?: string;
+}
+
+export interface DetectedBrowserEntry {
+  id: string;
+  name: string;
+  channel: string;
+  executablePath: string;
+}
+
+export interface BrowserTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  type: string;
+  webSocketDebuggerUrl?: string;
+}
+
+export interface BrowserRuntimeStatus {
+  running: boolean;
+  mode: BrowserMode;
+  ownedProcess: boolean;
+  browserVersion?: string;
+  cdpEndpoint?: string;
+  executablePath?: string;
+  profileDir: string;
+  activeUrl: string;
+  activeTitle: string;
+  tabs: BrowserTabInfo[];
+  consoleCount: number;
+  networkCount: number;
+  lastError?: string;
+}
+
+export interface BrowserConnectionTestResult {
+  ok: boolean;
+  mode: BrowserMode;
+  cdpEndpoint?: string;
+  executablePath?: string;
+  browserVersion?: string;
+  tabs: BrowserTabInfo[];
+  latencyMs?: number;
+  detectedBrowsers: DetectedBrowserEntry[];
+  error?: string;
+}
+
+export interface BrowserNavigateResult {
+  ok: boolean;
+  url: string;
+  title: string;
+}
+
+export interface BrowserScreenshotResult {
+  ok: boolean;
+  mimeType: "image/png";
+  dataBase64: string;
+  dataUrl: string;
+  url: string;
+  title: string;
+  capturedAt: string;
+  savedPath?: string;
 }

@@ -30,7 +30,8 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "src/runtime-profiles.mjs",
   "src/extension-compat.mjs",
   "src/extension-runtime-services.mjs",
-  "src/companion-store.mjs"
+  "src/companion-store.mjs",
+  "src/browser-runtime.mjs"
 ]);
 
 function walkFiles(dir, { exts = /\.(mjs|js|cjs)$/, excludeDirs = new Set() } = {}) {

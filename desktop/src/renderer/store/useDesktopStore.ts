@@ -271,7 +271,22 @@ const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
       telegramChatId: ""
     }
   },
-  shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS }
+  shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS },
+  browser: {
+    mode: "managed",
+    executablePath: "",
+    cdpEndpoint: "http://127.0.0.1:9222",
+    headless: false,
+    persistProfile: true,
+    profileDir: "",
+    allowLocalhost: true,
+    allowedDomains: [],
+    blockedDomains: [],
+    useSystemProxy: true,
+    timeoutMs: 15000,
+    viewportWidth: 1280,
+    viewportHeight: 800
+  }
 };
 
 const INTERFACE_FONT_STACKS = {
@@ -411,6 +426,12 @@ function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch):
     shortcuts: {
       ...base.shortcuts,
       ...(patch.shortcuts ?? {})
+    },
+    browser: {
+      ...base.browser,
+      ...(patch.browser ?? {}),
+      allowedDomains: patch.browser?.allowedDomains ?? base.browser.allowedDomains,
+      blockedDomains: patch.browser?.blockedDomains ?? base.browser.blockedDomains
     }
   };
 }

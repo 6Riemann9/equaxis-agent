@@ -4,12 +4,18 @@ import type {
   AgentStreamEvent,
   ApprovalItem,
   BootstrapPayload,
+  BrowserConnectionTestResult,
+  BrowserNavigateResult,
+  BrowserRuntimeStatus,
+  BrowserScreenshotResult,
   CompanionOverviewData,
   CompanionTaskSummary,
   ConnectorPolicyMap,
+  DesktopBrowserSettings,
   DesktopSessionInfo,
   DesktopSettings,
   DesktopSettingsPatch,
+  DetectedBrowserEntry,
   ExecutionEnv,
   ExtensionsListData,
   FileReadResult,
@@ -63,6 +69,7 @@ import type {
   UsageSummaryData
 } from "../shared/protocol.js";
 import { AgentBridge } from "./agent-bridge.js";
+import { BrowserManager } from "./browser-manager.js";
 import {
   askSideChat,
   defaultConnectorPoliciesPath,
@@ -226,7 +233,15 @@ export type DesktopRpcMethod =
   | "sessionsCreateUnassigned"
   | "notificationsDispatch"
   | "notificationsTest"
-  | "systemCheckUpdates";
+  | "systemCheckUpdates"
+  | "browserStatus"
+  | "browserDetect"
+  | "browserTestConnection"
+  | "browserLaunch"
+  | "browserStop"
+  | "browserNavigate"
+  | "browserScreenshot"
+  | "browserClearProfile";
 
 export interface DesktopRuntimeOptions {
   desktopRoot?: string;
@@ -250,6 +265,7 @@ export interface DesktopRuntimeOptions {
   notificationFetchImpl?: typeof fetch;
   appVersion?: string;
   agentCliPath?: string;
+  browserControllerOptions?: Record<string, unknown>;
   sideChatCliRunner?: SideChatCliRunner;
   scheduleRunnerExecutor?: (context: ScheduleExecutionContext) => Promise<void>;
   autoStartScheduleRunner?: boolean;
@@ -267,6 +283,7 @@ export class DesktopRuntime {
   readonly services: EquaxisServices;
   readonly agentBridge: AgentBridge;
   readonly previewManager: PreviewManager;
+  readonly browserManager: BrowserManager;
   readonly scheduleRunner: DesktopScheduleRunner;
 
   private readonly recentWorkspaces: string[] = [];
@@ -353,6 +370,11 @@ export class DesktopRuntime {
       void this.handleAgentNotificationEvent(event);
     });
     this.previewManager = new PreviewManager({ repoRoot: this.repoRoot });
+    this.browserManager = new BrowserManager({
+      repoRoot: this.repoRoot,
+      settingsFile: this.settingsFile,
+      controllerOptions: options.browserControllerOptions
+    });
 
     this.restoreSavedProjectsOnStartup();
     this.authorizeWorkspace(this.defaultCwd);
@@ -949,6 +971,7 @@ export class DesktopRuntime {
     }
     const updated = updateDesktopSettings(patch, this.settingsFile);
     this.authorizeCoworkFoldersFromSettings(updated);
+    this.browserManager.syncFromSettings(updated);
     this.onSettingsChanged?.(updated);
     return updated;
   }
@@ -1046,6 +1069,7 @@ export class DesktopRuntime {
       connectorPoliciesFile: this.connectorPoliciesFile
     });
     this.authorizeCoworkFoldersFromSettings(result.importedSettings);
+    this.browserManager.syncFromSettings(result.importedSettings);
     this.onSettingsChanged?.(result.importedSettings);
     return result;
   }
@@ -1716,9 +1740,61 @@ export class DesktopRuntime {
         );
       case "systemCheckUpdates":
         return await this.systemCheckUpdates();
+      case "browserStatus":
+        return await this.browserStatus();
+      case "browserDetect":
+        return await this.browserDetect();
+      case "browserTestConnection":
+        return await this.browserTestConnection(
+          p as { override?: Partial<DesktopBrowserSettings> }
+        );
+      case "browserLaunch":
+        return await this.browserLaunch();
+      case "browserStop":
+        return await this.browserStop();
+      case "browserNavigate":
+        return await this.browserNavigate(p as { url: string });
+      case "browserScreenshot":
+        return await this.browserScreenshot(p as { fullPage?: boolean });
+      case "browserClearProfile":
+        return await this.browserClearProfile();
       default:
         throw new Error(`Unknown RPC method: ${method}`);
     }
+  }
+
+  async browserStatus(): Promise<BrowserRuntimeStatus> {
+    return await this.browserManager.getStatus();
+  }
+
+  async browserDetect(): Promise<DetectedBrowserEntry[]> {
+    return await this.browserManager.detectBrowsers();
+  }
+
+  async browserTestConnection(params?: {
+    override?: Partial<DesktopBrowserSettings>;
+  }): Promise<BrowserConnectionTestResult> {
+    return await this.browserManager.testConnection(params?.override);
+  }
+
+  async browserLaunch(): Promise<BrowserRuntimeStatus> {
+    return await this.browserManager.launch();
+  }
+
+  async browserStop(): Promise<BrowserRuntimeStatus> {
+    return await this.browserManager.stop();
+  }
+
+  async browserNavigate(params: { url: string }): Promise<BrowserNavigateResult> {
+    return await this.browserManager.navigate(String(params?.url ?? ""));
+  }
+
+  async browserScreenshot(params?: { fullPage?: boolean }): Promise<BrowserScreenshotResult> {
+    return await this.browserManager.screenshot(Boolean(params?.fullPage));
+  }
+
+  async browserClearProfile(): Promise<{ cleared: boolean; profileDir: string }> {
+    return await this.browserManager.clearProfile();
   }
 
   async dispose(): Promise<void> {
@@ -1727,6 +1803,7 @@ export class DesktopRuntime {
     await Promise.allSettled([
       this.agentBridge.dispose(),
       this.previewManager.dispose(),
+      this.browserManager.dispose(),
       this.nativeClient.dispose()
     ]);
   }

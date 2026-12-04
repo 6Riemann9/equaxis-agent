@@ -6,7 +6,6 @@ import {
   FolderCheck,
   FolderOpen,
   FolderPlus,
-  Globe,
   Lock,
   Monitor,
   RefreshCw,
@@ -1787,58 +1786,6 @@ export const ImportExportTab: React.FC = () => {
             </div>
           }
         />
-      </SettingSection>
-    </div>
-  );
-};
-
-/* -------------------------------------------------------------------------- */
-/* 10. Notifications Tab (Phase 1 entry + existing notifyAttention)           */
-/* -------------------------------------------------------------------------- */
-/* 10. Browser Tab (Phase 1 entry + Phase 4 roadmap)                          */
-/* -------------------------------------------------------------------------- */
-
-export const BrowserTab: React.FC = () => {
-  const locale = useDesktopStore((s) => s.locale);
-  const isZh = locale === "zh";
-
-  return (
-    <div className="space-y-6">
-      <SettingSection
-        title={isZh ? "浏览器执行能力" : "Browser runtime"}
-        description={
-          isZh
-            ? "当前仅支持本地 Dev Server 预览与静态网页抓取；阶段 4 将接入双模式托管浏览器"
-            : "Dual-mode Playwright & local Chrome/Edge CDP arrives in Phase 4"
-        }
-      >
-        <SettingRow
-          icon={<Globe className="h-4 w-4 text-[var(--accent-primary)]" />}
-          title={isZh ? "当前工作模式" : "Active browser mode"}
-          description={
-            isZh
-              ? "App Preview 仅限本地 127.0.0.1 / localhost；外网网页使用只读 web-crawler 扩展"
-              : "App Preview is scoped to loopback servers; external pages use static web-crawler"
-          }
-          control={
-            <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
-              {isZh ? "仅预览 & 静态抓取" : "Preview + Crawler"}
-            </span>
-          }
-        />
-      </SettingSection>
-
-      <SettingSection title={isZh ? "双模式路线图（阶段 4）" : "Dual-mode roadmap (Phase 4)"}>
-        <div className="space-y-1.5 px-4 py-3.5 text-[12px] text-[var(--text-secondary)]">
-          <div className="font-medium text-[var(--text-primary)]">
-            {isZh ? "托管 Playwright + 连接本机 Chrome / Edge CDP" : "Managed Playwright + Chrome/Edge CDP"}
-          </div>
-          <p className="leading-relaxed">
-            {isZh
-              ? "支持 JS 渲染页面、点击填表、截图、Console/Network 排查、本机登录态复用、域名白名单与代理配置。"
-              : "Full interactive navigation, screenshots, console/network diagnostics, local browser profile attachment via CDP, and domain allowlists."}
-          </p>
-        </div>
       </SettingSection>
     </div>
   );

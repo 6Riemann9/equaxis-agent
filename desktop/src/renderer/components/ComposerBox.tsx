@@ -78,6 +78,7 @@ const BUILTIN_CONNECTOR_ITEMS = [
   { id: "builtin:web-fetch", labelZh: "网页抓取", labelEn: "Web fetch", defaultAllowed: true },
   { id: "builtin:shell", labelZh: "Shell 命令", labelEn: "Shell / Bash", defaultAllowed: true },
   { id: "memory-mcp", labelZh: "记忆与知识图谱", labelEn: "Memory & Wiki", defaultAllowed: true },
+  { id: "browser", labelZh: "托管 / CDP 浏览器", labelEn: "Managed Browser", defaultAllowed: true },
   { id: "web-crawler", labelZh: "SSRF 防护爬虫", labelEn: "Web crawler", defaultAllowed: true }
 ] as const;
 
