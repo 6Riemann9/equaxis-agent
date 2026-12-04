@@ -1,0 +1,52 @@
+import type {
+  BootstrapPayload,
+  NotificationDispatchInput,
+  NotificationDispatchResult,
+  SshHostEntry,
+  UpdateCheckResult
+} from "../../protocol.js";
+
+/** 系统启动、工作区切换、SSH 主机、通知与更新检查领域 RPC 方法列表 */
+export const SYSTEM_RPC_METHODS = [
+  "getBootstrap",
+  "pickDirectory",
+  "switchWorkspace",
+  "sshHostsList",
+  "notificationsDispatch",
+  "notificationsTest",
+  "systemCheckUpdates"
+] as const;
+
+/** 系统领域 RPC 参数与返回类型契约 */
+export interface SystemRpcSchema {
+  getBootstrap: {
+    params: void;
+    result: BootstrapPayload;
+  };
+  pickDirectory: {
+    params: void;
+    result: string | null;
+  };
+  switchWorkspace: {
+    params: { cwd: string };
+    result: { ok: boolean; cwd: string };
+  };
+  sshHostsList: {
+    params: void;
+    result: SshHostEntry[];
+  };
+  notificationsDispatch: {
+    params: NotificationDispatchInput;
+    result: NotificationDispatchResult;
+  };
+  notificationsTest: {
+    params?: {
+      channel?: "all" | "native" | "webhook" | "ntfy" | "telegram";
+    };
+    result: NotificationDispatchResult;
+  };
+  systemCheckUpdates: {
+    params: void;
+    result: UpdateCheckResult;
+  };
+}

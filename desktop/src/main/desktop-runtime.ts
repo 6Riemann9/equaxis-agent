@@ -68,6 +68,11 @@ import type {
   UpdateCheckResult,
   UsageSummaryData
 } from "../shared/protocol.js";
+import {
+  isDesktopRpcMethod,
+  type DesktopRpcApi,
+  type DesktopRpcMethod
+} from "../shared/rpc/registry.js";
 import { AgentBridge } from "./agent-bridge.js";
 import { BrowserManager } from "./browser-manager.js";
 import {
@@ -149,101 +154,7 @@ import {
   upsertProjectInRegistry
 } from "./projects-service.js";
 
-export type DesktopRpcMethod =
-  | "getBootstrap"
-  | "pickDirectory"
-  | "switchWorkspace"
-  | "fsTree"
-  | "fsSearch"
-  | "fsRead"
-  | "fsWrite"
-  | "gitStatus"
-  | "gitDiff"
-  | "gitWorktrees"
-  | "gitWorktreeCreate"
-  | "gitWorktreeRemove"
-  | "gitDiscard"
-  | "gitDiscardHunk"
-  | "ptySpawn"
-  | "ptyWrite"
-  | "ptyResize"
-  | "ptyKill"
-  | "setPermissionMode"
-  | "sessionsList"
-  | "sessionsRead"
-  | "sessionsCreate"
-  | "agentSend"
-  | "agentAbort"
-  | "agentCompact"
-  | "agentSetModel"
-  | "agentSetThinkingLevel"
-  | "modelsList"
-  | "commandsList"
-  | "harnessSnapshot"
-  | "memoryStats"
-  | "memorySearch"
-  | "memoryGraph"
-  | "memoryEntity"
-  | "approvalsList"
-  | "approvalsResolve"
-  | "previewState"
-  | "previewStart"
-  | "previewStop"
-  | "previewOpenTarget"
-  | "sessionMetaList"
-  | "sessionMetaUpdate"
-  | "sshHostsList"
-  | "scheduledList"
-  | "scheduledUpsert"
-  | "scheduledDelete"
-  | "schedulesRunNow"
-  | "companionOverview"
-  | "companionSubmitTask"
-  | "connectorPoliciesGet"
-  | "connectorPoliciesSet"
-  | "sideChatAsk"
-  | "settingsGet"
-  | "settingsUpdate"
-  | "privacyOverview"
-  | "usageSummary"
-  | "storageStats"
-  | "storageClearCache"
-  | "mcpServersGet"
-  | "mcpServersSave"
-  | "skillsList"
-  | "skillsUpsert"
-  | "skillsDelete"
-  | "extensionsList"
-  | "extensionsUpdate"
-  | "settingsExport"
-  | "settingsImport"
-  | "modelsConfigGet"
-  | "modelsProviderUpsert"
-  | "modelsProviderDelete"
-  | "modelsSlotUpdate"
-  | "modelsProviderTest"
-  | "projectsList"
-  | "projectsAdd"
-  | "projectsUpdate"
-  | "projectsRemove"
-  | "projectConfigGet"
-  | "projectConfigUpdate"
-  | "sessionsListAll"
-  | "sessionsDelete"
-  | "sessionsReassign"
-  | "sessionsExport"
-  | "sessionsCreateUnassigned"
-  | "notificationsDispatch"
-  | "notificationsTest"
-  | "systemCheckUpdates"
-  | "browserStatus"
-  | "browserDetect"
-  | "browserTestConnection"
-  | "browserLaunch"
-  | "browserStop"
-  | "browserNavigate"
-  | "browserScreenshot"
-  | "browserClearProfile";
+export type { DesktopRpcMethod };
 
 export interface DesktopRuntimeOptions {
   desktopRoot?: string;
@@ -1524,291 +1435,115 @@ export class DesktopRuntime {
     }
   }
 
+  /**
+   * 强类型 RPC 处理器映射表：由 DesktopRpcApi 与 Record<DesktopRpcMethod, ...> 联合约束，
+   * 在编译期同时保障方法全量 100% 覆盖与参数/返回值契约精确匹配。
+   */
+  private readonly rpcHandlers: DesktopRpcApi &
+    Record<DesktopRpcMethod, (params: any) => Promise<unknown>> = {
+    getBootstrap: () => this.getBootstrap(),
+    pickDirectory: () => this.pickDirectory(),
+    switchWorkspace: (params) => this.switchWorkspace(params),
+    fsTree: (params) => this.fsTree(params),
+    fsSearch: (params) => this.fsSearch(params),
+    fsRead: (params) => this.fsRead(params),
+    fsWrite: (params) => this.fsWrite(params),
+    gitStatus: (params) => this.gitStatus(params),
+    gitDiff: (params) => this.gitDiff(params),
+    gitWorktrees: (params) => this.gitWorktrees(params),
+    gitWorktreeCreate: (params) => this.gitWorktreeCreate(params),
+    gitWorktreeRemove: (params) => this.gitWorktreeRemove(params),
+    gitDiscard: (params) => this.gitDiscard(params),
+    gitDiscardHunk: (params) => this.gitDiscardHunk(params),
+    ptySpawn: (params) => this.ptySpawn(params),
+    ptyWrite: (params) => this.ptyWrite(params),
+    ptyResize: (params) => this.ptyResize(params),
+    ptyKill: (params) => this.ptyKill(params),
+    setPermissionMode: (params) => this.setPermissionMode(params),
+    sessionsList: (params) => this.sessionsList(params),
+    sessionsRead: (params) => this.sessionsRead(params),
+    sessionsCreate: (params) => this.sessionsCreate(params),
+    sessionsListAll: (params) => this.sessionsListAll(params),
+    sessionsDelete: (params) => this.sessionsDelete(params),
+    sessionsReassign: (params) => this.sessionsReassign(params),
+    sessionsExport: (params) => this.sessionsExport(params),
+    sessionsCreateUnassigned: (params) => this.sessionsCreateUnassigned(params),
+    sessionMetaList: () => this.sessionMetaList(),
+    sessionMetaUpdate: (params) => this.sessionMetaUpdate(params),
+    agentSend: (params) => this.agentSend(params),
+    agentAbort: (params) => this.agentAbort(params),
+    agentCompact: (params) => this.agentCompact(params),
+    agentSetModel: (params) => this.agentSetModel(params),
+    agentSetThinkingLevel: (params) => this.agentSetThinkingLevel(params),
+    commandsList: (params) => this.commandsList(params),
+    sideChatAsk: (params) => this.sideChatAsk(params),
+    harnessSnapshot: (params) => this.harnessSnapshot(params),
+    memoryStats: (params) => this.memoryStats(params),
+    memorySearch: (params) => this.memorySearch(params),
+    memoryGraph: (params) => this.memoryGraph(params),
+    memoryEntity: (params) => this.memoryEntity(params),
+    approvalsList: (params) => this.approvalsList(params),
+    approvalsResolve: (params) => this.approvalsResolve(params),
+    previewState: (params) => this.previewState(params),
+    previewStart: (params) => this.previewStart(params),
+    previewStop: (params) => this.previewStop(params),
+    previewOpenTarget: (params) => this.previewOpenTarget(params),
+    sshHostsList: () => this.sshHostsList(),
+    scheduledList: (params) => this.scheduledList(params),
+    scheduledUpsert: (params) => this.scheduledUpsert(params),
+    scheduledDelete: (params) => this.scheduledDelete(params),
+    schedulesRunNow: (params) => this.schedulesRunNow(params),
+    companionOverview: (params) => this.companionOverview(params),
+    companionSubmitTask: (params) => this.companionSubmitTask(params),
+    connectorPoliciesGet: () => this.connectorPoliciesGet(),
+    connectorPoliciesSet: (params) => this.connectorPoliciesSet(params),
+    settingsGet: () => this.settingsGet(),
+    settingsUpdate: (params) => this.settingsUpdate(params),
+    privacyOverview: (params) => this.privacyOverview(params),
+    usageSummary: (params) => this.usageSummary(params),
+    storageStats: (params) => this.storageStats(params),
+    storageClearCache: (params) => this.storageClearCache(params),
+    mcpServersGet: (params) => this.mcpServersGet(params),
+    mcpServersSave: (params) => this.mcpServersSave(params),
+    skillsList: (params) => this.skillsList(params),
+    skillsUpsert: (params) => this.skillsUpsert(params),
+    skillsDelete: (params) => this.skillsDelete(params),
+    extensionsList: (params) => this.extensionsList(params),
+    extensionsUpdate: (params) => this.extensionsUpdate(params),
+    settingsExport: (params) => this.settingsExport(params),
+    settingsImport: (params) => this.settingsImport(params),
+    modelsList: () => this.modelsList(),
+    modelsConfigGet: (params) => this.modelsConfigGet(params),
+    modelsProviderUpsert: (params) => this.modelsProviderUpsert(params),
+    modelsProviderDelete: (params) => this.modelsProviderDelete(params),
+    modelsSlotUpdate: (params) => this.modelsSlotUpdate(params),
+    modelsProviderTest: (params) => this.modelsProviderTest(params),
+    projectsList: () => this.projectsList(),
+    projectsAdd: (params) => this.projectsAdd(params),
+    projectsUpdate: (params) => this.projectsUpdate(params),
+    projectsRemove: (params) => this.projectsRemove(params),
+    projectConfigGet: (params) => this.projectConfigGet(params),
+    projectConfigUpdate: (params) => this.projectConfigUpdate(params),
+    notificationsDispatch: (params) => this.notificationsDispatch(params),
+    notificationsTest: (params) => this.notificationsTest(params),
+    systemCheckUpdates: () => this.systemCheckUpdates(),
+    browserStatus: () => this.browserStatus(),
+    browserDetect: () => this.browserDetect(),
+    browserTestConnection: (params) => this.browserTestConnection(params),
+    browserLaunch: () => this.browserLaunch(),
+    browserStop: () => this.browserStop(),
+    browserNavigate: (params) => this.browserNavigate(params),
+    browserScreenshot: (params) => this.browserScreenshot(params),
+    browserClearProfile: () => this.browserClearProfile()
+  };
+
   async invokeRpc(method: string, params: unknown): Promise<unknown> {
-    const p = (params && typeof params === "object" ? params : {}) as Record<string, any>;
-    switch (method as DesktopRpcMethod) {
-      case "getBootstrap":
-        return await this.getBootstrap();
-      case "pickDirectory":
-        return await this.pickDirectory();
-      case "switchWorkspace":
-        return await this.switchWorkspace(p as { cwd: string });
-      case "fsTree":
-        return await this.fsTree(p as { root: string; relPath?: string; depth?: number });
-      case "fsSearch":
-        return await this.fsSearch(p as { root: string; query: string; limit?: number });
-      case "fsRead":
-        return await this.fsRead(p as { root: string; relPath: string; maxBytes?: number });
-      case "fsWrite":
-        return await this.fsWrite(p as { root: string; relPath: string; content: string });
-      case "gitStatus":
-        return await this.gitStatus(p as { cwd: string });
-      case "gitDiff":
-        return await this.gitDiff(p as { cwd: string; filePath?: string; staged?: boolean });
-      case "gitWorktrees":
-        return await this.gitWorktrees(p as { cwd: string });
-      case "gitWorktreeCreate":
-        return await this.gitWorktreeCreate(
-          p as { cwd: string; branch: string; dirName?: string; includeSync?: boolean }
-        );
-      case "gitWorktreeRemove":
-        return await this.gitWorktreeRemove(
-          p as { cwd: string; worktreePath: string; force?: boolean }
-        );
-      case "gitDiscard":
-        return await this.gitDiscard(p as { cwd: string; filePath: string });
-      case "gitDiscardHunk":
-        return await this.gitDiscardHunk(
-          p as {
-            cwd: string;
-            filePath: string;
-            hunkIndex: number;
-            oldStart?: number;
-            newStart?: number;
-            staged?: boolean;
-          }
-        );
-      case "ptySpawn":
-        return await this.ptySpawn(p as { cwd: string; cols: number; rows: number; shell?: string });
-      case "ptyWrite":
-        return await this.ptyWrite(p as { id: string; dataBase64: string });
-      case "ptyResize":
-        return await this.ptyResize(p as { id: string; cols: number; rows: number });
-      case "ptyKill":
-        return await this.ptyKill(p as { id: string });
-      case "setPermissionMode":
-        return await this.setPermissionMode(
-          p as { sessionId: string; cwd: string; mode: PermissionMode }
-        );
-      case "sessionsList":
-        return await this.sessionsList(params ? (p as { cwd?: string }) : undefined);
-      case "sessionsRead":
-        return await this.sessionsRead(
-          p as { sessionPath: string; permissionMode?: PermissionMode }
-        );
-      case "sessionsCreate":
-        return await this.sessionsCreate(
-          p as {
-            cwd: string;
-            isolatedWorktree?: boolean;
-            branchName?: string;
-            permissionMode?: PermissionMode;
-            executionEnv?: ExecutionEnv;
-            sshHost?: string;
-          }
-        );
-      case "agentSend":
-        return await this.agentSend(
-          p as {
-            sessionId: string;
-            cwd: string;
-            sessionFile?: string;
-            message: string;
-            permissionMode: PermissionMode;
-            reviewComments?: InlineReviewComment[];
-            images?: PromptImageAttachment[];
-            model?: { provider: string; modelId: string };
-            thinkingLevel?: string;
-            executionEnv?: ExecutionEnv;
-            sshHost?: string;
-          }
-        );
-      case "agentAbort":
-        return await this.agentAbort(p as { sessionId: string });
-      case "agentCompact":
-        return await this.agentCompact(p as { sessionId: string; customInstructions?: string });
-      case "agentSetModel":
-        return await this.agentSetModel(
-          p as { sessionId: string; provider: string; modelId: string }
-        );
-      case "agentSetThinkingLevel":
-        return await this.agentSetThinkingLevel(p as { sessionId: string; level: string });
-      case "modelsList":
-        return await this.modelsList();
-      case "commandsList":
-        return await this.commandsList(p as { cwd: string });
-      case "harnessSnapshot":
-        return await this.harnessSnapshot(p as { cwd: string });
-      case "memoryStats":
-        return await this.memoryStats(p as { cwd: string });
-      case "memorySearch":
-        return await this.memorySearch(p as { cwd: string; query: string; limit?: number });
-      case "memoryGraph":
-        return await this.memoryGraph(p as { cwd: string; limit?: number });
-      case "memoryEntity":
-        return await this.memoryEntity(p as { cwd: string; entity: string });
-      case "approvalsList":
-        return await this.approvalsList(p as { cwd: string });
-      case "approvalsResolve":
-        return await this.approvalsResolve(
-          p as { cwd: string; id: string; decision: "approve" | "deny" }
-        );
-      case "previewState":
-        return await this.previewState(p as { cwd: string });
-      case "previewStart":
-        return await this.previewStart(p as { cwd: string; scriptName?: string });
-      case "previewStop":
-        return await this.previewStop(p as { cwd: string });
-      case "previewOpenTarget":
-        return await this.previewOpenTarget(p as { cwd: string; target: string });
-      case "sessionMetaList":
-        return await this.sessionMetaList();
-      case "sessionMetaUpdate":
-        return await this.sessionMetaUpdate(
-          p as { sessionId: string; patch: SessionMetaOverride }
-        );
-      case "sshHostsList":
-        return await this.sshHostsList();
-      case "scheduledList":
-        return await this.scheduledList(p as { cwd: string });
-      case "scheduledUpsert":
-        return await this.scheduledUpsert(
-          p as { cwd: string; task: Omit<ScheduledTaskItem, "source"> }
-        );
-      case "scheduledDelete":
-        return await this.scheduledDelete(p as { cwd: string; id: string });
-      case "schedulesRunNow":
-        return await this.schedulesRunNow(p as { cwd: string; id: string });
-      case "companionOverview":
-        return await this.companionOverview(p as { cwd: string });
-      case "companionSubmitTask":
-        return await this.companionSubmitTask(
-          p as { cwd: string; teammate: string; instruction: string; priority?: number }
-        );
-      case "connectorPoliciesGet":
-        return await this.connectorPoliciesGet();
-      case "connectorPoliciesSet":
-        return await this.connectorPoliciesSet(p as { policies: ConnectorPolicyMap });
-      case "sideChatAsk":
-        return await this.sideChatAsk(
-          p as { cwd: string; question: string; mainContextSummary: string }
-        );
-      case "settingsGet":
-        return await this.settingsGet();
-      case "settingsUpdate":
-        return await this.settingsUpdate(p as { patch: DesktopSettingsPatch });
-      case "privacyOverview":
-        return await this.privacyOverview(p as { cwd: string });
-      case "usageSummary":
-        return await this.usageSummary(p as { cwd: string; days?: 7 | 30 | 90 });
-      case "storageStats":
-        return await this.storageStats(p as { cwd: string });
-      case "storageClearCache":
-        return await this.storageClearCache(p as { cwd: string; target: "logs" | "cache" });
-      case "mcpServersGet":
-        return await this.mcpServersGet(p as { cwd: string });
-      case "mcpServersSave":
-        return await this.mcpServersSave(
-          p as { cwd: string; servers: McpServerEntry[]; rawJson?: string }
-        );
-      case "skillsList":
-        return await this.skillsList(p as { cwd: string });
-      case "skillsUpsert":
-        return await this.skillsUpsert(p as { cwd: string; skill: SkillUpsertInput });
-      case "skillsDelete":
-        return await this.skillsDelete(p as { cwd: string; filePath: string });
-      case "extensionsList":
-        return await this.extensionsList(p as { cwd: string });
-      case "extensionsUpdate":
-        return await this.extensionsUpdate(
-          p as {
-            cwd: string;
-            profile?: "raw" | "minimal" | "standard" | "full";
-            extensionId?: string;
-            enabled?: boolean;
-          }
-        );
-      case "settingsExport":
-        return await this.settingsExport(p as { cwd: string; includeSessions?: boolean });
-      case "settingsImport":
-        return await this.settingsImport(p as { cwd: string; bundle: unknown });
-      case "modelsConfigGet":
-        return await this.modelsConfigGet(p as { cwd: string });
-      case "modelsProviderUpsert":
-        return await this.modelsProviderUpsert(
-          p as { cwd: string; provider: ModelProviderUpsertInput }
-        );
-      case "modelsProviderDelete":
-        return await this.modelsProviderDelete(p as { cwd: string; providerId: string });
-      case "modelsSlotUpdate":
-        return await this.modelsSlotUpdate(
-          p as {
-            cwd: string;
-            slotId: ModelSlotId;
-            provider?: string;
-            model?: string;
-            clear?: boolean;
-          }
-        );
-      case "modelsProviderTest":
-        return await this.modelsProviderTest(p as ModelConnectionTestInput);
-      case "projectsList":
-        return await this.projectsList();
-      case "projectsAdd":
-        return await this.projectsAdd(p as { path?: string; name?: string });
-      case "projectsUpdate":
-        return await this.projectsUpdate(
-          p as { projectPath: string; name?: string; pinned?: boolean }
-        );
-      case "projectsRemove":
-        return await this.projectsRemove(p as { projectPath: string });
-      case "projectConfigGet":
-        return await this.projectConfigGet(p as { projectPath: string });
-      case "projectConfigUpdate":
-        return await this.projectConfigUpdate(
-          p as { projectPath: string; patch: ProjectConfigPatch }
-        );
-      case "sessionsListAll":
-        return await this.sessionsListAll(
-          p as { query?: string; filter?: "all" | "unassigned" | "archived" }
-        );
-      case "sessionsDelete":
-        return await this.sessionsDelete(p as { sessionIds: string[] });
-      case "sessionsReassign":
-        return await this.sessionsReassign(
-          p as { sessionId: string; targetCwd: string }
-        );
-      case "sessionsExport":
-        return await this.sessionsExport(
-          p as { sessionId: string; format: "json" | "markdown"; saveToDisk?: boolean }
-        );
-      case "sessionsCreateUnassigned":
-        return await this.sessionsCreateUnassigned(
-          p as {
-            permissionMode?: PermissionMode;
-            executionEnv?: ExecutionEnv;
-            sshHost?: string;
-          }
-        );
-      case "notificationsDispatch":
-        return await this.notificationsDispatch(p as NotificationDispatchInput);
-      case "notificationsTest":
-        return await this.notificationsTest(
-          p as { channel?: NotificationTestTarget }
-        );
-      case "systemCheckUpdates":
-        return await this.systemCheckUpdates();
-      case "browserStatus":
-        return await this.browserStatus();
-      case "browserDetect":
-        return await this.browserDetect();
-      case "browserTestConnection":
-        return await this.browserTestConnection(
-          p as { override?: Partial<DesktopBrowserSettings> }
-        );
-      case "browserLaunch":
-        return await this.browserLaunch();
-      case "browserStop":
-        return await this.browserStop();
-      case "browserNavigate":
-        return await this.browserNavigate(p as { url: string });
-      case "browserScreenshot":
-        return await this.browserScreenshot(p as { fullPage?: boolean });
-      case "browserClearProfile":
-        return await this.browserClearProfile();
-      default:
-        throw new Error(`Unknown RPC method: ${method}`);
+    if (!isDesktopRpcMethod(method)) {
+      throw new Error(`Unknown RPC method: ${method}`);
     }
+    const normalizedParams =
+      params && typeof params === "object" && !Array.isArray(params) ? params : {};
+    return await this.rpcHandlers[method](normalizedParams);
   }
 
   async browserStatus(): Promise<BrowserRuntimeStatus> {

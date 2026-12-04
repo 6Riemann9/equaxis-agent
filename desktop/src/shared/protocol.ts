@@ -5,6 +5,10 @@
  * Single source of truth across all desktop layers.
  */
 
+import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/registry.js";
+
+export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema };
+
 export type PermissionMode =
   | "default"
   | "acceptEdits"
@@ -997,233 +1001,19 @@ export interface ModelConnectionTestResult {
   discoveredModels: string[];
 }
 
-export interface EquaxisDesktopApi {
+/**
+ * 桌面端统一 API 契约（Electron Preload 与 HTTP/WS Bridge 共用）。
+ * RPC 方法签名由 `DesktopRpcApi` 从单源注册表自动派生，
+ * 此处仅声明运行环境信息、流式事件监听与 Electron 本地扩展能力。
+ */
+export interface EquaxisDesktopApi extends DesktopRpcApi {
   readonly isElectron: boolean;
   readonly platform: string;
 
-  getBootstrap(): Promise<BootstrapPayload>;
-  pickDirectory(): Promise<string | null>;
-  switchWorkspace?(params: { cwd: string }): Promise<{ ok: boolean; cwd: string }>;
-
-  fsTree(params: { root: string; relPath?: string; depth?: number }): Promise<FileTreeNode[]>;
-  fsSearch(params: { root: string; query: string; limit?: number }): Promise<FileSearchResult>;
-  fsRead(params: { root: string; relPath: string; maxBytes?: number }): Promise<FileReadResult>;
-  fsWrite(params: { root: string; relPath: string; content: string }): Promise<FileWriteResult>;
-
-  gitStatus(params: { cwd: string }): Promise<GitStatusResult>;
-  gitDiff(params: { cwd: string; filePath?: string; staged?: boolean }): Promise<GitDiffResult>;
-  gitWorktrees(params: { cwd: string }): Promise<GitWorktreeInfo[]>;
-  gitWorktreeCreate(params: {
-    cwd: string;
-    branch: string;
-    dirName?: string;
-    includeSync?: boolean;
-  }): Promise<GitWorktreeCreateResult>;
-  gitWorktreeRemove(params: {
-    cwd: string;
-    worktreePath: string;
-    force?: boolean;
-  }): Promise<{ ok: boolean }>;
-  gitDiscard(params: { cwd: string; filePath: string }): Promise<{ ok: boolean }>;
-  gitDiscardHunk(params: {
-    cwd: string;
-    filePath: string;
-    hunkIndex: number;
-    oldStart?: number;
-    newStart?: number;
-    staged?: boolean;
-  }): Promise<{ ok: boolean }>;
-
-  ptySpawn(params: { cwd: string; cols: number; rows: number; shell?: string }): Promise<PtySpawnResult>;
-  ptyWrite(params: { id: string; dataBase64: string }): Promise<void>;
-  ptyResize(params: { id: string; cols: number; rows: number }): Promise<void>;
-  ptyKill(params: { id: string }): Promise<void>;
   onPtyData(listener: (event: PtyDataEvent) => void): () => void;
   onPtyExit(listener: (event: PtyExitEvent) => void): () => void;
-
-  setPermissionMode(params: {
-    sessionId: string;
-    cwd: string;
-    mode: PermissionMode;
-  }): Promise<PermissionCheckResult>;
-
-  sessionsList(params?: { cwd?: string }): Promise<DesktopSessionInfo[]>;
-  sessionsRead(params: { sessionPath: string; permissionMode?: PermissionMode }): Promise<SessionDetailPayload>;
-  sessionsCreate(params: {
-    cwd: string;
-    isolatedWorktree?: boolean;
-    branchName?: string;
-    permissionMode?: PermissionMode;
-    executionEnv?: ExecutionEnv;
-    sshHost?: string;
-  }): Promise<SessionDetailPayload>;
-
-  agentSend(params: {
-    sessionId: string;
-    cwd: string;
-    sessionFile?: string;
-    message: string;
-    permissionMode: PermissionMode;
-    reviewComments?: InlineReviewComment[];
-    images?: PromptImageAttachment[];
-    model?: { provider: string; modelId: string };
-    thinkingLevel?: string;
-    executionEnv?: ExecutionEnv;
-    sshHost?: string;
-  }): Promise<{ accepted: boolean; disposition?: string }>;
-  agentAbort(params: { sessionId: string }): Promise<void>;
-  agentCompact(params: { sessionId: string; customInstructions?: string }): Promise<void>;
-  agentSetModel(params: { sessionId: string; provider: string; modelId: string }): Promise<void>;
-  agentSetThinkingLevel(params: { sessionId: string; level: string }): Promise<void>;
-  modelsList(): Promise<ModelDescriptor[]>;
-  commandsList(params: { cwd: string }): Promise<SlashCommandItem[]>;
   onAgentEvent(listener: (event: AgentStreamEvent) => void): () => void;
-
-  harnessSnapshot(params: { cwd: string }): Promise<HarnessSnapshotData>;
-  memoryStats(params: { cwd: string }): Promise<MemoryStatsData>;
-  memorySearch(params: { cwd: string; query: string; limit?: number }): Promise<MemorySearchItem[]>;
-  memoryGraph(params: { cwd: string; limit?: number }): Promise<MemoryGraphData>;
-  memoryEntity(params: { cwd: string; entity: string }): Promise<MemoryEntityDetail>;
-  approvalsList(params: { cwd: string }): Promise<ApprovalItem[]>;
-  approvalsResolve(params: { cwd: string; id: string; decision: "approve" | "deny" }): Promise<{ ok: boolean }>;
-
-  previewState(params: { cwd: string }): Promise<PreviewServerState>;
-  previewStart(params: { cwd: string; scriptName?: string }): Promise<PreviewServerState>;
-  previewStop(params: { cwd: string }): Promise<PreviewServerState>;
-  previewOpenTarget(params: { cwd: string; target: string }): Promise<PreviewServerState>;
   onPreviewEvent(listener: (state: PreviewServerState) => void): () => void;
-
-  sessionMetaList(): Promise<Record<string, SessionMetaOverride>>;
-  sessionMetaUpdate(params: {
-    sessionId: string;
-    patch: SessionMetaOverride;
-  }): Promise<Record<string, SessionMetaOverride>>;
-  sshHostsList(): Promise<SshHostEntry[]>;
-  scheduledList(params: { cwd: string }): Promise<ScheduledTaskItem[]>;
-  scheduledUpsert(params: {
-    cwd: string;
-    task: Omit<ScheduledTaskItem, "source">;
-  }): Promise<ScheduledTaskItem[]>;
-  scheduledDelete(params: { cwd: string; id: string }): Promise<ScheduledTaskItem[]>;
-  schedulesRunNow(params: {
-    cwd: string;
-    id: string;
-  }): Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] }>;
-  companionOverview(params: { cwd: string }): Promise<CompanionOverviewData>;
-  companionSubmitTask(params: {
-    cwd: string;
-    teammate: string;
-    instruction: string;
-    priority?: number;
-  }): Promise<{ ok: boolean; task: CompanionTaskSummary; overview: CompanionOverviewData }>;
-  connectorPoliciesGet(): Promise<ConnectorPolicyMap>;
-  connectorPoliciesSet(params: { policies: ConnectorPolicyMap }): Promise<ConnectorPolicyMap>;
-  sideChatAsk(params: {
-    cwd: string;
-    question: string;
-    mainContextSummary: string;
-  }): Promise<{ reply: string; degraded?: boolean; reason?: string }>;
-
-  settingsGet(): Promise<DesktopSettings>;
-  settingsUpdate(params: { patch: DesktopSettingsPatch }): Promise<DesktopSettings>;
-  privacyOverview(params: { cwd: string }): Promise<PrivacyOverviewData>;
-  usageSummary(params: { cwd: string; days?: 7 | 30 | 90 }): Promise<UsageSummaryData>;
-  storageStats(params: { cwd: string }): Promise<StorageStatsData>;
-  storageClearCache(params: { cwd: string; target: "logs" | "cache" }): Promise<StorageStatsData>;
-  mcpServersGet(params: { cwd: string }): Promise<McpConfigData>;
-  mcpServersSave(params: { cwd: string; servers: McpServerEntry[]; rawJson?: string }): Promise<McpConfigData>;
-  skillsList(params: { cwd: string }): Promise<SkillItem[]>;
-  skillsUpsert(params: { cwd: string; skill: SkillUpsertInput }): Promise<SkillItem[]>;
-  skillsDelete(params: { cwd: string; filePath: string }): Promise<SkillItem[]>;
-  extensionsList(params: { cwd: string }): Promise<ExtensionsListData>;
-  extensionsUpdate(params: {
-    cwd: string;
-    profile?: "raw" | "minimal" | "standard" | "full";
-    extensionId?: string;
-    enabled?: boolean;
-  }): Promise<ExtensionsListData>;
-  settingsExport(params: { cwd: string; includeSessions?: boolean }): Promise<SettingsExportBundle>;
-  settingsImport(params: { cwd: string; bundle: unknown }): Promise<SettingsImportResult>;
-
-  modelsConfigGet(params: { cwd: string }): Promise<ModelsConfigSnapshot>;
-  modelsProviderUpsert(params: {
-    cwd: string;
-    provider: ModelProviderUpsertInput;
-  }): Promise<ModelsConfigSnapshot>;
-  modelsProviderDelete(params: {
-    cwd: string;
-    providerId: string;
-  }): Promise<ModelsConfigSnapshot>;
-  modelsSlotUpdate(params: {
-    cwd: string;
-    slotId: ModelSlotId;
-    provider?: string;
-    model?: string;
-    clear?: boolean;
-  }): Promise<ModelsConfigSnapshot>;
-  modelsProviderTest(params: ModelConnectionTestInput): Promise<ModelConnectionTestResult>;
-
-  projectsList(): Promise<RegisteredProjectItem[]>;
-  projectsAdd(params?: {
-    path?: string;
-    name?: string;
-  }): Promise<{
-    project: RegisteredProjectItem | null;
-    projects: RegisteredProjectItem[];
-    canceled?: boolean;
-  }>;
-  projectsUpdate(params: {
-    projectPath: string;
-    name?: string;
-    pinned?: boolean;
-  }): Promise<RegisteredProjectItem[]>;
-  projectsRemove(params: { projectPath: string }): Promise<RegisteredProjectItem[]>;
-  projectConfigGet(params: { projectPath: string }): Promise<ProjectConfigData>;
-  projectConfigUpdate(params: {
-    projectPath: string;
-    patch: ProjectConfigPatch;
-  }): Promise<ProjectConfigData>;
-
-  sessionsListAll(params?: {
-    query?: string;
-    filter?: "all" | "unassigned" | "archived";
-  }): Promise<GlobalSessionEntry[]>;
-  sessionsDelete(params: { sessionIds: string[] }): Promise<{
-    ok: boolean;
-    deletedIds: string[];
-    errors: Array<{ sessionId: string; error: string }>;
-  }>;
-  sessionsReassign(params: {
-    sessionId: string;
-    targetCwd: string;
-  }): Promise<{ ok: boolean; session: GlobalSessionEntry }>;
-  sessionsExport(params: {
-    sessionId: string;
-    format: "json" | "markdown";
-    saveToDisk?: boolean;
-  }): Promise<SessionExportResult>;
-  sessionsCreateUnassigned(params?: {
-    permissionMode?: PermissionMode;
-    executionEnv?: ExecutionEnv;
-    sshHost?: string;
-  }): Promise<SessionDetailPayload>;
-
-  notificationsDispatch(params: NotificationDispatchInput): Promise<NotificationDispatchResult>;
-  notificationsTest(params?: {
-    channel?: "all" | "native" | "webhook" | "ntfy" | "telegram";
-  }): Promise<NotificationDispatchResult>;
-  systemCheckUpdates(): Promise<UpdateCheckResult>;
-
-  browserStatus(): Promise<BrowserRuntimeStatus>;
-  browserDetect(): Promise<DetectedBrowserEntry[]>;
-  browserTestConnection(params?: {
-    override?: Partial<DesktopBrowserSettings>;
-  }): Promise<BrowserConnectionTestResult>;
-  browserLaunch(): Promise<BrowserRuntimeStatus>;
-  browserStop(): Promise<BrowserRuntimeStatus>;
-  browserNavigate(params: { url: string }): Promise<BrowserNavigateResult>;
-  browserScreenshot(params?: { fullPage?: boolean }): Promise<BrowserScreenshotResult>;
-  browserClearProfile(): Promise<{ cleared: boolean; profileDir: string }>;
 
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;
