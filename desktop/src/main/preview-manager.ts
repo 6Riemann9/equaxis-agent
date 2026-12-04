@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   PreviewLogEntry,
   PreviewScriptOption,
@@ -15,11 +17,50 @@ const PREFERRED_SCRIPT_ORDER = ["dev", "dev:web", "start", "preview", "serve"];
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
 const LISTEN_URL_RE =
   /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):\d+(?:\/[^\s"'<>)]*)?)/i;
+const LOOPBACK_SHORTHAND_RE =
+  /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):\d+(?:[/?#].*)?$/i;
+const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const ALLOWED_TARGET_URL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "0.0.0.0", "::"]);
+
+const PREVIEW_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".cjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".wasm": "application/wasm",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".pdf": "application/pdf",
+  ".map": "application/json; charset=utf-8"
+};
 
 interface ManagedPreview {
   cwd: string;
   status: PreviewServerState["status"];
+  mode?: PreviewServerState["mode"];
   scriptName?: string;
+  targetPath?: string;
+  revision: number;
   url?: string;
   pid?: number;
   scripts: PreviewScriptOption[];
@@ -28,6 +69,9 @@ interface ManagedPreview {
   child?: ChildProcess;
   intentionalStop?: boolean;
   seq: number;
+  staticServer?: http.Server;
+  staticRoot?: string;
+  staticPort?: number;
 }
 
 function readPackageScripts(cwd: string): PreviewScriptOption[] {
@@ -60,6 +104,82 @@ function normalizeLoopbackUrl(rawUrl: string): string {
   return rawUrl
     .replace("://0.0.0.0:", "://127.0.0.1:")
     .replace("://[::]:", "://127.0.0.1:");
+}
+
+function normalizeHostname(raw: string): string {
+  const unbracketed = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  return unbracketed.toLowerCase().replace(/\.$/, "");
+}
+
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader || typeof hostHeader !== "string") return false;
+  const trimmed = hostHeader.trim();
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return false;
+    }
+    return ALLOWED_LOOPBACK_HOSTS.has(normalizeHostname(parsed.hostname));
+  } catch {
+    return false;
+  }
+}
+
+function resolveCanonicalPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normCand = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const rel = path.relative(normRoot, normCand);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function encodeRelPosixPath(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized) return "/";
+  return (
+    "/" +
+    normalized
+      .split("/")
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg))
+      .join("/")
+  );
+}
+
+function unwrapQuotedInput(input: string): string {
+  const trimmed = input.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function sendPlainError(res: ServerResponse, statusCode: number, message: string): void {
+  res.writeHead(statusCode, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(message);
 }
 
 const SENSITIVE_PREVIEW_ENV_KEY_RE =
@@ -99,7 +219,10 @@ export class PreviewManager {
     return {
       cwd: entry.cwd,
       status: entry.status,
+      ...(entry.mode ? { mode: entry.mode } : {}),
       ...(entry.scriptName ? { scriptName: entry.scriptName } : {}),
+      ...(entry.targetPath ? { targetPath: entry.targetPath } : {}),
+      revision: entry.revision,
       ...(entry.url ? { url: entry.url } : {}),
       ...(entry.pid ? { pid: entry.pid } : {}),
       scripts: entry.scripts,
@@ -167,6 +290,7 @@ export class PreviewManager {
       entry = {
         cwd: resolvedCwd,
         status: "stopped",
+        revision: 0,
         scripts,
         logs: [],
         seq: 0
@@ -176,6 +300,166 @@ export class PreviewManager {
       entry.scripts = scripts;
     }
     return entry;
+  }
+
+  private async closeStaticServer(entry: ManagedPreview): Promise<void> {
+    const server = entry.staticServer;
+    entry.staticServer = undefined;
+    entry.staticRoot = undefined;
+    entry.staticPort = undefined;
+    if (!server) return;
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  }
+
+  private async stopChildProcess(entry: ManagedPreview): Promise<void> {
+    const child = entry.child;
+    const pid = entry.pid;
+    entry.intentionalStop = true;
+    entry.child = undefined;
+    entry.pid = undefined;
+    if (pid) {
+      await killProcessTreeSafe(pid, { repoRoot: this.repoRoot });
+    } else if (child && child.exitCode === null) {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async ensureStaticServer(entry: ManagedPreview, staticRoot: string): Promise<number> {
+    const canonicalRoot = resolveCanonicalPath(staticRoot);
+    if (entry.staticServer && entry.staticRoot === canonicalRoot && entry.staticPort) {
+      return entry.staticPort;
+    }
+    await this.closeStaticServer(entry);
+
+    const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (!isLoopbackHostHeader(req.headers.host)) {
+        sendPlainError(res, 403, "Forbidden Host header");
+        return;
+      }
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendPlainError(res, 405, "Method not allowed");
+        return;
+      }
+
+      const rawRequestPath = (req.url ?? "/").split(/[?#]/)[0];
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(rawRequestPath);
+      } catch {
+        sendPlainError(res, 400, "Invalid request path");
+        return;
+      }
+      if (decodedPath.includes("\0")) {
+        sendPlainError(res, 400, "Invalid request path");
+        return;
+      }
+
+      const rawSegments = rawRequestPath.split("/");
+      for (const seg of rawSegments) {
+        let decodedSeg = seg;
+        try {
+          decodedSeg = decodeURIComponent(seg);
+        } catch {
+          sendPlainError(res, 400, "Invalid request path");
+          return;
+        }
+        if (decodedSeg === ".." || decodedSeg.includes("\\")) {
+          sendPlainError(res, 403, "Forbidden");
+          return;
+        }
+      }
+
+      const rel = decodedPath.replace(/^\/+/, "");
+      let candidate = path.resolve(canonicalRoot, rel);
+      if (!isPathInsideDir(canonicalRoot, candidate)) {
+        sendPlainError(res, 403, "Forbidden");
+        return;
+      }
+
+      if (!fs.existsSync(candidate)) {
+        sendPlainError(res, 404, "Not found");
+        return;
+      }
+
+      try {
+        let stat = fs.statSync(candidate);
+        if (stat.isDirectory()) {
+          const indexFile = path.join(candidate, "index.html");
+          if (!fs.existsSync(indexFile)) {
+            sendPlainError(res, 404, "Not found");
+            return;
+          }
+          candidate = indexFile;
+          stat = fs.statSync(candidate);
+        }
+        if (!stat.isFile()) {
+          sendPlainError(res, 404, "Not found");
+          return;
+        }
+
+        const canonicalFile = resolveCanonicalPath(candidate);
+        if (!isPathInsideDir(canonicalRoot, canonicalFile)) {
+          sendPlainError(res, 403, "Forbidden");
+          return;
+        }
+
+        const ext = path.extname(canonicalFile).toLowerCase();
+        const contentType = PREVIEW_MIME_TYPES[ext] ?? "application/octet-stream";
+        res.writeHead(200, {
+          "Content-Type": contentType,
+          "Content-Length": String(stat.size),
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff"
+        });
+
+        if (req.method === "HEAD") {
+          res.end();
+          return;
+        }
+
+        const stream = fs.createReadStream(canonicalFile);
+        stream.on("error", () => {
+          if (!res.headersSent) {
+            sendPlainError(res, 500, "Failed to read file");
+          } else {
+            res.destroy();
+          }
+        });
+        stream.pipe(res);
+      } catch {
+        if (!res.headersSent) {
+          sendPlainError(res, 500, "Internal server error");
+        }
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+    const addr = server.address();
+    const port = addr && typeof addr === "object" ? addr.port : 0;
+    if (!port) {
+      server.closeAllConnections?.();
+      server.close();
+      throw new Error("Failed to bind local static preview server");
+    }
+
+    entry.staticServer = server;
+    entry.staticRoot = canonicalRoot;
+    entry.staticPort = port;
+    return port;
   }
 
   getState(cwd: string): PreviewServerState {
@@ -189,6 +473,7 @@ export class PreviewManager {
     if (entry.child && entry.pid) {
       await this.stop(resolvedCwd);
     }
+    await this.closeStaticServer(entry);
 
     const scripts = readPackageScripts(resolvedCwd);
     entry.scripts = scripts;
@@ -199,6 +484,8 @@ export class PreviewManager {
 
     if (!chosen) {
       entry.status = "error";
+      entry.mode = undefined;
+      entry.targetPath = undefined;
       entry.error = scriptName
         ? `Script "${scriptName}" was not found in ${path.join(resolvedCwd, "package.json")}`
         : `No runnable scripts found in ${path.join(resolvedCwd, "package.json")}`;
@@ -208,13 +495,18 @@ export class PreviewManager {
 
     if (!SAFE_SCRIPT_NAME_RE.test(chosen.name)) {
       entry.status = "error";
+      entry.mode = undefined;
+      entry.targetPath = undefined;
       entry.error = `Unsafe script name rejected: ${chosen.name}`;
       this.emitState(entry);
       return this.toPublicState(entry);
     }
 
     entry.status = "starting";
+    entry.mode = "script";
     entry.scriptName = chosen.name;
+    entry.targetPath = undefined;
+    entry.revision += 1;
     entry.url = undefined;
     entry.error = undefined;
     entry.logs = [];
@@ -277,6 +569,133 @@ export class PreviewManager {
     return this.toPublicState(entry);
   }
 
+  async openTarget(
+    cwd: string,
+    rawTarget: string,
+    options?: { isPathAllowed?: (candidatePath: string) => boolean }
+  ): Promise<PreviewServerState> {
+    const resolvedCwd = path.resolve(cwd);
+    const trimmed = unwrapQuotedInput(String(rawTarget ?? ""));
+    if (!trimmed) {
+      throw new Error("Preview target is required");
+    }
+    if (trimmed.includes("\0")) {
+      throw new Error("Invalid preview target");
+    }
+
+    const entry = this.getOrCreateEntry(resolvedCwd);
+    const candidateInput = LOOPBACK_SHORTHAND_RE.test(trimmed) ? `http://${trimmed}` : trimmed;
+
+    if (/^https?:\/\//i.test(candidateInput)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(candidateInput);
+      } catch {
+        throw new Error(`Invalid preview URL: ${trimmed}`);
+      }
+      if (parsed.username || parsed.password) {
+        throw new Error("Preview URL must not include credentials");
+      }
+      const host = normalizeHostname(parsed.hostname);
+      if (!ALLOWED_TARGET_URL_HOSTS.has(host) && !host.endsWith(".localhost")) {
+        throw new Error(
+          `Preview only supports localhost/loopback URLs or local workspace files: ${parsed.hostname}`
+        );
+      }
+
+      const normalizedUrl = normalizeLoopbackUrl(parsed.toString());
+      let sameOriginAsRunningChild = false;
+      if (entry.child && entry.url) {
+        try {
+          sameOriginAsRunningChild = new URL(entry.url).origin === new URL(normalizedUrl).origin;
+        } catch {
+          sameOriginAsRunningChild = false;
+        }
+      }
+
+      if (!sameOriginAsRunningChild) {
+        if (entry.child) {
+          await this.stopChildProcess(entry);
+        }
+        await this.closeStaticServer(entry);
+        entry.mode = "url";
+        entry.scriptName = undefined;
+      }
+
+      entry.status = "running";
+      entry.url = normalizedUrl;
+      entry.targetPath = undefined;
+      entry.error = undefined;
+      entry.revision += 1;
+      this.pushLog(entry, "system", `Preview navigated to ${normalizedUrl}`);
+      return this.toPublicState(entry);
+    }
+
+    let fsTarget = candidateInput;
+    if (/^file:\/\//i.test(candidateInput)) {
+      try {
+        fsTarget = fileURLToPath(candidateInput);
+      } catch {
+        throw new Error(`Invalid file:// URL: ${trimmed}`);
+      }
+    } else if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(candidateInput)) {
+      throw new Error(`Unsupported preview URL protocol: ${trimmed}`);
+    }
+
+    const resolvedCandidate = path.isAbsolute(fsTarget)
+      ? path.resolve(fsTarget)
+      : path.resolve(resolvedCwd, fsTarget);
+    const canonicalCwd = resolveCanonicalPath(resolvedCwd);
+    let canonicalTarget = resolveCanonicalPath(resolvedCandidate);
+
+    const checkAllowed = (targetPath: string): boolean =>
+      options?.isPathAllowed
+        ? options.isPathAllowed(targetPath)
+        : isPathInsideDir(canonicalCwd, targetPath);
+
+    if (!checkAllowed(canonicalTarget)) {
+      throw new Error(`Refusing to preview file outside authorized workspaces: ${trimmed}`);
+    }
+    if (!fs.existsSync(canonicalTarget)) {
+      throw new Error(`Preview target does not exist: ${trimmed}`);
+    }
+
+    const stat = fs.statSync(canonicalTarget);
+    if (stat.isDirectory()) {
+      const indexCandidate = path.join(canonicalTarget, "index.html");
+      if (!fs.existsSync(indexCandidate) || !fs.statSync(indexCandidate).isFile()) {
+        throw new Error(`Directory does not contain index.html: ${trimmed}`);
+      }
+      canonicalTarget = resolveCanonicalPath(indexCandidate);
+      if (!checkAllowed(canonicalTarget)) {
+        throw new Error(`Refusing to preview file outside authorized workspaces: ${trimmed}`);
+      }
+    } else if (!stat.isFile()) {
+      throw new Error(`Preview target is not a file: ${trimmed}`);
+    }
+
+    const insideWorkspace = isPathInsideDir(canonicalCwd, canonicalTarget);
+    const staticRoot = insideWorkspace ? canonicalCwd : path.dirname(canonicalTarget);
+
+    await this.stopChildProcess(entry);
+    const port = await this.ensureStaticServer(entry, staticRoot);
+    const relToRoot = path.relative(staticRoot, canonicalTarget);
+    const previewUrl = `http://127.0.0.1:${port}${encodeRelPosixPath(relToRoot)}`;
+    const displayTargetPath = insideWorkspace
+      ? relToRoot.replace(/\\/g, "/")
+      : canonicalTarget;
+
+    entry.mode = "static";
+    entry.status = "running";
+    entry.scriptName = undefined;
+    entry.url = previewUrl;
+    entry.targetPath = displayTargetPath;
+    entry.error = undefined;
+    entry.revision += 1;
+    this.pushLog(entry, "system", `Serving static preview ${displayTargetPath} at ${previewUrl}`);
+    return this.toPublicState(entry);
+  }
+
   async stop(cwd: string): Promise<PreviewServerState> {
     const resolvedCwd = path.resolve(cwd);
     const entry = this.getOrCreateEntry(resolvedCwd);
@@ -285,8 +704,13 @@ export class PreviewManager {
     entry.intentionalStop = true;
     entry.child = undefined;
     entry.pid = undefined;
+    entry.mode = undefined;
+    entry.scriptName = undefined;
+    entry.targetPath = undefined;
     entry.status = "stopped";
     entry.url = undefined;
+
+    await this.closeStaticServer(entry);
 
     if (pid) {
       await killProcessTreeSafe(pid, { repoRoot: this.repoRoot });
@@ -299,7 +723,9 @@ export class PreviewManager {
   }
 
   async dispose(): Promise<void> {
-    const running = [...this.servers.values()].filter((s) => Boolean(s.pid));
-    await Promise.all(running.map((s) => this.stop(s.cwd).catch(() => {})));
+    const active = [...this.servers.values()].filter(
+      (s) => Boolean(s.pid) || Boolean(s.staticServer)
+    );
+    await Promise.all(active.map((s) => this.stop(s.cwd).catch(() => {})));
   }
 }

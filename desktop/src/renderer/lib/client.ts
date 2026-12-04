@@ -345,6 +345,7 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     previewState: (params) => rpcCall<PreviewServerState>("previewState", params),
     previewStart: (params) => rpcCall<PreviewServerState>("previewStart", params),
     previewStop: (params) => rpcCall<PreviewServerState>("previewStop", params),
+    previewOpenTarget: (params) => rpcCall<PreviewServerState>("previewOpenTarget", params),
     onPreviewEvent: (listener) => bus.onPreviewEvent(listener),
 
     sessionMetaList: () => rpcCall<Record<string, SessionMetaOverride>>("sessionMetaList"),

@@ -98,7 +98,7 @@ const DESKTOP_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
-  "frame-src http://127.0.0.1:* http://localhost:* http://[::1]:*",
+  "frame-src http://127.0.0.1:* http://localhost:* http://[::1]:* https://127.0.0.1:* https://localhost:* https://[::1]:*",
   "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* ws://127.0.0.1:* ws://localhost:* ws://[::1]:*",
   "object-src 'none'",
   "base-uri 'self'"
@@ -198,6 +198,7 @@ function registerIpcHandlers(
     "previewState",
     "previewStart",
     "previewStop",
+    "previewOpenTarget",
     "sessionMetaList",
     "sessionMetaUpdate",
     "sshHostsList",

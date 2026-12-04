@@ -579,7 +579,10 @@ export interface SideChatMessage {
 export interface PreviewServerState {
   cwd: string;
   status: "stopped" | "starting" | "running" | "error";
+  mode?: "script" | "static" | "url";
   scriptName?: string;
+  targetPath?: string;
+  revision?: number;
   url?: string;
   pid?: number;
   scripts: PreviewScriptOption[];
@@ -1086,6 +1089,7 @@ export interface EquaxisDesktopApi {
   previewState(params: { cwd: string }): Promise<PreviewServerState>;
   previewStart(params: { cwd: string; scriptName?: string }): Promise<PreviewServerState>;
   previewStop(params: { cwd: string }): Promise<PreviewServerState>;
+  previewOpenTarget(params: { cwd: string; target: string }): Promise<PreviewServerState>;
   onPreviewEvent(listener: (state: PreviewServerState) => void): () => void;
 
   sessionMetaList(): Promise<Record<string, SessionMetaOverride>>;
