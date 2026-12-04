@@ -18,7 +18,7 @@
 
 /* ==========================================================================
    Equaxis 个人桌面设计系统三主题闭环令牌
-   01 曜石光学 (Obsidian Optic · 暗色)
+   01 暮墨温玉 (Twilight Ink / obsidian ID · 暗色)
    02 汝窑瓷青 (Ru Celadon · 青白釉浅色)
    03 宣纸墨石 (Atelier Stone · 暖棉纸浅色)
    ========================================================================== */
@@ -28,75 +28,75 @@ html.dark,
 html[data-brand="obsidian"] {
   color-scheme: dark;
 
-  --bg-canvas: #0C0D10;
-  --bg-sidebar: #0F1115;
-  --bg-chrome: #0F1115;
-  --bg-surface: #13151B;
-  --bg-elevated: #1A1D25;
-  --bg-input: #13151B;
-  --bg-hover: rgba(255, 255, 255, 0.048);
-  --bg-active: rgba(226, 232, 240, 0.10);
-  --glass-bg: rgba(19, 21, 27, 0.84);
+  --bg-canvas: #1C202C;
+  --bg-sidebar: #141720;
+  --bg-chrome: #171B25;
+  --bg-surface: #232836;
+  --bg-elevated: #2B3142;
+  --bg-input: #171B24;
+  --bg-hover: rgba(238, 235, 228, 0.06);
+  --bg-active: rgba(125, 207, 182, 0.14);
+  --glass-bg: rgba(28, 32, 44, 0.86);
 
-  --border-subtle: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --border-focus: rgba(226, 232, 240, 0.56);
-  --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.11);
+  --border-subtle: rgba(235, 232, 224, 0.085);
+  --border-strong: rgba(235, 232, 224, 0.16);
+  --border-focus: rgba(125, 207, 182, 0.56);
+  --specular-top: inset 0 1px 0 0 rgba(255, 250, 240, 0.075);
 
-  --text-primary: #F3F5F9;
-  --text-secondary: #959CB0;
-  --text-muted: #7E8599;
+  --text-primary: #ECE9E2;
+  --text-secondary: #B1B8C7;
+  --text-muted: #828A9E;
 
-  --accent-primary: #E2E8F0;
-  --accent-hover: #F8FAFC;
-  --accent-ink: #090A0D;
-  --accent-soft: rgba(226, 232, 240, 0.11);
-  --signal-dot: #E5484D;
-  --mark-arch-primary: #F4F6F9;
-  --mark-arch-secondary: #94A3B8;
-  --mark-dot-muted: #64748B;
-  --mark-accent: #22C55E;
+  --accent-primary: #7DCFB6;
+  --accent-hover: #96DBC6;
+  --accent-ink: #101A17;
+  --accent-soft: rgba(125, 207, 182, 0.14);
+  --signal-dot: #E87D7B;
+  --mark-arch-primary: #ECE9E2;
+  --mark-arch-secondary: #9EA8BB;
+  --mark-dot-muted: #707C92;
+  --mark-accent: #5CD6A8;
 
-  --status-ok: #30A46C;
-  --status-ok-soft: rgba(48, 164, 108, 0.12);
-  --status-warn: #F5A623;
-  --status-warn-soft: rgba(245, 166, 35, 0.12);
-  --status-danger: #F06A6E;
-  --status-danger-soft: rgba(229, 72, 77, 0.12);
+  --status-ok: #5CD6A8;
+  --status-ok-soft: rgba(92, 214, 168, 0.14);
+  --status-warn: #E8B86D;
+  --status-warn-soft: rgba(232, 184, 109, 0.14);
+  --status-danger: #EE8488;
+  --status-danger-soft: rgba(238, 132, 136, 0.14);
 
-  --diff-add-bg: rgba(48, 164, 108, 0.11);
-  --diff-add-gutter: rgba(48, 164, 108, 0.18);
-  --diff-add-text: #6EE7B7;
-  --diff-del-bg: rgba(229, 72, 77, 0.12);
-  --diff-del-gutter: rgba(229, 72, 77, 0.20);
-  --diff-del-text: #FCA5A5;
+  --diff-add-bg: rgba(92, 214, 168, 0.12);
+  --diff-add-gutter: rgba(92, 214, 168, 0.20);
+  --diff-add-text: #86E6C3;
+  --diff-del-bg: rgba(238, 132, 136, 0.13);
+  --diff-del-gutter: rgba(238, 132, 136, 0.22);
+  --diff-del-text: #F9B2B5;
 
-  --scrollbar-thumb: rgba(149, 156, 176, 0.22);
-  --scrollbar-thumb-hover: rgba(149, 156, 176, 0.38);
+  --scrollbar-thumb: rgba(177, 184, 199, 0.24);
+  --scrollbar-thumb-hover: rgba(177, 184, 199, 0.42);
   --shadow-popover:
-    0 20px 54px -12px rgba(0, 0, 0, 0.78),
-    0 0 0 1px rgba(255, 255, 255, 0.12),
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.14);
+    0 18px 46px -10px rgba(8, 11, 18, 0.62),
+    0 0 0 1px rgba(235, 232, 224, 0.12),
+    inset 0 1px 0 0 rgba(255, 250, 240, 0.08);
   --shadow-mini-pane:
-    0 10px 26px -8px rgba(0, 0, 0, 0.62),
-    0 2px 8px -2px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+    0 10px 26px -8px rgba(8, 11, 18, 0.50),
+    0 2px 8px -2px rgba(8, 11, 18, 0.34),
+    inset 0 1px 0 0 rgba(255, 250, 240, 0.06);
   --shadow-mini-pane-active:
-    0 16px 36px -10px rgba(0, 0, 0, 0.72),
-    0 0 0 1px rgba(255, 255, 255, 0.16);
+    0 16px 36px -10px rgba(8, 11, 18, 0.62),
+    0 0 0 1px rgba(125, 207, 182, 0.26);
 
   --noise-opacity: 0;
   --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
 
-  --swatch-obsidian: #E2E8F0;
+  --swatch-obsidian: #7DCFB6;
   --swatch-celadon: #2E6485;
   --swatch-atelier: #C85A32;
 
-  --font-ui: "IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-response: "IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-code: "IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --font-transcript-size: 14px;
-  --font-code-size: 12.5px;
+  --font-ui: "Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-response: "Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-code: "Maple Mono", "Maple Mono NF CN", "LXGW WenKai Screen", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-transcript-size: 14.5px;
+  --font-code-size: 13px;
 }
 
 html.light,
@@ -287,6 +287,8 @@ html.light[data-accent="amber"] {
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: var(--font-ui);
+    font-feature-settings: "kern" 1, "liga" 1;
+    font-variation-settings: "CASL" 0.22, "CRSV" 0.25;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     transition: background-color 220ms ease, color 180ms ease;
@@ -484,6 +486,7 @@ html[data-motion="reduced"] *::after {
   font-family: var(--font-ui);
   font-weight: 600;
   letter-spacing: -0.02em;
+  font-variation-settings: "CASL" 0.42, "CRSV" 0.5;
 }
 
 code,
@@ -491,6 +494,8 @@ pre,
 kbd,
 .font-mono {
   font-family: var(--font-code);
+  font-variation-settings: normal;
+  font-variant-ligatures: contextual;
 }
 
 .tabular-nums {
@@ -548,7 +553,9 @@ kbd,
 .equaxis-markdown {
   font-family: var(--font-response);
   font-size: var(--font-transcript-size);
-  line-height: 1.68;
+  line-height: 1.78;
+  letter-spacing: 0.01em;
+  font-variation-settings: "CASL" 0.36, "CRSV" 0.5;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -562,16 +569,16 @@ kbd,
 }
 
 .equaxis-markdown p {
-  margin: 0.6em 0;
+  margin: 0.78em 0;
 }
 
 .equaxis-markdown h1,
 .equaxis-markdown h2,
 .equaxis-markdown h3,
 .equaxis-markdown h4 {
-  margin: 0.95em 0 0.45em;
+  margin: 1.15em 0 0.5em;
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.012em;
   color: var(--text-primary);
 }
 
@@ -643,7 +650,8 @@ kbd,
   overflow-x: auto;
   font-family: var(--font-code);
   font-size: var(--font-code-size);
-  line-height: 1.55;
+  line-height: 1.65;
+  font-variant-ligatures: contextual;
   tab-size: 2;
 }
 

@@ -114,7 +114,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "sys-storage", tab: "system", titleZh: "本机存储空间分析与日志缓存清理", titleEn: "Storage Management & Cache Cleanup", keywords: "storage disk clear logs cache 存储 磁盘 清理 缓存 日志" },
   { id: "sys-voice", tab: "system", titleZh: "语音听写与 STT 引擎 (Whisper / 浏览器语音)", titleEn: "Voice Dictation & STT (Whisper / Web Speech)", keywords: "voice stt whisper microphone dictation speech audio 语音 听写 麦克风 转写" },
 
-  { id: "theme", tab: "appearance", titleZh: "主题模式 (曜石 / 瓷青 / 宣纸 / 系统)", titleEn: "Theme (Obsidian / Celadon / Atelier / System)", keywords: "dark light system obsidian celadon atelier 主题 外观 暗色 浅色" },
+  { id: "theme", tab: "appearance", titleZh: "主题模式 (暮墨 / 瓷青 / 宣纸 / 系统)", titleEn: "Theme (Twilight / Celadon / Atelier / System)", keywords: "dark light system obsidian twilight celadon atelier 主题 外观 暗色 浅色 暮墨" },
   { id: "accent", tab: "appearance", titleZh: "品牌强调色 (原色 / 钴蓝 / 翡翠 / 琥珀)", titleEn: "Accent Color", keywords: "accent color teal cobalt emerald amber 强调色 配色 外观" },
   { id: "fonts", tab: "appearance", titleZh: "界面字体 / 回复字体 / 字号 / 动效", titleEn: "Interface & Response Fonts / Text Size / Motion", keywords: "font serif sans mono size motion reduced 字体 大小 动画 外观" },
 

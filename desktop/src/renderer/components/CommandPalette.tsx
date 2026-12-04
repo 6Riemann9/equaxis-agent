@@ -173,7 +173,7 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: "theme-obsidian",
-        label: locale === "zh" ? "切换主题：01 曜石光学 (Obsidian Optic)" : "Theme: 01 Obsidian Optic (Dark)",
+        label: locale === "zh" ? "切换主题：01 暮墨温玉 (Twilight Ink)" : "Theme: 01 Twilight Ink (Dark)",
         run: () => setBrandTheme("obsidian")
       },
       {
