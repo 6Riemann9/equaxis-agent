@@ -14,6 +14,7 @@ import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, 
 import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand } from "../../src/harness/permission-cli.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, compactToolInput, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, stripPiBranding } from "../../src/harness/system-prompt.mjs";
+import { createHarnessHooksRunner } from "../../src/harness/hooks-bridge.mjs";
 
 const evaluateDesktopPermission = evaluateDesktopPermissionMode as (opts: Record<string, unknown>) => {
   allowed: boolean; decision: "allow" | "ask" | "deny"; mode: string; risk: string; reason: string;
@@ -22,11 +23,7 @@ const evaluateDesktopPermission = evaluateDesktopPermissionMode as (opts: Record
 const STATUS_KEY = "equaxis";
 
 export default function reliabilityHarness(pi: ExtensionAPI): void {
-  const services = createExtensionRuntimeServices({
-    cwd: process.cwd(),
-    extensionId: "reliability",
-    pi
-  });
+  const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "reliability", pi });
   let config = services.config.reliability as Record<string, any>;
   let state = initialHarnessState(isHarnessMode(config.mode) ? config.mode : "enforce");
   let traceFile = services.paths.telemetryFile;
@@ -35,10 +32,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   const permMode = createPermissionModeController();
   let activeModel = { provider: "unknown", id: "unknown" };
 
-  pi.registerFlag("equaxis-mode", {
-    description: "Equaxis governance mode: enforce, audit, or off",
-    type: "string"
-  });
+  pi.registerFlag("equaxis-mode", { description: "Equaxis governance mode: enforce, audit, or off", type: "string" });
 
   const trace = (ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}) => {
     services.trace.record(ctx, event, { mode: state.mode, phase: state.phase, ...data });
@@ -62,6 +56,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     updateStatus(ctx);
     return { block: true as const, reason: `Reliability Harness: ${reason}` };
   };
+  const hooks = createHarnessHooksRunner({ getDefaultCwd: () => services.paths.workspace, trace, blockToolCall, blockedRisk: RISK.BLOCKED });
 
   pi.on("session_start", async (event, ctx) => {
     config = services.configure(ctx.cwd).reliability;
@@ -76,6 +71,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const activePerm = permMode.sync();
     trace(ctx, "session_start", { kind: "lifecycle", reason: event.reason, traceFile, profile: services.config.runtime.profile, ...(activePerm ? { permissionMode: activePerm } : {}) });
     updateStatus(ctx);
+    await hooks.onSessionStart(event, ctx, { harnessMode: state.mode, profile: services.config.runtime.profile, permissionMode: activePerm });
   });
 
   pi.on("session_tree", async (_event, ctx) => {
@@ -89,6 +85,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const promptText = beforeAgentStartText(event);
     trace(ctx, "agent_requested", { promptLength: promptText.length, messageType: event.messageType, ...(activePerm ? { permissionMode: activePerm } : {}) });
     updateMissionFromPrompt(state, promptText);
+    await hooks.onBeforeAgentStart(event, ctx, { promptText, permissionMode: activePerm });
+    // 绝对保持 systemPrompt 由下方纯函数确定性构建，严禁拼接任何动态 Hook 输出以维持 KV Prefix 字节级稳定
     const rawSystemPrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
     if (!activePerm && state.mode === "off") {
       const branded = stripPiBranding(rawSystemPrompt);
@@ -120,7 +118,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const sandboxed = desktopMode ? detectCurrentSandbox() : false;
     const effectiveConfig = (desktopMode ? projectReliabilityConfigForMode(config, desktopMode, sandboxed) : config) as Record<string, any>;
     const effectiveMode = desktopMode && isHarnessMode(effectiveConfig.mode) ? effectiveConfig.mode : state.mode;
-    if (!desktopMode && effectiveMode === "off") return;
+    if (!desktopMode && effectiveMode === "off") return hooks.onPreToolUse(ctx, event, compactToolInput(event, false));
 
     const failValidation = (check: { reason?: string }) => {
       trace(ctx, "tool_validation_failed", formatValidationFailureTrace(check, event.toolName, compactToolInput(event, true)));
@@ -230,6 +228,9 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       if (!approval.approved) return approval.block ?? { block: true, reason: "Reliability Harness: approval denied" };
     }
 
+    const hookBlock = await hooks.onPreToolUse(ctx, event, redactedInput, classification);
+    if (hookBlock) return hookBlock;
+
     if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: effectiveConfig.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: classification.reason, config: effectiveConfig })) {
       trace(ctx, "l1_audit_write_failed", { toolName: event.toolName });
     }
@@ -239,29 +240,16 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     state.phase = "executing";
     const capability = capabilityForTool(event.toolName);
     const parentSpanId = services.telemetry.getActiveSpan("active-turn")?.spanId;
-    const toolSpan = services.telemetry.startSpan({
-      name: `execute_tool ${event.toolName}`,
-      kind: "INTERNAL",
-      key: event.toolCallId,
-      ...(parentSpanId ? { parentSpanId } : {}),
-      sessionId: ctx?.sessionManager?.getSessionId?.(),
-      attributes: { toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, capability, provider: activeModel.provider, model: activeModel.id }
-    });
+    const toolSpan = services.telemetry.startSpan({ name: `execute_tool ${event.toolName}`, kind: "INTERNAL", key: event.toolCallId, ...(parentSpanId ? { parentSpanId } : {}), sessionId: ctx?.sessionManager?.getSessionId?.(), attributes: { toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, capability, provider: activeModel.provider, model: activeModel.id } });
     pending.set(event.toolCallId, { startedAt: performance.now(), risk: classification.risk, reason: classification.reason, capability, toolName: event.toolName });
     trace(ctx, effectiveMode === "audit" && (policyBlocked || limitReason) ? "tool_audit_violation" : "tool_allowed", {
-      kind: "policy",
-      status: effectiveMode === "audit" && (policyBlocked || limitReason) ? "blocked" : "ok",
-      traceId: toolSpan.traceId,
-      spanId: toolSpan.spanId,
-      ...(parentSpanId ? { parentSpanId } : {}),
-      ...decision,
-      limitReason
+      kind: "policy", status: effectiveMode === "audit" && (policyBlocked || limitReason) ? "blocked" : "ok", traceId: toolSpan.traceId, spanId: toolSpan.spanId, ...(parentSpanId ? { parentSpanId } : {}), ...decision, limitReason
     });
     updateStatus(ctx);
   });
 
   pi.on("tool_result", async (event: ToolResultEvent, ctx) => {
-    if (!permMode.sync() && state.mode === "off") return;
+    if (!permMode.sync() && state.mode === "off") return hooks.onPostToolUse(ctx, event, event.content, Boolean(event.isError));
     const call = pending.get(event.toolCallId);
     pending.delete(event.toolCallId);
     if (event.isError) state.failedCalls += 1;
@@ -272,18 +260,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     state.phase = "planning";
     const durationMs = call ? Math.round(performance.now() - call.startedAt) : null;
     const closedSpan = services.telemetry.endSpan(event.toolCallId, { status: event.isError ? "error" : "ok", ...(durationMs !== null ? { durationMs } : {}) });
-    trace(ctx, "tool_result", {
-      kind: "tool",
-      status: event.isError ? "error" : "ok",
-      ...(closedSpan ? { traceId: closedSpan.traceId, spanId: closedSpan.spanId } : {}),
-      toolCallId: event.toolCallId,
-      toolName: event.toolName,
-      isError: Boolean(event.isError),
-      durationMs,
-      risk: call?.risk ?? null,
-      capability: call?.capability ?? capabilityForTool(event.toolName),
-      model: activeModel
-    });
+    trace(ctx, "tool_result", { kind: "tool", status: event.isError ? "error" : "ok", ...(closedSpan ? { traceId: closedSpan.traceId, spanId: closedSpan.spanId } : {}), toolCallId: event.toolCallId, toolName: event.toolName, isError: Boolean(event.isError), durationMs, risk: call?.risk ?? null, capability: call?.capability ?? capabilityForTool(event.toolName), model: activeModel });
     const contractRes = evaluateToolResultContractFromEvent(event);
     if (contractRes && !contractRes.complete) {
       trace(ctx, "tool_result_contract_failed", { toolCallId: event.toolCallId, toolName: event.toolName, missing: contractRes.missing, warnings: contractRes.warnings, confidence: contractRes.confidence });
@@ -293,6 +270,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       if (piGuard.action === "block") state.blockedCalls += 1;
       trace(ctx, "prompt_injection_detected", { toolCallId: event.toolCallId, action: piGuard.action, ...piGuard.audit });
     }
+    await hooks.onPostToolUse(ctx, event, piGuard.result?.content ?? event.content, Boolean(piGuard.result?.isError ?? event.isError), durationMs);
     updateStatus(ctx);
     if (piGuard.result) return piGuard.result;
   });
@@ -308,19 +286,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     state.mission.lastOutcome = state.failedCalls > state.failedCallsAtTurnStart ? "failed" : "ok";
     applyCostBrakeAtTurnEnd({ state, config, ctx, trace });
     const usage = sessionUsageSummary(ctx);
-    const closedTurn = services.telemetry.endSpan("active-turn", {
-      status: state.mission.lastOutcome === "failed" ? "error" : "ok",
-      attributes: { costUsd: Number(usage.costUsd.toFixed(4)), usage }
-    });
-    trace(ctx, "turn_end", {
-      kind: "llm",
-      ...(closedTurn ? { traceId: closedTurn.traceId, spanId: closedTurn.spanId } : {}),
-      turnIndex: event.turnIndex,
-      evaluation: buildEvalSnapshot(state),
-      mission: state.mission,
-      costUsd: Number(usage.costUsd.toFixed(4)),
-      sessionUsage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheCreationTokens: usage.cacheCreationTokens, totalTokens: usage.totalTokens }
-    });
+    const closedTurn = services.telemetry.endSpan("active-turn", { status: state.mission.lastOutcome === "failed" ? "error" : "ok", attributes: { costUsd: Number(usage.costUsd.toFixed(4)), usage } });
+    trace(ctx, "turn_end", { kind: "llm", ...(closedTurn ? { traceId: closedTurn.traceId, spanId: closedTurn.spanId } : {}), turnIndex: event.turnIndex, evaluation: buildEvalSnapshot(state), mission: state.mission, costUsd: Number(usage.costUsd.toFixed(4)), sessionUsage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheCreationTokens: usage.cacheCreationTokens, totalTokens: usage.totalTokens } });
     saveState();
     updateStatus(ctx);
   });
@@ -331,7 +298,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     await handlePlanModeAgentEnd({ ctx, activeMode: activePerm, sandboxed: detectCurrentSandbox(), baseConfig: config, setActiveMode: permMode.set, trace, updateStatus });
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event, ctx) => {
+    await hooks.onSessionShutdown(event, ctx);
     const swept = await sweepRegisteredChildren();
     for (const r of swept.results ?? []) {
       services.trace.record(undefined as unknown as ExtensionContext, "process_cleanup_swept", { kind: "sandbox", pid: r.pid, label: r.label, killed: r.killed, reason: r.reason ?? null });
