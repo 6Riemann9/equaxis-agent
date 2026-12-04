@@ -115,6 +115,7 @@ async function launchIsolatedDesktop(): Promise<IsolatedDesktopHarness> {
       const win = BrowserWindow.getAllWindows()[0];
       if (win && !win.isDestroyed()) {
         if (!win.isVisible()) win.show();
+        win.setSize(1280, 860);
         win.focus();
       }
     })

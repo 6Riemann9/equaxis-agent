@@ -540,7 +540,7 @@ export const SessionSidebar: React.FC = () => {
     setTeleportCommand(buildTeleportCommandPreview(session, "cli"));
     setTeleportMenu({
       session,
-      ...clampPopoverPosition(rect, 304, 380, true)
+      ...clampPopoverPosition(rect, 304, 480, true)
     });
     void refreshTeleportStatus(session);
   };
@@ -1706,9 +1706,10 @@ export const SessionSidebar: React.FC = () => {
             style={{
               top: teleportMenu.top,
               left: teleportMenu.left,
+              maxHeight: `calc(100vh - ${Math.max(8, teleportMenu.top + 8)}px)`,
               boxShadow: "var(--shadow-popover)"
             }}
-            className="eq-modal-enter fixed z-50 w-[304px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[12px] text-[var(--text-primary)]"
+            className="eq-modal-enter fixed z-50 w-[304px] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[12px] text-[var(--text-primary)]"
           >
             <div className="mb-2 flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
