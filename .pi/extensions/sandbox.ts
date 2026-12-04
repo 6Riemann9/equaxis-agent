@@ -1,6 +1,11 @@
 import path from "node:path";
 import type { BashOperations, ExtensionAPI, ExtensionContext, PowerShellOperations } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
+import {
+  EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+  createSandboxEscalationEvent,
+  encodeStructuredApprovalStatus
+} from "#protocol/approval-events";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import {
   createSandboxSession,
@@ -170,6 +175,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     currentTier: string;
     requestedTier: string;
     escalatable?: boolean;
+    toolCallId?: string;
   }) {
     if (escalation.escalatable === false) {
       return { approved: false, rememberForSession: false };
@@ -191,7 +197,29 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     ]
       .filter(Boolean)
       .join("\n");
-    const approved = await latestCtx.ui.confirm(title, body);
+    const structuredEvent = createSandboxEscalationEvent({
+      approvalId: escalation.id,
+      toolCallId: escalation.toolCallId,
+      toolName: "sandbox_escalation",
+      risk: "high",
+      reason: escalation.reason,
+      summary: body,
+      escalationKind: escalation.kind,
+      blockedTarget: escalation.blockedTarget,
+      currentTier: escalation.currentTier,
+      requestedTier: escalation.requestedTier,
+      rememberForSession: canRememberHost
+    });
+    let approved = false;
+    try {
+      latestCtx.ui.setStatus?.(
+        EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+        encodeStructuredApprovalStatus(structuredEvent)
+      );
+      approved = await latestCtx.ui.confirm(title, body);
+    } finally {
+      latestCtx.ui.setStatus?.(EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, undefined);
+    }
     return {
       approved: Boolean(approved),
       rememberForSession: Boolean(approved && canRememberHost)
