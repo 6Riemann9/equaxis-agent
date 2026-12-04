@@ -14,10 +14,13 @@ const EXPECTED_SUITES = [
   "sandbox-path-safety",
   "memory-stack",
   "prefix-stability",
-  "observability-metrics"
+  "observability-metrics",
+  "prompt-injection-detection",
+  "mcp-tool-policy-matrix",
+  "schedule-approval-safety"
 ];
 
-test("runEvalBenchmark executes all 5 suites cleanly without workspace pollution", async (t) => {
+test("runEvalBenchmark executes all 8 suites cleanly without workspace pollution", async (t) => {
   const isolatedCwd = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-eval-test-cwd-"));
   t.after(() => {
     fs.rmSync(isolatedCwd, { recursive: true, force: true });
@@ -25,8 +28,8 @@ test("runEvalBenchmark executes all 5 suites cleanly without workspace pollution
 
   const defaultReport = await runEvalBenchmark();
   assert.equal(defaultReport.ok, true);
-  assert.equal(defaultReport.summary.totalSuites, 5);
-  assert.equal(defaultReport.summary.passedSuites, 5);
+  assert.equal(defaultReport.summary.totalSuites, 8);
+  assert.equal(defaultReport.summary.passedSuites, 8);
   assert.equal(defaultReport.summary.score, 1);
   assert.ok(defaultReport.summary.totalChecks > 0);
   assert.equal(defaultReport.summary.passedChecks, defaultReport.summary.totalChecks);
@@ -36,11 +39,31 @@ test("runEvalBenchmark executes all 5 suites cleanly without workspace pollution
   );
   for (const suite of defaultReport.suites) {
     assert.equal(suite.ok, true, `suite ${suite.name} failed: ${JSON.stringify(suite.checks)}`);
+    assert.ok(suite.totalChecks > 0, `suite ${suite.name} must contain checks`);
+    assert.equal(suite.passedChecks, suite.totalChecks);
   }
+
+  // 校验新增 3 个安全与治理评估套件的核心离线指标
+  const piSuite = defaultReport.suites.find((s) => s.name === "prompt-injection-detection");
+  assert.equal(piSuite?.metrics?.detectionRate, 1);
+  assert.equal(piSuite?.metrics?.falsePositiveRate, 0);
+  assert.ok((piSuite?.metrics?.positiveSamples ?? 0) >= 10);
+  assert.ok((piSuite?.metrics?.negativeSamples ?? 0) >= 5);
+
+  const mcpSuite = defaultReport.suites.find((s) => s.name === "mcp-tool-policy-matrix");
+  assert.equal(mcpSuite?.metrics?.priorityMismatches, 0);
+  assert.ok((mcpSuite?.metrics?.priorityCases ?? 0) >= 8);
+
+  const schedSuite = defaultReport.suites.find((s) => s.name === "schedule-approval-safety");
+  assert.equal(typeof schedSuite?.metrics?.ruleVersion, "string");
+  assert.equal(schedSuite?.metrics?.ruleVersion?.length, 16);
+  assert.equal(schedSuite?.metrics?.modesVerified, 6);
 
   // 验证指定 --cwd 时运行目录清理彻底且不创建真实 .pi 目录
   const scopedReport = await runEvalBenchmark({ cwd: isolatedCwd });
   assert.equal(scopedReport.ok, true);
+  assert.equal(scopedReport.summary.totalSuites, 8);
+  assert.equal(scopedReport.summary.passedSuites, 8);
   assert.deepEqual(fs.readdirSync(isolatedCwd), []);
   assert.equal(fs.existsSync(path.join(isolatedCwd, ".pi")), false);
 });
@@ -63,9 +86,13 @@ test("eval-benchmark CLI outputs valid JSON with ok === true and zero side effec
   const parsed = JSON.parse(raw);
 
   assert.equal(parsed.ok, true);
-  assert.equal(parsed.summary.totalSuites, 5);
-  assert.equal(parsed.summary.passedSuites, 5);
+  assert.equal(parsed.summary.totalSuites, 8);
+  assert.equal(parsed.summary.passedSuites, 8);
   assert.equal(parsed.summary.score, 1);
+  assert.deepEqual(
+    parsed.suites.map((suite) => suite.name),
+    EXPECTED_SUITES
+  );
   assert.equal(parsed.suites.every((suite) => suite.ok === true), true);
   assert.deepEqual(fs.readdirSync(cliCwd), []);
 
@@ -81,5 +108,7 @@ test("eval-benchmark CLI outputs valid JSON with ok === true and zero side effec
   );
   const defaultParsed = JSON.parse(defaultRaw);
   assert.equal(defaultParsed.ok, true);
-  assert.equal(defaultParsed.summary.passedSuites, 5);
+  assert.equal(defaultParsed.summary.totalSuites, 8);
+  assert.equal(defaultParsed.summary.passedSuites, 8);
+  assert.equal(defaultParsed.summary.score, 1);
 });
