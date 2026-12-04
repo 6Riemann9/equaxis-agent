@@ -672,6 +672,59 @@ kbd,
   font-variant-numeric: tabular-nums;
 }
 
+/* Files 编辑器与 Shiki 覆盖层严格对齐样式 */
+.equaxis-editor-code {
+  font-family: var(--font-code);
+  font-size: var(--font-code-size);
+  line-height: 1.6;
+  font-variant-ligatures: none;
+  letter-spacing: 0;
+  word-spacing: 0;
+}
+
+.equaxis-editor-highlight {
+  scrollbar-color: transparent transparent;
+}
+
+.equaxis-editor-highlight::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.equaxis-editor-highlight pre.shiki {
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  background: transparent !important;
+  font: inherit;
+  line-height: inherit;
+  tab-size: inherit;
+  white-space: inherit;
+  overflow-wrap: inherit;
+  word-break: inherit;
+  overflow: visible !important;
+  width: max-content;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+
+.equaxis-editor-wrap pre.shiki {
+  width: 100%;
+  min-width: 0;
+}
+
+.equaxis-editor-textarea-hl {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--text-primary);
+}
+
+html.dark .equaxis-editor-textarea-hl::selection {
+  background: rgba(56, 139, 253, 0.28);
+}
+
+html.light .equaxis-editor-textarea-hl::selection {
+  background: rgba(46, 100, 133, 0.22);
+}
+
 .xterm {
   padding: 6px 10px;
 }

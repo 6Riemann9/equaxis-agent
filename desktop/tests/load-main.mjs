@@ -102,3 +102,35 @@ export async function loadSharedModule(name) {
   const outFile = path.join(sharedOutDir, `${name}.mjs`);
   return await import(pathToFileURL(outFile).href);
 }
+
+const rendererLibPromises = new Map();
+
+export async function loadRendererLibModule(name) {
+  ensureCacheCleanup();
+  const libOutDir = path.join(cacheDir, "renderer-lib");
+  if (!rendererLibPromises.has(name)) {
+    rendererLibPromises.set(
+      name,
+      (async () => {
+        fs.mkdirSync(libOutDir, { recursive: true });
+        const entry = path.join(desktopRoot, "src", "renderer", "lib", `${name}.ts`);
+        await build({
+          entryPoints: [entry],
+          outdir: libOutDir,
+          outExtension: { ".js": ".mjs" },
+          bundle: true,
+          splitting: false,
+          platform: "neutral",
+          format: "esm",
+          target: "es2022",
+          tsconfig: path.join(desktopRoot, "tsconfig.json"),
+          external: ["shiki", "shiki/*"],
+          logLevel: "silent"
+        });
+      })()
+    );
+  }
+  await rendererLibPromises.get(name);
+  const outFile = path.join(libOutDir, `${name}.mjs`);
+  return await import(pathToFileURL(outFile).href);
+}

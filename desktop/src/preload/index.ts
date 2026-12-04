@@ -70,6 +70,7 @@ const api: EquaxisDesktopApi = {
   previewState: (params) => ipcRenderer.invoke("equaxis:previewState", params),
   previewStart: (params) => ipcRenderer.invoke("equaxis:previewStart", params),
   previewStop: (params) => ipcRenderer.invoke("equaxis:previewStop", params),
+  previewOpenTarget: (params) => ipcRenderer.invoke("equaxis:previewOpenTarget", params),
   onPreviewEvent: (listener) =>
     subscribeEvent<PreviewServerState>("equaxis:event:preview.event", listener),
 

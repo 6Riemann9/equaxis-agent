@@ -519,4 +519,44 @@ rl.on("line", (line) => {
     recorded.find((r) => r.id === "req-esc-1"),
     { type: "extension_ui_response", id: "req-esc-1", confirmed: true }
   );
+
+  // 5. previewOpenTarget RPC：托管工作区内静态 HTML 并拒绝工作区外文件
+  const demoHtmlPath = path.join(workspaceDir, "demo.html");
+  fs.writeFileSync(demoHtmlPath, "<!doctype html><html><body>Demo Preview</body></html>", "utf8");
+  const outsideTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-preview-outside-"));
+  t.after(() => fs.rmSync(outsideTempDir, { recursive: true, force: true }));
+  const outsideHtmlPath = path.join(outsideTempDir, "outside.html");
+  fs.writeFileSync(outsideHtmlPath, "<h1>No Access</h1>", "utf8");
+
+  const previewOkRes = await fetch(`${handle.url}/api/rpc`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      method: "previewOpenTarget",
+      params: { cwd: workspaceDir, target: "demo.html" }
+    })
+  });
+  assert.equal(previewOkRes.status, 200);
+  const previewOkJson = await previewOkRes.json();
+  assert.equal(previewOkJson.ok, true);
+  assert.equal(previewOkJson.result.mode, "static");
+  assert.equal(previewOkJson.result.targetPath, "demo.html");
+  assert.match(previewOkJson.result.url, /^http:\/\/127\.0\.0\.1:\d+\/demo\.html$/);
+
+  const previewHtmlFetch = await fetch(previewOkJson.result.url);
+  assert.equal(previewHtmlFetch.status, 200);
+  assert.match(await previewHtmlFetch.text(), /Demo Preview/);
+
+  const previewOutsideRes = await fetch(`${handle.url}/api/rpc`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      method: "previewOpenTarget",
+      params: { cwd: workspaceDir, target: outsideHtmlPath }
+    })
+  });
+  assert.equal(previewOutsideRes.status, 500);
+  const previewOutsideJson = await previewOutsideRes.json();
+  assert.equal(previewOutsideJson.ok, false);
+  assert.match(previewOutsideJson.error, /outside authorized/i);
 });

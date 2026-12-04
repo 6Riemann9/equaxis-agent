@@ -189,6 +189,7 @@ export type DesktopRpcMethod =
   | "previewState"
   | "previewStart"
   | "previewStop"
+  | "previewOpenTarget"
   | "sessionMetaList"
   | "sessionMetaUpdate"
   | "sshHostsList"
@@ -519,6 +520,17 @@ export class DesktopRuntime {
 
   getAuthorizedWorkspaceRoots(): string[] {
     return [...this.authorizedWorkspaces];
+  }
+
+  private isAuthorizedPath(candidatePath: string): boolean {
+    const resolved = path.resolve(candidatePath);
+    const canonical = this.resolveCanonicalOrAbs(resolved);
+    for (const root of this.authorizedWorkspaces) {
+      if (this.isInsideAuthorizedRoot(root, resolved) || this.isInsideAuthorizedRoot(root, canonical)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   assertAuthorizedWorkspace(cwd: string | undefined, label: string = "cwd"): string {
@@ -879,6 +891,16 @@ export class DesktopRuntime {
   async previewStop(params: { cwd: string }): Promise<PreviewServerState> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
     return await this.previewManager.stop(cwd);
+  }
+
+  async previewOpenTarget(params: {
+    cwd: string;
+    target: string;
+  }): Promise<PreviewServerState> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await this.previewManager.openTarget(cwd, String(params?.target ?? ""), {
+      isPathAllowed: (candidate) => this.isAuthorizedPath(candidate)
+    });
   }
 
   onPreviewEvent(listener: (state: PreviewServerState) => void): () => void {
@@ -1627,6 +1649,8 @@ export class DesktopRuntime {
         return await this.previewStart(p as { cwd: string; scriptName?: string });
       case "previewStop":
         return await this.previewStop(p as { cwd: string });
+      case "previewOpenTarget":
+        return await this.previewOpenTarget(p as { cwd: string; target: string });
       case "sessionMetaList":
         return await this.sessionMetaList();
       case "sessionMetaUpdate":

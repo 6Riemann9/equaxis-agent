@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { loadMainModule, repoRoot } from "./load-main.mjs";
 
 const { PreviewManager } = await loadMainModule("preview-manager");
@@ -36,7 +38,7 @@ setInterval(() => {}, 1000);
   const manager = new PreviewManager({ repoRoot });
   t.after(async () => {
     await manager.dispose();
-    fs.rmSync(tempWorkspace, { recursive: true, force: true });
+    fs.rmSync(tempWorkspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   const initialState = manager.getState(tempWorkspace);
@@ -157,4 +159,211 @@ setInterval(() => {}, 1000);
   assert.equal(payload.awsSecret, null);
   assert.equal(payload.safeFlag, "kept");
   assert.equal(payload.forceColor, "0");
+});
+
+function rawLoopbackRequest({ port, reqPath = "/", headers = {} }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        method: "GET",
+        path: reqPath,
+        headers
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8")
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("PreviewManager openTarget serves static HTML and relative assets, handles file:// & quotes, and enforces loopback/path guardrails", async (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-preview-static-"));
+  const workspace = path.join(baseDir, "ws");
+  const subDir = path.join(workspace, "sub dir");
+  const outsideDir = path.join(baseDir, "outside");
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const snakeHtml = path.join(workspace, "snake.html");
+  const styleCss = path.join(workspace, "style.css");
+  const appJs = path.join(workspace, "app.js");
+  const subIndexHtml = path.join(subDir, "index.html");
+  const outsideHtml = path.join(outsideDir, "secret.html");
+
+  fs.writeFileSync(snakeHtml, "<!doctype html><html><body>Snake Game</body></html>", "utf8");
+  fs.writeFileSync(styleCss, "body { color: #fff; }", "utf8");
+  fs.writeFileSync(appJs, "console.log('snake');", "utf8");
+  fs.writeFileSync(subIndexHtml, "<h1>Nested Index</h1>", "utf8");
+  fs.writeFileSync(outsideHtml, "<h1>Outside Secret</h1>", "utf8");
+
+  let symlinkCreated = false;
+  const escapedLink = path.join(workspace, "escape.html");
+  try {
+    fs.symlinkSync(outsideHtml, escapedLink);
+    symlinkCreated = true;
+  } catch {
+    // Windows without Developer Mode may disallow file symlinks
+  }
+
+  const manager = new PreviewManager({ repoRoot });
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  // 1. 相对路径打开静态 HTML，检查 mode/targetPath/revision 与同工作区关联 CSS/JS 资源 MIME 及 Cache-Control
+  const s1 = await manager.openTarget(workspace, "snake.html");
+  assert.equal(s1.status, "running");
+  assert.equal(s1.mode, "static");
+  assert.equal(s1.targetPath, "snake.html");
+  assert.equal(s1.revision, 1);
+  assert.match(s1.url ?? "", /^http:\/\/127\.0\.0\.1:\d+\/snake\.html$/);
+
+  const htmlRes = await fetch(s1.url);
+  assert.equal(htmlRes.status, 200);
+  assert.match(htmlRes.headers.get("content-type") ?? "", /text\/html/);
+  assert.equal(htmlRes.headers.get("cache-control"), "no-store");
+  assert.match(await htmlRes.text(), /Snake Game/);
+
+  const origin = new URL(s1.url).origin;
+  const port = Number(new URL(s1.url).port);
+
+  const cssRes = await fetch(`${origin}/style.css`);
+  assert.equal(cssRes.status, 200);
+  assert.match(cssRes.headers.get("content-type") ?? "", /text\/css/);
+
+  const jsRes = await fetch(`${origin}/app.js`);
+  assert.equal(jsRes.status, 200);
+  assert.match(jsRes.headers.get("content-type") ?? "", /application\/javascript/);
+
+  // 2. 路径遍历、符号链接逃逸与非回环 Host 头必须返回 403
+  const traversalRes = await rawLoopbackRequest({
+    port,
+    reqPath: "/%2e%2e/outside/secret.html",
+    headers: { Host: `127.0.0.1:${port}` }
+  });
+  assert.equal(traversalRes.status, 403);
+
+  const badHostRes = await rawLoopbackRequest({
+    port,
+    reqPath: "/snake.html",
+    headers: { Host: `attacker.example:${port}` }
+  });
+  assert.equal(badHostRes.status, 403);
+
+  if (symlinkCreated) {
+    const symlinkRes = await rawLoopbackRequest({
+      port,
+      reqPath: "/escape.html",
+      headers: { Host: `127.0.0.1:${port}` }
+    });
+    assert.equal(symlinkRes.status, 403);
+    await assert.rejects(() => manager.openTarget(workspace, "escape.html"), /outside authorized/i);
+  }
+
+  // 3. 支持带引号的 file:// URI 与含空格目录自动加载 index.html，且 revision 递增
+  const quotedFileUri = `"${pathToFileURL(snakeHtml).href}"`;
+  const s2 = await manager.openTarget(workspace, quotedFileUri);
+  assert.equal(s2.mode, "static");
+  assert.equal(s2.targetPath, "snake.html");
+  assert.equal(s2.revision, 2);
+
+  const s3 = await manager.openTarget(workspace, `"${subDir}"`);
+  assert.equal(s3.mode, "static");
+  assert.equal(s3.targetPath, "sub dir/index.html");
+  assert.equal(s3.revision, 3);
+  const subRes = await fetch(s3.url);
+  assert.equal(subRes.status, 200);
+  assert.match(await subRes.text(), /Nested Index/);
+
+  // 4. 拒绝工作区外路径、不存在文件与非回环远程 URL，且不破坏当前正常运行的静态预览
+  await assert.rejects(() => manager.openTarget(workspace, outsideHtml), /outside authorized/i);
+  await assert.rejects(() => manager.openTarget(workspace, "../outside/secret.html"), /outside authorized/i);
+  await assert.rejects(() => manager.openTarget(workspace, "missing.html"), /does not exist/i);
+  await assert.rejects(() => manager.openTarget(workspace, "missing-dir/missing.html"), /does not exist/i);
+  await assert.rejects(
+    () => manager.openTarget(workspace, path.join(workspace, "abs-missing.html")),
+    /does not exist/i
+  );
+  await assert.rejects(() => manager.openTarget(workspace, "https://example.com/"), /localhost\/loopback/i);
+  await assert.rejects(() => manager.openTarget(workspace, "javascript:alert(1)"), /Unsupported preview/i);
+
+  const intactState = manager.getState(workspace);
+  assert.equal(intactState.status, "running");
+  assert.equal(intactState.url, s3.url);
+
+  // 5. 支持 localhost:port 简写与同源 dev server 保活
+  const s4 = await manager.openTarget(workspace, "localhost:45678/game");
+  assert.equal(s4.mode, "url");
+  assert.equal(s4.url, "http://localhost:45678/game");
+  assert.equal(s4.revision, 4);
+
+  // 6. stop() 关闭静态服务后原端口不再响应
+  const stopped = await manager.stop(workspace);
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.url, undefined);
+  await assert.rejects(() => fetch(s3.url));
+});
+
+test("PreviewManager openTarget preserves running dev server child when navigating within same origin", async (t) => {
+  const tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-preview-keepalive-"));
+  const serverScript = path.join(tempWorkspace, "dev-server.mjs");
+
+  fs.writeFileSync(
+    serverScript,
+    `
+console.log("Local: http://127.0.0.1:44123/");
+setInterval(() => {}, 1000);
+    `.trim(),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempWorkspace, "package.json"),
+    JSON.stringify({ name: "keepalive-fixture", scripts: { dev: "node dev-server.mjs" } }),
+    "utf8"
+  );
+
+  const manager = new PreviewManager({ repoRoot });
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(tempWorkspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await manager.start(tempWorkspace, "dev");
+  const running = await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 8000;
+    const poll = () => {
+      const cur = manager.getState(tempWorkspace);
+      if (cur.status === "running" && cur.url) {
+        resolve(cur);
+        return;
+      }
+      if (Date.now() > deadline) {
+        reject(new Error(`Timed out waiting for dev server. State: ${JSON.stringify(cur)}`));
+        return;
+      }
+      setTimeout(poll, 40);
+    };
+    poll();
+  });
+
+  assert.ok(running.pid);
+  const navigated = await manager.openTarget(tempWorkspace, "http://127.0.0.1:44123/play");
+  assert.equal(navigated.status, "running");
+  assert.equal(navigated.mode, "script");
+  assert.equal(navigated.scriptName, "dev");
+  assert.equal(navigated.pid, running.pid);
+  assert.equal(navigated.url, "http://127.0.0.1:44123/play");
 });

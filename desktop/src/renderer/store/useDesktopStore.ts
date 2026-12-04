@@ -45,6 +45,7 @@ import {
 } from "@shared/protocol";
 import { DEFAULT_WORKBENCH_SHORTCUTS } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
+import { shouldAutoPreviewWrittenHtml } from "../lib/chat-file-links";
 import type { ComposerAttachment } from "../lib/composer-attachments";
 import { translate, type Locale } from "../lib/i18n";
 import { playNotificationSound } from "../lib/sound";
@@ -718,6 +719,10 @@ export interface DesktopState {
   ) => Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] } | null>;
   startPreview: (scriptName?: string) => Promise<void>;
   stopPreview: () => Promise<void>;
+  openPreviewTarget: (
+    target: string,
+    opts?: { focusPane?: boolean }
+  ) => Promise<PreviewServerState | null>;
   setPreviewState: (state: PreviewServerState) => void;
 
   // Terminal actions
@@ -1594,6 +1599,12 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     if (!cwd || !relPath) return;
     const api = getDesktopClient();
 
+    if (get().sidebarView !== "sessions") {
+      get().setSidebarView("sessions");
+    }
+    if (get().topMode !== "code") {
+      get().setTopMode("code");
+    }
     get().openPane("files");
     set({
       previewFileLoading: true,
@@ -2550,6 +2561,31 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     }
 
     if (event.type === "tool_end" || event.type === "agent_end") {
+      if (event.type === "tool_end" && event.status === "done") {
+        const stateAfter = get();
+        const sessionMsgs = stateAfter.messagesBySession[sessionId] ?? [];
+        const ownerMsg = sessionMsgs.find((m) => m.id === event.messageId);
+        const finishedTool = ownerMsg?.tools?.find((t) => t.id === event.toolId);
+        if (finishedTool) {
+          if (/^(?:write|write_file|create_file|edit)$/i.test(finishedTool.name) && stateAfter.cwd) {
+            void get().refreshFileTree(stateAfter.cwd);
+          }
+          const autoPreviewRelPath = shouldAutoPreviewWrittenHtml({
+            toolName: finishedTool.name,
+            argsSummary: finishedTool.argsSummary,
+            status: event.status,
+            cwd: stateAfter.cwd,
+            isActiveSession: sessionId === stateAfter.activeSessionId,
+            topMode: stateAfter.topMode,
+            sidebarView: stateAfter.sidebarView,
+            previewState: stateAfter.previewState
+          });
+          if (autoPreviewRelPath) {
+            void get().openPreviewTarget(autoPreviewRelPath).catch(() => undefined);
+          }
+        }
+      }
+
       if (refreshGitDebounce !== null) {
         window.clearTimeout(refreshGitDebounce);
       }
@@ -2736,6 +2772,24 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     if (!cwd) return;
     const previewState = await getDesktopClient().previewStop({ cwd });
     set({ previewState });
+  },
+
+  openPreviewTarget: async (target, opts) => {
+    const cwd = get().cwd;
+    const trimmed = target.trim();
+    if (!cwd || !trimmed) return null;
+    if (opts?.focusPane !== false) {
+      if (get().sidebarView !== "sessions") {
+        get().setSidebarView("sessions");
+      }
+      if (get().topMode !== "code") {
+        get().setTopMode("code");
+      }
+      get().openPane("preview");
+    }
+    const next = await getDesktopClient().previewOpenTarget({ cwd, target: trimmed });
+    set({ previewState: next });
+    return next;
   },
 
   setPreviewState: (previewState) => set({ previewState }),

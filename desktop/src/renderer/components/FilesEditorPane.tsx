@@ -9,6 +9,7 @@ import {
   FileCode2,
   Folder,
   FolderOpen,
+  Globe,
   ListTree,
   MoreHorizontal,
   RefreshCw,
@@ -16,9 +17,17 @@ import {
   Search
 } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
+import { isHtmlFilePath } from "../lib/chat-file-links";
 import { translate } from "../lib/i18n";
-import { inferLanguageFromPath } from "../lib/shiki";
+import {
+  ensureHighlighterReady,
+  getFileTypeColorClass,
+  highlightCodeToHtmlSync,
+  inferLanguageFromPath
+} from "../lib/shiki";
 import { useDesktopStore } from "../store/useDesktopStore";
+
+const MAX_HIGHLIGHT_CHARS = 150_000;
 
 type FileTreePosition = "auto" | "left" | "right";
 
@@ -107,7 +116,7 @@ const TreeItem: React.FC<{
         ) : (
           <>
             <span className="w-3 shrink-0" />
-            <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            <FileCode2 className={`h-3.5 w-3.5 shrink-0 ${getFileTypeColorClass(node.name)}`} />
           </>
         )}
         <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{node.name}</span>
@@ -141,6 +150,9 @@ const TreeItem: React.FC<{
 
 export const FilesEditorPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const theme = useDesktopStore((s) => s.theme);
+  const darkCodeTheme = useDesktopStore((s) => s.settings.code.darkCodeTheme);
+  const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
   const fileTree = useDesktopStore((s) => s.fileTree);
   const treeLoading = useDesktopStore((s) => s.treeLoading);
   const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
@@ -152,6 +164,7 @@ export const FilesEditorPane: React.FC = () => {
 
   const refreshFileTree = useDesktopStore((s) => s.refreshFileTree);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const setEditorDraft = useDesktopStore((s) => s.setEditorDraft);
   const saveFileEditor = useDesktopStore((s) => s.saveFileEditor);
   const appendToComposer = useDesktopStore((s) => s.appendToComposer);
@@ -168,9 +181,11 @@ export const FilesEditorPane: React.FC = () => {
   const [collapseEpoch, setCollapseEpoch] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
+  const [highlighterEpoch, setHighlighterEpoch] = useState(0);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const highlightRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
 
   const filteredTree = useMemo(
@@ -195,6 +210,44 @@ export const FilesEditorPane: React.FC = () => {
     () => (currentDraft ? currentDraft.split("\n").length : 1),
     [currentDraft]
   );
+
+  const selectedCodeTheme = theme === "dark" ? darkCodeTheme : lightCodeTheme;
+  const currentLang = currentRelPath ? inferLanguageFromPath(currentRelPath) : undefined;
+  const isCurrentHtml = Boolean(currentRelPath && isHtmlFilePath(currentRelPath));
+
+  useEffect(() => {
+    if (!currentLang || isBinary) return;
+    let cancelled = false;
+    void ensureHighlighterReady(currentLang, theme, selectedCodeTheme).then((ready) => {
+      if (!cancelled && ready) {
+        setHighlighterEpoch((n) => n + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentLang, isBinary, theme, selectedCodeTheme]);
+
+  useEffect(() => {
+    if (editorRef.current) {
+      editorRef.current.scrollTop = 0;
+      editorRef.current.scrollLeft = 0;
+    }
+    if (gutterRef.current) gutterRef.current.scrollTop = 0;
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = 0;
+      highlightRef.current.scrollLeft = 0;
+    }
+  }, [currentRelPath]);
+
+  const highlightedHtml = useMemo(() => {
+    void highlighterEpoch;
+    if (!currentRelPath || isBinary || !currentDraft || currentDraft.length > MAX_HIGHLIGHT_CHARS) {
+      return null;
+    }
+    const renderCode = currentDraft.endsWith("\n") ? `${currentDraft} ` : currentDraft;
+    return highlightCodeToHtmlSync(renderCode, currentLang, theme, selectedCodeTheme);
+  }, [currentRelPath, isBinary, currentDraft, currentLang, theme, selectedCodeTheme, highlighterEpoch]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -239,6 +292,14 @@ export const FilesEditorPane: React.FC = () => {
       setJustSaved(true);
       window.setTimeout(() => setJustSaved(false), 1400);
     }
+  };
+
+  const handlePreviewHtml = async () => {
+    if (!currentRelPath || !isCurrentHtml) return;
+    if (isDirty && !isBinary && !isTruncated && !editorSaving) {
+      await saveFileEditor(currentRelPath);
+    }
+    await openPreviewTarget(currentRelPath).catch(() => undefined);
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -365,6 +426,19 @@ export const FilesEditorPane: React.FC = () => {
                 <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />
                 <span>{translate(locale, "fileInsertRef")}</span>
               </button>
+
+              {isCurrentHtml && (
+                <button
+                  type="button"
+                  data-testid="files-preview-html-btn"
+                  onClick={() => void handlePreviewHtml()}
+                  title={isZh ? "在 Preview 中预览此 HTML 页面" : "Preview this HTML file"}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+                >
+                  <Globe className="h-3 w-3" />
+                  <span>{isZh ? "预览" : "Preview"}</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -601,36 +675,61 @@ export const FilesEditorPane: React.FC = () => {
                 <div
                   ref={gutterRef}
                   aria-hidden="true"
-                  className="tabular-nums w-12 shrink-0 select-none overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 py-3 pr-2 text-right font-mono text-[11.5px] leading-[1.6] text-[var(--text-muted)]"
+                  className="equaxis-editor-code tabular-nums w-12 shrink-0 select-none overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 py-3 pr-2 text-right text-[var(--text-muted)]"
                 >
                   {Array.from({ length: lineCount }, (_, idx) => (
                     <div key={idx}>{idx + 1}</div>
                   ))}
                 </div>
 
-                {/* Editable Textarea */}
-                <textarea
-                  ref={editorRef}
-                  value={currentDraft}
-                  readOnly={isTruncated}
-                  spellCheck={false}
-                  wrap={wordWrap ? "soft" : "off"}
-                  onChange={(e) => {
-                    if (!isTruncated) {
-                      setEditorDraft(currentRelPath, e.target.value);
-                    }
-                  }}
-                  onScroll={(e) => {
-                    if (gutterRef.current) {
-                      gutterRef.current.scrollTop = e.currentTarget.scrollTop;
-                    }
-                  }}
-                  onKeyDown={handleEditorKeyDown}
-                  style={{ tabSize }}
-                  className={`min-h-0 flex-1 resize-none bg-transparent px-3.5 py-3 font-mono text-[12px] leading-[1.6] text-[var(--text-primary)] outline-none ${
-                    wordWrap ? "whitespace-pre-wrap" : "whitespace-pre overflow-x-auto"
-                  }`}
-                />
+                {/* Synchronized Shiki Highlight Layer + Transparent Editable Textarea */}
+                <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+                  {highlightedHtml && (
+                    <div
+                      ref={highlightRef}
+                      aria-hidden="true"
+                      style={{ tabSize }}
+                      className={`equaxis-editor-code equaxis-editor-highlight pointer-events-none absolute inset-0 ${
+                        wordWrap
+                          ? "equaxis-editor-wrap overflow-y-scroll overflow-x-hidden whitespace-pre-wrap break-words"
+                          : "overflow-hidden whitespace-pre"
+                      }`}
+                      dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+                    />
+                  )}
+
+                  <textarea
+                    ref={editorRef}
+                    value={currentDraft}
+                    readOnly={isTruncated}
+                    spellCheck={false}
+                    wrap={wordWrap ? "soft" : "off"}
+                    onChange={(e) => {
+                      if (!isTruncated) {
+                        setEditorDraft(currentRelPath, e.target.value);
+                      }
+                    }}
+                    onScroll={(e) => {
+                      const target = e.currentTarget;
+                      if (gutterRef.current) {
+                        gutterRef.current.scrollTop = target.scrollTop;
+                      }
+                      if (highlightRef.current) {
+                        highlightRef.current.scrollTop = target.scrollTop;
+                        highlightRef.current.scrollLeft = target.scrollLeft;
+                      }
+                    }}
+                    onKeyDown={handleEditorKeyDown}
+                    style={{ tabSize }}
+                    className={`equaxis-editor-code relative z-10 h-full w-full resize-none bg-transparent px-3.5 py-3 outline-none ${
+                      highlightedHtml ? "equaxis-editor-textarea-hl" : "text-[var(--text-primary)]"
+                    } ${
+                      wordWrap
+                        ? "overflow-y-scroll overflow-x-hidden whitespace-pre-wrap break-words"
+                        : "overflow-auto whitespace-pre"
+                    }`}
+                  />
+                </div>
               </div>
             </div>
           )}
