@@ -6,6 +6,7 @@ import {
   type BootstrapPayload,
   type BrandThemeId,
   type ChatMessage,
+  type ChatMessageAttachment,
   type CompanionOverviewData,
   type CompanionTaskSummary,
   type DesktopSessionInfo,
@@ -25,6 +26,7 @@ import {
   type ModelDescriptor,
   type PermissionMode,
   type PreviewServerState,
+  type PromptImageAttachment,
   type ScheduledTaskItem,
   type SessionMetaOverride,
   type SideChatMessage,
@@ -38,6 +40,7 @@ import {
   type WorkspacePaneId
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import type { ComposerAttachment } from "../lib/composer-attachments";
 import { translate, type Locale } from "../lib/i18n";
 import {
   clampRatio,
@@ -453,6 +456,7 @@ export interface DesktopState {
   permissionNotice: string | null;
   reviewComments: InlineReviewComment[];
   composerDraft: string;
+  composerAttachments: ComposerAttachment[];
 
   // Side chat scratchpad
   sideChatMessages: SideChatMessage[];
@@ -563,8 +567,19 @@ export interface DesktopState {
 
   // Composer & agent actions
   setComposerDraft: (value: string) => void;
+  setComposerAttachments: (
+    updater: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[])
+  ) => void;
   appendToComposer: (snippet: string) => void;
-  sendPrompt: (text: string, overrideComments?: InlineReviewComment[]) => Promise<void>;
+  sendPrompt: (
+    text: string,
+    overrideComments?: InlineReviewComment[],
+    opts?: {
+      images?: PromptImageAttachment[];
+      displayAttachments?: ChatMessageAttachment[];
+      promptPrefix?: string;
+    }
+  ) => Promise<void>;
   abortAgent: () => Promise<void>;
   compactSession: () => Promise<void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
@@ -684,6 +699,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   permissionNotice: null,
   reviewComments: [],
   composerDraft: "",
+  composerAttachments: [],
 
   sideChatMessages: [],
   sideChatLoading: false,
@@ -1715,6 +1731,13 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
   setComposerDraft: (composerDraft) => set({ composerDraft }),
 
+  setComposerAttachments: (updater) => {
+    set((state) => ({
+      composerAttachments:
+        typeof updater === "function" ? updater(state.composerAttachments) : updater
+    }));
+  },
+
   appendToComposer: (snippet) => {
     set((state) => {
       const cur = state.composerDraft;
@@ -1723,10 +1746,13 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     });
   },
 
-  sendPrompt: async (text, overrideComments) => {
+  sendPrompt: async (text, overrideComments, opts) => {
     const trimmed = text.trim();
     const commentsToSend = overrideComments ?? get().reviewComments;
-    if (!trimmed && commentsToSend.length === 0) return;
+    const promptImages = opts?.images?.length ? opts.images : undefined;
+    const displayAttachments = opts?.displayAttachments?.length ? opts.displayAttachments : undefined;
+    const hasAttachments = Boolean(promptImages?.length || displayAttachments?.length || opts?.promptPrefix);
+    if (!trimmed && commentsToSend.length === 0 && !hasAttachments) return;
 
     const api = getDesktopClient();
     let sessionId = get().activeSessionId;
@@ -1741,15 +1767,21 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
 
     const cwd = get().cwd;
     const permissionMode = get().permissionMode;
+    const displayText =
+      trimmed ||
+      (hasAttachments
+        ? get().locale === "zh"
+          ? "请查看附加内容。"
+          : "Please review the attached items."
+        : get().locale === "zh"
+          ? "请处理以下行内代码评审意见："
+          : "Please address the following inline review comments:");
     const userMessage: ChatMessage = {
       id: makeLocalId("user"),
       role: "user",
-      text:
-        trimmed ||
-        (get().locale === "zh"
-          ? "请处理以下行内代码评审意见："
-          : "Please address the following inline review comments:"),
+      text: displayText,
       reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+      attachments: displayAttachments,
       timestamp: Date.now()
     };
 
@@ -1778,13 +1810,17 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       const effectiveEnv = meta?.env ?? executionEnv;
       const effectiveSshHost =
         effectiveEnv === "ssh" ? meta?.sshHost || selectedSshHost || undefined : undefined;
+      const outgoingMessage = opts?.promptPrefix
+        ? `${opts.promptPrefix}\n\n${displayText}`
+        : displayText;
       const result = await api.agentSend({
         sessionId,
         cwd,
         sessionFile: sessionPath ?? undefined,
-        message: userMessage.text,
+        message: outgoingMessage,
         permissionMode,
         reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+        ...(promptImages ? { images: promptImages } : {}),
         ...(activeModel ? { model: { provider: activeModel.provider, modelId: activeModel.id } } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
         executionEnv: effectiveEnv,

@@ -239,6 +239,22 @@ export interface ToolExecutionCard {
   durationMs?: number;
 }
 
+export interface PromptImageAttachment {
+  type: "image";
+  data: string;
+  mimeType: string;
+  name?: string;
+}
+
+export interface ChatMessageAttachment {
+  kind: "image" | "file" | "folder";
+  name: string;
+  mimeType?: string;
+  size?: number;
+  previewUrl?: string;
+  path?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -246,6 +262,7 @@ export interface ChatMessage {
   thinking?: string;
   tools?: ToolExecutionCard[];
   reviewComments?: InlineReviewComment[];
+  attachments?: ChatMessageAttachment[];
   planPending?: boolean;
   timestamp: number;
   streaming?: boolean;
@@ -866,6 +883,7 @@ export interface EquaxisDesktopApi {
     message: string;
     permissionMode: PermissionMode;
     reviewComments?: InlineReviewComment[];
+    images?: PromptImageAttachment[];
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
     executionEnv?: ExecutionEnv;

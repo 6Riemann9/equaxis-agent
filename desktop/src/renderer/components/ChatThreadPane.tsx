@@ -22,7 +22,7 @@ import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMo
 import { translate } from "../lib/i18n";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { CodeBlock } from "./CodeBlock";
-import { ComposerBox } from "./ComposerBox";
+import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 
 export interface ChatThreadPaneProps {
@@ -224,6 +224,7 @@ const MessageRow: React.FC<{
       <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2 py-2.5`}>
         <div className="max-w-[85%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
           <div className="whitespace-pre-wrap">{message.text}</div>
+          <MessageAttachmentsList attachments={message.attachments} />
           {message.reviewComments && message.reviewComments.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] pt-2">
               {message.reviewComments.map((rc) => (

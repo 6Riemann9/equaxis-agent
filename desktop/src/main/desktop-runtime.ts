@@ -33,6 +33,7 @@ import type {
   PermissionMode,
   PreviewServerState,
   PrivacyOverviewData,
+  PromptImageAttachment,
   PtyDataEvent,
   PtyExitEvent,
   PtySpawnResult,
@@ -545,6 +546,7 @@ export class DesktopRuntime {
     message: string;
     permissionMode: PermissionMode;
     reviewComments?: InlineReviewComment[];
+    images?: PromptImageAttachment[];
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
     executionEnv?: ExecutionEnv;
@@ -933,6 +935,7 @@ export class DesktopRuntime {
             message: string;
             permissionMode: PermissionMode;
             reviewComments?: InlineReviewComment[];
+            images?: PromptImageAttachment[];
             model?: { provider: string; modelId: string };
             thinkingLevel?: string;
             executionEnv?: ExecutionEnv;
