@@ -12,7 +12,6 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
-  PanelRight,
   PictureInPicture2,
   RotateCcw,
   ShieldAlert,
@@ -864,10 +863,13 @@ export const CodeWorkspace: React.FC = () => {
 
     return (
       <div
+        key={paneId}
         ref={registerPaneElement(paneId)}
         data-pane-id={paneId}
         data-testid={`pane-wrapper-${paneId}`}
         className={`relative flex h-full w-full min-h-0 min-w-0 flex-col transition-opacity ${
+          paneId !== "chat" ? "eq-pane-enter" : ""
+        } ${
           isDockMenuOpen ? "z-30 overflow-visible" : "overflow-hidden"
         } ${
           isCardShell
@@ -1139,7 +1141,9 @@ export const CodeWorkspace: React.FC = () => {
             minWidth: isHorizontal ? 140 : 0,
             minHeight: isHorizontal ? 0 : 110
           }}
-          className="flex min-h-0 min-w-0 overflow-hidden"
+          className={`flex min-h-0 min-w-0 overflow-hidden ${
+            isActivelyResizing ? "" : "transition-[flex-grow] duration-[240ms] ease-[var(--ease-out-quint)]"
+          }`}
         >
           {renderSplitNode(node.first)}
         </div>
@@ -1215,7 +1219,9 @@ export const CodeWorkspace: React.FC = () => {
             minWidth: isHorizontal ? 140 : 0,
             minHeight: isHorizontal ? 0 : 110
           }}
-          className="flex min-h-0 min-w-0 overflow-hidden"
+          className={`flex min-h-0 min-w-0 overflow-hidden ${
+            isActivelyResizing ? "" : "transition-[flex-grow] duration-[240ms] ease-[var(--ease-out-quint)]"
+          }`}
         >
           {renderSplitNode(node.second)}
         </div>
@@ -1224,6 +1230,7 @@ export const CodeWorkspace: React.FC = () => {
   };
 
   const draggingMeta = paneDrag?.active ? getPaneMeta(paneDrag.sourcePane, locale) : null;
+  const rightPanelActive = paneMenuOpen || hasSecondaryOpen;
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -1279,7 +1286,7 @@ export const CodeWorkspace: React.FC = () => {
               type="button"
               onClick={() => togglePane("diff")}
               title={isZh ? "查看代码变更 Diff" : "View Changes Diff"}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[11.5px] tabular-nums transition-colors ${
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[11.5px] tabular-nums transition-all duration-150 active:scale-[0.95] ${
                 openPanes.includes("diff")
                   ? "bg-[var(--bg-active)]"
                   : "hover:bg-[var(--bg-hover)]"
@@ -1297,104 +1304,145 @@ export const CodeWorkspace: React.FC = () => {
             aria-haspopup="menu"
             aria-expanded={paneMenuOpen}
             title={isZh ? "工作区面板" : "Workspace panes"}
-            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
-              paneMenuOpen || hasSecondaryOpen
+            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
+              rightPanelActive
                 ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
-            <PanelRight className="h-3.5 w-3.5" />
-            {hasSecondaryOpen && (
-              <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
-            )}
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className="h-3.5 w-3.5"
+            >
+              <rect width="18" height="18" x="3" y="3" rx="2" />
+              <rect
+                x="15"
+                y="4"
+                width="5"
+                height="16"
+                rx="1"
+                fill="currentColor"
+                stroke="none"
+                className="transition-[transform,opacity] duration-[220ms] ease-[var(--ease-out-quint)]"
+                style={{
+                  transformOrigin: "20px 12px",
+                  transform: rightPanelActive ? "scaleX(1)" : "scaleX(0)",
+                  opacity: rightPanelActive ? 0.22 : 0
+                }}
+              />
+              <line
+                x1="15"
+                y1="3"
+                x2="15"
+                y2="21"
+                data-testid="panes-icon-divider"
+                className="transition-transform duration-[220ms] ease-[var(--ease-out-quint)]"
+                style={{
+                  transform: rightPanelActive ? "translateX(0px)" : "translateX(2.5px)"
+                }}
+              />
+            </svg>
+            <span
+              className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)] transition-[transform,opacity] duration-[200ms] ease-[var(--ease-out-quint)] ${
+                hasSecondaryOpen ? "scale-100 opacity-100" : "scale-0 opacity-0"
+              }`}
+            />
           </button>
 
-          {paneMenuOpen && (
-            <div
-              role="menu"
-              aria-label={isZh ? "工作区面板" : "Workspace panes"}
-              className="absolute right-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-              style={{ boxShadow: "var(--shadow-popover)" }}
-            >
-              <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                {isZh ? "工作区面板" : "Workspace panes"}
-              </div>
+          <div
+            role="menu"
+            data-testid="workspace-panes-menu"
+            data-state={paneMenuOpen ? "open" : "closed"}
+            aria-hidden={!paneMenuOpen}
+            inert={!paneMenuOpen || undefined}
+            aria-label={isZh ? "工作区面板" : "Workspace panes"}
+            className="eq-popover-panel absolute right-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+            style={{ boxShadow: "var(--shadow-popover)" }}
+          >
+            <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+              {isZh ? "工作区面板" : "Workspace panes"}
+            </div>
 
-              <div className="space-y-0.5">
-                {paneMenuItems.map((item) => {
-                  const active = openPanes.includes(item.id);
-                  const isMinimized = minimizedPanes.includes(item.id as SecondaryPaneId);
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={active}
-                      onClick={() => {
-                        togglePane(item.id);
-                        setPaneMenuOpen(false);
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
-                        active
-                          ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2">
-                        <span className={active || isMinimized ? "text-[var(--accent-primary)]" : ""}>
-                          {item.icon}
-                        </span>
-                        <span className="font-medium">{item.label}</span>
-                        {item.id === "preview" && previewState?.status === "running" && (
-                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                        )}
-                      </span>
-
-                      <span className="flex items-center gap-1.5">
-                        {isMinimized && (
-                          <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
-                            {isZh ? "悬浮中" : "Floating"}
-                          </span>
-                        )}
-                        {item.id === "diff" && hasDiffChanges && (
-                          <span className="font-mono text-[10.5px] tabular-nums">
-                            <span className="text-[var(--diff-add-text)]">+{addedCount}</span>{" "}
-                            <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
-                          </span>
-                        )}
-                        {item.shortcut && !isMinimized && (
-                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                            {item.shortcut}
-                          </span>
-                        )}
-                        {active && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {isMultiPane && (
-                <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
+            <div className="space-y-0.5">
+              {paneMenuItems.map((item) => {
+                const active = openPanes.includes(item.id);
+                const isMinimized = minimizedPanes.includes(item.id as SecondaryPaneId);
+                return (
                   <button
+                    key={item.id}
                     type="button"
-                    data-testid="reset-pane-layout-btn"
-                    role="menuitem"
+                    role="menuitemcheckbox"
+                    aria-checked={active}
                     onClick={() => {
-                      resetPaneLayout();
+                      togglePane(item.id);
                       setPaneMenuOpen(false);
                     }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-all duration-150 active:scale-[0.98] ${
+                      active
+                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
                   >
-                    <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                    <span>{isZh ? "重置分屏布局" : "Reset split layout"}</span>
+                    <span className="flex items-center gap-2">
+                      <span className={active || isMinimized ? "text-[var(--accent-primary)]" : ""}>
+                        {item.icon}
+                      </span>
+                      <span className="font-medium">{item.label}</span>
+                      {item.id === "preview" && previewState?.status === "running" && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+                      )}
+                    </span>
+
+                    <span className="flex items-center gap-1.5">
+                      {isMinimized && (
+                        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
+                          {isZh ? "悬浮中" : "Floating"}
+                        </span>
+                      )}
+                      {item.id === "diff" && hasDiffChanges && (
+                        <span className="font-mono text-[10.5px] tabular-nums">
+                          <span className="text-[var(--diff-add-text)]">+{addedCount}</span>{" "}
+                          <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
+                        </span>
+                      )}
+                      {item.shortcut && !isMinimized && (
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          {item.shortcut}
+                        </span>
+                      )}
+                      {active && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                      )}
+                    </span>
                   </button>
-                </div>
-              )}
+                );
+              })}
             </div>
-          )}
+
+            {isMultiPane && (
+              <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
+                <button
+                  type="button"
+                  data-testid="reset-pane-layout-btn"
+                  role="menuitem"
+                  onClick={() => {
+                    resetPaneLayout();
+                    setPaneMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.98]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>{isZh ? "重置分屏布局" : "Reset split layout"}</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 

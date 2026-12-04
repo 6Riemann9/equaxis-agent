@@ -138,9 +138,7 @@ export const App: React.FC = () => {
   // 窄窗口保护：确保主路由区域至少保留 380px
   const minMainWidth = 380;
   const maxAllowedSidebar = Math.max(200, viewportWidth - minMainWidth);
-  const effectiveSidebarWidth = sidebarOpen
-    ? Math.min(sidebarWidth, maxAllowedSidebar)
-    : 0;
+  const openSidebarWidth = Math.min(sidebarWidth, maxAllowedSidebar);
 
   const renderMainRoute = () => {
     if (sidebarView === "cowork") {
@@ -165,22 +163,43 @@ export const App: React.FC = () => {
       <TopNavBar />
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {sidebarOpen && (
-          <>
-            <div
-              style={{ width: effectiveSidebarWidth }}
-              className="h-full shrink-0 overflow-hidden"
-            >
-              <SessionSidebar />
-            </div>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              onMouseDown={() => setDraggingSidebar(true)}
-              className="w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--accent-primary)]/60"
-            />
-          </>
-        )}
+        <div
+          data-testid="sidebar-shell"
+          aria-hidden={!sidebarOpen}
+          inert={!sidebarOpen || undefined}
+          style={{ width: sidebarOpen ? openSidebarWidth : 0 }}
+          className={`h-full shrink-0 overflow-hidden ${
+            draggingSidebar ? "" : "eq-sidebar-transition"
+          }`}
+        >
+          <div
+            style={{
+              width: openSidebarWidth,
+              transform: sidebarOpen ? "translate3d(0, 0, 0)" : "translate3d(-16px, 0, 0)",
+              opacity: sidebarOpen ? 1 : 0
+            }}
+            className={`h-full ${
+              draggingSidebar ? "" : "eq-sidebar-content-transition"
+            } ${sidebarOpen ? "" : "pointer-events-none"}`}
+          >
+            <SessionSidebar />
+          </div>
+        </div>
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-hidden={!sidebarOpen}
+          onMouseDown={() => setDraggingSidebar(true)}
+          className={`shrink-0 bg-transparent ${
+            draggingSidebar
+              ? ""
+              : "transition-[width,opacity,background-color] duration-[220ms] ease-[var(--ease-out-quint)]"
+          } ${
+            sidebarOpen
+              ? "w-1 cursor-col-resize opacity-100 hover:bg-[var(--accent-primary)]/60"
+              : "pointer-events-none w-0 opacity-0"
+          }`}
+        />
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <div
