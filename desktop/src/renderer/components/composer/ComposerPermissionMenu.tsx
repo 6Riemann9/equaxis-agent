@@ -1,0 +1,174 @@
+import React from "react";
+import { Check, Lock, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
+import { PERMISSION_MODES, type PermissionMode } from "@shared/protocol";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
+import { type Locale, translate } from "../../lib/i18n";
+import { useDesktopStore } from "../../store/useDesktopStore";
+
+/** 获取权限模式展示标签 */
+export function getPermissionLabel(mode: PermissionMode, locale: Locale): string {
+  switch (mode) {
+    case "default":
+      return locale === "zh" ? "询问权限" : "Ask permissions";
+    case "acceptEdits":
+      return locale === "zh" ? "接受编辑" : "Accept edits";
+    case "plan":
+      return "Plan mode";
+    case "auto":
+      return "Auto";
+    case "dontAsk":
+      return "Don't ask";
+    case "bypass":
+      return "Bypass";
+  }
+}
+
+/** 权限模式图标 */
+export function ModeIcon({
+  mode,
+  className = "h-3.5 w-3.5"
+}: {
+  mode: PermissionMode;
+  className?: string;
+}) {
+  switch (mode) {
+    case "plan":
+      return <Lock className={`${className} text-[var(--status-warn)]`} />;
+    case "acceptEdits":
+      return <ShieldCheck className={`${className} text-[var(--status-ok)]`} />;
+    case "auto":
+      return <Sparkles className={`${className} text-[var(--accent-primary)]`} />;
+    case "bypass":
+      return <ShieldAlert className={`${className} text-[var(--status-danger)]`} />;
+    default:
+      return <Shield className={`${className} text-[var(--text-secondary)]`} />;
+  }
+}
+
+/** 权限模式选择弹层 */
+export const ComposerPermissionMenu: React.FC<{
+  open: boolean;
+  onClose: () => void;
+}> = ({ open, onClose }) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const bootstrap = useDesktopStore((s) => s.bootstrap);
+  const permissionMode = useDesktopStore((s) => s.permissionMode);
+  const settings = useDesktopStore((s) => s.settings);
+  const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
+  const isZh = locale === "zh";
+  const sandboxed = Boolean(bootstrap?.sandboxed);
+
+  if (!open) return null;
+
+  return (
+    <div
+      data-testid="composer-perm-menu"
+      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-[340px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
+      style={{ boxShadow: "var(--shadow-popover)" }}
+    >
+      <div className="mb-1.5 flex items-center justify-between px-2 py-1">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          {translate(locale, "permissionMode")}
+        </span>
+        <div className="flex items-center gap-1.5">
+          {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode) && (
+            <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
+              {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode)}
+            </kbd>
+          )}
+          <span
+            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+              sandboxed
+                ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+            }`}
+          >
+            {sandboxed ? translate(locale, "sandboxedBadge") : translate(locale, "hostBadge")}
+          </span>
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        {PERMISSION_MODES.map((meta) => {
+          const selected = meta.id === permissionMode;
+          const bypassBlocked = Boolean(meta.requiresSandbox && !sandboxed);
+          return (
+            <button
+              key={meta.id}
+              type="button"
+              disabled={bypassBlocked}
+              onClick={async () => {
+                await setPermissionMode(meta.id);
+                onClose();
+              }}
+              className={`flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                bypassBlocked
+                  ? "cursor-not-allowed border-transparent opacity-45"
+                  : selected
+                    ? "border-[var(--accent-primary)]/45 bg-[var(--bg-active)]"
+                    : "border-transparent hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              <div className="mt-0.5 shrink-0">
+                <ModeIcon mode={meta.id} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                    {getPermissionLabel(meta.id, locale)}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {meta.readOnly && (
+                      <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-warn)]">
+                        READ-ONLY
+                      </span>
+                    )}
+                    {meta.requiresSandbox && (
+                      <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
+                        SANDBOX ONLY
+                      </span>
+                    )}
+                    {selected && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+                  </div>
+                </div>
+                <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                  {bypassBlocked
+                    ? translate(locale, "sandboxOnlyBypass")
+                    : isZh
+                      ? meta.descriptionZh
+                      : meta.description}
+                </p>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+/** 底部栏权限模式触发按钮 */
+export const ComposerPermissionButton: React.FC<{
+  onToggle: () => void;
+}> = ({ onToggle }) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const permissionMode = useDesktopStore((s) => s.permissionMode);
+
+  return (
+    <button
+      type="button"
+      data-testid="composer-perm-btn"
+      onClick={onToggle}
+      title={`${translate(locale, "permissionMode")} (${translate(locale, "shiftTabHint")})`}
+      className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[12px] font-medium transition-colors ${
+        permissionMode === "plan"
+          ? "text-[var(--status-warn)] hover:bg-[var(--status-warn-soft)]"
+          : permissionMode === "bypass"
+            ? "text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
+            : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+      }`}
+    >
+      <span>{getPermissionLabel(permissionMode, locale)}</span>
+    </button>
+  );
+};

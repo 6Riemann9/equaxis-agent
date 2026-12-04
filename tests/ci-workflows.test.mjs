@@ -871,3 +871,59 @@ test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 
     assert.match(stage, /^100755\s+/);
   }
 });
+
+test("verify.yml runs non-blocking 800-line file size warning gate and check-file-size.mjs supports --json and --strict", () => {
+  const { "verify.yml": verify } = loadAllWorkflows();
+  const { core } = verify.jobs;
+
+  const fileSizeStep = core.steps.find((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs"));
+  assert.ok(fileSizeStep, "verify.yml core must run node scripts/check-file-size.mjs");
+  assert.equal(fileSizeStep.if, "runner.os == 'Linux'", "verify.yml file size check should be Linux-only");
+  assert.equal(
+    fileSizeStep.run.includes("--strict"),
+    false,
+    "verify.yml file size check must remain non-blocking (no --strict)"
+  );
+
+  const scriptPath = path.join(repoRoot, "scripts", "check-file-size.mjs");
+  assert.equal(fs.existsSync(scriptPath), true);
+
+  // 默认 --json 输出应正常返回退出码 0，并确认 ComposerBox 与拆分模块均 <= 800 行
+  const jsonStdout = execFileSync(process.execPath, [scriptPath, "--json"], {
+    cwd: repoRoot,
+    encoding: "utf8"
+  });
+  const report = JSON.parse(jsonStdout);
+  assert.equal(report.maxLines, 800);
+  assert.equal(report.strict, false);
+  assert.equal(report.ok, true);
+  assert.ok(report.totalFiles > 0);
+  assert.ok(Array.isArray(report.oversized));
+  assert.equal(
+    report.oversized.some(
+      (item) =>
+        item.file === "desktop/src/renderer/components/ComposerBox.tsx" ||
+        item.file.startsWith("desktop/src/renderer/components/composer/")
+    ),
+    false,
+    "ComposerBox.tsx and composer/* subcomponents must all stay <= 800 lines"
+  );
+
+  // 非严格模式下即使阈值较小也应输出 ::warning 且返回退出码 0
+  const warnStdout = execFileSync(process.execPath, [scriptPath, "--max-lines", "50"], {
+    cwd: repoRoot,
+    encoding: "utf8"
+  });
+  assert.match(warnStdout, /::warning file=/);
+
+  // 严格模式下超限时必须返回非零退出码
+  assert.throws(
+    () =>
+      execFileSync(process.execPath, [scriptPath, "--max-lines", "50", "--strict"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: "pipe"
+      }),
+    (err) => err?.status === 1
+  );
+});
