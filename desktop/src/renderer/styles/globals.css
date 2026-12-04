@@ -52,6 +52,10 @@ html[data-brand="obsidian"] {
   --accent-ink: #090A0D;
   --accent-soft: rgba(226, 232, 240, 0.11);
   --signal-dot: #E5484D;
+  --mark-arch-primary: #F4F6F9;
+  --mark-arch-secondary: #94A3B8;
+  --mark-dot-muted: #64748B;
+  --mark-accent: #22C55E;
 
   --status-ok: #30A46C;
   --status-ok-soft: rgba(48, 164, 108, 0.12);
@@ -124,6 +128,10 @@ html.light[data-brand="celadon"] {
   --accent-ink: #F8FBFC;
   --accent-soft: rgba(46, 100, 133, 0.095);
   --signal-dot: #C44536;
+  --mark-arch-primary: #111317;
+  --mark-arch-secondary: #3A4250;
+  --mark-dot-muted: #8A93A2;
+  --mark-accent: #10B981;
 
   --status-ok: #2B7A62;
   --status-ok-soft: rgba(43, 122, 98, 0.10);
@@ -182,6 +190,10 @@ html.light[data-brand="atelier"] {
   --accent-ink: #FCFBF8;
   --accent-soft: rgba(200, 90, 50, 0.11);
   --signal-dot: #C85A32;
+  --mark-arch-primary: #111317;
+  --mark-arch-secondary: #3A4250;
+  --mark-dot-muted: #8A93A2;
+  --mark-accent: #10B981;
 
   --status-ok: #2E7D5B;
   --status-ok-soft: rgba(46, 125, 91, 0.11);

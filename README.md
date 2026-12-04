@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="assets/equaxis-pink-terminal-logo.svg" alt="Equaxis" width="420" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/equaxis-logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/equaxis-logo-light.svg" />
+  <img src="assets/equaxis-logo-light.svg" alt="Equaxis" width="360" />
+</picture>
 
 # EQUAXIS · 衡枢
 
