@@ -74,16 +74,18 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 function createTrayIcon() {
-  // 16x16 Equaxis 实心游标 E + 徕卡朱红信号锚点 SVG 托盘图标
+  // 16x16 Equaxis 定稿 A6 品牌 SVG 托盘图标
   const svg = [
-    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">',
-    '<rect width="24" height="24" rx="6" fill="#0C0D10"/>',
-    '<rect x="0.8" y="0.8" width="22.4" height="22.4" rx="5.4" fill="none" stroke="#E2E8F0" stroke-opacity="0.24" stroke-width="1"/>',
-    '<path d="M4.5 4.2H7.4V19.8H4.5Z" fill="#F3F5F9"/>',
-    '<path d="M4.5 4.2H13.4V7.0H4.5Z" fill="#F3F5F9"/>',
-    '<path d="M4.5 10.6H17.4L15.6 13.4H4.5Z" fill="#F3F5F9"/>',
-    '<path d="M4.5 17.0H19.5V19.8H4.5Z" fill="#F3F5F9"/>',
-    '<circle cx="17.6" cy="6.2" r="2.2" fill="#E5484D"/>',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 100 100" fill="none">',
+    '<rect width="100" height="100" rx="22" fill="#0C0D10"/>',
+    '<rect x="2" y="2" width="96" height="96" rx="20" fill="none" stroke="#E2E8F0" stroke-opacity="0.22" stroke-width="2.5"/>',
+    '<g transform="translate(10 10) scale(0.8)">',
+    '<path d="M 24.8 78.05 A 2 2 0 0 1 22.8 80.05 L 16 80.05 A 2 2 0 0 1 14 78.05 L 14 39.85 A 24.2 24.2 0 0 1 62.4 39.85 L 62.4 43.25 A 1.9 1.9 0 0 1 60.5 45.15 L 56.1 45.15 A 1.9 1.9 0 0 1 54.2 43.25 L 54.2 39.85 A 14.7 14.7 0 0 0 24.8 39.85 Z" fill="#F4F6F9"/>',
+    '<path d="M 37 58.25 A 3.9 3.9 0 0 1 44.8 58.25 L 44.8 59.85 A 14.7 14.7 0 0 0 74.2 59.85 A 5.9 5.9 0 0 1 86 59.85 A 24.5 24.5 0 0 1 37 59.85 Z" fill="#94A3B8"/>',
+    '<path d="M 34.2 39.85 A 5.3 5.3 0 1 1 44.8 39.85 A 5.3 5.3 0 1 1 34.2 39.85 Z" fill="#64748B"/>',
+    '<path d="M 54.2 59.85 A 5.3 5.3 0 1 1 64.8 59.85 A 5.3 5.3 0 1 1 54.2 59.85 Z" fill="#22C55E"/>',
+    '<path d="M 67.569 15.65 L 79.6 15.65 A 5.4 5.4 0 0 1 85 21.05 L 85 39.15 A 5.4 5.4 0 0 1 74.2 39.15 L 74.2 39.85 A 34.7 34.7 0 0 0 65.369 18.65 A 2.6 2.6 0 0 1 67.569 15.65 Z" fill="#22C55E"/>',
+    "</g>",
     "</svg>"
   ].join("");
   const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
