@@ -4,6 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { classifyChangedPaths, isDocOrAssetPath } from "../.github/scripts/classify-changes.mjs";
+import {
+  evaluateSigningGate,
+  isStableReleaseTag,
+  runReleaseSigningVerification
+} from "../desktop/scripts/verify-release-signing.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const workflowsDir = path.join(repoRoot, ".github", "workflows");
@@ -720,18 +725,36 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
     "release.yml must not hardcode CSC_IDENTITY_AUTO_DISCOVERY in step env"
   );
   assert.equal(packageStep.env.WIN_CSC_LINK, "${{ secrets.WIN_CSC_LINK }}");
+  assert.equal(packageStep.env.WIN_CSC_KEY_PASSWORD, "${{ secrets.WIN_CSC_KEY_PASSWORD }}");
   assert.equal(packageStep.env.CSC_LINK, "${{ secrets.CSC_LINK }}");
+  assert.equal(packageStep.env.CSC_KEY_PASSWORD, "${{ secrets.CSC_KEY_PASSWORD }}");
   assert.equal(packageStep.env.APPLE_ID, "${{ secrets.APPLE_ID }}");
+  assert.equal(packageStep.env.APPLE_APP_SPECIFIC_PASSWORD, "${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}");
+  assert.equal(packageStep.env.APPLE_TEAM_ID, "${{ secrets.APPLE_TEAM_ID }}");
   assert.equal(packageStep.env.APPLE_API_KEY, "${{ secrets.APPLE_API_KEY }}");
-  assert.ok((packageStep.run ?? "").includes("[signing-audit]"));
-  assert.ok((packageStep.run ?? "").includes('export CSC_IDENTITY_AUTO_DISCOVERY="false"'));
+  assert.equal(packageStep.env.APPLE_API_KEY_ID, "${{ secrets.APPLE_API_KEY_ID }}");
+  assert.equal(packageStep.env.APPLE_API_ISSUER, "${{ secrets.APPLE_API_ISSUER }}");
+  assert.equal(packageStep.env.INPUT_TAG, "${{ inputs.tag }}");
+  assert.equal(packageStep.env.GITHUB_REF, "${{ github.ref }}");
+  assert.equal(packageStep.env.GITHUB_REF_NAME, "${{ github.ref_name }}");
+  const packageRun = packageStep.run ?? "";
+  assert.ok(packageRun.includes("[signing-audit]"));
+  assert.ok(packageRun.includes('export CSC_IDENTITY_AUTO_DISCOVERY="false"'));
+  const signingGateCmd = "node desktop/scripts/verify-release-signing.mjs --mode signing-gate";
+  const distRunCmd = "npm --prefix desktop run ${{ matrix.distScript }}";
+  assert.ok(packageRun.includes(signingGateCmd), "build-desktop must invoke --mode signing-gate before packaging");
+  assert.ok(
+    packageRun.indexOf(signingGateCmd) < packageRun.indexOf(distRunCmd),
+    "signing-gate check must execute prior to desktop packaging"
+  );
 
-  // verify-and-pack 校验三端版本号（root / desktop / Cargo.toml）对齐与静态签名门禁
+  // verify-and-pack 校验三端版本号（root / desktop / Cargo.toml）对齐、支持 -rc 核心版本匹配与静态签名门禁
   const versionStep = verifyPack.steps.find((s) => (s.name ?? "").includes("tri-manifest version"));
   assert.ok(versionStep, "release.yml verify-and-pack must include tri-manifest version alignment step");
   assert.ok(versionStep.run.includes("package.json"));
   assert.ok(versionStep.run.includes("desktop/package.json"));
   assert.ok(versionStep.run.includes("crates/equaxis-native/Cargo.toml"));
+  assert.ok(versionStep.run.includes("isPrerelease") && versionStep.run.includes("coreVersion"));
 
   const verifyPackRuns = verifyPack.steps.map((s) => s.run ?? "").join("\n");
   assert.ok(
@@ -739,7 +762,7 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
     "verify-and-pack must run verify-release-signing.mjs"
   );
 
-  // publish-release 汇总产物、合并 Windows latest.yml、生成 SHA256SUMS.txt 并通过发布态门禁校验
+  // publish-release 汇总产物、合并 Windows latest.yml、支持 CHANGELOG 核心版回退、--prerelease 标记与 SHA256SUMS 门禁
   const publishDownload = publishRelease.steps.find((s) => (s.uses ?? "").startsWith("actions/download-artifact@"));
   assert.ok(publishDownload);
   assert.notEqual(
@@ -750,6 +773,83 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   const publishRuns = publishRelease.steps.map((s) => s.run ?? "").join("\n");
   assert.ok(publishRuns.includes("SHA256SUMS.txt"));
   assert.ok(publishRuns.includes("verify-release-signing.mjs --mode release"));
+  assert.ok(publishRuns.includes("--tag \"$TAG\"") || publishRuns.includes("--tag '$TAG'"));
+  assert.ok(publishRuns.includes("coreVer"), "publish-release must fall back to core SemVer in CHANGELOG.md");
+  assert.ok(publishRuns.includes("--prerelease"), "publish-release must pass --prerelease for prerelease tags");
+  assert.ok(
+    (publishNpm.if ?? "").includes("!contains(github.ref_name, '-')"),
+    "publish-npm must skip prerelease tags containing '-'"
+  );
+});
+
+test("verify-release-signing enforces fail-closed gate on stable tags and allows -rc / empty drill", () => {
+  assert.equal(isStableReleaseTag("v1.0.0"), true);
+  assert.equal(isStableReleaseTag("v0.6.0"), true);
+  assert.equal(isStableReleaseTag("v1.0.0-rc.1"), false);
+  assert.equal(isStableReleaseTag("v1.0.0-beta.1"), false);
+  assert.equal(isStableReleaseTag(""), false);
+
+  // 正式稳定 tag 缺失凭据必须 fail-closed
+  const winMissing = evaluateSigningGate({ tag: "v1.0.0", platform: "Windows", env: {} });
+  assert.equal(winMissing.ok, false);
+  assert.equal(winMissing.requireSigning, true);
+  assert.ok(winMissing.errors.length > 0);
+
+  const macNoNotarize = evaluateSigningGate({
+    tag: "v1.0.0",
+    platform: "macOS",
+    env: { CSC_LINK: "cert", CSC_KEY_PASSWORD: "pass" }
+  });
+  assert.equal(macNoNotarize.ok, false);
+  assert.equal(macNoNotarize.requireSigning, true);
+  assert.ok(macNoNotarize.errors.some((e) => e.includes("公证")));
+
+  // 预发布 -rc tag 与无 tag workflow_dispatch 允许 unsigned 并输出 [signing-audit] 告警
+  for (const drillTag of ["v1.0.0-rc.1", ""]) {
+    for (const plat of ["Windows", "macOS"]) {
+      const res = evaluateSigningGate({ tag: drillTag, platform: plat, env: {} });
+      assert.equal(res.ok, true);
+      assert.equal(res.requireSigning, false);
+      assert.ok(res.warnings.some((w) => w.includes("[signing-audit]")));
+    }
+  }
+
+  // 动态读取当前仓库清单版本验证 --tag 与 CLI --mode signing-gate
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
+  const staticRc = runReleaseSigningVerification({
+    repoRoot,
+    mode: "static",
+    tag: `v${desktopPkg.version}-rc.1`
+  });
+  assert.equal(staticRc.ok, true);
+  assert.equal(staticRc.version, desktopPkg.version);
+
+  const signingScript = path.join(repoRoot, "desktop", "scripts", "verify-release-signing.mjs");
+  assert.throws(
+    () =>
+      execFileSync(
+        process.execPath,
+        [signingScript, "--mode", "signing-gate", "--tag", "v1.0.0", "--platform", "Windows"],
+        {
+          cwd: repoRoot,
+          env: { PATH: process.env.PATH ?? "" },
+          encoding: "utf8",
+          stdio: "pipe"
+        }
+      ),
+    (err) => err?.status !== 0
+  );
+
+  const rcCliOut = execFileSync(
+    process.execPath,
+    [signingScript, "--mode", "signing-gate", "--tag", "v1.0.0-rc.1", "--platform", "Windows"],
+    {
+      cwd: repoRoot,
+      env: { PATH: process.env.PATH ?? "" },
+      encoding: "utf8"
+    }
+  );
+  assert.match(rcCliOut, /release-signing: OK/);
 });
 
 test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 100755 git mode", () => {

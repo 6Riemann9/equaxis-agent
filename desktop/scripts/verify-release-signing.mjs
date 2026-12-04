@@ -11,6 +11,253 @@ const defaultRepoRoot = path.resolve(desktopRoot, "..");
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SAFE_ARTIFACT_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const STABLE_RELEASE_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const SEMVER_RELEASE_TAG_RE =
+  /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+function hasNonEmptyEnv(env, key) {
+  return typeof env?.[key] === "string" && env[key].trim().length > 0;
+}
+
+function normalizeGatePlatform(rawPlatform = process.platform) {
+  const lower = String(rawPlatform ?? "").trim().toLowerCase();
+  if (lower === "win32" || lower === "windows" || lower === "win") return "win32";
+  if (lower === "darwin" || lower === "macos" || lower === "mac") return "darwin";
+  if (lower === "linux" || lower === "ubuntu") return "linux";
+  return lower || process.platform;
+}
+
+/**
+ * 解析并校验 Git 发布 Tag（格式需为 vX.Y.Z 或 vX.Y.Z-prerelease）。
+ * @param {unknown} tag
+ */
+export function parseReleaseTag(tag) {
+  if (typeof tag !== "string") {
+    return {
+      raw: "",
+      valid: false,
+      isStable: false,
+      isPrerelease: false,
+      coreVersion: null,
+      fullVersion: null,
+      prerelease: ""
+    };
+  }
+  const trimmed = tag.trim();
+  if (!trimmed) {
+    return {
+      raw: "",
+      valid: false,
+      isStable: false,
+      isPrerelease: false,
+      coreVersion: null,
+      fullVersion: null,
+      prerelease: ""
+    };
+  }
+  const match = SEMVER_RELEASE_TAG_RE.exec(trimmed);
+  if (!match) {
+    return {
+      raw: trimmed,
+      valid: false,
+      isStable: false,
+      isPrerelease: false,
+      coreVersion: null,
+      fullVersion: null,
+      prerelease: ""
+    };
+  }
+  const prereleaseIds = match[4] ? match[4].split(".") : [];
+  for (const id of prereleaseIds) {
+    if (/^\d+$/.test(id) && id.length > 1 && id.startsWith("0")) {
+      return {
+        raw: trimmed,
+        valid: false,
+        isStable: false,
+        isPrerelease: false,
+        coreVersion: null,
+        fullVersion: null,
+        prerelease: ""
+      };
+    }
+  }
+  const coreVersion = `${match[1]}.${match[2]}.${match[3]}`;
+  const prerelease = match[4] ?? "";
+  const buildMeta = match[5] ?? "";
+  const isPrerelease = Boolean(prerelease);
+  const isStable = !isPrerelease && !buildMeta;
+  const fullVersion = isPrerelease ? `${coreVersion}-${prerelease}` : coreVersion;
+  return {
+    raw: trimmed,
+    valid: true,
+    isStable,
+    isPrerelease,
+    coreVersion,
+    fullVersion,
+    prerelease
+  };
+}
+
+/**
+ * 判定给定 tag 是否为正式稳定发布 tag（严格匹配 vX.Y.Z 且不含 -prerelease 后缀）。
+ * 预发布 tag（如 v1.0.0-rc.1、v1.0.0-beta.1）及空值均返回 false。
+ * @param {unknown} tag
+ * @returns {boolean}
+ */
+export function isStableReleaseTag(tag) {
+  if (typeof tag !== "string") return false;
+  return STABLE_RELEASE_TAG_RE.test(tag.trim());
+}
+
+/**
+ * 评估发布签名与 Apple 公证门禁：
+ * - 正式稳定 tag（vX.Y.Z）：强制 fail-closed，Windows 需具备 WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD
+ *   （或对应企业签名凭据），macOS 需具备 CSC_LINK + CSC_KEY_PASSWORD 及 Apple 公证凭据；
+ * - 预发布 tag（如 v1.0.0-rc.1）或无 tag 演练：允许 unsigned 降级构建并输出 [signing-audit] 告警。
+ * @param {{ tag?: string | null; platform?: string; env?: Record<string, string | undefined> }} [options]
+ */
+export function evaluateSigningGate({
+  tag = "",
+  platform = process.platform,
+  env = process.env
+} = {}) {
+  const normalizedTag = typeof tag === "string" ? tag.trim() : "";
+  const normalizedPlatform = normalizeGatePlatform(platform);
+  const requireSigning = isStableReleaseTag(normalizedTag);
+  const label = normalizedTag || "workflow_dispatch";
+  const errors = [];
+  const warnings = [];
+  const auditMessages = [];
+
+  let signingEnabled = false;
+  let notarizationEnabled = false;
+
+  if (normalizedPlatform === "win32") {
+    const hasWinLink = hasNonEmptyEnv(env, "WIN_CSC_LINK");
+    const hasWinPassword = hasNonEmptyEnv(env, "WIN_CSC_KEY_PASSWORD");
+    const hasWinPfxPair = hasWinLink && hasWinPassword;
+
+    const hasAzureEnterprise =
+      hasNonEmptyEnv(env, "AZURE_TENANT_ID") &&
+      hasNonEmptyEnv(env, "AZURE_CLIENT_ID") &&
+      (hasNonEmptyEnv(env, "AZURE_CLIENT_SECRET") || hasNonEmptyEnv(env, "AZURE_FEDERATED_TOKEN_FILE")) &&
+      (hasNonEmptyEnv(env, "AZURE_KEY_VAULT_URI") ||
+        hasNonEmptyEnv(env, "AZURE_SIGNING_ENDPOINT") ||
+        hasNonEmptyEnv(env, "AZURE_CODE_SIGNING_ENDPOINT") ||
+        hasNonEmptyEnv(env, "AZURE_ACCOUNT_NAME"));
+
+    const hasDigiCertEnterprise =
+      hasNonEmptyEnv(env, "SM_HOST") &&
+      hasNonEmptyEnv(env, "SM_API_KEY") &&
+      hasNonEmptyEnv(env, "SM_CLIENT_CERT_FILE") &&
+      hasNonEmptyEnv(env, "SM_CLIENT_CERT_PASSWORD");
+
+    signingEnabled = hasWinPfxPair || hasAzureEnterprise || hasDigiCertEnterprise;
+
+    if (requireSigning) {
+      if (signingEnabled) {
+        auditMessages.push(`[signing-audit] 正式稳定发布 tag (${label})：Windows 代码签名凭据已就绪，强制签名已启用。`);
+      } else if (hasWinLink && !hasWinPassword) {
+        errors.push(`[signing-audit] 正式稳定发布 tag (${label}) 已配置 WIN_CSC_LINK，但缺少 WIN_CSC_KEY_PASSWORD。`);
+      } else if (!hasWinLink && hasWinPassword) {
+        errors.push(`[signing-audit] 正式稳定发布 tag (${label}) 已配置 WIN_CSC_KEY_PASSWORD，但缺少 WIN_CSC_LINK。`);
+      } else {
+        errors.push(
+          `[signing-audit] 正式稳定发布 tag (${label}) 强制要求 Windows Authenticode 签名，缺少 WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD（或对应企业签名凭据）。`
+        );
+      }
+    } else if (signingEnabled) {
+      auditMessages.push(`[signing-audit] 预发布/演练 (${label})：检测到 Windows 代码签名凭据，将执行已签名打包。`);
+    } else if (hasWinLink && !hasWinPassword) {
+      warnings.push(
+        `[signing-audit] 预发布/演练 (${label}) 检测到 WIN_CSC_LINK 但缺少 WIN_CSC_KEY_PASSWORD；允许 Windows 安装包降级为 unsigned 构建。`
+      );
+    } else {
+      warnings.push(
+        `[signing-audit] 预发布/演练 (${label}) 未配置 WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD；允许 Windows 安装包降级为 unsigned 构建。`
+      );
+    }
+  } else if (normalizedPlatform === "darwin") {
+    const hasCscLink = hasNonEmptyEnv(env, "CSC_LINK");
+    const hasCscPassword = hasNonEmptyEnv(env, "CSC_KEY_PASSWORD");
+    signingEnabled = hasCscLink && hasCscPassword;
+
+    const hasAppleApiKey = hasNonEmptyEnv(env, "APPLE_API_KEY");
+    const hasAppleIdSet =
+      hasNonEmptyEnv(env, "APPLE_ID") &&
+      hasNonEmptyEnv(env, "APPLE_APP_SPECIFIC_PASSWORD") &&
+      hasNonEmptyEnv(env, "APPLE_TEAM_ID");
+    const hasPartialAppleId =
+      !hasAppleIdSet &&
+      (hasNonEmptyEnv(env, "APPLE_ID") ||
+        hasNonEmptyEnv(env, "APPLE_APP_SPECIFIC_PASSWORD") ||
+        hasNonEmptyEnv(env, "APPLE_TEAM_ID"));
+    const hasNotarizeCreds = hasAppleApiKey || hasAppleIdSet;
+    notarizationEnabled = signingEnabled && hasNotarizeCreds;
+
+    if (requireSigning) {
+      if (!hasCscLink) {
+        errors.push(`[signing-audit] 正式稳定发布 tag (${label}) 强制要求 macOS Developer ID 签名，缺少 CSC_LINK。`);
+      }
+      if (!hasCscPassword) {
+        errors.push(`[signing-audit] 正式稳定发布 tag (${label}) 强制要求 macOS Developer ID 签名，缺少 CSC_KEY_PASSWORD。`);
+      }
+      if (!hasNotarizeCreds) {
+        if (hasPartialAppleId) {
+          errors.push(
+            `[signing-audit] 正式稳定发布 tag (${label}) Apple ID 公证凭据不完整，必须同时配置 APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID（或配置 APPLE_API_KEY）。`
+          );
+        } else {
+          errors.push(
+            `[signing-audit] 正式稳定发布 tag (${label}) 强制要求 Apple 公证凭据，缺少 APPLE_API_KEY 或（APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID）。`
+          );
+        }
+      }
+      if (errors.length === 0) {
+        auditMessages.push(`[signing-audit] 正式稳定发布 tag (${label})：macOS Developer ID 签名与 Apple 公证凭据已就绪。`);
+        if (
+          hasAppleApiKey &&
+          (!hasNonEmptyEnv(env, "APPLE_API_KEY_ID") || !hasNonEmptyEnv(env, "APPLE_API_ISSUER"))
+        ) {
+          auditMessages.push(
+            `[signing-audit] 提示：检测到 APPLE_API_KEY，实际执行 notarytool 公证时需同时配置 APPLE_API_KEY_ID 与 APPLE_API_ISSUER。`
+          );
+        }
+      }
+    } else if (!signingEnabled) {
+      warnings.push(
+        `[signing-audit] 预发布/演练 (${label}) 未配置完整 CSC_LINK + CSC_KEY_PASSWORD；允许 macOS universal 安装包降级为 unsigned 构建（跳过公证）。`
+      );
+    } else if (!hasNotarizeCreds) {
+      warnings.push(
+        `[signing-audit] 预发布/演练 (${label}) 已配置 macOS 签名证书但缺少 Apple 公证凭据；允许签名后跳过公证继续构建。`
+      );
+    } else {
+      auditMessages.push(`[signing-audit] 预发布/演练 (${label})：macOS Developer ID 签名与 Apple 公证凭据已就绪。`);
+    }
+  } else if (normalizedPlatform === "linux") {
+    auditMessages.push(
+      `[signing-audit] ${requireSigning ? "正式稳定发布 tag" : "预发布/演练"} (${label})：Linux AppImage 通过 SHA-256 / SHA-512 发布清单门禁校验。`
+    );
+  } else if (requireSigning) {
+    errors.push(`[signing-audit] 正式稳定发布 tag (${label}) 不支持未知平台的签名核验: ${platform}`);
+  } else {
+    warnings.push(`[signing-audit] 预发布/演练 (${label}) 未知平台 (${platform}) 降级为 unsigned 构建。`);
+  }
+
+  return {
+    ok: errors.length === 0,
+    tag: normalizedTag,
+    platform: normalizedPlatform,
+    requireSigning,
+    signingEnabled,
+    notarizationEnabled,
+    allowUnsigned: !requireSigning,
+    errors,
+    warnings,
+    auditMessages
+  };
+}
 
 function isSafeArtifactFilename(name) {
   return (
@@ -420,8 +667,13 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
     ["equaxis-native-macos-universal", "缺少 equaxis-native-macos-universal 产物"],
     ["equaxis-native-linux-x64", "缺少 equaxis-native-linux-x64 产物"],
     ["WIN_CSC_LINK", "缺少 WIN_CSC_LINK 条件签名变量"],
+    ["WIN_CSC_KEY_PASSWORD", "缺少 WIN_CSC_KEY_PASSWORD 证书密码环境变量"],
     ["CSC_LINK", "缺少 CSC_LINK 条件签名变量"],
+    ["CSC_KEY_PASSWORD", "缺少 CSC_KEY_PASSWORD 证书密码环境变量"],
     ["APPLE_ID", "缺少 APPLE_ID 公证凭据变量"],
+    ["APPLE_API_KEY", "缺少 APPLE_API_KEY 公证凭据变量"],
+    ["--mode signing-gate", "缺少 --mode signing-gate 正式 tag 签名硬门禁分流检查"],
+    ["--prerelease", "缺少预发布 --prerelease 标记处理"],
     ["latest*.yml", "缺少 latest*.yml 更新元数据收集"],
     ["*.blockmap", "缺少 *.blockmap 增量差分文件收集"],
     ["SHA256SUMS.txt", "缺少 SHA256SUMS.txt 生成步骤"],
@@ -448,7 +700,10 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
 export function verifyReleaseArtifactsDirectory({
   dir,
   version,
-  requireSigned = false
+  requireSigned = false,
+  tag = null,
+  platform = process.platform,
+  env = process.env
 }) {
   if (!dir || !fs.existsSync(dir)) {
     throw new Error(`发布产物目录不存在: ${dir}`);
@@ -510,10 +765,10 @@ export function verifyReleaseArtifactsDirectory({
   }
 
   if (requireSigned) {
-    // 非零签名占位检查：仅当流水线明确传入 --require-signed 时检查是否存在显式签名回执标记
-    const winSigOk = process.env.WIN_CSC_LINK || process.env.CSC_LINK;
-    if (!winSigOk) {
-      throw new Error("--require-signed 已启用，但环境变量未检测到 WIN_CSC_LINK / CSC_LINK 签名证书配置");
+    const effectiveTag = tag || `v${version}`;
+    const gate = evaluateSigningGate({ tag: effectiveTag, platform, env });
+    if (!gate.ok) {
+      throw new Error(`--require-signed 已启用，签名门禁校验失败: ${gate.errors.join(" | ")}`);
     }
   }
 
@@ -526,25 +781,72 @@ export function verifyReleaseArtifactsDirectory({
   };
 }
 
+function assertTagMatchesManifestVersion(rawTag, manifestVersion) {
+  const parsed = parseReleaseTag(rawTag);
+  if (!parsed.valid) {
+    throw new Error(`发布 Tag 格式非法: "${rawTag}"（必须符合 vX.Y.Z 或 vX.Y.Z-prerelease）`);
+  }
+  const exactMatch = parsed.fullVersion === manifestVersion;
+  const prereleaseCoreMatch = parsed.isPrerelease && parsed.coreVersion === manifestVersion;
+  if (!exactMatch && !prereleaseCoreMatch) {
+    throw new Error(
+      `发布 Tag (${rawTag}) 与清单版本号 (${manifestVersion}) 不匹配（核心版本=${parsed.coreVersion}）`
+    );
+  }
+  return parsed;
+}
+
 /**
- * 执行静态配置门禁（可选附加发布产物目录校验）。
+ * 执行发布工程校验门禁（支持 static | release | signing-gate 三种模式）。
  */
 export function runReleaseSigningVerification({
   repoRoot = defaultRepoRoot,
   mode = "static",
   dir = null,
   version = null,
+  tag = null,
+  platform = process.platform,
+  env = process.env,
   requireSigned = false
 } = {}) {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
   const cargoToml = fs.readFileSync(path.join(repoRoot, "crates", "equaxis-native", "Cargo.toml"), "utf8");
   const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1] ?? "";
+  const desktopVersion = desktopPkg.version;
 
-  if (rootPkg.version !== desktopPkg.version || rootPkg.version !== cargoVersion) {
+  if (!desktopVersion || rootPkg.version !== desktopVersion || desktopVersion !== cargoVersion) {
     throw new Error(
-      `三端版本号未对齐: root=${rootPkg.version}, desktop=${desktopPkg.version}, cargo=${cargoVersion}`
+      `三端版本号未对齐: root=${rootPkg.version}, desktop=${desktopVersion}, cargo=${cargoVersion}`
     );
+  }
+
+  const normalizedTag = typeof tag === "string" ? tag.trim() : "";
+
+  if (mode === "signing-gate") {
+    if (normalizedTag) {
+      const parsed = parseReleaseTag(normalizedTag);
+      if (!parsed.valid) {
+        throw new Error(`发布 Tag 格式非法: "${normalizedTag}"（必须符合 vX.Y.Z 或 vX.Y.Z-prerelease）`);
+      }
+    }
+    const signingGate = evaluateSigningGate({ tag: normalizedTag, platform, env });
+    if (!signingGate.ok) {
+      const err = new Error(signingGate.errors.join(" | "));
+      err.signingGate = signingGate;
+      throw err;
+    }
+    return {
+      ok: true,
+      mode,
+      version: desktopVersion,
+      tag: normalizedTag,
+      signingGate
+    };
+  }
+
+  if (normalizedTag) {
+    assertTagMatchesManifestVersion(normalizedTag, desktopVersion);
   }
 
   const buildReport = verifyDesktopBuildConfig(desktopPkg);
@@ -559,19 +861,24 @@ export function runReleaseSigningVerification({
     const resolvedDir = dir ? path.resolve(dir) : path.join(repoRoot, "release-assets");
     releaseReport = verifyReleaseArtifactsDirectory({
       dir: resolvedDir,
-      version: version || rootPkg.version,
-      requireSigned
+      version: version || desktopVersion,
+      requireSigned,
+      tag: normalizedTag || null,
+      platform,
+      env
     });
   } else if (mode !== "static") {
-    throw new Error(`未知校验模式: ${mode}（仅支持 static | release）`);
+    throw new Error(`未知校验模式: ${mode}（仅支持 static | release | signing-gate）`);
   }
 
   return {
     ok: true,
     mode,
-    version: rootPkg.version,
+    version: desktopVersion,
+    tag: normalizedTag || null,
     build: buildReport,
-    release: releaseReport
+    release: releaseReport,
+    signingGate: normalizedTag ? evaluateSigningGate({ tag: normalizedTag, platform, env }) : null
   };
 }
 
@@ -579,26 +886,45 @@ export function parseCliArgs(argv = []) {
   let mode = "static";
   let dir = null;
   let version = null;
+  let tag = null;
+  let platform = process.platform;
   let json = false;
   let requireSigned = false;
+
+  const readArgValue = (index, flagName) => {
+    if (index + 1 >= argv.length) {
+      throw new Error(`Missing value for ${flagName}`);
+    }
+    return argv[index + 1];
+  };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--mode") {
-      mode = argv[i + 1] ?? "";
+      mode = readArgValue(i, "--mode");
       i += 1;
     } else if (arg.startsWith("--mode=")) {
       mode = arg.slice("--mode=".length);
     } else if (arg === "--dir") {
-      dir = argv[i + 1] ?? "";
+      dir = readArgValue(i, "--dir");
       i += 1;
     } else if (arg.startsWith("--dir=")) {
       dir = arg.slice("--dir=".length);
     } else if (arg === "--version") {
-      version = argv[i + 1] ?? "";
+      version = readArgValue(i, "--version");
       i += 1;
     } else if (arg.startsWith("--version=")) {
       version = arg.slice("--version=".length);
+    } else if (arg === "--tag") {
+      tag = readArgValue(i, "--tag");
+      i += 1;
+    } else if (arg.startsWith("--tag=")) {
+      tag = arg.slice("--tag=".length);
+    } else if (arg === "--platform") {
+      platform = readArgValue(i, "--platform");
+      i += 1;
+    } else if (arg.startsWith("--platform=")) {
+      platform = arg.slice("--platform=".length);
     } else if (arg === "--json") {
       json = true;
     } else if (arg === "--require-signed") {
@@ -608,7 +934,7 @@ export function parseCliArgs(argv = []) {
     }
   }
 
-  return { mode, dir, version, json, requireSigned };
+  return { mode, dir, version, tag, platform, json, requireSigned };
 }
 
 const isEntrypoint =
@@ -616,17 +942,36 @@ const isEntrypoint =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
+  let wantsJson = false;
   try {
     const opts = parseCliArgs(process.argv.slice(2));
+    wantsJson = opts.json;
     const result = runReleaseSigningVerification(opts);
     if (opts.json) {
       console.log(JSON.stringify(result, null, 2));
+    } else if (result.mode === "signing-gate") {
+      for (const msg of result.signingGate.auditMessages) {
+        console.log(msg);
+      }
+      for (const warn of result.signingGate.warnings) {
+        if (process.env.GITHUB_ACTIONS === "true") {
+          console.log(`::warning::${warn}`);
+        } else {
+          console.warn(warn);
+        }
+      }
+      console.log(
+        `release-signing: OK (mode=signing-gate, tag=${result.tag || "<none>"}, platform=${result.signingGate.platform}, requireSigning=${result.signingGate.requireSigning}, signingEnabled=${result.signingGate.signingEnabled}, notarizationEnabled=${result.signingGate.notarizationEnabled}, version=${result.version})`
+      );
     } else {
       console.log(
-        `release-signing: OK (mode=${result.mode}, version=${result.version}, win=[${result.build.winArches.join(",")}], mac=${result.build.macArch}, linux=${result.build.linuxTarget}, publish=${result.build.publish.owner}/${result.build.publish.repo}${result.release ? `, artifacts=${result.release.sha256VerifiedCount}` : ""})`
+        `release-signing: OK (mode=${result.mode}, version=${result.version}${result.tag ? `, tag=${result.tag}` : ""}, win=[${result.build.winArches.join(",")}], mac=${result.build.macArch}, linux=${result.build.linuxTarget}, publish=${result.build.publish.owner}/${result.build.publish.repo}${result.release ? `, artifacts=${result.release.sha256VerifiedCount}` : ""})`
       );
     }
   } catch (err) {
+    if (wantsJson && err && typeof err === "object" && "signingGate" in err && err.signingGate) {
+      console.log(JSON.stringify({ ok: false, mode: "signing-gate", signingGate: err.signingGate }, null, 2));
+    }
     console.error(`release-signing: FAILED - ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }

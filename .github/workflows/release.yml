@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag to verify and attach assets to (e.g. v0.6.0)"
+        description: "Optional release tag to verify and attach assets to (e.g. v1.0.0 or v1.0.0-rc.1)"
         required: false
         type: string
 
@@ -78,21 +78,44 @@ jobs:
             ""
           ).trim();
           if (rawTag) {
-            const expected = rawTag.replace(/^v/, "");
-            if (expected !== rootPkg.version) {
-              throw new Error(`Tag version (${rawTag}) does not match manifest version (${rootPkg.version})`);
+            const tagMatch = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(rawTag);
+            if (!tagMatch) {
+              throw new Error(`Invalid release tag format (${rawTag}): expected vX.Y.Z or vX.Y.Z-prerelease`);
+            }
+            const coreVersion = `${tagMatch[1]}.${tagMatch[2]}.${tagMatch[3]}`;
+            const fullVersion = tagMatch[4] ? `${coreVersion}-${tagMatch[4]}` : coreVersion;
+            const isPrerelease = Boolean(tagMatch[4]);
+            const matchesManifest =
+              fullVersion === rootPkg.version || (isPrerelease && coreVersion === rootPkg.version);
+            if (!matchesManifest) {
+              throw new Error(
+                `Tag version (${rawTag}, core=${coreVersion}) does not match manifest version (${rootPkg.version})`
+              );
             }
           }
           console.log(`Version alignment OK: ${rootPkg.version} (tag=${rawTag || "<none>"})`);
           EOF
 
       - name: Run release verification gates
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           npm run check
           npm test
           npm run eval:bench -- --json
           npm run test:protocols
-          node desktop/scripts/verify-release-signing.mjs --mode static
+          RELEASE_TAG="${INPUT_TAG:-}"
+          if [ -z "$RELEASE_TAG" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME:-}"
+          fi
+          if [ -n "$RELEASE_TAG" ]; then
+            node desktop/scripts/verify-release-signing.mjs --mode static --tag "$RELEASE_TAG"
+          else
+            node desktop/scripts/verify-release-signing.mjs --mode static
+          fi
 
       - name: Build npm release tarball
         shell: bash
@@ -341,6 +364,9 @@ jobs:
       - name: Package Equaxis Desktop installer
         shell: bash
         env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
           EQUAXIS_TARGET_ARCH: ${{ matrix.targetArch }}
           EQUAXIS_NATIVE_BIN: ${{ github.workspace }}/crates/equaxis-native/target/release/${{ matrix.nativeAsset }}
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
@@ -354,24 +380,40 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
+          RELEASE_TAG="${INPUT_TAG:-}"
+          if [ -z "$RELEASE_TAG" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME:-}"
+          fi
+
+          # 正式稳定 tag（vX.Y.Z）缺失签名或公证凭据时直接 fail-closed 终止；
+          # 预发布 tag（如 vX.Y.Z-rc.N）与无 tag workflow_dispatch 允许审计告警后降级 unsigned 构建。
+          node desktop/scripts/verify-release-signing.mjs --mode signing-gate --tag "$RELEASE_TAG" --platform "${{ runner.os }}"
+
           if [ "${{ runner.os }}" = "Windows" ]; then
-            if [ -n "${WIN_CSC_LINK:-}" ] || [ -n "${CSC_LINK:-}" ]; then
+            if [ -n "${WIN_CSC_LINK:-}" ] && [ -n "${WIN_CSC_KEY_PASSWORD:-}" ]; then
               echo "[signing-audit] Windows Authenticode code signing enabled via repository secret."
+            elif [ -n "${AZURE_TENANT_ID:-}" ] && [ -n "${AZURE_CLIENT_ID:-}" ] && { [ -n "${AZURE_CLIENT_SECRET:-}" ] || [ -n "${AZURE_FEDERATED_TOKEN_FILE:-}" ]; } && { [ -n "${AZURE_KEY_VAULT_URI:-}" ] || [ -n "${AZURE_SIGNING_ENDPOINT:-}" ] || [ -n "${AZURE_CODE_SIGNING_ENDPOINT:-}" ] || [ -n "${AZURE_ACCOUNT_NAME:-}" ]; }; then
+              echo "[signing-audit] Windows enterprise Azure signing credentials enabled."
+            elif [ -n "${SM_HOST:-}" ] && [ -n "${SM_API_KEY:-}" ] && [ -n "${SM_CLIENT_CERT_FILE:-}" ] && [ -n "${SM_CLIENT_CERT_PASSWORD:-}" ]; then
+              echo "[signing-audit] Windows enterprise DigiCert KeyLocker credentials enabled."
             else
-              echo "::warning::[signing-audit] WIN_CSC_LINK/CSC_LINK secret not provided; degrading Windows (${{ matrix.targetArch }}) installer to unsigned build."
+              echo "::warning::[signing-audit] WIN_CSC_LINK/WIN_CSC_KEY_PASSWORD secret not provided for ${RELEASE_TAG:-workflow_dispatch}; degrading Windows (${{ matrix.targetArch }}) installer to unsigned build."
               export CSC_IDENTITY_AUTO_DISCOVERY="false"
+              unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD CSC_LINK CSC_KEY_PASSWORD
             fi
           elif [ "${{ runner.os }}" = "macOS" ]; then
-            if [ -n "${CSC_LINK:-}" ]; then
+            if [ -n "${CSC_LINK:-}" ] && [ -n "${CSC_KEY_PASSWORD:-}" ]; then
               echo "[signing-audit] macOS Developer ID code signing enabled via CSC_LINK secret."
-              if [ -n "${APPLE_ID:-}" ] || [ -n "${APPLE_API_KEY:-}" ]; then
+              if [ -n "${APPLE_API_KEY:-}" ] || { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; }; then
                 echo "[signing-audit] Apple notarization credentials detected; notarization enabled."
               else
-                echo "::warning::[signing-audit] APPLE_ID / APPLE_API_KEY secret not provided; macOS universal build will be signed without notarization."
+                echo "::warning::[signing-audit] Incomplete Apple notarization credentials for ${RELEASE_TAG:-workflow_dispatch}; macOS universal build will be signed without notarization."
+                unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
               fi
             else
-              echo "::warning::[signing-audit] CSC_LINK secret not provided; degrading macOS universal installer to unsigned build (notarization skipped)."
+              echo "::warning::[signing-audit] CSC_LINK/CSC_KEY_PASSWORD secret not provided for ${RELEASE_TAG:-workflow_dispatch}; degrading macOS universal installer to unsigned build (notarization skipped)."
               export CSC_IDENTITY_AUTO_DISCOVERY="false"
+              unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
             fi
           else
             echo "[signing-audit] Linux AppImage relies on SHA-256 / SHA-512 release manifest verification."
@@ -541,12 +583,23 @@ jobs:
           console.log(lines.join("\n"));
 
           const tag = process.env.TAG.trim();
-          const ver = tag.replace(/^v/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const rawVer = tag.replace(/^v/, "");
+          const coreVer = rawVer.replace(/-.+$/, "");
           const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
-          const match = changelog.match(new RegExp(`(?:^|\\n)## \\[${ver}\\][^\\n]*\\r?\\n([\\s\\S]*?)(?=\\r?\\n## \\[|$)`));
+          const matchChangelogSection = (sectionVer) => {
+            const escaped = sectionVer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            return changelog.match(new RegExp(`(?:^|\\n)## \\[${escaped}\\][^\\n]*\\r?\\n([\\s\\S]*?)(?=\\r?\\n## \\[|$)`));
+          };
+          let matchedVer = rawVer;
+          let match = matchChangelogSection(rawVer);
+          if (!match && coreVer !== rawVer) {
+            match = matchChangelogSection(coreVer);
+            if (match) matchedVer = coreVer;
+          }
           if (match) {
-            fs.writeFileSync("/tmp/release-notes.md", `## [${tag.replace(/^v/, "")}]\n${match[1].trim()}\n`, "utf8");
-            console.log(`Extracted CHANGELOG section for ${tag}`);
+            const notesHeading = matchedVer === rawVer ? rawVer : `${rawVer} (${coreVer})`;
+            fs.writeFileSync("/tmp/release-notes.md", `## [${notesHeading}]\n${match[1].trim()}\n`, "utf8");
+            console.log(`Extracted CHANGELOG section [${matchedVer}] for ${tag}`);
           }
           EOF
 
@@ -555,30 +608,35 @@ jobs:
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          VER="${TAG#v}"
-          node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --version "$VER"
+          node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag "$TAG"
 
       - name: Upload assets to existing or new GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
+          IS_PRERELEASE: ${{ contains(inputs.tag || github.ref_name, '-') }}
         run: |
+          PRERELEASE_ARGS=()
+          if [ "${IS_PRERELEASE:-false}" = "true" ] || [[ "$TAG" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+            echo "Prerelease tag detected ($TAG); creating GitHub Release with --prerelease."
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; uploading/updating assets..."
             gh release upload "$TAG" release-assets/* --clobber
           elif [ -s /tmp/release-notes.md ]; then
             echo "Creating Release $TAG from CHANGELOG notes..."
-            gh release create "$TAG" release-assets/* --title "Equaxis $TAG" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" release-assets/* --title "Equaxis $TAG" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}"
           else
             echo "Creating Release $TAG with generated notes..."
-            gh release create "$TAG" release-assets/* --title "Equaxis $TAG" --generate-notes
+            gh release create "$TAG" release-assets/* --title "Equaxis $TAG" --generate-notes "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}"
           fi
 
   publish-npm:
     name: Publish npm package (optional on NPM_TOKEN)
     needs: [verify-and-pack, publish-release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
