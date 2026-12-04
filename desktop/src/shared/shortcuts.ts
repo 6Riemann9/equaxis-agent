@@ -309,6 +309,21 @@ export function matchesShortcutEvent(
   return actualKey === wantKey;
 }
 
+/**
+ * 匹配多会话全局快速切换组合键 `Mod+Alt+1..9`（Mac 为 `⌘+⌥+1..9`，Win/Linux 为 `Ctrl+Alt+1..9`），
+ * 优先依据物理键码 `e.code` 识别数字键，兼容 macOS `Option` 死键字符映射。命中时返回 `0..8` 槽位索引。
+ */
+export function matchSessionSlotShortcut(e: ShortcutKeyboardLikeEvent): number | null {
+  if (!(e.ctrlKey || e.metaKey) || !e.altKey || e.shiftKey) {
+    return null;
+  }
+  const primary = extractKeyFromEvent(e);
+  if (!primary || !/^[1-9]$/.test(primary)) {
+    return null;
+  }
+  return Number(primary) - 1;
+}
+
 function isDarwinClient(): boolean {
   if (typeof navigator !== "undefined" && typeof navigator.platform === "string") {
     return /mac/i.test(navigator.platform);

@@ -151,6 +151,17 @@ pub struct GitDiscardParams {
     pub file_path: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiscardHunkParams {
+    pub cwd: String,
+    pub file_path: String,
+    pub hunk_index: usize,
+    pub old_start: Option<usize>,
+    pub new_start: Option<usize>,
+    pub staged: Option<bool>,
+}
+
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OkResult {
@@ -258,6 +269,73 @@ fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<Output, String> {
         return Err(format!("git {:?} failed: {}", args, detail));
     }
     Ok(out)
+}
+
+fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Output, String> {
+    let mut cmd = build_git_command(cwd, args);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn git {:?}: {}", args, e))?;
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let payload = input.to_vec();
+    let in_handle = std::thread::spawn(move || {
+        use std::io::Write as _;
+        if let Some(mut w) = stdin_pipe {
+            let _ = w.write_all(&payload);
+            let _ = w.flush();
+        }
+    });
+    let out_handle = std::thread::spawn(move || match stdout_pipe {
+        Some(r) => read_pipe_bounded(r, MAX_GIT_OUTPUT_BYTES),
+        None => Vec::new(),
+    });
+    let err_handle = std::thread::spawn(move || match stderr_pipe {
+        Some(r) => read_pipe_bounded(r, 256 * 1024),
+        None => Vec::new(),
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= GIT_CMD_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait().map_err(|e| format!("git {:?} timed out: {}", args, e))?;
+                    let _ = in_handle.join();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("git {:?} timed out after {:?}", args, GIT_CMD_TIMEOUT));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = in_handle.join();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Failed waiting for git {:?}: {}", args, e));
+            }
+        }
+    };
+
+    let _ = in_handle.join();
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
@@ -1345,6 +1423,152 @@ pub fn git_discard(params: GitDiscardParams) -> Result<OkResult, String> {
     Ok(OkResult { ok: true })
 }
 
+/// Extract a single raw-byte hunk patch (preserving CRLF and `\ No newline` markers) for `git apply --reverse`.
+fn extract_single_hunk_patch(
+    raw_diff: &[u8],
+    hunk_index: usize,
+    expected_old_start: Option<usize>,
+    expected_new_start: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    if raw_diff.is_empty() {
+        return Err("No diff hunks available for this file".to_string());
+    }
+
+    let mut header_bytes: Vec<u8> = Vec::new();
+    let mut hunks: Vec<(Vec<u8>, (usize, usize, usize, usize))> = Vec::new();
+    let mut seen_hunk = false;
+
+    for line in raw_diff.split_inclusive(|&b| b == b'\n') {
+        if !seen_hunk
+            && (line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch"))
+        {
+            return Err("Hunk-level discard is not supported for binary files".to_string());
+        }
+
+        if line.starts_with(b"@@ ") {
+            let lossy = String::from_utf8_lossy(line);
+            let trimmed = lossy.trim_end_matches(&['\r', '\n'][..]);
+            let parsed = parse_hunk_header(trimmed)
+                .ok_or_else(|| format!("Malformed diff hunk header: {}", trimmed))?;
+            seen_hunk = true;
+            let mut buf = Vec::with_capacity(line.len());
+            buf.extend_from_slice(line);
+            hunks.push((buf, parsed));
+            continue;
+        }
+
+        if !seen_hunk {
+            header_bytes.extend_from_slice(line);
+        } else if let Some((buf, _)) = hunks.last_mut() {
+            buf.extend_from_slice(line);
+        }
+    }
+
+    if hunks.is_empty() {
+        return Err("No diff hunks found in file diff".to_string());
+    }
+
+    let (target_hunk, (old_start, _, new_start, _)) = hunks
+        .get(hunk_index)
+        .ok_or_else(|| format!("Hunk index {} is out of range ({} hunks)", hunk_index, hunks.len()))?;
+
+    if let Some(exp_old) = expected_old_start {
+        if *old_start != exp_old {
+            return Err("Hunk no longer matches current diff; please refresh".to_string());
+        }
+    }
+    if let Some(exp_new) = expected_new_start {
+        if *new_start != exp_new {
+            return Err("Hunk no longer matches current diff; please refresh".to_string());
+        }
+    }
+
+    let mut patch = Vec::with_capacity(header_bytes.len() + target_hunk.len() + 1);
+    patch.extend_from_slice(&header_bytes);
+    patch.extend_from_slice(target_hunk);
+    if !patch.ends_with(b"\n") {
+        patch.push(b'\n');
+    }
+    Ok(patch)
+}
+
+fn run_git_apply_reverse(repo_root: &Path, extra_flag: Option<&str>, patch: &[u8]) -> Result<(), String> {
+    let mut args = vec!["apply", "--reverse", "--whitespace=nowarn"];
+    if let Some(flag) = extra_flag {
+        args.push(flag);
+    }
+    args.push("-");
+    let out = run_git_with_stdin(repo_root, &args, patch)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("git {:?} failed: {}", args, detail));
+    }
+    Ok(())
+}
+
+/// Discard uncommitted changes for a single diff hunk in a tracked text file inside the sandbox.
+pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String> {
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+    let clean_rel = path_guard::validate_non_empty_rel_path(&params.file_path)?;
+    let rel_slash = path_guard::normalize_rel_slashes(&clean_rel);
+
+    // Ensure the target path resolves strictly inside the repository sandbox.
+    let _safe_target = path_guard::resolve_sandboxed_path_allow_missing(&canon_cwd, &rel_slash)?;
+
+    let has_head = run_git(&canon_cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_head {
+        return Err("Hunk-level discard is only supported for modified tracked text files".to_string());
+    }
+
+    let tracked_out = run_git(&canon_cwd, &["ls-tree", "-r", "--name-only", "HEAD", "--", &rel_slash])?;
+    if !tracked_out.status.success()
+        || String::from_utf8_lossy(&tracked_out.stdout).trim().is_empty()
+    {
+        return Err("Hunk-level discard is only supported for modified tracked text files".to_string());
+    }
+
+    let mut diff_args: Vec<&str> = vec!["diff", "--unified=3", "--no-color", "--no-ext-diff"];
+    match params.staged {
+        Some(true) => diff_args.push("--cached"),
+        Some(false) => {}
+        None => diff_args.push("HEAD"),
+    }
+    diff_args.push("--");
+    diff_args.push(&rel_slash);
+
+    let diff_out = run_git_checked(&canon_cwd, &diff_args)?;
+    let patch = extract_single_hunk_patch(
+        &diff_out.stdout,
+        params.hunk_index,
+        params.old_start,
+        params.new_start,
+    )?;
+
+    let repo_root = git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone());
+    match params.staged {
+        Some(true) => run_git_apply_reverse(&repo_root, Some("--cached"), &patch)?,
+        Some(false) => run_git_apply_reverse(&repo_root, None, &patch)?,
+        None => {
+            let has_staged = run_git(&canon_cwd, &["diff", "--cached", "--quiet", "--", &rel_slash])
+                .map(|o| !o.status.success())
+                .unwrap_or(false);
+            if has_staged {
+                if run_git_apply_reverse(&repo_root, Some("--index"), &patch).is_err() {
+                    run_git_apply_reverse(&repo_root, None, &patch)?;
+                }
+            } else {
+                run_git_apply_reverse(&repo_root, None, &patch)?;
+            }
+        }
+    }
+
+    Ok(OkResult { ok: true })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1553,5 +1777,162 @@ diff --git a/single.txt b/single.txt
         })
         .unwrap();
         assert!(!clean_status.dirty);
+    }
+
+    fn init_temp_git_repo(prefix: &str) -> TempDirGuard {
+        let guard = TempDirGuard::new(prefix);
+        run_git_checked(&guard.path, &["init", "-b", "main"]).unwrap();
+        run_git_checked(&guard.path, &["config", "user.email", "test@equaxis.dev"]).unwrap();
+        run_git_checked(&guard.path, &["config", "user.name", "Equaxis Test"]).unwrap();
+        run_git_checked(&guard.path, &["config", "core.autocrlf", "false"]).unwrap();
+        guard
+    }
+
+    #[test]
+    fn git_discard_hunk_reverts_target_hunk_preserves_other_and_rejects_stale() {
+        let guard = init_temp_git_repo("equaxis-hunk-revert");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let original_lines: Vec<String> = (1..=30).map(|n| format!("line {}", n)).collect();
+        let original = format!("{}\n", original_lines.join("\n"));
+        fs::write(repo.join("multi.txt"), &original).unwrap();
+        run_git_checked(repo, &["add", "multi.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init multi"]).unwrap();
+
+        let mut modified_lines = original_lines.clone();
+        modified_lines[1] = "line 2 edited".to_string();
+        modified_lines[27] = "line 28 edited".to_string();
+        let modified = format!("{}\n", modified_lines.join("\n"));
+        fs::write(repo.join("multi.txt"), &modified).unwrap();
+
+        let diff0 = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(diff0.files.len(), 1);
+        assert_eq!(diff0.files[0].hunks.len(), 2);
+
+        // Stale offsets must be rejected without modifying working tree
+        let h1 = &diff0.files[0].hunks[1];
+        let stale_err = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 1,
+            old_start: Some(h1.old_start + 5),
+            new_start: Some(h1.new_start),
+            staged: None,
+        })
+        .unwrap_err();
+        assert!(stale_err.contains("no longer matches"));
+        assert_eq!(fs::read_to_string(repo.join("multi.txt")).unwrap(), modified);
+
+        // Revert only hunk 1; hunk 0 must remain untouched
+        git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 1,
+            old_start: Some(h1.old_start),
+            new_start: Some(h1.new_start),
+            staged: None,
+        })
+        .unwrap();
+        let after_first = fs::read_to_string(repo.join("multi.txt")).unwrap();
+        assert!(after_first.contains("line 2 edited"));
+        assert!(!after_first.contains("line 28 edited"));
+
+        // Revert remaining hunk 0 cleanly back to HEAD
+        let diff1 = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(diff1.files[0].hunks.len(), 1);
+        let h0 = &diff1.files[0].hunks[0];
+        git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(h0.old_start),
+            new_start: Some(h0.new_start),
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(repo.join("multi.txt")).unwrap(), original);
+        assert!(!git_status(GitCwdParams { cwd: cwd_str }).unwrap().dirty);
+    }
+
+    #[test]
+    fn git_discard_hunk_reverts_staged_hunk_and_preserves_crlf_and_blocks_invalid() {
+        let guard = init_temp_git_repo("equaxis-hunk-edge");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let crlf_base = (1..=26)
+            .map(|n| format!("row {}", n))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        fs::write(repo.join("crlf.txt"), crlf_base.as_bytes()).unwrap();
+        fs::write(repo.join("untracked.txt"), "brand new\n").unwrap();
+        run_git_checked(repo, &["add", "crlf.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init crlf"]).unwrap();
+
+        let mut crlf_rows: Vec<String> = (1..=26).map(|n| format!("row {}", n)).collect();
+        crlf_rows[0] = "row 1 staged".to_string();
+        crlf_rows[24] = "row 25 staged".to_string();
+        let crlf_edited = crlf_rows.join("\r\n") + "\r\n";
+        fs::write(repo.join("crlf.txt"), crlf_edited.as_bytes()).unwrap();
+        run_git_checked(repo, &["add", "crlf.txt"]).unwrap();
+
+        let diff = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("crlf.txt".to_string()),
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(diff.files[0].hunks.len(), 2);
+
+        // Revert staged hunk 1 via default staged=None (--index path) while keeping hunk 0 and CRLF intact
+        git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "crlf.txt".to_string(),
+            hunk_index: 1,
+            old_start: Some(diff.files[0].hunks[1].old_start),
+            new_start: Some(diff.files[0].hunks[1].new_start),
+            staged: None,
+        })
+        .unwrap();
+
+        let raw_after = fs::read_to_string(repo.join("crlf.txt")).unwrap();
+        assert!(raw_after.contains("row 1 staged\r\n"));
+        assert!(raw_after.contains("row 25\r\n"));
+        assert!(!raw_after.contains("row 25 staged"));
+        assert_eq!(raw_after.matches('\r').count(), raw_after.matches('\n').count());
+
+        // Reject traversal & untracked file
+        let trav = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "../escape.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: None,
+        });
+        assert!(trav.is_err());
+
+        let untracked = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str,
+            file_path: "untracked.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: None,
+        })
+        .unwrap_err();
+        assert!(untracked.contains("tracked text files"));
     }
 }

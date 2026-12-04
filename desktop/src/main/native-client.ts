@@ -457,6 +457,17 @@ export class NativeClient {
     return await this.request<{ ok: boolean }>("git.discard", params);
   }
 
+  async gitDiscardHunk(params: {
+    cwd: string;
+    filePath: string;
+    hunkIndex: number;
+    oldStart?: number;
+    newStart?: number;
+    staged?: boolean;
+  }): Promise<{ ok: boolean }> {
+    return await this.request<{ ok: boolean }>("git.discardHunk", params);
+  }
+
   async ptySpawn(params: {
     cwd: string;
     cols: number;

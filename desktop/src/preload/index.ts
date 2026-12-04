@@ -35,6 +35,7 @@ const api: EquaxisDesktopApi = {
   gitWorktreeCreate: (params) => ipcRenderer.invoke("equaxis:gitWorktreeCreate", params),
   gitWorktreeRemove: (params) => ipcRenderer.invoke("equaxis:gitWorktreeRemove", params),
   gitDiscard: (params) => ipcRenderer.invoke("equaxis:gitDiscard", params),
+  gitDiscardHunk: (params) => ipcRenderer.invoke("equaxis:gitDiscardHunk", params),
 
   ptySpawn: (params) => ipcRenderer.invoke("equaxis:ptySpawn", params),
   ptyWrite: (params) => ipcRenderer.invoke("equaxis:ptyWrite", params),

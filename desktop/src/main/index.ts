@@ -170,6 +170,7 @@ function registerIpcHandlers(
     "gitWorktreeCreate",
     "gitWorktreeRemove",
     "gitDiscard",
+    "gitDiscardHunk",
     "ptySpawn",
     "ptyWrite",
     "ptyResize",

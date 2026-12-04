@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -246,5 +247,72 @@ test(
       /traversal|outside|sandbox|\.\./i
     );
     assert.equal(fs.existsSync(path.join(sandboxParent, "escape.txt")), false);
+
+    // 真实 equaxis-native.exe gitDiff + gitDiscardHunk 端到端局部回滚验证
+    const gitRepoParent = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-hunk-"));
+    t.after(() => {
+      fs.rmSync(gitRepoParent, { recursive: true, force: true });
+    });
+    const runGit = (args) =>
+      execFileSync("git", args, { cwd: gitRepoParent, stdio: "pipe", encoding: "utf8" });
+
+    runGit(["init", "-b", "main"]);
+    runGit(["config", "user.email", "test@equaxis.dev"]);
+    runGit(["config", "user.name", "Equaxis Test"]);
+    runGit(["config", "core.autocrlf", "false"]);
+
+    const baseLines = Array.from({ length: 30 }, (_, i) => `line-${i + 1}`);
+    fs.writeFileSync(path.join(gitRepoParent, "demo.txt"), `${baseLines.join("\n")}\n`, "utf8");
+    runGit(["add", "demo.txt"]);
+    runGit(["commit", "-m", "init"]);
+
+    const editedLines = [...baseLines];
+    editedLines[1] = "line-2-modified";
+    editedLines[27] = "line-28-modified";
+    fs.writeFileSync(path.join(gitRepoParent, "demo.txt"), `${editedLines.join("\n")}\n`, "utf8");
+
+    const diffBefore = await client.gitDiff({ cwd: gitRepoParent, filePath: "demo.txt" });
+    assert.equal(diffBefore.files.length, 1);
+    assert.equal(diffBefore.files[0].hunks.length, 2);
+
+    // 撤销第 2 个 hunk（index=1），第 1 个 hunk 必须完整保留
+    await client.gitDiscardHunk({
+      cwd: gitRepoParent,
+      filePath: "demo.txt",
+      hunkIndex: 1,
+      oldStart: diffBefore.files[0].hunks[1].oldStart,
+      newStart: diffBefore.files[0].hunks[1].newStart
+    });
+
+    const afterHunk1 = fs.readFileSync(path.join(gitRepoParent, "demo.txt"), "utf8");
+    assert.match(afterHunk1, /line-2-modified/);
+    assert.doesNotMatch(afterHunk1, /line-28-modified/);
+
+    // 传入过期的 oldStart 应拒绝执行
+    await assert.rejects(
+      () =>
+        client.gitDiscardHunk({
+          cwd: gitRepoParent,
+          filePath: "demo.txt",
+          hunkIndex: 0,
+          oldStart: diffBefore.files[0].hunks[0].oldStart + 99,
+          newStart: diffBefore.files[0].hunks[0].newStart
+        }),
+      /no longer matches/i
+    );
+
+    // 撤销第 1 个 hunk（index=0），仓库恢复干净状态
+    const diffAfter = await client.gitDiff({ cwd: gitRepoParent, filePath: "demo.txt" });
+    assert.equal(diffAfter.files[0].hunks.length, 1);
+    await client.gitDiscardHunk({
+      cwd: gitRepoParent,
+      filePath: "demo.txt",
+      hunkIndex: 0,
+      oldStart: diffAfter.files[0].hunks[0].oldStart,
+      newStart: diffAfter.files[0].hunks[0].newStart
+    });
+
+    const finalStatus = await client.gitStatus({ cwd: gitRepoParent });
+    assert.equal(finalStatus.dirty, false);
   }
 );

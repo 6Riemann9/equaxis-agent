@@ -161,6 +161,7 @@ fn dispatch_request(
             to_json(git_engine::git_worktree_remove(decode_params(params)?)?)
         }
         "git.discard" => to_json(git_engine::git_discard(decode_params(params)?)?),
+        "git.discardHunk" => to_json(git_engine::git_discard_hunk(decode_params(params)?)?),
         "pty.spawn" => to_json(pty.spawn(decode_params(params)?)?),
         "pty.write" => to_json(pty.write(decode_params(params)?)?),
         "pty.resize" => to_json(pty.resize(decode_params(params)?)?),

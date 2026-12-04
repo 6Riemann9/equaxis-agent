@@ -1021,6 +1021,14 @@ export interface EquaxisDesktopApi {
     force?: boolean;
   }): Promise<{ ok: boolean }>;
   gitDiscard(params: { cwd: string; filePath: string }): Promise<{ ok: boolean }>;
+  gitDiscardHunk(params: {
+    cwd: string;
+    filePath: string;
+    hunkIndex: number;
+    oldStart?: number;
+    newStart?: number;
+    staged?: boolean;
+  }): Promise<{ ok: boolean }>;
 
   ptySpawn(params: { cwd: string; cols: number; rows: number; shell?: string }): Promise<PtySpawnResult>;
   ptyWrite(params: { id: string; dataBase64: string }): Promise<void>;

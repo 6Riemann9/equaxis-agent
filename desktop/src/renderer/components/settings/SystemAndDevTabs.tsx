@@ -530,6 +530,11 @@ export const ShortcutsTab: React.FC = () => {
   );
 
   const builtinLocalShortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
+    {
+      keys: (formatShortcutForDisplay("Mod+Alt+1") || "Ctrl+Alt+1").replace(/1$/, "1–9"),
+      descZh: "快速切换到前 9 个活跃会话",
+      descEn: "Quick-switch to active sessions 1–9"
+    },
     { keys: formatShortcutForDisplay("Mod+S") || "Ctrl+S", descZh: "保存当前编辑器打开的文件", descEn: "Save active file in editor" },
     { keys: formatShortcutForDisplay("Mod+U") || "Ctrl+U", descZh: "添加图片或文件附件到输入框", descEn: "Attach files or images in composer" },
     { keys: `${formatShortcutForDisplay("Mod") === "⌘" ? "⌘" : "Ctrl"}+Click`, descZh: "分屏对比所选会话", descEn: "Compare session side-by-side" },

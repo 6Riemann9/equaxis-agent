@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import { desktopRoot, loadMainModule, loadSharedModule, repoRoot } from "./load-main.mjs";
 
 const {
@@ -11,6 +13,7 @@ const {
   findShortcutConflicts,
   formatShortcutForDisplay,
   keyEventToShortcutCombo,
+  matchSessionSlotShortcut,
   matchesShortcutEvent,
   normalizeShortcutCombo
 } = await loadSharedModule("shortcuts");
@@ -594,4 +597,145 @@ rl.on("line", (line) => {
   assert.equal(lines[1].ALL_PROXY, null);
   assert.ok(dispatchedNative.some((n) => n.event === "agentCompleted"));
   assert.ok(dispatchedFetchUrls.some((u) => u.includes("hooks.example.com/rt")));
+});
+
+test("matchSessionSlotShortcut & orderQuickSwitchSessions handle Mod+Alt+1..9 across OS keymaps and sort modes", async (t) => {
+  // macOS Cmd+Option+1 会触发死键字符 `¡`，需通过 physical code Digit1 正确识别为槽位 0
+  assert.equal(
+    matchSessionSlotShortcut({
+      key: "¡",
+      code: "Digit1",
+      ctrlKey: false,
+      metaKey: true,
+      altKey: true,
+      shiftKey: false
+    }),
+    0
+  );
+  // Windows/Linux Ctrl+Alt+9 -> 槽位 8
+  assert.equal(
+    matchSessionSlotShortcut({
+      key: "9",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: true,
+      shiftKey: false
+    }),
+    8
+  );
+  // 含 Shift、缺 Alt 或按 0 均应拒绝
+  assert.equal(
+    matchSessionSlotShortcut({
+      key: "1",
+      code: "Digit1",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: true,
+      shiftKey: true
+    }),
+    null
+  );
+  assert.equal(
+    matchSessionSlotShortcut({
+      key: "1",
+      code: "Digit1",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false
+    }),
+    null
+  );
+  assert.equal(
+    matchSessionSlotShortcut({
+      key: "0",
+      code: "Digit0",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: true,
+      shiftKey: false
+    }),
+    null
+  );
+
+  // 加载纯函数 session-order.ts 校验活跃过滤、置顶优先与三种排序模式
+  const cacheDir = path.join(desktopRoot, "node_modules", ".cache", `session-order-${process.pid}`);
+  fs.mkdirSync(cacheDir, { recursive: true });
+  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "renderer", "lib", "session-order.ts")],
+    outdir: cacheDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    splitting: false,
+    platform: "neutral",
+    format: "esm",
+    target: "node22",
+    logLevel: "silent"
+  });
+  const { orderQuickSwitchSessions } = await import(
+    pathToFileURL(path.join(cacheDir, "session-order.mjs")).href
+  );
+
+  const sessions = [
+    {
+      id: "s-archived",
+      path: "/a",
+      cwd: "/w",
+      name: "Archived Zeta",
+      createdAt: "2026-12-01T00:00:00Z",
+      updatedAt: "2026-12-04T12:00:00Z",
+      messageCount: 1,
+      isRunning: false
+    },
+    {
+      id: "s-older-pinned",
+      path: "/b",
+      cwd: "/w",
+      name: "Charlie",
+      createdAt: "2026-12-02T00:00:00Z",
+      updatedAt: "2026-12-04T08:00:00Z",
+      messageCount: 1,
+      isRunning: false
+    },
+    {
+      id: "s-newest",
+      path: "/c",
+      cwd: "/w",
+      name: "Bravo",
+      createdAt: "2026-12-03T00:00:00Z",
+      updatedAt: "2026-12-04T11:00:00Z",
+      messageCount: 1,
+      isRunning: false
+    },
+    {
+      id: "s-alpha",
+      path: "/d",
+      cwd: "/w",
+      name: "Alpha",
+      createdAt: "2026-12-04T00:00:00Z",
+      updatedAt: "2026-12-04T09:00:00Z",
+      messageCount: 1,
+      isRunning: false
+    }
+  ];
+  const meta = {
+    "s-archived": { archived: true, pinned: true },
+    "s-older-pinned": { pinned: true },
+    "s-newest": {},
+    "s-alpha": {}
+  };
+
+  assert.deepEqual(
+    orderQuickSwitchSessions(sessions, meta, "updated").map((s) => s.id),
+    ["s-older-pinned", "s-newest", "s-alpha"]
+  );
+  assert.deepEqual(
+    orderQuickSwitchSessions(sessions, meta, "created").map((s) => s.id),
+    ["s-older-pinned", "s-alpha", "s-newest"]
+  );
+  assert.deepEqual(
+    orderQuickSwitchSessions(sessions, meta, "name").map((s) => s.id),
+    ["s-older-pinned", "s-alpha", "s-newest"]
+  );
 });
