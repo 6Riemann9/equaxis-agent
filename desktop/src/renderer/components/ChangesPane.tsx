@@ -21,7 +21,7 @@ import {
   X,
   Zap
 } from "lucide-react";
-import type { GitDiffFile, GitDiffLine } from "@shared/protocol";
+import type { GitDiffFile, GitDiffHunk, GitDiffLine } from "@shared/protocol";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
@@ -73,6 +73,9 @@ interface ActiveDraft {
   codeSnippet: string;
 }
 
+type ProcessedDiffHunk = GitDiffHunk & { rawHunkIndex: number };
+type ProcessedDiffFile = Omit<GitDiffFile, "hunks"> & { hunks: ProcessedDiffHunk[] };
+
 export const ChangesPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const gitStatus = useDesktopStore((s) => s.gitStatus);
@@ -81,6 +84,7 @@ export const ChangesPane: React.FC = () => {
   const addReviewComment = useDesktopStore((s) => s.addReviewComment);
   const removeReviewComment = useDesktopStore((s) => s.removeReviewComment);
   const discardGitFile = useDesktopStore((s) => s.discardGitFile);
+  const discardGitHunk = useDesktopStore((s) => s.discardGitHunk);
   const refreshGit = useDesktopStore((s) => s.refreshGit);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
@@ -100,6 +104,9 @@ export const ChangesPane: React.FC = () => {
   const [draft, setDraft] = useState<ActiveDraft | null>(null);
   const [commentBody, setCommentBody] = useState("");
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+  const [confirmDiscardHunkKey, setConfirmDiscardHunkKey] = useState<string | null>(null);
+  const [discardingHunkKey, setDiscardingHunkKey] = useState<string | null>(null);
+  const [hunkDiscardError, setHunkDiscardError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [paneWidth, setPaneWidth] = useState(720);
 
@@ -145,19 +152,23 @@ export const ChangesPane: React.FC = () => {
 
   const rawFiles = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
 
-  const processedFiles = useMemo<GitDiffFile[]>(() => {
+  useEffect(() => {
+    setConfirmDiscardHunkKey(null);
+  }, [rawFiles]);
+
+  const processedFiles = useMemo<ProcessedDiffFile[]>(() => {
     const q = findQuery.trim().toLowerCase();
     return rawFiles
       .map((file) => {
-        const hunks = file.hunks
-          .map((hunk) => {
+        const hunks: ProcessedDiffHunk[] = file.hunks
+          .map((hunk, rawHunkIndex) => {
             const filteredLines = hunk.lines.filter((line) => {
               if (hideWhitespace && line.type !== "context" && line.content.trim() === "") {
                 return false;
               }
               return true;
             });
-            return { ...hunk, lines: filteredLines };
+            return { ...hunk, rawHunkIndex, lines: filteredLines };
           })
           .filter((hunk) => {
             if (!q) return hunk.lines.length > 0 || file.binary;
@@ -206,10 +217,30 @@ export const ChangesPane: React.FC = () => {
 
   const handleRefresh = async () => {
     setRefreshing(true);
+    setHunkDiscardError(null);
     try {
       await refreshGit();
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleConfirmDiscardHunk = async (filePath: string, hunk: ProcessedDiffHunk) => {
+    const hunkKey = `${filePath}::${hunk.rawHunkIndex}`;
+    setConfirmDiscardHunkKey(null);
+    setHunkDiscardError(null);
+    setDiscardingHunkKey(hunkKey);
+    try {
+      await discardGitHunk({
+        filePath,
+        hunkIndex: hunk.rawHunkIndex,
+        oldStart: hunk.oldStart,
+        newStart: hunk.newStart
+      });
+    } catch (err) {
+      setHunkDiscardError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscardingHunkKey((cur) => (cur === hunkKey ? null : cur));
     }
   };
 
@@ -716,6 +747,19 @@ export const ChangesPane: React.FC = () => {
         </div>
       )}
 
+      {hunkDiscardError && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[11px] text-[var(--status-danger)]">
+          <span className="truncate">{hunkDiscardError}</span>
+          <button
+            type="button"
+            onClick={() => setHunkDiscardError(null)}
+            className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
       {/* Main Split Stage: File list + Diff Hunks */}
       <div
         className={`flex min-h-0 flex-1 overflow-hidden ${
@@ -801,10 +845,51 @@ export const ChangesPane: React.FC = () => {
                         {translate(locale, "diffBinary")}
                       </div>
                     ) : (
-                      file.hunks.map((hunk, hIdx) => (
-                        <div key={`${file.path}-hunk-${hIdx}`}>
-                          <div className="border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/45 px-3 py-0.5 text-[10.5px] text-[var(--accent-primary)]">
-                            {hunk.header}
+                      file.hunks.map((hunk, hIdx) => {
+                        const hunkKey = `${file.path}::${hunk.rawHunkIndex}`;
+                        const isConfirmingHunk = confirmDiscardHunkKey === hunkKey;
+                        const isDiscardingHunk = discardingHunkKey === hunkKey;
+                        return (
+                        <div key={`${file.path}-hunk-${hunk.rawHunkIndex}`}>
+                          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/45 px-3 py-0.5 text-[10.5px] text-[var(--accent-primary)]">
+                            <span className="min-w-0 truncate">{hunk.header}</span>
+                            {file.status === "modified" && (
+                              <div className="flex shrink-0 items-center gap-1 font-sans">
+                                {isConfirmingHunk ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      data-testid={`diff-hunk-confirm-btn-${hunk.rawHunkIndex}`}
+                                      disabled={isDiscardingHunk}
+                                      onClick={() => void handleConfirmDiscardHunk(file.path, hunk)}
+                                      className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20 disabled:opacity-50"
+                                    >
+                                      {translate(locale, "diffDiscardHunkConfirm")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDiscardHunkKey(null)}
+                                      aria-label={translate(locale, "diffCommentCancel")}
+                                      className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    data-testid={`diff-hunk-discard-btn-${hunk.rawHunkIndex}`}
+                                    disabled={isDiscardingHunk}
+                                    onClick={() => setConfirmDiscardHunkKey(hunkKey)}
+                                    title={translate(locale, "diffDiscardHunk")}
+                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.2 text-[10px] text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50"
+                                  >
+                                    <RotateCcw className="h-2.5 w-2.5" />
+                                    <span>{translate(locale, "diffDiscardHunk")}</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
 
                           {layoutMode === "unified" ? (
@@ -959,7 +1044,8 @@ export const ChangesPane: React.FC = () => {
                             </div>
                           )}
                         </div>
-                      ))
+                        );
+                      })
                     ))}
                 </div>
               );

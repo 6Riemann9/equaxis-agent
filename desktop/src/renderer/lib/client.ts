@@ -291,6 +291,7 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     gitWorktreeCreate: (params) => rpcCall<GitWorktreeCreateResult>("gitWorktreeCreate", params),
     gitWorktreeRemove: (params) => rpcCall<{ ok: boolean }>("gitWorktreeRemove", params),
     gitDiscard: (params) => rpcCall<{ ok: boolean }>("gitDiscard", params),
+    gitDiscardHunk: (params) => rpcCall<{ ok: boolean }>("gitDiscardHunk", params),
 
     ptySpawn: (params) => rpcCall<PtySpawnResult>("ptySpawn", params),
     ptyWrite: (params) => rpcCall<void>("ptyWrite", params),

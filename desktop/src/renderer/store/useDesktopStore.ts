@@ -640,6 +640,13 @@ export interface DesktopState {
   setEditorDraft: (relPath: string, content: string) => void;
   saveFileEditor: (relPath: string) => Promise<boolean>;
   discardGitFile: (filePath: string) => Promise<void>;
+  discardGitHunk: (params: {
+    filePath: string;
+    hunkIndex: number;
+    oldStart?: number;
+    newStart?: number;
+    staged?: boolean;
+  }) => Promise<void>;
   createWorktree: (branch: string, includeSync?: boolean) => Promise<void>;
   removeWorktree: (worktreePath: string, force?: boolean) => Promise<void>;
 
@@ -1665,6 +1672,48 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     await api.gitDiscard({ cwd, filePath });
     if (get().cwd === cwd) {
       await get().refreshGit(cwd);
+    }
+  },
+
+  discardGitHunk: async (params) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const api = getDesktopClient();
+    await api.gitDiscardHunk({
+      cwd,
+      filePath: params.filePath,
+      hunkIndex: params.hunkIndex,
+      oldStart: params.oldStart,
+      newStart: params.newStart,
+      staged: params.staged
+    });
+    if (get().cwd !== cwd) return;
+    await get().refreshGit(cwd);
+
+    // 若当前编辑器正打开该文件且无未保存草稿，同步刷新编辑器预览内容
+    const normTarget = params.filePath.replace(/\\/g, "/");
+    const activePath = get().activeEditorPath;
+    if (
+      activePath &&
+      activePath.replace(/\\/g, "/") === normTarget &&
+      !get().editorDirty[activePath]
+    ) {
+      try {
+        const refreshed = await api.fsRead({ root: cwd, relPath: activePath, maxBytes: 512 * 1024 });
+        if (get().cwd === cwd) {
+          set((state) => ({
+            previewFile: refreshed,
+            editorDrafts: state.editorDirty[refreshed.relPath]
+              ? state.editorDrafts
+              : {
+                  ...state.editorDrafts,
+                  [refreshed.relPath]: refreshed.content
+                }
+          }));
+        }
+      } catch {
+        // ignore background preview refresh failure
+      }
     }
   },
 

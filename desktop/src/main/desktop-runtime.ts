@@ -163,6 +163,7 @@ export type DesktopRpcMethod =
   | "gitWorktreeCreate"
   | "gitWorktreeRemove"
   | "gitDiscard"
+  | "gitDiscardHunk"
   | "ptySpawn"
   | "ptyWrite"
   | "ptyResize"
@@ -671,6 +672,18 @@ export class DesktopRuntime {
   async gitDiscard(params: { cwd: string; filePath: string }): Promise<{ ok: boolean }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
     return await this.nativeClient.gitDiscard({ ...params, cwd });
+  }
+
+  async gitDiscardHunk(params: {
+    cwd: string;
+    filePath: string;
+    hunkIndex: number;
+    oldStart?: number;
+    newStart?: number;
+    staged?: boolean;
+  }): Promise<{ ok: boolean }> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await this.nativeClient.gitDiscardHunk({ ...params, cwd });
   }
 
   async ptySpawn(params: {
@@ -1522,6 +1535,17 @@ export class DesktopRuntime {
         );
       case "gitDiscard":
         return await this.gitDiscard(p as { cwd: string; filePath: string });
+      case "gitDiscardHunk":
+        return await this.gitDiscardHunk(
+          p as {
+            cwd: string;
+            filePath: string;
+            hunkIndex: number;
+            oldStart?: number;
+            newStart?: number;
+            staged?: boolean;
+          }
+        );
       case "ptySpawn":
         return await this.ptySpawn(p as { cwd: string; cols: number; rows: number; shell?: string });
       case "ptyWrite":
