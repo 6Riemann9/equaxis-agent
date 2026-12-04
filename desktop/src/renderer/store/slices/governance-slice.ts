@@ -1,0 +1,410 @@
+import type {
+  ApprovalItem,
+  DesktopSettings,
+  DesktopSettingsPatch,
+  ScheduledTaskItem,
+  UpdateCheckResult
+} from "@shared/protocol";
+import { DEFAULT_WORKBENCH_SHORTCUTS } from "@shared/shortcuts";
+import { getDesktopClient } from "../../lib/client";
+import {
+  applySettingsToDom,
+  BRAND_THEME_STORAGE_KEY,
+  LOCALE_STORAGE_KEY,
+  readInitialBrandTheme,
+  readInitialLocale,
+  readInitialThemePreference,
+  THEME_STORAGE_KEY
+} from "./layout-slice";
+import { storeEpochs, type DesktopSliceCreator, type GovernanceSlice } from "./types";
+
+export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
+  version: 1,
+  profile: {
+    displayName: "",
+    avatar: "",
+    workRole: "",
+    globalInstructions: ""
+  },
+  appearance: {
+    theme: readInitialThemePreference(),
+    brandTheme: readInitialBrandTheme(),
+    accentColor: "teal",
+    locale: readInitialLocale(),
+    interfaceFont: "sans",
+    responseFont: "sans",
+    transcriptTextSize: "medium",
+    motion: "system"
+  },
+  privacy: {
+    redactDiagnostics: true,
+    localTelemetryEnabled: true,
+    checkUpdatesOnStart: false
+  },
+  code: {
+    lightCodeTheme: "github-light-default",
+    darkCodeTheme: "github-dark-default",
+    codeFont: "",
+    codeFontSize: 13,
+    transcriptWidth: "narrow",
+    defaultTranscriptView: "normal",
+    allowBypassInSandbox: false,
+    parallelWorkflows: false,
+    notifyAttention: false,
+    keepAwakeWhileWorking: true,
+    keepAwakeOnBattery: true,
+    promptSuggestions: true,
+    summaryAndNextSteps: true,
+    archiveInactiveSessions: "never",
+    worktreeLocation: "inside-project",
+    autoSwitchModels: true,
+    fallbackProvider: "",
+    fallbackModel: "",
+    outputStyle: "default"
+  },
+  cowork: {
+    artifactsDir: "",
+    trustedFolders: [],
+    globalInstructions: ""
+  },
+  system: {
+    runOnStartup: false,
+    quickEntryShortcut: "Ctrl+Alt+Space",
+    systemTray: true,
+    keepComputerAwake: false,
+    closeBehavior: "tray",
+    proxyMode: "system",
+    proxyUrl: "",
+    proxyBypassRules: "localhost;127.0.0.1;[::1]"
+  },
+  notifications: {
+    enabled: true,
+    nativeBanner: true,
+    soundEnabled: true,
+    soundPreset: "subtle",
+    onlyWhenUnfocused: true,
+    flashTaskbar: false,
+    events: {
+      agentCompleted: true,
+      approvalRequested: true,
+      agentError: true,
+      scheduleCompleted: true
+    },
+    channels: {
+      webhookUrl: "",
+      ntfyUrl: "",
+      telegramBotToken: "",
+      telegramChatId: ""
+    }
+  },
+  shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS },
+  browser: {
+    mode: "managed",
+    executablePath: "",
+    cdpEndpoint: "http://127.0.0.1:9222",
+    headless: false,
+    persistProfile: true,
+    profileDir: "",
+    allowLocalhost: true,
+    allowedDomains: [],
+    blockedDomains: [],
+    useSystemProxy: true,
+    timeoutMs: 15000,
+    viewportWidth: 1280,
+    viewportHeight: 800
+  }
+};
+
+function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch): DesktopSettings {
+  const nextFlash =
+    patch.notifications?.flashTaskbar !== undefined
+      ? patch.notifications.flashTaskbar
+      : patch.code?.notifyAttention !== undefined
+        ? patch.code.notifyAttention
+        : base.notifications.flashTaskbar;
+  return {
+    version: 1,
+    profile: { ...base.profile, ...(patch.profile ?? {}) },
+    appearance: { ...base.appearance, ...(patch.appearance ?? {}) },
+    privacy: { ...base.privacy, ...(patch.privacy ?? {}) },
+    code: { ...base.code, ...(patch.code ?? {}), notifyAttention: nextFlash },
+    cowork: {
+      ...base.cowork,
+      ...(patch.cowork ?? {}),
+      trustedFolders: patch.cowork?.trustedFolders ?? base.cowork.trustedFolders
+    },
+    system: { ...base.system, ...(patch.system ?? {}) },
+    notifications: {
+      ...base.notifications,
+      ...(patch.notifications ?? {}),
+      flashTaskbar: nextFlash,
+      events: {
+        ...base.notifications.events,
+        ...(patch.notifications?.events ?? {})
+      },
+      channels: {
+        ...base.notifications.channels,
+        ...(patch.notifications?.channels ?? {})
+      }
+    },
+    shortcuts: {
+      ...base.shortcuts,
+      ...(patch.shortcuts ?? {})
+    },
+    browser: {
+      ...base.browser,
+      ...(patch.browser ?? {}),
+      allowedDomains: patch.browser?.allowedDomains ?? base.browser.allowedDomains,
+      blockedDomains: patch.browser?.blockedDomains ?? base.browser.blockedDomains
+    }
+  };
+}
+
+/** 创建设置中心、模型、项目、审批、记忆、治理快照、调度任务与 Companion Slice */
+export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set, get) => ({
+  settings: DEFAULT_CLIENT_SETTINGS,
+  updateStatus: null,
+  checkingUpdates: false,
+  models: [],
+  registeredProjects: [],
+  harnessSnapshot: null,
+  memoryStats: null,
+  memoryResults: [],
+  memoryGraph: null,
+  approvals: [],
+  companionOverview: null,
+  scheduledTasks: [],
+
+  checkUpdates: async () => {
+    set({ checkingUpdates: true });
+    try {
+      const result = await getDesktopClient().systemCheckUpdates();
+      set({ updateStatus: result, checkingUpdates: false });
+      return result;
+    } catch (err) {
+      const fallback: UpdateCheckResult = {
+        ok: false,
+        currentVersion: "0.0.0",
+        hasUpdate: false,
+        checkedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : String(err)
+      };
+      set({ updateStatus: fallback, checkingUpdates: false });
+      return fallback;
+    }
+  },
+
+  updateSettings: async (patch, opts) => {
+    const prevSettings = get().settings;
+    const prevResolved = applySettingsToDom(prevSettings);
+    const optimistic = mergeSettingsPatch(prevSettings, patch);
+    const resolved = applySettingsToDom(optimistic);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, optimistic.appearance.theme);
+      localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
+      localStorage.setItem(LOCALE_STORAGE_KEY, optimistic.appearance.locale);
+    } catch {
+      // 忽略本地存储异常
+    }
+    set({
+      settings: optimistic,
+      theme: resolved.theme,
+      brandTheme: resolved.brandTheme,
+      themePreference: optimistic.appearance.theme,
+      locale: optimistic.appearance.locale
+    });
+
+    try {
+      const saved = await getDesktopClient().settingsUpdate({ patch });
+      const savedResolved = applySettingsToDom(saved);
+      set({
+        settings: saved,
+        theme: savedResolved.theme,
+        brandTheme: savedResolved.brandTheme,
+        themePreference: saved.appearance.theme,
+        locale: saved.appearance.locale
+      });
+    } catch (err) {
+      if (opts?.throwOnError) {
+        applySettingsToDom(prevSettings);
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, prevSettings.appearance.theme);
+          localStorage.setItem(BRAND_THEME_STORAGE_KEY, prevResolved.brandTheme);
+          localStorage.setItem(LOCALE_STORAGE_KEY, prevSettings.appearance.locale);
+        } catch {
+          // 忽略本地存储异常
+        }
+        set({
+          settings: prevSettings,
+          theme: prevResolved.theme,
+          brandTheme: prevResolved.brandTheme,
+          themePreference: prevSettings.appearance.theme,
+          locale: prevSettings.appearance.locale
+        });
+        throw err;
+      }
+      // 桥接未就绪时保留本地已应用的视图设置
+    }
+  },
+
+  refreshModels: async () => {
+    try {
+      const models = await getDesktopClient().modelsList();
+      set((state) => ({
+        models,
+        activeModel:
+          state.activeModel ??
+          (models[0] ? { provider: models[0].provider, id: models[0].id } : null)
+      }));
+    } catch {
+      // 忽略刷新失败
+    }
+  },
+
+  refreshProjects: async () => {
+    const registeredProjects = await getDesktopClient()
+      .projectsList()
+      .catch(() => get().registeredProjects);
+    set((state) => {
+      const keepSelected =
+        state.settingsSelectedProject &&
+        registeredProjects.some((p) => p.path === state.settingsSelectedProject);
+      return {
+        registeredProjects,
+        settingsSelectedProject: keepSelected
+          ? state.settingsSelectedProject
+          : registeredProjects[0]?.path ?? state.settingsSelectedProject
+      };
+    });
+  },
+
+  addProject: async (projectPath, name) => {
+    const res = await getDesktopClient().projectsAdd({
+      ...(projectPath ? { path: projectPath } : {}),
+      ...(name ? { name } : {})
+    });
+    set((state) => ({
+      registeredProjects: res.projects,
+      settingsSelectedProject: res.project?.path ?? state.settingsSelectedProject
+    }));
+    return res.project;
+  },
+
+  updateProject: async (projectPath, patch) => {
+    const registeredProjects = await getDesktopClient().projectsUpdate({
+      projectPath,
+      ...patch
+    });
+    set({ registeredProjects });
+  },
+
+  removeProject: async (projectPath) => {
+    const registeredProjects = await getDesktopClient().projectsRemove({ projectPath });
+    set((state) => ({
+      registeredProjects,
+      settingsSelectedProject:
+        state.settingsSelectedProject === projectPath
+          ? registeredProjects[0]?.path ?? null
+          : state.settingsSelectedProject
+    }));
+  },
+
+  refreshGovernance: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
+    const govEpoch = ++storeEpochs.governanceRefresh;
+    const api = getDesktopClient();
+    const [harnessSnapshot, memoryStats, memoryGraph, approvals, companionOverview] =
+      await Promise.all([
+        api.harnessSnapshot({ cwd }).catch(() => null),
+        api.memoryStats({ cwd }).catch(() => null),
+        api.memoryGraph({ cwd, limit: 36 }).catch(() => null),
+        api.approvalsList({ cwd }).catch(() => [] as ApprovalItem[]),
+        api.companionOverview({ cwd }).catch(() => null)
+      ]);
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      storeEpochs.governanceRefresh !== govEpoch ||
+      get().cwd !== cwd
+    ) {
+      return;
+    }
+    set({ harnessSnapshot, memoryStats, memoryGraph, approvals, companionOverview });
+  },
+
+  resolveApproval: async (id, decision) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    await getDesktopClient().approvalsResolve({ cwd, id, decision });
+    await get().refreshGovernance(cwd);
+  },
+
+  refreshCompanion: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
+    const companionOverview = await getDesktopClient()
+      .companionOverview({ cwd })
+      .catch(() => null);
+    if (storeEpochs.workspace !== wEpoch || get().cwd !== cwd) return;
+    set({ companionOverview });
+  },
+
+  submitCompanionTask: async ({ teammate, instruction, priority }) => {
+    const cwd = get().cwd;
+    if (!cwd) return null;
+    const res = await getDesktopClient().companionSubmitTask({
+      cwd,
+      teammate,
+      instruction,
+      priority
+    });
+    if (get().cwd === cwd) {
+      set({ companionOverview: res.overview });
+    }
+    return res.task;
+  },
+
+  searchMemory: async (query) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const memoryResults = await getDesktopClient().memorySearch({ cwd, query, limit: 20 });
+    set({ memoryResults });
+  },
+
+  refreshScheduled: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
+    const scheduledTasks = await getDesktopClient()
+      .scheduledList({ cwd })
+      .catch(() => [] as ScheduledTaskItem[]);
+    if (storeEpochs.workspace !== wEpoch || get().cwd !== cwd) return;
+    set({ scheduledTasks });
+  },
+
+  upsertScheduledTask: async (task) => {
+    const cwd = task.cwd || get().cwd;
+    if (!cwd) return;
+    const scheduledTasks = await getDesktopClient().scheduledUpsert({ cwd, task });
+    set({ scheduledTasks });
+  },
+
+  deleteScheduledTask: async (id) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const scheduledTasks = await getDesktopClient().scheduledDelete({ cwd, id });
+    set({ scheduledTasks });
+  },
+
+  runScheduledNow: async (id, targetCwd) => {
+    const cwd = targetCwd?.trim() || get().cwd;
+    if (!cwd || !id) return null;
+    const res = await getDesktopClient().schedulesRunNow({ cwd, id });
+    if (get().cwd === cwd) {
+      set({ scheduledTasks: res.tasks });
+    }
+    return res;
+  }
+});

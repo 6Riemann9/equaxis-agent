@@ -1,0 +1,1410 @@
+import {
+  PERMISSION_MODES,
+  type AgentStreamEvent,
+  type ChatMessage,
+  type DesktopSessionInfo,
+  type InlineReviewComment,
+  type SideChatMessage,
+  type ToolExecutionCard
+} from "@shared/protocol";
+import { shouldAutoPreviewWrittenHtml } from "../../lib/chat-file-links";
+import { getDesktopClient } from "../../lib/client";
+import { translate } from "../../lib/i18n";
+import { playNotificationSound } from "../../lib/sound";
+import { collectPanes, insertPane } from "../../lib/split-layout";
+import {
+  pruneSessionCaches,
+  removeSessionAccess,
+  touchSessionAccess,
+  trimSessionMessages,
+  trimSessionToolCards
+} from "../session-retention";
+import { persistPaneLayout } from "./layout-slice";
+import {
+  makeLocalId,
+  storeEpochs,
+  type DesktopSliceCreator,
+  type DesktopStoreState,
+  type SessionSlice
+} from "./types";
+
+const STREAM_THROTTLE_MS = 24;
+const GIT_REFRESH_DEBOUNCE_MS = 280;
+
+interface BufferedDeltaOp {
+  sessionId: string;
+  messageId: string;
+  textDelta: string;
+  thinkingDelta: string;
+  toolUpdates: Map<string, string>;
+}
+
+function addStreamingId(list: readonly string[], sessionId: string): string[] {
+  if (!sessionId || list.includes(sessionId)) return list as string[];
+  return [...list, sessionId];
+}
+
+function removeStreamingId(list: readonly string[], sessionId: string): string[] {
+  if (!sessionId || !list.includes(sessionId)) return list as string[];
+  return list.filter((id) => id !== sessionId);
+}
+
+function applyDeltaOpToMessages(
+  prevMessages: readonly ChatMessage[],
+  op: BufferedDeltaOp
+): ChatMessage[] {
+  let nextMessages = [...prevMessages];
+  const idx = nextMessages.findIndex((m) => m.id === op.messageId);
+
+  if (idx === -1) {
+    if (op.textDelta || op.thinkingDelta) {
+      nextMessages.push({
+        id: op.messageId,
+        role: "assistant",
+        text: op.textDelta,
+        ...(op.thinkingDelta ? { thinking: op.thinkingDelta } : {}),
+        timestamp: Date.now(),
+        streaming: true
+      });
+    }
+    return nextMessages;
+  }
+
+  const target = nextMessages[idx];
+  let nextTools = target.tools;
+  if (op.toolUpdates.size > 0 && target.tools && target.tools.length > 0) {
+    let toolsChanged = false;
+    const mappedTools = target.tools.map((tool) => {
+      const updatedOutput = op.toolUpdates.get(tool.id);
+      if (updatedOutput === undefined) return tool;
+      toolsChanged = true;
+      return { ...tool, output: updatedOutput };
+    });
+    if (toolsChanged) {
+      nextTools = mappedTools;
+    }
+  }
+
+  nextMessages[idx] = {
+    ...target,
+    ...(op.textDelta ? { text: `${target.text}${op.textDelta}` } : {}),
+    ...(op.thinkingDelta ? { thinking: `${target.thinking ?? ""}${op.thinkingDelta}` } : {}),
+    ...(nextTools !== target.tools ? { tools: nextTools } : {}),
+    ...(op.textDelta || op.thinkingDelta ? { streaming: true } : {})
+  };
+
+  return nextMessages;
+}
+
+function commitSessionCacheUpdate(params: {
+  state: DesktopStoreState;
+  sessionId: string;
+  messages?: ChatMessage[];
+  touch?: boolean;
+  prune?: boolean;
+  activeSessionId?: string | null;
+  splitSessionId?: string | null;
+  streamingSessionIds?: readonly string[];
+  sessions?: DesktopSessionInfo[];
+}): {
+  messagesBySession: Record<string, ChatMessage[]>;
+  sessionAccessOrder: string[];
+} {
+  let nextMessagesBySession = params.state.messagesBySession;
+  if (params.messages !== undefined) {
+    const bounded = trimSessionToolCards(trimSessionMessages(params.messages));
+    nextMessagesBySession = {
+      ...params.state.messagesBySession,
+      [params.sessionId]: bounded
+    };
+  }
+
+  const nextAccessOrder =
+    params.touch !== false
+      ? touchSessionAccess(params.state.sessionAccessOrder, params.sessionId)
+      : params.state.sessionAccessOrder;
+
+  if (params.prune === false) {
+    return {
+      messagesBySession: nextMessagesBySession,
+      sessionAccessOrder: nextAccessOrder
+    };
+  }
+
+  const pruned = pruneSessionCaches({
+    messagesBySession: nextMessagesBySession,
+    accessOrder: nextAccessOrder,
+    activeSessionId:
+      params.activeSessionId !== undefined ? params.activeSessionId : params.state.activeSessionId,
+    splitSessionId:
+      params.splitSessionId !== undefined ? params.splitSessionId : params.state.splitSessionId,
+    streamingSessionIds: params.streamingSessionIds ?? params.state.streamingSessionIds,
+    sessions: params.sessions ?? params.state.sessions
+  });
+
+  return {
+    messagesBySession: pruned.messagesBySession,
+    sessionAccessOrder: pruned.accessOrder
+  };
+}
+
+/** 创建会话管理、有界缓存淘汰、Agent 流式事件节流与 SideChat Slice */
+export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) => {
+  const pendingDeltaMap = new Map<string, BufferedDeltaOp>();
+  let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastDeltaCommitAt = 0;
+
+  let refreshGitDebounce: ReturnType<typeof setTimeout> | null = null;
+  let pendingAgentEndRefresh = false;
+
+  const clearSessionPendingDeltas = (sessionId: string) => {
+    for (const [key, op] of pendingDeltaMap.entries()) {
+      if (op.sessionId === sessionId) {
+        pendingDeltaMap.delete(key);
+      }
+    }
+    if (pendingDeltaMap.size === 0 && deltaFlushTimer !== null) {
+      clearTimeout(deltaFlushTimer);
+      deltaFlushTimer = null;
+    }
+  };
+
+  const flushPendingDeltas = () => {
+    if (deltaFlushTimer !== null) {
+      clearTimeout(deltaFlushTimer);
+      deltaFlushTimer = null;
+    }
+    if (pendingDeltaMap.size === 0) return;
+
+    const ops = Array.from(pendingDeltaMap.values());
+    pendingDeltaMap.clear();
+    lastDeltaCommitAt = Date.now();
+
+    const opsBySession = new Map<string, BufferedDeltaOp[]>();
+    for (const op of ops) {
+      const list = opsBySession.get(op.sessionId);
+      if (list) {
+        list.push(op);
+      } else {
+        opsBySession.set(op.sessionId, [op]);
+      }
+    }
+
+    set((state) => {
+      let nextMessagesBySession = { ...state.messagesBySession };
+      let nextAccessOrder = state.sessionAccessOrder;
+      let nextStreamingIds = state.streamingSessionIds;
+
+      for (const [sid, sessionOps] of opsBySession.entries()) {
+        let msgs: ChatMessage[] = nextMessagesBySession[sid] ?? [];
+        for (const op of sessionOps) {
+          msgs = applyDeltaOpToMessages(msgs, op);
+        }
+        nextMessagesBySession[sid] = trimSessionToolCards(trimSessionMessages(msgs));
+        nextStreamingIds = addStreamingId(nextStreamingIds, sid);
+        nextAccessOrder = touchSessionAccess(nextAccessOrder, sid);
+      }
+
+      const pruned = pruneSessionCaches({
+        messagesBySession: nextMessagesBySession,
+        accessOrder: nextAccessOrder,
+        activeSessionId: state.activeSessionId,
+        splitSessionId: state.splitSessionId,
+        streamingSessionIds: nextStreamingIds,
+        sessions: state.sessions
+      });
+
+      return {
+        messagesBySession: pruned.messagesBySession,
+        sessionAccessOrder: pruned.accessOrder,
+        streamingSessionIds: nextStreamingIds
+      };
+    });
+  };
+
+  const enqueueDeltaEvent = (
+    event: Extract<AgentStreamEvent, { type: "text_delta" | "thinking_delta" | "tool_update" }>
+  ) => {
+    if (event.type === "tool_update" && !event.output) return;
+
+    const key = `${event.sessionId}\0${event.messageId}`;
+    let op = pendingDeltaMap.get(key);
+    if (!op) {
+      op = {
+        sessionId: event.sessionId,
+        messageId: event.messageId,
+        textDelta: "",
+        thinkingDelta: "",
+        toolUpdates: new Map<string, string>()
+      };
+      pendingDeltaMap.set(key, op);
+    }
+
+    if (event.type === "text_delta") {
+      op.textDelta += event.delta;
+    } else if (event.type === "thinking_delta") {
+      op.thinkingDelta += event.delta;
+    } else {
+      op.toolUpdates.set(event.toolId, event.output);
+    }
+
+    const now = Date.now();
+    if (deltaFlushTimer === null && now - lastDeltaCommitAt >= STREAM_THROTTLE_MS) {
+      flushPendingDeltas();
+      return;
+    }
+
+    if (deltaFlushTimer === null) {
+      const delay = Math.max(1, STREAM_THROTTLE_MS - (now - lastDeltaCommitAt));
+      deltaFlushTimer = setTimeout(() => {
+        deltaFlushTimer = null;
+        flushPendingDeltas();
+      }, delay);
+    }
+  };
+
+  return {
+    sessions: [],
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: "",
+    splitSessionId: null,
+    sessionMeta: {},
+    messagesBySession: {},
+    sessionAccessOrder: [],
+    streamingSessionIds: [],
+
+    activeModel: null,
+    thinkingLevel: "medium",
+    slashCommands: [],
+    permissionMode: "default",
+    permissionNotice: null,
+    reviewComments: [],
+    composerDraft: "",
+    composerAttachments: [],
+
+    executionEnv: "local",
+    sshHosts: [],
+    selectedSshHost: null,
+
+    sideChatMessages: [],
+    sideChatLoading: false,
+
+    setExecutionEnv: (executionEnv) => {
+      set((state) => {
+        const sid = state.activeSessionId;
+        return {
+          executionEnv,
+          ...(sid
+            ? {
+                sessionMeta: {
+                  ...state.sessionMeta,
+                  [sid]: {
+                    ...state.sessionMeta[sid],
+                    env: executionEnv
+                  }
+                }
+              }
+            : {})
+        };
+      });
+      const sid = get().activeSessionId;
+      if (sid) {
+        void getDesktopClient()
+          .sessionMetaUpdate({ sessionId: sid, patch: { env: executionEnv } })
+          .then((sessionMeta) => set({ sessionMeta }))
+          .catch(() => undefined);
+      }
+    },
+
+    setSelectedSshHost: (selectedSshHost) => {
+      set((state) => {
+        const sid = state.activeSessionId;
+        return {
+          selectedSshHost,
+          ...(sid
+            ? {
+                sessionMeta: {
+                  ...state.sessionMeta,
+                  [sid]: {
+                    ...state.sessionMeta[sid],
+                    sshHost: selectedSshHost ?? undefined
+                  }
+                }
+              }
+            : {})
+        };
+      });
+      const sid = get().activeSessionId;
+      if (sid) {
+        void getDesktopClient()
+          .sessionMetaUpdate({
+            sessionId: sid,
+            patch: { sshHost: selectedSshHost ?? "" }
+          })
+          .then((sessionMeta) => set({ sessionMeta }))
+          .catch(() => undefined);
+      }
+    },
+
+    refreshSshHosts: async () => {
+      const sshHosts = await getDesktopClient()
+        .sshHostsList()
+        .catch(() => []);
+      set((state) => ({
+        sshHosts,
+        selectedSshHost:
+          state.selectedSshHost && sshHosts.some((h) => h.alias === state.selectedSshHost)
+            ? state.selectedSshHost
+            : sshHosts[0]?.alias ?? null
+      }));
+    },
+
+    selectSession: async (session, opts) => {
+      flushPendingDeltas();
+      const api = getDesktopClient();
+
+      if (opts?.split) {
+        if (session.id === get().activeSessionId) return;
+        set((state) => {
+          const nextLayout = insertPane(state.paneLayout, "chat");
+          if (nextLayout !== state.paneLayout) {
+            persistPaneLayout(nextLayout);
+          }
+          const cache = commitSessionCacheUpdate({
+            state,
+            sessionId: session.id,
+            touch: true,
+            prune: true,
+            splitSessionId: session.id
+          });
+          return {
+            splitSessionId: session.id,
+            topMode: "code",
+            sidebarView: "sessions",
+            paneLayout: nextLayout,
+            openPanes: collectPanes(nextLayout),
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder
+          };
+        });
+
+        try {
+          const detail = await api.sessionsRead({
+            sessionPath: session.path,
+            permissionMode: session.permissionMode
+          });
+          if (get().splitSessionId !== detail.session.id) return;
+          set((state) => {
+            const cache = commitSessionCacheUpdate({
+              state,
+              sessionId: detail.session.id,
+              messages: detail.messages,
+              touch: true,
+              prune: true
+            });
+            return {
+              messagesBySession: cache.messagesBySession,
+              sessionAccessOrder: cache.sessionAccessOrder
+            };
+          });
+        } catch {
+          // 对比分屏读取失败时静默忽略
+        }
+        return;
+      }
+
+      const wEpoch = storeEpochs.workspace;
+      const sEpoch = ++storeEpochs.sessionSelect;
+
+      set((state) => {
+        const meta = state.sessionMeta[session.id];
+        const nextSplit = state.splitSessionId === session.id ? null : state.splitSessionId;
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId: session.id,
+          touch: true,
+          prune: true,
+          activeSessionId: session.id,
+          splitSessionId: nextSplit
+        });
+        return {
+          activeSessionId: session.id,
+          activeSessionPath: session.path,
+          activeSessionCwd: session.cwd || state.cwd,
+          splitSessionId: nextSplit,
+          sidebarView: "sessions",
+          permissionMode: session.permissionMode ?? state.permissionMode,
+          executionEnv: meta?.env ?? state.executionEnv,
+          selectedSshHost: meta?.sshHost ?? state.selectedSshHost,
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder
+        };
+      });
+
+      if (!opts?.keepWorkspace && session.cwd && session.cwd !== get().cwd) {
+        const swEpoch = ++storeEpochs.workspace;
+        storeEpochs.gitRefresh += 1;
+        storeEpochs.fileTreeRefresh += 1;
+        storeEpochs.governanceRefresh += 1;
+        set({ cwd: session.cwd });
+        await api.switchWorkspace?.({ cwd: session.cwd }).catch(() => undefined);
+        if (
+          storeEpochs.workspace !== swEpoch ||
+          storeEpochs.sessionSelect !== sEpoch ||
+          get().activeSessionId !== session.id
+        ) {
+          return;
+        }
+        void get().refreshGit(session.cwd);
+        void get().refreshFileTree(session.cwd);
+        void get().refreshScheduled(session.cwd);
+      }
+
+      try {
+        const detail = await api.sessionsRead({
+          sessionPath: session.path,
+          permissionMode: session.permissionMode
+        });
+        if (
+          (session.cwd === get().cwd ? false : storeEpochs.workspace !== wEpoch) ||
+          storeEpochs.sessionSelect !== sEpoch ||
+          get().activeSessionId !== session.id
+        ) {
+          return;
+        }
+        set((state) => {
+          const cache = commitSessionCacheUpdate({
+            state,
+            sessionId: detail.session.id,
+            messages: detail.messages,
+            touch: true,
+            prune: true
+          });
+          return {
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder,
+            activeModel: detail.model ?? state.activeModel,
+            thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
+            permissionMode: detail.session.permissionMode ?? state.permissionMode
+          };
+        });
+      } catch {
+        // 读取失败时保留已有乐观消息
+      }
+    },
+
+    setSplitSessionId: (splitSessionId) => {
+      if (!splitSessionId) {
+        set({ splitSessionId: null });
+        return;
+      }
+      set((state) => ({
+        splitSessionId,
+        sessionAccessOrder: touchSessionAccess(state.sessionAccessOrder, splitSessionId)
+      }));
+      const existing = get().messagesBySession[splitSessionId];
+      if (existing) return;
+      const target = get().sessions.find((s) => s.id === splitSessionId);
+      if (!target) return;
+      void getDesktopClient()
+        .sessionsRead({
+          sessionPath: target.path,
+          permissionMode: target.permissionMode
+        })
+        .then((detail) => {
+          if (get().splitSessionId !== detail.session.id) return;
+          set((state) => {
+            const cache = commitSessionCacheUpdate({
+              state,
+              sessionId: detail.session.id,
+              messages: detail.messages,
+              touch: true,
+              prune: true
+            });
+            return {
+              messagesBySession: cache.messagesBySession,
+              sessionAccessOrder: cache.sessionAccessOrder
+            };
+          });
+        })
+        .catch(() => undefined);
+    },
+
+    pinSession: async (sessionId, pinned) => {
+      const current = Boolean(get().sessionMeta[sessionId]?.pinned);
+      const nextPinned = typeof pinned === "boolean" ? pinned : !current;
+      set((state) => ({
+        sessionMeta: {
+          ...state.sessionMeta,
+          [sessionId]: {
+            ...state.sessionMeta[sessionId],
+            pinned: nextPinned
+          }
+        }
+      }));
+      try {
+        const updated = await getDesktopClient().sessionMetaUpdate({
+          sessionId,
+          patch: { pinned: nextPinned }
+        });
+        set({ sessionMeta: updated });
+      } catch {
+        // 保留乐观更新
+      }
+    },
+
+    archiveSession: async (sessionId, archived) => {
+      const current = Boolean(get().sessionMeta[sessionId]?.archived);
+      const nextArchived = typeof archived === "boolean" ? archived : !current;
+      set((state) => ({
+        splitSessionId: nextArchived && state.splitSessionId === sessionId ? null : state.splitSessionId,
+        sessionMeta: {
+          ...state.sessionMeta,
+          [sessionId]: {
+            ...state.sessionMeta[sessionId],
+            archived: nextArchived
+          }
+        }
+      }));
+      try {
+        const updated = await getDesktopClient().sessionMetaUpdate({
+          sessionId,
+          patch: { archived: nextArchived }
+        });
+        set({ sessionMeta: updated });
+      } catch {
+        // 保留乐观更新
+      }
+    },
+
+    renameSession: async (sessionId, customName) => {
+      const trimmed = customName.trim();
+      set((state) => ({
+        sessionMeta: {
+          ...state.sessionMeta,
+          [sessionId]: {
+            ...state.sessionMeta[sessionId],
+            customName: trimmed || undefined
+          }
+        }
+      }));
+      try {
+        const updated = await getDesktopClient().sessionMetaUpdate({
+          sessionId,
+          patch: { customName: trimmed }
+        });
+        set({ sessionMeta: updated });
+      } catch {
+        // 保留乐观更新
+      }
+    },
+
+    createSession: async (opts) => {
+      flushPendingDeltas();
+      const cwd = opts?.cwd?.trim() || get().cwd;
+      if (!cwd) return null;
+      const api = getDesktopClient();
+      const { executionEnv, selectedSshHost, permissionMode } = get();
+      const detail = await api.sessionsCreate({
+        cwd,
+        isolatedWorktree: opts?.isolatedWorktree,
+        branchName: opts?.branchName,
+        permissionMode,
+        executionEnv,
+        ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
+      });
+
+      set((state) => {
+        const nextSessions = [
+          detail.session,
+          ...state.sessions.filter((s) => s.id !== detail.session.id)
+        ];
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId: detail.session.id,
+          messages: detail.messages,
+          touch: true,
+          prune: true,
+          activeSessionId: detail.session.id,
+          sessions: nextSessions
+        });
+        return {
+          sessions: nextSessions,
+          activeSessionId: detail.session.id,
+          activeSessionPath: detail.session.path,
+          activeSessionCwd: detail.session.cwd || state.cwd,
+          sidebarView: "sessions",
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder,
+          activeModel: detail.model ?? state.activeModel,
+          thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
+          cwd: detail.session.cwd || state.cwd
+        };
+      });
+
+      if (opts?.isolatedWorktree) {
+        await get().refreshWorkspace(detail.session.cwd || cwd);
+      }
+
+      return detail.session;
+    },
+
+    deleteSession: async (sessionId) => {
+      clearSessionPendingDeltas(sessionId);
+      const res = await getDesktopClient().sessionsDelete({ sessionIds: [sessionId] });
+      if (!res.deletedIds.includes(sessionId)) {
+        const reason = res.errors[0]?.error || "Failed to delete session";
+        throw new Error(reason);
+      }
+      set((state) => {
+        const nextMeta = { ...state.sessionMeta };
+        delete nextMeta[sessionId];
+        const nextMessages = { ...state.messagesBySession };
+        delete nextMessages[sessionId];
+        const isRemovingActive = state.activeSessionId === sessionId;
+        return {
+          sessions: state.sessions.filter((s) => s.id !== sessionId),
+          sessionMeta: nextMeta,
+          messagesBySession: nextMessages,
+          sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
+          streamingSessionIds: removeStreamingId(state.streamingSessionIds, sessionId),
+          activeSessionId: isRemovingActive ? null : state.activeSessionId,
+          activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
+          activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
+          splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId
+        };
+      });
+      void get().refreshProjects();
+    },
+
+    createUnassignedSession: async () => {
+      flushPendingDeltas();
+      const api = getDesktopClient();
+      const { permissionMode, executionEnv, selectedSshHost } = get();
+      const detail = await api.sessionsCreateUnassigned({
+        permissionMode,
+        executionEnv,
+        ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
+      });
+      set((state) => {
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId: detail.session.id,
+          messages: detail.messages,
+          touch: true,
+          prune: true,
+          activeSessionId: detail.session.id
+        });
+        return {
+          activeSessionId: detail.session.id,
+          activeSessionPath: detail.session.path,
+          activeSessionCwd: detail.session.cwd || state.cwd,
+          sidebarView: "sessions",
+          settingsOpen: false,
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder,
+          activeModel: detail.model ?? state.activeModel,
+          thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel
+        };
+      });
+      return detail.session;
+    },
+
+    setPermissionMode: async (mode) => {
+      const { bootstrap, cwd, activeSessionId, locale } = get();
+      const sandboxed = Boolean(bootstrap?.sandboxed);
+      if (mode === "bypass" && !sandboxed) {
+        set({ permissionNotice: translate(locale, "sandboxOnlyBypass") });
+        return;
+      }
+
+      const api = getDesktopClient();
+      try {
+        const check = await api.setPermissionMode({
+          sessionId: activeSessionId ?? "preview",
+          cwd,
+          mode
+        });
+        if (!check.ok) {
+          set({ permissionNotice: check.reason || translate(locale, "sandboxOnlyBypass") });
+          return;
+        }
+        set((state) => ({
+          permissionMode: check.mode,
+          permissionNotice: null,
+          sessions: state.sessions.map((s) =>
+            s.id === state.activeSessionId ? { ...s, permissionMode: check.mode } : s
+          )
+        }));
+      } catch (err) {
+        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+      }
+    },
+
+    cyclePermissionMode: async () => {
+      const { permissionMode, bootstrap } = get();
+      const sandboxed = Boolean(bootstrap?.sandboxed);
+      const available = PERMISSION_MODES.filter((m) => !m.requiresSandbox || sandboxed).map(
+        (m) => m.id
+      );
+      const idx = available.indexOf(permissionMode);
+      const next = available[(idx + 1) % available.length] ?? "default";
+      await get().setPermissionMode(next);
+    },
+
+    clearPermissionNotice: () => set({ permissionNotice: null }),
+
+    setComposerDraft: (composerDraft) => set({ composerDraft }),
+
+    setComposerAttachments: (updater) => {
+      set((state) => ({
+        composerAttachments:
+          typeof updater === "function" ? updater(state.composerAttachments) : updater
+      }));
+    },
+
+    appendToComposer: (snippet) => {
+      set((state) => {
+        const cur = state.composerDraft;
+        const sep = cur && !cur.endsWith("\n") && !cur.endsWith(" ") ? "\n" : "";
+        return { composerDraft: `${cur}${sep}${snippet}` };
+      });
+    },
+
+    sendPrompt: async (text, overrideComments, opts) => {
+      flushPendingDeltas();
+      const trimmed = text.trim();
+      const commentsToSend = overrideComments ?? get().reviewComments;
+      const promptImages = opts?.images?.length ? opts.images : undefined;
+      const displayAttachments = opts?.displayAttachments?.length
+        ? opts.displayAttachments
+        : undefined;
+      const hasAttachments = Boolean(
+        promptImages?.length || displayAttachments?.length || opts?.promptPrefix
+      );
+      if (!trimmed && commentsToSend.length === 0 && !hasAttachments) return;
+
+      const api = getDesktopClient();
+      let sessionId = get().activeSessionId;
+      let sessionPath = get().activeSessionPath;
+
+      if (!sessionId) {
+        const created = await get().createSession();
+        if (!created) return;
+        sessionId = created.id;
+        sessionPath = created.path;
+      }
+
+      const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
+      const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
+      const permissionMode = get().permissionMode;
+      const displayText =
+        trimmed ||
+        (hasAttachments
+          ? get().locale === "zh"
+            ? "请查看附加内容。"
+            : "Please review the attached items."
+          : get().locale === "zh"
+            ? "请处理以下行内代码评审意见："
+            : "Please address the following inline review comments:");
+      const userMessage: ChatMessage = {
+        id: makeLocalId("user"),
+        role: "user",
+        text: displayText,
+        reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+        attachments: displayAttachments,
+        timestamp: Date.now()
+      };
+
+      set((state) => {
+        const nextSessions = state.sessions.map((s) =>
+          s.id === sessionId
+            ? {
+                ...s,
+                isRunning: true,
+                messageCount: s.messageCount + 1,
+                firstMessage: s.firstMessage || userMessage.text,
+                updatedAt: new Date().toISOString()
+              }
+            : s
+        );
+        const nextStreamingIds = addStreamingId(state.streamingSessionIds, sessionId!);
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId: sessionId!,
+          messages: [...(state.messagesBySession[sessionId!] ?? []), userMessage],
+          touch: true,
+          prune: true,
+          streamingSessionIds: nextStreamingIds,
+          sessions: nextSessions
+        });
+        return {
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder,
+          streamingSessionIds: nextStreamingIds,
+          sessions: nextSessions,
+          reviewComments: overrideComments ? state.reviewComments : []
+        };
+      });
+
+      try {
+        const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
+        const meta = sessionId ? sessionMeta[sessionId] : undefined;
+        const effectiveEnv = meta?.env ?? executionEnv;
+        const effectiveSshHost =
+          effectiveEnv === "ssh" ? meta?.sshHost || selectedSshHost || undefined : undefined;
+        const outgoingMessage = opts?.promptPrefix
+          ? `${opts.promptPrefix}\n\n${displayText}`
+          : displayText;
+        const result = await api.agentSend({
+          sessionId,
+          cwd,
+          sessionFile: sessionPath ?? undefined,
+          message: outgoingMessage,
+          permissionMode,
+          reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+          ...(promptImages ? { images: promptImages } : {}),
+          ...(activeModel
+            ? { model: { provider: activeModel.provider, modelId: activeModel.id } }
+            : {}),
+          ...(thinkingLevel ? { thinkingLevel } : {}),
+          executionEnv: effectiveEnv,
+          ...(effectiveSshHost ? { sshHost: effectiveSshHost } : {})
+        });
+
+        if (!result.accepted) {
+          const noticeMsg: ChatMessage = {
+            id: makeLocalId("sys"),
+            role: "system",
+            text: result.disposition || "Request was rejected by policy.",
+            timestamp: Date.now()
+          };
+          set((state) => {
+            const nextSessions = state.sessions.map((s) =>
+              s.id === sessionId ? { ...s, isRunning: false } : s
+            );
+            const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
+            const cache = commitSessionCacheUpdate({
+              state,
+              sessionId: sessionId!,
+              messages: [...(state.messagesBySession[sessionId!] ?? []), noticeMsg],
+              touch: true,
+              prune: true,
+              streamingSessionIds: nextStreamingIds,
+              sessions: nextSessions
+            });
+            return {
+              messagesBySession: cache.messagesBySession,
+              sessionAccessOrder: cache.sessionAccessOrder,
+              streamingSessionIds: nextStreamingIds,
+              sessions: nextSessions
+            };
+          });
+        }
+      } catch (err) {
+        const errMsg: ChatMessage = {
+          id: makeLocalId("err"),
+          role: "system",
+          text: err instanceof Error ? err.message : String(err),
+          timestamp: Date.now()
+        };
+        set((state) => {
+          const nextSessions = state.sessions.map((s) =>
+            s.id === sessionId ? { ...s, isRunning: false } : s
+          );
+          const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
+          const cache = commitSessionCacheUpdate({
+            state,
+            sessionId: sessionId!,
+            messages: [...(state.messagesBySession[sessionId!] ?? []), errMsg],
+            touch: true,
+            prune: true,
+            streamingSessionIds: nextStreamingIds,
+            sessions: nextSessions
+          });
+          return {
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder,
+            streamingSessionIds: nextStreamingIds,
+            sessions: nextSessions
+          };
+        });
+      }
+    },
+
+    abortAgent: async () => {
+      flushPendingDeltas();
+      const sessionId = get().activeSessionId;
+      if (!sessionId) return;
+      await getDesktopClient().agentAbort({ sessionId });
+      set((state) => {
+        const nextSessions = state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, isRunning: false } : s
+        );
+        const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId);
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId,
+          touch: true,
+          prune: true,
+          streamingSessionIds: nextStreamingIds,
+          sessions: nextSessions
+        });
+        return {
+          sessions: nextSessions,
+          streamingSessionIds: nextStreamingIds,
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder
+        };
+      });
+    },
+
+    compactSession: async () => {
+      const sessionId = get().activeSessionId;
+      if (!sessionId) return;
+      await getDesktopClient().agentCompact({ sessionId });
+    },
+
+    setModel: async (provider, modelId) => {
+      set({ activeModel: { provider, id: modelId } });
+      const sessionId = get().activeSessionId;
+      if (sessionId) {
+        try {
+          await getDesktopClient().agentSetModel({ sessionId, provider, modelId });
+        } catch (err) {
+          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    },
+
+    setThinkingLevel: async (level) => {
+      set({ thinkingLevel: level });
+      const sessionId = get().activeSessionId;
+      if (sessionId) {
+        try {
+          await getDesktopClient().agentSetThinkingLevel({ sessionId, level });
+        } catch (err) {
+          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    },
+
+    handleAgentEvent: (event) => {
+      // 高频文本/思考/工具增量走节流批处理，降低 Store 与 React 重渲染频率
+      if (
+        event.type === "text_delta" ||
+        event.type === "thinking_delta" ||
+        event.type === "tool_update"
+      ) {
+        enqueueDeltaEvent(event);
+        return;
+      }
+
+      // 遇到结构化事件或状态收尾前先同步冲刷缓冲增量，严格保证事件时序
+      flushPendingDeltas();
+      const { sessionId } = event;
+
+      set((state) => {
+        const prevMessages = state.messagesBySession[sessionId] ?? [];
+        let nextMessages = prevMessages;
+        let nextSessions = state.sessions;
+        let nextApprovals = state.approvals;
+        let nextStreamingIds = state.streamingSessionIds;
+        let shouldTouch = false;
+
+        switch (event.type) {
+          case "status": {
+            nextSessions = state.sessions.map((s) =>
+              s.id === sessionId ? { ...s, isRunning: event.isRunning } : s
+            );
+            if (event.isRunning) {
+              nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
+            } else {
+              nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
+              nextMessages = prevMessages.map((m) =>
+                m.streaming ? { ...m, streaming: false } : m
+              );
+              shouldTouch = true;
+            }
+            break;
+          }
+          case "message_start": {
+            nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
+            shouldTouch = true;
+            const exists = prevMessages.some((m) => m.id === event.messageId);
+            if (!exists) {
+              const settled = prevMessages.map((m) =>
+                m.streaming ? { ...m, streaming: false } : m
+              );
+              nextMessages = [
+                ...settled,
+                {
+                  id: event.messageId,
+                  role: "assistant",
+                  text: "",
+                  thinking: "",
+                  tools: [],
+                  timestamp: Date.now(),
+                  streaming: true,
+                  modelLabel: event.modelLabel
+                }
+              ];
+            }
+            break;
+          }
+          case "tool_start": {
+            nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
+            const toolWithStart: ToolExecutionCard = {
+              ...event.tool,
+              startedAt: event.tool.startedAt ?? Date.now()
+            };
+            const idx = prevMessages.findIndex((m) => m.id === event.messageId);
+            if (idx === -1) {
+              nextMessages = [
+                ...prevMessages,
+                {
+                  id: event.messageId,
+                  role: "assistant",
+                  text: "",
+                  tools: [toolWithStart],
+                  timestamp: Date.now(),
+                  streaming: true
+                }
+              ];
+            } else {
+              nextMessages = prevMessages.map((m, i) => {
+                if (i !== idx) return m;
+                const tools = m.tools ?? [];
+                const existing = tools.some((t) => t.id === toolWithStart.id);
+                return {
+                  ...m,
+                  streaming: true,
+                  tools: existing
+                    ? tools.map((t) => (t.id === toolWithStart.id ? toolWithStart : t))
+                    : [...tools, toolWithStart]
+                };
+              });
+            }
+            break;
+          }
+          case "tool_end": {
+            nextMessages = prevMessages.map((m) => {
+              if (m.id !== event.messageId || !m.tools) return m;
+              return {
+                ...m,
+                tools: m.tools.map((t) =>
+                  t.id === event.toolId
+                    ? {
+                        ...t,
+                        status: event.status,
+                        output: event.output && event.output.length > 0 ? event.output : t.output,
+                        durationMs: event.durationMs ?? t.durationMs
+                      }
+                    : t
+                )
+              };
+            });
+            break;
+          }
+          case "message_end": {
+            shouldTouch = true;
+            nextMessages = prevMessages.map((m) =>
+              m.id === event.messageId
+                ? {
+                    ...m,
+                    streaming: Boolean(event.expectingTools),
+                    planPending: event.planPending ?? m.planPending
+                  }
+                : m
+            );
+            break;
+          }
+          case "error": {
+            shouldTouch = true;
+            nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
+            nextMessages = [
+              ...prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+              {
+                id: makeLocalId("err"),
+                role: "system",
+                text: event.message,
+                timestamp: Date.now()
+              }
+            ];
+            nextSessions = state.sessions.map((s) =>
+              s.id === sessionId ? { ...s, isRunning: false } : s
+            );
+            break;
+          }
+          case "system_notice": {
+            nextMessages = [
+              ...prevMessages,
+              {
+                id: makeLocalId("notice"),
+                role: "system",
+                text: event.message,
+                timestamp: Date.now()
+              }
+            ];
+            break;
+          }
+          case "approval_requested": {
+            const exists = state.approvals.some((a) => a.id === event.approval.id);
+            nextApprovals = exists
+              ? state.approvals.map((a) => (a.id === event.approval.id ? event.approval : a))
+              : [event.approval, ...state.approvals];
+            break;
+          }
+          case "approval_resolved": {
+            nextApprovals = state.approvals.filter((a) => a.id !== event.id);
+            break;
+          }
+          case "agent_end": {
+            shouldTouch = true;
+            nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
+            nextMessages = prevMessages.map((m) =>
+              m.streaming ? { ...m, streaming: false } : m
+            );
+            break;
+          }
+        }
+
+        const isMessageUpdate =
+          event.type !== "approval_requested" && event.type !== "approval_resolved";
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId,
+          messages: isMessageUpdate ? nextMessages : undefined,
+          touch: shouldTouch,
+          prune: true,
+          streamingSessionIds: nextStreamingIds,
+          sessions: nextSessions
+        });
+
+        return {
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder,
+          streamingSessionIds: nextStreamingIds,
+          sessions: nextSessions,
+          ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {})
+        };
+      });
+
+      const currentSettings = get().settings;
+      const isUnfocused =
+        typeof document !== "undefined" &&
+        (!document.hasFocus() || document.visibilityState === "hidden");
+
+      if (
+        currentSettings.notifications.enabled &&
+        (event.type === "agent_end" ||
+          event.type === "approval_requested" ||
+          event.type === "error")
+      ) {
+        const eventKey =
+          event.type === "agent_end"
+            ? "agentCompleted"
+            : event.type === "approval_requested"
+              ? "approvalRequested"
+              : "agentError";
+        const eventEnabled = currentSettings.notifications.events[eventKey];
+        if (eventEnabled && (!currentSettings.notifications.onlyWhenUnfocused || isUnfocused)) {
+          if (
+            currentSettings.notifications.soundEnabled &&
+            currentSettings.notifications.soundPreset !== "none"
+          ) {
+            playNotificationSound(currentSettings.notifications.soundPreset);
+          }
+          const hasElectronBridge =
+            typeof window !== "undefined" &&
+            Boolean((window as unknown as { equaxisDesktop?: unknown }).equaxisDesktop);
+          if (
+            !hasElectronBridge &&
+            currentSettings.notifications.nativeBanner &&
+            typeof window !== "undefined" &&
+            typeof window.Notification === "function" &&
+            window.Notification.permission === "granted"
+          ) {
+            const title =
+              event.type === "agent_end"
+                ? "Equaxis · 任务已完成"
+                : event.type === "approval_requested"
+                  ? "Equaxis · 等待审批"
+                  : "Equaxis · 执行失败";
+            const body =
+              event.type === "approval_requested"
+                ? event.approval?.summary || "请确认工具审批请求"
+                : event.type === "error"
+                  ? event.message || "执行出现异常"
+                  : "当前会话已完成回复";
+            try {
+              new window.Notification(title, { body });
+            } catch {
+              // 忽略浏览器原生通知异常
+            }
+          }
+        }
+      }
+
+      if (
+        (event.type === "agent_end" || event.type === "approval_requested") &&
+        (currentSettings.notifications.flashTaskbar || currentSettings.code.notifyAttention) &&
+        typeof document !== "undefined" &&
+        !document.hasFocus()
+      ) {
+        void getDesktopClient().systemFlashAttention?.().catch(() => undefined);
+      }
+
+      if (
+        event.type === "approval_requested" ||
+        event.type === "approval_resolved" ||
+        (event.type === "system_notice" && /approval/i.test(event.message))
+      ) {
+        const currentCwd = get().cwd;
+        if (currentCwd) {
+          void getDesktopClient()
+            .approvalsList({ cwd: currentCwd })
+            .then((approvals) => {
+              if (get().cwd === currentCwd) {
+                set({ approvals });
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
+
+      if (event.type === "tool_end" || event.type === "agent_end") {
+        if (event.type === "tool_end" && event.status === "done") {
+          const stateAfter = get();
+          const sessionMsgs = stateAfter.messagesBySession[sessionId] ?? [];
+          const ownerMsg = sessionMsgs.find((m) => m.id === event.messageId);
+          const finishedTool = ownerMsg?.tools?.find((t) => t.id === event.toolId);
+          if (finishedTool) {
+            if (
+              /^(?:write|write_file|create_file|edit)$/i.test(finishedTool.name) &&
+              stateAfter.cwd
+            ) {
+              void get().refreshFileTree(stateAfter.cwd);
+            }
+            const autoPreviewRelPath = shouldAutoPreviewWrittenHtml({
+              toolName: finishedTool.name,
+              argsSummary: finishedTool.argsSummary,
+              status: event.status,
+              cwd: stateAfter.cwd,
+              isActiveSession: sessionId === stateAfter.activeSessionId,
+              topMode: stateAfter.topMode,
+              sidebarView: stateAfter.sidebarView,
+              previewState: stateAfter.previewState
+            });
+            if (autoPreviewRelPath) {
+              void get().openPreviewTarget(autoPreviewRelPath).catch(() => undefined);
+            }
+          }
+        }
+
+        if (event.type === "agent_end") {
+          pendingAgentEndRefresh = true;
+        }
+        if (refreshGitDebounce !== null) {
+          clearTimeout(refreshGitDebounce);
+        }
+        refreshGitDebounce = setTimeout(() => {
+          const shouldRefreshAll = pendingAgentEndRefresh;
+          pendingAgentEndRefresh = false;
+          refreshGitDebounce = null;
+          void get().refreshGit();
+          if (shouldRefreshAll) {
+            void get().refreshFileTree();
+            void get().refreshGovernance();
+          }
+        }, GIT_REFRESH_DEBOUNCE_MS);
+      }
+    },
+
+    askSideChat: async (question) => {
+      const trimmed = question.trim();
+      if (!trimmed || get().sideChatLoading) return;
+      const { cwd, activeSessionId, messagesBySession, gitStatus } = get();
+      const userMsg: SideChatMessage = {
+        id: makeLocalId("sc-u"),
+        role: "user",
+        text: trimmed,
+        timestamp: Date.now()
+      };
+
+      const mainMessages = activeSessionId ? messagesBySession[activeSessionId] ?? [] : [];
+      const recentSnippets = mainMessages
+        .slice(-5)
+        .map((m) => `${m.role}: ${m.text.slice(0, 220)}`)
+        .join("\n");
+      const mainContextSummary = [
+        `cwd=${cwd || "(none)"}`,
+        gitStatus?.isRepo ? `branch=${gitStatus.branch}` : "non-git",
+        recentSnippets ? `recent:\n${recentSnippets}` : ""
+      ]
+        .filter(Boolean)
+        .join(" | ");
+
+      set((state) => ({
+        sideChatMessages: [...state.sideChatMessages, userMsg],
+        sideChatLoading: true
+      }));
+
+      try {
+        const res = await getDesktopClient().sideChatAsk({
+          cwd,
+          question: trimmed,
+          mainContextSummary
+        });
+        const fallbackTag = get().locale === "zh" ? "只读降级提示" : "Read-only fallback";
+        const replyText =
+          res.degraded && res.reason
+            ? `${res.reply}\n\n---\n> [${fallbackTag}] ${res.reason}`
+            : res.reply;
+        const replyMsg: SideChatMessage = {
+          id: makeLocalId("sc-a"),
+          role: "assistant",
+          text: replyText,
+          timestamp: Date.now()
+        };
+        set((state) => ({
+          sideChatMessages: [...state.sideChatMessages, replyMsg],
+          sideChatLoading: false
+        }));
+      } catch (err) {
+        const errMsg: SideChatMessage = {
+          id: makeLocalId("sc-e"),
+          role: "assistant",
+          text: err instanceof Error ? err.message : String(err),
+          timestamp: Date.now()
+        };
+        set((state) => ({
+          sideChatMessages: [...state.sideChatMessages, errMsg],
+          sideChatLoading: false
+        }));
+      }
+    },
+
+    clearSideChat: () => set({ sideChatMessages: [] }),
+
+    addReviewComment: (comment) => {
+      const newItem: InlineReviewComment = {
+        ...comment,
+        id: makeLocalId("rc"),
+        createdAt: Date.now()
+      };
+      set((state) => ({
+        reviewComments: [...state.reviewComments, newItem]
+      }));
+    },
+
+    removeReviewComment: (id) => {
+      set((state) => ({
+        reviewComments: state.reviewComments.filter((c) => c.id !== id)
+      }));
+    },
+
+    clearReviewComments: () => set({ reviewComments: [] })
+  };
+};

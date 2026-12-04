@@ -1,0 +1,477 @@
+import type { GitWorktreeInfo } from "@shared/protocol";
+import { getDesktopClient } from "../../lib/client";
+import {
+  collectPanes,
+  containsPane,
+  insertPane,
+  removePane as removeSplitLayoutPane
+} from "../../lib/split-layout";
+import { persistPaneLayout } from "./layout-slice";
+import { makeLocalId, storeEpochs, type DesktopSliceCreator, type TerminalTabItem, type WorkspaceSlice } from "./types";
+
+function stripAnsi(input: string): string {
+  return input
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "");
+}
+
+/** 创建工作区、文件树/编辑器、Git、Worktree、终端与 Preview 状态 Slice */
+export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, get) => ({
+  cwd: "",
+  recentWorkspaces: [],
+  gitStatus: null,
+  gitDiff: null,
+  worktrees: [],
+  fileTree: [],
+  treeLoading: false,
+  previewFile: null,
+  previewFileLoading: false,
+
+  activeEditorPath: null,
+  editorDrafts: {},
+  editorDirty: {},
+  editorSaving: false,
+
+  previewState: null,
+
+  terminalTabs: [],
+  activeTerminalTabId: null,
+
+  switchWorkspace: async (nextCwd) => {
+    const trimmed = nextCwd.trim();
+    if (!trimmed) return;
+    const epoch = ++storeEpochs.workspace;
+    storeEpochs.gitRefresh += 1;
+    storeEpochs.fileTreeRefresh += 1;
+    storeEpochs.governanceRefresh += 1;
+    storeEpochs.sessionSelect += 1;
+
+    const prevRecent = get().recentWorkspaces.filter((p) => p !== trimmed);
+    set({
+      cwd: trimmed,
+      activeSessionCwd: trimmed,
+      recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8),
+      previewFile: null,
+      activeEditorPath: null
+    });
+
+    await getDesktopClient()
+      .switchWorkspace?.({ cwd: trimmed })
+      .catch(() => undefined);
+    if (storeEpochs.workspace !== epoch) return;
+
+    await Promise.all([get().refreshWorkspace(trimmed), get().refreshProjects()]);
+    if (storeEpochs.workspace !== epoch) return;
+
+    try {
+      const projCfg = await getDesktopClient().projectConfigGet({ projectPath: trimmed });
+      if (storeEpochs.workspace !== epoch) return;
+      if (projCfg.defaultPermissionMode) {
+        const sandboxed = Boolean(get().bootstrap?.sandboxed);
+        if (projCfg.defaultPermissionMode !== "bypass" || sandboxed) {
+          await get().setPermissionMode(projCfg.defaultPermissionMode);
+        }
+      }
+      if (projCfg.defaultProvider && projCfg.defaultModel) {
+        const matched = get().models.find(
+          (m) => m.provider === projCfg.defaultProvider && m.id === projCfg.defaultModel
+        );
+        if (matched) {
+          set({ activeModel: { provider: matched.provider, id: matched.id } });
+        }
+      }
+    } catch {
+      // 切换工作区时忽略缺失或无效的项目级覆盖配置
+    }
+  },
+
+  pickWorkspaceDirectory: async () => {
+    const api = getDesktopClient();
+    const chosen = await api.pickDirectory();
+    if (chosen) {
+      await get().switchWorkspace(chosen);
+    }
+  },
+
+  refreshWorkspace: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const epoch = storeEpochs.workspace;
+    const api = getDesktopClient();
+
+    set({ treeLoading: true });
+    await Promise.all([
+      get().refreshGit(cwd),
+      get().refreshFileTree(cwd),
+      api
+        .sessionsList({ cwd })
+        .then(async (sessions) => {
+          if (storeEpochs.workspace !== epoch || get().cwd !== cwd) return;
+          set({ sessions });
+
+          // 根据设置自动归档超时非活跃、未运行、非置顶会话
+          const archivePolicy = get().settings.code.archiveInactiveSessions;
+          const daysLimit =
+            archivePolicy === "7d" ? 7 : archivePolicy === "14d" ? 14 : archivePolicy === "30d" ? 30 : 0;
+          if (daysLimit > 0) {
+            const cutoffMs = Date.now() - daysLimit * 86_400_000;
+            const metaMap = get().sessionMeta;
+            const stale = sessions.filter((s) => {
+              if (s.isRunning) return false;
+              const meta = metaMap[s.id];
+              if (meta?.pinned || meta?.archived) return false;
+              const ts = Date.parse(s.updatedAt);
+              return Number.isFinite(ts) && ts < cutoffMs;
+            });
+            for (const s of stale.slice(0, 12)) {
+              void get().archiveSession(s.id, true);
+            }
+          }
+
+          const currentActive = get().activeSessionId;
+          const stillExists = currentActive && sessions.some((s) => s.id === currentActive);
+          if (!stillExists && sessions.length > 0) {
+            await get().selectSession(sessions[0]);
+          }
+        })
+        .catch(() => undefined),
+      api
+        .commandsList({ cwd })
+        .then((slashCommands) => {
+          if (storeEpochs.workspace !== epoch || get().cwd !== cwd) return;
+          set({ slashCommands });
+        })
+        .catch(() => undefined),
+      api
+        .previewState({ cwd })
+        .then((previewState) => {
+          if (storeEpochs.workspace !== epoch || get().cwd !== cwd) return;
+          set({ previewState });
+        })
+        .catch(() => undefined),
+      get().refreshScheduled(cwd),
+      get().refreshGovernance(cwd)
+    ]);
+  },
+
+  refreshGit: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
+    const gEpoch = ++storeEpochs.gitRefresh;
+    const api = getDesktopClient();
+    const [gitStatus, gitDiff, worktrees] = await Promise.all([
+      api.gitStatus({ cwd }).catch(() => null),
+      api.gitDiff({ cwd }).catch(() => null),
+      api.gitWorktrees({ cwd }).catch(() => [] as GitWorktreeInfo[])
+    ]);
+    if (storeEpochs.workspace !== wEpoch || storeEpochs.gitRefresh !== gEpoch || get().cwd !== cwd) {
+      return;
+    }
+    set({ gitStatus, gitDiff, worktrees });
+  },
+
+  refreshFileTree: async (targetCwd) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
+    const fEpoch = ++storeEpochs.fileTreeRefresh;
+    const api = getDesktopClient();
+    set({ treeLoading: true });
+    try {
+      const fileTree = await api.fsTree({ root: cwd, depth: 3 });
+      if (
+        storeEpochs.workspace !== wEpoch ||
+        storeEpochs.fileTreeRefresh !== fEpoch ||
+        get().cwd !== cwd
+      ) {
+        return;
+      }
+      set({ fileTree, treeLoading: false });
+    } catch {
+      if (storeEpochs.workspace !== wEpoch || storeEpochs.fileTreeRefresh !== fEpoch) return;
+      set({ treeLoading: false });
+    }
+  },
+
+  openFilePreview: async (relPath) => {
+    await get().openFileEditor(relPath);
+  },
+
+  openFileEditor: async (relPath) => {
+    const cwd = get().cwd;
+    if (!cwd || !relPath) return;
+    const api = getDesktopClient();
+
+    if (get().sidebarView !== "sessions") {
+      get().setSidebarView("sessions");
+    }
+    if (get().topMode !== "code") {
+      get().setTopMode("code");
+    }
+    get().openPane("files");
+    set({
+      previewFileLoading: true,
+      activeEditorPath: relPath,
+      rightPanelOpen: true,
+      rightTab: "file"
+    });
+
+    try {
+      const previewFile = await api.fsRead({ root: cwd, relPath, maxBytes: 512 * 1024 });
+      set((state) => {
+        const keepDirty = Boolean(state.editorDirty[previewFile.relPath]);
+        return {
+          previewFile,
+          previewFileLoading: false,
+          activeEditorPath: previewFile.relPath,
+          editorDrafts: keepDirty
+            ? state.editorDrafts
+            : {
+                ...state.editorDrafts,
+                [previewFile.relPath]: previewFile.content
+              }
+        };
+      });
+    } catch {
+      set({ previewFileLoading: false });
+    }
+  },
+
+  setEditorDraft: (relPath, content) => {
+    set((state) => ({
+      editorDrafts: {
+        ...state.editorDrafts,
+        [relPath]: content
+      },
+      editorDirty: {
+        ...state.editorDirty,
+        [relPath]: true
+      }
+    }));
+  },
+
+  saveFileEditor: async (relPath) => {
+    const cwd = get().cwd;
+    const content = get().editorDrafts[relPath];
+    if (!cwd || !relPath || typeof content !== "string") return false;
+    const api = getDesktopClient();
+    set({ editorSaving: true });
+    try {
+      await api.fsWrite({ root: cwd, relPath, content });
+      set((state) => ({
+        editorSaving: false,
+        editorDirty: {
+          ...state.editorDirty,
+          [relPath]: false
+        },
+        previewFile:
+          state.previewFile && state.previewFile.relPath === relPath
+            ? { ...state.previewFile, content }
+            : state.previewFile
+      }));
+      void get().refreshGit(cwd);
+      return true;
+    } catch (err) {
+      set({
+        editorSaving: false,
+        permissionNotice: err instanceof Error ? err.message : String(err)
+      });
+      return false;
+    }
+  },
+
+  discardGitFile: async (filePath) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const api = getDesktopClient();
+    await api.gitDiscard({ cwd, filePath });
+    if (get().cwd === cwd) {
+      await get().refreshGit(cwd);
+    }
+  },
+
+  discardGitHunk: async (params) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const api = getDesktopClient();
+    await api.gitDiscardHunk({
+      cwd,
+      filePath: params.filePath,
+      hunkIndex: params.hunkIndex,
+      oldStart: params.oldStart,
+      newStart: params.newStart,
+      staged: params.staged
+    });
+    if (get().cwd !== cwd) return;
+    await get().refreshGit(cwd);
+
+    // 若当前编辑器正打开该文件且无未保存草稿，同步刷新编辑器预览内容
+    const normTarget = params.filePath.replace(/\\/g, "/");
+    const activePath = get().activeEditorPath;
+    if (
+      activePath &&
+      activePath.replace(/\\/g, "/") === normTarget &&
+      !get().editorDirty[activePath]
+    ) {
+      try {
+        const refreshed = await api.fsRead({ root: cwd, relPath: activePath, maxBytes: 512 * 1024 });
+        if (get().cwd === cwd) {
+          set((state) => ({
+            previewFile: refreshed,
+            editorDrafts: state.editorDirty[refreshed.relPath]
+              ? state.editorDrafts
+              : {
+                  ...state.editorDrafts,
+                  [refreshed.relPath]: refreshed.content
+                }
+          }));
+        }
+      } catch {
+        // 忽略后台预览刷新失败
+      }
+    }
+  },
+
+  createWorktree: async (branch, includeSync = true) => {
+    const cwd = get().cwd;
+    if (!cwd || !branch.trim()) return;
+    const api = getDesktopClient();
+    await api.gitWorktreeCreate({ cwd, branch: branch.trim(), includeSync });
+    if (get().cwd === cwd) {
+      await get().refreshGit(cwd);
+    }
+  },
+
+  removeWorktree: async (worktreePath, force = false) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const api = getDesktopClient();
+    await api.gitWorktreeRemove({ cwd, worktreePath, force });
+    if (get().cwd === cwd) {
+      await get().refreshGit(cwd);
+    }
+  },
+
+  startPreview: async (scriptName) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const previewState = await getDesktopClient().previewStart({ cwd, scriptName });
+    set({ previewState });
+  },
+
+  stopPreview: async () => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const previewState = await getDesktopClient().previewStop({ cwd });
+    set({ previewState });
+  },
+
+  openPreviewTarget: async (target, opts) => {
+    const cwd = get().cwd;
+    const trimmed = target.trim();
+    if (!cwd || !trimmed) return null;
+    if (opts?.focusPane !== false) {
+      if (get().sidebarView !== "sessions") {
+        get().setSidebarView("sessions");
+      }
+      if (get().topMode !== "code") {
+        get().setTopMode("code");
+      }
+      get().openPane("preview");
+    }
+    const next = await getDesktopClient().previewOpenTarget({ cwd, target: trimmed });
+    set({ previewState: next });
+    return next;
+  },
+
+  setPreviewState: (previewState) => set({ previewState }),
+
+  addTerminalTab: (cwdOverride) => {
+    const cwd = cwdOverride ?? get().cwd;
+    const id = makeLocalId("term");
+    const index = get().terminalTabs.length + 1;
+    const tab: TerminalTabItem = {
+      id,
+      ptyId: null,
+      title: `Shell ${index}`,
+      cwd,
+      status: "connecting",
+      recentOutput: ""
+    };
+    set((state) => {
+      const nextLayout = containsPane(state.paneLayout, "terminal")
+        ? state.paneLayout
+        : insertPane(state.paneLayout, "terminal");
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
+      return {
+        terminalOpen: true,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout),
+        terminalTabs: [...state.terminalTabs, tab],
+        activeTerminalTabId: id
+      };
+    });
+  },
+
+  closeTerminalTab: async (tabId) => {
+    const tab = get().terminalTabs.find((t) => t.id === tabId);
+    if (tab?.ptyId) {
+      await getDesktopClient().ptyKill({ id: tab.ptyId }).catch(() => undefined);
+    }
+    set((state) => {
+      const remaining = state.terminalTabs.filter((t) => t.id !== tabId);
+      const nextActive =
+        state.activeTerminalTabId === tabId
+          ? remaining[remaining.length - 1]?.id ?? null
+          : state.activeTerminalTabId;
+      const nextLayout =
+        remaining.length === 0
+          ? removeSplitLayoutPane(state.paneLayout, "terminal")
+          : state.paneLayout;
+      if (nextLayout !== state.paneLayout) {
+        persistPaneLayout(nextLayout);
+      }
+      return {
+        terminalTabs: remaining,
+        activeTerminalTabId: nextActive,
+        terminalOpen: remaining.length > 0 ? state.terminalOpen : false,
+        paneLayout: nextLayout,
+        openPanes: collectPanes(nextLayout)
+      };
+    });
+  },
+
+  setActiveTerminalTab: (activeTerminalTabId) => set({ activeTerminalTabId }),
+
+  setTerminalTabPty: (tabId, ptyId, title) => {
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((t) =>
+        t.id === tabId ? { ...t, ptyId, title: title ?? t.title, status: "ready" } : t
+      )
+    }));
+  },
+
+  markTerminalTabExited: (ptyId, exitCode) => {
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((t) =>
+        t.ptyId === ptyId ? { ...t, status: "exited", exitCode } : t
+      )
+    }));
+  },
+
+  appendTerminalOutput: (ptyId, chunk) => {
+    const clean = stripAnsi(chunk);
+    if (!clean) return;
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((t) => {
+        if (t.ptyId !== ptyId) return t;
+        const combined = `${t.recentOutput}${clean}`;
+        const sliced = combined.length > 4500 ? combined.slice(combined.length - 4500) : combined;
+        return { ...t, recentOutput: sliced };
+      })
+    }));
+  }
+});
