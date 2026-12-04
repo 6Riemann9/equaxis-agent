@@ -7,7 +7,9 @@ import { CustomizeView } from "./components/CustomizeView";
 import { ScheduledTasksView } from "./components/ScheduledTasksView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsModal } from "./components/SettingsModal";
+import { ShortcutCheatsheetModal } from "./components/ShortcutCheatsheetModal";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
+import { normalizeProjectPathKey } from "./lib/layout-presets";
 import { orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
 import { TopNavBar } from "./components/TopNavBar";
 import { useDesktopStore } from "./store/useDesktopStore";
@@ -22,6 +24,10 @@ export const App: React.FC = () => {
   const sidebarOpen = useDesktopStore((s) => s.sidebarOpen);
   const sidebarWidth = useDesktopStore((s) => s.sidebarWidth);
   const setSidebarWidth = useDesktopStore((s) => s.setSidebarWidth);
+  const cwd = useDesktopStore((s) => s.cwd);
+  const serverLayoutPresets = useDesktopStore((s) => s.settings.layoutPresets);
+  const syncLayoutPresetsFromSettings = useDesktopStore((s) => s.syncLayoutPresetsFromSettings);
+  const applyProjectBoundLayoutPreset = useDesktopStore((s) => s.applyProjectBoundLayoutPreset);
 
   const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
@@ -46,9 +52,32 @@ export const App: React.FC = () => {
     prevRouteRef.current = routeKey;
   }
 
+  const lastAppliedProjectKeyRef = useRef<string>("");
+
   useEffect(() => {
     void initDesktop();
   }, [initDesktop]);
+
+  useEffect(() => {
+    if (!serverLayoutPresets) return;
+    syncLayoutPresetsFromSettings(serverLayoutPresets);
+    if (cwd) {
+      const key = normalizeProjectPathKey(cwd);
+      if (key && lastAppliedProjectKeyRef.current !== key) {
+        if (applyProjectBoundLayoutPreset(cwd)) {
+          lastAppliedProjectKeyRef.current = key;
+        }
+      }
+    }
+  }, [serverLayoutPresets, syncLayoutPresetsFromSettings, cwd, applyProjectBoundLayoutPreset]);
+
+  useEffect(() => {
+    if (!cwd) return;
+    const key = normalizeProjectPathKey(cwd);
+    if (!key || lastAppliedProjectKeyRef.current === key) return;
+    lastAppliedProjectKeyRef.current = key;
+    applyProjectBoundLayoutPreset(cwd);
+  }, [cwd, applyProjectBoundLayoutPreset]);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -73,6 +102,17 @@ export const App: React.FC = () => {
       }
 
       if (state.settingsOpen) return;
+
+      if (matchesShortcutEvent(shortcuts.openShortcutCheatsheet, e)) {
+        e.preventDefault();
+        if (state.commandPaletteOpen) {
+          state.setCommandPaletteOpen(false);
+        }
+        state.setShortcutCheatsheetOpen(!state.shortcutCheatsheetOpen);
+        return;
+      }
+
+      if (state.shortcutCheatsheetOpen) return;
 
       const slotIdx = matchSessionSlotShortcut(e);
       if (slotIdx !== null) {
@@ -142,6 +182,12 @@ export const App: React.FC = () => {
       if (matchesShortcutEvent(shortcuts.cycleVerbosity, e)) {
         e.preventDefault();
         state.cycleVerbosity();
+        return;
+      }
+
+      if (matchesShortcutEvent(shortcuts.toggleVoiceDictation, e)) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("equaxis:toggle-voice-dictation"));
       }
     };
 
@@ -247,6 +293,7 @@ export const App: React.FC = () => {
       </div>
 
       <CommandPalette />
+      <ShortcutCheatsheetModal />
       <SettingsModal />
     </div>
   );

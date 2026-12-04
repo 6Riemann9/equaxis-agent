@@ -13,6 +13,7 @@ import type {
   DesktopBrowserSettings,
   DesktopCodeSettings,
   DesktopCoworkSettings,
+  DesktopLayoutPresetsSettings,
   DesktopNotificationSettings,
   DesktopPrivacySettings,
   DesktopProfileSettings,
@@ -20,8 +21,16 @@ import type {
   DesktopSettingsPatch,
   DesktopShortcutBindings,
   DesktopSystemSettings,
+  DesktopVoiceSettings,
   ExtensionPluginItem,
   ExtensionsListData,
+  HookExecutionLogRecord,
+  HookExecutionStatus,
+  HookFailurePolicyId,
+  HookLifecycleEventId,
+  HookRuleRecord,
+  HookRuleScope,
+  HooksConfigData,
   InactiveArchivePolicy,
   InterfaceFontOption,
   McpConfigData,
@@ -44,12 +53,16 @@ import type {
   UsageDailyPoint,
   UsageModeBreakdown,
   UsageSummaryData,
+  VoiceSttProvider,
   WindowCloseBehavior,
+  WorkspaceLayoutPreset,
+  WorkspacePaneId,
+  WorkspaceSplitLayoutNode,
   WorktreeLocationOption
 } from "../shared/protocol.js";
 import {
+  ALL_WORKBENCH_SHORTCUT_ACTIONS,
   DEFAULT_WORKBENCH_SHORTCUTS,
-  WORKBENCH_SHORTCUT_ACTIONS,
   normalizeShortcutCombo
 } from "../shared/shortcuts.js";
 import {
@@ -60,6 +73,12 @@ import {
 } from "./desktop-extras.js";
 import type { EquaxisServices } from "./equaxis-services.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import {
+  DEFAULT_VOICE_OPENAI_ENDPOINT,
+  validateLocalWhisperBinary,
+  validateVoiceApiKeyEnvVar,
+  validateVoiceEndpointUrl
+} from "./voice-stt-service.js";
 
 const VALID_THEMES = new Set<ThemePreference>(["system", "light", "dark"]);
 const VALID_BRAND_THEMES = new Set<BrandThemeId>(["obsidian", "celadon", "atelier"]);
@@ -101,8 +120,30 @@ const VALID_CLOSE_BEHAVIORS = new Set<WindowCloseBehavior>(["tray", "quit"]);
 const VALID_PROXY_MODES = new Set<ProxyMode>(["system", "direct", "custom"]);
 const VALID_SOUND_PRESETS = new Set<NotificationSoundPreset>(["subtle", "bell", "none"]);
 const VALID_BROWSER_MODES = new Set<BrowserMode>(["managed", "cdp", "disabled"]);
+const VALID_VOICE_PROVIDERS = new Set<VoiceSttProvider>([
+  "browser-speech",
+  "local-whisper",
+  "openai-compatible"
+]);
 const VALID_CDP_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 const VALID_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks4a:", "socks5:", "socks5h:"]);
+const VALID_WORKSPACE_PANES = new Set<WorkspacePaneId>([
+  "chat",
+  "diff",
+  "files",
+  "terminal",
+  "preview",
+  "sidechat",
+  "inspector"
+]);
+const BUILTIN_LAYOUT_PRESET_IDS = new Set([
+  "focus-chat",
+  "code-review",
+  "fullstack-workbench",
+  "preview-debug",
+  "editor-assistant"
+]);
+const SAFE_PRESET_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const MCP_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -113,6 +154,10 @@ export function defaultEquaxisHomeDir(): string {
 
 export function defaultSettingsPath(): string {
   return path.join(defaultEquaxisHomeDir(), "desktop-settings.json");
+}
+
+export function defaultHooksConfigPath(homeDir: string = os.homedir()): string {
+  return path.join(path.resolve(homeDir), ".equaxis", "hooks.json");
 }
 
 export function defaultMcpServersPath(): string {
@@ -226,6 +271,20 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       timeoutMs: 15000,
       viewportWidth: 1280,
       viewportHeight: 800
+    },
+    voice: {
+      enabled: true,
+      provider: "browser-speech",
+      endpoint: DEFAULT_VOICE_OPENAI_ENDPOINT,
+      model: "whisper-1",
+      language: "zh-CN",
+      localBinary: "whisper",
+      apiKeyEnvVar: "OPENAI_API_KEY"
+    },
+    layoutPresets: {
+      customPresets: [],
+      projectBindings: {},
+      activePresetId: ""
     }
   };
 }
@@ -393,11 +452,152 @@ function sanitizeBrowserDomainList(
   return out;
 }
 
+function normalizeProjectPathKeyLocal(rawPath: string): string {
+  const trimmed = rawPath.trim().slice(0, 512);
+  if (!trimmed || trimmed.includes("\0")) return "";
+  let norm = trimmed.replace(/\\/g, "/");
+  if (norm.length > 1 && !/^[A-Za-z]:\/$/.test(norm)) {
+    norm = norm.replace(/\/+$/, "");
+  }
+  if (/^[A-Za-z]:(?:\/|$)/.test(norm)) {
+    norm = norm.toLowerCase();
+  }
+  return norm;
+}
+
+function collectSplitNodePanes(node: WorkspaceSplitLayoutNode): WorkspacePaneId[] {
+  if (node.type === "leaf") return [node.pane];
+  return [...collectSplitNodePanes(node.first), ...collectSplitNodePanes(node.second)];
+}
+
+function sanitizeSplitLayoutTree(raw: unknown): WorkspaceSplitLayoutNode | null {
+  const seen = new Set<WorkspacePaneId>();
+  const walk = (node: unknown): WorkspaceSplitLayoutNode | null => {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+    const rec = node as Record<string, unknown>;
+    if (rec.type === "leaf") {
+      if (typeof rec.pane !== "string" || !VALID_WORKSPACE_PANES.has(rec.pane as WorkspacePaneId)) {
+        return null;
+      }
+      const pane = rec.pane as WorkspacePaneId;
+      if (seen.has(pane)) return null;
+      seen.add(pane);
+      return {
+        type: "leaf",
+        id: `leaf:${pane}`,
+        pane
+      };
+    }
+    if (rec.type === "split") {
+      const direction = rec.direction === "vertical" ? "vertical" : "horizontal";
+      const ratioNum = typeof rec.ratio === "number" && Number.isFinite(rec.ratio) ? rec.ratio : 0.5;
+      const ratio = Math.round(Math.min(0.88, Math.max(0.12, ratioNum)) * 10000) / 10000;
+      const first = walk(rec.first);
+      const second = walk(rec.second);
+      if (first && second) {
+        const id = `split:${direction}:${collectSplitNodePanes(first).join("+")}__${collectSplitNodePanes(second).join("+")}`;
+        return { type: "split", id, direction, ratio, first, second };
+      }
+      return first ?? second;
+    }
+    return null;
+  };
+  return walk(raw);
+}
+
+function sanitizeCustomLayoutPresets(
+  rawList: unknown,
+  strict: boolean,
+  fallback: WorkspaceLayoutPreset[]
+): WorkspaceLayoutPreset[] {
+  if (!Array.isArray(rawList)) {
+    if (strict) throw new Error("layoutPresets.customPresets must be an array");
+    return fallback;
+  }
+  const out: WorkspaceLayoutPreset[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < rawList.length && out.length < 32; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      if (strict) throw new Error(`layoutPresets.customPresets[${i}] must be an object`);
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id || id.includes("..") || !SAFE_PRESET_ID_RE.test(id) || BUILTIN_LAYOUT_PRESET_IDS.has(id)) {
+      if (strict) throw new Error(`Invalid custom layout preset id: "${id}"`);
+      continue;
+    }
+    if (seen.has(id)) {
+      if (strict) throw new Error(`Duplicate custom layout preset id: "${id}"`);
+      continue;
+    }
+    const name = typeof rec.name === "string" ? rec.name.replace(/[\0\r\n]+/g, " ").trim().slice(0, 64) : "";
+    if (!name) {
+      if (strict) throw new Error(`Custom layout preset "${id}" requires a non-empty name`);
+      continue;
+    }
+    const layout = sanitizeSplitLayoutTree(rec.layout);
+    if (!layout) {
+      if (strict) throw new Error(`Custom layout preset "${id}" has an invalid split layout`);
+      continue;
+    }
+    const openSet = new Set(collectSplitNodePanes(layout));
+    const minimizedPanes = Array.isArray(rec.minimizedPanes)
+      ? rec.minimizedPanes.filter(
+          (p): p is Exclude<WorkspacePaneId, "chat"> =>
+            typeof p === "string" &&
+            p !== "chat" &&
+            VALID_WORKSPACE_PANES.has(p as WorkspacePaneId) &&
+            !openSet.has(p as WorkspacePaneId)
+        )
+      : undefined;
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      ...(typeof rec.description === "string" && rec.description.trim()
+        ? { description: rec.description.trim().slice(0, 200) }
+        : {}),
+      builtin: false,
+      layout,
+      ...(minimizedPanes && minimizedPanes.length > 0 ? { minimizedPanes } : {}),
+      ...(typeof rec.updatedAt === "string" && rec.updatedAt.trim()
+        ? { updatedAt: rec.updatedAt.trim().slice(0, 64) }
+        : {})
+    });
+  }
+  return out;
+}
+
 function sanitizeSettingsWithBase(
   raw: Record<string, unknown> | null,
   base: DesktopSettings,
   strict = false
 ): DesktopSettings {
+  const defaultVoice: DesktopVoiceSettings = base.voice
+    ? { ...base.voice }
+    : {
+        enabled: true,
+        provider: "browser-speech",
+        endpoint: DEFAULT_VOICE_OPENAI_ENDPOINT,
+        model: "whisper-1",
+        language: "zh-CN",
+        localBinary: "whisper",
+        apiKeyEnvVar: "OPENAI_API_KEY"
+      };
+  const defaultLayoutPresets: DesktopLayoutPresetsSettings = base.layoutPresets
+    ? {
+        customPresets: base.layoutPresets.customPresets.map((p) => ({ ...p })),
+        projectBindings: { ...base.layoutPresets.projectBindings },
+        activePresetId: base.layoutPresets.activePresetId ?? ""
+      }
+    : {
+        customPresets: [],
+        projectBindings: {},
+        activePresetId: ""
+      };
+
   const out: DesktopSettings = {
     version: 1,
     profile: { ...base.profile },
@@ -416,7 +616,9 @@ function sanitizeSettingsWithBase(
       ...base.browser,
       allowedDomains: [...base.browser.allowedDomains],
       blockedDomains: [...base.browser.blockedDomains]
-    }
+    },
+    voice: defaultVoice,
+    layoutPresets: defaultLayoutPresets
   };
   if (!raw) return out;
 
@@ -632,7 +834,7 @@ function sanitizeSettingsWithBase(
     !Array.isArray(raw.shortcuts)
   ) {
     const sc = raw.shortcuts as Record<string, unknown>;
-    for (const meta of WORKBENCH_SHORTCUT_ACTIONS) {
+    for (const meta of ALL_WORKBENCH_SHORTCUT_ACTIONS) {
       if (!(meta.id in sc)) continue;
       const normalized = normalizeShortcutCombo(sc[meta.id]);
       if (normalized === null) {
@@ -708,6 +910,112 @@ function sanitizeSettingsWithBase(
     }
     if (typeof b.viewportHeight === "number" && Number.isFinite(b.viewportHeight)) {
       out.browser.viewportHeight = Math.min(2160, Math.max(240, Math.trunc(b.viewportHeight)));
+    }
+  }
+
+  if (raw.voice && typeof raw.voice === "object" && !Array.isArray(raw.voice) && out.voice) {
+    const v = raw.voice as Record<string, unknown>;
+    if (typeof v.enabled === "boolean") out.voice.enabled = v.enabled;
+    if ("provider" in v) {
+      if (isEnumValue(VALID_VOICE_PROVIDERS, v.provider)) {
+        out.voice.provider = v.provider;
+      } else if (strict) {
+        throw new Error(`Invalid voice.provider: "${String(v.provider)}"`);
+      }
+    }
+    if ("endpoint" in v) {
+      if (typeof v.endpoint === "string" && !v.endpoint.trim()) {
+        out.voice.endpoint = "";
+      } else {
+        try {
+          out.voice.endpoint = validateVoiceEndpointUrl(v.endpoint);
+        } catch (err) {
+          if (strict) throw err;
+        }
+      }
+    }
+    if (typeof v.model === "string" && !/[\0\r\n]/.test(v.model)) {
+      out.voice.model = v.model.trim().slice(0, 128);
+    }
+    if (typeof v.language === "string" && !/[\0\r\n]/.test(v.language)) {
+      const cleanLang = v.language.trim().slice(0, 32);
+      if (!cleanLang || /^[A-Za-z0-9_-]+$/.test(cleanLang)) {
+        out.voice.language = cleanLang;
+      } else if (strict) {
+        throw new Error(`Invalid voice.language: "${cleanLang}"`);
+      }
+    }
+    if ("localBinary" in v) {
+      if (typeof v.localBinary === "string" && !v.localBinary.trim()) {
+        if (strict && out.voice.provider === "local-whisper") {
+          throw new Error("voice.localBinary cannot be empty when provider is local-whisper");
+        }
+        out.voice.localBinary = "";
+      } else {
+        try {
+          out.voice.localBinary = validateLocalWhisperBinary(v.localBinary);
+        } catch (err) {
+          if (strict) throw err;
+        }
+      }
+    }
+    if ("apiKeyEnvVar" in v) {
+      try {
+        out.voice.apiKeyEnvVar = validateVoiceApiKeyEnvVar(v.apiKeyEnvVar);
+      } catch (err) {
+        if (strict) throw err;
+      }
+    }
+  }
+
+  if (
+    raw.layoutPresets &&
+    typeof raw.layoutPresets === "object" &&
+    !Array.isArray(raw.layoutPresets) &&
+    out.layoutPresets
+  ) {
+    const lp = raw.layoutPresets as Record<string, unknown>;
+    if ("customPresets" in lp) {
+      out.layoutPresets.customPresets = sanitizeCustomLayoutPresets(
+        lp.customPresets,
+        strict,
+        out.layoutPresets.customPresets
+      );
+    }
+    const validPresetIds = new Set<string>([
+      ...BUILTIN_LAYOUT_PRESET_IDS,
+      ...out.layoutPresets.customPresets.map((p) => p.id)
+    ]);
+    if (lp.projectBindings && typeof lp.projectBindings === "object" && !Array.isArray(lp.projectBindings)) {
+      const nextBindings: Record<string, string> = {};
+      for (const [rawKey, rawVal] of Object.entries(lp.projectBindings as Record<string, unknown>)) {
+        if (Object.keys(nextBindings).length >= 200) break;
+        const normKey = normalizeProjectPathKeyLocal(rawKey);
+        if (!normKey) continue;
+        if (typeof rawVal !== "string") continue;
+        const presetId = rawVal.trim();
+        if (!presetId) continue;
+        if (!validPresetIds.has(presetId)) {
+          if (strict) {
+            throw new Error(`Unknown layout preset id in projectBindings: "${presetId}"`);
+          }
+          continue;
+        }
+        nextBindings[normKey] = presetId;
+      }
+      out.layoutPresets.projectBindings = nextBindings;
+    }
+    if ("activePresetId" in lp) {
+      if (typeof lp.activePresetId === "string") {
+        const cleanId = lp.activePresetId.trim();
+        if (!cleanId) {
+          out.layoutPresets.activePresetId = "";
+        } else if (validPresetIds.has(cleanId)) {
+          out.layoutPresets.activePresetId = cleanId;
+        } else if (strict) {
+          throw new Error(`Unknown activePresetId: "${cleanId}"`);
+        }
+      }
     }
   }
 
@@ -2166,4 +2474,430 @@ export function importSettingsBundle(
     importedPolicies,
     warnings
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Self-contained Hooks Config (~/.equaxis/hooks.json) & Execution Logs       */
+/* -------------------------------------------------------------------------- */
+
+const HOOK_EVENTS_SET = new Set<HookLifecycleEventId>([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PostToolUse",
+  "SessionShutdown"
+]);
+const HOOK_POLICIES_SET = new Set<HookFailurePolicyId>(["block", "warn", "ignore"]);
+const HOOK_SCOPES_SET = new Set<HookRuleScope>(["project", "global"]);
+const HOOK_LOG_STATUS_SET = new Set<HookExecutionStatus>([
+  "ok",
+  "blocked",
+  "warn",
+  "error",
+  "timeout"
+]);
+const HOOK_ALLOWED_ROOT_KEYS = new Set(["version", "schemaVersion", "hooks"]);
+const HOOK_ALLOWED_RULE_KEYS = new Set([
+  "id",
+  "name",
+  "event",
+  "enabled",
+  "matcher",
+  "command",
+  "args",
+  "timeoutMs",
+  "onFailure",
+  "description",
+  "scope"
+]);
+const HOOK_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function isValidHookMatcherLocal(rawMatcher: unknown): boolean {
+  if (typeof rawMatcher !== "string") return false;
+  if (/[\0\r\n]/.test(rawMatcher)) return false;
+  const trimmed = rawMatcher.trim();
+  if (!trimmed || trimmed.length > 200) return false;
+  if (trimmed === "*") return true;
+  const starIdx = trimmed.indexOf("*");
+  if (starIdx === -1) return true;
+  return starIdx === trimmed.length - 1 && starIdx > 0;
+}
+
+function clampHookTimeoutLocal(rawTimeoutMs: unknown): number {
+  if (rawTimeoutMs === undefined || rawTimeoutMs === null) return 5000;
+  const num = Number(rawTimeoutMs);
+  if (!Number.isFinite(num)) return 5000;
+  return Math.min(60_000, Math.max(500, Math.trunc(num)));
+}
+
+/**
+ * 桌面端自包含校验并规范化 Hooks 配置文档（100% 对齐 PR #69 schema，禁止未知字段与 shell 注入）。
+ */
+export function validateHooksConfigDocument(
+  rawConfig: unknown,
+  options: { throwOnError?: boolean; source?: string; defaultScope?: HookRuleScope } = {}
+): { ok: boolean; errors: string[]; hooks: HookRuleRecord[] } {
+  const errors: string[] = [];
+  const sourceLabel = options.source ? ` (${options.source})` : "";
+
+  if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
+    const msg = `Hooks config root must be a JSON object${sourceLabel}`;
+    if (options.throwOnError) throw new Error(msg);
+    return { ok: false, errors: [msg], hooks: [] };
+  }
+
+  const root = rawConfig as Record<string, unknown>;
+  for (const key of Object.keys(root)) {
+    if (!HOOK_ALLOWED_ROOT_KEYS.has(key)) {
+      errors.push(`Hooks config contains unknown root key "${key}"${sourceLabel}`);
+    }
+  }
+  if (root.version !== undefined && root.version !== 1) {
+    errors.push(`Hooks config version must be 1${sourceLabel}`);
+  }
+  if (root.schemaVersion !== undefined && root.schemaVersion !== 1) {
+    errors.push(`Hooks config schemaVersion must be 1${sourceLabel}`);
+  }
+  if (!Array.isArray(root.hooks)) {
+    errors.push(`Hooks config missing valid hooks array${sourceLabel}`);
+    if (options.throwOnError) throw new Error(errors.join("; "));
+    return { ok: false, errors, hooks: [] };
+  }
+  if (root.hooks.length > 200) {
+    errors.push(`Hooks config exceeds maximum 200 rules${sourceLabel}`);
+  }
+
+  const normalized: HookRuleRecord[] = [];
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < root.hooks.length; i += 1) {
+    const item = root.hooks[i];
+    const prefix = `hooks[${i}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      errors.push(`${prefix} must be a JSON object`);
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (!HOOK_ALLOWED_RULE_KEYS.has(key)) {
+        errors.push(`${prefix} contains unsupported field "${key}"`);
+      }
+    }
+
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id || id.includes("..") || !HOOK_SAFE_ID_RE.test(id)) {
+      errors.push(`${prefix}.id must be a valid identifier (alphanumeric/._- without '..')`);
+    } else if (seenIds.has(id)) {
+      errors.push(`${prefix}.id "${id}" is duplicated`);
+    } else {
+      seenIds.add(id);
+    }
+
+    let name = id;
+    if (rec.name !== undefined) {
+      if (
+        typeof rec.name !== "string" ||
+        !rec.name.trim() ||
+        /[\0\r\n]/.test(rec.name) ||
+        rec.name.trim().length > 200
+      ) {
+        errors.push(`${prefix}.name must be a non-empty single-line string (<= 200 chars)`);
+      } else {
+        name = rec.name.trim();
+      }
+    }
+
+    const event = typeof rec.event === "string" ? rec.event.trim() : "";
+    if (!HOOK_EVENTS_SET.has(event as HookLifecycleEventId)) {
+      errors.push(`${prefix}.event "${String(rec.event ?? "")}" is invalid`);
+    }
+
+    let enabled = true;
+    if (rec.enabled !== undefined) {
+      if (typeof rec.enabled !== "boolean") {
+        errors.push(`${prefix}.enabled must be a boolean`);
+      } else {
+        enabled = rec.enabled;
+      }
+    }
+
+    let matcher = "*";
+    if (rec.matcher !== undefined) {
+      if (!isValidHookMatcherLocal(rec.matcher)) {
+        errors.push(`${prefix}.matcher is invalid (use exact name, '*', or prefix 'foo*')`);
+      } else {
+        matcher = (rec.matcher as string).trim();
+      }
+    }
+
+    let command = "";
+    if (typeof rec.command !== "string" || !rec.command.trim() || /[\0\r\n]/.test(rec.command)) {
+      errors.push(`${prefix}.command cannot be empty or contain control characters`);
+    } else {
+      command = rec.command.trim();
+    }
+
+    let args: string[] = [];
+    if (rec.args !== undefined) {
+      if (
+        !Array.isArray(rec.args) ||
+        rec.args.some((a) => typeof a !== "string" || a.includes("\0"))
+      ) {
+        errors.push(`${prefix}.args must be a string array without NUL bytes`);
+      } else {
+        args = rec.args.map(String);
+      }
+    }
+
+    let timeoutMs = 5000;
+    if (rec.timeoutMs !== undefined) {
+      if (typeof rec.timeoutMs !== "number" || !Number.isFinite(rec.timeoutMs)) {
+        errors.push(`${prefix}.timeoutMs must be a finite number`);
+      } else {
+        timeoutMs = clampHookTimeoutLocal(rec.timeoutMs);
+      }
+    }
+
+    let onFailure: HookFailurePolicyId = "warn";
+    if (rec.onFailure !== undefined) {
+      if (
+        typeof rec.onFailure !== "string" ||
+        !HOOK_POLICIES_SET.has(rec.onFailure as HookFailurePolicyId)
+      ) {
+        errors.push(`${prefix}.onFailure must be block, warn, or ignore`);
+      } else {
+        onFailure = rec.onFailure as HookFailurePolicyId;
+      }
+    }
+
+    let description = "";
+    if (rec.description !== undefined) {
+      if (typeof rec.description !== "string" || rec.description.includes("\0")) {
+        errors.push(`${prefix}.description must be a string without NUL bytes`);
+      } else {
+        description = rec.description.trim();
+      }
+    }
+
+    let scope: HookRuleScope | undefined = options.defaultScope;
+    if (rec.scope !== undefined) {
+      if (typeof rec.scope !== "string" || !HOOK_SCOPES_SET.has(rec.scope as HookRuleScope)) {
+        errors.push(`${prefix}.scope must be 'project' or 'global'`);
+      } else {
+        scope = rec.scope as HookRuleScope;
+      }
+    }
+
+    if (errors.length === 0) {
+      normalized.push({
+        id,
+        name: name || id,
+        event: event as HookLifecycleEventId,
+        enabled,
+        matcher,
+        command,
+        args,
+        timeoutMs,
+        onFailure,
+        ...(description ? { description } : {}),
+        ...(scope ? { scope } : {})
+      });
+    }
+  }
+
+  if (errors.length > 0) {
+    if (options.throwOnError) {
+      throw new Error(`Invalid hooks config${sourceLabel}: ${errors.join("; ")}`);
+    }
+    return { ok: false, errors, hooks: [] };
+  }
+
+  return { ok: true, errors: [], hooks: normalized };
+}
+
+function readHooksFileSafe(
+  filePath: string,
+  defaultScope: HookRuleScope
+): { hooks: HookRuleRecord[]; error?: string } {
+  if (!fs.existsSync(filePath)) {
+    return { hooks: [] };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    const checked = validateHooksConfigDocument(parsed, {
+      source: filePath,
+      defaultScope
+    });
+    if (!checked.ok) {
+      return { hooks: [], error: checked.errors.join("; ") };
+    }
+    return { hooks: checked.hooks };
+  } catch (err) {
+    return {
+      hooks: [],
+      error: `Failed to parse ${filePath}: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
+function readRecentHooksLogSafe(logPath: string, limit: number = 200): HookExecutionLogRecord[] {
+  if (!logPath || !fs.existsSync(logPath)) return [];
+  try {
+    const stat = fs.statSync(logPath);
+    if (!stat.isFile() || stat.size === 0) return [];
+    const maxBytes = 2 * 1024 * 1024;
+    let rawText = "";
+    if (stat.size <= maxBytes) {
+      rawText = fs.readFileSync(logPath, "utf8");
+    } else {
+      const fd = fs.openSync(logPath, "r");
+      try {
+        const buf = Buffer.allocUnsafe(maxBytes);
+        fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
+        const raw = buf.toString("utf8");
+        const firstNewline = raw.indexOf("\n");
+        rawText = firstNewline >= 0 ? raw.slice(firstNewline + 1) : raw;
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    const lines = rawText.split(/\r?\n/);
+    const entries: HookExecutionLogRecord[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const rec = JSON.parse(trimmed) as Record<string, unknown>;
+        if (!rec || typeof rec !== "object") continue;
+        const event = typeof rec.event === "string" ? rec.event : "";
+        const status = typeof rec.status === "string" ? rec.status : "";
+        if (
+          !HOOK_EVENTS_SET.has(event as HookLifecycleEventId) ||
+          !HOOK_LOG_STATUS_SET.has(status as HookExecutionStatus) ||
+          typeof rec.runId !== "string" ||
+          typeof rec.ruleId !== "string"
+        ) {
+          continue;
+        }
+        entries.push({
+          runId: rec.runId,
+          timestamp: typeof rec.timestamp === "string" ? rec.timestamp : "",
+          event: event as HookLifecycleEventId,
+          ruleId: rec.ruleId,
+          ruleName: typeof rec.ruleName === "string" ? rec.ruleName : rec.ruleId,
+          matcher: typeof rec.matcher === "string" ? rec.matcher : "*",
+          onFailure: HOOK_POLICIES_SET.has(rec.onFailure as HookFailurePolicyId)
+            ? (rec.onFailure as HookFailurePolicyId)
+            : "warn",
+          ...(typeof rec.target === "string" ? { target: rec.target } : {}),
+          ok: Boolean(rec.ok),
+          status: status as HookExecutionStatus,
+          exitCode: typeof rec.exitCode === "number" ? rec.exitCode : null,
+          ...(rec.signal !== undefined ? { signal: rec.signal ? String(rec.signal) : null } : {}),
+          timedOut: Boolean(rec.timedOut),
+          blocked: Boolean(rec.blocked),
+          durationMs:
+            typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs)
+              ? Math.max(0, Math.round(rec.durationMs))
+              : 0,
+          ...(typeof rec.stdout === "string" ? { stdout: rec.stdout } : {}),
+          ...(typeof rec.stderr === "string" ? { stderr: rec.stderr } : {}),
+          ...(typeof rec.stdoutTruncated === "boolean"
+            ? { stdoutTruncated: rec.stdoutTruncated }
+            : {}),
+          ...(typeof rec.stderrTruncated === "boolean"
+            ? { stderrTruncated: rec.stderrTruncated }
+            : {}),
+          ...(rec.error !== undefined ? { error: rec.error ? String(rec.error) : null } : {}),
+          ...(rec.reason !== undefined ? { reason: rec.reason ? String(rec.reason) : null } : {})
+        });
+      } catch {
+        // 忽略单条损坏的日志行
+      }
+    }
+    return entries.slice(-limit);
+  } catch {
+    return [];
+  }
+}
+
+export function readDesktopHooksConfig(
+  cwd: string,
+  options: {
+    globalHooksFile?: string;
+    projectHooksFile?: string;
+    logFile?: string;
+  } = {}
+): HooksConfigData {
+  const resolvedCwd = path.resolve(cwd);
+  const globalConfigPath = path.resolve(options.globalHooksFile ?? defaultHooksConfigPath());
+  const projectConfigPath = path.resolve(
+    options.projectHooksFile ?? path.join(resolvedCwd, ".pi", "hooks.json")
+  );
+  const logPath = path.resolve(
+    options.logFile ?? path.join(resolvedCwd, ".pi", "runtime", "hooks-log.jsonl")
+  );
+
+  const globalRes = readHooksFileSafe(globalConfigPath, "global");
+  const projectRes =
+    samePathForHooks(globalConfigPath, projectConfigPath)
+      ? { hooks: [] }
+      : readHooksFileSafe(projectConfigPath, "project");
+
+  const errors = [globalRes.error, projectRes.error].filter(Boolean);
+  const logs = readRecentHooksLogSafe(logPath);
+
+  return {
+    version: 1,
+    globalConfigPath,
+    projectConfigPath,
+    logPath,
+    hooks: globalRes.hooks,
+    projectHooks: projectRes.hooks,
+    logs,
+    ...(errors.length > 0 ? { validationError: errors.join(" | ") } : {})
+  };
+}
+
+function samePathForHooks(a: string, b: string): boolean {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+export function saveDesktopHooksConfig(
+  cwd: string,
+  hooks: HookRuleRecord[],
+  options: {
+    scope?: HookRuleScope;
+    globalHooksFile?: string;
+    projectHooksFile?: string;
+    logFile?: string;
+  } = {}
+): HooksConfigData {
+  const resolvedCwd = path.resolve(cwd);
+  const scope: HookRuleScope = options.scope === "project" ? "project" : "global";
+  const globalConfigPath = path.resolve(options.globalHooksFile ?? defaultHooksConfigPath());
+  const projectConfigPath = path.resolve(
+    options.projectHooksFile ?? path.join(resolvedCwd, ".pi", "hooks.json")
+  );
+  const targetPath = scope === "project" ? projectConfigPath : globalConfigPath;
+
+  const checked = validateHooksConfigDocument(
+    { version: 1, hooks },
+    { throwOnError: true, source: targetPath, defaultScope: scope }
+  );
+
+  const persistedHooks = checked.hooks.map(({ scope: _scope, ...rest }) => rest);
+  atomicWriteJsonFile(targetPath, {
+    version: 1,
+    hooks: persistedHooks
+  });
+
+  return readDesktopHooksConfig(resolvedCwd, {
+    globalHooksFile: globalConfigPath,
+    projectHooksFile: projectConfigPath,
+    logFile: options.logFile
+  });
 }

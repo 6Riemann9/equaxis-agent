@@ -28,6 +28,9 @@ import type {
   GitWorktreeInfo,
   GlobalSessionEntry,
   HarnessSnapshotData,
+  HookRuleRecord,
+  HookRuleScope,
+  HooksConfigData,
   InlineReviewComment,
   McpConfigData,
   McpServerEntry,
@@ -76,7 +79,9 @@ import type {
   TeleportSessionInput,
   TeleportSessionResult,
   UpdateCheckResult,
-  UsageSummaryData
+  UsageSummaryData,
+  VoiceTranscribeInput,
+  VoiceTranscribeResult
 } from "../shared/protocol.js";
 import {
   isDesktopRpcMethod,
@@ -104,6 +109,7 @@ import {
 } from "./desktop-extras.js";
 import {
   clearStorageTarget,
+  defaultHooksConfigPath,
   defaultMcpServersPath,
   defaultSettingsPath,
   defaultUserSkillsDir,
@@ -115,8 +121,10 @@ import {
   importSettingsBundle,
   listDesktopSkills,
   listExtensionsAndProfile,
+  readDesktopHooksConfig,
   readDesktopSettings,
   readMcpConfig,
+  saveDesktopHooksConfig,
   saveMcpServers,
   updateDesktopSettings,
   updateExtensionsOrProfile,
@@ -142,6 +150,7 @@ import { resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { PreviewManager } from "./preview-manager.js";
 import { PrService, type PrExecImpl } from "./pr-service.js";
 import { TeleportService } from "./teleport-service.js";
+import { transcribeVoiceAudio, type VoiceSttDeps } from "./voice-stt-service.js";
 import {
   defaultScheduleRunsPath,
   queryScheduledRunHistory
@@ -186,6 +195,7 @@ export interface DesktopRuntimeOptions {
   scheduleRunsFile?: string;
   connectorPoliciesFile?: string;
   settingsFile?: string;
+  hooksGlobalFile?: string;
   mcpServersFile?: string;
   userSkillsDir?: string;
   piAgentHomeDir?: string;
@@ -196,6 +206,11 @@ export interface DesktopRuntimeOptions {
   showNativeNotification?: NotificationDispatchDeps["showNativeNotification"];
   flashAttention?: () => void;
   notificationFetchImpl?: typeof fetch;
+  voiceSttDeps?: VoiceSttDeps;
+  voiceTranscribeImpl?: (
+    input: VoiceTranscribeInput,
+    voiceSettings: NonNullable<DesktopSettings["voice"]>
+  ) => Promise<VoiceTranscribeResult>;
   appVersion?: string;
   agentCliPath?: string;
   browserControllerOptions?: Record<string, unknown>;
@@ -238,6 +253,7 @@ export class DesktopRuntime {
   private readonly scheduleRunsFile: string;
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
+  private readonly hooksGlobalFile: string;
   private readonly mcpServersFile: string;
   private readonly userSkillsDir: string;
   private readonly piAgentHomeDir?: string;
@@ -245,6 +261,8 @@ export class DesktopRuntime {
   private readonly scratchSessionsDir: string;
   private readonly onSettingsChanged?: (settings: DesktopSettings) => void;
   private readonly notificationDeps: NotificationDispatchDeps;
+  private readonly voiceSttDeps?: VoiceSttDeps;
+  private readonly voiceTranscribeImpl?: DesktopRuntimeOptions["voiceTranscribeImpl"];
   private readonly appVersion: string;
   private readonly recentNotifiedErrors = new Map<string, number>();
   private readonly agentEventUnsubscribe: () => void;
@@ -275,6 +293,11 @@ export class DesktopRuntime {
         : options.schedulesFile
           ? path.dirname(path.resolve(options.schedulesFile))
           : null;
+    this.hooksGlobalFile =
+      options.hooksGlobalFile ??
+      (customStateRoot ? path.join(customStateRoot, "hooks.json") : defaultHooksConfigPath());
+    this.voiceSttDeps = options.voiceSttDeps;
+    this.voiceTranscribeImpl = options.voiceTranscribeImpl;
     this.scheduleRunsFile =
       options.scheduleRunsFile ??
       (customStateRoot
@@ -1095,6 +1118,23 @@ export class DesktopRuntime {
     return writeConnectorPolicies(params?.policies, this.connectorPoliciesFile);
   }
 
+  async hooksGet(params: { cwd: string }): Promise<HooksConfigData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return readDesktopHooksConfig(cwd, { globalHooksFile: this.hooksGlobalFile });
+  }
+
+  async hooksSave(params: {
+    cwd: string;
+    hooks: HookRuleRecord[];
+    scope?: HookRuleScope;
+  }): Promise<HooksConfigData> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return saveDesktopHooksConfig(cwd, params.hooks, {
+      scope: params.scope,
+      globalHooksFile: this.hooksGlobalFile
+    });
+  }
+
   async sideChatAsk(params: {
     cwd: string;
     question: string;
@@ -1229,6 +1269,15 @@ export class DesktopRuntime {
     this.browserManager.syncFromSettings(result.importedSettings);
     this.onSettingsChanged?.(result.importedSettings);
     return result;
+  }
+
+  async settingsVoiceTranscribe(params: VoiceTranscribeInput): Promise<VoiceTranscribeResult> {
+    const settings = readDesktopSettings(this.settingsFile);
+    const voiceSettings = settings.voice!;
+    if (this.voiceTranscribeImpl) {
+      return await this.voiceTranscribeImpl(params, voiceSettings);
+    }
+    return await transcribeVoiceAudio(params, voiceSettings, this.voiceSttDeps);
   }
 
   private getModelServiceOptions() {
@@ -1715,6 +1764,8 @@ export class DesktopRuntime {
     companionSubmitTask: (params) => this.companionSubmitTask(params),
     connectorPoliciesGet: () => this.connectorPoliciesGet(),
     connectorPoliciesSet: (params) => this.connectorPoliciesSet(params),
+    hooksGet: (params) => this.hooksGet(params),
+    hooksSave: (params) => this.hooksSave(params),
     settingsGet: () => this.settingsGet(),
     settingsUpdate: (params) => this.settingsUpdate(params),
     privacyOverview: (params) => this.privacyOverview(params),
@@ -1730,6 +1781,7 @@ export class DesktopRuntime {
     extensionsUpdate: (params) => this.extensionsUpdate(params),
     settingsExport: (params) => this.settingsExport(params),
     settingsImport: (params) => this.settingsImport(params),
+    settingsVoiceTranscribe: (params) => this.settingsVoiceTranscribe(params),
     modelsList: () => this.modelsList(),
     modelsConfigGet: (params) => this.modelsConfigGet(params),
     modelsProviderUpsert: (params) => this.modelsProviderUpsert(params),

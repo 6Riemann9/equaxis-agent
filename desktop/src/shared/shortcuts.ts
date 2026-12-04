@@ -76,6 +76,32 @@ export const WORKBENCH_SHORTCUT_ACTIONS: readonly WorkbenchShortcutMeta[] = [
   }
 ] as const;
 
+/** M6 收官扩展工作台快捷键（保持 WORKBENCH_SHORTCUT_ACTIONS 为 8 项基础动作以兼容已有契约测试） */
+export const WORKBENCH_EXTENDED_SHORTCUT_ACTIONS: readonly WorkbenchShortcutMeta[] = [
+  {
+    id: "openShortcutCheatsheet",
+    defaultCombo: "Mod+/",
+    labelZh: "打开快捷键速查表",
+    labelEn: "Open Shortcut Cheatsheet",
+    descZh: "打开可搜索的分组快捷键速查与快速跳转自定义面板",
+    descEn: "Open the searchable grouped shortcut reference modal"
+  },
+  {
+    id: "toggleVoiceDictation",
+    defaultCombo: "Mod+Shift+M",
+    labelZh: "开始 / 停止语音听写",
+    labelEn: "Toggle Voice Dictation",
+    descZh: "在当前活跃输入框启动或停止 STT 语音转写",
+    descEn: "Start or stop voice dictation in the active composer"
+  }
+] as const;
+
+/** 全量可自定义工作台快捷键动作目录 */
+export const ALL_WORKBENCH_SHORTCUT_ACTIONS: readonly WorkbenchShortcutMeta[] = [
+  ...WORKBENCH_SHORTCUT_ACTIONS,
+  ...WORKBENCH_EXTENDED_SHORTCUT_ACTIONS
+] as const;
+
 export const DEFAULT_WORKBENCH_SHORTCUTS: DesktopShortcutBindings = {
   commandPalette: "Mod+K",
   toggleSidebar: "Mod+B",
@@ -84,7 +110,9 @@ export const DEFAULT_WORKBENCH_SHORTCUTS: DesktopShortcutBindings = {
   toggleTerminal: "Mod+`",
   toggleSideChat: "Mod+;",
   cycleVerbosity: "Mod+O",
-  openSettings: "Mod+,"
+  openSettings: "Mod+,",
+  openShortcutCheatsheet: "Mod+/",
+  toggleVoiceDictation: "Mod+Shift+M"
 };
 
 const MODIFIER_ALIASES = new Map<string, "Mod" | "Ctrl" | "Alt" | "Shift">([
@@ -362,7 +390,7 @@ export function findShortcutConflicts(
   bindings: Partial<DesktopShortcutBindings>
 ): Record<string, WorkbenchShortcutActionId[]> {
   const groups = new Map<string, WorkbenchShortcutActionId[]>();
-  for (const meta of WORKBENCH_SHORTCUT_ACTIONS) {
+  for (const meta of ALL_WORKBENCH_SHORTCUT_ACTIONS) {
     const raw = bindings[meta.id];
     const normalized = normalizeShortcutCombo(raw ?? "");
     if (!normalized) continue;
@@ -378,4 +406,310 @@ export function findShortcutConflicts(
     }
   }
   return conflicts;
+}
+
+export type ShortcutCatalogGroupId =
+  | "workbench"
+  | "sessions"
+  | "workspace"
+  | "panes"
+  | "voice";
+
+export interface ShortcutCatalogItem {
+  id: string;
+  group: ShortcutCatalogGroupId;
+  comboDisplay: string;
+  rawCombo: string;
+  labelZh: string;
+  labelEn: string;
+  descZh: string;
+  descEn: string;
+  keywords: string;
+  customizable: boolean;
+  actionId?: WorkbenchShortcutActionId;
+  settingsTab?: "shortcuts" | "system";
+}
+
+export interface ShortcutCatalogGroup {
+  id: ShortcutCatalogGroupId;
+  titleZh: string;
+  titleEn: string;
+  items: ShortcutCatalogItem[];
+}
+
+/**
+ * 构建完整分组快捷键速查目录（结合用户当前自定义绑定与内置多场景手势）。
+ */
+export function buildShortcutCatalog(
+  bindings: Partial<DesktopShortcutBindings> = DEFAULT_WORKBENCH_SHORTCUTS,
+  quickEntryShortcut: string = "Ctrl+Alt+Space",
+  platformOverride?: "darwin" | "win32" | "linux"
+): ShortcutCatalogGroup[] {
+  const modLabel =
+    (platformOverride ? platformOverride === "darwin" : isDarwinClient()) ? "⌘" : "Ctrl";
+  const resolveActionDisplay = (id: WorkbenchShortcutActionId, fallbackCombo: string) => {
+    const raw = bindings[id] !== undefined ? String(bindings[id]) : fallbackCombo;
+    const formatted = formatShortcutForDisplay(raw, platformOverride);
+    return { raw, display: formatted };
+  };
+
+  const makeActionItem = (
+    meta: WorkbenchShortcutMeta,
+    group: ShortcutCatalogGroupId,
+    keywords: string
+  ): ShortcutCatalogItem => {
+    const resolved = resolveActionDisplay(meta.id, meta.defaultCombo);
+    return {
+      id: meta.id,
+      group,
+      comboDisplay: resolved.display,
+      rawCombo: resolved.raw,
+      labelZh: meta.labelZh,
+      labelEn: meta.labelEn,
+      descZh: meta.descZh,
+      descEn: meta.descEn,
+      keywords,
+      customizable: true,
+      actionId: meta.id,
+      settingsTab: "shortcuts"
+    };
+  };
+
+  const byId = new Map<WorkbenchShortcutActionId, WorkbenchShortcutMeta>(
+    ALL_WORKBENCH_SHORTCUT_ACTIONS.map((a) => [a.id, a])
+  );
+
+  const slotCombo = (formatShortcutForDisplay("Mod+Alt+1", platformOverride) || "Ctrl+Alt+1").replace(
+    /1$/,
+    "1–9"
+  );
+
+  return [
+    {
+      id: "workbench",
+      titleZh: "工作台与全局导航",
+      titleEn: "Workbench & Global",
+      items: [
+        makeActionItem(byId.get("commandPalette")!, "workbench", "palette search files commands 命令 检索"),
+        makeActionItem(byId.get("openShortcutCheatsheet")!, "workbench", "cheatsheet help keys 速查 帮助 快捷键"),
+        makeActionItem(byId.get("toggleSidebar")!, "workbench", "sidebar nav 侧栏 折叠"),
+        makeActionItem(byId.get("newSession")!, "workbench", "session create 新建 会话"),
+        makeActionItem(byId.get("openSettings")!, "workbench", "settings preferences 设置 偏好"),
+        {
+          id: "quick-entry",
+          group: "workbench",
+          comboDisplay: quickEntryShortcut.trim(),
+          rawCombo: quickEntryShortcut.trim(),
+          labelZh: "Quick Entry 系统级全局唤起",
+          labelEn: "Quick Entry Global Trigger",
+          descZh: "在桌面端后台时快速唤起或聚焦主工作台窗口",
+          descEn: "Summon or focus Equaxis Desktop globally",
+          keywords: "quick entry global system tray 唤起 全局",
+          customizable: true,
+          settingsTab: "shortcuts"
+        }
+      ]
+    },
+    {
+      id: "sessions",
+      titleZh: "会话速切与权限详略",
+      titleEn: "Sessions & Permissions",
+      items: [
+        {
+          id: "session-quick-switch",
+          group: "sessions",
+          comboDisplay: slotCombo,
+          rawCombo: "Mod+Alt+1..9",
+          labelZh: "会话槽位速切 (1–9)",
+          labelEn: "Quick-Switch Sessions (1–9)",
+          descZh: "按当前会话排序快速切换到第 1 至第 9 个活跃会话",
+          descEn: "Jump directly to active sessions 1 through 9",
+          keywords: "session switch tab slot 1-9 会话 切换 槽位",
+          customizable: false
+        },
+        {
+          id: "session-split-compare",
+          group: "sessions",
+          comboDisplay: `${modLabel}+Click`,
+          rawCombo: "Mod+Click",
+          labelZh: "分屏并排对比会话",
+          labelEn: "Compare Sessions Side-by-Side",
+          descZh: "在左侧会话列表中按住修饰键点击另一会话进行双栏对比",
+          descEn: "Modifier-click another session in the sidebar to compare side-by-side",
+          keywords: "split compare diff session 分屏 对比",
+          customizable: false
+        },
+        makeActionItem(byId.get("cyclePermissionMode")!, "sessions", "permission plan auto bypass 权限 模式"),
+        makeActionItem(byId.get("cycleVerbosity")!, "sessions", "verbosity summary thinking 详略 思考")
+      ]
+    },
+    {
+      id: "workspace",
+      titleZh: "工作区预设、编辑器与输入",
+      titleEn: "Workspace Presets, Editor & Composer",
+      items: [
+        {
+          id: "workspace-layout-presets",
+          group: "workspace",
+          comboDisplay: "Toolbar · Presets",
+          rawCombo: "",
+          labelZh: "工作区多栏布局预设切换与项目绑定",
+          labelEn: "Workspace Layout Presets & Project Binding",
+          descZh: "在 Code 工作区顶栏一键切换双栏审查/三栏全栈/预览调试或保存自定义预设",
+          descEn: "Switch, save, or bind multi-pane presets per project from the Code toolbar",
+          keywords: "layout preset workspace split project 布局 预设 工作区 分屏",
+          customizable: false
+        },
+        {
+          id: "editor-save-file",
+          group: "workspace",
+          comboDisplay: formatShortcutForDisplay("Mod+S", platformOverride),
+          rawCombo: "Mod+S",
+          labelZh: "保存编辑器当前文件",
+          labelEn: "Save Active Editor File",
+          descZh: "将 Files 编辑器面板中的未保存修改写入磁盘",
+          descEn: "Write active buffer changes in Files editor to disk",
+          keywords: "save editor file write 保存 编辑 文件",
+          customizable: false
+        },
+        {
+          id: "composer-attach",
+          group: "workspace",
+          comboDisplay: formatShortcutForDisplay("Mod+U", platformOverride),
+          rawCombo: "Mod+U",
+          labelZh: "添加文件或图片附件",
+          labelEn: "Attach Files or Photos",
+          descZh: "打开系统文件选择器并将图片或文件附加到当前对话",
+          descEn: "Open file picker to attach images or files to the composer",
+          keywords: "upload attach file image 附件 图片 上传",
+          customizable: false
+        },
+        {
+          id: "composer-mention-file",
+          group: "workspace",
+          comboDisplay: "@",
+          rawCombo: "@",
+          labelZh: "Rust 极速引用工作区文件",
+          labelEn: "Mention Workspace File (@)",
+          descZh: "输入 @ 触发原生模糊检索并插入相对路径引用",
+          descEn: "Type @ to fuzzy-search files via Rust engine",
+          keywords: "mention @ file search rust 引用 文件",
+          customizable: false
+        },
+        {
+          id: "composer-slash-cmd",
+          group: "workspace",
+          comboDisplay: "/",
+          rawCombo: "/",
+          labelZh: "调用斜杠命令 (/code-review, /compact, /plan)",
+          labelEn: "Slash Commands (/)",
+          descZh: "在空输入框输入 / 浏览内置与扩展斜杠命令",
+          descEn: "Type / to browse built-in and extension commands",
+          keywords: "slash command code-review compact plan 斜杠 命令",
+          customizable: false
+        },
+        {
+          id: "composer-submit",
+          group: "workspace",
+          comboDisplay: "Enter / Shift+Enter",
+          rawCombo: "Enter",
+          labelZh: "发送提示词 / 插入换行",
+          labelEn: "Send Message / Newline",
+          descZh: "Enter 提交当前消息，Shift+Enter 在输入框插入多行文本",
+          descEn: "Press Enter to send or Shift+Enter for a newline",
+          keywords: "enter send submit newline 发送 换行",
+          customizable: false
+        }
+      ]
+    },
+    {
+      id: "panes",
+      titleZh: "浏览器、集成终端与面板编排",
+      titleEn: "Browser, Terminal & Panes",
+      items: [
+        makeActionItem(byId.get("toggleTerminal")!, "panes", "terminal pty shell 终端"),
+        makeActionItem(byId.get("toggleSideChat")!, "panes", "sidechat note 侧聊 便签"),
+        {
+          id: "pane-drag-dock",
+          group: "panes",
+          comboDisplay: "Drag Header",
+          rawCombo: "",
+          labelZh: "拖拽窗格标题栏自由停靠与换位",
+          labelEn: "Drag Pane Header to Dock or Swap",
+          descZh: "拖动任意面板标题栏到四边、中心或外框实现分屏重组",
+          descEn: "Drag any pane header to split, swap, or dock at workspace edges",
+          keywords: "drag dock pane preview browser 拖拽 停靠 浏览器 预览",
+          customizable: false
+        },
+        {
+          id: "splitter-reset",
+          group: "panes",
+          comboDisplay: "Double-Click Splitter",
+          rawCombo: "",
+          labelZh: "双击分屏分隔条恢复 50% / 50%",
+          labelEn: "Double-Click Splitter to Reset 50/50",
+          descZh: "快速将相邻分栏比例复位至均分状态",
+          descEn: "Reset split ratio back to an even 50/50 split",
+          keywords: "splitter resize reset 分隔条 比例 重置",
+          customizable: false
+        }
+      ]
+    },
+    {
+      id: "voice",
+      titleZh: "语音听写与系统设置",
+      titleEn: "Voice Dictation & Settings",
+      items: [
+        makeActionItem(byId.get("toggleVoiceDictation")!, "voice", "voice mic dictation stt whisper 语音 听写 麦克风"),
+        {
+          id: "modal-escape",
+          group: "voice",
+          comboDisplay: "Esc",
+          rawCombo: "Escape",
+          labelZh: "关闭弹窗或取消录制",
+          labelEn: "Dismiss Modal or Cancel Recording",
+          descZh: "关闭设置中心、命令面板、快捷键速查或取消按键录制",
+          descEn: "Close active dialog or abort keybinding recording",
+          keywords: "escape close modal cancel 关闭 取消",
+          customizable: false
+        }
+      ]
+    }
+  ];
+}
+
+/**
+ * 按关键字与分类过滤快捷键速查目录。
+ */
+export function filterShortcutCatalog(
+  groups: readonly ShortcutCatalogGroup[],
+  query: string,
+  groupFilter: ShortcutCatalogGroupId | "all" = "all"
+): ShortcutCatalogGroup[] {
+  const q = query.trim().toLowerCase();
+  const out: ShortcutCatalogGroup[] = [];
+  for (const group of groups) {
+    if (groupFilter !== "all" && group.id !== groupFilter) continue;
+    const matchedItems = !q
+      ? group.items
+      : group.items.filter((item) =>
+          [
+            item.id,
+            item.comboDisplay,
+            item.rawCombo,
+            item.labelZh,
+            item.labelEn,
+            item.descZh,
+            item.descEn,
+            item.keywords
+          ]
+            .join(" ")
+            .toLowerCase()
+            .includes(q)
+        );
+    if (matchedItems.length > 0) {
+      out.push({ ...group, items: matchedItems });
+    }
+  }
+  return out;
 }

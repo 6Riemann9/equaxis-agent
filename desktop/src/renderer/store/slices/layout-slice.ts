@@ -1,5 +1,6 @@
 import type {
   BrandThemeId,
+  DesktopLayoutPresetsSettings,
   DesktopSettings,
   ThemePreference,
   TopNavMode,
@@ -10,6 +11,18 @@ import type {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import type { Locale } from "../../lib/i18n";
+import {
+  bindLayoutPresetToProject,
+  deleteCustomLayoutPreset,
+  findLayoutPresetById,
+  mergeLayoutPresetsState,
+  readLayoutPresetsFromStorage,
+  renameCustomLayoutPreset,
+  resetLayoutPresetsState,
+  resolveLayoutPresetForProject,
+  saveCustomLayoutPreset,
+  writeLayoutPresetsToStorage
+} from "../../lib/layout-presets";
 import {
   clampRatio,
   collectPanes,
@@ -263,6 +276,28 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
   const initialPaneLayout = readInitialPaneLayout();
   const initialOpenPanes = collectPanes(initialPaneLayout);
   const initialMinimizedPanes = readInitialMinimizedPanes(initialOpenPanes);
+  const initialPresetsState = readLayoutPresetsFromStorage();
+
+  const snapshotPresetsState = (): DesktopLayoutPresetsSettings => ({
+    customPresets: get().customLayoutPresets,
+    projectBindings: get().projectLayoutBindings,
+    activePresetId: get().activeLayoutPresetId ?? ""
+  });
+
+  const commitPresetsState = (
+    nextPresets: DesktopLayoutPresetsSettings,
+    persistRemote = true
+  ) => {
+    writeLayoutPresetsToStorage(nextPresets);
+    set({
+      customLayoutPresets: nextPresets.customPresets,
+      projectLayoutBindings: nextPresets.projectBindings,
+      activeLayoutPresetId: nextPresets.activePresetId || null
+    });
+    if (persistRemote) {
+      void get().updateSettings({ layoutPresets: nextPresets });
+    }
+  };
 
   return {
     topMode: "code",
@@ -275,6 +310,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     settingsActiveTab: "general",
     settingsSelectedProject: null,
     commandPaletteOpen: false,
+    shortcutCheatsheetOpen: false,
     sessionFilter: "active",
     sessionGroupBy: "project",
 
@@ -289,6 +325,9 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     minimizedPanes: initialMinimizedPanes,
     maximizedPane: null,
     splitCompareRatio: 0.5,
+    customLayoutPresets: initialPresetsState.customPresets,
+    projectLayoutBindings: initialPresetsState.projectBindings,
+    activeLayoutPresetId: initialPresetsState.activePresetId || null,
 
     rightPanelOpen: true,
     rightPanelWidth: 370,
@@ -372,6 +411,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         settingsSelectedProject: projectPath
       }),
     setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+    setShortcutCheatsheetOpen: (shortcutCheatsheetOpen) => set({ shortcutCheatsheetOpen }),
     setSessionFilter: (sessionFilter) => set({ sessionFilter }),
     setSessionGroupBy: (sessionGroupBy) => set({ sessionGroupBy }),
 
@@ -566,6 +606,116 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     setSplitCompareRatio: (ratio) => set({ splitCompareRatio: clampRatio(ratio, 0.2, 0.8) }),
 
     setMaximizedPane: (maximizedPane) => set({ maximizedPane }),
+
+    syncLayoutPresetsFromSettings: (settingsPresets) => {
+      if (!settingsPresets) return;
+      const merged = mergeLayoutPresetsState(snapshotPresetsState(), settingsPresets);
+      writeLayoutPresetsToStorage(merged);
+      set({
+        customLayoutPresets: merged.customPresets,
+        projectLayoutBindings: merged.projectBindings,
+        activeLayoutPresetId: merged.activePresetId || null
+      });
+    },
+
+    applyLayoutPreset: (presetId, opts) => {
+      const currentPresets = snapshotPresetsState();
+      const target = findLayoutPresetById(currentPresets, presetId);
+      if (!target) return false;
+
+      const prevOpen = get().openPanes;
+      const nextLayout = validateAndNormalizeLayout(target.layout);
+      const nextOpen = collectPanes(nextLayout);
+      const hadTerminal = prevOpen.includes("terminal");
+      const hasTerminal = nextOpen.includes("terminal");
+      const tabsToKill = hadTerminal && !hasTerminal ? [...get().terminalTabs] : [];
+      const shouldAddTerminal = hasTerminal && get().terminalTabs.length === 0;
+      const shouldRefreshGit = nextOpen.includes("diff") && !get().gitDiff && Boolean(get().cwd);
+
+      const nextMinimized = (target.minimizedPanes ?? []).filter(
+        (p): p is SecondaryPaneId => !nextOpen.includes(p)
+      );
+
+      persistPaneLayout(nextLayout);
+      persistMinimizedPanes(nextMinimized);
+
+      const nextPresets: DesktopLayoutPresetsSettings = {
+        ...currentPresets,
+        activePresetId: target.id
+      };
+      writeLayoutPresetsToStorage(nextPresets);
+
+      set({
+        paneLayout: nextLayout,
+        openPanes: nextOpen,
+        minimizedPanes: nextMinimized,
+        maximizedPane: null,
+        activeLayoutPresetId: target.id,
+        ...(tabsToKill.length > 0
+          ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
+          : {})
+      });
+
+      if (tabsToKill.length > 0) {
+        const api = getDesktopClient();
+        for (const tab of tabsToKill) {
+          if (tab.ptyId) {
+            void api.ptyKill({ id: tab.ptyId }).catch(() => undefined);
+          }
+        }
+      }
+      if (shouldAddTerminal) {
+        get().addTerminalTab();
+      }
+      if (shouldRefreshGit) {
+        void get().refreshGit();
+      }
+      if (!opts?.skipPersist) {
+        void get().updateSettings({ layoutPresets: nextPresets });
+      }
+      return true;
+    },
+
+    saveLayoutPreset: (name, presetId) => {
+      const saved = saveCustomLayoutPreset(snapshotPresetsState(), {
+        name,
+        layout: get().paneLayout,
+        minimizedPanes: get().minimizedPanes,
+        presetId
+      });
+      if (!saved) return null;
+      commitPresetsState(saved.state, true);
+      return saved.preset;
+    },
+
+    renameLayoutPreset: (presetId, name) => {
+      const next = renameCustomLayoutPreset(snapshotPresetsState(), presetId, name);
+      if (!next) return false;
+      commitPresetsState(next, true);
+      return true;
+    },
+
+    deleteLayoutPreset: (presetId) => {
+      const next = deleteCustomLayoutPreset(snapshotPresetsState(), presetId);
+      commitPresetsState(next, true);
+    },
+
+    bindProjectLayoutPreset: (projectPath, presetId) => {
+      const next = bindLayoutPresetToProject(snapshotPresetsState(), projectPath, presetId);
+      commitPresetsState(next, true);
+    },
+
+    applyProjectBoundLayoutPreset: (projectPath) => {
+      const bound = resolveLayoutPresetForProject(snapshotPresetsState(), projectPath);
+      if (!bound) return false;
+      return get().applyLayoutPreset(bound.id, { skipPersist: true });
+    },
+
+    resetWorkspaceLayoutPresets: (opts) => {
+      const next = resetLayoutPresetsState(snapshotPresetsState(), opts);
+      commitPresetsState(next, true);
+      get().applyLayoutPreset("focus-chat", { skipPersist: true });
+    },
 
     setRightPanelOpen: (rightPanelOpen) => set({ rightPanelOpen }),
     setRightPanelWidth: (rightPanelWidth) =>
