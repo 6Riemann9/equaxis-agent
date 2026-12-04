@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
+  CheckCircle2,
   Cloud,
   ExternalLink,
   FolderOpen,
+  Globe,
   HardDrive,
   Laptop,
+  Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   Terminal,
   Trash2,
@@ -18,8 +23,18 @@ import type {
   ExtensionsListData,
   McpConfigData,
   McpServerEntry,
-  StorageStatsData
+  ProxyMode,
+  StorageStatsData,
+  WindowCloseBehavior,
+  WorkbenchShortcutActionId
 } from "@shared/protocol";
+import {
+  DEFAULT_WORKBENCH_SHORTCUTS,
+  WORKBENCH_SHORTCUT_ACTIONS,
+  findShortcutConflicts,
+  formatShortcutForDisplay,
+  keyEventToShortcutCombo
+} from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
@@ -69,6 +84,9 @@ export const SystemTab: React.FC = () => {
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const updateStatus = useDesktopStore((s) => s.updateStatus);
+  const checkingUpdates = useDesktopStore((s) => s.checkingUpdates);
+  const checkUpdates = useDesktopStore((s) => s.checkUpdates);
 
   const locale = settings.appearance.locale;
   const isZh = locale === "zh";
@@ -78,6 +96,23 @@ export const SystemTab: React.FC = () => {
   const [manageStorage, setManageStorage] = useState(false);
   const [storage, setStorage] = useState<StorageStatsData | null>(null);
   const [loadingStorage, setLoadingStorage] = useState(false);
+
+  const [proxyModeDraft, setProxyModeDraft] = useState<ProxyMode>(settings.system.proxyMode);
+  const [proxyUrlDraft, setProxyUrlDraft] = useState(settings.system.proxyUrl);
+  const [proxyBypassDraft, setProxyBypassDraft] = useState(settings.system.proxyBypassRules);
+  const [proxySaving, setProxySaving] = useState(false);
+  const [proxyError, setProxyError] = useState<string | null>(null);
+  const [proxySaved, setProxySaved] = useState(false);
+
+  useEffect(() => {
+    setProxyModeDraft(settings.system.proxyMode);
+    setProxyUrlDraft(settings.system.proxyUrl);
+    setProxyBypassDraft(settings.system.proxyBypassRules);
+  }, [
+    settings.system.proxyMode,
+    settings.system.proxyUrl,
+    settings.system.proxyBypassRules
+  ]);
 
   const fetchStorage = async () => {
     if (!cwd) return;
@@ -108,6 +143,48 @@ export const SystemTab: React.FC = () => {
     }
   };
 
+  const handleProxyModeChange = async (mode: ProxyMode) => {
+    setProxyModeDraft(mode);
+    setProxyError(null);
+    setProxySaved(false);
+    if (mode !== "custom") {
+      try {
+        await updateSettings({ system: { proxyMode: mode } });
+      } catch (err) {
+        setProxyError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const handleSaveCustomProxy = async () => {
+    const trimmedUrl = proxyUrlDraft.trim();
+    if (!trimmedUrl) {
+      setProxyError(isZh ? "自定义代理模式需填写有效的代理地址" : "Proxy URL is required in custom mode");
+      return;
+    }
+    setProxySaving(true);
+    setProxyError(null);
+    setProxySaved(false);
+    try {
+      await updateSettings(
+        {
+          system: {
+            proxyMode: "custom",
+            proxyUrl: trimmedUrl,
+            proxyBypassRules: proxyBypassDraft.trim() || "localhost;127.0.0.1;[::1]"
+          }
+        },
+        { throwOnError: true }
+      );
+      setProxySaved(true);
+      setTimeout(() => setProxySaved(false), 2000);
+    } catch (err) {
+      setProxyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProxySaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <SettingSection title={isZh ? "应用与系统集成" : "App settings"}>
@@ -122,11 +199,77 @@ export const SystemTab: React.FC = () => {
             </span>
           }
           control={
-            <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-              v{bootstrap?.equaxisVersion ?? "0.6.0"}
-            </span>
+            <div className="flex items-center gap-2.5">
+              <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
+                v{bootstrap?.equaxisVersion ?? "0.6.0"}
+              </span>
+              <button
+                type="button"
+                data-testid="system-check-updates-btn"
+                disabled={checkingUpdates}
+                onClick={() => void checkUpdates()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50"
+              >
+                {checkingUpdates ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span>{isZh ? "检查更新" : "Check updates"}</span>
+              </button>
+            </div>
           }
         />
+
+        {updateStatus && (
+          <div
+            data-testid="system-update-status"
+            className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-canvas)]/45 px-4 py-2.5 text-[12px]"
+          >
+            {updateStatus.ok ? (
+              updateStatus.hasUpdate ? (
+                <>
+                  <div className="flex items-center gap-2 text-[var(--accent-primary)]">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span className="font-medium">
+                      {isZh
+                        ? `发现新版本 v${updateStatus.latestVersion}（当前 v${updateStatus.currentVersion}）`
+                        : `New version v${updateStatus.latestVersion} available (current v${updateStatus.currentVersion})`}
+                    </span>
+                  </div>
+                  {updateStatus.releaseUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void api.openExternal?.(updateStatus.releaseUrl!)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15"
+                    >
+                      <span>{isZh ? "查看 Release" : "Open Release"}</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </button>
+                  )}
+                </>
+              ) : (
+                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>
+                    {isZh
+                      ? `当前已是最新版本 (v${updateStatus.currentVersion})`
+                      : `You are up to date (v${updateStatus.currentVersion})`}
+                  </span>
+                </div>
+              )
+            ) : (
+              <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                <span>
+                  {isZh
+                    ? `检查更新失败：${updateStatus.error ?? "网络不可达"}`
+                    : `Update check failed: ${updateStatus.error ?? "network error"}`}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         <SettingRow
           title={isZh ? "开机时自动启动" : "Run on startup"}
@@ -146,6 +289,29 @@ export const SystemTab: React.FC = () => {
               checked={settings.system.systemTray}
               label="System tray"
               onChange={(systemTray) => void updateSettings({ system: { systemTray } })}
+            />
+          }
+        />
+
+        <SettingRow
+          title={isZh ? "点击窗口关闭按钮时" : "Close button behavior"}
+          description={
+            settings.system.closeBehavior === "tray" && !settings.system.systemTray
+              ? isZh
+                ? "需同时启用上方「保留在系统托盘」，关闭窗口才会隐藏而非退出"
+                : "Enable System tray above so closing hides the window instead of quitting"
+              : isZh
+                ? "选择隐藏到系统托盘后台待命，或直接终止应用进程"
+                : "Minimize window into system tray or quit the application directly"
+          }
+          control={
+            <SegmentedControl<WindowCloseBehavior>
+              value={settings.system.closeBehavior}
+              onChange={(closeBehavior) => void updateSettings({ system: { closeBehavior } })}
+              options={[
+                { value: "tray", label: isZh ? "最小化到托盘" : "Minimize to tray" },
+                { value: "quit", label: isZh ? "直接退出" : "Quit app" }
+              ]}
             />
           }
         />
@@ -243,6 +409,99 @@ export const SystemTab: React.FC = () => {
           </div>
         )}
       </SettingSection>
+
+      <SettingSection
+        title={isZh ? "网络与代理" : "Network proxy"}
+        description={
+          isZh
+            ? "同时作用于桌面端内置请求与 Pi Agent 子进程 HTTP_PROXY / HTTPS_PROXY 环境变量"
+            : "Applied to both Electron session network requests and Pi Agent child RPC env"
+        }
+      >
+        <SettingRow
+          icon={<Globe className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={isZh ? "代理模式" : "Proxy mode"}
+          description={
+            isZh
+              ? "系统默认继承 OS 代理；直连模式将清空子进程代理环境变量"
+              : "System follows OS defaults; Direct clears inherited HTTP_PROXY / HTTPS_PROXY env"
+          }
+          control={
+            <SegmentedControl<ProxyMode>
+              value={proxyModeDraft}
+              onChange={(mode) => void handleProxyModeChange(mode)}
+              options={[
+                { value: "system", label: isZh ? "跟随系统" : "System" },
+                { value: "direct", label: isZh ? "直连" : "Direct" },
+                { value: "custom", label: isZh ? "自定义" : "Custom" }
+              ]}
+            />
+          }
+        />
+
+        {proxyModeDraft === "custom" && (
+          <div className="space-y-3 bg-[var(--bg-canvas)]/40 px-4 py-3.5">
+            {proxyError && (
+              <div className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 px-3 py-2 text-[12px] text-[var(--status-danger)]">
+                {proxyError}
+              </div>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {isZh ? "代理服务器地址" : "Proxy URL"}
+                </label>
+                <input
+                  type="text"
+                  value={proxyUrlDraft}
+                  onChange={(e) => setProxyUrlDraft(e.target.value)}
+                  placeholder="http://127.0.0.1:7890"
+                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {isZh ? "绕过规则 (Bypass)" : "Bypass rules"}
+                </label>
+                <input
+                  type="text"
+                  value={proxyBypassDraft}
+                  onChange={(e) => setProxyBypassDraft(e.target.value)}
+                  placeholder="localhost;127.0.0.1;[::1]"
+                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
+              <span>
+                {isZh
+                  ? "支持 http://、https://、socks:// 与 socks5://；修改将在下一轮 Agent 对话生效"
+                  : "Supports http://, https://, socks://, socks5://; child agents pick up changes on next run"}
+              </span>
+              <button
+                type="button"
+                data-testid="system-proxy-save-btn"
+                disabled={proxySaving}
+                onClick={() => void handleSaveCustomProxy()}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15 disabled:opacity-50"
+              >
+                {proxySaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>
+                  {proxySaved
+                    ? isZh
+                      ? "已应用"
+                      : "Applied"
+                    : isZh
+                      ? "保存代理配置"
+                      : "Save proxy"}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+      </SettingSection>
     </div>
   );
 };
@@ -258,18 +517,23 @@ export const ShortcutsTab: React.FC = () => {
   const locale = settings.appearance.locale;
   const isZh = locale === "zh";
   const [recordingShortcut, setRecordingShortcut] = useState(false);
+  const [recordingActionId, setRecordingActionId] = useState<WorkbenchShortcutActionId | null>(null);
+  const [recorderHint, setRecorderHint] = useState<string | null>(null);
 
-  const shortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
-    { keys: "Ctrl/Cmd + K", descZh: "打开命令面板与文件搜索", descEn: "Open Command Palette & file search" },
-    { keys: "Ctrl/Cmd + B", descZh: "展开 / 收起侧栏", descEn: "Toggle sidebar" },
-    { keys: "Ctrl/Cmd + N", descZh: "新建会话（规划期绑定）", descEn: "New session" },
-    { keys: "Shift + Tab", descZh: "切换权限模式", descEn: "Cycle permission mode" },
-    { keys: "Ctrl/Cmd + `", descZh: "展开 / 关闭集成终端", descEn: "Toggle terminal pane" },
-    { keys: "Ctrl/Cmd + ;", descZh: "展开 / 关闭 Side chat", descEn: "Toggle Side chat pane" },
-    { keys: "Ctrl/Cmd + O", descZh: "切换消息详略模式", descEn: "Cycle verbosity" },
-    { keys: "Ctrl/Cmd + S", descZh: "保存当前文件", descEn: "Save active file" },
-    { keys: "Ctrl/Cmd + Click", descZh: "分屏对比会话", descEn: "Compare session side-by-side" },
-    { keys: "Enter / Shift+Enter", descZh: "发送 / 换行", descEn: "Send / Newline" }
+  const conflicts = findShortcutConflicts(settings.shortcuts);
+  const conflictEntries = Object.entries(conflicts);
+  const actionLabelById = new Map(
+    WORKBENCH_SHORTCUT_ACTIONS.map((a) => [a.id, isZh ? a.labelZh : a.labelEn])
+  );
+  const conflictingActionSet = new Set<WorkbenchShortcutActionId>(
+    conflictEntries.flatMap(([, ids]) => ids)
+  );
+
+  const builtinLocalShortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
+    { keys: formatShortcutForDisplay("Mod+S") || "Ctrl+S", descZh: "保存当前编辑器打开的文件", descEn: "Save active file in editor" },
+    { keys: formatShortcutForDisplay("Mod+U") || "Ctrl+U", descZh: "添加图片或文件附件到输入框", descEn: "Attach files or images in composer" },
+    { keys: `${formatShortcutForDisplay("Mod") === "⌘" ? "⌘" : "Ctrl"}+Click`, descZh: "分屏对比所选会话", descEn: "Compare session side-by-side" },
+    { keys: "Enter / Shift+Enter", descZh: "发送消息 / 插入换行", descEn: "Send message / Insert newline" }
   ];
 
   return (
@@ -278,8 +542,8 @@ export const ShortcutsTab: React.FC = () => {
         title={isZh ? "全局唤起键" : "Global trigger"}
         description={
           isZh
-            ? "阶段 3 将继续开放全部工作台快捷键自定义录制与冲突校验"
-            : "Per-action workbench keybinding customization arrives in Phase 3"
+            ? "绑定或清除系统级 Quick Entry 唤起组合键（需桌面客户端全局快捷键权限）"
+            : "Configure or clear the system-wide Quick Entry global hotkey"
         }
       >
         <SettingRow
@@ -288,7 +552,12 @@ export const ShortcutsTab: React.FC = () => {
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setRecordingShortcut(true)}
+                data-shortcut-recorder={recordingShortcut ? "true" : undefined}
+                onClick={() => {
+                  setRecordingActionId(null);
+                  setRecorderHint(null);
+                  setRecordingShortcut(true);
+                }}
                 onBlur={() => setRecordingShortcut(false)}
                 onKeyDown={(e) => {
                   if (!recordingShortcut) return;
@@ -328,8 +597,188 @@ export const ShortcutsTab: React.FC = () => {
         />
       </SettingSection>
 
-      <SettingSection title={isZh ? "工作台快捷键" : "Workbench keyboard shortcuts"}>
-        {shortcuts.map((item) => (
+      <SettingSection
+        title={isZh ? "工作台快捷键（可自定义）" : "Workbench keyboard shortcuts"}
+        description={
+          isZh
+            ? "点击任意右侧按键即可重新录制；Esc 取消录制，点 × 可解绑动作"
+            : "Click any key pill to record a new combo, press Esc to cancel, or click × to unbind"
+        }
+        action={
+          <button
+            type="button"
+            data-testid="shortcuts-reset-all-btn"
+            onClick={() => {
+              setRecordingActionId(null);
+              setRecorderHint(null);
+              void updateSettings({ shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS } });
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>{isZh ? "恢复全部默认" : "Reset all"}</span>
+          </button>
+        }
+      >
+        {conflictEntries.length > 0 && (
+          <div
+            data-testid="shortcuts-conflict-banner"
+            className="flex items-start gap-2 bg-amber-500/12 px-4 py-2.5 text-[12px] text-amber-700 dark:text-amber-300"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="space-y-0.5">
+              <div className="font-medium">
+                {isZh ? "检测到快捷键绑定冲突" : "Shortcut binding conflict detected"}
+              </div>
+              {conflictEntries.map(([combo, ids]) => (
+                <div key={combo} className="text-[11.5px]">
+                  <span className="font-mono font-semibold">
+                    {formatShortcutForDisplay(combo)}
+                  </span>{" "}
+                  → {ids.map((id) => actionLabelById.get(id) ?? id).join(" / ")}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {recorderHint && (
+          <div className="bg-[var(--bg-canvas)]/50 px-4 py-2 text-[11.5px] text-amber-600 dark:text-amber-300">
+            {recorderHint}
+          </div>
+        )}
+
+        {WORKBENCH_SHORTCUT_ACTIONS.map((action) => {
+          const isRecording = recordingActionId === action.id;
+          const combo = settings.shortcuts[action.id] ?? "";
+          const display = formatShortcutForDisplay(combo);
+          const isCustom = combo !== action.defaultCombo;
+          const hasConflict = conflictingActionSet.has(action.id);
+
+          return (
+            <div
+              key={action.id}
+              className={`flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-[12px] ${
+                hasConflict ? "bg-amber-500/8" : ""
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                  <span>{isZh ? action.labelZh : action.labelEn}</span>
+                  {hasConflict && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                      {isZh ? "冲突" : "Conflict"}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  {isZh ? action.descZh : action.descEn}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid={`shortcut-record-${action.id}`}
+                  data-shortcut-recorder={isRecording ? "true" : undefined}
+                  onClick={() => {
+                    setRecordingShortcut(false);
+                    setRecorderHint(null);
+                    setRecordingActionId(action.id);
+                  }}
+                  onBlur={() => {
+                    if (isRecording) {
+                      setRecordingActionId(null);
+                      setRecorderHint(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!isRecording) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const recorded = keyEventToShortcutCombo(e);
+                    if (recorded === "__CANCEL__") {
+                      setRecordingActionId(null);
+                      setRecorderHint(null);
+                      return;
+                    }
+                    if (!recorded) {
+                      if (
+                        e.key !== "Control" &&
+                        e.key !== "Shift" &&
+                        e.key !== "Alt" &&
+                        e.key !== "Meta"
+                      ) {
+                        setRecorderHint(
+                          isZh
+                            ? "请使用 Ctrl/Cmd、Alt、功能键，或 Shift + 非字符键（如 Shift+Tab）"
+                            : "Use Ctrl/Cmd, Alt, a function key, or Shift with a non-printable key"
+                        );
+                      }
+                      return;
+                    }
+                    setRecordingActionId(null);
+                    setRecorderHint(null);
+                    void updateSettings({ shortcuts: { [action.id]: recorded } });
+                  }}
+                  className={`flex h-8 min-w-[126px] items-center justify-center rounded-lg border px-2.5 font-mono text-[11.5px] transition-colors ${
+                    isRecording
+                      ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                      : hasConflict
+                        ? "border-amber-500/60 bg-[var(--bg-surface)] text-amber-700 dark:text-amber-300"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)]/70"
+                  }`}
+                >
+                  {isRecording
+                    ? isZh
+                      ? "按下新快捷键..."
+                      : "Press keys..."
+                    : display || (isZh ? "未绑定" : "Unbound")}
+                </button>
+
+                {combo && (
+                  <button
+                    type="button"
+                    data-testid={`shortcut-clear-${action.id}`}
+                    title={isZh ? "解绑快捷键" : "Unbind shortcut"}
+                    onClick={() => {
+                      setRecordingActionId(null);
+                      void updateSettings({ shortcuts: { [action.id]: "" } });
+                    }}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+
+                {isCustom && (
+                  <button
+                    type="button"
+                    data-testid={`shortcut-reset-${action.id}`}
+                    title={
+                      isZh
+                        ? `恢复默认 (${formatShortcutForDisplay(action.defaultCombo)})`
+                        : `Reset to ${formatShortcutForDisplay(action.defaultCombo)}`
+                    }
+                    onClick={() => {
+                      setRecordingActionId(null);
+                      void updateSettings({
+                        shortcuts: { [action.id]: action.defaultCombo }
+                      });
+                    }}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </SettingSection>
+
+      <SettingSection title={isZh ? "编辑器与输入内置快捷键" : "Built-in local shortcuts"}>
+        {builtinLocalShortcuts.map((item) => (
           <div
             key={item.keys}
             className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]"
@@ -337,7 +786,7 @@ export const ShortcutsTab: React.FC = () => {
             <span className="text-[var(--text-primary)]">
               {isZh ? item.descZh : item.descEn}
             </span>
-            <kbd className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent-primary)]">
+            <kbd className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
               {item.keys}
             </kbd>
           </div>

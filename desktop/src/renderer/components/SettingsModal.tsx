@@ -31,6 +31,7 @@ import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 import { ConnectorsTab, PluginsTab, SkillsTab } from "./settings/CustomizeTabs";
 import { ModelsTab } from "./settings/ModelsTab";
+import { NotificationsTab } from "./settings/NotificationsTab";
 import { ProjectDetailTab, SessionsGovernanceTab } from "./settings/ProjectsAndSessionsTabs";
 import {
   AppearanceTab,
@@ -39,7 +40,6 @@ import {
   CoworkTab,
   GeneralTab,
   ImportExportTab,
-  NotificationsTab,
   PrivacyTab,
   UsageTab
 } from "./settings/PreferencesTabs";
@@ -105,7 +105,8 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "global-instr", tab: "general", titleZh: "全局给 Equaxis 的指令", titleEn: "Instructions for Equaxis", keywords: "prompt system instructions 全局指令 偏好" },
   { id: "language", tab: "general", titleZh: "界面语言 (简体中文 / English)", titleEn: "Language", keywords: "locale chinese english 语言 中文 英文" },
 
-  { id: "sys-version", tab: "system", titleZh: "版本、开机自启、系统托盘与防休眠", titleEn: "Version, Startup, Tray & Awake", keywords: "version startup tray awake 应用设置 版本 自启 托盘 唤醒" },
+  { id: "sys-version", tab: "system", titleZh: "版本更新、关闭行为、开机自启与托盘", titleEn: "Updates, Close Behavior, Startup & Tray", keywords: "version update check close tray quit startup awake 应用设置 版本 检查更新 关闭 托盘 自启 唤醒" },
+  { id: "sys-proxy", tab: "system", titleZh: "网络代理设置 (系统 / 直连 / 自定义)", titleEn: "Network Proxy (System / Direct / Custom)", keywords: "proxy http https socks bypass network 代理 网络 直连 端口" },
   { id: "sys-storage", tab: "system", titleZh: "本机存储空间分析与日志缓存清理", titleEn: "Storage Management & Cache Cleanup", keywords: "storage disk clear logs cache 存储 磁盘 清理 缓存 日志" },
 
   { id: "theme", tab: "appearance", titleZh: "主题模式 (曜石 / 瓷青 / 宣纸 / 系统)", titleEn: "Theme (Obsidian / Celadon / Atelier / System)", keywords: "dark light system obsidian celadon atelier 主题 外观 暗色 浅色" },
@@ -113,9 +114,10 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "fonts", tab: "appearance", titleZh: "界面字体 / 回复字体 / 字号 / 动效", titleEn: "Interface & Response Fonts / Text Size / Motion", keywords: "font serif sans mono size motion reduced 字体 大小 动画 外观" },
 
   { id: "quick-entry", tab: "shortcuts", titleZh: "Quick Entry 全局唤起快捷键", titleEn: "Quick Entry Global Shortcut", keywords: "shortcut hotkey quick entry 快捷键 全局" },
-  { id: "sys-shortcuts", tab: "shortcuts", titleZh: "工作台键盘快捷键速查表", titleEn: "Workbench Keyboard Shortcuts", keywords: "shortcuts keybindings ctrl+k shift+tab 快捷键 速查" },
+  { id: "sys-shortcuts", tab: "shortcuts", titleZh: "工作台快捷键自定义与冲突检测", titleEn: "Custom Workbench Shortcuts & Conflicts", keywords: "shortcuts keybindings custom reset conflict ctrl+k ctrl+n shift+tab 快捷键 自定义 冲突 重置" },
 
-  { id: "notify-attention", tab: "notifications", titleZh: "任务栏闪烁与系统通知提醒", titleEn: "Taskbar Attention & Notifications", keywords: "notifications alert flash chime webhook 通知 提醒 声音" },
+  { id: "notify-attention", tab: "notifications", titleZh: "系统通知、提示音、失焦过滤与任务栏闪烁", titleEn: "Notifications, Sound Cues, Focus & Flash", keywords: "notifications alert flash chime sound subtle bell unfocused 通知 提醒 声音 提示音 失焦 闪烁" },
+  { id: "notify-channels", tab: "notifications", titleZh: "事件订阅与远程渠道 (Webhook / ntfy / Telegram)", titleEn: "Notification Events & Remote Channels", keywords: "events approval error schedule webhook ntfy telegram 事件 审批 推送 测试" },
 
   { id: "model-providers", tab: "models", titleZh: "模型服务商 (API Key / Base URL / 自定义模型)", titleEn: "Model Providers, API Keys & Custom Models", keywords: "models provider api key base url openai anthropic deepseek ollama gateway 模型 配置 服务商 密钥 中转" },
   { id: "model-slots", tab: "models", titleZh: "模型槽位 (main / dream / advisor) 与备用模型", titleEn: "Model Slots & Fallback Model", keywords: "slots main dream advisor fallback 模型槽位 默认模型 备用" },
@@ -205,6 +207,9 @@ export const SettingsModal: React.FC = () => {
     if (!open) return;
     void refreshProjects();
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest?.('[data-shortcut-recorder="true"]')) return;
       if (e.key === "Escape") {
         e.preventDefault();
         setOpen(false);

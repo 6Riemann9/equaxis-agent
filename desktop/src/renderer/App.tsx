@@ -7,6 +7,7 @@ import { CustomizeView } from "./components/CustomizeView";
 import { ScheduledTasksView } from "./components/ScheduledTasksView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsModal } from "./components/SettingsModal";
+import { matchesShortcutEvent } from "@shared/shortcuts";
 import { TopNavBar } from "./components/TopNavBar";
 import { useDesktopStore } from "./store/useDesktopStore";
 
@@ -54,35 +55,50 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // 全局桌面快捷键：Ctrl/Cmd+K, Ctrl/Cmd+B, Shift+Tab, Ctrl/Cmd+`, Ctrl/Cmd+;, Ctrl/Cmd+O
+  // 全局工作台快捷键：按 settings.shortcuts 动态匹配
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      const state = useDesktopStore.getState();
+      if (e.defaultPrevented) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest?.('[data-shortcut-recorder="true"]')) return;
 
-      // Ctrl/Cmd + K -> 全局命令面板
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+      const state = useDesktopStore.getState();
+      const shortcuts = state.settings.shortcuts;
+
+      if (matchesShortcutEvent(shortcuts.openSettings, e)) {
+        e.preventDefault();
+        state.setSettingsOpen(!state.settingsOpen);
+        return;
+      }
+
+      if (state.settingsOpen) return;
+
+      if (matchesShortcutEvent(shortcuts.commandPalette, e)) {
         e.preventDefault();
         state.setCommandPaletteOpen(!state.commandPaletteOpen);
         return;
       }
 
-      // Ctrl/Cmd + B -> 折叠/展开侧栏
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+      if (matchesShortcutEvent(shortcuts.toggleSidebar, e)) {
         e.preventDefault();
         state.setSidebarOpen(!state.sidebarOpen);
         return;
       }
 
-      // Shift + Tab -> 循环切换 6 档权限模式
-      if (e.shiftKey && !mod && !e.altKey && e.key === "Tab") {
+      if (matchesShortcutEvent(shortcuts.newSession, e)) {
+        e.preventDefault();
+        state.setSidebarView("sessions");
+        void state.createSession();
+        return;
+      }
+
+      if (matchesShortcutEvent(shortcuts.cyclePermissionMode, e)) {
         e.preventDefault();
         void state.cyclePermissionMode();
         return;
       }
 
-      // Ctrl/Cmd + ` -> 切换集成终端窗格
-      if (mod && !e.shiftKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
+      if (matchesShortcutEvent(shortcuts.toggleTerminal, e)) {
         e.preventDefault();
         if (state.sidebarView !== "sessions" || state.topMode !== "code") {
           state.setSidebarView("sessions");
@@ -94,8 +110,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Ctrl/Cmd + ; -> 切换 Side Chat 便签窗格
-      if (mod && !e.shiftKey && !e.altKey && (e.key === ";" || e.code === "Semicolon")) {
+      if (matchesShortcutEvent(shortcuts.toggleSideChat, e)) {
         e.preventDefault();
         if (state.sidebarView !== "sessions" || state.topMode !== "code") {
           state.setSidebarView("sessions");
@@ -107,8 +122,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Ctrl/Cmd + O -> 切换 Normal / Verbose / Summary 视图
-      if (mod && !e.shiftKey && !e.altKey && (e.key.toLowerCase() === "o" || e.code === "KeyO")) {
+      if (matchesShortcutEvent(shortcuts.cycleVerbosity, e)) {
         e.preventDefault();
         state.cycleVerbosity();
       }

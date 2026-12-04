@@ -38,12 +38,15 @@ import {
   type ThemePreference,
   type TopNavMode,
   type TranscriptWidthOption,
+  type UpdateCheckResult,
   type VerbosityMode,
   type WorkspacePaneId
 } from "@shared/protocol";
+import { DEFAULT_WORKBENCH_SHORTCUTS } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import type { ComposerAttachment } from "../lib/composer-attachments";
 import { translate, type Locale } from "../lib/i18n";
+import { playNotificationSound } from "../lib/sound";
 import {
   clampRatio,
   collectPanes,
@@ -242,8 +245,33 @@ const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
     runOnStartup: false,
     quickEntryShortcut: "Ctrl+Alt+Space",
     systemTray: true,
-    keepComputerAwake: false
-  }
+    keepComputerAwake: false,
+    closeBehavior: "tray",
+    proxyMode: "system",
+    proxyUrl: "",
+    proxyBypassRules: "localhost;127.0.0.1;[::1]"
+  },
+  notifications: {
+    enabled: true,
+    nativeBanner: true,
+    soundEnabled: true,
+    soundPreset: "subtle",
+    onlyWhenUnfocused: true,
+    flashTaskbar: false,
+    events: {
+      agentCompleted: true,
+      approvalRequested: true,
+      agentError: true,
+      scheduleCompleted: true
+    },
+    channels: {
+      webhookUrl: "",
+      ntfyUrl: "",
+      telegramBotToken: "",
+      telegramChatId: ""
+    }
+  },
+  shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS }
 };
 
 const INTERFACE_FONT_STACKS = {
@@ -349,18 +377,41 @@ function applySettingsToDom(settings: DesktopSettings): {
 }
 
 function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch): DesktopSettings {
+  const nextFlash =
+    patch.notifications?.flashTaskbar !== undefined
+      ? patch.notifications.flashTaskbar
+      : patch.code?.notifyAttention !== undefined
+        ? patch.code.notifyAttention
+        : base.notifications.flashTaskbar;
   return {
     version: 1,
     profile: { ...base.profile, ...(patch.profile ?? {}) },
     appearance: { ...base.appearance, ...(patch.appearance ?? {}) },
     privacy: { ...base.privacy, ...(patch.privacy ?? {}) },
-    code: { ...base.code, ...(patch.code ?? {}) },
+    code: { ...base.code, ...(patch.code ?? {}), notifyAttention: nextFlash },
     cowork: {
       ...base.cowork,
       ...(patch.cowork ?? {}),
       trustedFolders: patch.cowork?.trustedFolders ?? base.cowork.trustedFolders
     },
-    system: { ...base.system, ...(patch.system ?? {}) }
+    system: { ...base.system, ...(patch.system ?? {}) },
+    notifications: {
+      ...base.notifications,
+      ...(patch.notifications ?? {}),
+      flashTaskbar: nextFlash,
+      events: {
+        ...base.notifications.events,
+        ...(patch.notifications?.events ?? {})
+      },
+      channels: {
+        ...base.notifications.channels,
+        ...(patch.notifications?.channels ?? {})
+      }
+    },
+    shortcuts: {
+      ...base.shortcuts,
+      ...(patch.shortcuts ?? {})
+    }
   };
 }
 
@@ -461,6 +512,8 @@ export interface DesktopState {
   slashCommands: SlashCommandItem[];
   permissionMode: PermissionMode;
   permissionNotice: string | null;
+  updateStatus: UpdateCheckResult | null;
+  checkingUpdates: boolean;
   reviewComments: InlineReviewComment[];
   composerDraft: string;
   composerAttachments: ComposerAttachment[];
@@ -499,7 +552,11 @@ export interface DesktopState {
   setCommandPaletteOpen: (open: boolean) => void;
 
   // Preferences & Settings actions
-  updateSettings: (patch: DesktopSettingsPatch) => Promise<void>;
+  checkUpdates: () => Promise<UpdateCheckResult | null>;
+  updateSettings: (
+    patch: DesktopSettingsPatch,
+    opts?: { throwOnError?: boolean }
+  ) => Promise<void>;
   setTheme: (theme: ThemeMode) => void;
   setBrandTheme: (brandTheme: BrandThemeId) => void;
   toggleTheme: () => void;
@@ -719,6 +776,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   slashCommands: [],
   permissionMode: "default",
   permissionNotice: null,
+  updateStatus: null,
+  checkingUpdates: false,
   reviewComments: [],
   composerDraft: "",
   composerAttachments: [],
@@ -851,6 +910,10 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       if (initialCwd) {
         await get().refreshWorkspace(initialCwd);
       }
+
+      if ((serverSettings ?? get().settings).privacy.checkUpdatesOnStart) {
+        void get().checkUpdates().catch(() => undefined);
+      }
     } catch (err) {
       set({
         bootstrapping: false,
@@ -936,8 +999,29 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
 
-  updateSettings: async (patch) => {
-    const optimistic = mergeSettingsPatch(get().settings, patch);
+  checkUpdates: async () => {
+    set({ checkingUpdates: true });
+    try {
+      const result = await getDesktopClient().systemCheckUpdates();
+      set({ updateStatus: result, checkingUpdates: false });
+      return result;
+    } catch (err) {
+      const fallback: UpdateCheckResult = {
+        ok: false,
+        currentVersion: "0.0.0",
+        hasUpdate: false,
+        checkedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : String(err)
+      };
+      set({ updateStatus: fallback, checkingUpdates: false });
+      return fallback;
+    }
+  },
+
+  updateSettings: async (patch, opts) => {
+    const prevSettings = get().settings;
+    const prevResolved = applySettingsToDom(prevSettings);
+    const optimistic = mergeSettingsPatch(prevSettings, patch);
     const resolved = applySettingsToDom(optimistic);
     try {
       localStorage.setItem(THEME_STORAGE_KEY, optimistic.appearance.theme);
@@ -964,7 +1048,25 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         themePreference: saved.appearance.theme,
         locale: saved.appearance.locale
       });
-    } catch {
+    } catch (err) {
+      if (opts?.throwOnError) {
+        applySettingsToDom(prevSettings);
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, prevSettings.appearance.theme);
+          localStorage.setItem(BRAND_THEME_STORAGE_KEY, prevResolved.brandTheme);
+          localStorage.setItem(LOCALE_STORAGE_KEY, prevSettings.appearance.locale);
+        } catch {
+          // ignore
+        }
+        set({
+          settings: prevSettings,
+          theme: prevResolved.theme,
+          brandTheme: prevResolved.brandTheme,
+          themePreference: prevSettings.appearance.theme,
+          locale: prevSettings.appearance.locale
+        });
+        throw err;
+      }
       // 桥接未就绪时保留本地已应用的视图设置
     }
   },
@@ -2275,9 +2377,65 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       };
     });
 
+    const currentSettings = get().settings;
+    const isUnfocused =
+      typeof document !== "undefined" &&
+      (!document.hasFocus() || document.visibilityState === "hidden");
+
+    if (
+      currentSettings.notifications.enabled &&
+      (event.type === "agent_end" ||
+        event.type === "approval_requested" ||
+        event.type === "error")
+    ) {
+      const eventKey =
+        event.type === "agent_end"
+          ? "agentCompleted"
+          : event.type === "approval_requested"
+            ? "approvalRequested"
+            : "agentError";
+      const eventEnabled = currentSettings.notifications.events[eventKey];
+      if (eventEnabled && (!currentSettings.notifications.onlyWhenUnfocused || isUnfocused)) {
+        if (
+          currentSettings.notifications.soundEnabled &&
+          currentSettings.notifications.soundPreset !== "none"
+        ) {
+          playNotificationSound(currentSettings.notifications.soundPreset);
+        }
+        const hasElectronBridge =
+          typeof window !== "undefined" &&
+          Boolean((window as unknown as { equaxisDesktop?: unknown }).equaxisDesktop);
+        if (
+          !hasElectronBridge &&
+          currentSettings.notifications.nativeBanner &&
+          typeof window !== "undefined" &&
+          typeof window.Notification === "function" &&
+          window.Notification.permission === "granted"
+        ) {
+          const title =
+            event.type === "agent_end"
+              ? "Equaxis · 任务已完成"
+              : event.type === "approval_requested"
+                ? "Equaxis · 等待审批"
+                : "Equaxis · 执行失败";
+          const body =
+            event.type === "approval_requested"
+              ? event.approval?.summary || "请确认工具审批请求"
+              : event.type === "error"
+                ? event.message || "执行出现异常"
+                : "当前会话已完成回复";
+          try {
+            new window.Notification(title, { body });
+          } catch {
+            // ignore browser Notification failures
+          }
+        }
+      }
+    }
+
     if (
       (event.type === "agent_end" || event.type === "approval_requested") &&
-      get().settings.code.notifyAttention &&
+      (currentSettings.notifications.flashTaskbar || currentSettings.code.notifyAttention) &&
       typeof document !== "undefined" &&
       !document.hasFocus()
     ) {

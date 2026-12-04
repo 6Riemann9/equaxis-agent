@@ -50,6 +50,7 @@ import {
   readBrowserFilesToAttachments,
   toChatMessageAttachments
 } from "../lib/composer-attachments";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { translate } from "../lib/i18n";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 
@@ -1134,7 +1135,9 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                     <Paperclip className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
                     <span>{isZh ? "添加文件或图片" : "Add files or photos"}</span>
                   </span>
-                  <span className="text-[11px] text-[var(--text-muted)]">Ctrl+U</span>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {formatShortcutForDisplay("Mod+U")}
+                  </span>
                 </button>
 
                 <button
@@ -1834,9 +1837,11 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 {translate(locale, "permissionMode")}
               </span>
               <div className="flex items-center gap-1.5">
-                <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-                  Shift+Tab
-                </kbd>
+                {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode) && (
+                  <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
+                    {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode)}
+                  </kbd>
+                )}
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
                     sandboxed

@@ -8,12 +8,14 @@ import {
   X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 
 export const TopNavBar: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const shortcuts = useDesktopStore((s) => s.settings.shortcuts);
   const sidebarOpen = useDesktopStore((s) => s.sidebarOpen);
   const navHistory = useDesktopStore((s) => s.navHistory);
   const navHistoryIndex = useDesktopStore((s) => s.navHistoryIndex);
@@ -130,7 +132,11 @@ export const TopNavBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
-          title={`${translate(locale, "searchFilesCommands")} (Ctrl+K)`}
+          title={
+            formatShortcutForDisplay(shortcuts.commandPalette)
+              ? `${translate(locale, "searchFilesCommands")} (${formatShortcutForDisplay(shortcuts.commandPalette)})`
+              : translate(locale, "searchFilesCommands")
+          }
           aria-label={translate(locale, "searchFilesCommands")}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
         >
@@ -140,7 +146,11 @@ export const TopNavBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          title={translate(locale, "openSettings")}
+          title={
+            formatShortcutForDisplay(shortcuts.openSettings)
+              ? `${translate(locale, "openSettings")} (${formatShortcutForDisplay(shortcuts.openSettings)})`
+              : translate(locale, "openSettings")
+          }
           aria-label={translate(locale, "openSettings")}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
         >

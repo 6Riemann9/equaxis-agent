@@ -23,6 +23,7 @@ import {
   X
 } from "lucide-react";
 import type { DesktopSessionInfo } from "@shared/protocol";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { translate } from "../lib/i18n";
 import {
   BRAND_THEME_META,
@@ -72,6 +73,7 @@ function clampPopoverPosition(
 
 export const SessionSidebar: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const shortcuts = useDesktopStore((s) => s.settings.shortcuts);
   const cwd = useDesktopStore((s) => s.cwd);
   const topMode = useDesktopStore((s) => s.topMode);
   const sidebarView = useDesktopStore((s) => s.sidebarView);
@@ -403,9 +405,11 @@ export const SessionSidebar: React.FC = () => {
             </span>
             <span>{translate(locale, "newSession")}</span>
           </span>
-          <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-            Ctrl+N
-          </kbd>
+          {formatShortcutForDisplay(shortcuts.newSession) && (
+            <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
+              {formatShortcutForDisplay(shortcuts.newSession)}
+            </kbd>
+          )}
         </button>
 
         <div className="space-y-0.5 pt-1">
