@@ -3,26 +3,40 @@ import { createPortal } from "react-dom";
 import {
   Archive,
   ArchiveRestore,
+  ArrowLeftRight,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
   Code2,
+  Copy,
   ListFilter,
+  Lock,
   MessageSquare,
+  Monitor,
   MoreHorizontal,
   Pencil,
   Pin,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   SlidersHorizontal,
+  Smartphone,
   SplitSquareHorizontal,
+  Terminal,
   Trash2,
+  Unlock,
   Users,
   X
 } from "lucide-react";
-import type { DesktopSessionInfo, GitWorktreeInfo } from "@shared/protocol";
+import type {
+  DesktopSessionInfo,
+  GitWorktreeInfo,
+  TeleportLockState,
+  TeleportTarget
+} from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
@@ -191,6 +205,22 @@ export const SessionSidebar: React.FC = () => {
     top: number;
     left: number;
   } | null>(null);
+  const [teleportMenu, setTeleportMenu] = useState<{
+    session: DesktopSessionInfo;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [teleportStatus, setTeleportStatus] = useState<TeleportLockState | null>(null);
+  const [teleportLoading, setTeleportLoading] = useState(false);
+  const [teleportBusyTarget, setTeleportBusyTarget] = useState<
+    TeleportTarget | "release" | null
+  >(null);
+  const [teleportCommand, setTeleportCommand] = useState("");
+  const [teleportCopied, setTeleportCopied] = useState(false);
+  const [teleportNotice, setTeleportNotice] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     setConfirmDeleteSessionId(null);
@@ -201,6 +231,9 @@ export const SessionSidebar: React.FC = () => {
 
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const rowMenuRef = useRef<HTMLDivElement>(null);
+  const teleportMenuRef = useRef<HTMLDivElement>(null);
+  const teleportEpochRef = useRef(0);
+  const teleportCopyTimerRef = useRef<number | null>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
 
   const enabledSchedulesCount = scheduledTasks.filter((t) => t.enabled).length;
@@ -214,7 +247,15 @@ export const SessionSidebar: React.FC = () => {
   }, [sortBy]);
 
   useEffect(() => {
-    if (!viewMenuPos && !rowMenu) return;
+    return () => {
+      if (teleportCopyTimerRef.current !== null) {
+        window.clearTimeout(teleportCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!viewMenuPos && !rowMenu && !teleportMenu) return;
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (viewMenuPos && viewMenuRef.current && !viewMenuRef.current.contains(target)) {
@@ -228,12 +269,22 @@ export const SessionSidebar: React.FC = () => {
           setRowMenu(null);
         }
       }
+      if (
+        teleportMenu &&
+        teleportMenuRef.current &&
+        !teleportMenuRef.current.contains(target)
+      ) {
+        if (!target?.closest('[data-session-teleport-trigger="true"]')) {
+          setTeleportMenu(null);
+        }
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setViewMenuPos(null);
         setViewSubmenu(null);
         setRowMenu(null);
+        setTeleportMenu(null);
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
@@ -242,7 +293,7 @@ export const SessionSidebar: React.FC = () => {
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [viewMenuPos, rowMenu]);
+  }, [viewMenuPos, rowMenu, teleportMenu]);
 
   useEffect(() => {
     if (editingSessionId) {
@@ -339,6 +390,186 @@ export const SessionSidebar: React.FC = () => {
     const nextTitle = editingTitle.trim();
     setEditingSessionId(null);
     await renameSession(sessionId, nextTitle);
+  };
+
+  const buildTeleportCommandPreview = (
+    session: DesktopSessionInfo,
+    target: TeleportTarget,
+    seq?: number
+  ): string => {
+    const seqPart = typeof seq === "number" ? ` --expected-seq ${seq}` : "";
+    const sessionCwd = session.cwd || cwd;
+    const cwdPart = sessionCwd
+      ? ` --cwd ${/^[A-Za-z0-9_./\\:-]+$/.test(sessionCwd) ? sessionCwd : `"${sessionCwd.replace(/(["$`\\])/g, "\\$1")}"`}`
+      : "";
+    return `equaxis teleport ${session.id} --to ${target}${seqPart}${cwdPart}`;
+  };
+
+  const copyCommandText = async (text: string): Promise<boolean> => {
+    if (!text) return false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        setTeleportCopied(true);
+        if (teleportCopyTimerRef.current !== null) {
+          window.clearTimeout(teleportCopyTimerRef.current);
+        }
+        teleportCopyTimerRef.current = window.setTimeout(() => {
+          setTeleportCopied(false);
+        }, 1800);
+        return true;
+      }
+    } catch {
+      // 剪贴板权限受限时静默降级为展示命令文本供手动复制
+    }
+    return false;
+  };
+
+  const refreshTeleportStatus = async (session: DesktopSessionInfo) => {
+    const api = getDesktopClient();
+    if (typeof api.sessionTeleportStatus !== "function") return;
+    const epoch = ++teleportEpochRef.current;
+    setTeleportLoading(true);
+    try {
+      const next = await api.sessionTeleportStatus({ sessionId: session.id });
+      if (teleportEpochRef.current !== epoch) return;
+      setTeleportStatus(next);
+      setTeleportCommand(buildTeleportCommandPreview(session, "cli", next.seq));
+    } catch (err) {
+      if (teleportEpochRef.current !== epoch) return;
+      setTeleportNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      if (teleportEpochRef.current === epoch) {
+        setTeleportLoading(false);
+      }
+    }
+  };
+
+  const openTeleportPanel = (session: DesktopSessionInfo, rect: DOMRect) => {
+    setViewMenuPos(null);
+    setViewSubmenu(null);
+    setRowMenu(null);
+    setTeleportNotice(null);
+    setTeleportCopied(false);
+    setTeleportStatus(null);
+    setTeleportCommand(buildTeleportCommandPreview(session, "cli"));
+    setTeleportMenu({
+      session,
+      ...clampPopoverPosition(rect, 304, 380, true)
+    });
+    void refreshTeleportStatus(session);
+  };
+
+  const formatTeleportHolderLabel = (target: TeleportTarget | null): string => {
+    switch (target) {
+      case "cli":
+        return "CLI";
+      case "companion":
+        return "Companion Worker";
+      case "pwa":
+        return isZh ? "手机 PWA" : "Mobile PWA";
+      case "desktop":
+        return "Desktop";
+      default:
+        return isZh ? "空闲" : "Unlocked";
+    }
+  };
+
+  const handleTeleportTarget = async (target: TeleportTarget) => {
+    if (!teleportMenu || teleportBusyTarget) return;
+    const api = getDesktopClient();
+    if (typeof api.sessionTeleport !== "function") return;
+    const targetSession = teleportMenu.session;
+    setTeleportBusyTarget(target);
+    setTeleportNotice(null);
+    setTeleportCopied(false);
+    try {
+      const res = await api.sessionTeleport({
+        sessionId: targetSession.id,
+        target,
+        cwd: targetSession.cwd || cwd || undefined,
+        sessionFile: targetSession.path || undefined,
+        expectedSeq: teleportStatus?.seq
+      });
+      setTeleportStatus(res.lock);
+      setTeleportCommand(res.command || buildTeleportCommandPreview(targetSession, target, res.seq));
+      if (!res.ok) {
+        setTeleportNotice({
+          kind: "error",
+          text:
+            res.error ||
+            (isZh
+              ? "接力 seq 冲突，已同步最新锁状态"
+              : "Teleport sequence conflict; refreshed lock state")
+        });
+        return;
+      }
+      if (target === "cli" && res.command) {
+        await copyCommandText(res.command);
+      }
+      setTeleportNotice({
+        kind: "ok",
+        text: isZh
+          ? `已接力至 ${formatTeleportHolderLabel(target)} (seq #${res.seq})`
+          : `Teleported to ${formatTeleportHolderLabel(target)} (seq #${res.seq})`
+      });
+    } catch (err) {
+      setTeleportNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setTeleportBusyTarget(null);
+    }
+  };
+
+  const handleTeleportRelease = async () => {
+    if (!teleportMenu || teleportBusyTarget) return;
+    const api = getDesktopClient();
+    if (typeof api.sessionTeleportRelease !== "function") return;
+    const targetSession = teleportMenu.session;
+    setTeleportBusyTarget("release");
+    setTeleportNotice(null);
+    try {
+      const res = await api.sessionTeleportRelease({
+        sessionId: targetSession.id,
+        expectedSeq: teleportStatus?.seq,
+        force: true
+      });
+      setTeleportStatus(res.lock);
+      setTeleportCommand(buildTeleportCommandPreview(targetSession, "cli", res.seq));
+      if (!res.ok) {
+        setTeleportNotice({
+          kind: "error",
+          text:
+            res.error ||
+            (isZh
+              ? "释放锁发生 seq 冲突，已刷新状态"
+              : "Release failed due to sequence conflict")
+        });
+        return;
+      }
+      setTeleportNotice({
+        kind: "ok",
+        text: res.released
+          ? isZh
+            ? `接力锁已释放 (seq #${res.seq})`
+            : `Teleport lock released (seq #${res.seq})`
+          : isZh
+            ? "当前会话未持有接力锁"
+            : "No active teleport lock"
+      });
+    } catch (err) {
+      setTeleportNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setTeleportBusyTarget(null);
+    }
   };
 
   const executeSessionExitAction = async (
@@ -722,6 +953,7 @@ export const SessionSidebar: React.FC = () => {
                         const title = getSessionTitle(session);
                         const isEditing = editingSessionId === session.id;
                         const isRowMenuOpen = rowMenu?.session.id === session.id;
+                        const isTeleportMenuOpen = teleportMenu?.session.id === session.id;
                         const quickSlot =
                           sessionFilter === "archived"
                             ? undefined
@@ -798,9 +1030,32 @@ export const SessionSidebar: React.FC = () => {
                               {isSplit && (
                                 <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />
                               )}
-                              {isPinned && !isRowMenuOpen && (
+                              {isPinned && !isRowMenuOpen && !isTeleportMenuOpen && (
                                 <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)] group-hover:hidden" />
                               )}
+                              <button
+                                type="button"
+                                data-session-teleport-trigger="true"
+                                data-testid={`session-teleport-btn-${session.id}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isTeleportMenuOpen) {
+                                    setTeleportMenu(null);
+                                    return;
+                                  }
+                                  openTeleportPanel(session, e.currentTarget.getBoundingClientRect());
+                                }}
+                                title={isZh ? "跨端接力 / Teleport" : "Teleport session"}
+                                className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${
+                                  isTeleportMenuOpen
+                                    ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] opacity-100"
+                                    : isActive || isRowMenuOpen
+                                      ? "opacity-75 group-hover:opacity-100"
+                                      : "opacity-0 group-hover:opacity-100"
+                                }`}
+                              >
+                                <ArrowLeftRight className="h-3.5 w-3.5" />
+                              </button>
                               <button
                                 type="button"
                                 data-session-more-trigger="true"
@@ -814,9 +1069,10 @@ export const SessionSidebar: React.FC = () => {
                                   const rect = e.currentTarget.getBoundingClientRect();
                                   setViewMenuPos(null);
                                   setViewSubmenu(null);
+                                  setTeleportMenu(null);
                                   setRowMenu({
                                     session,
-                                    ...clampPopoverPosition(rect, 168, 196, true)
+                                    ...clampPopoverPosition(rect, 168, 224, true)
                                   });
                                 }}
                                 title={isZh ? "更多操作" : "More actions"}
@@ -1105,6 +1361,21 @@ export const SessionSidebar: React.FC = () => {
             <span>{isZh ? "分屏对比" : "Compare split"}</span>
           </button>
 
+          <button
+            type="button"
+            data-session-teleport-trigger="true"
+            data-testid="row-menu-teleport-btn"
+            onClick={(e) => {
+              const target = rowMenu.session;
+              const rect = e.currentTarget.getBoundingClientRect();
+              openTeleportPanel(target, rect);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+          >
+            <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span>{isZh ? "接力 / Teleport" : "Teleport"}</span>
+          </button>
+
           <div className="my-1 h-px bg-[var(--border-subtle)]" />
 
           <button
@@ -1168,6 +1439,219 @@ export const SessionSidebar: React.FC = () => {
               <span>{translate(locale, "deleteSession")}</span>
             </button>
           )}
+          </div>,
+          document.body
+        )}
+
+      {/* Fixed Session Teleport Control Popover */}
+      {teleportMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={teleportMenuRef}
+            data-testid="session-teleport-panel"
+            role="dialog"
+            aria-label={isZh ? "跨端会话接力" : "Session Teleport"}
+            style={{
+              top: teleportMenu.top,
+              left: teleportMenu.left,
+              boxShadow: "var(--shadow-popover)"
+            }}
+            className="eq-modal-enter fixed z-50 w-[304px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[12px] text-[var(--text-primary)]"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <ArrowLeftRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                <span className="truncate font-semibold">
+                  {isZh ? "跨端接力 / Teleport" : "Session Teleport"}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="teleport-refresh-btn"
+                  disabled={teleportLoading}
+                  onClick={() => void refreshTeleportStatus(teleportMenu.session)}
+                  title={isZh ? "刷新锁状态" : "Refresh lock status"}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${teleportLoading ? "animate-spin" : ""}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTeleportMenu(null)}
+                  aria-label={isZh ? "关闭接力面板" : "Close teleport panel"}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="mb-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2.5 py-2">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1.5 font-medium">
+                  {teleportStatus?.locked ? (
+                    <>
+                      <Lock className="h-3 w-3 text-[var(--status-warn)]" />
+                      <span>
+                        {isZh ? "持有端：" : "Holder: "}
+                        {formatTeleportHolderLabel(teleportStatus.holder)}
+                      </span>
+                    </>
+                  ) : teleportStatus?.stale ? (
+                    <>
+                      <Unlock className="h-3 w-3 text-[var(--status-warn)]" />
+                      <span className="text-[var(--status-warn)]">
+                        {isZh ? "旧锁已过期（可接管）" : "Stale lock (recoverable)"}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Unlock className="h-3 w-3 text-[var(--status-ok)]" />
+                      <span className="text-[var(--text-secondary)]">
+                        {isZh ? "未锁定（可安全接力）" : "Unlocked"}
+                      </span>
+                    </>
+                  )}
+                </span>
+                <span
+                  data-testid="teleport-seq-badge"
+                  className="tabular-nums rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                >
+                  seq #{teleportStatus?.seq ?? 0}
+                </span>
+              </div>
+              <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                {teleportMenu.session.id}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <button
+                type="button"
+                data-testid="teleport-to-cli-btn"
+                disabled={teleportBusyTarget !== null}
+                onClick={() => void handleTeleportTarget("cli")}
+                className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                <span className="flex items-center gap-2">
+                  <Terminal className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <span>{isZh ? "在 CLI 打开" : "Open in CLI"}</span>
+                </span>
+                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                  equaxis teleport
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="teleport-to-companion-btn"
+                disabled={teleportBusyTarget !== null}
+                onClick={() => void handleTeleportTarget("companion")}
+                className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                <span className="flex items-center gap-2">
+                  <Bot className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                  <span>{isZh ? "发往 Companion Worker" : "Send to Companion Worker"}</span>
+                </span>
+                <span className="font-mono text-[10px] text-[var(--text-muted)]">worker</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="teleport-to-pwa-btn"
+                disabled={teleportBusyTarget !== null}
+                onClick={() => void handleTeleportTarget("pwa")}
+                className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                <span className="flex items-center gap-2">
+                  <Smartphone className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                  <span>{isZh ? "手机 PWA 接管" : "Hand off to Mobile PWA"}</span>
+                </span>
+                <span className="font-mono text-[10px] text-[var(--text-muted)]">pwa</span>
+              </button>
+
+              {teleportStatus?.locked && teleportStatus.holder !== "desktop" && (
+                <button
+                  type="button"
+                  data-testid="teleport-to-desktop-btn"
+                  disabled={teleportBusyTarget !== null}
+                  onClick={() => void handleTeleportTarget("desktop")}
+                  className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  <span className="flex items-center gap-2">
+                    <Monitor className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    <span>{isZh ? "接回 Desktop" : "Reclaim in Desktop"}</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-[var(--text-muted)]">desktop</span>
+                </button>
+              )}
+            </div>
+
+            {teleportCommand && (
+              <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
+                <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]">
+                  <span>{isZh ? "接力命令（不含凭据）" : "Teleport CLI command"}</span>
+                  <button
+                    type="button"
+                    data-testid="teleport-copy-cmd-btn"
+                    onClick={() => void copyCommandText(teleportCommand)}
+                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    {teleportCopied ? (
+                      <>
+                        <Check className="h-3 w-3 text-[var(--status-ok)]" />
+                        <span>{isZh ? "已复制" : "Copied"}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>{isZh ? "复制" : "Copy"}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div
+                  data-testid="teleport-command-text"
+                  className="break-all select-all font-mono text-[10.5px] leading-relaxed text-[var(--text-primary)]"
+                >
+                  {teleportCommand}
+                </div>
+              </div>
+            )}
+
+            {teleportNotice && (
+              <div
+                data-testid="teleport-notice"
+                className={`mt-2 rounded-md px-2 py-1.5 text-[11px] ${
+                  teleportNotice.kind === "error"
+                    ? "bg-red-500/10 text-red-400"
+                    : "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                }`}
+              >
+                {teleportNotice.text}
+              </div>
+            )}
+
+            <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
+              <span className="text-[10.5px] text-[var(--text-muted)]">
+                {isZh ? "seq 乐观锁防跨端双写" : "Monotonic seq anti-dual-write"}
+              </span>
+              <button
+                type="button"
+                data-testid="teleport-release-btn"
+                disabled={
+                  teleportBusyTarget !== null ||
+                  (!teleportStatus?.locked && !teleportStatus?.stale)
+                }
+                onClick={() => void handleTeleportRelease()}
+                className="flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Unlock className="h-3 w-3" />
+                <span>{isZh ? "释放锁" : "Release lock"}</span>
+              </button>
+            </div>
           </div>,
           document.body
         )}

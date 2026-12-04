@@ -8,7 +8,11 @@ import type {
   SessionDetailPayload,
   SessionExportResult,
   SessionMetaOverride,
-  SlashCommandItem
+  SlashCommandItem,
+  TeleportLockState,
+  TeleportReleaseResult,
+  TeleportSessionInput,
+  TeleportSessionResult
 } from "../../protocol.js";
 
 /** 会话管理、Agent 执行控制、斜杠命令与侧边对话领域 RPC 方法列表 */
@@ -23,6 +27,9 @@ export const SESSION_RPC_METHODS = [
   "sessionsCreateUnassigned",
   "sessionMetaList",
   "sessionMetaUpdate",
+  "sessionTeleport",
+  "sessionTeleportStatus",
+  "sessionTeleportRelease",
   "agentSend",
   "agentAbort",
   "agentCompact",
@@ -101,6 +108,23 @@ export interface SessionRpcSchema {
       patch: SessionMetaOverride;
     };
     result: Record<string, SessionMetaOverride>;
+  };
+  sessionTeleport: {
+    params: TeleportSessionInput;
+    result: TeleportSessionResult;
+  };
+  sessionTeleportStatus: {
+    params: { sessionId: string };
+    result: TeleportLockState;
+  };
+  sessionTeleportRelease: {
+    params: {
+      sessionId: string;
+      expectedSeq?: number;
+      holderId?: string;
+      force?: boolean;
+    };
+    result: TeleportReleaseResult;
   };
   agentSend: {
     params: {

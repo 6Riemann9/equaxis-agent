@@ -17,6 +17,7 @@ import { createDefaultResourceProviderRegistry } from "../src/resource-provider-
 import { checkExtensionContracts, extensionPaths, formatExtensionContractReport } from "../src/extension-compat.mjs";
 import { formatEquaxisBanner, shouldShowBanner } from "../src/cli-banner.mjs";
 import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
+import { runTeleportCli } from "../src/session-teleport.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -195,6 +196,28 @@ function printJson(value) {
 
 async function handleLocalCommand(args) {
   const [group, command, payload] = args;
+  if (group === "teleport") {
+    const wantsJson = args.includes("--json");
+    try {
+      const result = await runTeleportCli(args.slice(1));
+      if (result.json) printJson(result.payload);
+      else console.log(result.text);
+      return true;
+    } catch (error) {
+      if (wantsJson) {
+        printJson({
+          ok: false,
+          code: error?.code ?? "TELEPORT_ERROR",
+          error: error instanceof Error ? error.message : String(error),
+          ...(error?.expectedSeq !== undefined ? { expectedSeq: error.expectedSeq } : {}),
+          ...(error?.actualSeq !== undefined ? { actualSeq: error.actualSeq } : {}),
+          ...(error?.lock ? { lock: error.lock } : {})
+        });
+        process.exit(1);
+      }
+      throw error;
+    }
+  }
   if (group === "model") {
     const configLayers = loadEquaxisConfigLayers(projectRoot);
     let piSettings = {};
