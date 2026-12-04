@@ -2,10 +2,15 @@ import type {
   GitDiffResult,
   GitStatusResult,
   GitWorktreeCreateResult,
-  GitWorktreeInfo
+  GitWorktreeInfo,
+  PrAutoMergeInput,
+  PrAutoMergeResult,
+  PrAutofixInput,
+  PrAutofixResult,
+  PrStatusSnapshot
 } from "../../protocol.js";
 
-/** Git 状态、Diff、Worktree 与变更撤销领域 RPC 方法列表 */
+/** Git 状态、Diff、Worktree、变更撤销与 PR 生命周期领域 RPC 方法列表 */
 export const GIT_RPC_METHODS = [
   "gitStatus",
   "gitDiff",
@@ -13,7 +18,10 @@ export const GIT_RPC_METHODS = [
   "gitWorktreeCreate",
   "gitWorktreeRemove",
   "gitDiscard",
-  "gitDiscardHunk"
+  "gitDiscardHunk",
+  "prStatus",
+  "prAutofix",
+  "prAutoMerge"
 ] as const;
 
 /** Git 领域 RPC 参数与返回类型契约 */
@@ -61,5 +69,17 @@ export interface GitRpcSchema {
       staged?: boolean;
     };
     result: { ok: boolean };
+  };
+  prStatus: {
+    params: { cwd: string };
+    result: PrStatusSnapshot;
+  };
+  prAutofix: {
+    params: PrAutofixInput;
+    result: PrAutofixResult;
+  };
+  prAutoMerge: {
+    params: PrAutoMergeInput;
+    result: PrAutoMergeResult;
   };
 }
