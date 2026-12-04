@@ -6,7 +6,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 
-const { AgentBridge, mapSessionMessagesToChat } = await loadMainModule("agent-bridge");
+const { AgentBridge, mapSessionMessagesToChat, sanitizePromptImages } = await loadMainModule("agent-bridge");
 const { writeConnectorPolicies } = await loadMainModule("desktop-extras");
 const { EquaxisServices } = await loadMainModule("equaxis-services");
 const { NativeClient } = await loadMainModule("native-client");
@@ -621,4 +621,18 @@ rl.on("line", (line) => {
   assert.deepEqual(entries[0].images, [
     { type: "image", data: "aGVsbG8=", mimeType: "image/png" }
   ]);
+});
+
+test("sanitizePromptImages accepts images up to 20 MB base64 and rejects payloads exceeding 28M chars", () => {
+  const fourMillionChars = "AAAA".repeat(1_000_000);
+  const oversizedChars = "AAAA".repeat(7_000_001);
+
+  const sanitized = sanitizePromptImages([
+    { type: "image", data: fourMillionChars, mimeType: "image/png", name: "large-ok.png" },
+    { type: "image", data: oversizedChars, mimeType: "image/png", name: "too-big.png" }
+  ]);
+
+  assert.equal(sanitized.length, 1);
+  assert.equal(sanitized[0].data.length, fourMillionChars.length);
+  assert.equal(sanitized[0].mimeType, "image/png");
 });

@@ -10,7 +10,7 @@ import { resolveDesktopRoot } from "./paths.js";
 
 const DEFAULT_PORT = 30142;
 const VITE_DEV_PORT = 5173;
-const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 const HARD_CLOSE_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);

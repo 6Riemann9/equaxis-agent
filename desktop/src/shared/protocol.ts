@@ -253,6 +253,7 @@ export interface ChatMessageAttachment {
   size?: number;
   previewUrl?: string;
   path?: string;
+  referenceOnly?: boolean;
 }
 
 export interface ChatMessage {
@@ -965,5 +966,6 @@ export interface EquaxisDesktopApi {
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;
   openPath?(targetPath: string): Promise<void>;
+  getPathForFile?(file: File): string | null;
   systemFlashAttention?(): Promise<void>;
 }

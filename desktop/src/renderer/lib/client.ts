@@ -377,6 +377,10 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
       window.open(url, "_blank", "noopener,noreferrer");
     },
     openPath: async () => {},
+    getPathForFile: (file: File) => {
+      const legacyPath = (file as File & { path?: unknown }).path;
+      return typeof legacyPath === "string" && legacyPath.trim() ? legacyPath.trim() : null;
+    },
     systemFlashAttention: async () => {}
   };
 }
