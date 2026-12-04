@@ -8,12 +8,15 @@ import {
   Cpu,
   FileCode2,
   FolderKanban,
+  FolderOpen,
   Gauge,
   Globe,
   Keyboard,
   MessageSquare,
   Monitor,
   Palette,
+  Pin,
+  Plus,
   Puzzle,
   Search,
   Server,
@@ -28,6 +31,7 @@ import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 import { ConnectorsTab, PluginsTab, SkillsTab } from "./settings/CustomizeTabs";
 import { ModelsTab } from "./settings/ModelsTab";
+import { ProjectDetailTab, SessionsGovernanceTab } from "./settings/ProjectsAndSessionsTabs";
 import {
   AppearanceTab,
   BrowserTab,
@@ -37,8 +41,6 @@ import {
   ImportExportTab,
   NotificationsTab,
   PrivacyTab,
-  ProjectsTab,
-  UnassignedSessionsTab,
   UsageTab
 } from "./settings/PreferencesTabs";
 import { DeveloperTab, ShortcutsTab, SshRemoteTab, SystemTab } from "./settings/SystemAndDevTabs";
@@ -150,8 +152,8 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "connectors-builtin", tab: "connectors", titleZh: "Built-in tools 与 Equaxis 连接器权限策略", titleEn: "Built-in Tools & Connector Policies", keywords: "connectors web search fetch shell allow ask block 连接器 工具策略" },
   { id: "plugins-ext", tab: "plugins", titleZh: "Equaxis Extensions / Plugins 合约启停", titleEn: "Equaxis Extensions & Fatal Protection", keywords: "plugins extensions contracts fatal 插件 扩展" },
 
-  { id: "projects-list", tab: "projects", titleZh: "项目列表与工作区切换", titleEn: "Projects & Workspace Switching", keywords: "projects workspace folder equaxis.json 项目 工作区" },
-  { id: "unassigned-sessions", tab: "unassigned", titleZh: "未归属项目与全量会话治理", titleEn: "Unassigned & Orphan Sessions", keywords: "unassigned orphan sessions delete 会话 未归属 删除" }
+  { id: "projects-list", tab: "projects", titleZh: "项目配置、指令、默认模型、权限与环境变量", titleEn: "Projects, Instructions, Default Model, Permissions & Env", keywords: "projects workspace folder equaxis.json settings.json instructions env worktree runtime 项目 工作区 指令 环境变量 权限" },
+  { id: "unassigned-sessions", tab: "unassigned", titleZh: "未归属项目与全量会话治理 (迁移/导出/批量删除)", titleEn: "Unassigned & Global Sessions Governance", keywords: "unassigned orphan sessions delete reassign export batch 会话 未归属 删除 迁移 导出 批量" }
 ];
 
 const VALID_TAB_IDS = new Set<SettingsTabId>([
@@ -181,10 +183,19 @@ export const SettingsModal: React.FC = () => {
   const setOpen = useDesktopStore((s) => s.setSettingsOpen);
   const rawActiveTab = useDesktopStore((s) => s.settingsActiveTab);
   const setSettingsActiveTab = useDesktopStore((s) => s.setSettingsActiveTab);
+  const registeredProjects = useDesktopStore((s) => s.registeredProjects);
+  const settingsSelectedProject = useDesktopStore((s) => s.settingsSelectedProject);
+  const setSettingsSelectedProject = useDesktopStore((s) => s.setSettingsSelectedProject);
+  const refreshProjects = useDesktopStore((s) => s.refreshProjects);
+  const addProject = useDesktopStore((s) => s.addProject);
   const locale = useDesktopStore((s) => s.locale);
 
   const isZh = locale === "zh";
   const [searchQuery, setSearchQuery] = useState("");
+  const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [quickAddPath, setQuickAddPath] = useState("");
+  const [quickAddError, setQuickAddError] = useState<string | null>(null);
+  const [addingProject, setAddingProject] = useState(false);
 
   const activeTab: SettingsTabId = VALID_TAB_IDS.has(rawActiveTab as SettingsTabId)
     ? (rawActiveTab as SettingsTabId)
@@ -192,6 +203,7 @@ export const SettingsModal: React.FC = () => {
 
   useEffect(() => {
     if (!open) return;
+    void refreshProjects();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -231,14 +243,6 @@ export const SettingsModal: React.FC = () => {
         { id: "plugins", labelKey: "settingsTabPlugins", icon: <Puzzle className="h-3.5 w-3.5" /> },
         { id: "import-export", labelKey: "settingsTabImportExport", icon: <ArrowDownToLine className="h-3.5 w-3.5" /> }
       ]
-    },
-    {
-      groupZh: "项目与会话",
-      groupEn: "Projects & Sessions",
-      items: [
-        { id: "projects", labelKey: "settingsTabProjects", icon: <FolderKanban className="h-3.5 w-3.5" /> },
-        { id: "unassigned", labelKey: "settingsTabUnassigned", icon: <MessageSquare className="h-3.5 w-3.5" /> }
-      ]
     }
   ];
 
@@ -262,11 +266,31 @@ export const SettingsModal: React.FC = () => {
     return counts;
   }, [searchMatches]);
 
+  const selectedProjectItem = useMemo(
+    () =>
+      registeredProjects.find((p) => p.path === settingsSelectedProject) ??
+      registeredProjects[0] ??
+      null,
+    [registeredProjects, settingsSelectedProject]
+  );
+
   if (!open) return null;
 
   const activeNavMeta =
-    navGroups.flatMap((g) => g.items).find((item) => item.id === activeTab) ??
-    navGroups[0].items[0];
+    activeTab === "projects"
+      ? {
+          id: "projects" as SettingsTabId,
+          labelKey: "settingsTabProjects" as const,
+          icon: <FolderKanban className="h-3.5 w-3.5" />
+        }
+      : activeTab === "unassigned"
+        ? {
+            id: "unassigned" as SettingsTabId,
+            labelKey: "settingsTabUnassigned" as const,
+            icon: <MessageSquare className="h-3.5 w-3.5" />
+          }
+        : navGroups.flatMap((g) => g.items).find((item) => item.id === activeTab) ??
+          navGroups[0].items[0];
 
   const renderTabContent = () => {
     switch (activeTab) {
@@ -305,9 +329,9 @@ export const SettingsModal: React.FC = () => {
       case "plugins":
         return <PluginsTab />;
       case "projects":
-        return <ProjectsTab />;
+        return <ProjectDetailTab />;
       case "unassigned":
-        return <UnassignedSessionsTab />;
+        return <SessionsGovernanceTab />;
     }
   };
 
@@ -416,6 +440,180 @@ export const SettingsModal: React.FC = () => {
                   })}
                 </div>
               ))}
+
+              {/* Project List Section */}
+              <div className="space-y-0.5 pt-1">
+                <div className="flex items-center justify-between px-2.5 pb-1">
+                  <span className="text-[10.5px] font-semibold tracking-wide text-[var(--text-muted)]">
+                    {isZh ? "项目列表" : "Projects"}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="settings-add-project-btn"
+                    title={isZh ? "添加项目目录" : "Add project folder"}
+                    disabled={addingProject}
+                    onClick={async () => {
+                      setQuickAddError(null);
+                      setAddingProject(true);
+                      try {
+                        await addProject();
+                        setSettingsActiveTab("projects");
+                        setQuickAddOpen(false);
+                      } catch {
+                        setQuickAddOpen((v) => !v);
+                      } finally {
+                        setAddingProject(false);
+                      }
+                    }}
+                    className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {quickAddOpen && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const val = quickAddPath.trim();
+                      if (!val) return;
+                      setQuickAddError(null);
+                      setAddingProject(true);
+                      try {
+                        const created = await addProject(val);
+                        if (created) {
+                          setSettingsSelectedProject(created.path);
+                          setSettingsActiveTab("projects");
+                        }
+                        setQuickAddPath("");
+                        setQuickAddOpen(false);
+                      } catch (err) {
+                        setQuickAddError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setAddingProject(false);
+                      }
+                    }}
+                    className="space-y-1 px-1.5 pb-1.5"
+                  >
+                    <div className="flex items-center gap-1">
+                      <input
+                        data-testid="settings-add-project-input"
+                        value={quickAddPath}
+                        onChange={(e) => setQuickAddPath(e.target.value)}
+                        placeholder={isZh ? "输入项目路径..." : "Project path..."}
+                        className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={addingProject || !quickAddPath.trim()}
+                        className="h-7 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] disabled:opacity-45"
+                      >
+                        {isZh ? "添加" : "Add"}
+                      </button>
+                    </div>
+                    {quickAddError && (
+                      <div className="text-[10.5px] text-red-500">{quickAddError}</div>
+                    )}
+                  </form>
+                )}
+
+                {registeredProjects.length === 0 ? (
+                  <button
+                    type="button"
+                    data-testid="settings-tab-projects"
+                    onClick={() => setSettingsActiveTab("projects")}
+                    className={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] ${
+                      activeTab === "projects"
+                        ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <FolderKanban className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{isZh ? "暂无已保存项目" : "No projects yet"}</span>
+                  </button>
+                ) : (
+                  registeredProjects.map((proj) => {
+                    const isSelected =
+                      activeTab === "projects" && selectedProjectItem?.path === proj.path;
+                    const hits = matchCountByTab.projects ?? 0;
+                    return (
+                      <button
+                        key={proj.id}
+                        type="button"
+                        data-testid={`settings-project-${proj.id}`}
+                        title={proj.path}
+                        onClick={() => {
+                          setSettingsSelectedProject(proj.path);
+                          setSettingsActiveTab("projects");
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] transition-all active:scale-[0.985] ${
+                          isSelected
+                            ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <FolderOpen
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              isSelected ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
+                            }`}
+                          />
+                          <span className="truncate">{proj.name}</span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1">
+                          {proj.pinned && <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)]" />}
+                          {!proj.exists && (
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-red-500"
+                              title={isZh ? "目录不存在" : "Directory missing"}
+                            />
+                          )}
+                          {hits > 0 && isSelected && (
+                            <span className="rounded-full bg-[var(--accent-soft)] px-1.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
+                              {hits}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Unassigned / Global Sessions Section */}
+              <div className="space-y-0.5 pt-1">
+                <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wide text-[var(--text-muted)]">
+                  {isZh ? "未归属项目" : "Unassigned"}
+                </div>
+                <button
+                  type="button"
+                  data-testid="settings-tab-unassigned"
+                  onClick={() => setSettingsActiveTab("unassigned")}
+                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] transition-all active:scale-[0.985] ${
+                    activeTab === "unassigned"
+                      ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      className={
+                        activeTab === "unassigned"
+                          ? "text-[var(--accent-primary)]"
+                          : "text-[var(--text-muted)]"
+                      }
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                    </span>
+                    <span className="truncate">{isZh ? "会话列表" : "Sessions list"}</span>
+                  </span>
+                  {(matchCountByTab.unassigned ?? 0) > 0 && (
+                    <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
+                      {matchCountByTab.unassigned}
+                    </span>
+                  )}
+                </button>
+              </div>
             </nav>
           </aside>
 
@@ -475,7 +673,9 @@ export const SettingsModal: React.FC = () => {
               <div className="flex items-center gap-2">
                 <span className="text-[var(--accent-primary)]">{activeNavMeta.icon}</span>
                 <h1 className="font-display-equaxis text-[18px] font-semibold text-[var(--text-primary)]">
-                  {translate(locale, activeNavMeta.labelKey)}
+                  {activeTab === "projects" && selectedProjectItem
+                    ? `${translate(locale, "settingsTabProjects")} · ${selectedProjectItem.name}`
+                    : translate(locale, activeNavMeta.labelKey)}
                 </h1>
               </div>
             </div>
