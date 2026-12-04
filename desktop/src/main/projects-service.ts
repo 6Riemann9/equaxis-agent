@@ -20,6 +20,24 @@ import type {
 } from "../shared/protocol.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import {
+  SessionIndexStore,
+  normalizeIndexPathKey,
+  resolveCachedGitBranch,
+  type IndexedSessionRecord,
+  type SessionIndexBackend,
+  type SessionIndexStoreOptions,
+  type SessionIndexSyncResult
+} from "./session-index.js";
+
+export {
+  SessionIndexStore,
+  resolveCachedGitBranch,
+  type IndexedSessionRecord,
+  type SessionIndexBackend,
+  type SessionIndexStoreOptions,
+  type SessionIndexSyncResult
+};
 
 export interface StoredProjectRecord {
   id: string;
@@ -878,10 +896,14 @@ export function assertValidSessionFilePath(
 
 export function deleteSessionFileSafe(
   sessionPath: string,
-  piAgentHomeDir?: string
+  piAgentHomeDir?: string,
+  sessionIndex?: SessionIndexStore
 ): void {
   const { realPath } = assertValidSessionFilePath(sessionPath, piAgentHomeDir);
   fs.unlinkSync(realPath);
+  if (sessionIndex && !sessionIndex.isClosed()) {
+    sessionIndex.removePath(realPath);
+  }
 }
 
 /**
@@ -891,6 +913,7 @@ export function reassignSessionFileSafe(params: {
   sessionPath: string;
   targetCwd: string;
   piAgentHomeDir?: string;
+  sessionIndex?: SessionIndexStore;
 }): { newPath: string; newCwd: string } {
   const targetResolved = path.resolve(params.targetCwd);
   if (isRootFilesystemPath(targetResolved) || !isExistingDirectory(targetResolved)) {
@@ -938,6 +961,13 @@ export function reassignSessionFileSafe(params: {
         // ignore cleanup error
       }
     }
+  }
+
+  if (params.sessionIndex && !params.sessionIndex.isClosed()) {
+    if (!sameDestination) {
+      params.sessionIndex.removePath(realPath);
+    }
+    params.sessionIndex.syncSessionFile(destPath);
   }
 
   return { newPath: destPath, newCwd: targetResolved };
@@ -1020,14 +1050,61 @@ export function formatSessionExport(
   };
 }
 
+function statFileSizeSafe(filePath: string | undefined): number {
+  if (!filePath) return 0;
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return 0;
+  }
+}
+
+function isPlaceholderSessionName(name: string | undefined, sessionId: string): boolean {
+  if (!name || !name.trim()) return true;
+  return name.trim() === `Session ${sessionId.slice(0, 8)}`;
+}
+
+/**
+ * 将 SessionIndexStore 索引记录映射为 DesktopSessionInfo。
+ */
+export function indexedSessionToDesktopInfo(
+  record: IndexedSessionRecord,
+  options?: {
+    branch?: string;
+    isRunning?: boolean;
+    permissionMode?: PermissionMode;
+  }
+): DesktopSessionInfo {
+  return {
+    id: record.id,
+    path: record.path,
+    cwd: record.cwd,
+    name: record.name,
+    ...(options?.branch ? { branch: options.branch } : {}),
+    createdAt: record.createdAt,
+    updatedAt: record.modifiedAt,
+    messageCount: record.messageCount,
+    firstMessage: record.firstMessage,
+    isRunning: Boolean(options?.isRunning),
+    permissionMode: options?.permissionMode ?? "default"
+  };
+}
+
 /**
  * 富化全量会话列表，标出「未归属/临时」「目录已失效」与已注册项目归属信息。
+ * 支持注入 SessionIndexStore 复用已缓存元数据与 searchText 摘要加速检索，同时保持原有签名完全兼容。
  */
 export function buildGlobalSessionEntries(params: {
   sessions: DesktopSessionInfo[];
   registeredProjects: StoredProjectRecord[];
   sessionMeta: Record<string, SessionMetaOverride>;
   scratchSessionsDir: string;
+  sessionIndex?: SessionIndexStore;
+  indexDbPath?: string;
+  skipIndexSync?: boolean;
+  query?: string;
+  filter?: "all" | "unassigned" | "archived";
+  limit?: number;
 }): GlobalSessionEntry[] {
   const scratchCompare = normalizePathForCompare(params.scratchSessionsDir);
   const projectByPath = new Map<string, StoredProjectRecord>();
@@ -1035,41 +1112,255 @@ export function buildGlobalSessionEntries(params: {
     projectByPath.set(normalizePathForCompare(project.path), project);
   }
 
-  return params.sessions.map((session) => {
-    const cwd = session.cwd ?? "";
-    const normalizedCwd = cwd ? normalizePathForCompare(cwd) : "";
-    const isScratchSession = Boolean(normalizedCwd && normalizedCwd === scratchCompare);
-    const matchedProject = normalizedCwd ? projectByPath.get(normalizedCwd) : undefined;
-    const cwdExists = Boolean(cwd && !isScratchSession && isExistingDirectory(cwd));
-    const isUnassigned = !matchedProject || isScratchSession || !cwdExists;
-    const meta = params.sessionMeta[session.id];
+  const sessionPaths = params.sessions
+    .map((s) => s.path)
+    .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
 
-    let fileSizeBytes = 0;
-    if (session.path) {
-      try {
-        fileSizeBytes = fs.statSync(session.path).size;
-      } catch {
-        fileSizeBytes = 0;
+  let ephemeralStore: SessionIndexStore | null = null;
+  let activeStore: SessionIndexStore | null =
+    params.sessionIndex && !params.sessionIndex.isClosed() ? params.sessionIndex : null;
+
+  if (!activeStore && sessionPaths.length > 0) {
+    const resolvedDbPath =
+      params.indexDbPath?.trim() ||
+      (params.scratchSessionsDir &&
+      isExistingDirectory(path.dirname(path.resolve(params.scratchSessionsDir)))
+        ? path.join(path.dirname(path.resolve(params.scratchSessionsDir)), "session-index.sqlite")
+        : null);
+    if (resolvedDbPath) {
+      ephemeralStore = new SessionIndexStore({ dbPath: resolvedDbPath });
+      activeStore = ephemeralStore;
+    }
+  }
+
+  try {
+    const indexedByPathKey = activeStore
+      ? params.skipIndexSync
+        ? activeStore.getByPaths(sessionPaths)
+        : activeStore.syncSessionFiles(sessionPaths).recordsByPathKey
+      : new Map<string, IndexedSessionRecord>();
+
+    const cwdExistsCache = new Map<string, boolean>();
+    const enrichedWithSearch: Array<{ entry: GlobalSessionEntry; searchText: string }> = [];
+
+    for (const session of params.sessions) {
+      const cwd = session.cwd ?? "";
+      const normalizedCwd = cwd ? normalizePathForCompare(cwd) : "";
+      const isScratchSession = Boolean(normalizedCwd && normalizedCwd === scratchCompare);
+      const matchedProject = normalizedCwd ? projectByPath.get(normalizedCwd) : undefined;
+
+      let cwdExists = false;
+      if (cwd && !isScratchSession) {
+        const cachedExists = cwdExistsCache.get(normalizedCwd);
+        if (cachedExists !== undefined) {
+          cwdExists = cachedExists;
+        } else {
+          cwdExists = isExistingDirectory(cwd);
+          cwdExistsCache.set(normalizedCwd, cwdExists);
+        }
+      }
+
+      const isUnassigned = !matchedProject || isScratchSession || !cwdExists;
+      const meta = params.sessionMeta[session.id];
+      const indexed = session.path
+        ? indexedByPathKey.get(normalizeIndexPathKey(session.path))
+        : undefined;
+
+      const fileSizeBytes = indexed ? indexed.fileSizeBytes : statFileSizeSafe(session.path);
+      const baseName = !isPlaceholderSessionName(session.name, session.id)
+        ? session.name
+        : indexed?.name || session.name;
+      const resolvedName = meta?.customName?.trim() ? meta.customName.trim() : baseName;
+      const resolvedFirstMessage = session.firstMessage || indexed?.firstMessage || "";
+      const resolvedMessageCount =
+        session.messageCount > 0
+          ? session.messageCount
+          : (indexed?.messageCount ?? session.messageCount);
+
+      const entry: GlobalSessionEntry = {
+        ...session,
+        name: resolvedName,
+        firstMessage: resolvedFirstMessage,
+        messageCount: resolvedMessageCount,
+        isUnassigned,
+        isScratchSession,
+        cwdExists,
+        ...(matchedProject
+          ? {
+              registeredProjectId: matchedProject.id,
+              registeredProjectName: matchedProject.name,
+              registeredProjectPath: matchedProject.path
+            }
+          : {}),
+        ...(meta?.archived !== undefined ? { archived: meta.archived } : {}),
+        ...(meta?.pinned !== undefined ? { pinned: meta.pinned } : {}),
+        ...(meta?.customName !== undefined ? { customName: meta.customName } : {}),
+        fileSizeBytes
+      };
+
+      enrichedWithSearch.push({
+        entry,
+        searchText: indexed?.searchText ?? ""
+      });
+    }
+
+    let filtered = enrichedWithSearch;
+    if (params.filter === "unassigned") {
+      filtered = filtered.filter((item) => item.entry.isUnassigned);
+    } else if (params.filter === "archived") {
+      filtered = filtered.filter((item) => Boolean(item.entry.archived));
+    }
+
+    const q = params.query?.trim().toLowerCase();
+    if (q) {
+      const terms = q.split(/\s+/).filter(Boolean);
+      if (terms.length > 0) {
+        filtered = filtered.filter(({ entry, searchText }) => {
+          const haystack = `${entry.name} ${entry.customName ?? ""} ${entry.firstMessage} ${entry.cwd} ${entry.registeredProjectName ?? ""} ${entry.id} ${searchText}`.toLowerCase();
+          return terms.every((term) => haystack.includes(term));
+        });
       }
     }
 
-    return {
-      ...session,
-      name: meta?.customName?.trim() ? meta.customName.trim() : session.name,
-      isUnassigned,
-      isScratchSession,
-      cwdExists,
-      ...(matchedProject
-        ? {
-            registeredProjectId: matchedProject.id,
-            registeredProjectName: matchedProject.name,
-            registeredProjectPath: matchedProject.path
-          }
-        : {}),
-      ...(meta?.archived !== undefined ? { archived: meta.archived } : {}),
-      ...(meta?.pinned !== undefined ? { pinned: meta.pinned } : {}),
-      ...(meta?.customName !== undefined ? { customName: meta.customName } : {}),
-      fileSizeBytes
-    };
+    const result = filtered.map((item) => item.entry);
+    if (typeof params.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
+      return result.slice(0, Math.floor(params.limit));
+    }
+    return result;
+  } finally {
+    ephemeralStore?.close();
+  }
+}
+
+function hasAnyQueryTermInMetadata(
+  query: string,
+  registeredProjects: StoredProjectRecord[],
+  sessionMeta: Record<string, SessionMetaOverride>
+): boolean {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return false;
+  for (const proj of registeredProjects) {
+    const nameLower = proj.name.toLowerCase();
+    if (terms.some((term) => nameLower.includes(term))) return true;
+  }
+  for (const meta of Object.values(sessionMeta)) {
+    if (!meta?.customName) continue;
+    const customLower = meta.customName.toLowerCase();
+    if (terms.some((term) => customLower.includes(term))) return true;
+  }
+  return false;
+}
+
+/**
+ * 基于 SessionIndexStore 直接进行跨项目会话列表与全文摘要检索（避免全量重解析 .jsonl）。
+ */
+export function queryIndexedGlobalSessions(params: {
+  registeredProjects: StoredProjectRecord[];
+  sessionMeta: Record<string, SessionMetaOverride>;
+  scratchSessionsDir: string;
+  sessionIndex: SessionIndexStore;
+  cwd?: string;
+  query?: string;
+  filter?: "all" | "unassigned" | "archived";
+  limit?: number;
+  sync?: boolean;
+  sessionsRootDir?: string;
+  piAgentHomeDir?: string;
+}): GlobalSessionEntry[] {
+  if (params.sync !== false) {
+    params.sessionIndex.syncAllSessions({
+      sessionsRootDir: params.sessionsRootDir,
+      piAgentHomeDir: params.piAgentHomeDir
+    });
+  }
+
+  const trimmedQuery = params.query?.trim() ?? "";
+  const canPreFilterInIndex =
+    Boolean(trimmedQuery) &&
+    !hasAnyQueryTermInMetadata(trimmedQuery, params.registeredProjects, params.sessionMeta);
+
+  const indexedRecords = canPreFilterInIndex
+    ? params.sessionIndex.searchIndexedSessions({
+        query: trimmedQuery,
+        cwd: params.cwd
+      })
+    : params.sessionIndex.listIndexedSessions({
+        cwd: params.cwd
+      });
+
+  const sessions = indexedRecords.map((rec) => indexedSessionToDesktopInfo(rec));
+  return buildGlobalSessionEntries({
+    sessions,
+    registeredProjects: params.registeredProjects,
+    sessionMeta: params.sessionMeta,
+    scratchSessionsDir: params.scratchSessionsDir,
+    sessionIndex: params.sessionIndex,
+    skipIndexSync: true,
+    query: trimmedQuery || undefined,
+    filter: params.filter,
+    limit: params.limit
   });
+}
+
+/**
+ * 异步版基于索引的跨项目会话列表与检索，并按需利用 15s TTL 单飞去重缓存补充 Git 分支名。
+ */
+export async function listGlobalSessionsFromIndex(params: {
+  registeredProjects: StoredProjectRecord[];
+  sessionMeta: Record<string, SessionMetaOverride>;
+  scratchSessionsDir: string;
+  sessionIndex: SessionIndexStore;
+  cwd?: string;
+  query?: string;
+  filter?: "all" | "unassigned" | "archived";
+  limit?: number;
+  sync?: boolean;
+  resolveBranches?: boolean;
+  sessionsRootDir?: string;
+  piAgentHomeDir?: string;
+}): Promise<GlobalSessionEntry[]> {
+  const entries = queryIndexedGlobalSessions(params);
+  if (params.resolveBranches === false || entries.length === 0) {
+    return entries;
+  }
+
+  const uniqueExistingCwds = [
+    ...new Set(entries.filter((e) => e.cwd && e.cwdExists).map((e) => e.cwd))
+  ];
+  const branchMap = new Map<string, string | undefined>();
+  await Promise.all(
+    uniqueExistingCwds.map(async (dir) => {
+      branchMap.set(normalizePathForCompare(dir), await params.sessionIndex.resolveCachedGitBranch(dir));
+    })
+  );
+
+  return entries.map((entry) => {
+    if (entry.branch || !entry.cwd || !entry.cwdExists) return entry;
+    const branch = branchMap.get(normalizePathForCompare(entry.cwd));
+    return branch ? { ...entry, branch } : entry;
+  });
+}
+
+/**
+ * 利用 SessionIndexStore 统计项目会话数并富化已注册项目列表。
+ */
+export function enrichRegisteredProjectsFromIndex(
+  records: StoredProjectRecord[],
+  sessionIndex: SessionIndexStore,
+  options?: {
+    sync?: boolean;
+    sessionsRootDir?: string;
+    piAgentHomeDir?: string;
+  }
+): RegisteredProjectItem[] {
+  if (options?.sync !== false) {
+    sessionIndex.syncAllSessions({
+      sessionsRootDir: options?.sessionsRootDir,
+      piAgentHomeDir: options?.piAgentHomeDir
+    });
+  }
+  const sessions = sessionIndex
+    .listIndexedSessions()
+    .map((rec) => indexedSessionToDesktopInfo(rec));
+  return enrichRegisteredProjects(records, sessions);
 }
