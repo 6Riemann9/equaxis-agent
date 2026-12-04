@@ -92,16 +92,20 @@ test("generate-sbom.mjs deterministically generates valid CycloneDX 1.5 npm and 
   assert.equal(npmText, fs.readFileSync(npmFileB, "utf8"));
   assert.equal(desktopText, fs.readFileSync(desktopFileB, "utf8"));
 
-  // 无宿主机绝对路径或敏感目录泄漏
-  const hostHints = [repoRoot, os.homedir(), os.tmpdir(), outDirA];
+  // 无宿主机绝对路径或敏感目录泄漏（边界精确匹配，避免 Linux os.tmpdir()="/tmp" 误匹配 pkg:npm/tmp@x.y.z）
+  const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hostHints = [repoRoot, os.homedir(), os.tmpdir(), outDirA, outDirB].filter(Boolean);
+  const containsHostPath = (text, candidatePath) => {
+    const variants = [...new Set([candidatePath, candidatePath.replaceAll("\\", "/")])];
+    return variants.some((variant) => {
+      if (!variant || variant === "/") return false;
+      const re = new RegExp(`(?:^|[\\s"'=])${escapeRegExp(variant)}(?:[/\\\\"']|$)`);
+      return re.test(text);
+    });
+  };
   for (const text of [npmText, desktopText]) {
     for (const hint of hostHints) {
-      assert.equal(text.includes(hint), false, `SBOM must not leak host path: ${hint}`);
-      assert.equal(
-        text.includes(hint.replaceAll("\\", "/")),
-        false,
-        `SBOM must not leak normalized host path: ${hint}`
-      );
+      assert.equal(containsHostPath(text, hint), false, `SBOM must not leak host path: ${hint}`);
     }
   }
 
