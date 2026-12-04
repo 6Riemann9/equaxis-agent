@@ -1,18 +1,36 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import { ChatModeView } from "./components/ChatModeView";
-import { CodeWorkspace } from "./components/CodeWorkspace";
-import { CommandPalette } from "./components/CommandPalette";
-import { CoworkModeView } from "./components/CoworkModeView";
-import { CustomizeView } from "./components/CustomizeView";
-import { ScheduledTasksView } from "./components/ScheduledTasksView";
 import { SessionSidebar } from "./components/SessionSidebar";
-import { SettingsModal } from "./components/SettingsModal";
-import { ShortcutCheatsheetModal } from "./components/ShortcutCheatsheetModal";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
 import { orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
 import { TopNavBar } from "./components/TopNavBar";
 import { useDesktopStore } from "./store/useDesktopStore";
+
+// 主视图与全局弹窗按需懒加载，避免非首屏路由与弹窗代码打入入口主包
+const CodeWorkspace = React.lazy(() =>
+  import("./components/CodeWorkspace").then((m) => ({ default: m.CodeWorkspace }))
+);
+const CoworkModeView = React.lazy(() =>
+  import("./components/CoworkModeView").then((m) => ({ default: m.CoworkModeView }))
+);
+const CustomizeView = React.lazy(() =>
+  import("./components/CustomizeView").then((m) => ({ default: m.CustomizeView }))
+);
+const ScheduledTasksView = React.lazy(() =>
+  import("./components/ScheduledTasksView").then((m) => ({ default: m.ScheduledTasksView }))
+);
+const SettingsModal = React.lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const ShortcutCheatsheetModal = React.lazy(() =>
+  import("./components/ShortcutCheatsheetModal").then((m) => ({
+    default: m.ShortcutCheatsheetModal
+  }))
+);
+const CommandPalette = React.lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
 
 const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "customize"] as const;
 type RouteKey = (typeof ROUTE_ORDER)[number];
@@ -24,6 +42,9 @@ export const App: React.FC = () => {
   const sidebarOpen = useDesktopStore((s) => s.sidebarOpen);
   const sidebarWidth = useDesktopStore((s) => s.sidebarWidth);
   const setSidebarWidth = useDesktopStore((s) => s.setSidebarWidth);
+  const settingsOpen = useDesktopStore((s) => s.settingsOpen);
+  const commandPaletteOpen = useDesktopStore((s) => s.commandPaletteOpen);
+  const shortcutCheatsheetOpen = useDesktopStore((s) => s.shortcutCheatsheetOpen);
   const cwd = useDesktopStore((s) => s.cwd);
   const serverLayoutPresets = useDesktopStore((s) => s.settings.layoutPresets);
   const syncLayoutPresetsFromSettings = useDesktopStore((s) => s.syncLayoutPresetsFromSettings);
@@ -284,7 +305,7 @@ export const App: React.FC = () => {
             style={{ "--view-enter-y": `${enterDirRef.current}px` } as React.CSSProperties}
             className="eq-view-enter flex min-h-0 flex-1 flex-col overflow-hidden"
           >
-            {renderMainRoute()}
+            <Suspense fallback={null}>{renderMainRoute()}</Suspense>
           </div>
         </main>
 
@@ -292,9 +313,11 @@ export const App: React.FC = () => {
         {draggingSidebar && <div className="fixed inset-0 z-40 cursor-col-resize" />}
       </div>
 
-      <CommandPalette />
-      <ShortcutCheatsheetModal />
-      <SettingsModal />
+      <Suspense fallback={null}>
+        {commandPaletteOpen ? <CommandPalette /> : null}
+        {shortcutCheatsheetOpen ? <ShortcutCheatsheetModal /> : null}
+        {settingsOpen ? <SettingsModal /> : null}
+      </Suspense>
     </div>
   );
 };

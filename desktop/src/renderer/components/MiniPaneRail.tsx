@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -40,8 +40,14 @@ import {
   type MiniRailState
 } from "../lib/mini-pane-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
-import { AppPreviewPane } from "./AppPreviewPane";
-import { TerminalPane } from "./TerminalPane";
+
+// 悬浮预览轨中的终端与预览面板按需加载，避免同步引入 xterm 与沙箱依赖
+const AppPreviewPane = React.lazy(() =>
+  import("./AppPreviewPane").then((m) => ({ default: m.AppPreviewPane }))
+);
+const TerminalPane = React.lazy(() =>
+  import("./TerminalPane").then((m) => ({ default: m.TerminalPane }))
+);
 
 function formatCompactCount(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
@@ -1348,16 +1354,20 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                   {!isCollapsed && (
                     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/55">
                       {miniPaneId === "terminal" && (
-                        <TerminalPane
-                          compact
-                          onRestore={() => restoreMinimizedPane("terminal")}
-                        />
+                        <Suspense fallback={null}>
+                          <TerminalPane
+                            compact
+                            onRestore={() => restoreMinimizedPane("terminal")}
+                          />
+                        </Suspense>
                       )}
                       {miniPaneId === "preview" && (
-                        <AppPreviewPane
-                          compact
-                          onRestore={() => restoreMinimizedPane("preview")}
-                        />
+                        <Suspense fallback={null}>
+                          <AppPreviewPane
+                            compact
+                            onRestore={() => restoreMinimizedPane("preview")}
+                          />
+                        </Suspense>
                       )}
                       {miniPaneId === "diff" && (
                         <ChangesMiniContent

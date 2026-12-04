@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   Bookmark,
@@ -39,14 +39,30 @@ import {
   type SplitLayoutNode
 } from "../lib/split-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
-import { AppPreviewPane } from "./AppPreviewPane";
-import { ChangesPane } from "./ChangesPane";
 import { ChatThreadPane } from "./ChatThreadPane";
-import { ContextInspectorPane } from "./ContextInspectorPane";
-import { FilesEditorPane } from "./FilesEditorPane";
-import { MiniPaneRail } from "./MiniPaneRail";
-import { SideChatPane } from "./SideChatPane";
-import { TerminalPane } from "./TerminalPane";
+
+// 重型工作区子面板按需懒加载，避免在仅开启对话主面板时提前加载终端、预览与编辑器依赖
+const AppPreviewPane = React.lazy(() =>
+  import("./AppPreviewPane").then((m) => ({ default: m.AppPreviewPane }))
+);
+const ChangesPane = React.lazy(() =>
+  import("./ChangesPane").then((m) => ({ default: m.ChangesPane }))
+);
+const ContextInspectorPane = React.lazy(() =>
+  import("./ContextInspectorPane").then((m) => ({ default: m.ContextInspectorPane }))
+);
+const FilesEditorPane = React.lazy(() =>
+  import("./FilesEditorPane").then((m) => ({ default: m.FilesEditorPane }))
+);
+const MiniPaneRail = React.lazy(() =>
+  import("./MiniPaneRail").then((m) => ({ default: m.MiniPaneRail }))
+);
+const SideChatPane = React.lazy(() =>
+  import("./SideChatPane").then((m) => ({ default: m.SideChatPane }))
+);
+const TerminalPane = React.lazy(() =>
+  import("./TerminalPane").then((m) => ({ default: m.TerminalPane }))
+);
 
 const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
   const fillProps =
@@ -985,7 +1001,7 @@ export const CodeWorkspace: React.FC = () => {
               : ""
           }`}
         >
-          {renderPaneContent(paneId)}
+          <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
         </div>
       </div>
     );
@@ -1590,7 +1606,9 @@ export const CodeWorkspace: React.FC = () => {
 
         {/* 左右双侧自动整理悬浮预览轨 */}
         {!maximizedPane && minimizedPanes.length > 0 && (
-          <MiniPaneRail latestSideHint={miniSideHint} />
+          <Suspense fallback={null}>
+            <MiniPaneRail latestSideHint={miniSideHint} />
+          </Suspense>
         )}
 
         {/* Drag-to-Dock Zone Preview Overlay */}
