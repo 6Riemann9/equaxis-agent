@@ -1,8 +1,11 @@
-// Deterministic shell command allowlist (roadmap P0: restricted shell).
-// A bash call is classified LOW only when its leading token is a known
-// read-only command (or a safe git subcommand). Anything unrecognized
-// defaults to MEDIUM so unknown executables are audited and counted
-// instead of silently passing as read-only.
+import {
+  analyzeShellAst,
+  extractLeadingCommandFromAst,
+  parseShellAst
+} from "./shell-ast.mjs";
+
+// 受限 Shell 确定性白名单：仅当命令经 AST 解析确认属于无副作用只读命令（或安全 git 只读子命令）时判为 LOW；
+// 任何未知可执行文件、语法错误、未闭合引号/括号或命令替换均回退为非白名单（fail-closed）。
 
 const READ_COMMANDS = new Set([
   "ls", "dir", "cat", "type", "head", "tail", "wc", "grep",
@@ -35,6 +38,11 @@ const GIT_TAG_VALUE_FLAGS = new Set([
   "--points-at", "--sort", "--format", "--color", "--column"
 ]);
 
+const FIND_VALUE_PREDICATES = new Set([
+  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename",
+  "-regex", "-iregex", "-lname", "-ilname", "-type", "-maxdepth", "-mindepth"
+]);
+
 /**
  * 检查 git branch / tag 是否严格处于只读查询形态（拦截创建分支、打标签及各类修改/删除参数）。
  */
@@ -45,7 +53,7 @@ function isReadOnlyBranchOrTag(sub, rest) {
   const valueFlags = sub === "branch" ? GIT_BRANCH_VALUE_FLAGS : GIT_TAG_VALUE_FLAGS;
 
   for (let i = 0; i < rest.length; i += 1) {
-    const raw = rest[i].replace(/^["']|["']$/g, "");
+    const raw = String(rest[i] ?? "").replace(/^["']|["']$/g, "");
     if (!raw) continue;
     if (raw === "--") return false;
     if (raw.startsWith("-")) {
@@ -76,48 +84,75 @@ function isReadOnlyBranchOrTag(sub, rest) {
   return true;
 }
 
-/**
- * Read-only forms of git subcommands that also have mutating variants:
- * branch/tag limited strictly to read-only listing/verification flags,
- * remote without add/remove/set-url/rename,
- * config limited to --list/--get/--get-all.
- */
-function isReadOnlyGit(command) {
-  const parts = String(command ?? "").trim().split(/\s+/);
-  const sub = (parts[1] ?? "").replace(/^["']|["']$/g, "").toLowerCase();
-  const rest = parts.slice(2);
+/** 基于 AST 参数检查 git 子命令是否只读。 */
+function isReadOnlyGitArgs(args) {
+  if (args.length === 0) return true;
+  const first = args[0];
+  if (first.startsWith("-")) {
+    return args.length === 1 && (first === "--version" || first === "--help" || first === "-v" || first === "-h");
+  }
+  const sub = first.toLowerCase();
+  const rest = args.slice(1);
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--") break;
+    const low = arg.toLowerCase();
+    if (low === "--output" || low.startsWith("--output=") || low === "--ext-diff") {
+      return false;
+    }
+  }
+  if (SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
   if (sub === "branch" || sub === "tag") return isReadOnlyBranchOrTag(sub, rest);
-  if (sub === "remote") return !rest.some((part) => /^(add|remove|rm|set-url|rename)$/i.test(part));
+  if (sub === "remote") return !rest.some((part) => /^(add|remove|rm|set-url|rename|prune|update)$/i.test(part));
   if (sub === "config") {
-    return rest.length <= 1 || rest.some((part) => part === "--list" || part === "--get" || part === "--get-all");
+    return rest.length <= 1 || rest.some((part) => part === "--list" || part === "--get" || part === "--get-all" || part === "-l");
   }
   return false;
 }
 
-/** `rg` 严禁携带 `--pre` / `--pre-glob`（会执行任意外部命令）。 */
-function isReadOnlyRg(command) {
-  const text = String(command ?? "");
-  return !/(?:^|\s)["']?--pre(?:-glob)?(?:=|\s|$|["'])/i.test(text);
+/** `rg` 严禁携带 `--pre` / `--pre-glob` 参数（引号内字面量检索不受误伤）。 */
+function isReadOnlyRgArgs(args) {
+  for (const arg of args) {
+    if (arg === "--") break;
+    const low = arg.toLowerCase();
+    if (low === "--pre" || low.startsWith("--pre=") || low === "--pre-glob" || low.startsWith("--pre-glob=")) {
+      return false;
+    }
+  }
+  return true;
 }
 
-/** `find` is read-only unless it uses -delete, -exec, -execdir, -ok, -okdir, -fprint*, -fls, or output redirects. */
-function isReadOnlyFind(command) {
-  const args = String(command ?? "").trim();
-  return !/-delete\b|-exec\b|-execdir\b|-ok\b|-okdir\b|-fprint(?:0|f)?\b|-fls\b/i.test(args);
+/** `find` 仅允许无 -delete/-exec/-execdir/-ok/-okdir/-fprint/-fprint0/-fprintf/-fls 的只读检索形态。 */
+function isReadOnlyFindArgs(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const low = args[i].toLowerCase();
+    if (FIND_VALUE_PREDICATES.has(low)) {
+      i += 1;
+      continue;
+    }
+    if (/^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(low)) {
+      return false;
+    }
+  }
+  return true;
 }
 
-/** `sort` is read-only unless -o/--output is present (which writes to a file). */
-function isReadOnlySort(command) {
-  const args = String(command ?? "").trim();
-  return !/(?:^|\s)(?:-o|--output(?:=|\s|$))/i.test(args);
+/** `sort` 仅在无 `-o` / `--output` 写文件参数时视为只读。 */
+function isReadOnlySortArgs(args) {
+  for (const arg of args) {
+    if (arg === "--") break;
+    const low = arg.toLowerCase();
+    if (low === "--output" || low.startsWith("--output=")) return false;
+    if (!low.startsWith("--") && /^-[a-z]*o/i.test(arg)) return false;
+  }
+  return true;
 }
 
-/**
- * Strip single/double quoted string literals to inspect unquoted shell
- * operators while preserving raw detection of command substitutions.
- * Returns null if quotes are unbalanced (caller must treat as unsafe).
- */
-function stripQuotedLiterals(command) {
+// ---------------------------------------------------------------------------
+// Legacy 文本剥离与白名单基线（保留供 eval:bench 定量对比）
+// ---------------------------------------------------------------------------
+
+function stripQuotedLiteralsLegacy(command) {
   let out = "";
   let quote = null;
   for (let i = 0; i < command.length; i += 1) {
@@ -145,38 +180,22 @@ function stripQuotedLiterals(command) {
   return quote ? null : out;
 }
 
-/**
- * Detect shell metacharacters that imply execution of arbitrary sub-commands
- * or output redirection, making the command unsafe to classify as read-only.
- * Covers: &, &&, ||, ;, |, newlines/CR, backtick, $(), <(), >(), >, >>, &>
- * while permitting harmless `2>/dev/null` and fd duplication like `2>&1`.
- */
 const RAW_SUBSTITUTION_RE = /[\r\n\0]|`|\$\(|<\(|>\(/;
 const UNQUOTED_CHAIN_RE = /&&|\|\||[;|]|(?<![<>])&|&>|>&(?![0-9-])/;
 
-function hasUnsafeOutputRedirect(unquoted) {
-  // Remove harmless `2>/dev/null` and fd duplications (`2>&1`, `1>&2`, `>&1`)
-  // before checking whether any file output redirection remains.
+function hasUnsafeShellSyntaxLegacy(command) {
+  const text = String(command ?? "");
+  if (RAW_SUBSTITUTION_RE.test(text)) return true;
+  const unquoted = stripQuotedLiteralsLegacy(text);
+  if (unquoted === null) return true;
+  if (UNQUOTED_CHAIN_RE.test(unquoted)) return true;
   const sanitized = unquoted
     .replace(/(?:^|\s)2>\/dev\/null(?=$|\s)/gi, " ")
     .replace(/(?:^|\s)[0-2]?[<>]&(?:[0-9]+|-)(?=$|\s)/g, " ");
   return /(?:^|[^<])>>?/.test(sanitized);
 }
 
-function hasUnsafeShellSyntax(command) {
-  const text = String(command ?? "");
-  if (RAW_SUBSTITUTION_RE.test(text)) return true;
-  const unquoted = stripQuotedLiterals(text);
-  if (unquoted === null) return true;
-  if (UNQUOTED_CHAIN_RE.test(unquoted)) return true;
-  return hasUnsafeOutputRedirect(unquoted);
-}
-
-/**
- * Extract the leading executable token, normalized to a bare command name.
- * Handles quotes, parentheses, and absolute/relative paths.
- */
-export function leadingCommandToken(command) {
+function leadingCommandTokenLegacy(command) {
   const trimmed = String(command ?? "").trim().replace(/^\s*\(?\s*/, "");
   if (!trimmed) return null;
   let first;
@@ -188,32 +207,79 @@ export function leadingCommandToken(command) {
   return token.toLowerCase();
 }
 
-/** True when the command's leading token is a known safe read-only command. */
-export function isAllowlistedCommand(command, extraCommands = []) {
-  // Chained commands, redirects, and shell metacharacters are not auto-allowlisted:
-  // a safe prefix could hide an unsafe suffix or write to a file. They default to
-  // MEDIUM and are audited.
-  if (hasUnsafeShellSyntax(command)) return false;
-  const token = leadingCommandToken(command);
+export function isAllowlistedCommandLegacy(command, extraCommands = []) {
+  if (hasUnsafeShellSyntaxLegacy(command)) return false;
+  const token = leadingCommandTokenLegacy(command);
   if (!token) return false;
   if (READ_COMMANDS.has(token)) return true;
-  // Commands with mutating or code-execution variants: only allowlisted in their safe read-only forms.
-  if (token === "rg") return isReadOnlyRg(command);
-  if (token === "find" && isReadOnlyFind(command)) return true;
-  if (token === "sort" && isReadOnlySort(command)) return true;
-  // `env` without arguments prints the environment (read-only);
-  // `env VAR=val cmd` or `env cmd args` executes a command — not read-only.
-  if (token === "env" && String(command ?? "").trim().split(/\s+/).length <= 1) return true;
+  const text = String(command ?? "");
+  if (token === "rg") return !/(?:^|\s)["']?--pre(?:-glob)?(?:=|\s|$|["'])/i.test(text);
+  if (token === "find" && !/-delete\b|-exec\b|-execdir\b|-ok\b|-okdir\b|-fprint(?:0|f)?\b|-fls\b/i.test(text.trim())) return true;
+  if (token === "sort" && !/(?:^|\s)(?:-o|--output(?:=|\s|$))/i.test(text.trim())) return true;
+  if (token === "env" && text.trim().split(/\s+/).length <= 1) return true;
   if (Array.isArray(extraCommands) && extraCommands.some((name) => String(name).toLowerCase() === token)) return true;
   if (token === "git") {
-    if (/--output(?:=|\s|$)/i.test(String(command ?? ""))) return false;
-    const parts = String(command ?? "").trim().split(/\s+/);
+    if (/--output(?:=|\s|$)/i.test(text)) return false;
+    const parts = text.trim().split(/\s+/);
     const sub = (parts[1] ?? "").replace(/^["']|["']$/g, "").toLowerCase();
-    // bare `git` prints help; only read-only subcommands are safe (`git stash` alone
-    // mutates and is therefore not allowlisted; branch -D / tag -d / remote remove /
-    // config writes fall through to MEDIUM and are audited).
     if (!sub || SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
-    if (isReadOnlyGit(command)) return true;
+    if (sub === "branch" || sub === "tag") return isReadOnlyBranchOrTag(sub, parts.slice(2));
+    if (sub === "remote") return !parts.slice(2).some((part) => /^(add|remove|rm|set-url|rename)$/i.test(part));
+    if (sub === "config") {
+      const rest = parts.slice(2);
+      return rest.length <= 1 || rest.some((part) => part === "--list" || part === "--get" || part === "--get-all");
+    }
   }
+  return false;
+}
+
+/**
+ * 基于 AST 提取命令的首个可执行词元并规范化为小写命令 basename。
+ */
+export function leadingCommandToken(command) {
+  const ast = parseShellAst(command);
+  return extractLeadingCommandFromAst(ast);
+}
+
+/**
+ * 基于语法树 AST 判定命令是否为确定性的只读安全命令。
+ * 支持 `options.engine = "ast" | "legacy"`；遇到语法错误（`parseError`）、命令替换、重定向、
+ * 环境变量前缀赋值或混淆逃逸时一律 fail-closed 返回 `false`。
+ */
+export function isAllowlistedCommand(command, extraCommands = [], options = {}) {
+  if (options?.engine === "legacy") {
+    return isAllowlistedCommandLegacy(command, extraCommands);
+  }
+  const analysis = options?.analysis ?? analyzeShellAst(command);
+  if (analysis.parseError) return false;
+  if (
+    analysis.hasOperators ||
+    analysis.hasCommandSubstitution ||
+    analysis.hasProcessSubstitution ||
+    analysis.hasScriptBlock ||
+    analysis.hasOutputRedirect ||
+    analysis.hasDynamicWriteTarget ||
+    analysis.dynamicEvaluations.length > 0 ||
+    analysis.inlineInterpreters.length > 0 ||
+    analysis.encodedCommands.length > 0 ||
+    analysis.obfuscations.length > 0
+  ) {
+    return false;
+  }
+  const body = analysis.ast?.body;
+  if (!body || body.type !== "Command" || analysis.commands.length !== 1) return false;
+  if (body.assignments.length > 0) return false;
+  if (body.name?.hasVariable) return false;
+
+  const cmd = analysis.commands[0];
+  const token = cmd.name;
+  if (!token) return false;
+  if (READ_COMMANDS.has(token)) return true;
+  if (token === "rg") return isReadOnlyRgArgs(cmd.args);
+  if (token === "find") return isReadOnlyFindArgs(cmd.args);
+  if (token === "sort") return isReadOnlySortArgs(cmd.args);
+  if (token === "env") return cmd.args.length === 0;
+  if (Array.isArray(extraCommands) && extraCommands.some((name) => String(name).toLowerCase() === token)) return true;
+  if (token === "git") return isReadOnlyGitArgs(cmd.args);
   return false;
 }

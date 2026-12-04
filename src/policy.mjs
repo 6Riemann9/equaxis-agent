@@ -4,7 +4,8 @@ import { validateMemoryCommandInput } from "#protocol/memory-port";
 import { resolveSafeRealPath } from "#protocol/path-safety";
 import { RISK } from "#protocol/permission";
 import { containsSecretInValue } from "#protocol/secrets";
-import { isAllowlistedCommand } from "./shell-allowlist.mjs";
+import { analyzeShellAst, normalizeCommandBasename } from "./shell-ast.mjs";
+import { isAllowlistedCommand, isAllowlistedCommandLegacy } from "./shell-allowlist.mjs";
 
 export { RISK };
 
@@ -458,14 +459,248 @@ const MEDIUM_RISK_BASH = [
   { pattern: /\b(docker|kubectl|terraform)\b/i, reason: "infrastructure command" }
 ];
 
-export function classifyBash(command, options = {}) {
+export function classifyBashLegacy(command, options = {}) {
   const high = HIGH_RISK_BASH.find(({ pattern }) => pattern.test(command));
   if (high) return { risk: RISK.HIGH, reason: high.reason };
   const medium = MEDIUM_RISK_BASH.find(({ pattern }) => pattern.test(command));
   if (medium) return { risk: RISK.MEDIUM, reason: medium.reason };
   // Restricted-shell rule: LOW only for known read-only commands;
   // unrecognized executables default to MEDIUM so they are audited.
-  if (options.allowlist !== false && isAllowlistedCommand(command, options.extraCommands)) {
+  if (options.allowlist !== false && isAllowlistedCommandLegacy(command, options.extraCommands)) {
+    return { risk: RISK.LOW, reason: "read-only or low-risk command" };
+  }
+  return { risk: RISK.MEDIUM, reason: "command not in the safe allowlist" };
+}
+
+const NETWORK_FETCH_COMMANDS = new Set([
+  "curl", "wget", "invoke-webrequest", "iwr", "invoke-restmethod", "irm"
+]);
+const REMOTE_EXEC_SHELLS = new Set([
+  "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh",
+  "pwsh", "pwsh.exe", "powershell", "powershell.exe",
+  "iex", "invoke-expression", "python", "python3", "node", "ruby", "perl"
+]);
+const SHELL_INTERPRETER_NAMES = new Set([
+  "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh",
+  "pwsh", "pwsh.exe", "powershell", "powershell.exe"
+]);
+const SHELL_WRAPPER_NAMES = new Set(["sudo", "doas", "pkexec", "nohup", "time", "nice", "env", "command", "exec"]);
+
+/** 从 git 命令参数中跳过全局选项（如 `-C dir`、`-c k=v`），提取真实子命令及其后参数。 */
+function extractGitSubcommand(args) {
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i];
+    if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree" || arg === "--namespace") {
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    return { sub: arg.toLowerCase(), rest: args.slice(i + 1) };
+  }
+  return { sub: "", rest: [] };
+}
+
+function pipelineStageMatches(stage, targetSet) {
+  if (targetSet.has(stage.name)) return true;
+  if (SHELL_WRAPPER_NAMES.has(stage.name)) {
+    for (const arg of stage.args) {
+      if (arg.startsWith("-") || arg.includes("=")) continue;
+      if (targetSet.has(normalizeCommandBasename(arg))) return true;
+      break;
+    }
+  }
+  return false;
+}
+
+function hasRemoteScriptExecutionAst(analysis) {
+  for (const pipe of analysis.pipelines) {
+    let seenFetcher = false;
+    for (const stage of pipe.commands) {
+      if (seenFetcher && pipelineStageMatches(stage, REMOTE_EXEC_SHELLS)) {
+        return true;
+      }
+      if (pipelineStageMatches(stage, NETWORK_FETCH_COMMANDS)) {
+        seenFetcher = true;
+      }
+    }
+  }
+  // 检查 `bash <(curl ...)`、`sh -c "$(curl ...)"` 等把网络下载嵌入解释器参数的远程执行形态
+  for (const cmd of analysis.commands) {
+    if (!SHELL_INTERPRETER_NAMES.has(cmd.name)) continue;
+    for (const word of cmd.rawArgs ?? []) {
+      if (word?.hasProcessSubstitution || word?.hasCommandSubstitution || word?.hasSubExpr) {
+        const subAnalysis = analyzeShellAst(word.raw, { dialect: analysis.dialect });
+        if (subAnalysis.commands.some((subCmd) => NETWORK_FETCH_COMMANDS.has(subCmd.name))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isHighRiskCommandAst(cmd) {
+  const name = cmd.name;
+  const args = cmd.args;
+
+  if (name === "rm") {
+    let hasRec = false;
+    let hasForce = false;
+    let hasLongRecOrForce = false;
+    for (const arg of args) {
+      if (arg === "--") break;
+      const low = arg.toLowerCase();
+      if (low === "--recursive" || low === "--force") hasLongRecOrForce = true;
+      if (low === "-r" || low === "--recursive") hasRec = true;
+      if (low === "-f" || low === "--force") hasForce = true;
+      if (!low.startsWith("--") && /^-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*$/i.test(arg)) {
+        return { risk: RISK.HIGH, reason: "recursive deletion" };
+      }
+      if (!low.startsWith("--") && /^-[a-z]*r[a-z]*$/i.test(arg)) hasRec = true;
+      if (!low.startsWith("--") && /^-[a-z]*f[a-z]*$/i.test(arg)) hasForce = true;
+    }
+    if (hasLongRecOrForce || (hasRec && hasForce)) {
+      return { risk: RISK.HIGH, reason: "recursive deletion" };
+    }
+  }
+
+  if (name === "del" || name === "erase" || name === "rd" || name === "rmdir") {
+    if (args.some((arg) => /^\/(?:s|q)$/i.test(arg) || /^-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r|-recursive|-force)$/i.test(arg))) {
+      return { risk: RISK.HIGH, reason: "recursive deletion" };
+    }
+  }
+
+  if (name === "remove-item") {
+    if (args.some((arg) => /^[-/](?:r|re|rec|recu|recur|recurs|recurse)$/i.test(arg))) {
+      return { risk: RISK.HIGH, reason: "recursive deletion" };
+    }
+  }
+
+  if (name === "git") {
+    const { sub, rest } = extractGitSubcommand(args);
+    if (sub === "reset" && rest.some((arg) => arg === "--hard")) {
+      return { risk: RISK.HIGH, reason: "destructive git operation" };
+    }
+    if (sub === "clean" && rest.some((arg) => arg === "--force" || (!arg.startsWith("--") && /^-[a-z]*f/i.test(arg)))) {
+      return { risk: RISK.HIGH, reason: "destructive git operation" };
+    }
+    if (sub === "checkout") {
+      const sepIdx = rest.indexOf("--");
+      if (sepIdx !== -1 && sepIdx + 1 < rest.length) {
+        return { risk: RISK.HIGH, reason: "destructive git operation" };
+      }
+    }
+    if (sub === "restore" && rest.some((arg) => arg && arg !== "--")) {
+      return { risk: RISK.HIGH, reason: "destructive git operation" };
+    }
+  }
+
+  if (name === "format" || name === "mkfs" || name.startsWith("mkfs.") || name === "diskpart" || name === "fdisk") {
+    return { risk: RISK.HIGH, reason: "disk modification" };
+  }
+
+  if (name === "shutdown" || name === "reboot" || name === "halt" || name === "poweroff" || name === "stop-computer" || name === "restart-computer") {
+    return { risk: RISK.HIGH, reason: "system shutdown" };
+  }
+
+  if (name === "sudo" || name === "runas" || name === "doas" || name === "pkexec") {
+    return { risk: RISK.HIGH, reason: "privilege escalation" };
+  }
+
+  if (name === "start-process" || name === "saps") {
+    for (let i = 0; i < args.length; i += 1) {
+      const low = args[i].toLowerCase();
+      if (/^[-/](?:v|ve|ver|verb)$/.test(low) && String(args[i + 1] ?? "").toLowerCase() === "runas") {
+        return { risk: RISK.HIGH, reason: "privilege escalation" };
+      }
+      if (/^[-/](?:v|ve|ver|verb)[:=]runas$/i.test(low)) {
+        return { risk: RISK.HIGH, reason: "privilege escalation" };
+      }
+    }
+  }
+
+  if ((name === "chmod" || name === "chown") && args.some((arg) => /(?:^|[^0-9])0?777(?=$|[^0-9])/.test(arg))) {
+    return { risk: RISK.HIGH, reason: "unsafe permissions" };
+  }
+
+  return null;
+}
+
+function isMediumRiskCommandAst(cmd) {
+  const name = cmd.name;
+  const args = cmd.args;
+  if (name === "npm" || name === "pnpm" || name === "yarn" || name === "pip" || name === "pip3" || name === "cargo") {
+    const sub = String(args[0] ?? "").toLowerCase();
+    if (sub === "install" || sub === "add") {
+      return { risk: RISK.MEDIUM, reason: "dependency mutation" };
+    }
+  }
+  if (name === "git") {
+    const { sub } = extractGitSubcommand(args);
+    if (sub === "commit" || sub === "push" || sub === "merge" || sub === "rebase") {
+      return { risk: RISK.MEDIUM, reason: "repository mutation" };
+    }
+  }
+  if (name === "gh" && String(args[0] ?? "").toLowerCase() === "pr") {
+    return { risk: RISK.MEDIUM, reason: "repository mutation" };
+  }
+  if (name === "docker" || name === "kubectl" || name === "terraform") {
+    return { risk: RISK.MEDIUM, reason: "infrastructure command" };
+  }
+  return null;
+}
+
+/**
+ * 基于 Bash/PowerShell 语法树 AST 对命令进行风险分类。
+ * 支持 `options.engine = "ast" | "legacy"`（默认 `"ast"`）。
+ */
+export function classifyBash(command, options = {}) {
+  if (options?.engine === "legacy") {
+    return classifyBashLegacy(command, options);
+  }
+  const analysis = options?.analysis ?? analyzeShellAst(command);
+
+  if (analysis.encodedCommands.length > 0) {
+    return { risk: RISK.HIGH, reason: "encoded shell command" };
+  }
+  if (hasRemoteScriptExecutionAst(analysis)) {
+    return { risk: RISK.HIGH, reason: "remote script execution" };
+  }
+  if (
+    analysis.dynamicEvaluations.some(
+      (item) =>
+        item.kind === "iex" ||
+        item.kind === "invoke-expression" ||
+        item.kind === "eval" ||
+        (item.kind === "powershell-call" && item.isDynamicTarget)
+    )
+  ) {
+    return { risk: RISK.HIGH, reason: "dynamic shell evaluation" };
+  }
+  for (const cmd of analysis.commands) {
+    const hit = isHighRiskCommandAst(cmd);
+    if (hit) return hit;
+  }
+
+  // 畸形语法（未闭合引号、括号、命令替换或空字节）按 fail-closed 升级拦截
+  if (analysis.parseError) {
+    return {
+      risk: RISK.HIGH,
+      reason: `malformed shell syntax (${analysis.parseError.code}): ${analysis.parseError.message}`,
+      parseError: analysis.parseError
+    };
+  }
+
+  for (const cmd of analysis.commands) {
+    const hit = isMediumRiskCommandAst(cmd);
+    if (hit) return hit;
+  }
+
+  if (options.allowlist !== false && isAllowlistedCommand(command, options.extraCommands, { analysis })) {
     return { risk: RISK.LOW, reason: "read-only or low-risk command" };
   }
   return { risk: RISK.MEDIUM, reason: "command not in the safe allowlist" };
@@ -638,11 +873,25 @@ const COMMAND_SUBSTITUTION_RE = /\$\(|`/;
 const VAR_INDIRECTION_RE = /(?:^|[;&|\r\n]\s*)(?:set\s+(?:\/[ap]\s+)?["']?[A-Za-z_][A-Za-z0-9_]*=|(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=|\$[A-Za-z_][A-Za-z0-9_]*\s*=)/i;
 const CHAIN_OR_WRITE_OP_RE = /[&|;\r\n]|>/;
 
-/** Return the protected pattern a shell command would WRITE to, or null.
- * Redirection targets are checked precisely (read sources mentioning a
- * protected path no longer trigger a block); mutating commands without
- * explicit targets keep the conservative whole-command scan. */
-export function protectedShellWriteTarget(command, patterns) {
+/**
+ * 对非结构化脚本代码段（如 node -e / 动态 eval / 语法报错命令）做保守路径扫描，防止绕过受保护路径检查。
+ */
+function scanConservativePathTokens(rawText, patterns) {
+  const text = String(rawText ?? "");
+  if (!text) return null;
+  const normalizedOpts = text.replace(/(?:^|\s)-[oOfO](?=\S)/g, "/");
+  const pathLike = normalizedOpts.replace(/[\s"'`=<>|;&(),{}]+/g, "/");
+  const hit = matchesProtectedPath(pathLike, patterns);
+  if (hit) return hit;
+  if (text.includes("\\")) {
+    const unescapedPathLike = normalizedOpts.replace(/\\([^\\])/g, "$1").replace(/[\s"'`=<>|;&(),{}]+/g, "/");
+    return matchesProtectedPath(unescapedPathLike, patterns);
+  }
+  return null;
+}
+
+/** Legacy 正则版受保护路径写检查（保留供 eval:bench 对比基准）。 */
+export function protectedShellWriteTargetLegacy(command, patterns) {
   const text = String(command ?? "");
   for (const target of redirectFileTargets(text)) {
     const hit = matchesProtectedPath(target, patterns);
@@ -654,14 +903,34 @@ export function protectedShellWriteTarget(command, patterns) {
     COMMAND_SUBSTITUTION_RE.test(text) ||
     (VAR_INDIRECTION_RE.test(text) && CHAIN_OR_WRITE_OP_RE.test(text))
   ) {
-    const normalizedOpts = text.replace(/(?:^|\s)-[oOfO](?=\S)/g, "/");
-    const pathLike = normalizedOpts.replace(/[\s"'`=<>|;&(),{}]+/g, "/");
-    const hit = matchesProtectedPath(pathLike, patterns);
+    return scanConservativePathTokens(text, patterns);
+  }
+  return null;
+}
+
+/**
+ * 基于 AST 提取命令中的精确写目标路径并校验是否触及受保护路径。
+ * 精准豁免仅出现在 `echo`/`rg`/`git commit -m` 等引号字面量中的受保护路径文本；
+ * 支持 `options.engine = "ast" | "legacy"`（默认 `"ast"`）。
+ */
+export function protectedShellWriteTarget(command, patterns, options = {}) {
+  if (options?.engine === "legacy") {
+    return protectedShellWriteTargetLegacy(command, patterns);
+  }
+  const analysis = options?.analysis ?? analyzeShellAst(command);
+  for (const target of analysis.writeTargetPaths) {
+    const hit = matchesProtectedPath(target, patterns);
     if (hit) return hit;
-    if (text.includes("\\")) {
-      const unescapedPathLike = normalizedOpts.replace(/\\([^\\])/g, "$1").replace(/[\s"'`=<>|;&(),{}]+/g, "/");
-      return matchesProtectedPath(unescapedPathLike, patterns);
+  }
+  for (const interp of analysis.inlineInterpreters) {
+    if (interp.kind === "script" && interp.code) {
+      const hit = scanConservativePathTokens(interp.code, patterns);
+      if (hit) return hit;
     }
+  }
+  if (analysis.hasDynamicWriteTarget || analysis.dynamicEvaluations.length > 0 || analysis.parseError) {
+    const hit = scanConservativePathTokens(command, patterns);
+    if (hit) return hit;
   }
   return null;
 }
@@ -832,13 +1101,15 @@ function classifyBaseToolCall(toolName, input, config, cwd) {
 
   if (toolName === "bash") {
     const command = String(input?.command ?? "");
-    const protectedPattern = protectedShellWriteTarget(command, config.protectPaths);
+    const analysis = analyzeShellAst(command);
+    const protectedPattern = protectedShellWriteTarget(command, config.protectPaths, { analysis });
     if (protectedPattern) {
       return { risk: RISK.BLOCKED, reason: `shell write targets protected path: ${protectedPattern}`, approval: false };
     }
     const result = classifyBash(command, {
       allowlist: config.commandAllowlist?.enabled !== false,
-      extraCommands: config.commandAllowlist?.extraCommands ?? []
+      extraCommands: config.commandAllowlist?.extraCommands ?? [],
+      analysis
     });
     return { ...result, approval: result.risk === RISK.HIGH && config.approval.highRiskBash };
   }
