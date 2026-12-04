@@ -788,6 +788,7 @@ export function verifyReleaseArtifactsDirectory({
   version,
   requireSigned = false,
   requireSbom = false,
+  skipMacos = false,
   repoRoot = null,
   tag = null,
   platform = process.platform,
@@ -799,11 +800,27 @@ export function verifyReleaseArtifactsDirectory({
   if (!version) {
     throw new Error("发布态校验必须指定 version");
   }
+  if (skipMacos && tag && isStableReleaseTag(tag)) {
+    throw new Error(`正式稳定发布 Tag (${tag}) 严禁启用 --skip-macos`);
+  }
+  if (skipMacos && requireSigned) {
+    throw new Error("--require-signed 发布门禁严禁同时启用 --skip-macos");
+  }
 
   const expectedSbomFiles = [
     `equaxis-agent-${version}.cdx.json`,
     `equaxis-desktop-${version}.cdx.json`
   ];
+
+  const macosRequiredFiles = skipMacos
+    ? []
+    : [
+        `Equaxis-Desktop-${version}-mac-universal.dmg`,
+        `Equaxis-Desktop-${version}-mac-universal.zip`,
+        `Equaxis-Desktop-${version}-mac-universal.zip.blockmap`,
+        "equaxis-native-macos-universal",
+        "latest-mac.yml"
+      ];
 
   const requiredFiles = [
     `Equaxis-Desktop-${version}-win-x64-setup.exe`,
@@ -812,18 +829,16 @@ export function verifyReleaseArtifactsDirectory({
     `Equaxis-Desktop-${version}-win-arm64-setup.exe`,
     `Equaxis-Desktop-${version}-win-arm64-setup.exe.blockmap`,
     `Equaxis-Desktop-${version}-win-arm64.zip`,
-    `Equaxis-Desktop-${version}-mac-universal.dmg`,
-    `Equaxis-Desktop-${version}-mac-universal.zip`,
-    `Equaxis-Desktop-${version}-mac-universal.zip.blockmap`,
+    ...macosRequiredFiles.slice(0, 3),
     `Equaxis-Desktop-${version}-linux-x64.AppImage`,
     "equaxis-native-linux-x64",
     "equaxis-native-windows-x64.exe",
     "equaxis-native-windows-arm64.exe",
-    "equaxis-native-macos-universal",
+    ...(skipMacos ? [] : ["equaxis-native-macos-universal"]),
     `equaxis-agent-${version}.tgz`,
     ...(requireSbom ? expectedSbomFiles : []),
     "latest.yml",
-    "latest-mac.yml",
+    ...(skipMacos ? [] : ["latest-mac.yml"]),
     "latest-linux.yml",
     "SHA256SUMS.txt"
   ];
@@ -854,7 +869,7 @@ export function verifyReleaseArtifactsDirectory({
   }
 
   const winMeta = verifyLatestMetadataMatchesFiles(dir, "latest.yml", version);
-  const macMeta = verifyLatestMetadataMatchesFiles(dir, "latest-mac.yml", version);
+  const macMeta = skipMacos ? null : verifyLatestMetadataMatchesFiles(dir, "latest-mac.yml", version);
   const linuxMeta = verifyLatestMetadataMatchesFiles(dir, "latest-linux.yml", version);
 
   const winUrls = new Set(winMeta.files.map((f) => f.url));
@@ -867,8 +882,8 @@ export function verifyReleaseArtifactsDirectory({
     }
   }
 
-  const macUrls = new Set(macMeta.files.map((f) => f.url));
-  if (!macUrls.has(`Equaxis-Desktop-${version}-mac-universal.zip`)) {
+  const macUrls = macMeta ? new Set(macMeta.files.map((f) => f.url)) : new Set();
+  if (!skipMacos && !macUrls.has(`Equaxis-Desktop-${version}-mac-universal.zip`)) {
     throw new Error(`latest-mac.yml 必须包含 Equaxis-Desktop-${version}-mac-universal.zip`);
   }
 
@@ -887,6 +902,7 @@ export function verifyReleaseArtifactsDirectory({
 
   return {
     version,
+    skipMacos,
     sha256VerifiedCount: sha256Report.verifiedCount,
     sbomFiles: presentSbomFiles,
     winFiles: [...winUrls],
@@ -921,7 +937,8 @@ export function runReleaseSigningVerification({
   tag = null,
   platform = process.platform,
   env = process.env,
-  requireSigned = false
+  requireSigned = false,
+  skipMacos = false
 } = {}) {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
@@ -936,6 +953,9 @@ export function runReleaseSigningVerification({
   }
 
   const normalizedTag = typeof tag === "string" ? tag.trim() : "";
+  if (skipMacos && normalizedTag && isStableReleaseTag(normalizedTag)) {
+    throw new Error(`正式稳定发布 Tag (${normalizedTag}) 严禁启用 --skip-macos`);
+  }
 
   if (mode === "signing-gate") {
     if (normalizedTag) {
@@ -979,6 +999,7 @@ export function runReleaseSigningVerification({
       version: resolvedVersion,
       requireSigned,
       requireSbom: true,
+      skipMacos,
       repoRoot: resolvedVersion === desktopVersion ? repoRoot : null,
       tag: normalizedTag || null,
       platform,
@@ -1007,6 +1028,7 @@ export function parseCliArgs(argv = []) {
   let platform = process.platform;
   let json = false;
   let requireSigned = false;
+  let skipMacos = false;
 
   const readArgValue = (index, flagName) => {
     if (index + 1 >= argv.length) {
@@ -1046,12 +1068,14 @@ export function parseCliArgs(argv = []) {
       json = true;
     } else if (arg === "--require-signed") {
       requireSigned = true;
+    } else if (arg === "--skip-macos") {
+      skipMacos = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
 
-  return { mode, dir, version, tag, platform, json, requireSigned };
+  return { mode, dir, version, tag, platform, json, requireSigned, skipMacos };
 }
 
 const isEntrypoint =

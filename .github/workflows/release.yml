@@ -10,6 +10,11 @@ on:
         description: "Optional release tag to verify and attach assets to (e.g. v1.0.0 or v1.0.0-rc.1)"
         required: false
         type: string
+      skip_macos:
+        description: "Skip macOS native & desktop builds (prerelease / rehearsal only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -57,6 +62,7 @@ jobs:
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          SKIP_MACOS: ${{ inputs.skip_macos }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
@@ -77,6 +83,7 @@ jobs:
             (String(process.env.GITHUB_REF || "").startsWith("refs/tags/") ? process.env.GITHUB_REF_NAME : "") ||
             ""
           ).trim();
+          const skipMacos = process.env.SKIP_MACOS === "true";
           if (rawTag) {
             const tagMatch = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(rawTag);
             if (!tagMatch) {
@@ -85,6 +92,9 @@ jobs:
             const coreVersion = `${tagMatch[1]}.${tagMatch[2]}.${tagMatch[3]}`;
             const fullVersion = tagMatch[4] ? `${coreVersion}-${tagMatch[4]}` : coreVersion;
             const isPrerelease = Boolean(tagMatch[4]);
+            if (skipMacos && !isPrerelease) {
+              throw new Error(`skip_macos is only allowed for prerelease tags or tagless rehearsals (got stable tag: ${rawTag})`);
+            }
             const matchesManifest =
               fullVersion === rootPkg.version || (isPrerelease && coreVersion === rootPkg.version);
             if (!matchesManifest) {
@@ -93,7 +103,7 @@ jobs:
               );
             }
           }
-          console.log(`Version alignment OK: ${rootPkg.version} (tag=${rawTag || "<none>"})`);
+          console.log(`Version alignment OK: ${rootPkg.version} (tag=${rawTag || "<none>"}, skipMacos=${skipMacos})`);
           EOF
 
       - name: Run release verification gates
@@ -139,7 +149,7 @@ jobs:
 
   build-native:
     name: Build equaxis-native (${{ matrix.asset }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (inputs.skip_macos && matrix.os == 'macos-latest') && 'ubuntu-latest' || matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -167,16 +177,18 @@ jobs:
             crossCompile: "true"
     steps:
       - uses: actions/checkout@v5
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           ref: ${{ inputs.tag || github.ref }}
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           workspaces: crates/equaxis-native -> target
           key: ${{ matrix.asset }}
 
       - name: Install Rust cross-compile targets
-        if: matrix.crossCompile == 'true'
+        if: ${{ matrix.crossCompile == 'true' && !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         shell: bash
         run: |
           if [ "${{ matrix.rustTarget }}" = "universal" ]; then
@@ -186,7 +198,7 @@ jobs:
           fi
 
       - name: Test & build native universal binary (macOS)
-        if: matrix.rustTarget == 'universal'
+        if: ${{ matrix.rustTarget == 'universal' && !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         shell: bash
         run: |
           cargo test --manifest-path crates/equaxis-native/Cargo.toml
@@ -200,18 +212,19 @@ jobs:
           lipo -info crates/equaxis-native/target/release/equaxis-native
 
       - name: Test & build native release binary
-        if: matrix.rustTarget != 'universal' && matrix.crossCompile != 'true'
+        if: ${{ matrix.rustTarget != 'universal' && matrix.crossCompile != 'true' && !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         run: |
           cargo test --manifest-path crates/equaxis-native/Cargo.toml
           cargo build --release --target ${{ matrix.rustTarget }} --manifest-path crates/equaxis-native/Cargo.toml
 
       - name: Cross-compile native release binary
-        if: matrix.rustTarget != 'universal' && matrix.crossCompile == 'true'
+        if: ${{ matrix.rustTarget != 'universal' && matrix.crossCompile == 'true' && !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         run: |
           cargo check --tests --target ${{ matrix.rustTarget }} --manifest-path crates/equaxis-native/Cargo.toml
           cargo build --release --target ${{ matrix.rustTarget }} --manifest-path crates/equaxis-native/Cargo.toml
 
       - name: Stage native binary artifact
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         shell: bash
         env:
           BIN_NAME: ${{ matrix.bin }}
@@ -240,6 +253,7 @@ jobs:
           EOF
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.asset }}
           path: release-assets/${{ matrix.asset }}
@@ -249,7 +263,7 @@ jobs:
   build-desktop:
     name: Build Equaxis Desktop (${{ matrix.os }} / ${{ matrix.targetArch }})
     needs: [verify-and-pack, build-native]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (inputs.skip_macos && matrix.os == 'macos-latest') && 'ubuntu-latest' || matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -311,10 +325,12 @@ jobs:
             artifactName: release-desktop-linux
     steps:
       - uses: actions/checkout@v5
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           ref: ${{ inputs.tag || github.ref }}
 
       - uses: actions/setup-node@v5
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           node-version: 24
           cache: npm
@@ -323,11 +339,13 @@ jobs:
             desktop/package-lock.json
 
       - uses: actions/download-artifact@v4
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.nativeAsset }}
           path: crates/equaxis-native/target/release
 
       - name: Restore built equaxis-native filename & executable permission
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         shell: bash
         env:
           NATIVE_ASSET: ${{ matrix.nativeAsset }}
@@ -354,6 +372,7 @@ jobs:
           EOF
 
       - name: Cache Electron & electron-builder
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         uses: actions/cache@v4
         with:
           path: |
@@ -365,12 +384,14 @@ jobs:
             ${{ runner.os }}-electron-builder-
 
       - name: Install desktop dependencies, typecheck & build bundles
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         run: |
           npm --prefix desktop ci --prefer-offline --no-audit --no-fund
           npm --prefix desktop run typecheck
           npm --prefix desktop run build
 
       - name: Package Equaxis Desktop installer
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -430,6 +451,7 @@ jobs:
           npm --prefix desktop run ${{ matrix.distScript }}
 
       - name: Generate & verify Desktop aggregated CycloneDX SBOM
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         shell: bash
         run: |
           mkdir -p desktop/release
@@ -439,6 +461,7 @@ jobs:
           ls -lh desktop/release/*.cdx.json
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.artifactName }}
           path: ${{ matrix.artifactGlob }}
@@ -635,16 +658,34 @@ jobs:
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          SKIP_MACOS: ${{ inputs.skip_macos }}
         run: |
-          node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag "$TAG"
+          EXTRA_ARGS=()
+          if [ "${SKIP_MACOS:-false}" = "true" ]; then
+            EXTRA_ARGS+=(--skip-macos)
+          fi
+          node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag "$TAG" "${EXTRA_ARGS[@]}"
 
       - name: Attest build provenance for installers, native binaries, tarball & SBOMs
+        if: ${{ !inputs.skip_macos }}
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             release-assets/*.exe
             release-assets/*.zip
             release-assets/*.dmg
+            release-assets/*.AppImage
+            release-assets/equaxis-native-*
+            release-assets/*.tgz
+            release-assets/*.cdx.json
+
+      - name: Attest build provenance for installers, native binaries, tarball & SBOMs (skip macOS)
+        if: ${{ inputs.skip_macos }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.zip
             release-assets/*.AppImage
             release-assets/equaxis-native-*
             release-assets/*.tgz
