@@ -20,11 +20,10 @@ import {
   Users,
   X
 } from "lucide-react";
-import type { BrandThemeId, DesktopSessionInfo } from "@shared/protocol";
+import type { DesktopSessionInfo } from "@shared/protocol";
 import { translate } from "../lib/i18n";
 import {
   BRAND_THEME_META,
-  BRAND_THEME_ORDER,
   createSpring,
   isReducedMotionActive,
   useSpringIndicator,
@@ -86,7 +85,6 @@ export const SessionSidebar: React.FC = () => {
 
   const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarView = useDesktopStore((s) => s.setSidebarView);
-  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const createSession = useDesktopStore((s) => s.createSession);
   const selectSession = useDesktopStore((s) => s.selectSession);
   const setSessionFilter = useDesktopStore((s) => s.setSessionFilter);
@@ -111,16 +109,6 @@ export const SessionSidebar: React.FC = () => {
     axis: "x",
     brandTheme,
     enabled: sidebarView === "sessions",
-    layoutDeps: [locale]
-  });
-
-  const brandBarRef = useRef<HTMLDivElement>(null);
-  const brandPillRef = useSpringIndicator<BrandThemeId>({
-    containerRef: brandBarRef,
-    activeKey: brandTheme,
-    itemSelector: (id) => `[data-brand-switch="${id}"]`,
-    axis: "x",
-    brandTheme,
     layoutDeps: [locale]
   });
 
@@ -1008,47 +996,8 @@ export const SessionSidebar: React.FC = () => {
         </div>
       )}
 
-      {/* 紧凑 10px/6px 主题气质胶囊 + Bottom Bar: Settings trigger */}
-      <div className="space-y-1.5 border-t border-[var(--border-subtle)] p-2">
-        <div
-          ref={brandBarRef}
-          role="tablist"
-          aria-label={isZh ? "桌面主题气质切换" : "Theme switcher"}
-          className="relative grid grid-cols-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]"
-        >
-          <div
-            ref={brandPillRef}
-            aria-hidden="true"
-            className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150"
-          />
-          {BRAND_THEME_ORDER.map((id) => {
-            const meta = BRAND_THEME_META[id];
-            const active = brandTheme === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-brand-switch={id}
-                onClick={() => setBrandTheme(id)}
-                className={`relative z-10 inline-flex h-6 items-center justify-center gap-1 rounded-md text-[11px] font-medium transition-colors active:scale-[0.96] ${
-                  active
-                    ? "font-semibold text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: meta.swatchHex }}
-                />
-                <span>{isZh ? meta.shortZh : meta.shortEn}</span>
-              </button>
-            );
-          })}
-        </div>
-
+      {/* Bottom Bar: Settings trigger */}
+      <div className="border-t border-[var(--border-subtle)] p-2">
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
