@@ -1,0 +1,1116 @@
+import {
+  spawn,
+  type ChildProcessWithoutNullStreams,
+  type SpawnOptionsWithoutStdio
+} from "node:child_process";
+import path from "node:path";
+import type {
+  AgentStreamEvent,
+  ApprovalItem,
+  PermissionMode,
+  ToolExecutionCard
+} from "../shared/protocol.js";
+import {
+  formatCredentialHint,
+  formatToolOutput,
+  generateBackendMessageId,
+  isCredentialErrorText,
+  summarizeToolArgs,
+  type AgentBackend,
+  type AgentBackendExitEvent,
+  type AgentBackendPromptParams,
+  type AgentBackendPromptResult,
+  type AgentBackendStartOptions,
+  type AgentBackendState
+} from "./agent-backend.js";
+import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 0;
+const MAX_STDERR_BYTES = 16 * 1024;
+const VALID_MODES = new Set<PermissionMode>([
+  "default",
+  "acceptEdits",
+  "plan",
+  "auto",
+  "dontAsk",
+  "bypass"
+]);
+
+interface PendingJsonRpc {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface PendingPermissionRequest {
+  approvalId: string;
+  rpcId: string | number;
+  toolName: string;
+  summary: string;
+  createdAt: string;
+  options: Array<{ optionId?: string; name?: string; kind?: string }>;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+export interface AcpAdapterOptions {
+  /** 外部 ACP 可执行命令，默认使用当前 Node 运行 `scripts/equaxis.mjs --acp` */
+  command?: string;
+  /** 传给外部 ACP 命令的参数列表（例如 `["--acp"]` 或 `["acp"]`） */
+  args?: string[];
+  /** 可选预设代理标识（如 `"equaxis" | "codex" | "opencode" | "gemini"`） */
+  agentName?: string;
+  repoRoot?: string;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  requestTimeoutMs?: number;
+  promptTimeoutMs?: number;
+  protocolVersion?: number;
+  clientInfo?: { name: string; title?: string; version: string };
+  sandboxed?: boolean;
+  isSandboxed?: () => boolean;
+  spawnImpl?: (
+    command: string,
+    args: readonly string[],
+    options: SpawnOptionsWithoutStdio
+  ) => ChildProcessWithoutNullStreams;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractTextFromAcpContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((item) => extractTextFromAcpContent(item)).filter(Boolean).join("");
+  }
+  if (!isPlainObject(content)) return "";
+  if (content.type === "text" && typeof content.text === "string") {
+    return content.text;
+  }
+  if (content.type === "content" && isPlainObject(content.content)) {
+    return extractTextFromAcpContent(content.content);
+  }
+  if (typeof content.text === "string") return content.text;
+  return "";
+}
+
+function extractUpdateDeltaText(update: Record<string, unknown>): string {
+  if (update.content !== undefined) {
+    const text = extractTextFromAcpContent(update.content);
+    if (text) return text;
+  }
+  if (typeof update.text === "string") return update.text;
+  if (typeof update.delta === "string") return update.delta;
+  return "";
+}
+
+function formatAcpToolOutput(update: Record<string, unknown>): string {
+  if (update.rawOutput !== undefined) {
+    const formatted = formatToolOutput(update.rawOutput);
+    if (formatted) return formatted;
+  }
+  if (Array.isArray(update.content)) {
+    const chunks = update.content
+      .map((entry) => {
+        if (!isPlainObject(entry)) return "";
+        if (entry.type === "content" && isPlainObject(entry.content)) {
+          return extractTextFromAcpContent(entry.content);
+        }
+        return extractTextFromAcpContent(entry);
+      })
+      .filter(Boolean);
+    if (chunks.length > 0) return chunks.join("\n");
+  }
+  return "";
+}
+
+function buildCleanEnv(
+  base: NodeJS.ProcessEnv,
+  ...overrides: Array<Record<string, string | undefined> | undefined>
+): NodeJS.ProcessEnv {
+  const merged: Record<string, string | undefined> = { ...base };
+  for (const patch of overrides) {
+    if (!patch) continue;
+    for (const [key, val] of Object.entries(patch)) {
+      if (val === undefined) {
+        delete merged[key];
+      } else {
+        merged[key] = val;
+      }
+    }
+  }
+  return merged as NodeJS.ProcessEnv;
+}
+
+/**
+ * 基于 `child_process.spawn` + stdio NDJSON JSON-RPC 2.0 的 ACP 客户端适配器。
+ * 可对接 `equaxis --acp` 或任意兼容 ACP 的外部 CLI 进程（Codex / OpenCode / Gemini CLI 等）。
+ */
+export class AcpAdapter implements AgentBackend {
+  readonly kind = "acp" as const;
+
+  private readonly repoRoot: string;
+  private readonly explicitCommand?: string;
+  private readonly baseArgs: string[];
+  private readonly agentName?: string;
+  private readonly defaultCwd?: string;
+  private readonly baseEnv?: Record<string, string | undefined>;
+  private readonly requestTimeoutMs: number;
+  private readonly promptTimeoutMs: number;
+  private readonly protocolVersion: number;
+  private readonly clientInfo: { name: string; title?: string; version: string };
+  private readonly isSandboxedFn: () => boolean;
+  private readonly spawnImpl: NonNullable<AcpAdapterOptions["spawnImpl"]>;
+
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private stopping = false;
+  private stdoutBuffer = "";
+  private stderrBuffer = "";
+  private nextRequestId = 0;
+  private readonly pending = new Map<string, PendingJsonRpc>();
+  private readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
+  private readonly activeTools = new Map<string, ToolExecutionCard>();
+  private readonly toolMessageByCallId = new Map<string, string>();
+  private readonly eventListeners = new Set<(event: AgentStreamEvent) => void>();
+  private readonly exitListeners = new Set<(info: AgentBackendExitEvent) => void>();
+
+  private sessionId = "";
+  private remoteSessionId?: string;
+  private permissionMode: PermissionMode = "default";
+  private isRunning = false;
+  private currentMessageId: string | null = null;
+  private lastAssistantMessageId: string | null = null;
+  private currentModelLabel?: string;
+  private thinkingLevel?: string;
+  private agentInfo?: { name?: string; title?: string; version?: string };
+  private agentCapabilities?: Record<string, unknown>;
+  private negotiatedProtocolVersion?: number | string;
+
+  constructor(options: AcpAdapterOptions = {}) {
+    this.repoRoot = options.repoRoot ?? resolveRepoRoot();
+    this.explicitCommand = options.command;
+    this.baseArgs = Array.isArray(options.args) ? [...options.args] : [];
+    this.agentName = options.agentName;
+    this.defaultCwd = options.cwd;
+    this.baseEnv = options.env;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
+    this.protocolVersion = options.protocolVersion ?? 1;
+    this.clientInfo = options.clientInfo ?? {
+      name: "equaxis-desktop",
+      title: "Equaxis Desktop",
+      version: "0.6.0"
+    };
+    this.isSandboxedFn = options.isSandboxed ?? (() => Boolean(options.sandboxed));
+    this.spawnImpl = options.spawnImpl ?? spawn;
+  }
+
+  onEvent(listener: (event: AgentStreamEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  onExit(listener: (info: AgentBackendExitEvent) => void): () => void {
+    this.exitListeners.add(listener);
+    return () => {
+      this.exitListeners.delete(listener);
+    };
+  }
+
+  isAlive(): boolean {
+    return (
+      !this.stopping &&
+      Boolean(
+        this.child &&
+          this.child.exitCode === null &&
+          this.child.signalCode === null &&
+          this.child.stdin.writable &&
+          !this.child.stdin.destroyed
+      )
+    );
+  }
+
+  getStderr(): string {
+    return this.stderrBuffer;
+  }
+
+  getNegotiatedInfo() {
+    return {
+      protocolVersion: this.negotiatedProtocolVersion,
+      agentInfo: this.agentInfo,
+      agentCapabilities: this.agentCapabilities,
+      remoteSessionId: this.remoteSessionId,
+      agentName: this.agentName
+    };
+  }
+
+  private emit(event: AgentStreamEvent): void {
+    for (const listener of [...this.eventListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // 单个订阅方异常不影响其他监听者
+      }
+    }
+  }
+
+  private emitExit(info: AgentBackendExitEvent): void {
+    for (const listener of [...this.exitListeners]) {
+      try {
+        listener(info);
+      } catch {
+        // 忽略退出监听器异常
+      }
+    }
+  }
+
+  private appendStderr(chunk: string): void {
+    this.stderrBuffer += chunk;
+    if (this.stderrBuffer.length > MAX_STDERR_BYTES) {
+      this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BYTES);
+    }
+  }
+
+  private rejectAllPending(error: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.reject(error);
+    }
+    for (const [id, perm] of this.pendingPermissions.entries()) {
+      if (perm.timer) clearTimeout(perm.timer);
+      this.pendingPermissions.delete(id);
+      this.emit({
+        sessionId: this.sessionId,
+        type: "approval_resolved",
+        id: perm.approvalId,
+        decision: "deny"
+      });
+    }
+  }
+
+  private resolveLaunchSpec(extraArgs?: string[]): { command: string; args: string[] } {
+    if (this.explicitCommand) {
+      return {
+        command: this.explicitCommand,
+        args: [...this.baseArgs, ...(extraArgs ?? [])]
+      };
+    }
+    const defaultCli = path.join(this.repoRoot, "scripts", "equaxis.mjs");
+    return {
+      command: process.execPath,
+      args: [defaultCli, "--acp", ...this.baseArgs, ...(extraArgs ?? [])]
+    };
+  }
+
+  async start(options: AgentBackendStartOptions): Promise<void> {
+    if (this.child) {
+      await this.stop();
+    }
+
+    this.stopping = false;
+    this.sessionId = options.sessionId;
+    this.remoteSessionId = undefined;
+    this.permissionMode = options.permissionMode ?? "default";
+    this.isRunning = false;
+    this.currentMessageId = null;
+    this.lastAssistantMessageId = null;
+    this.currentModelLabel =
+      options.model?.provider && options.model?.modelId
+        ? `${options.model.provider}/${options.model.modelId}`
+        : undefined;
+    this.thinkingLevel = options.thinkingLevel;
+    this.activeTools.clear();
+    this.toolMessageByCallId.clear();
+    this.stdoutBuffer = "";
+    this.stderrBuffer = "";
+
+    const resolvedCwd = path.resolve(options.cwd || this.defaultCwd || this.repoRoot);
+    const launch = this.resolveLaunchSpec(options.args);
+    const env = buildCleanEnv(process.env, this.baseEnv, options.env);
+
+    const child = this.spawnImpl(launch.command, launch.args, {
+      cwd: resolvedCwd,
+      env,
+      windowsHide: true,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    this.child = child;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+
+    child.stdout.on("data", (chunk: string) => {
+      if (this.child !== child) return;
+      this.handleStdoutChunk(chunk);
+    });
+
+    child.stderr.on("data", (chunk: string) => {
+      if (this.child !== child) return;
+      this.appendStderr(chunk);
+    });
+
+    child.stdin.on("error", (err) => {
+      if (this.child !== child) return;
+      this.rejectAllPending(new Error(`ACP stdin error: ${err.message}`));
+    });
+
+    const spawnErr = await new Promise<Error | null>((resolve) => {
+      let settled = false;
+      const done = (err: Error | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(err);
+      };
+
+      child.once("error", (err) => {
+        if (this.child === child) {
+          this.child = null;
+        }
+        const wrapped = new Error(
+          `Failed to spawn ACP agent (${launch.command}): ${err.message}`
+        );
+        this.rejectAllPending(wrapped);
+        done(wrapped);
+      });
+
+      child.once("exit", (code, signal) => {
+        if (this.child === child) {
+          this.child = null;
+        }
+        const stderrNote = this.stderrBuffer.trim()
+          ? ` | stderr: ${this.stderrBuffer.trim()}`
+          : "";
+        const exitErr = new Error(
+          `ACP agent exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrNote}`
+        );
+        this.rejectAllPending(exitErr);
+        done(exitErr);
+      });
+
+      child.once("spawn", () => {
+        done(null);
+      });
+    });
+
+    if (spawnErr) {
+      throw spawnErr;
+    }
+
+    child.on("exit", (code, signal) => {
+      if (this.child !== child) return;
+      this.child = null;
+      const stderrNote = this.stderrBuffer.trim() ? ` | stderr: ${this.stderrBuffer.trim()}` : "";
+      const exitErr = new Error(
+        `ACP agent exited (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrNote}`
+      );
+      this.rejectAllPending(exitErr);
+      this.activeTools.clear();
+      this.toolMessageByCallId.clear();
+      if (this.isRunning) {
+        this.isRunning = false;
+        this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+      }
+      this.emitExit({
+        code: typeof code === "number" ? code : null,
+        signal: signal ?? null
+      });
+    });
+
+    try {
+      const initResult = await this.sendRequest<{
+        protocolVersion?: number | string;
+        agentCapabilities?: Record<string, unknown>;
+        agentInfo?: { name?: string; title?: string; version?: string };
+      }>("initialize", {
+        protocolVersion: this.protocolVersion,
+        clientCapabilities: {},
+        clientInfo: this.clientInfo
+      });
+
+      this.negotiatedProtocolVersion = initResult?.protocolVersion;
+      this.agentCapabilities = isPlainObject(initResult?.agentCapabilities)
+        ? initResult.agentCapabilities
+        : undefined;
+      this.agentInfo = isPlainObject(initResult?.agentInfo)
+        ? (initResult.agentInfo as { name?: string; title?: string; version?: string })
+        : undefined;
+
+      const sessionResult = await this.sendRequest<{
+        sessionId?: string;
+        modes?: { currentModeId?: string };
+      }>("session/new", {
+        cwd: resolvedCwd,
+        mcpServers: []
+      });
+
+      if (!sessionResult || typeof sessionResult.sessionId !== "string" || !sessionResult.sessionId) {
+        throw new Error("ACP session/new response did not include a valid sessionId");
+      }
+      this.remoteSessionId = sessionResult.sessionId;
+
+      if (
+        options.permissionMode &&
+        options.permissionMode !== (sessionResult.modes?.currentModeId ?? "default")
+      ) {
+        try {
+          await this.setMode(options.permissionMode);
+        } catch (err) {
+          // 对未实现 session/set_mode（-32601）的外部 ACP CLI 温和降级；显式参数拒批（-32602）仍向上抛出
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/Method not found|-32601/i.test(msg)) {
+            throw err;
+          }
+        }
+      }
+    } catch (err) {
+      await this.stop().catch(() => {});
+      const raw = err instanceof Error ? err.message : String(err);
+      const stderr = this.stderrBuffer.trim();
+      const combined = stderr && !raw.includes(stderr) ? `${raw}\n${stderr}` : raw;
+      throw new Error(isCredentialErrorText(combined) ? formatCredentialHint(combined) : combined);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    const child = this.child;
+    this.child = null;
+    this.remoteSessionId = undefined;
+    this.activeTools.clear();
+    this.toolMessageByCallId.clear();
+    this.isRunning = false;
+    this.rejectAllPending(new Error("ACP client stopped"));
+
+    if (!child) {
+      this.stopping = false;
+      return;
+    }
+
+    const pid = child.pid;
+    try {
+      if (!child.stdin.destroyed && child.stdin.writable) {
+        child.stdin.end();
+      }
+    } catch {
+      // ignore
+    }
+
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 400);
+        timer.unref?.();
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    try {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    } catch {
+      // ignore
+    }
+
+    if (child.exitCode === null && child.signalCode === null && pid) {
+      await killProcessTreeSafe(pid, { repoRoot: this.repoRoot }).catch(() => {});
+    }
+    this.stopping = false;
+  }
+
+  async prompt(params: AgentBackendPromptParams): Promise<AgentBackendPromptResult> {
+    if (!this.isAlive() || !this.remoteSessionId) {
+      throw new Error("ACP backend is not started");
+    }
+
+    const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: params.message }];
+    if (Array.isArray(params.images)) {
+      for (const img of params.images) {
+        promptBlocks.push({
+          type: "image",
+          data: img.data,
+          mimeType: img.mimeType
+        });
+      }
+    }
+
+    this.currentMessageId = null;
+    this.lastAssistantMessageId = null;
+    this.activeTools.clear();
+    this.toolMessageByCallId.clear();
+    this.isRunning = true;
+    this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
+
+    try {
+      const result = await this.sendRequest<{ stopReason?: string }>(
+        "session/prompt",
+        {
+          sessionId: this.remoteSessionId,
+          prompt: promptBlocks
+        },
+        this.promptTimeoutMs
+      );
+
+      if (this.currentMessageId) {
+        const stopReason = String(result?.stopReason ?? "end_turn");
+        const planPending =
+          this.permissionMode === "plan" && stopReason !== "cancelled" && stopReason !== "refusal";
+        this.emit({
+          sessionId: this.sessionId,
+          type: "message_end",
+          messageId: this.currentMessageId,
+          ...(planPending ? { planPending: true } : {})
+        });
+        this.currentMessageId = null;
+      }
+
+      this.emit({ sessionId: this.sessionId, type: "agent_end" });
+      this.activeTools.clear();
+      this.toolMessageByCallId.clear();
+      if (this.isRunning) {
+        this.isRunning = false;
+        this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+      }
+
+      return {
+        disposition: "started",
+        stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn"
+      };
+    } catch (err) {
+      this.currentMessageId = null;
+      this.activeTools.clear();
+      this.toolMessageByCallId.clear();
+      if (this.isRunning) {
+        this.isRunning = false;
+        this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+      }
+      const raw = err instanceof Error ? err.message : String(err);
+      const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
+      this.emit({ sessionId: this.sessionId, type: "error", message: formatted });
+      throw new Error(formatted);
+    }
+  }
+
+  async abort(): Promise<void> {
+    if (!this.isAlive() || !this.remoteSessionId) return;
+
+    for (const [key, perm] of this.pendingPermissions.entries()) {
+      if (perm.timer) clearTimeout(perm.timer);
+      this.pendingPermissions.delete(key);
+      this.writeJsonLine({
+        jsonrpc: "2.0",
+        id: perm.rpcId,
+        result: { outcome: { outcome: "cancelled" } }
+      });
+      this.emit({
+        sessionId: this.sessionId,
+        type: "approval_resolved",
+        id: perm.approvalId,
+        decision: "deny"
+      });
+    }
+
+    this.writeJsonLine({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: this.remoteSessionId }
+    });
+
+    this.activeTools.clear();
+    this.toolMessageByCallId.clear();
+    if (this.isRunning) {
+      this.isRunning = false;
+      this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+    }
+  }
+
+  async setMode(mode: PermissionMode): Promise<void> {
+    this.permissionMode = mode;
+    if (!this.isAlive() || !this.remoteSessionId) return;
+    await this.sendRequest("session/set_mode", {
+      sessionId: this.remoteSessionId,
+      modeId: mode
+    });
+  }
+
+  async getState(): Promise<AgentBackendState> {
+    return {
+      isRunning: this.isRunning,
+      sessionId: this.sessionId,
+      remoteSessionId: this.remoteSessionId,
+      thinkingLevel: this.thinkingLevel,
+      permissionMode: this.permissionMode,
+      pid: this.child?.pid
+    };
+  }
+
+  resolveApprovalDialog(approvalId: string, decision: "approve" | "deny"): boolean {
+    const entry = this.pendingPermissions.get(approvalId);
+    if (!entry) return false;
+
+    if (entry.timer) clearTimeout(entry.timer);
+    this.pendingPermissions.delete(approvalId);
+
+    const outcome =
+      decision === "approve"
+        ? (() => {
+            const chosen =
+              entry.options.find(
+                (opt) => opt.kind === "allow_once" || opt.kind === "allow_always"
+              ) ?? entry.options[0];
+            return chosen?.optionId
+              ? { outcome: "selected", optionId: chosen.optionId }
+              : { outcome: "cancelled" };
+          })()
+        : (() => {
+            const rejectOpt = entry.options.find(
+              (opt) => opt.kind === "reject_once" || opt.kind === "reject_always"
+            );
+            return rejectOpt?.optionId
+              ? { outcome: "selected", optionId: rejectOpt.optionId }
+              : { outcome: "cancelled" };
+          })();
+
+    this.writeJsonLine({
+      jsonrpc: "2.0",
+      id: entry.rpcId,
+      result: { outcome }
+    });
+    this.emit({
+      sessionId: this.sessionId,
+      type: "approval_resolved",
+      id: entry.approvalId,
+      decision
+    });
+    return true;
+  }
+
+  getPendingApprovals(): ApprovalItem[] {
+    return [...this.pendingPermissions.values()].map((entry) => ({
+      id: entry.approvalId,
+      toolName: entry.toolName,
+      summary: entry.summary,
+      risk: "high",
+      createdAt: entry.createdAt,
+      status: "pending"
+    }));
+  }
+
+  private writeJsonLine(payload: Record<string, unknown>): void {
+    const child = this.child;
+    if (!child || child.stdin.destroyed || !child.stdin.writable) {
+      throw new Error("ACP agent stdin is not writable");
+    }
+    child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8");
+  }
+
+  private sendRequest<T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number = this.requestTimeoutMs
+  ): Promise<T> {
+    if (!this.isAlive()) {
+      return Promise.reject(new Error(`ACP agent is not running (cannot invoke "${method}")`));
+    }
+
+    const id = ++this.nextRequestId;
+    const key = String(id);
+    const requestPayload = {
+      jsonrpc: "2.0",
+      id,
+      method,
+      params
+    };
+
+    return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.has(key)) return;
+          this.pending.delete(key);
+          const stderrNote = this.stderrBuffer.trim() ? ` (stderr: ${this.stderrBuffer.trim()})` : "";
+          reject(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms${stderrNote}`));
+        }, timeoutMs);
+        timer.unref?.();
+      }
+
+      this.pending.set(key, {
+        method,
+        resolve: (val) => resolve(val as T),
+        reject,
+        timer
+      });
+
+      try {
+        this.writeJsonLine(requestPayload);
+      } catch (err) {
+        const entry = this.pending.get(key);
+        if (entry) {
+          if (entry.timer) clearTimeout(entry.timer);
+          this.pending.delete(key);
+        }
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private handleStdoutChunk(chunk: string): void {
+    this.stdoutBuffer += chunk;
+    while (true) {
+      const nlIndex = this.stdoutBuffer.indexOf("\n");
+      if (nlIndex === -1) break;
+      const line = this.stdoutBuffer.slice(0, nlIndex).replace(/\r$/, "").trim();
+      this.stdoutBuffer = this.stdoutBuffer.slice(nlIndex + 1);
+      if (!line) continue;
+      this.handleStdoutLine(line);
+    }
+  }
+
+  private handleStdoutLine(line: string): void {
+    let msg: unknown;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainObject(msg)) return;
+
+    const hasId = msg.id !== undefined && msg.id !== null;
+    const hasMethod = typeof msg.method === "string" && msg.method.length > 0;
+
+    // 1. JSON-RPC Response
+    if (hasId && !hasMethod) {
+      const key = String(msg.id);
+      const pending = this.pending.get(key);
+      if (!pending) return;
+      this.pending.delete(key);
+      if (pending.timer) clearTimeout(pending.timer);
+
+      if (isPlainObject(msg.error)) {
+        const code = msg.error.code ?? "unknown";
+        const errMsg =
+          typeof msg.error.message === "string"
+            ? msg.error.message
+            : `ACP "${pending.method}" failed`;
+        pending.reject(new Error(`ACP "${pending.method}" error (${String(code)}): ${errMsg}`));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // 2. JSON-RPC Notification
+    if (!hasId && hasMethod) {
+      if (msg.method === "session/update" && isPlainObject(msg.params)) {
+        this.handleSessionUpdate(msg.params);
+      }
+      return;
+    }
+
+    // 3. Server -> Client JSON-RPC Request
+    if (hasId && hasMethod) {
+      this.handleIncomingRequest(msg.id as string | number, msg.method as string, msg.params);
+    }
+  }
+
+  private handleIncomingRequest(id: string | number, method: string, params: unknown): void {
+    if (method === "ping") {
+      try {
+        this.writeJsonLine({ jsonrpc: "2.0", id, result: {} });
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (method === "session/request_permission" && isPlainObject(params)) {
+      const options = Array.isArray(params.options)
+        ? (params.options.filter(isPlainObject) as Array<{
+            optionId?: string;
+            name?: string;
+            kind?: string;
+          }>)
+        : [];
+      const toolCall = isPlainObject(params.toolCall) ? params.toolCall : {};
+      const toolName = String(toolCall.title ?? toolCall.kind ?? "tool");
+      const approvalId = String(toolCall.toolCallId ?? `acp_perm_${id}`);
+      const summary = summarizeToolArgs(toolCall.rawInput) || toolName;
+
+      if (this.permissionMode === "plan" || this.permissionMode === "dontAsk") {
+        this.writeJsonLine({
+          jsonrpc: "2.0",
+          id,
+          result: { outcome: { outcome: "cancelled" } }
+        });
+        this.emit({
+          sessionId: this.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Blocked ACP permission request in ${this.permissionMode} mode: ${summary}`
+        });
+        return;
+      }
+
+      if (
+        this.permissionMode === "auto" ||
+        (this.permissionMode === "bypass" && this.isSandboxedFn())
+      ) {
+        const allowOpt =
+          options.find((opt) => opt.kind === "allow_once" || opt.kind === "allow_always") ??
+          options[0];
+        this.writeJsonLine({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            outcome: allowOpt?.optionId
+              ? { outcome: "selected", optionId: allowOpt.optionId }
+              : { outcome: "cancelled" }
+          }
+        });
+        return;
+      }
+
+      const createdAt = new Date().toISOString();
+      const timer = setTimeout(() => {
+        if (!this.pendingPermissions.has(approvalId)) return;
+        this.pendingPermissions.delete(approvalId);
+        try {
+          this.writeJsonLine({
+            jsonrpc: "2.0",
+            id,
+            result: { outcome: { outcome: "cancelled" } }
+          });
+        } catch {
+          // ignore
+        }
+        this.emit({
+          sessionId: this.sessionId,
+          type: "approval_resolved",
+          id: approvalId,
+          decision: "deny"
+        });
+      }, 120_000);
+      timer.unref?.();
+
+      this.pendingPermissions.set(approvalId, {
+        approvalId,
+        rpcId: id,
+        toolName,
+        summary,
+        createdAt,
+        options,
+        timer
+      });
+
+      this.emit({
+        sessionId: this.sessionId,
+        type: "approval_requested",
+        approval: {
+          id: approvalId,
+          toolName,
+          summary,
+          risk: "high",
+          createdAt,
+          status: "pending"
+        }
+      });
+      return;
+    }
+
+    try {
+      this.writeJsonLine({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Unsupported ACP client method: ${method}` }
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  private ensureAssistantMessageId(): string {
+    if (this.currentMessageId) return this.currentMessageId;
+    const messageId = generateBackendMessageId();
+    this.currentMessageId = messageId;
+    this.lastAssistantMessageId = messageId;
+    this.emit({
+      sessionId: this.sessionId,
+      type: "message_start",
+      messageId,
+      ...(this.currentModelLabel ? { modelLabel: this.currentModelLabel } : {})
+    });
+    return messageId;
+  }
+
+  private handleSessionUpdate(params: Record<string, unknown>): void {
+    if (
+      typeof params.sessionId === "string" &&
+      this.remoteSessionId &&
+      params.sessionId !== this.remoteSessionId
+    ) {
+      return;
+    }
+
+    const update = params.update;
+    if (!isPlainObject(update) || typeof update.sessionUpdate !== "string") return;
+    const kind = update.sessionUpdate;
+
+    if (kind === "agent_message_chunk") {
+      const delta = extractUpdateDeltaText(update);
+      if (!delta) return;
+      const messageId = this.ensureAssistantMessageId();
+      this.emit({
+        sessionId: this.sessionId,
+        type: "text_delta",
+        messageId,
+        delta
+      });
+      return;
+    }
+
+    if (kind === "agent_thought_chunk") {
+      const delta = extractUpdateDeltaText(update);
+      if (!delta) return;
+      const messageId = this.ensureAssistantMessageId();
+      this.emit({
+        sessionId: this.sessionId,
+        type: "thinking_delta",
+        messageId,
+        delta
+      });
+      return;
+    }
+
+    if (kind === "tool_call") {
+      const messageId =
+        this.currentMessageId ?? this.lastAssistantMessageId ?? this.ensureAssistantMessageId();
+      const toolId = String(update.toolCallId ?? update.id ?? `tool_${Date.now()}`);
+      const meta = isPlainObject(update._meta) ? update._meta : undefined;
+      const toolName = String(meta?.toolName ?? update.name ?? update.title ?? update.kind ?? "tool");
+      const rawTitle = typeof update.title === "string" ? update.title : "";
+      const argsSummary =
+        summarizeToolArgs(update.rawInput ?? update.input ?? update.arguments) ||
+        (rawTitle && rawTitle !== toolName ? rawTitle : "");
+
+      const card: ToolExecutionCard = {
+        id: toolId,
+        name: toolName,
+        argsSummary,
+        status: "running",
+        startedAt: Date.now()
+      };
+      this.activeTools.set(toolId, card);
+      this.toolMessageByCallId.set(toolId, messageId);
+      this.emit({
+        sessionId: this.sessionId,
+        type: "tool_start",
+        messageId,
+        tool: card
+      });
+
+      const status = typeof update.status === "string" ? update.status : "";
+      if (status === "completed" || status === "done" || status === "failed" || status === "error") {
+        const finalStatus = status === "failed" || status === "error" ? "error" : "done";
+        this.activeTools.delete(toolId);
+        this.toolMessageByCallId.delete(toolId);
+        this.emit({
+          sessionId: this.sessionId,
+          type: "tool_end",
+          messageId,
+          toolId,
+          status: finalStatus,
+          output: formatAcpToolOutput(update)
+        });
+      }
+      return;
+    }
+
+    if (kind === "tool_call_update") {
+      const toolId = String(update.toolCallId ?? update.id ?? "");
+      if (!toolId) return;
+
+      let messageId =
+        this.toolMessageByCallId.get(toolId) ??
+        this.currentMessageId ??
+        this.lastAssistantMessageId;
+      if (!messageId) {
+        messageId = this.ensureAssistantMessageId();
+      }
+
+      if (!this.toolMessageByCallId.has(toolId) && !this.activeTools.has(toolId)) {
+        const meta = isPlainObject(update._meta) ? update._meta : undefined;
+        const toolName = String(meta?.toolName ?? update.name ?? update.title ?? update.kind ?? "tool");
+        const card: ToolExecutionCard = {
+          id: toolId,
+          name: toolName,
+          argsSummary: summarizeToolArgs(update.rawInput ?? update.input ?? update.arguments),
+          status: "running",
+          startedAt: Date.now()
+        };
+        this.activeTools.set(toolId, card);
+        this.toolMessageByCallId.set(toolId, messageId);
+        this.emit({
+          sessionId: this.sessionId,
+          type: "tool_start",
+          messageId,
+          tool: card
+        });
+      }
+
+      const output = formatAcpToolOutput(update);
+      const status = typeof update.status === "string" ? update.status : "in_progress";
+      const meta = isPlainObject(update._meta) ? update._meta : undefined;
+      const durationMs = typeof meta?.durationMs === "number" ? meta.durationMs : undefined;
+
+      if (status === "completed" || status === "done" || status === "success") {
+        this.activeTools.delete(toolId);
+        this.toolMessageByCallId.delete(toolId);
+        this.emit({
+          sessionId: this.sessionId,
+          type: "tool_end",
+          messageId,
+          toolId,
+          status: "done",
+          output,
+          durationMs
+        });
+      } else if (status === "failed" || status === "error" || status === "cancelled") {
+        this.activeTools.delete(toolId);
+        this.toolMessageByCallId.delete(toolId);
+        this.emit({
+          sessionId: this.sessionId,
+          type: "tool_end",
+          messageId,
+          toolId,
+          status: "error",
+          output,
+          durationMs
+        });
+      } else {
+        this.emit({
+          sessionId: this.sessionId,
+          type: "tool_update",
+          messageId,
+          toolId,
+          output
+        });
+      }
+      return;
+    }
+
+    if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
+      if (VALID_MODES.has(update.currentModeId as PermissionMode)) {
+        this.permissionMode = update.currentModeId as PermissionMode;
+      }
+    }
+  }
+}

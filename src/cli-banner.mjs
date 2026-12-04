@@ -22,8 +22,9 @@ export function shouldShowBanner({
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--no-banner") return false;
-    if (arg === "--mode=json" || arg === "--mode=rpc") return false;
-    if (arg === "--mode" && (args[i + 1] === "json" || args[i + 1] === "rpc")) return false;
+    if (arg === "--acp" || arg.startsWith("--acp=")) return false;
+    if (arg === "--mode=json" || arg === "--mode=rpc" || arg === "--mode=acp") return false;
+    if (arg === "--mode" && (args[i + 1] === "json" || args[i + 1] === "rpc" || args[i + 1] === "acp")) return false;
   }
   return true;
 }

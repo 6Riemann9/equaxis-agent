@@ -372,6 +372,54 @@ function formatDiagnosticSummary(bundle) {
   ].join("\n");
 }
 
+function parseAcpCliFlag(args) {
+  let enabled = false;
+  const passthroughArgs = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      passthroughArgs.push(...args.slice(i));
+      break;
+    }
+    if (arg === "--acp") {
+      enabled = true;
+      continue;
+    }
+    if (arg.startsWith("--acp=")) {
+      const transport = arg.slice("--acp=".length).trim().toLowerCase();
+      if (transport && transport !== "stdio" && transport !== "true" && transport !== "1") {
+        throw new Error(`Equaxis: unsupported --acp transport "${transport}" (expected stdio)`);
+      }
+      enabled = true;
+      continue;
+    }
+    if (arg !== "--no-banner") {
+      passthroughArgs.push(arg);
+    }
+  }
+  return { enabled, passthroughArgs };
+}
+
+try {
+  const acpCli = parseAcpCliFlag(cliArgsWithoutProfile);
+  if (acpCli.enabled) {
+    const { runAcpStdioServer } = await import("../src/acp/acp-server.mjs");
+    const acpRuntime = runAcpStdioServer({
+      projectRoot,
+      runtimeRoot: computeRuntimeRoot(),
+      runtimeProfile,
+      piEntry,
+      cliPath: fileURLToPath(import.meta.url),
+      cliArgs: acpCli.passthroughArgs
+    });
+    await acpRuntime.closed;
+    process.exit(0);
+  }
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+
 try {
   const handled = await handleLocalCommand(cliArgsWithoutProfile);
   if (handled !== false) process.exit(0);

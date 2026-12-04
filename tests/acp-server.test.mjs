@@ -1,0 +1,672 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  ACP_PROTOCOL_VERSION,
+  JSON_RPC_ERRORS,
+  createAcpServer,
+  runAcpStdioServer
+} from "../src/acp/acp-server.mjs";
+import { shouldShowBanner } from "../src/cli-banner.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+
+test("shouldShowBanner disables CLI banner for --acp and --mode acp variants", () => {
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--acp"] }), false);
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--acp=stdio"] }), false);
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "minimal", "--acp"] }), false);
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--mode", "acp"] }), false);
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--mode=acp"] }), false);
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "standard"] }), true);
+});
+
+test("createAcpServer enforces JSON-RPC 2.0 framing, error codes, and initialize negotiation", async () => {
+  const notifications = [];
+  const server = createAcpServer({
+    onNotification: (msg) => notifications.push(msg),
+    runner: async () => ({ stopReason: "end_turn" })
+  });
+
+  // 空行忽略
+  assert.equal(await server.handleRawLine("   \r\n"), null);
+
+  // 非法 JSON 返回 -32700 Parse error
+  const parseErr = await server.handleRawLine("{broken json");
+  assert.deepEqual(parseErr, {
+    jsonrpc: "2.0",
+    id: null,
+    error: { code: JSON_RPC_ERRORS.PARSE_ERROR, message: "Parse error: invalid JSON" }
+  });
+
+  // 非法 JSON-RPC 请求返回 -32600 Invalid Request
+  const invalidReq = await server.handleRawLine(JSON.stringify({ id: 1, method: "initialize" }));
+  assert.equal(invalidReq.error.code, JSON_RPC_ERRORS.INVALID_REQUEST);
+  assert.equal(invalidReq.id, 1);
+
+  // 未知请求返回 -32601 Method not found，未知通知静默忽略
+  const unknownMethod = await server.handleRawLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "acp/does_not_exist" })
+  );
+  assert.equal(unknownMethod.error.code, JSON_RPC_ERRORS.METHOD_NOT_FOUND);
+  assert.match(unknownMethod.error.message, /Method not found: acp\/does_not_exist/);
+
+  const unknownNotif = await server.handleRawLine(
+    JSON.stringify({ jsonrpc: "2.0", method: "acp/unknown_notification" })
+  );
+  assert.equal(unknownNotif, null);
+
+  // initialize 版本协商边界校验
+  const badInit = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "initialize",
+    params: { protocolVersion: 0 }
+  });
+  assert.equal(badInit.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+
+  const initRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "initialize",
+    params: {
+      protocolVersion: 99,
+      clientInfo: { name: "test-client", version: "1.0.0" },
+      clientCapabilities: { fs: { readTextFile: true } }
+    }
+  });
+  assert.equal(initRes.id, 4);
+  assert.equal(initRes.result.protocolVersion, ACP_PROTOCOL_VERSION);
+  assert.equal(initRes.result.agentInfo.name, "equaxis");
+  assert.equal(initRes.result.agentCapabilities.promptCapabilities.image, true);
+  assert.equal(server.initialized, true);
+
+  // notifications/initialized 通知不返回响应
+  assert.equal(
+    await server.handleMessage({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    null
+  );
+  assert.equal(notifications.length, 0);
+
+  await server.dispose();
+});
+
+test("createAcpServer validates session/new cwd, isolates sessions, and enforces 6 Equaxis permission modes", async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-cwd-"));
+  const workspaceA = path.join(rootDir, "ws-a");
+  const workspaceB = path.join(rootDir, "ws-b");
+  const regularFile = path.join(rootDir, "not-a-dir.txt");
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-outside-"));
+  fs.mkdirSync(workspaceA, { recursive: true });
+  fs.mkdirSync(workspaceB, { recursive: true });
+  fs.writeFileSync(regularFile, "hello", "utf8");
+
+  t.after(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const notifications = [];
+  const server = createAcpServer({
+    allowedRoots: [rootDir],
+    onNotification: (msg) => notifications.push(msg),
+    runner: async () => ({ stopReason: "end_turn" })
+  });
+  t.after(() => server.dispose());
+
+  // 拒绝缺失、相对、不存在、非目录、越界 cwd
+  for (const badCwd of [
+    undefined,
+    "",
+    "relative/path",
+    path.join(rootDir, "missing-dir"),
+    regularFile,
+    outsideDir,
+    `${workspaceA}\0evil`
+  ]) {
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: "bad-cwd",
+      method: "session/new",
+      params: { cwd: badCwd }
+    });
+    assert.equal(res.error.code, JSON_RPC_ERRORS.INVALID_PARAMS, `expected -32602 for cwd=${String(badCwd)}`);
+  }
+
+  // 创建两个隔离会话
+  const sessA = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 10,
+    method: "session/new",
+    params: { cwd: workspaceA }
+  });
+  const sessB = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 11,
+    method: "session/new",
+    params: { cwd: workspaceB, modeId: "plan" }
+  });
+  assert.ok(sessA.result.sessionId);
+  assert.ok(sessB.result.sessionId);
+  assert.notEqual(sessA.result.sessionId, sessB.result.sessionId);
+  assert.equal(sessA.result.modes.currentModeId, "default");
+  assert.equal(sessB.result.modes.currentModeId, "plan");
+  assert.deepEqual(
+    sessA.result.modes.availableModes.map((m) => m.id),
+    ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]
+  );
+
+  // 校验全部 6 档权限模式切换且会话间相互隔离
+  for (const mode of ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]) {
+    const modeRes = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: `mode-${mode}`,
+      method: "session/set_mode",
+      params: { sessionId: sessA.result.sessionId, modeId: mode }
+    });
+    assert.equal(modeRes.result.modeId, mode);
+    assert.equal(server.getSession(sessA.result.sessionId).mode, mode);
+  }
+  assert.equal(server.getSession(sessB.result.sessionId).mode, "plan");
+
+  // 拒绝非法权限模式与未知会话
+  const invalidMode = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 12,
+    method: "session/set_mode",
+    params: { sessionId: sessA.result.sessionId, modeId: "yolo-mode" }
+  });
+  assert.equal(invalidMode.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+
+  const unknownSession = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 13,
+    method: "session/set_mode",
+    params: { sessionId: "acp_missing", modeId: "plan" }
+  });
+  assert.equal(unknownSession.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+  assert.ok(notifications.some((n) => n.method === "session/update" && n.params.update.sessionUpdate === "current_mode_update"));
+});
+
+test("createAcpServer streams session/update notifications and supports session/cancel for in-flight prompts", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-prompt-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  const notifications = [];
+  const receivedPrompts = [];
+  let cancelCalled = false;
+  let promptStartedResolve;
+  const promptStarted = new Promise((resolve) => {
+    promptStartedResolve = resolve;
+  });
+
+  const server = createAcpServer({
+    onNotification: (msg) => notifications.push(msg),
+    runner: {
+      async runPrompt({ session, text, images, mode, signal, emit }) {
+        receivedPrompts.push({ sessionId: session.id, text, images, mode });
+        if (text.includes("slow-cancel")) {
+          emit({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Working..." }
+          });
+          promptStartedResolve();
+          return await new Promise((resolve) => {
+            if (signal.aborted) {
+              resolve({ stopReason: "cancelled" });
+              return;
+            }
+            signal.addEventListener(
+              "abort",
+              () => {
+                resolve({ stopReason: "cancelled" });
+              },
+              { once: true }
+            );
+          });
+        }
+
+        emit({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Inspecting workspace" }
+        });
+        emit({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-1",
+          title: "read",
+          kind: "read",
+          status: "in_progress",
+          rawInput: { path: "README.md" },
+          _meta: { toolName: "read" }
+        });
+        emit({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-1",
+          status: "completed",
+          rawOutput: "Equaxis README"
+        });
+        emit({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Done!" }
+        });
+        return { stopReason: "end_turn" };
+      },
+      async cancel() {
+        cancelCalled = true;
+      }
+    }
+  });
+  t.after(() => server.dispose());
+
+  const { result: created } = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "session/new",
+    params: { cwd: workspace }
+  });
+  const sessionId = created.sessionId;
+
+  // 1. 正常 prompt + 流式 update + 多模态块
+  const promptRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "session/prompt",
+    params: {
+      sessionId,
+      prompt: [
+        { type: "text", text: "Check README" },
+        { type: "image", data: "aGVsbG8=", mimeType: "image/png" }
+      ]
+    }
+  });
+  assert.deepEqual(promptRes, { jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+  assert.equal(receivedPrompts[0].text, "Check README");
+  assert.equal(receivedPrompts[0].images.length, 1);
+  assert.deepEqual(
+    notifications.map((n) => n.params.update.sessionUpdate),
+    ["agent_thought_chunk", "tool_call", "tool_call_update", "agent_message_chunk"]
+  );
+
+  // 2. 在途 prompt 取消（session/cancel 通知）
+  const slowPromptPromise = server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "session/prompt",
+    params: {
+      sessionId,
+      prompt: [{ type: "text", text: "slow-cancel task" }]
+    }
+  });
+  await promptStarted;
+
+  // 验证并发重复 prompt 被拒绝
+  const dupPrompt = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "session/prompt",
+    params: { sessionId, prompt: [{ type: "text", text: "concurrent" }] }
+  });
+  assert.equal(dupPrompt.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+
+  const cancelRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    method: "session/cancel",
+    params: { sessionId }
+  });
+  assert.equal(cancelRes, null);
+  const settledSlow = await slowPromptPromise;
+  assert.deepEqual(settledSlow, { jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } });
+  assert.equal(cancelCalled, true);
+});
+
+test("runAcpStdioServer produces pure NDJSON without stdout pollution across PassThrough streams", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-stdio-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const errorOutput = new PassThrough();
+  const stdoutLines = [];
+  const stderrChunks = [];
+
+  output.setEncoding("utf8");
+  errorOutput.setEncoding("utf8");
+  errorOutput.on("data", (d) => stderrChunks.push(d));
+
+  const rl = readline.createInterface({ input: output, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (line.trim()) stdoutLines.push(JSON.parse(line));
+  });
+
+  const controller = runAcpStdioServer({
+    input,
+    output,
+    errorOutput,
+    handleSignals: false,
+    runner: {
+      async runPrompt({ emit, signal }) {
+        emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "streamed" } });
+        if (signal.aborted) return { stopReason: "cancelled" };
+        return { stopReason: "end_turn" };
+      }
+    }
+  });
+  t.after(async () => {
+    rl.close();
+    await controller.close();
+  });
+
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } }) + "\n");
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: workspace } }) + "\n");
+
+  await new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (stdoutLines.length >= 2) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 10);
+  });
+
+  const sessionId = stdoutLines.find((m) => m.id === 2).result.sessionId;
+  input.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "session/prompt",
+      params: { sessionId, prompt: [{ type: "text", text: "hi" }] }
+    }) + "\n"
+  );
+
+  await new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (stdoutLines.some((m) => m.id === 3)) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 10);
+  });
+
+  assert.equal(stdoutLines.some((m) => m.method === "session/update"), true);
+  assert.deepEqual(stdoutLines.find((m) => m.id === 3).result, { stopReason: "end_turn" });
+  assert.equal(stderrChunks.join(""), "");
+});
+
+test("scripts/equaxis.mjs --acp boots with zero stdout pollution and handles JSON-RPC over real stdio", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-cli-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  const cliPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const child = spawn(process.execPath, [cliPath, "--acp", "--profile", "minimal"], {
+    cwd: repoRoot,
+    env: { ...process.env, NO_COLOR: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  });
+
+  const stdoutRawLines = [];
+  const stderrChunks = [];
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (d) => stderrChunks.push(d));
+
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (line.trim()) stdoutRawLines.push(line);
+  });
+
+  t.after(() => {
+    rl.close();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+  });
+
+  const waitForCount = (count, timeoutMs = 10_000) =>
+    new Promise((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
+      const timer = setInterval(() => {
+        if (stdoutRawLines.length >= count) {
+          clearInterval(timer);
+          resolve();
+        } else if (Date.now() > deadline || child.exitCode !== null) {
+          clearInterval(timer);
+          reject(
+            new Error(
+              `Timed out waiting for ${count} JSON-RPC lines (got ${stdoutRawLines.length}); stderr=${stderrChunks.join("")}`
+            )
+          );
+        }
+      }, 15);
+    });
+
+  child.stdin.write(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } }) + "\n"
+  );
+  child.stdin.write(
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: workspace } }) + "\n"
+  );
+  child.stdin.write(
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "unknown/probe" }) + "\n"
+  );
+
+  await waitForCount(3);
+
+  // 所有 stdout 行必须严格为合法 JSON-RPC 2.0，不能混入 banner 或日志
+  const parsed = stdoutRawLines.map((raw) => JSON.parse(raw));
+  const byId = new Map(parsed.filter((m) => m.id !== undefined).map((m) => [m.id, m]));
+  assert.equal(byId.get(1).jsonrpc, "2.0");
+  assert.equal(byId.get(1).result.agentInfo.name, "equaxis");
+  assert.equal(byId.get(1).result.protocolVersion, 1);
+
+  assert.ok(byId.get(2).result.sessionId.startsWith("acp_"));
+  assert.equal(byId.get(3).error.code, JSON_RPC_ERRORS.METHOD_NOT_FOUND);
+
+  const sessionId = byId.get(2).result.sessionId;
+  child.stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "session/set_mode",
+      params: { sessionId, modeId: "plan" }
+    }) + "\n"
+  );
+
+  await waitForCount(5); // current_mode_update 通知 + set_mode 响应
+  const allParsed = stdoutRawLines.map((l) => JSON.parse(l));
+  const modeResp = allParsed.find((m) => m.id === 4);
+  assert.equal(modeResp.result.modeId, "plan");
+  assert.equal(
+    allParsed.some(
+      (m) =>
+        m.method === "session/update" &&
+        m.params?.sessionId === sessionId &&
+        m.params?.update?.sessionUpdate === "current_mode_update" &&
+        m.params?.update?.currentModeId === "plan"
+    ),
+    true
+  );
+
+  child.stdin.end();
+  const exitCode = await new Promise((resolve) => {
+    if (child.exitCode !== null) resolve(child.exitCode);
+    else child.once("exit", (code) => resolve(code));
+  });
+  assert.equal(exitCode, 0);
+});
+
+test("runAcpStdioServer redirects console.log and stdout.write pollution to stderr when owning process.stdout", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-stdout-guard-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  const acpServerUrl = new URL("../src/acp/acp-server.mjs", import.meta.url).href;
+  const inlineScript = `
+    import { runAcpStdioServer } from ${JSON.stringify(acpServerUrl)};
+    const ctrl = runAcpStdioServer({
+      runner: async ({ emit }) => {
+        console.log("DIAG_STDOUT_SHOULD_GO_TO_STDERR");
+        process.stdout.write("RAW_STDOUT_SHOULD_GO_TO_STDERR\\n");
+        emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "clean-ok" } });
+        return { stopReason: "end_turn" };
+      }
+    });
+    await ctrl.closed;
+  `;
+
+  const child = spawn(process.execPath, ["--input-type=module", "-e", inlineScript], {
+    cwd: repoRoot,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  });
+
+  const stdoutLines = [];
+  const stderrChunks = [];
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (d) => stderrChunks.push(d));
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (line.trim()) stdoutLines.push(line);
+  });
+
+  t.after(() => {
+    rl.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: workspace } }) + "\n");
+  await new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (stdoutLines.length >= 1) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 10);
+  });
+  const sessionId = JSON.parse(stdoutLines[0]).result.sessionId;
+  child.stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/prompt",
+      params: { sessionId, prompt: [{ type: "text", text: "probe" }] }
+    }) + "\n"
+  );
+  await new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (stdoutLines.some((l) => JSON.parse(l).id === 2)) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 10);
+  });
+
+  child.stdin.end();
+  await new Promise((resolve) => child.once("exit", resolve));
+
+  for (const line of stdoutLines) {
+    const msg = JSON.parse(line);
+    assert.equal(msg.jsonrpc, "2.0");
+  }
+  const stderrText = stderrChunks.join("");
+  assert.match(stderrText, /DIAG_STDOUT_SHOULD_GO_TO_STDERR/);
+  assert.match(stderrText, /RAW_STDOUT_SHOULD_GO_TO_STDERR/);
+});
+
+test("createAcpServer default Pi runner lazy-loads and bridges Pi --mode rpc events to ACP updates", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-pi-runner-"));
+  const mockPiPath = path.join(tempDir, "mock-pi-rpc.mjs");
+  const spawnLogPath = path.join(tempDir, "pi-spawn.jsonl");
+
+  fs.writeFileSync(
+    mockPiPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const logPath = path.join(process.cwd(), "pi-spawn.jsonl");
+fs.appendFileSync(
+  logPath,
+  JSON.stringify({ mode: process.env.EQUAXIS_DESKTOP_PERMISSION_MODE ?? null, argv: process.argv.slice(2) }) + "\\n",
+  "utf8"
+);
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "from-pi-rpc" }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "tool_execution_start",
+      toolCallId: "pi-tc-1",
+      toolName: "read",
+      args: { path: "README.md" }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "pi-tc-1",
+      isError: false,
+      result: { content: [{ type: "text", text: "ok" }] },
+      durationMs: 12
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const notifications = [];
+  const server = createAcpServer({
+    cliPath: mockPiPath,
+    onNotification: (n) => notifications.push(n)
+  });
+
+  t.after(async () => {
+    await server.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  const sessRes = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: tempDir } });
+  const sessionId = sessRes.result.sessionId;
+
+  // session/new 之前尚未懒加载或启动 Pi 子进程
+  assert.equal(fs.existsSync(spawnLogPath), false);
+
+  const promptRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "session/prompt",
+    params: { sessionId, prompt: [{ type: "text", text: "hello pi" }] }
+  });
+
+  assert.deepEqual(promptRes, { jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+  assert.equal(fs.existsSync(spawnLogPath), true);
+  assert.equal(
+    notifications.some((n) => n.params?.update?.sessionUpdate === "agent_message_chunk" && n.params.update.content.text === "from-pi-rpc"),
+    true
+  );
+  assert.equal(
+    notifications.some((n) => n.params?.update?.sessionUpdate === "tool_call" && n.params.update.toolCallId === "pi-tc-1"),
+    true
+  );
+  assert.equal(
+    notifications.some((n) => n.params?.update?.sessionUpdate === "tool_call_update" && n.params.update.status === "completed"),
+    true
+  );
+});
