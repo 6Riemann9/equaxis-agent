@@ -24,7 +24,7 @@ import type {
   DesktopSettings
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
-import { DesktopRuntime } from "./desktop-runtime.js";
+import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
 import {
@@ -244,7 +244,79 @@ export function registerIpcHandlers(
   });
 }
 
+interface E2eIsolationConfig {
+  disableTray: boolean;
+  userDataDir?: string;
+  runtimeOptions: Partial<DesktopRuntimeOptions>;
+}
+
+/**
+ * 仅在未打包的开发/测试态读取可选 E2E 隔离环境变量，覆盖运行时目录与 CLI 入口；
+ * 打包态或未配置任何 E2E 变量时保持 100% 原生产行为。
+ */
+function resolveE2eIsolationConfig(): E2eIsolationConfig {
+  if (app.isPackaged) {
+    return { disableTray: false, runtimeOptions: {} };
+  }
+
+  const rawHome = process.env.EQUAXIS_E2E_HOME?.trim();
+  const rawCwd = process.env.EQUAXIS_E2E_CWD?.trim();
+  const rawAgentCli = process.env.EQUAXIS_E2E_AGENT_CLI?.trim();
+  const disableTray =
+    process.env.EQUAXIS_E2E_DISABLE_TRAY === "1" ||
+    process.env.EQUAXIS_E2E_DISABLE_TRAY === "true";
+
+  const runtimeOptions: Partial<DesktopRuntimeOptions> = {};
+  if (rawCwd) {
+    runtimeOptions.defaultCwd = path.resolve(rawCwd);
+  }
+  if (rawAgentCli) {
+    runtimeOptions.agentCliPath = path.resolve(rawAgentCli);
+  }
+
+  let userDataDir: string | undefined;
+  if (rawHome) {
+    const e2eHomeDir = path.resolve(rawHome);
+    const equaxisDir = path.join(e2eHomeDir, ".equaxis");
+    const piAgentDir = path.join(e2eHomeDir, ".pi", "agent");
+    userDataDir = path.join(e2eHomeDir, "electron-user-data");
+    fs.mkdirSync(equaxisDir, { recursive: true });
+    fs.mkdirSync(piAgentDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    if (!process.env.PI_CODING_AGENT_DIR?.trim()) {
+      process.env.PI_CODING_AGENT_DIR = piAgentDir;
+    }
+    if (!process.env.EQUAXIS_HOME?.trim()) {
+      process.env.EQUAXIS_HOME = e2eHomeDir;
+    }
+
+    Object.assign(runtimeOptions, {
+      settingsFile: path.join(equaxisDir, "desktop-settings.json"),
+      projectsFile: path.join(equaxisDir, "desktop-projects.json"),
+      uiStateFile: path.join(equaxisDir, "desktop-ui-state.json"),
+      hooksGlobalFile: path.join(equaxisDir, "hooks.json"),
+      mcpServersFile: path.join(equaxisDir, "mcp-servers.json"),
+      userSkillsDir: path.join(equaxisDir, "skills"),
+      schedulesFile: path.join(equaxisDir, "desktop-schedules.json"),
+      scheduleRunsFile: path.join(equaxisDir, "desktop-schedule-runs.json"),
+      connectorPoliciesFile: path.join(equaxisDir, "desktop-connector-policies.json"),
+      sshConfigFile: path.join(e2eHomeDir, ".ssh", "config"),
+      scratchSessionsDir: path.join(equaxisDir, "scratch-sessions"),
+      teleportStateDir: path.join(equaxisDir, "teleport"),
+      piAgentHomeDir: piAgentDir
+    });
+  }
+
+  return { disableTray, userDataDir, runtimeOptions };
+}
+
 async function bootstrapElectronApp(): Promise<void> {
+  const e2eConfig = resolveE2eIsolationConfig();
+  if (e2eConfig.userDataDir) {
+    app.setPath("userData", e2eConfig.userDataDir);
+  }
+
   const desktopRoot = resolveDesktopRoot(import.meta.url);
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const preloadPath = path.resolve(currentDir, "../preload/index.cjs");
@@ -252,9 +324,11 @@ async function bootstrapElectronApp(): Promise<void> {
 
   let mainWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
-  let trayEnabled = true;
+  let trayEnabled = !e2eConfig.disableTray;
   let powerBlockerId: number | null = null;
-  let currentSettings: DesktopSettings = readDesktopSettings();
+  let currentSettings: DesktopSettings = readDesktopSettings(
+    e2eConfig.runtimeOptions.settingsFile
+  );
   const runningSessions = new Set<string>();
   let isQuitting = false;
   let electronReady = false;
@@ -365,20 +439,22 @@ async function bootstrapElectronApp(): Promise<void> {
       // ignore login item unsupported error
     }
 
-    try {
-      globalShortcut.unregisterAll();
-      const rawShortcut = settings.system.quickEntryShortcut?.trim();
-      if (rawShortcut) {
-        const accelerator = rawShortcut.replace(/\bCtrl\b/gi, "CommandOrControl");
-        globalShortcut.register(accelerator, () => {
-          void showOrCreateWindow();
-        });
+    if (!e2eConfig.disableTray) {
+      try {
+        globalShortcut.unregisterAll();
+        const rawShortcut = settings.system.quickEntryShortcut?.trim();
+        if (rawShortcut) {
+          const accelerator = rawShortcut.replace(/\bCtrl\b/gi, "CommandOrControl");
+          globalShortcut.register(accelerator, () => {
+            void showOrCreateWindow();
+          });
+        }
+      } catch {
+        // ignore invalid or conflicted OS shortcut
       }
-    } catch {
-      // ignore invalid or conflicted OS shortcut
     }
 
-    trayEnabled = Boolean(settings.system.systemTray);
+    trayEnabled = !e2eConfig.disableTray && Boolean(settings.system.systemTray);
     if (trayEnabled) {
       ensureTrayCreated();
       void trayRefreshController.refreshNow();
@@ -426,6 +502,7 @@ async function bootstrapElectronApp(): Promise<void> {
   };
 
   const runtime = new DesktopRuntime({
+    ...e2eConfig.runtimeOptions,
     desktopRoot,
     onSettingsChanged: (nextSettings) => {
       applySystemSettings(nextSettings);

@@ -292,6 +292,14 @@ jobs:
       - name: Desktop smoke suite
         run: npm run smoke:desktop
 
+      - name: Desktop Electron E2E regression (Playwright · Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1440x920x24" npm --prefix desktop run test:e2e
+
+      - name: Desktop Electron E2E regression (Playwright · Windows)
+        if: runner.os == 'Windows'
+        run: npm --prefix desktop run test:e2e
+
   verify-summary:
     name: Verify All
     needs: [changes, core, native, desktop]
