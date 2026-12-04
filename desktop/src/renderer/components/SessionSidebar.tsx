@@ -22,8 +22,9 @@ import {
   Users,
   X
 } from "lucide-react";
-import type { DesktopSessionInfo } from "@shared/protocol";
+import type { DesktopSessionInfo, GitWorktreeInfo } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
+import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import {
   orderQuickSwitchSessions,
@@ -39,7 +40,16 @@ import {
   useSpringIndicator,
   type SpringController
 } from "../lib/spring";
+import {
+  findMainWorktree,
+  findSessionWorktree,
+  normalizeWorktreePath,
+  resolveMainBranch,
+  resolveWorktreeExitPlan,
+  type WorktreeExitAction
+} from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { WorktreeExitModal } from "./WorktreeExitModal";
 
 type ViewSubmenu = "group" | "sort" | "show" | null;
 
@@ -91,15 +101,24 @@ export const SessionSidebar: React.FC = () => {
   const archiveSession = useDesktopStore((s) => s.archiveSession);
   const renameSession = useDesktopStore((s) => s.renameSession);
   const deleteSession = useDesktopStore((s) => s.deleteSession);
+  const removeWorktree = useDesktopStore((s) => s.removeWorktree);
+  const switchWorkspace = useDesktopStore((s) => s.switchWorkspace);
   const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
 
   const isZh = locale === "zh";
   const [sortBy, setSortBy] = useState<SessionSortBy>(readSessionSortBy);
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
+  const [worktreeExitPrompt, setWorktreeExitPrompt] = useState<{
+    action: WorktreeExitAction;
+    session: DesktopSessionInfo;
+    worktree: GitWorktreeInfo;
+    worktrees: GitWorktreeInfo[];
+  } | null>(null);
   const [showSearch, setShowSearch] = useState(false);
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const exitingSessionsRef = useRef<Set<string>>(new Set());
 
   const modeBarRef = useRef<HTMLDivElement>(null);
   const modePillRef = useSpringIndicator<"chat" | "code">({
@@ -320,6 +339,109 @@ export const SessionSidebar: React.FC = () => {
     const nextTitle = editingTitle.trim();
     setEditingSessionId(null);
     await renameSession(sessionId, nextTitle);
+  };
+
+  const executeSessionExitAction = async (
+    action: WorktreeExitAction,
+    sessionId: string
+  ) => {
+    if (action === "archive") {
+      await archiveSession(sessionId, true);
+    } else {
+      await deleteSession(sessionId);
+    }
+  };
+
+  const removeSessionWorktree = async (
+    sessionCwd: string,
+    wt: GitWorktreeInfo,
+    allWorktrees: readonly GitWorktreeInfo[],
+    force: boolean
+  ) => {
+    const currentStoreCwd = useDesktopStore.getState().cwd;
+    const mainWt = findMainWorktree(allWorktrees);
+    const anyMainWt = allWorktrees.find((w) => w.isMain) ?? null;
+    const normWt = normalizeWorktreePath(wt.path);
+    const normStoreCwd = normalizeWorktreePath(currentStoreCwd);
+
+    // 若当前活跃工作区正是即将移除的 Worktree，先切回主工作树避免 Windows 目录句柄占用导致移除失败
+    if (normStoreCwd === normWt && mainWt && normalizeWorktreePath(mainWt.path) !== normWt) {
+      await switchWorkspace(mainWt.path);
+      await removeWorktree(wt.path, force);
+      return;
+    }
+
+    // 若当前活跃工作区位于同一仓库的其他目录，直接通过 store action 移除并同步刷新工作树状态
+    if (
+      normStoreCwd !== normWt &&
+      allWorktrees.some((w) => normalizeWorktreePath(w.path) === normStoreCwd)
+    ) {
+      await removeWorktree(wt.path, force);
+      return;
+    }
+
+    // 待退出会话属于其他仓库时，以该仓库主目录作为 cwd 调用移除 RPC，避免意外切换当前工作区
+    await getDesktopClient().gitWorktreeRemove({
+      cwd: mainWt?.path ?? anyMainWt?.path ?? sessionCwd,
+      worktreePath: wt.path,
+      force
+    });
+  };
+
+  const handleSessionExit = async (
+    action: WorktreeExitAction,
+    session: DesktopSessionInfo
+  ) => {
+    if (exitingSessionsRef.current.has(session.id)) return;
+    exitingSessionsRef.current.add(session.id);
+    try {
+      if (!session.cwd) {
+        await executeSessionExitAction(action, session.id);
+        return;
+      }
+
+      const worktrees = await getDesktopClient()
+        .gitWorktrees({ cwd: session.cwd })
+        .catch(() => [] as GitWorktreeInfo[]);
+      const matchedWorktree = findSessionWorktree(session.cwd, worktrees);
+      const plan = resolveWorktreeExitPlan(action, matchedWorktree);
+
+      if (plan === "none" || !matchedWorktree) {
+        await executeSessionExitAction(action, session.id);
+        return;
+      }
+
+      if (plan === "auto-clean") {
+        try {
+          await removeSessionWorktree(session.cwd, matchedWorktree, worktrees, false);
+        } catch {
+          const refreshed = await getDesktopClient()
+            .gitWorktrees({ cwd: session.cwd })
+            .catch(() => [] as GitWorktreeInfo[]);
+          const latestWt = findSessionWorktree(session.cwd, refreshed);
+          if (latestWt) {
+            setWorktreeExitPrompt({
+              action,
+              session,
+              worktree: latestWt,
+              worktrees: refreshed
+            });
+            return;
+          }
+        }
+        await executeSessionExitAction(action, session.id);
+        return;
+      }
+
+      setWorktreeExitPrompt({
+        action,
+        session,
+        worktree: matchedWorktree,
+        worktrees
+      });
+    } finally {
+      exitingSessionsRef.current.delete(session.id);
+    }
   };
 
   const isDefaultView =
@@ -988,9 +1110,14 @@ export const SessionSidebar: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              const sid = rowMenu.session.id;
+              const target = rowMenu.session;
+              const isArchived = Boolean(sessionMeta[target.id]?.archived);
               setRowMenu(null);
-              void archiveSession(sid);
+              if (isArchived) {
+                void archiveSession(target.id, false);
+              } else {
+                void handleSessionExit("archive", target);
+              }
             }}
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
           >
@@ -1013,10 +1140,10 @@ export const SessionSidebar: React.FC = () => {
                 type="button"
                 data-testid="confirm-delete-session-btn"
                 onClick={() => {
-                  const sid = rowMenu.session.id;
+                  const target = rowMenu.session;
                   setConfirmDeleteSessionId(null);
                   setRowMenu(null);
-                  void deleteSession(sid);
+                  void handleSessionExit("delete", target);
                 }}
                 className="flex-1 rounded-md bg-red-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
               >
@@ -1056,6 +1183,28 @@ export const SessionSidebar: React.FC = () => {
           <span>{translate(locale, "settingsLabel")}</span>
         </button>
       </div>
+
+      <WorktreeExitModal
+        open={Boolean(worktreeExitPrompt)}
+        action={worktreeExitPrompt?.action ?? "archive"}
+        session={worktreeExitPrompt?.session ?? null}
+        worktree={worktreeExitPrompt?.worktree ?? null}
+        mainBranch={
+          worktreeExitPrompt ? resolveMainBranch(worktreeExitPrompt.worktrees) : "main"
+        }
+        onRemoveWorktree={
+          worktreeExitPrompt
+            ? (wt, force) =>
+                removeSessionWorktree(
+                  worktreeExitPrompt.session.cwd,
+                  wt,
+                  worktreeExitPrompt.worktrees,
+                  force
+                )
+            : undefined
+        }
+        onClose={() => setWorktreeExitPrompt(null)}
+      />
     </aside>
   );
 };
