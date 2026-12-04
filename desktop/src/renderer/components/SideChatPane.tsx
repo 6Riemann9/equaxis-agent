@@ -88,7 +88,10 @@ export const SideChatPane: React.FC = () => {
           sideChatMessages.map((msg) =>
             msg.role === "user" ? (
               <div key={msg.id} className="flex justify-end">
-                <div className="max-w-[88%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+                <div
+                  className="max-w-[88%] rounded-2xl bg-[var(--bg-surface)]/92 px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap"
+                  style={{ fontFamily: "var(--font-response)" }}
+                >
                   {msg.text}
                 </div>
               </div>
@@ -111,7 +114,7 @@ export const SideChatPane: React.FC = () => {
                           return (
                             <code
                               {...rest}
-                              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1 py-0.5 font-mono text-[11.5px] text-[var(--accent-primary)]"
+                              className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[11.5px] text-[var(--accent-primary)]"
                             >
                               {children}
                             </code>

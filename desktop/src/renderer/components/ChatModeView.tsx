@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   ArrowDown,
-  Brain
+  ChevronDown
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView } from "@shared/protocol";
 import { resolveChatFileTarget } from "../lib/chat-file-links";
@@ -40,7 +40,7 @@ const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => {
               return (
                 <code
                   {...rest}
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--accent-primary)]"
+                  className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--accent-primary)]"
                 >
                   {children}
                 </code>
@@ -163,17 +163,20 @@ const ThinkingFold: React.FC<{
   };
 
   return (
-    <div className="mb-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70">
-      <div className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
+    <div className="mb-3">
+      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/75">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium"
         >
-          <Brain
-            className={`h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)] ${streaming ? "animate-pulse" : ""}`}
+          <EquaxisMark
+            className="h-4 w-4 shrink-0"
+            thinking={Boolean(streaming)}
           />
-          <span className="truncate">{isZh ? "思考过程" : "Thinking process"}</span>
+          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>
+            {isZh ? "思考过程" : "Thinking process"}
+          </span>
         </button>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -182,7 +185,7 @@ const ThinkingFold: React.FC<{
               type="button"
               data-testid="thinking-follow-btn"
               onClick={handleResumeFollow}
-              className="rounded border border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
+              className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
             >
               {isZh ? "跟随最新" : "Follow"}
             </button>
@@ -190,9 +193,16 @@ const ThinkingFold: React.FC<{
           <button
             type="button"
             onClick={() => setOpen((v) => !v)}
-            className="tabular-nums font-mono text-[10.5px] text-[var(--text-muted)]"
+            className="inline-flex items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
           >
-            {thinking.length} {isZh ? "字" : "chars"} {open ? "▲" : "▼"}
+            <span>
+              {thinking.length} {isZh ? "字" : "chars"}
+            </span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                open ? "rotate-180" : ""
+              }`}
+            />
           </button>
         </div>
       </div>
@@ -204,7 +214,12 @@ const ThinkingFold: React.FC<{
             programmaticRef.current = false;
           }}
           onScroll={handleBodyScroll}
-          className="max-h-56 overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none]"
+          className={`mt-1 ml-2 max-h-60 overflow-y-auto overscroll-contain border-l-2 pl-3.5 py-1 text-[12.5px] leading-[1.72] whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none] ${
+            streaming
+              ? "border-[var(--accent-primary)]/45"
+              : "border-[var(--border-subtle)]/85"
+          }`}
+          style={{ fontFamily: "var(--font-response)" }}
         >
           {thinking}
         </div>
@@ -223,7 +238,7 @@ const ChatMessageItem: React.FC<{
   if (message.role === "system") {
     return (
       <div className={`mx-auto w-full ${widthClass}`}>
-        <div className="flex items-start gap-2.5 rounded-xl border border-[var(--accent-primary)]/30 bg-[var(--accent-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
+        <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--accent-primary)] bg-[var(--accent-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
           <div className="whitespace-pre-wrap leading-relaxed">{message.text}</div>
         </div>
@@ -233,15 +248,18 @@ const ChatMessageItem: React.FC<{
 
   if (message.role === "user") {
     return (
-      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2`}>
-        <div className="max-w-[82%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--text-primary)]">
+      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2.5 py-1`}>
+        <div
+          className="max-w-[82%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)]"
+          style={{ fontFamily: "var(--font-response)" }}
+        >
           <div className="whitespace-pre-wrap">{message.text}</div>
           <MessageAttachmentsList attachments={message.attachments} />
         </div>
         {userAvatar && (
           <span
             aria-hidden="true"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[11px] font-semibold text-[var(--accent-primary)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent-primary)]"
           >
             {userAvatar.slice(0, 2)}
           </span>
@@ -253,15 +271,15 @@ const ChatMessageItem: React.FC<{
   return (
     <div className={`mx-auto w-full ${widthClass}`}>
       <div className="flex items-start gap-3">
-        <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--text-primary)]">
-          <EquaxisMark className="h-3.5 w-3.5" />
+        <div className="mt-0.5 shrink-0 text-[var(--text-primary)]">
+          <EquaxisMark className="h-4.5 w-4.5" thinking={Boolean(message.streaming)} />
         </div>
         <div className="min-w-0 flex-1">
           <div className="mb-1.5 flex items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
-            <span className="font-medium text-[var(--text-secondary)]">Equaxis</span>
+            <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
             {message.modelLabel && (
-              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px]">
-                {message.modelLabel}
+              <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                · {message.modelLabel}
               </span>
             )}
             {message.streaming && (

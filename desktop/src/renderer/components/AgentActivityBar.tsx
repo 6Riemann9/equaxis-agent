@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { Loader2, Square } from "lucide-react";
+import { Square } from "lucide-react";
 import type { ChatMessage } from "@shared/protocol";
 import { deriveAgentActivity, formatElapsedCompact } from "../lib/agent-activity";
+import { EquaxisMark } from "./EquaxisMark";
 
 export interface AgentActivityBarProps {
   isRunning: boolean;
@@ -37,11 +38,10 @@ export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
   return (
     <div
       data-testid="agent-activity-bar"
-      className={`mx-auto flex w-full ${widthClass} items-center justify-between gap-3 rounded-xl border border-[var(--status-ok)]/35 bg-[var(--bg-surface)]/95 px-3.5 py-2 text-[12px]`}
+      className={`mx-auto flex w-full ${widthClass} items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface)]/78 px-3.5 py-2 text-[12px] ring-1 ring-[var(--border-subtle)]/70 backdrop-blur-sm`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--status-ok)]" />
-        <span className="animate-equaxis-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
+        <EquaxisMark className="h-4 w-4 shrink-0" thinking />
         <span className="shrink-0 font-medium text-[var(--text-primary)]">{activity.label}</span>
         {activity.detail && (
           <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
@@ -51,13 +51,13 @@ export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
       </div>
 
       <div className="flex shrink-0 items-center gap-2.5">
-        <span className="tabular-nums font-mono text-[11px] text-[var(--text-secondary)]">
+        <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
           {elapsed}
         </span>
         <button
           type="button"
           onClick={onAbort}
-          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-chrome)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--status-danger)]/50 hover:text-[var(--status-danger)]"
+          className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)]/85 px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
         >
           <Square className="h-2.5 w-2.5 fill-current" />
           <span>{locale === "zh" ? "停止" : "Stop"}</span>
