@@ -75,7 +75,19 @@ test("loopback Host and Origin header validators block DNS rebinding & cross-sit
 });
 
 test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin, Content-Type, and workspace ACL", async (t) => {
-  const handle = await startDesktopBridgeServer({ port: 0, defaultCwd: repoRoot });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-bs-state-"));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const handle = await startDesktopBridgeServer({
+    port: 0,
+    runtime: new DesktopRuntime({
+      desktopRoot,
+      repoRoot,
+      defaultCwd: repoRoot,
+      uiStateFile: path.join(stateDir, "ui-state.json"),
+      autoStartScheduleRunner: false
+    }),
+    ownsRuntime: true
+  });
   t.after(async () => {
     await handle.close();
   });
