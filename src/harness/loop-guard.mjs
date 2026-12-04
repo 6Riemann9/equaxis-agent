@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { StaleEditGuard } from "#sandbox/workspace-guard";
-import { isOutsideWorkspace, RISK, validateToolInput } from "../policy.mjs";
+import { isOutsideWorkspace, resolveConnectorToolPolicy, RISK, validateToolInput } from "../policy.mjs";
 import { evaluateResultContract } from "../tool-contract.mjs";
 import { registerRepairAttempt, validationFeedback } from "../tool-repair.mjs";
 
@@ -224,10 +224,18 @@ function parseConnectorPolicies(rawPoliciesJson) {
 }
 
 /**
- * 基于连接器策略映射评估工具调用策略（精确名 > 类别映射 > MCP 前缀）。
+ * 基于连接器策略映射评估工具调用策略（复用 src/policy.mjs 优先级：
+ * 精确工具级规则 > Server 级规则 > Server 通配符规则 > 原有类别映射兜底）。
+ *
  * @param {string} toolName
  * @param {string | undefined} [rawPoliciesJson]
- * @returns {{ matched: boolean; connector?: string; policy?: "allow" | "ask" | "block" }}
+ * @returns {{
+ *   matched: boolean;
+ *   connector?: string;
+ *   policy?: "allow" | "ask" | "block";
+ *   scope?: "tool" | "server" | "wildcard" | "category";
+ *   matchedRule?: string;
+ * }}
  */
 export function evaluateConnectorPolicy(
   toolName,
@@ -237,62 +245,23 @@ export function evaluateConnectorPolicy(
   const rawName = typeof toolName === "string" ? toolName.trim() : "";
   if (!rawName || policies.size === 0) return { matched: false };
 
-  const lower = rawName.toLowerCase();
-  const exact = policies.get(lower);
-  if (exact) return { matched: true, connector: exact.connector, policy: exact.policy };
-
-  const candidates = [];
-  if (lower.startsWith("web_search")) {
-    candidates.push("search", "firecrawl", "browser");
-  } else if (lower === "web_crawl" || lower === "web_fetch") {
-    candidates.push("web-crawler", "browser", "search", "firecrawl");
-  } else if (lower.startsWith("web_")) {
-    candidates.push("browser", "search", "firecrawl");
-  } else if (lower === "browser" || lower.startsWith("browser_") || lower.startsWith("playwright_")) {
-    candidates.push("browser");
-  } else if (lower.startsWith("firecrawl")) {
-    candidates.push("firecrawl", "search");
-  } else if (lower.startsWith("fetch")) {
-    candidates.push("search", "firecrawl");
-  } else if (lower === "read" || lower === "write" || lower === "edit") {
-    candidates.push("filesystem");
-  } else if (lower === "bash" || lower === "powershell") {
-    candidates.push("shell");
-  } else if (lower.startsWith("github") || lower.startsWith("gh_")) {
-    candidates.push("github");
-  } else if (lower.startsWith("lsp")) {
-    candidates.push("lsp-adapter", "mcp-bridge", "lsp");
-  } else if (lower.startsWith("dap")) {
-    candidates.push("dap-adapter", "mcp-bridge", "dap");
-  } else if (lower.startsWith("advisor")) {
-    candidates.push("mcp-bridge", "advisor");
-  } else if (lower === "memory" || lower.startsWith("memory_")) {
-    candidates.push("memory-mcp", "memory");
-  } else if (lower.startsWith("companion_")) {
-    candidates.push("companion");
+  const resolved = resolveConnectorToolPolicy(rawName, policies);
+  if (!resolved.matched || !resolved.connector || !resolved.policy) {
+    return { matched: false };
   }
 
-  // MCP 工具名：<connector>_* / mcp_<connector>_* / mcp__<connector>__*
-  if (lower.startsWith("mcp__")) {
-    const rest = lower.slice(5);
-    const sep = rest.indexOf("__");
-    if (sep > 0) candidates.push(rest.slice(0, sep));
-  } else if (lower.startsWith("mcp_")) {
-    const rest = lower.slice(4);
-    for (let idx = rest.lastIndexOf("_"); idx > 0; idx = rest.lastIndexOf("_", idx - 1)) {
-      candidates.push(rest.slice(0, idx));
-    }
-  } else {
-    for (let idx = lower.lastIndexOf("_"); idx > 0; idx = lower.lastIndexOf("_", idx - 1)) {
-      candidates.push(lower.slice(0, idx));
-    }
-  }
-
-  for (const cand of candidates) {
-    const entry = policies.get(cand);
-    if (entry) return { matched: true, connector: entry.connector, policy: entry.policy };
-  }
-  return { matched: false };
+  /** @type {{ matched: boolean; connector?: string; policy?: "allow" | "ask" | "block"; scope?: "tool" | "server" | "wildcard" | "category"; matchedRule?: string }} */
+  const result = {
+    matched: true,
+    connector: resolved.connector,
+    policy: resolved.policy
+  };
+  // 以不可枚举属性附加 scope 与 matchedRule，兼顾既有 assert.deepEqual 契约与扩展调用方读取
+  Object.defineProperties(result, {
+    scope: { value: resolved.scope, enumerable: false, configurable: true },
+    matchedRule: { value: resolved.matchedRule, enumerable: false, configurable: true }
+  });
+  return result;
 }
 
 function extractContentJsonObject(content) {

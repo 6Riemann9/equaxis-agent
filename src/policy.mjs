@@ -25,12 +25,417 @@ export function policyRuleVersion(config) {
       limits: config.limits ?? null,
       policy: config.policy ?? null,
       allowlist: config.allowlist ?? config.commandAllowlist ?? null,
-      protectedPaths: config.protectedPaths ?? config.protectPaths ?? null
+      protectedPaths: config.protectedPaths ?? config.protectPaths ?? null,
+      ...(config.connectorPolicies !== undefined ? { connectorPolicies: config.connectorPolicies } : {})
     };
     return createHash("sha256").update(JSON.stringify(subset)).digest("hex").slice(0, 16);
   } catch {
     return "unversioned";
   }
+}
+
+const VALID_CONNECTOR_POLICIES = new Set(["allow", "ask", "block"]);
+
+/**
+ * 解析工具名称中的连接器 / MCP 目标信息。
+ * 支持识别标准工具名、`mcp__<server>__<tool>`、`mcp_<server>_<tool>`、`<server>:<tool>`、`<server>/<tool>`。
+ *
+ * @param {string} toolName
+ * @returns {{
+ *   raw: string;
+ *   normalized: string;
+ *   kind: "mcp" | "wildcard" | "standard" | "invalid";
+ *   format: "mcp-double" | "mcp-single" | "colon" | "slash" | "standard" | "invalid";
+ *   server: string | null;
+ *   tool: string | null;
+ *   isWildcard: boolean;
+ *   serverCandidates: string[];
+ *   candidates: Array<{ server: string; tool: string }>;
+ * }}
+ */
+export function parseConnectorToolTarget(toolName) {
+  const raw = typeof toolName === "string" ? toolName.trim() : "";
+  if (!raw || /[\s\u0000-\u001f\u007f]/.test(raw)) {
+    return {
+      raw: "",
+      normalized: "",
+      kind: "invalid",
+      format: "invalid",
+      server: null,
+      tool: null,
+      isWildcard: false,
+      serverCandidates: [],
+      candidates: []
+    };
+  }
+
+  const normalized = raw.toLowerCase();
+
+  // 1) mcp__<server>__<tool>
+  if (normalized.startsWith("mcp__")) {
+    const rest = raw.slice(5);
+    const sep = rest.indexOf("__");
+    if (sep > 0 && sep + 2 < rest.length) {
+      const server = rest.slice(0, sep);
+      const tool = rest.slice(sep + 2);
+      const isWildcard = tool === "*";
+      return {
+        raw,
+        normalized,
+        kind: isWildcard ? "wildcard" : "mcp",
+        format: "mcp-double",
+        server,
+        tool,
+        isWildcard,
+        serverCandidates: [server],
+        candidates: [{ server, tool }]
+      };
+    }
+  }
+
+  // 2) <server>:<tool>（含 <server>:* 通配）
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx > 0 && colonIdx + 1 < raw.length && !raw.slice(0, colonIdx).includes("/")) {
+    const server = raw.slice(0, colonIdx);
+    const tool = raw.slice(colonIdx + 1);
+    const isWildcard = tool === "*";
+    return {
+      raw,
+      normalized,
+      kind: isWildcard ? "wildcard" : "mcp",
+      format: "colon",
+      server,
+      tool,
+      isWildcard,
+      serverCandidates: [server],
+      candidates: [{ server, tool }]
+    };
+  }
+
+  // 3) <server>/<tool>
+  const slashIdx = raw.indexOf("/");
+  if (slashIdx > 0 && slashIdx + 1 < raw.length && !raw.slice(0, slashIdx).includes(":")) {
+    const server = raw.slice(0, slashIdx);
+    const tool = raw.slice(slashIdx + 1);
+    const isWildcard = tool === "*";
+    return {
+      raw,
+      normalized,
+      kind: isWildcard ? "wildcard" : "mcp",
+      format: "slash",
+      server,
+      tool,
+      isWildcard,
+      serverCandidates: [server],
+      candidates: [{ server, tool }]
+    };
+  }
+
+  // 4) mcp_<server>_<tool>（单下划线需枚举全部切分点，兼容 server 或 tool 含下划线）
+  if (normalized.startsWith("mcp_")) {
+    const rest = raw.slice(4);
+    const firstSep = rest.indexOf("_");
+    if (firstSep > 0 && firstSep + 1 < rest.length) {
+      /** @type {Array<{ server: string; tool: string }>} */
+      const candidates = [];
+      /** @type {string[]} */
+      const serverCandidates = [];
+      for (let idx = rest.lastIndexOf("_"); idx > 0; idx = rest.lastIndexOf("_", idx - 1)) {
+        const srv = rest.slice(0, idx);
+        const tl = rest.slice(idx + 1);
+        if (srv && tl) {
+          candidates.push({ server: srv, tool: tl });
+          serverCandidates.push(srv);
+        }
+      }
+      const server = rest.slice(0, firstSep);
+      const tool = rest.slice(firstSep + 1);
+      const isWildcard = tool === "*";
+      return {
+        raw,
+        normalized,
+        kind: isWildcard ? "wildcard" : "mcp",
+        format: "mcp-single",
+        server,
+        tool,
+        isWildcard,
+        serverCandidates,
+        candidates
+      };
+    }
+  }
+
+  // 5) 标准工具名
+  return {
+    raw,
+    normalized,
+    kind: "standard",
+    format: "standard",
+    server: null,
+    tool: raw,
+    isWildcard: false,
+    serverCandidates: [],
+    candidates: []
+  };
+}
+
+/**
+ * 将策略输入（JSON 字符串、Record、Array<{id,policy}> 或 Map）规范化为小写键查找表。
+ *
+ * @param {unknown} policies
+ * @returns {Map<string, { rule: string; policy: "allow" | "ask" | "block" }>}
+ */
+function normalizeConnectorPolicies(policies) {
+  /** @type {Map<string, { rule: string; policy: "allow" | "ask" | "block" }>} */
+  const map = new Map();
+  if (!policies) return map;
+
+  let source = policies;
+  if (typeof source === "string") {
+    const trimmed = source.trim();
+    if (!trimmed) return map;
+    try {
+      source = JSON.parse(trimmed);
+    } catch {
+      return map;
+    }
+  }
+
+  const addEntry = (rawKey, rawPolicy) => {
+    const key = typeof rawKey === "string" ? rawKey.trim() : "";
+    const policy = typeof rawPolicy === "string" ? rawPolicy.trim().toLowerCase() : "";
+    if (!key || !VALID_CONNECTOR_POLICIES.has(policy)) return;
+    map.set(key.toLowerCase(), {
+      rule: key,
+      policy: /** @type {"allow" | "ask" | "block"} */ (policy)
+    });
+  };
+
+  if (source instanceof Map) {
+    for (const [k, v] of source.entries()) {
+      if (v && typeof v === "object") {
+        addEntry(v.connector ?? v.rule ?? k, v.policy);
+      } else {
+        addEntry(k, v);
+      }
+    }
+    return map;
+  }
+
+  if (Array.isArray(source)) {
+    for (const item of source) {
+      if (item && typeof item === "object") {
+        addEntry(item.id ?? item.connector, item.policy);
+      }
+    }
+    return map;
+  }
+
+  if (typeof source === "object") {
+    for (const [key, val] of Object.entries(source)) {
+      addEntry(key, val);
+    }
+  }
+
+  return map;
+}
+
+/**
+ * 获取标准工具名对应的传统类别连接器候选列表。
+ *
+ * @param {string} lowerToolName
+ * @returns {string[]}
+ */
+function getConnectorCategoryCandidates(lowerToolName) {
+  /** @type {string[]} */
+  const candidates = [];
+  if (lowerToolName.startsWith("web_search")) {
+    candidates.push("search", "firecrawl", "browser");
+  } else if (lowerToolName === "web_crawl" || lowerToolName === "web_fetch") {
+    candidates.push("web-crawler", "browser", "search", "firecrawl");
+  } else if (lowerToolName.startsWith("web_")) {
+    candidates.push("browser", "search", "firecrawl");
+  } else if (
+    lowerToolName === "browser" ||
+    lowerToolName.startsWith("browser_") ||
+    lowerToolName.startsWith("playwright_")
+  ) {
+    candidates.push("browser");
+  } else if (lowerToolName.startsWith("firecrawl")) {
+    candidates.push("firecrawl", "search");
+  } else if (lowerToolName.startsWith("fetch")) {
+    candidates.push("search", "firecrawl");
+  } else if (lowerToolName === "read" || lowerToolName === "write" || lowerToolName === "edit") {
+    candidates.push("filesystem");
+  } else if (lowerToolName === "bash" || lowerToolName === "powershell") {
+    candidates.push("shell");
+  } else if (lowerToolName.startsWith("github") || lowerToolName.startsWith("gh_")) {
+    candidates.push("github");
+  } else if (lowerToolName.startsWith("lsp")) {
+    candidates.push("lsp-adapter", "mcp-bridge", "lsp");
+  } else if (lowerToolName.startsWith("dap")) {
+    candidates.push("dap-adapter", "mcp-bridge", "dap");
+  } else if (lowerToolName.startsWith("advisor")) {
+    candidates.push("mcp-bridge", "advisor");
+  } else if (lowerToolName === "memory" || lowerToolName.startsWith("memory_")) {
+    candidates.push("memory-mcp", "memory");
+  } else if (lowerToolName.startsWith("companion_")) {
+    candidates.push("companion");
+  }
+  return candidates;
+}
+
+/**
+ * 解析工具调用命中的连接器/MCP 策略。
+ * 严格优先级：
+ *   1. 精确工具级规则（完整工具名 / `<server>:<tool>` / `<server>/<tool>`）
+ *   2. Server 级规则（`<server>`）
+ *   3. Server 通配符规则（`<server>:*`）
+ *   4. 原有类别映射与下划线前缀兜底
+ *
+ * @param {string} toolName
+ * @param {unknown} policies
+ * @returns {{
+ *   matched: boolean;
+ *   connector?: string;
+ *   policy?: "allow" | "ask" | "block";
+ *   scope?: "tool" | "server" | "wildcard" | "category";
+ *   matchedRule?: string;
+ * }}
+ */
+export function resolveConnectorToolPolicy(toolName, policies) {
+  const target = parseConnectorToolTarget(toolName);
+  const policyMap = normalizeConnectorPolicies(policies);
+  if (!target.raw || policyMap.size === 0) return { matched: false };
+
+  const categoryCandidates = getConnectorCategoryCandidates(target.normalized);
+
+  // 1. 精确工具级规则（通配符目标跳过此层，交由 Server / 通配符层级匹配）
+  if (!target.isWildcard) {
+    const fullMatch = policyMap.get(target.normalized);
+    if (fullMatch) {
+      return {
+        matched: true,
+        connector: target.server ?? fullMatch.rule,
+        policy: fullMatch.policy,
+        scope: "tool",
+        matchedRule: fullMatch.rule
+      };
+    }
+
+    for (const cand of target.candidates) {
+      const s = cand.server.toLowerCase();
+      const t = cand.tool.toLowerCase();
+      const toolRules = [
+        `${s}:${t}`,
+        `${s}/${t}`,
+        `mcp__${s}__${t}`,
+        `mcp_${s}_${t}`
+      ];
+      for (const candidateKey of toolRules) {
+        const entry = policyMap.get(candidateKey);
+        if (entry) {
+          return {
+            matched: true,
+            connector: cand.server,
+            policy: entry.policy,
+            scope: "tool",
+            matchedRule: entry.rule
+          };
+        }
+      }
+    }
+
+    // 标准工具名支持通过 `<category>:<tool>` / `<category>/<tool>` 配置细粒度覆写
+    if (target.candidates.length === 0) {
+      for (const cat of categoryCandidates) {
+        const catToolEntry =
+          policyMap.get(`${cat}:${target.normalized}`) ??
+          policyMap.get(`${cat}/${target.normalized}`);
+        if (catToolEntry) {
+          return {
+            matched: true,
+            connector: cat,
+            policy: catToolEntry.policy,
+            scope: "tool",
+            matchedRule: catToolEntry.rule
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Server 级规则（`<server>`）
+  for (const srv of target.serverCandidates) {
+    const entry = policyMap.get(srv.toLowerCase());
+    if (entry) {
+      return {
+        matched: true,
+        connector: entry.rule,
+        policy: entry.policy,
+        scope: "server",
+        matchedRule: entry.rule
+      };
+    }
+  }
+
+  // 3. Server 通配符规则（`<server>:*` / `<server>/*`）
+  for (const srv of target.serverCandidates) {
+    const srvLower = srv.toLowerCase();
+    const entry = policyMap.get(`${srvLower}:*`) ?? policyMap.get(`${srvLower}/*`);
+    if (entry) {
+      return {
+        matched: true,
+        connector: srv,
+        policy: entry.policy,
+        scope: "wildcard",
+        matchedRule: entry.rule
+      };
+    }
+  }
+
+  // 4. 原有类别映射与标准工具前缀兜底（先精确类别名，再类别通配符）
+  if (target.serverCandidates.length === 0) {
+    const fallbackCandidates = [...categoryCandidates];
+    for (
+      let idx = target.normalized.lastIndexOf("_");
+      idx > 0;
+      idx = target.normalized.lastIndexOf("_", idx - 1)
+    ) {
+      fallbackCandidates.push(target.normalized.slice(0, idx));
+    }
+
+    const seen = new Set();
+    for (const cand of fallbackCandidates) {
+      if (seen.has(cand)) continue;
+      seen.add(cand);
+      const entry = policyMap.get(cand);
+      if (entry) {
+        return {
+          matched: true,
+          connector: entry.rule,
+          policy: entry.policy,
+          scope: "category",
+          matchedRule: entry.rule
+        };
+      }
+    }
+
+    for (const cat of categoryCandidates) {
+      const wildcardEntry = policyMap.get(`${cat}:*`) ?? policyMap.get(`${cat}/*`);
+      if (wildcardEntry) {
+        return {
+          matched: true,
+          connector: cat,
+          policy: wildcardEntry.policy,
+          scope: "wildcard",
+          matchedRule: wildcardEntry.rule
+        };
+      }
+    }
+  }
+
+  return { matched: false };
 }
 
 const HIGH_RISK_BASH = [
@@ -420,7 +825,7 @@ export function containsSecretLikeInput(input, options = {}) {
   return containsSecretInValue(input ?? {}, options);
 }
 
-export function classifyToolCall(toolName, input, config, cwd) {
+function classifyBaseToolCall(toolName, input, config, cwd) {
   if (containsSecretLikeInput(input, { ignoreKeys: ["old_str", "oldText"] })) {
     return { risk: RISK.BLOCKED, reason: "possible raw secret in tool arguments", approval: false, redactInput: true };
   }
@@ -505,6 +910,58 @@ export function classifyToolCall(toolName, input, config, cwd) {
 
   // An extension tool without an explicit policy is not trusted by default.
   return { risk: RISK.MEDIUM, reason: "unregistered tool requires explicit policy", approval: false };
+}
+
+export function classifyToolCall(toolName, input, config, cwd) {
+  const base = classifyBaseToolCall(toolName, input, config, cwd);
+  const connectorPolicies = config?.connectorPolicies;
+  if (!connectorPolicies || base.risk === RISK.BLOCKED) {
+    return base;
+  }
+
+  const conn = resolveConnectorToolPolicy(toolName, connectorPolicies);
+  if (!conn.matched) {
+    return base;
+  }
+
+  if (conn.policy === "block") {
+    return {
+      risk: RISK.BLOCKED,
+      reason: `Connector "${conn.connector}" policy blocked tool (${conn.matchedRule})`,
+      approval: false,
+      connector: conn.connector,
+      connectorPolicy: "block",
+      connectorScope: conn.scope,
+      matchedRule: conn.matchedRule
+    };
+  }
+
+  if (conn.policy === "ask") {
+    return {
+      ...base,
+      approval: true,
+      reason: `Connector "${conn.connector}" policy requires approval (${conn.matchedRule})${base.reason ? `: ${base.reason}` : ""}`,
+      connector: conn.connector,
+      connectorPolicy: "ask",
+      connectorScope: conn.scope,
+      matchedRule: conn.matchedRule
+    };
+  }
+
+  // allow：仅放行未注册扩展 / MCP 工具，不放宽内建工具的高风险审批或路径守卫
+  if (base.reason === "unregistered tool requires explicit policy") {
+    return {
+      risk: RISK.LOW,
+      reason: `Connector "${conn.connector}" policy allowed tool (${conn.matchedRule})`,
+      approval: false,
+      connector: conn.connector,
+      connectorPolicy: "allow",
+      connectorScope: conn.scope,
+      matchedRule: conn.matchedRule
+    };
+  }
+
+  return base;
 }
 
 export function shouldBlockForLimits(state, config, classification) {

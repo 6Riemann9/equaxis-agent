@@ -1,22 +1,30 @@
 import { selectWithinBudget } from "./context-budget.mjs";
+import { parseConnectorToolTarget, resolveConnectorToolPolicy } from "./policy.mjs";
 
 const DEFAULT_TOOLS = [
-  { name: "read", namespace: "workspace", summary: "Read a text file inside the current workspace.", keywords: ["read", "file", "文件", "查看"] },
-  { name: "write", namespace: "workspace", summary: "Create or replace a workspace file.", keywords: ["write", "create", "file", "写入", "创建"] },
-  { name: "edit", namespace: "workspace", summary: "Apply a targeted edit to a workspace file.", keywords: ["edit", "patch", "modify", "修改", "编辑"] },
-  { name: "bash", namespace: "execution", summary: "Run a shell command in the current workspace.", keywords: ["shell", "command", "terminal", "命令", "执行"] },
-  { name: "web_crawl", namespace: "web", summary: "Fetch public HTTP(S) pages with SSRF and redirect checks.", keywords: ["web", "http", "url", "网页", "抓取"] },
-  { name: "memory", namespace: "memory", summary: "View, create, replace, insert, delete, or rename durable project memory files (MEMORY.md, notes/, wiki/).", keywords: ["memory", "view", "create", "notes", "wiki", "search", "记忆", "笔记", "搜索"] },
-  { name: "advisor_consult", namespace: "advisor", summary: "Prepare a redacted recommendation-only advisor request for risky decisions.", keywords: ["advisor", "review", "recommend", "risk", "建议", "审查"] },
-  { name: "lsp_probe", namespace: "protocol", summary: "Run an LSP initialize/definition/diagnostics probe using memory or a configured stdio server.", keywords: ["lsp", "language", "definition", "diagnostics", "语言服务器"] },
-  { name: "dap_probe", namespace: "protocol", summary: "Launch or attach through DAP and inspect breakpoints, threads, stacks, scopes, variables, and session state.", keywords: ["dap", "debug", "breakpoint", "stack", "调试"] }
+  { name: "read", namespace: "workspace", connector: "filesystem", summary: "Read a text file inside the current workspace.", keywords: ["read", "file", "文件", "查看"] },
+  { name: "write", namespace: "workspace", connector: "filesystem", summary: "Create or replace a workspace file.", keywords: ["write", "create", "file", "写入", "创建"] },
+  { name: "edit", namespace: "workspace", connector: "filesystem", summary: "Apply a targeted edit to a workspace file.", keywords: ["edit", "patch", "modify", "修改", "编辑"] },
+  { name: "bash", namespace: "execution", connector: "shell", summary: "Run a shell command in the current workspace.", keywords: ["shell", "command", "terminal", "命令", "执行"] },
+  { name: "web_crawl", namespace: "web", connector: "web-crawler", summary: "Fetch public HTTP(S) pages with SSRF and redirect checks.", keywords: ["web", "http", "url", "网页", "抓取"] },
+  { name: "memory", namespace: "memory", connector: "memory-mcp", summary: "View, create, replace, insert, delete, or rename durable project memory files (MEMORY.md, notes/, wiki/).", keywords: ["memory", "view", "create", "notes", "wiki", "search", "记忆", "笔记", "搜索"] },
+  { name: "advisor_consult", namespace: "advisor", connector: "mcp-bridge", summary: "Prepare a redacted recommendation-only advisor request for risky decisions.", keywords: ["advisor", "review", "recommend", "risk", "建议", "审查"] },
+  { name: "lsp_probe", namespace: "protocol", connector: "lsp-adapter", summary: "Run an LSP initialize/definition/diagnostics probe using memory or a configured stdio server.", keywords: ["lsp", "language", "definition", "diagnostics", "语言服务器"] },
+  { name: "dap_probe", namespace: "protocol", connector: "dap-adapter", summary: "Launch or attach through DAP and inspect breakpoints, threads, stacks, scopes, variables, and session state.", keywords: ["dap", "debug", "breakpoint", "stack", "调试"] }
 ];
 
 const tokenize = (value) => String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
 
 function scoreTool(tool, queryTokens) {
   const nameTokens = tokenize(tool.name.replaceAll("_", " "));
-  const searchable = [...nameTokens, ...tokenize(tool.namespace), ...tool.keywords.flatMap(tokenize), ...tokenize(tool.summary)];
+  const searchable = [
+    ...nameTokens,
+    ...tokenize(tool.namespace),
+    ...tokenize(tool.connector),
+    ...tokenize(tool.server),
+    ...tool.keywords.flatMap(tokenize),
+    ...tokenize(tool.summary)
+  ];
   let score = 0;
   for (const token of queryTokens) {
     if (nameTokens.includes(token)) score += 5;
@@ -31,13 +39,123 @@ const COMMON_TOOL_NAMES = new Set([
   "memory"
 ]);
 
+/**
+ * 规范化工具目录条目，补充可选的 `server` 与 `connector` 元数据。
+ *
+ * @param {any} entry
+ */
+function normalizeCatalogEntry(entry) {
+  const parsed = parseConnectorToolTarget(entry?.name);
+  const explicitServer = typeof entry?.server === "string" && entry.server.trim() ? entry.server.trim() : undefined;
+  const server = explicitServer ?? parsed.server ?? undefined;
+  const explicitConnector =
+    typeof entry?.connector === "string" && entry.connector.trim() ? entry.connector.trim() : undefined;
+  const connector = explicitConnector ?? server ?? undefined;
+  return {
+    ...entry,
+    keywords: Array.isArray(entry?.keywords) ? [...entry.keywords] : [],
+    ...(connector ? { connector } : {}),
+    ...(server ? { server } : {})
+  };
+}
+
+/**
+ * 结合工具条目显式声明的 `server` / `connector` 元数据解析其最终权限策略。
+ *
+ * @param {{ name: string; connector?: string; server?: string }} tool
+ * @param {unknown} policies
+ */
+export function resolveCatalogEntryPolicy(tool, policies) {
+  const direct = resolveConnectorToolPolicy(tool?.name, policies);
+  if (direct.matched && direct.scope === "tool") {
+    return direct;
+  }
+
+  const parsed = parseConnectorToolTarget(tool?.name);
+  if (!parsed.server) {
+    if (tool?.server) {
+      const byServer = resolveConnectorToolPolicy(`${tool.server}:${tool.name}`, policies);
+      if (byServer.matched) return byServer;
+    }
+    if (tool?.connector && tool.connector !== tool.server) {
+      const byConnector = resolveConnectorToolPolicy(`${tool.connector}:${tool.name}`, policies);
+      if (byConnector.matched) return byConnector;
+    }
+  }
+
+  return direct;
+}
+
+/**
+ * 为工具目录条目附加策略匹配结果（默认策略为 `"allow"`）。
+ *
+ * @param {any} tool
+ * @param {unknown} policies
+ * @param {{ defaultPolicy?: "allow" | "ask" | "block" }} [options]
+ */
+export function annotateCatalogEntryPolicy(tool, policies, options = {}) {
+  const defaultPolicy = options.defaultPolicy ?? "allow";
+  const resolved = resolveCatalogEntryPolicy(tool, policies);
+  const effectivePolicy = resolved.matched && resolved.policy ? resolved.policy : defaultPolicy;
+  return {
+    ...tool,
+    keywords: Array.isArray(tool?.keywords) ? [...tool.keywords] : [],
+    policy: effectivePolicy,
+    policyMatched: Boolean(resolved.matched),
+    policyScope: resolved.matched ? (resolved.scope ?? "category") : "default",
+    matchedRule: resolved.matched ? (resolved.matchedRule ?? null) : null,
+    policyConnector: resolved.matched
+      ? (resolved.connector ?? tool?.connector ?? tool?.server ?? null)
+      : (tool?.connector ?? tool?.server ?? null)
+  };
+}
+
 export function createToolCatalog(entries = DEFAULT_TOOLS) {
-  const tools = entries.map((entry) => ({ ...entry, keywords: [...entry.keywords] }));
+  const tools = entries.map(normalizeCatalogEntry);
   const common = tools.filter((tool) => COMMON_TOOL_NAMES.has(tool.name));
   const tail = tools.filter((tool) => !COMMON_TOOL_NAMES.has(tool.name));
+
+  /**
+   * 为目录内所有工具附加策略判定标记。
+   *
+   * @param {unknown} policies
+   * @param {{ defaultPolicy?: "allow" | "ask" | "block" }} [options]
+   */
+  const annotatePolicy = (policies, options = {}) =>
+    tools.map((tool) => annotateCatalogEntryPolicy(tool, policies, options));
+
+  /**
+   * 按连接器/工具级权限策略过滤可用工具目录（默认剔除 `block` 工具）。
+   *
+   * @param {unknown} policies
+   * @param {{
+   *   defaultPolicy?: "allow" | "ask" | "block";
+   *   excludeBlocked?: boolean;
+   *   includeAsk?: boolean;
+   *   allowedDecisions?: Array<"allow" | "ask" | "block">;
+   * }} [options]
+   */
+  const filterByPolicy = (policies, options = {}) => {
+    const excludeBlocked = options.excludeBlocked !== false;
+    const includeAsk = options.includeAsk !== false;
+    const allowedSet = Array.isArray(options.allowedDecisions)
+      ? new Set(options.allowedDecisions)
+      : null;
+
+    return annotatePolicy(policies, options).filter((entry) => {
+      if (allowedSet) return allowedSet.has(entry.policy);
+      if (excludeBlocked && entry.policy === "block") return false;
+      if (!includeAsk && entry.policy === "ask") return false;
+      return true;
+    });
+  };
+
   return Object.freeze({
     size: tools.length,
     namespaces: [...new Set(tools.map((tool) => tool.namespace))].sort(),
+    list() {
+      return tools.map((tool) => ({ ...tool, keywords: [...tool.keywords] }));
+    },
     /**
      * Progressive disclosure (DSH ToolSearch): context gets full descriptions
      * for the common tools and a name-only tail, so long-tail tool schemas do
@@ -50,17 +168,47 @@ export function createToolCatalog(entries = DEFAULT_TOOLS) {
         total: tools.length
       };
     },
+    annotatePolicy,
+    filterByPolicy,
+    resolvePolicy(toolName, policies) {
+      const target = tools.find((item) => item.name === toolName);
+      return target
+        ? resolveCatalogEntryPolicy(target, policies)
+        : resolveConnectorToolPolicy(toolName, policies);
+    },
     search(query, options = {}) {
       const limit = Math.min(10, Math.max(1, Number(options.limit ?? 5)));
       const namespace = options.namespace ? String(options.namespace).toLowerCase() : null;
+      const policies = options.policies ?? options.connectorPolicies;
+      const excludeBlocked = options.excludeBlocked !== false;
       const queryTokens = tokenize(query);
       const ranked = tools
         .filter((tool) => !namespace || tool.namespace === namespace)
-        .map((tool) => ({ tool, score: scoreTool(tool, queryTokens) }))
-        .filter(({ score }) => score > 0 || queryTokens.length === 0)
+        .map((tool) => {
+          const annotated = policies ? annotateCatalogEntryPolicy(tool, policies, options) : null;
+          return { tool, annotated, score: scoreTool(tool, queryTokens) };
+        })
+        .filter(({ annotated, score }) => {
+          if (annotated && excludeBlocked && annotated.policy === "block") return false;
+          return score > 0 || queryTokens.length === 0;
+        })
         .sort((left, right) => right.score - left.score || left.tool.name.localeCompare(right.tool.name))
         .slice(0, limit)
-        .map(({ tool, score }) => ({ name: tool.name, namespace: tool.namespace, summary: tool.summary, score }));
+        .map(({ tool, annotated, score }) => ({
+          name: tool.name,
+          namespace: tool.namespace,
+          summary: tool.summary,
+          score,
+          ...(tool.connector ? { connector: tool.connector } : {}),
+          ...(tool.server ? { server: tool.server } : {}),
+          ...(annotated
+            ? {
+                policy: annotated.policy,
+                policyScope: annotated.policyScope,
+                matchedRule: annotated.matchedRule
+              }
+            : {})
+        }));
       if (!options.maxTokens) return ranked;
       return selectWithinBudget(ranked, { maxTokens: options.maxTokens }).selected
         .map(({ estimatedTokens: _estimatedTokens, ...tool }) => tool);
