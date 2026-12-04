@@ -7,3 +7,4 @@ export * from "./path-safety.mjs";
 export * from "./prompt-injection.mjs";
 export * from "./teleport.mjs";
 export * from "./hooks-schema.mjs";
+export * from "./approval-events.mjs";

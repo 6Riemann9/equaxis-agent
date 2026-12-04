@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+  createApprovalRequestEvent,
+  encodeStructuredApprovalStatus
+} from "#protocol/approval-events";
+import {
   approvalRoot,
   readApprovalDecision,
   recordL1Decision as persistL1Decision,
@@ -147,11 +152,28 @@ export async function requestToolApproval({
     if (config.approval?.denyRephrase) options.push("Deny and rephrase this call");
     if (config.approval?.batchPerTurn) options.push("Approve this call and all remaining high-risk calls this turn");
     const dialogTimeout = Math.max(10000, config.approval?.webQueue?.timeoutMs ?? 60_000);
-    const choice = await ctx.ui.select(
-      `[approval:${event.toolCallId}] High-risk ${event.toolName} action: ${classification.reason}`,
-      options,
-      { signal: ctx.signal, timeout: dialogTimeout }
-    );
+    const structuredEvent = createApprovalRequestEvent({
+      approvalId: event.toolCallId,
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      risk: classification.risk,
+      reason: classification.reason,
+      summary
+    });
+    let choice;
+    try {
+      ctx.ui.setStatus?.(
+        EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+        encodeStructuredApprovalStatus(structuredEvent)
+      );
+      choice = await ctx.ui.select(
+        `[approval:${event.toolCallId}] High-risk ${event.toolName} action: ${classification.reason}`,
+        options,
+        { signal: ctx.signal, timeout: dialogTimeout }
+      );
+    } finally {
+      ctx.ui.setStatus?.(EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, undefined);
+    }
     approved = choice?.startsWith("Approve") ?? false;
     if (choice?.startsWith("Approve this call and all")) {
       state.batchApprovedTurn = true;
