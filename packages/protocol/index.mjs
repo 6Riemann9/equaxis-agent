@@ -5,3 +5,5 @@ export * from "./permission.mjs";
 export * from "./secrets.mjs";
 export * from "./path-safety.mjs";
 export * from "./prompt-injection.mjs";
+export * from "./teleport.mjs";
+export * from "./hooks-schema.mjs";

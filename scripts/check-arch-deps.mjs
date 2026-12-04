@@ -17,6 +17,8 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "packages/protocol/index.mjs",
   "packages/protocol/permission.mjs",
   "packages/protocol/sandbox-spec.mjs",
+  "packages/protocol/teleport.mjs",
+  "packages/protocol/hooks-schema.mjs",
   "packages/memory/index.mjs",
   "packages/observability/index.mjs",
   "packages/sandbox/index.mjs",
