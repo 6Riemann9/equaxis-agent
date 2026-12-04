@@ -14,23 +14,27 @@ const cacheDir = path.join(
   `equaxis-test-${process.pid}`
 );
 let buildPromise = null;
+let sharedBuildPromise = null;
 let cleanupRegistered = false;
+
+function ensureCacheCleanup() {
+  if (cleanupRegistered) return;
+  cleanupRegistered = true;
+  process.on("exit", () => {
+    try {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  });
+}
 
 /**
  * 在测试前使用 esbuild 将 src/main/*.ts 按需编译到进程隔离的缓存目录，
  * 避免 node --test 多进程并发写同一目录导致竞态，且不依赖是否预先运行过 build。
  */
 export async function loadMainModule(name) {
-  if (!cleanupRegistered) {
-    cleanupRegistered = true;
-    process.on("exit", () => {
-      try {
-        fs.rmSync(cacheDir, { recursive: true, force: true });
-      } catch {
-        // best effort
-      }
-    });
-  }
+  ensureCacheCleanup();
 
   if (!buildPromise) {
     buildPromise = (async () => {
@@ -43,6 +47,7 @@ export async function loadMainModule(name) {
         "equaxis-services.ts",
         "desktop-extras.ts",
         "desktop-settings.ts",
+        "notifications-service.ts",
         "model-config-service.ts",
         "projects-service.ts",
         "agent-bridge.ts",
@@ -67,5 +72,32 @@ export async function loadMainModule(name) {
 
   await buildPromise;
   const outFile = path.join(cacheDir, `${name}.mjs`);
+  return await import(pathToFileURL(outFile).href);
+}
+
+export async function loadSharedModule(name) {
+  ensureCacheCleanup();
+  const sharedOutDir = path.join(cacheDir, "shared");
+  if (!sharedBuildPromise) {
+    sharedBuildPromise = (async () => {
+      fs.mkdirSync(sharedOutDir, { recursive: true });
+      const entries = ["shortcuts.ts"].map((file) =>
+        path.join(desktopRoot, "src", "shared", file)
+      );
+      await build({
+        entryPoints: entries,
+        outdir: sharedOutDir,
+        outExtension: { ".js": ".mjs" },
+        bundle: true,
+        splitting: false,
+        platform: "node",
+        format: "esm",
+        target: "node22",
+        logLevel: "silent"
+      });
+    })();
+  }
+  await sharedBuildPromise;
+  const outFile = path.join(sharedOutDir, `${name}.mjs`);
   return await import(pathToFileURL(outFile).href);
 }
