@@ -218,6 +218,7 @@ export function sanitizeBrowserConfig(raw = {}, base = DEFAULT_BROWSER_CONFIG) {
  */
 export function detectLocalBrowsers(options = {}) {
   const platform = options.platform ?? process.platform;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
   const env = options.env ?? process.env;
   const exists = options.existsSync ?? fs.existsSync;
 
@@ -243,7 +244,7 @@ export function detectLocalBrowsers(options = {}) {
           id: spec.id,
           name: spec.name,
           channel: spec.channel,
-          executablePath: path.join(base, ...spec.rel)
+          executablePath: pathApi.join(base, ...spec.rel)
         });
       }
     }
@@ -272,7 +273,7 @@ export function detectLocalBrowsers(options = {}) {
   for (const cand of candidates) {
     try {
       if (!exists(cand.executablePath)) continue;
-      const resolved = path.resolve(cand.executablePath);
+      const resolved = pathApi.resolve(cand.executablePath);
       const key = platform === "win32" ? resolved.toLowerCase() : resolved;
       if (seenPaths.has(key)) continue;
       seenPaths.add(key);

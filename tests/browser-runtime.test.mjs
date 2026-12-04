@@ -223,6 +223,15 @@ test("browser URL, domain allowlist/blocklist, CDP endpoint, and local browser d
   });
   assert.ok(winBrowsers.some((b) => b.id === "chrome"));
   assert.ok(winBrowsers.some((b) => b.id === "edge"));
+
+  const linuxBrowsers = detectLocalBrowsers({
+    platform: "linux",
+    existsSync: (p) => p === "/usr/bin/chromium" || p === "/usr/bin/google-chrome"
+  });
+  assert.deepEqual(
+    linuxBrowsers.map((b) => b.executablePath),
+    ["/usr/bin/google-chrome", "/usr/bin/chromium"]
+  );
 });
 
 test("probeCdpEndpoint probes real loopback HTTP server and reports failures cleanly", async (t) => {
