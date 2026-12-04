@@ -7,7 +7,8 @@ import { classifyChangedPaths, isDocOrAssetPath } from "../.github/scripts/class
 import {
   evaluateSigningGate,
   isStableReleaseTag,
-  runReleaseSigningVerification
+  runReleaseSigningVerification,
+  verifyReleaseWorkflowConfig
 } from "../desktop/scripts/verify-release-signing.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -779,6 +780,116 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   assert.ok(
     (publishNpm.if ?? "").includes("!contains(github.ref_name, '-')"),
     "publish-npm must skip prerelease tags containing '-'"
+  );
+});
+
+test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and least-privilege permissions", () => {
+  const { "release.yml": release } = loadAllWorkflows();
+  const {
+    "verify-and-pack": verifyPack,
+    "build-desktop": buildDesktop,
+    "publish-release": publishRelease,
+    "publish-npm": publishNpm
+  } = release.jobs;
+
+  // 1. 顶层权限严格保持 contents: read（不可提升至 write）
+  assert.deepEqual(release.permissions, { contents: "read" });
+
+  // 2. verify-and-pack 生成并校验 equaxis-agent-<ver>.cdx.json，随 npm tarball 一并上传
+  const verifyPackRuns = verifyPack.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(
+    verifyPackRuns.includes("node scripts/generate-sbom.mjs --target npm --out-dir release-assets"),
+    "verify-and-pack must generate npm CycloneDX SBOM"
+  );
+  assert.ok(
+    verifyPackRuns.includes('node scripts/generate-sbom.mjs --verify "release-assets/equaxis-agent-${VERSION}.cdx.json"'),
+    "verify-and-pack must verify generated npm SBOM"
+  );
+  const packUpload = verifyPack.steps.find((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"));
+  assert.ok((packUpload?.with.path ?? "").includes("release-assets/*.tgz"));
+  assert.ok((packUpload?.with.path ?? "").includes("release-assets/*.cdx.json"));
+
+  // 3. build-desktop 生成并校验桌面聚合 SBOM equaxis-desktop-<ver>.cdx.json 并纳入各平台 artifact
+  const desktopRuns = buildDesktop.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(
+    desktopRuns.includes("node scripts/generate-sbom.mjs --target desktop --out-dir desktop/release"),
+    "build-desktop must generate desktop aggregated CycloneDX SBOM"
+  );
+  assert.ok(
+    desktopRuns.includes('node scripts/generate-sbom.mjs --verify "desktop/release/equaxis-desktop-${VERSION}.cdx.json"'),
+    "build-desktop must verify desktop aggregated SBOM"
+  );
+  for (const m of buildDesktop.matrixInclude) {
+    assert.ok(
+      (m.artifactGlob ?? "").includes("desktop/release/*.cdx.json"),
+      `${m.artifactName} must upload desktop/release/*.cdx.json`
+    );
+  }
+
+  // 4. publish-release 仅在 job 级声明 contents/id-token/attestations: write，并签发来源证明
+  assert.deepEqual(publishRelease.permissions, {
+    contents: "write",
+    "id-token": "write",
+    attestations: "write"
+  });
+  const publishRuns = publishRelease.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(publishRuns.includes("Non-deterministic SBOM mismatch across matrix builds"));
+
+  const attestStepIdx = publishRelease.steps.findIndex((s) =>
+    (s.uses ?? "").startsWith("actions/attest-build-provenance@v2")
+  );
+  const gateStepIdx = publishRelease.steps.findIndex((s) =>
+    (s.run ?? "").includes("verify-release-signing.mjs --mode release")
+  );
+  const releaseUploadIdx = publishRelease.steps.findIndex((s) =>
+    (s.run ?? "").includes("gh release")
+  );
+  assert.ok(attestStepIdx > gateStepIdx, "attest-build-provenance must run after --mode release gate");
+  assert.ok(attestStepIdx < releaseUploadIdx, "attest-build-provenance must run before GitHub Release upload");
+
+  const attestStep = publishRelease.steps[attestStepIdx];
+  const subjectPath = attestStep.with["subject-path"] ?? "";
+  for (const requiredPattern of [
+    "release-assets/*.exe",
+    "release-assets/*.zip",
+    "release-assets/*.dmg",
+    "release-assets/*.AppImage",
+    "release-assets/equaxis-native-*",
+    "release-assets/*.tgz",
+    "release-assets/*.cdx.json"
+  ]) {
+    assert.ok(subjectPath.includes(requiredPattern), `attest subject-path missing ${requiredPattern}`);
+  }
+
+  // 5. publish-npm 在 job 级声明 id-token: write 且使用 npm publish --provenance
+  assert.deepEqual(publishNpm.permissions, {
+    contents: "read",
+    "id-token": "write"
+  });
+  const publishNpmRuns = publishNpm.steps.map((s) => s.run ?? "").join("\n");
+  assert.match(publishNpmRuns, /npm publish[^\n]*--provenance/);
+
+  // 6. verifyReleaseWorkflowConfig 必须能拦截缺失 SBOM/provenance 或顶层权限越权
+  const rawRelease = release.raw;
+  verifyReleaseWorkflowConfig(rawRelease);
+  assert.throws(
+    () => verifyReleaseWorkflowConfig(rawRelease.replaceAll("actions/attest-build-provenance@v2", "actions/noop@v1")),
+    /attest-build-provenance/
+  );
+  assert.throws(
+    () => verifyReleaseWorkflowConfig(rawRelease.replaceAll("--provenance", "")),
+    /--provenance/
+  );
+  assert.throws(
+    () => verifyReleaseWorkflowConfig(rawRelease.replaceAll("generate-sbom.mjs", "noop.mjs")),
+    /generate-sbom\.mjs/
+  );
+  assert.throws(
+    () =>
+      verifyReleaseWorkflowConfig(
+        rawRelease.replace(/permissions:\r?\n  contents: read/, "permissions:\n  contents: write")
+      ),
+    /顶层 permissions/
   );
 });
 

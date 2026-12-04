@@ -2,7 +2,7 @@
 
 > 关联文档：[SECURITY_AUDIT_REPORT.md](./SECURITY_AUDIT_REPORT.md) · [SANDBOX.md](./SANDBOX.md) · 工作流配置：[`.github/workflows/release.yml`](../.github/workflows/release.yml)
 
-本文档定义 Equaxis Desktop 与 CLI/Native 引擎面向 v1.0 的三端多架构构建矩阵、代码签名与 Apple 公证 Secret 配置、macOS Universal 合成流水线、GitHub Releases 增量自动更新校验机制以及发布门禁与故障回滚流程。
+本文档定义 Equaxis Desktop 与 CLI/Native 引擎面向 v1.0+ 的三端多架构构建矩阵、代码签名与 Apple 公证 Secret 配置、macOS Universal 合成流水线、CycloneDX 1.5 SBOM 与 SLSA 构建来源证明（Provenance）、GitHub Releases 增量自动更新校验机制以及发布门禁与故障回滚流程。
 
 ---
 
@@ -13,7 +13,7 @@
 1. **`verify-and-pack`**（`ubuntu-latest`）：
    - 核验根仓 `package.json`、`desktop/package.json`、`crates/equaxis-native/Cargo.toml` 三端版本号完全一致，且与发布 Tag 匹配（对于 `vX.Y.Z-rc.N` 等预发布 Tag，自动剥离 `-prerelease` 后核验核心语义版本与三端清单一致）；
    - 运行 `npm run check`、`npm test`、`npm run eval:bench -- --json`、`npm run test:protocols` 与 `node desktop/scripts/verify-release-signing.mjs --mode static [--tag <tag>]`；
-   - 打包 npm tarball（`equaxis-agent-<version>.tgz`）。
+   - 打包 npm tarball（`equaxis-agent-<version>.tgz`），并调用 `node scripts/generate-sbom.mjs --target npm --out-dir release-assets` 生成 npm CycloneDX 1.5 SBOM（`equaxis-agent-<version>.cdx.json`）且经 `--verify` 校核后一并上传至 `release-npm-tarball` artifact。
 2. **`build-native`**（4 路并行矩阵）：
 
 | 平台 | 构建机 | Rust Target | 产出二进制名称 | 说明 |
@@ -24,6 +24,7 @@
 | macOS `universal` | `macos-latest` | `aarch64-apple-darwin` + `x86_64-apple-darwin` | `equaxis-native-macos-universal` | 双架构分别编译并用 `lipo -create` 合并 |
 
 3. **`build-desktop`**（4 路并行打包矩阵，配置源位于 [`desktop/package.json`](../desktop/package.json)）：
+   - 在各平台完成安装包构建后，调用 `node scripts/generate-sbom.mjs --target desktop --out-dir desktop/release` 确定性生成并 `--verify` 校核桌面聚合 CycloneDX 1.5 SBOM（`equaxis-desktop-<version>.cdx.json`，汇聚 Desktop npm、内嵌运行时及 `equaxis-native` Cargo 依赖），随安装器与更新元数据一并上传。
 
 | 平台/架构 | NPM 脚本 | 生成安装器与分发包 | 自动更新元数据与差分块 |
 |---|---|---|---|
@@ -33,10 +34,11 @@
 | Linux `x64` | `dist:linux` | `Equaxis-Desktop-<ver>-linux-x64.AppImage` | `latest-linux.yml`（blockmap 内嵌于 AppImage） |
 
 4. **`publish-release` & `publish-npm`**：
-   - 将各平台工件下载至独立子目录避免 Windows `x64`/`arm64` 的 `latest.yml` 相互覆盖，并在发布前自动合并为统一的多架构 `latest.yml`；
+   - `release.yml` **顶层严格保持 `permissions: { contents: read }` 最小权限**，仅在发布 job 级授予必需写权限：`publish-release` 声明 `contents: write`、`id-token: write`、`attestations: write`；`publish-npm` 声明 `contents: read`、`id-token: write`；
+   - 将各平台工件下载至独立子目录避免 Windows `x64`/`arm64` 的 `latest.yml` 相互覆盖，并在发布前自动合并为统一的多架构 `latest.yml`，同时核验各矩阵产出的 `.cdx.json` SBOM 字节级完全一致；
    - 提取 `CHANGELOG.md` 发布说明时优先匹配 `## [<tag_ver>]`，若预发布 Tag（如 `1.0.0-rc.1`）未单列小节则自动回退提取核心版 `## [1.0.0]`；
-   - 对全部发布资产（tarball、4 路 native 二进制、安装器、`.blockmap`、`latest*.yml`）生成全量 `SHA256SUMS.txt`；
-   - 执行 `node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag "$TAG"` 发布态门禁后再上传至 GitHub Releases；当 Tag 包含 `-`（如 `v1.0.0-rc.1`、`v1.0.0-beta.1`）时自动附加 `--prerelease` 标记；
+   - 对全部发布资产（tarball、4 路 native 二进制、安装器、`.blockmap`、`latest*.yml`、全部 `.cdx.json` SBOM）生成全量 `SHA256SUMS.txt`；
+   - 执行 `node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag "$TAG"` 发布态门禁（含 `.cdx.json` SBOM 与 `SHA256SUMS.txt` 完整核验）后，调用 `actions/attest-build-provenance@v2` 对桌面安装包、4 路原生二进制、npm tarball 及 SBOM 签发 GitHub SLSA Build Provenance 来源证明，随后上传至 GitHub Releases；当 Tag 包含 `-`（如 `v1.0.0-rc.1`、`v1.0.0-beta.1`）时自动附加 `--prerelease` 标记；
    - `publish-npm` 仅在正式稳定 Tag（不包含 `-`）且配置了 `NPM_TOKEN` 时以 `--provenance --access public` 推送 npm 包，避免预发布 `-rc` 提前占用正式版本号。
 
 ---
@@ -124,7 +126,7 @@
   ```bash
   node desktop/scripts/verify-release-signing.mjs --mode static [--tag v1.0.0-rc.1]
   ```
-  动态读取 `desktop/package.json` 版本号并检查三端版本对齐（及可选 `--tag` 核心语义版本对齐）、`desktop/package.json` 的 Win `x64`/`arm64`、`verifyUpdateCodeSignature`、macOS `universal` + `hardenedRuntime`、Linux `AppImage`、GitHub `publish` 通道以及 `.github/workflows/release.yml` 分流硬门禁与全量产物流配置。
+  动态读取 `desktop/package.json` 版本号并检查三端版本对齐（及可选 `--tag` 核心语义版本对齐）、`desktop/package.json` 的 Win `x64`/`arm64`、`verifyUpdateCodeSignature`、macOS `universal` + `hardenedRuntime`、Linux `AppImage`、GitHub `publish` 通道，以及 `.github/workflows/release.yml` 顶层只读权限、签名分流硬门禁、CycloneDX SBOM 生成、`actions/attest-build-provenance@v2` 与 `npm publish --provenance` 配置。
 - **签名分流门禁（`build-desktop` 打包前运行）**：
   ```bash
   node desktop/scripts/verify-release-signing.mjs --mode signing-gate --tag "$RELEASE_TAG" --platform "$RUNNER_OS"
@@ -134,7 +136,7 @@
   ```bash
   node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag v1.0.0-rc.1
   ```
-  核验三端全量安装包、4 路 native 二进制、npm tarball、`latest*.yml`（含 Windows `x64`+`arm64` 双架构校验）、`*.blockmap` 与 `SHA256SUMS.txt` 的 100% 一致性，任一文件缺失或 1 字节被篡改立即中止发布。
+  核验三端全量安装包、4 路 native 二进制、npm tarball、`equaxis-agent-<ver>.cdx.json` 与 `equaxis-desktop-<ver>.cdx.json` 规范 CycloneDX 1.5 SBOM、`latest*.yml`（含 Windows `x64`+`arm64` 双架构校验）、`*.blockmap` 与 `SHA256SUMS.txt` 的 100% 一致性，任一文件缺失或 1 字节被篡改立即中止发布。
 
 ### 2. 故障回滚流程
 
@@ -199,3 +201,66 @@
 | **Windows `arm64`**<br>`Equaxis-Desktop-1.0.0-win-arm64-setup.exe`<br>`Equaxis-Desktop-1.0.0-win-arm64.zip` | - [ ] `SHA256SUMS.txt` 校验通过<br>- [ ] ARM64 原生设备安装无 x64 模拟兼容报错<br>- [ ] 正式 Tag 验证 Authenticode 签名 | - [ ] 首次启动正常，进程架构为 `ARM64`<br>- [ ] `equaxis-native.exe` 识别为 `arm64`（PE `0xAA64`）<br>- [ ] Windows AppContainer / Restricted Token 沙箱执行正常 | - [ ] 自动更新精确选中 `-win-arm64-setup.exe`（未误拉 x64）<br>- [ ] `rc.1 → rc.2` 差分重构与重启生效正常 | 待实测填写 |
 | **macOS `universal`**<br>`Equaxis-Desktop-1.0.0-mac-universal.dmg`<br>`Equaxis-Desktop-1.0.0-mac-universal.zip` | - [ ] `SHA256SUMS.txt` 校验通过<br>- [ ] DMG 拖拽至 `/Applications` 启动正常<br>- [ ] 正式 Tag 验证 `codesign --verify --deep --strict` 与 `spctl -a -vv` 公证通过 | - [ ] `lipo -archs` 确认主程序与 `equaxis-native` 均含 `x86_64 arm64`<br>- [ ] Apple Silicon 与 Intel 均可无 Rosetta 原生启动<br>- [ ] Seatbelt 沙箱与终端 PTY 正常 | - [ ] `latest-mac.yml` 指向 `-mac-universal.zip`<br>- [ ] `rc.1 → rc.2` 增量更新与重启替换 `.app` 成功<br>- [ ] 降级回退至旧版本被明确阻断 | 待实测填写 |
 | **Linux `x64`**<br>`Equaxis-Desktop-1.0.0-linux-x64.AppImage` | - [ ] `SHA256SUMS.txt` 校验通过<br>- [ ] `chmod +x` 后可直接运行（含 FUSE / `--appimage-extract` 兼容检查） | - [ ] 首次启动主窗口与本地 Bridge 正常<br>- [ ] `equaxis-native` 识别为 `x86_64` ELF<br>- [ ] `bwrap` 沙箱与 `scripts/equaxis.mjs`（`100755`）CLI 正常 | - [ ] `latest-linux.yml` 校验通过<br>- [ ] `rc.1 → rc.2` 更新下载、SHA-256/SHA-512 校验与版本切换正常 | 待实测填写 |
+
+---
+
+## 七、CycloneDX 1.5 SBOM 生成、校核与 SLSA 来源证明核验
+
+> 对应 Milestone 11（Issue #106）：Equaxis 为每个发行版本同时产生物料清单（CycloneDX 1.5 JSON SBOM）与基于 GitHub OIDC / Sigstore 的构建来源证明（SLSA Build Provenance），确保二进制安装器与 npm 分发包的成分和构建来源均可独立密码学核验。
+
+### 1. 本地生成与防篡改校验 CycloneDX 1.5 SBOM（`scripts/generate-sbom.mjs`）
+
+`scripts/generate-sbom.mjs` 为零外部依赖纯 Node ESM 实现，先核对根仓 `package.json`、`desktop/package.json` 与 `crates/equaxis-native/Cargo.toml`（含对应锁文件）三端版本号对齐，再确定性生成合规 CycloneDX 1.5 JSON SBOM 并扫描拦截任何本机绝对路径或凭据片段：
+
+- **`equaxis-agent-<version>.cdx.json`（`--target npm`）**：基于根 `package.json` 与 `package-lock.json`，覆盖 `equaxis-agent` 全量 `pkg:npm/...` 组件（scoped 包规范编码为 `%40`）、SHA-512 摘要与完整依赖边图。
+- **`equaxis-desktop-<version>.cdx.json`（`--target desktop`）**：桌面聚合 SBOM，汇聚 `desktop/package.json` + `desktop/package-lock.json`（`pkg:npm/...`）、内嵌 `equaxis-agent` 生产运行时依赖，以及 `crates/equaxis-native/Cargo.toml` + `Cargo.lock` 全量 Rust 依赖树（`pkg:cargo/...` PURL 与 SHA-256 checksum，保留多版本 crate 无 `bom-ref` 冲突）。
+
+常用命令：
+
+```bash
+# 1. 在指定目录确定性生成 npm 与 desktop 两份 CycloneDX 1.5 SBOM
+node scripts/generate-sbom.mjs --target all --out-dir release-assets --json
+
+# 2. 单独生成 npm 或 desktop 聚合 SBOM
+node scripts/generate-sbom.mjs --target npm --out-dir release-assets
+node scripts/generate-sbom.mjs --target desktop --out-dir desktop/release
+
+# 3. 对照当前仓库锁文件执行完整性、防泄漏与防篡改校核（任意字节篡改立即非零退出）
+node scripts/generate-sbom.mjs --verify release-assets/equaxis-agent-1.0.0.cdx.json --json
+node scripts/generate-sbom.mjs --verify release-assets/equaxis-desktop-1.0.0.cdx.json --json
+```
+
+### 2. GitHub Releases 构建来源证明核验（`gh attestation verify`）
+
+`publish-release` 阶段会在 `SHA256SUMS.txt` 与 `--mode release` 门禁通过后，使用 `actions/attest-build-provenance@v2` 为桌面安装包、Native 二进制、npm tarball 与 `.cdx.json` SBOM 签发 GitHub Build Provenance。下载发布资产后，推荐按以下顺序执行完整验证：
+
+```bash
+# 步骤 1：先离线校验全量 SHA-256 摘要（含 .cdx.json SBOM）
+sha256sum -c SHA256SUMS.txt
+
+# 步骤 2：使用 GitHub CLI 核验构建来源证明确实由本仓库官方 release workflow 签发
+gh attestation verify Equaxis-Desktop-1.0.0-win-x64-setup.exe -R 6Riemann9/equaxis-agent
+gh attestation verify Equaxis-Desktop-1.0.0-mac-universal.dmg -R 6Riemann9/equaxis-agent
+gh attestation verify Equaxis-Desktop-1.0.0-linux-x64.AppImage -R 6Riemann9/equaxis-agent
+gh attestation verify equaxis-agent-1.0.0.tgz -R 6Riemann9/equaxis-agent
+gh attestation verify equaxis-agent-1.0.0.cdx.json -R 6Riemann9/equaxis-agent
+gh attestation verify equaxis-desktop-1.0.0.cdx.json -R 6Riemann9/equaxis-agent
+
+# 离线环境可预先拉取 attestation bundle（*.jsonl）后通过 --bundle 离线验签
+gh attestation verify Equaxis-Desktop-1.0.0-linux-x64.AppImage -R 6Riemann9/equaxis-agent --bundle provenance.jsonl
+```
+
+### 3. npm 分发包来源证明与注册表签名核验（`npm audit signatures`）
+
+正式稳定 Tag 发布时，`publish-npm` 作业通过 job 级 OIDC 权限 `id-token: write` 执行 `npm publish release-assets/equaxis-agent-*.tgz --provenance --access public`：
+
+```bash
+# 在安装了 equaxis-agent 的项目目录下核验 npm 注册表签名与 SLSA Provenance 证明
+npm audit signatures
+
+# 查看已发布包的 dist.attestations 元数据
+npm view equaxis-agent@1.0.0 dist.attestations --json
+```
+
+> [!NOTE]
+> 执行 `npm publish --provenance` 前需确保 GitHub Repository Secret `NPM_TOKEN` 已配置且根 `package.json` 的 `repository` 字段指向本仓库官方地址；若未配置 `NPM_TOKEN`，`publish-npm` 会干净跳过而不影响 GitHub Releases 资产与 `gh attestation` 来源证明发布。

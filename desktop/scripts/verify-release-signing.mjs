@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { verifySbomFile } from "../../scripts/generate-sbom.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
@@ -644,8 +645,33 @@ export function verifyDesktopBuildConfig(
   };
 }
 
+function hasTopLevelEscalatedPermissions(workflowYamlText) {
+  const lines = workflowYamlText.split(/\r?\n/);
+  let inTopPermissions = false;
+  for (const line of lines) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = line.search(/\S/);
+    if (indent === 0) {
+      if (inTopPermissions) break;
+      if (/^permissions:\s*$/.test(line.trim())) {
+        inTopPermissions = true;
+      } else if (/^permissions:\s*(.+)$/.test(line.trim())) {
+        const val = line.trim().slice("permissions:".length).trim();
+        if (val !== "read-all") return true;
+      }
+      continue;
+    }
+    if (inTopPermissions && indent === 2) {
+      if (!/^[A-Za-z0-9_-]+:\s*read\s*$/.test(line.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * 静态门禁校验 .github/workflows/release.yml 多架构编译、条件签名与校验门禁。
+ * 静态门禁校验 .github/workflows/release.yml 多架构编译、条件签名、SBOM 与来源证明门禁。
  */
 export function verifyReleaseWorkflowConfig(workflowYamlText) {
   const errors = [];
@@ -655,6 +681,10 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
 
   if (/^\s+CSC_IDENTITY_AUTO_DISCOVERY:\s*["']?false["']?\s*$/m.test(workflowYamlText)) {
     errors.push('release.yml 禁止在 env 中无条件写死 CSC_IDENTITY_AUTO_DISCOVERY: "false"');
+  }
+
+  if (hasTopLevelEscalatedPermissions(workflowYamlText)) {
+    errors.push("release.yml 顶层 permissions 必须保持最小只读权限（contents: read）");
   }
 
   const requiredSnippets = [
@@ -677,7 +707,13 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
     ["latest*.yml", "缺少 latest*.yml 更新元数据收集"],
     ["*.blockmap", "缺少 *.blockmap 增量差分文件收集"],
     ["SHA256SUMS.txt", "缺少 SHA256SUMS.txt 生成步骤"],
-    ["verify-release-signing.mjs", "缺少 verify-release-signing.mjs 门禁执行"]
+    ["verify-release-signing.mjs", "缺少 verify-release-signing.mjs 门禁执行"],
+    ["generate-sbom.mjs", "缺少 CycloneDX SBOM 生成与校验脚本 generate-sbom.mjs 调用"],
+    [".cdx.json", "缺少 CycloneDX .cdx.json SBOM 产物收集与发布"],
+    ["actions/attest-build-provenance@v2", "缺少 actions/attest-build-provenance@v2 构建来源证明步骤"],
+    ["--provenance", "缺少 npm publish --provenance 来源证明参数"],
+    ["id-token: write", "缺少 job 级 OIDC id-token: write 权限"],
+    ["attestations: write", "缺少 job 级 attestations: write 权限"]
   ];
 
   for (const [needle, msg] of requiredSnippets) {
@@ -693,14 +729,44 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
   return { ok: true };
 }
 
+function validateCycloneDxArtifactBasic(filePath, expectedVersion) {
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    throw new Error(
+      `SBOM JSON 解析失败 (${path.basename(filePath)}): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (doc?.bomFormat !== "CycloneDX" || doc?.specVersion !== "1.5") {
+    throw new Error(
+      `SBOM 格式非法 (${path.basename(filePath)}): 期望 CycloneDX 1.5`
+    );
+  }
+  const compVer = doc?.metadata?.component?.version;
+  if (expectedVersion && compVer !== expectedVersion) {
+    throw new Error(
+      `SBOM 版本不匹配 (${path.basename(filePath)}): expected=${expectedVersion}, got=${String(compVer)}`
+    );
+  }
+  if (!Array.isArray(doc?.components) || doc.components.length === 0) {
+    throw new Error(`SBOM components 为空 (${path.basename(filePath)})`);
+  }
+  if (!Array.isArray(doc?.dependencies) || doc.dependencies.length === 0) {
+    throw new Error(`SBOM dependencies 为空 (${path.basename(filePath)})`);
+  }
+}
+
 /**
  * 发布态门禁：校验 staged release 目录具备全量三端多架构安装包、native 二进制、
- * latest*.yml 更新元数据、blockmap 与全量 SHA256SUMS.txt 一致性。
+ * latest*.yml 更新元数据、blockmap、CycloneDX SBOM（启用 requireSbom 时）与全量 SHA256SUMS.txt 一致性。
  */
 export function verifyReleaseArtifactsDirectory({
   dir,
   version,
   requireSigned = false,
+  requireSbom = false,
+  repoRoot = null,
   tag = null,
   platform = process.platform,
   env = process.env
@@ -711,6 +777,11 @@ export function verifyReleaseArtifactsDirectory({
   if (!version) {
     throw new Error("发布态校验必须指定 version");
   }
+
+  const expectedSbomFiles = [
+    `equaxis-agent-${version}.cdx.json`,
+    `equaxis-desktop-${version}.cdx.json`
+  ];
 
   const requiredFiles = [
     `Equaxis-Desktop-${version}-win-x64-setup.exe`,
@@ -728,6 +799,7 @@ export function verifyReleaseArtifactsDirectory({
     "equaxis-native-windows-arm64.exe",
     "equaxis-native-macos-universal",
     `equaxis-agent-${version}.tgz`,
+    ...(requireSbom ? expectedSbomFiles : []),
     "latest.yml",
     "latest-mac.yml",
     "latest-linux.yml",
@@ -740,6 +812,25 @@ export function verifyReleaseArtifactsDirectory({
   }
 
   const sha256Report = verifySha256SumsDirectory(dir);
+  const shaVerifiedSet = new Set(sha256Report.files);
+  const presentSbomFiles = sha256Report.files.filter((name) => name.endsWith(".cdx.json"));
+  if (requireSbom) {
+    for (const sbomName of expectedSbomFiles) {
+      if (!shaVerifiedSet.has(sbomName)) {
+        throw new Error(`SBOM 文件未纳入 SHA256SUMS.txt 校验: ${sbomName}`);
+      }
+      const sbomPath = path.join(dir, sbomName);
+      validateCycloneDxArtifactBasic(sbomPath, version);
+      if (repoRoot) {
+        verifySbomFile({ filePath: sbomPath, repoRoot });
+      }
+    }
+  } else {
+    for (const sbomName of presentSbomFiles) {
+      validateCycloneDxArtifactBasic(path.join(dir, sbomName), version);
+    }
+  }
+
   const winMeta = verifyLatestMetadataMatchesFiles(dir, "latest.yml", version);
   const macMeta = verifyLatestMetadataMatchesFiles(dir, "latest-mac.yml", version);
   const linuxMeta = verifyLatestMetadataMatchesFiles(dir, "latest-linux.yml", version);
@@ -775,6 +866,7 @@ export function verifyReleaseArtifactsDirectory({
   return {
     version,
     sha256VerifiedCount: sha256Report.verifiedCount,
+    sbomFiles: presentSbomFiles,
     winFiles: [...winUrls],
     macFiles: [...macUrls],
     linuxFiles: [...linuxUrls]
@@ -859,10 +951,13 @@ export function runReleaseSigningVerification({
   let releaseReport = null;
   if (mode === "release") {
     const resolvedDir = dir ? path.resolve(dir) : path.join(repoRoot, "release-assets");
+    const resolvedVersion = version || desktopVersion;
     releaseReport = verifyReleaseArtifactsDirectory({
       dir: resolvedDir,
-      version: version || desktopVersion,
+      version: resolvedVersion,
       requireSigned,
+      requireSbom: true,
+      repoRoot: resolvedVersion === desktopVersion ? repoRoot : null,
       tag: normalizedTag || null,
       platform,
       env
