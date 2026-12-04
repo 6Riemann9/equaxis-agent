@@ -14,8 +14,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      run_core: ${{ steps.classify.outputs.run_core }}
+      run_native: ${{ steps.classify.outputs.run_native }}
+      run_desktop: ${{ steps.classify.outputs.run_desktop }}
+      native_changed: ${{ steps.classify.outputs.native_changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: node .github/scripts/classify-changes.mjs
+
   core:
     name: Verify Core (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.run_core == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -26,6 +50,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Verify scripts/equaxis.mjs executable git mode
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           out=$(git ls-files --stage scripts/equaxis.mjs)
@@ -48,36 +73,64 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache pip packages
+      - name: Cache debugpy site packages
+        id: debugpy-cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || '~/.cache/pip' }}
-          key: ${{ runner.os }}-pip-debugpy-${{ hashFiles('.github/workflows/verify.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-debugpy-
+          path: ~/.equaxis-ci/debugpy-site
+          key: ${{ runner.os }}-py312-debugpy-site-v1
+
+      - name: Install DAP test dependency (debugpy)
+        if: steps.debugpy-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          DEBUGPY_SITE=$(python -c "import pathlib; print(pathlib.Path.home() / '.equaxis-ci' / 'debugpy-site')")
+          mkdir -p "$HOME/.equaxis-ci/debugpy-site"
+          python -m pip install --no-cache-dir --target "$DEBUGPY_SITE" debugpy
+
+      - name: Configure & verify debugpy PYTHONPATH
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import os
+          import pathlib
+          import sys
+
+          site = pathlib.Path.home() / ".equaxis-ci" / "debugpy-site"
+          assert site.is_dir(), f"Missing debugpy cache dir: {site}"
+          sys.path.insert(0, str(site))
+          import debugpy.adapter
+          print("debugpy ready:", debugpy.adapter.__file__)
+
+          existing = os.environ.get("PYTHONPATH", "")
+          updated = f"{site}{os.pathsep}{existing}" if existing else str(site)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"PYTHONPATH={updated}\n")
+          EOF
 
       - name: Install Node dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: Install DAP test dependency (debugpy)
-        run: python -m pip install debugpy
-
       - name: Type check & architecture dependency gates
+        if: runner.os == 'Linux'
         run: npm run check
 
       - name: Root Node test suite
         run: npm test
 
       - name: Vendored extensions test suite
+        if: runner.os == 'Linux'
         run: npm --prefix .pi/extensions/vendor/my-pi-setup test
 
       - name: Offline eval benchmark suite
+        if: runner.os == 'Linux'
         run: npm run eval:bench -- --json
 
       - name: Protocol regression
         run: npm run test:protocols
 
       - name: Verify npm pack manifest and hygiene
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           npm pack --dry-run --json > "${RUNNER_TEMP}/pack.json"
@@ -111,6 +164,8 @@ jobs:
 
   native:
     name: Build & Test Native (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.run_native == 'true' || needs.changes.outputs.run_desktop == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -120,14 +175,45 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Cache compiled native binary
+        id: native-bin-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.equaxis-ci/native-bin
+          key: equaxis-native-bin-${{ runner.os }}-${{ hashFiles('crates/equaxis-native/**') }}
+
       - uses: Swatinem/rust-cache@v2
+        if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
         with:
           workspaces: crates/equaxis-native -> target
 
       - name: Shared Rust native core tests & release build
+        if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
         run: |
           cargo test --manifest-path crates/equaxis-native/Cargo.toml
           cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
+
+      - name: Save compiled native binary
+        if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
+        shell: bash
+        env:
+          BIN_NAME: ${{ runner.os == 'Windows' && 'equaxis-native.exe' || 'equaxis-native' }}
+        run: |
+          mkdir -p "$HOME/.equaxis-ci/native-bin"
+          cp "crates/equaxis-native/target/release/${BIN_NAME}" "$HOME/.equaxis-ci/native-bin/${BIN_NAME}"
+
+      - name: Restore cached native binary
+        if: steps.native-bin-cache.outputs.cache-hit == 'true' && needs.changes.outputs.native_changed != 'true'
+        shell: bash
+        env:
+          BIN_NAME: ${{ runner.os == 'Windows' && 'equaxis-native.exe' || 'equaxis-native' }}
+        run: |
+          mkdir -p crates/equaxis-native/target/release
+          cp "$HOME/.equaxis-ci/native-bin/${BIN_NAME}" "crates/equaxis-native/target/release/${BIN_NAME}"
+          if [ "${RUNNER_OS}" != "Windows" ]; then
+            chmod +x "crates/equaxis-native/target/release/${BIN_NAME}"
+          fi
+          ls -la "crates/equaxis-native/target/release/${BIN_NAME}"
 
       - name: Upload native binary artifact
         uses: actions/upload-artifact@v4
@@ -139,7 +225,8 @@ jobs:
 
   desktop:
     name: Verify Desktop (${{ matrix.os }})
-    needs: [native]
+    needs: [changes, native]
+    if: needs.changes.outputs.run_desktop == 'true' && needs.native.result == 'success'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -189,6 +276,7 @@ jobs:
         run: npm --prefix desktop ci --prefer-offline --no-audit --no-fund
 
       - name: Desktop type check
+        if: runner.os == 'Linux'
         run: npm --prefix desktop run typecheck
 
       - name: Desktop test suite
@@ -202,20 +290,44 @@ jobs:
 
   verify-summary:
     name: Verify All
-    needs: [core, native, desktop]
+    needs: [changes, core, native, desktop]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Verify all upstream jobs succeeded
+      - name: Verify all required jobs succeeded or were legitimately skipped
         shell: bash
         env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CORE: ${{ needs.changes.outputs.run_core }}
           CORE_RESULT: ${{ needs.core.result }}
+          RUN_NATIVE: ${{ needs.changes.outputs.run_native }}
           NATIVE_RESULT: ${{ needs.native.result }}
+          RUN_DESKTOP: ${{ needs.changes.outputs.run_desktop }}
           DESKTOP_RESULT: ${{ needs.desktop.result }}
         run: |
-          echo "core=$CORE_RESULT native=$NATIVE_RESULT desktop=$DESKTOP_RESULT"
-          if [ "$CORE_RESULT" != "success" ] || [ "$NATIVE_RESULT" != "success" ] || [ "$DESKTOP_RESULT" != "success" ]; then
-            echo "ERROR: Required verify job did not succeed (core=$CORE_RESULT, native=$NATIVE_RESULT, desktop=$DESKTOP_RESULT)" >&2
+          echo "docs_only=${DOCS_ONLY} changes=${CHANGES_RESULT} core=${CORE_RESULT}(run=${RUN_CORE}) native=${NATIVE_RESULT}(run=${RUN_NATIVE}) desktop=${DESKTOP_RESULT}(run=${RUN_DESKTOP})"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "ERROR: changes detection failed (${CHANGES_RESULT})" >&2
             exit 1
           fi
+          check_job() {
+            local name="$1"
+            local expected_run="$2"
+            local actual_result="$3"
+            if [ "${expected_run}" = "true" ]; then
+              if [ "${actual_result}" != "success" ]; then
+                echo "ERROR: Required job '${name}' expected success but got '${actual_result}'" >&2
+                exit 1
+              fi
+            else
+              if [ "${actual_result}" != "skipped" ] && [ "${actual_result}" != "success" ]; then
+                echo "ERROR: Skipped job '${name}' returned unexpected state '${actual_result}'" >&2
+                exit 1
+              fi
+            fi
+          }
+          check_job "core" "${RUN_CORE}" "${CORE_RESULT}"
+          check_job "native" "${RUN_NATIVE}" "${NATIVE_RESULT}"
+          check_job "desktop" "${RUN_DESKTOP}" "${DESKTOP_RESULT}"
