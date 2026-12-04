@@ -1,6 +1,7 @@
 import {
   PERMISSION_MODES,
   type AgentStreamEvent,
+  type BackgroundTasksSnapshot,
   type ChatMessage,
   type DesktopSessionInfo,
   type InlineReviewComment,
@@ -156,6 +157,46 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
 
   let refreshGitDebounce: ReturnType<typeof setTimeout> | null = null;
   let pendingAgentEndRefresh = false;
+  let backgroundSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let backgroundDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearBackgroundSyncTimer = () => {
+    if (backgroundSyncTimer !== null) {
+      clearTimeout(backgroundSyncTimer);
+      backgroundSyncTimer = null;
+    }
+  };
+
+  const syncBackgroundPolling = (snapshot: BackgroundTasksSnapshot | null) => {
+    clearBackgroundSyncTimer();
+    const hasActive = Boolean(
+      snapshot &&
+        (snapshot.totalRunning > 0 ||
+          snapshot.totalPendingApprovals > 0 ||
+          snapshot.sessions.some((s) => s.isRunning || s.pendingApprovalCount > 0))
+    );
+    if (!hasActive || typeof window === "undefined") return;
+    backgroundSyncTimer = setTimeout(() => {
+      backgroundSyncTimer = null;
+      void get().refreshBackgroundTasks();
+    }, 3000);
+  };
+
+  const scheduleBackgroundRefresh = (delayMs = 150) => {
+    if (delayMs <= 0) {
+      if (backgroundDebounceTimer !== null) {
+        clearTimeout(backgroundDebounceTimer);
+        backgroundDebounceTimer = null;
+      }
+      void get().refreshBackgroundTasks();
+      return;
+    }
+    if (backgroundDebounceTimer !== null) return;
+    backgroundDebounceTimer = setTimeout(() => {
+      backgroundDebounceTimer = null;
+      void get().refreshBackgroundTasks();
+    }, delayMs);
+  };
 
   const clearSessionPendingDeltas = (sessionId: string) => {
     for (const [key, op] of pendingDeltaMap.entries()) {
@@ -273,6 +314,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     messagesBySession: {},
     sessionAccessOrder: [],
     streamingSessionIds: [],
+    backgroundTasks: null,
 
     activeModel: null,
     thinkingLevel: "medium",
@@ -990,6 +1032,41 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       }
     },
 
+    refreshBackgroundTasks: async (targetCwd) => {
+      const api = getDesktopClient();
+      if (typeof api.backgroundTasksSnapshot !== "function") return null;
+      try {
+        const snapshot = await api.backgroundTasksSnapshot(
+          targetCwd ? { cwd: targetCwd } : undefined
+        );
+        set({ backgroundTasks: snapshot });
+        syncBackgroundPolling(snapshot);
+        return snapshot;
+      } catch {
+        clearBackgroundSyncTimer();
+        return null;
+      }
+    },
+
+    resolveBackgroundApproval: async (params) => {
+      const api = getDesktopClient();
+      if (typeof api.backgroundApprovalResolve !== "function") return null;
+      const res = await api.backgroundApprovalResolve(params);
+      await get().refreshBackgroundTasks();
+      const targetCwd = params.cwd || get().cwd;
+      if (targetCwd) {
+        void api
+          .approvalsList({ cwd: targetCwd })
+          .then((approvals) => {
+            if (get().cwd === targetCwd) {
+              set({ approvals });
+            }
+          })
+          .catch(() => undefined);
+      }
+      return res;
+    },
+
     handleAgentEvent: (event) => {
       // 高频文本/思考/工具增量走节流批处理，降低 Store 与 React 重渲染频率
       if (
@@ -1254,6 +1331,19 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         !document.hasFocus()
       ) {
         void getDesktopClient().systemFlashAttention?.().catch(() => undefined);
+      }
+
+      if (
+        event.type === "approval_requested" ||
+        event.type === "approval_resolved"
+      ) {
+        scheduleBackgroundRefresh(0);
+      } else if (
+        event.type === "status" ||
+        event.type === "agent_end" ||
+        event.type === "error"
+      ) {
+        scheduleBackgroundRefresh(120);
       }
 
       if (

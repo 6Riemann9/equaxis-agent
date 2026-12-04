@@ -505,19 +505,32 @@ export interface SlashCommandItem {
 }
 
 export type AgentStreamEvent =
-  | { sessionId: string; type: "status"; isRunning: boolean }
-  | { sessionId: string; type: "message_start"; messageId: string; modelLabel?: string }
-  | { sessionId: string; type: "text_delta"; messageId: string; delta: string }
-  | { sessionId: string; type: "thinking_delta"; messageId: string; delta: string }
-  | { sessionId: string; type: "tool_start"; messageId: string; tool: ToolExecutionCard }
-  | { sessionId: string; type: "tool_update"; messageId: string; toolId: string; output: string }
-  | { sessionId: string; type: "tool_end"; messageId: string; toolId: string; status: "done" | "error"; output?: string; durationMs?: number }
-  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean }
-  | { sessionId: string; type: "error"; message: string }
-  | { sessionId: string; type: "agent_end" }
-  | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string }
-  | { sessionId: string; type: "approval_requested"; approval: ApprovalItem }
-  | { sessionId: string; type: "approval_resolved"; id: string; decision: "approve" | "deny" };
+  | { sessionId: string; type: "status"; isRunning: boolean; cursor?: number }
+  | { sessionId: string; type: "message_start"; messageId: string; modelLabel?: string; cursor?: number }
+  | { sessionId: string; type: "text_delta"; messageId: string; delta: string; cursor?: number }
+  | { sessionId: string; type: "thinking_delta"; messageId: string; delta: string; cursor?: number }
+  | { sessionId: string; type: "tool_start"; messageId: string; tool: ToolExecutionCard; cursor?: number }
+  | { sessionId: string; type: "tool_update"; messageId: string; toolId: string; output: string; cursor?: number }
+  | { sessionId: string; type: "tool_end"; messageId: string; toolId: string; status: "done" | "error"; output?: string; durationMs?: number; cursor?: number }
+  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean; cursor?: number }
+  | { sessionId: string; type: "error"; message: string; cursor?: number }
+  | { sessionId: string; type: "agent_end"; cursor?: number }
+  | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string; cursor?: number }
+  | { sessionId: string; type: "approval_requested"; approval: ApprovalItem; cursor?: number }
+  | { sessionId: string; type: "approval_resolved"; id: string; decision: "approve" | "deny"; cursor?: number };
+
+export type CursoredAgentStreamEvent = AgentStreamEvent & {
+  cursor: number;
+  timestamp?: string;
+};
+
+export interface AgentEventsDeltaPayload {
+  events: CursoredAgentStreamEvent[];
+  latestCursor: number;
+  oldestCursor: number;
+  gap: boolean;
+  hasMore: boolean;
+}
 
 export interface HarnessSnapshotData {
   ok: boolean;
@@ -614,6 +627,58 @@ export interface ApprovalItem {
   risk: string;
   createdAt: string;
   status: string;
+}
+
+/** 后台会话或队列中的待审批条目 */
+export interface BackgroundApprovalItem extends ApprovalItem {
+  sessionId: string;
+  cwd: string;
+  source?: "session" | "queue" | "companion";
+}
+
+/** 后台运行中或由 Hub Daemon 托管的会话摘要 */
+export interface BackgroundSessionTaskItem {
+  sessionId: string;
+  cwd: string;
+  name?: string;
+  status: string;
+  isRunning: boolean;
+  startedAt: string;
+  elapsedMs: number;
+  lastCursor: number;
+  managedByHub: boolean;
+  detached: boolean;
+  pendingApprovals: BackgroundApprovalItem[];
+  pendingApprovalCount: number;
+}
+
+/** 桌面端与托盘共用的后台任务及待审批聚合快照 */
+export interface BackgroundTasksSnapshot {
+  managedByHub: boolean;
+  sessions: BackgroundSessionTaskItem[];
+  pendingApprovals: BackgroundApprovalItem[];
+  pendingApprovalCount: number;
+  totalRunning: number;
+  totalPendingApprovals: number;
+  latestCursor: number;
+  updatedAt: string;
+}
+
+/** 免开窗后台审批决议参数 */
+export interface BackgroundApprovalResolveInput {
+  approvalId: string;
+  decision: "approve" | "deny";
+  sessionId?: string;
+  cwd?: string;
+}
+
+/** 免开窗后台审批决议结果 */
+export interface BackgroundApprovalResolveResult {
+  ok: boolean;
+  approvalId: string;
+  decision: "approve" | "deny";
+  sessionId?: string;
+  source?: "bridge" | "queue" | "companion";
 }
 
 export interface PreviewScriptOption {
@@ -917,6 +982,10 @@ export interface DesktopSystemSettings {
   systemTray: boolean;
   keepComputerAwake: boolean;
   closeBehavior: WindowCloseBehavior;
+  /** 是否启用 Hub Daemon 常驻托管会话（默认 false） */
+  hubDaemonManaged?: boolean;
+  /** 退出桌面端时是否保留托管后台会话（Detach，默认 true） */
+  detachOnQuit?: boolean;
   proxyMode: ProxyMode;
   proxyUrl: string;
   proxyBypassRules: string;

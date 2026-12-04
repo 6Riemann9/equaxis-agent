@@ -1,4 +1,8 @@
 import type {
+  AgentEventsDeltaPayload,
+  BackgroundApprovalResolveInput,
+  BackgroundApprovalResolveResult,
+  BackgroundTasksSnapshot,
   BootstrapPayload,
   NotificationDispatchInput,
   NotificationDispatchResult,
@@ -6,7 +10,7 @@ import type {
   UpdateCheckResult
 } from "../../protocol.js";
 
-/** 系统启动、工作区切换、SSH 主机、通知与更新检查领域 RPC 方法列表 */
+/** 系统启动、工作区切换、SSH 主机、后台任务、增量游标、通知与更新检查领域 RPC 方法列表 */
 export const SYSTEM_RPC_METHODS = [
   "getBootstrap",
   "pickDirectory",
@@ -14,7 +18,10 @@ export const SYSTEM_RPC_METHODS = [
   "sshHostsList",
   "notificationsDispatch",
   "notificationsTest",
-  "systemCheckUpdates"
+  "systemCheckUpdates",
+  "backgroundTasksSnapshot",
+  "backgroundApprovalResolve",
+  "agentEventsDelta"
 ] as const;
 
 /** 系统领域 RPC 参数与返回类型契约 */
@@ -48,5 +55,23 @@ export interface SystemRpcSchema {
   systemCheckUpdates: {
     params: void;
     result: UpdateCheckResult;
+  };
+  backgroundTasksSnapshot: {
+    params?: {
+      cwd?: string;
+    };
+    result: BackgroundTasksSnapshot;
+  };
+  backgroundApprovalResolve: {
+    params: BackgroundApprovalResolveInput;
+    result: BackgroundApprovalResolveResult;
+  };
+  agentEventsDelta: {
+    params?: {
+      since?: number;
+      sessionId?: string;
+      limit?: number;
+    };
+    result: AgentEventsDeltaPayload;
   };
 }

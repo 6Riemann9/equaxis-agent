@@ -391,6 +391,53 @@ export const SystemTab: React.FC = () => {
         />
 
         <SettingRow
+          icon={<Server className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={isZh ? "Hub Daemon 常驻托管会话" : "Hub Daemon managed sessions"}
+          description={
+            isZh
+              ? "开启后由本地 Hub Daemon 托管 Agent 会话并启用单调游标增量重连；关闭可随时切回桌面端直管旧行为"
+              : "Host Agent sessions in local Hub Daemon with monotonic cursor resume; disable to return to direct child processes"
+          }
+          control={
+            <ToggleSwitch
+              checked={Boolean(settings.system.hubDaemonManaged)}
+              label={isZh ? "Hub Daemon 常驻托管会话" : "Hub Daemon managed sessions"}
+              onChange={(hubDaemonManaged) =>
+                void updateSettings({ system: { hubDaemonManaged } })
+              }
+            />
+          }
+        />
+
+        <SettingRow
+          title={
+            isZh
+              ? "退出时保留后台会话（Detach，不终止进程）"
+              : "Keep background sessions on quit (Detach)"
+          }
+          description={
+            Boolean(settings.system.hubDaemonManaged)
+              ? isZh
+                ? "开启后退出桌面端仅 Detach 分离连接并保留后台运行；关闭则在退出时按旧行为终止全部托管会话"
+                : "Detach on exit without killing running Hub sessions; disable to terminate hosted sessions when quitting"
+              : isZh
+                ? "需开启上方「Hub Daemon 常驻托管会话」后生效；直管模式下退出仍直接终止本地子进程"
+                : "Requires Hub Daemon managed sessions above; direct mode still terminates local child processes on quit"
+          }
+          control={
+            <ToggleSwitch
+              checked={settings.system.detachOnQuit !== false}
+              label={
+                isZh
+                  ? "退出时保留后台会话（Detach，不终止进程）"
+                  : "Keep background sessions on quit (Detach)"
+              }
+              onChange={(detachOnQuit) => void updateSettings({ system: { detachOnQuit } })}
+            />
+          }
+        />
+
+        <SettingRow
           title={isZh ? "本机存储空间" : "Storage"}
           description={storage ? `${formatBytes(storage.totalBytes)} · ${storage.dataDir}` : undefined}
           control={

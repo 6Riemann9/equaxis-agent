@@ -339,6 +339,30 @@ export async function startDesktopBridgeServer(
     return [activePort, DEFAULT_PORT, VITE_DEV_PORT];
   };
 
+  const sendFrameToSocket = (ws: WebSocket, event: string, payload: unknown): boolean => {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    if (ws.bufferedAmount > HARD_CLOSE_WS_BUFFERED_BYTES) {
+      clients.delete(ws);
+      try {
+        ws.close(1008, "Slow WebSocket consumer exceeded backpressure limit");
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+    if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+      // 慢消费者背压保护：暂丢高吞吐增量帧避免主进程内存积压
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify({ event, payload }));
+      return true;
+    } catch {
+      // 忽略单个断开连接错误
+      return false;
+    }
+  };
+
   const broadcast = (event: string, payload: unknown): void => {
     if (clients.size === 0) return;
     const frame = JSON.stringify({ event, payload });
@@ -367,11 +391,61 @@ export async function startDesktopBridgeServer(
 
   const unsubPtyData = runtime.onPtyData((payload) => broadcast("pty.data", payload));
   const unsubPtyExit = runtime.onPtyExit((payload) => broadcast("pty.exit", payload));
-  const unsubAgent = runtime.onAgentEvent((payload) => broadcast("agent.event", payload));
+  const unsubAgent = runtime.onAgentEvent((payload) => {
+    const latestCursor = runtime.agentBridge?.getLatestEventCursor?.() ?? 0;
+    const cursor =
+      latestCursor > 0
+        ? latestCursor
+        : typeof payload.cursor === "number" && Number.isFinite(payload.cursor)
+          ? payload.cursor
+          : undefined;
+    const payloadWithCursor =
+      cursor !== undefined && payload.cursor !== cursor ? { ...payload, cursor } : payload;
+    broadcast("agent.event", payloadWithCursor);
+  });
   const unsubPreview = runtime.onPreviewEvent((payload) => broadcast("preview.event", payload));
 
   wss.on("connection", (ws) => {
     clients.add(ws);
+    ws.on("message", async (rawData) => {
+      let parsed: unknown;
+      try {
+        const text = typeof rawData === "string" ? rawData : rawData.toString("utf8");
+        parsed = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const msg = parsed as Record<string, unknown>;
+      if (msg.type !== "resume") return;
+      if (typeof msg.since !== "number" || !Number.isFinite(msg.since) || msg.since < 0) {
+        return;
+      }
+
+      const since = Math.floor(msg.since);
+      const sessionId =
+        typeof msg.sessionId === "string" && msg.sessionId.trim()
+          ? msg.sessionId.trim()
+          : undefined;
+
+      try {
+        const delta = await runtime.agentEventsDelta({ since, sessionId });
+        if (delta.gap) {
+          sendFrameToSocket(ws, "agent.cursor_gap", {
+            latestCursor: delta.latestCursor,
+            oldestCursor: delta.oldestCursor,
+            ...(sessionId ? { sessionId } : {})
+          });
+          return;
+        }
+        for (const ev of delta.events) {
+          if (ws.readyState !== WebSocket.OPEN) break;
+          sendFrameToSocket(ws, "agent.event", ev);
+        }
+      } catch {
+        // 忽略单次增量游标补发异常
+      }
+    });
     ws.on("close", () => {
       clients.delete(ws);
     });
@@ -505,6 +579,48 @@ export async function startDesktopBridgeServer(
 
       if (req.method === "GET" && pathname === "/api/approvals") {
         sendJson(res, 200, await runtime.approvalsList({ cwd: cwdParam }));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/events/delta") {
+        const sinceRaw = reqUrl.searchParams.get("since");
+        let since = 0;
+        if (sinceRaw !== null && sinceRaw !== "") {
+          const parsedSince = Number(sinceRaw);
+          if (!Number.isInteger(parsedSince) || parsedSince < 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: "Query parameter 'since' must be a non-negative integer"
+            });
+            return;
+          }
+          since = parsedSince;
+        }
+        const sessionId = reqUrl.searchParams.get("sessionId")?.trim() || undefined;
+        const limitRaw = reqUrl.searchParams.get("limit");
+        let limit: number | undefined;
+        if (limitRaw !== null && limitRaw !== "") {
+          const parsedLimit = Number(limitRaw);
+          if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: "Query parameter 'limit' must be a positive integer"
+            });
+            return;
+          }
+          limit = parsedLimit;
+        }
+        sendJson(res, 200, await runtime.agentEventsDelta({ since, sessionId, limit }));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/background-tasks") {
+        const tasksCwd = reqUrl.searchParams.get("cwd")?.trim() || undefined;
+        sendJson(
+          res,
+          200,
+          await runtime.backgroundTasksSnapshot(tasksCwd ? { cwd: tasksCwd } : undefined)
+        );
         return;
       }
 
