@@ -431,6 +431,31 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     }
   }
 
+  if (config.reliability.promptInjection !== undefined) {
+    const piCfg = config.reliability.promptInjection;
+    assertRecord(piCfg, configPath, "reliability.promptInjection");
+    for (const key of Object.keys(piCfg)) {
+      if (!["enabled", "mode", "minSeverity"].includes(key)) {
+        throw configError(configPath, `reliability.promptInjection.${key}`, "unknown key (known: enabled, minSeverity, mode)");
+      }
+    }
+    if (piCfg.enabled !== undefined) {
+      assertBoolean(piCfg.enabled, configPath, "reliability.promptInjection.enabled");
+    }
+    if (piCfg.mode !== undefined && !["warn", "audit", "block", "off"].includes(piCfg.mode)) {
+      throw configError(configPath, "reliability.promptInjection.mode", "must be warn, audit, block, or off");
+    }
+    if (piCfg.minSeverity !== undefined && !["low", "medium", "high"].includes(piCfg.minSeverity)) {
+      throw configError(configPath, "reliability.promptInjection.minSeverity", "must be low, medium, or high");
+    }
+    // 兼容 mergeConfig 浅合并导致的局部覆写：仅补齐缺失字段，不修改冻结对象
+    if (!Object.isFrozen(piCfg)) {
+      if (piCfg.enabled === undefined) piCfg.enabled = true;
+      if (piCfg.mode === undefined) piCfg.mode = "warn";
+      if (piCfg.minSeverity === undefined) piCfg.minSeverity = "medium";
+    }
+  }
+
   if (config.subagents.evidence !== undefined) {
     assertRecord(config.subagents.evidence, configPath, "subagents.evidence");
     assertBoolean(config.subagents.evidence.enabled, configPath, "subagents.evidence.enabled");
