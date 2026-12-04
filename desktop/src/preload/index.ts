@@ -119,6 +119,11 @@ const api: EquaxisDesktopApi = {
   sessionsExport: (params) => ipcRenderer.invoke("equaxis:sessionsExport", params),
   sessionsCreateUnassigned: (params) =>
     ipcRenderer.invoke("equaxis:sessionsCreateUnassigned", params),
+  notificationsDispatch: (params) =>
+    ipcRenderer.invoke("equaxis:notificationsDispatch", params),
+  notificationsTest: (params) =>
+    ipcRenderer.invoke("equaxis:notificationsTest", params),
+  systemCheckUpdates: () => ipcRenderer.invoke("equaxis:systemCheckUpdates"),
 
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
   openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),

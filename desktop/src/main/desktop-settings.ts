@@ -11,10 +11,12 @@ import type {
   DesktopAppearanceSettings,
   DesktopCodeSettings,
   DesktopCoworkSettings,
+  DesktopNotificationSettings,
   DesktopPrivacySettings,
   DesktopProfileSettings,
   DesktopSettings,
   DesktopSettingsPatch,
+  DesktopShortcutBindings,
   DesktopSystemSettings,
   ExtensionPluginItem,
   ExtensionsListData,
@@ -23,8 +25,10 @@ import type {
   McpConfigData,
   McpServerEntry,
   MotionPreference,
+  NotificationSoundPreset,
   OutputStyleOption,
   PrivacyOverviewData,
+  ProxyMode,
   ResponseFontOption,
   SettingsExportBundle,
   SettingsImportResult,
@@ -38,8 +42,14 @@ import type {
   UsageDailyPoint,
   UsageModeBreakdown,
   UsageSummaryData,
+  WindowCloseBehavior,
   WorktreeLocationOption
 } from "../shared/protocol.js";
+import {
+  DEFAULT_WORKBENCH_SHORTCUTS,
+  WORKBENCH_SHORTCUT_ACTIONS,
+  normalizeShortcutCombo
+} from "../shared/shortcuts.js";
 import {
   atomicWriteJsonFile,
   defaultConnectorPoliciesPath,
@@ -85,6 +95,10 @@ const VALID_OUTPUT_STYLES = new Set<OutputStyleOption>([
   "technical"
 ]);
 const VALID_PROFILES = new Set(["raw", "minimal", "standard", "full"]);
+const VALID_CLOSE_BEHAVIORS = new Set<WindowCloseBehavior>(["tray", "quit"]);
+const VALID_PROXY_MODES = new Set<ProxyMode>(["system", "direct", "custom"]);
+const VALID_SOUND_PRESETS = new Set<NotificationSoundPreset>(["subtle", "bell", "none"]);
+const VALID_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks4a:", "socks5:", "socks5h:"]);
 
 const MCP_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -163,8 +177,33 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       runOnStartup: false,
       quickEntryShortcut: "Ctrl+Alt+Space",
       systemTray: true,
-      keepComputerAwake: false
-    }
+      keepComputerAwake: false,
+      closeBehavior: "tray",
+      proxyMode: "system",
+      proxyUrl: "",
+      proxyBypassRules: "localhost,127.0.0.1,::1"
+    },
+    notifications: {
+      enabled: true,
+      nativeBanner: true,
+      soundEnabled: true,
+      soundPreset: "subtle",
+      onlyWhenUnfocused: true,
+      flashTaskbar: false,
+      events: {
+        agentCompleted: true,
+        approvalRequested: true,
+        agentError: true,
+        scheduleCompleted: true
+      },
+      channels: {
+        webhookUrl: "",
+        ntfyUrl: "",
+        telegramBotToken: "",
+        telegramChatId: ""
+      }
+    },
+    shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS }
   };
 }
 
@@ -205,9 +244,58 @@ function isEnumValue<T extends string>(set: Set<T>, val: unknown): val is T {
   return typeof val === "string" && set.has(val as T);
 }
 
+function validateUrlWithProtocols(
+  rawValue: unknown,
+  allowedProtocols: Set<string>,
+  fieldName: string,
+  strict: boolean,
+  fallback: string
+): string {
+  if (typeof rawValue !== "string") return fallback;
+  const trimmed = rawValue.trim().slice(0, 512);
+  if (!trimmed) return "";
+  if (/[\r\n\0\s]/.test(trimmed)) {
+    if (strict) {
+      throw new Error(`${fieldName} cannot contain whitespace or control characters`);
+    }
+    return fallback;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!allowedProtocols.has(parsed.protocol)) {
+      if (strict) {
+        throw new Error(`${fieldName} uses unsupported protocol "${parsed.protocol}"`);
+      }
+      return fallback;
+    }
+    return parsed.toString().replace(/\/$/, trimmed.endsWith("/") ? "/" : "");
+  } catch (err) {
+    if (strict) {
+      throw err instanceof Error && err.message.startsWith(fieldName)
+        ? err
+        : new Error(`${fieldName} must be a valid URL`);
+    }
+    return fallback;
+  }
+}
+
+function stripProxyCredentials(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
 function sanitizeSettingsWithBase(
   raw: Record<string, unknown> | null,
-  base: DesktopSettings
+  base: DesktopSettings,
+  strict = false
 ): DesktopSettings {
   const out: DesktopSettings = {
     version: 1,
@@ -216,7 +304,13 @@ function sanitizeSettingsWithBase(
     privacy: { ...base.privacy },
     code: { ...base.code },
     cowork: { ...base.cowork, trustedFolders: [...base.cowork.trustedFolders] },
-    system: { ...base.system }
+    system: { ...base.system },
+    notifications: {
+      ...base.notifications,
+      events: { ...base.notifications.events },
+      channels: { ...base.notifications.channels }
+    },
+    shortcuts: { ...base.shortcuts }
   };
   if (!raw) return out;
 
@@ -317,6 +411,132 @@ function sanitizeSettingsWithBase(
     }
     if (typeof sys.systemTray === "boolean") out.system.systemTray = sys.systemTray;
     if (typeof sys.keepComputerAwake === "boolean") out.system.keepComputerAwake = sys.keepComputerAwake;
+    if (isEnumValue(VALID_CLOSE_BEHAVIORS, sys.closeBehavior)) {
+      out.system.closeBehavior = sys.closeBehavior;
+    }
+    if (isEnumValue(VALID_PROXY_MODES, sys.proxyMode)) {
+      out.system.proxyMode = sys.proxyMode;
+    }
+    if ("proxyUrl" in sys) {
+      out.system.proxyUrl = validateUrlWithProtocols(
+        sys.proxyUrl,
+        VALID_PROXY_PROTOCOLS,
+        "system.proxyUrl",
+        strict,
+        out.system.proxyUrl
+      );
+    }
+    if (typeof sys.proxyBypassRules === "string" && !sys.proxyBypassRules.includes("\0")) {
+      out.system.proxyBypassRules = sys.proxyBypassRules.trim().slice(0, 512);
+    }
+    if (strict && out.system.proxyMode === "custom" && !out.system.proxyUrl.trim()) {
+      throw new Error("system.proxyUrl is required when proxyMode is 'custom'");
+    }
+  }
+
+  let hasExplicitCodeNotify = false;
+  if (raw.code && typeof raw.code === "object" && !Array.isArray(raw.code)) {
+    hasExplicitCodeNotify = "notifyAttention" in (raw.code as Record<string, unknown>);
+  }
+
+  let hasExplicitFlashTaskbar = false;
+  if (
+    raw.notifications &&
+    typeof raw.notifications === "object" &&
+    !Array.isArray(raw.notifications)
+  ) {
+    const n = raw.notifications as Record<string, unknown>;
+    if (typeof n.enabled === "boolean") out.notifications.enabled = n.enabled;
+    if (typeof n.nativeBanner === "boolean") out.notifications.nativeBanner = n.nativeBanner;
+    if (typeof n.soundEnabled === "boolean") out.notifications.soundEnabled = n.soundEnabled;
+    if (isEnumValue(VALID_SOUND_PRESETS, n.soundPreset)) {
+      out.notifications.soundPreset = n.soundPreset;
+    }
+    if (typeof n.onlyWhenUnfocused === "boolean") {
+      out.notifications.onlyWhenUnfocused = n.onlyWhenUnfocused;
+    }
+    if (typeof n.flashTaskbar === "boolean") {
+      out.notifications.flashTaskbar = n.flashTaskbar;
+      hasExplicitFlashTaskbar = true;
+    }
+    if (n.events && typeof n.events === "object" && !Array.isArray(n.events)) {
+      const ev = n.events as Record<string, unknown>;
+      if (typeof ev.agentCompleted === "boolean") {
+        out.notifications.events.agentCompleted = ev.agentCompleted;
+      }
+      if (typeof ev.approvalRequested === "boolean") {
+        out.notifications.events.approvalRequested = ev.approvalRequested;
+      }
+      if (typeof ev.agentError === "boolean") {
+        out.notifications.events.agentError = ev.agentError;
+      }
+      if (typeof ev.scheduleCompleted === "boolean") {
+        out.notifications.events.scheduleCompleted = ev.scheduleCompleted;
+      }
+    }
+    if (n.channels && typeof n.channels === "object" && !Array.isArray(n.channels)) {
+      const ch = n.channels as Record<string, unknown>;
+      const httpProtocols = new Set(["http:", "https:"]);
+      if ("webhookUrl" in ch) {
+        out.notifications.channels.webhookUrl = validateUrlWithProtocols(
+          ch.webhookUrl,
+          httpProtocols,
+          "notifications.channels.webhookUrl",
+          strict,
+          out.notifications.channels.webhookUrl
+        );
+      }
+      if ("ntfyUrl" in ch) {
+        out.notifications.channels.ntfyUrl = validateUrlWithProtocols(
+          ch.ntfyUrl,
+          httpProtocols,
+          "notifications.channels.ntfyUrl",
+          strict,
+          out.notifications.channels.ntfyUrl
+        );
+      }
+      if (typeof ch.telegramBotToken === "string" && !ch.telegramBotToken.includes("\0")) {
+        const cleanTok = ch.telegramBotToken.trim().slice(0, 256);
+        if (cleanTok && /[\r\n\s]/.test(cleanTok)) {
+          if (strict) {
+            throw new Error("notifications.channels.telegramBotToken cannot contain whitespace");
+          }
+        } else {
+          out.notifications.channels.telegramBotToken = cleanTok;
+        }
+      }
+      if (typeof ch.telegramChatId === "string" && !ch.telegramChatId.includes("\0")) {
+        out.notifications.channels.telegramChatId = ch.telegramChatId.trim().slice(0, 128);
+      }
+    }
+  }
+
+  // 双向同步 legacy `code.notifyAttention` 与 `notifications.flashTaskbar`
+  if (hasExplicitFlashTaskbar && !hasExplicitCodeNotify) {
+    out.code.notifyAttention = out.notifications.flashTaskbar;
+  } else if (hasExplicitCodeNotify && !hasExplicitFlashTaskbar) {
+    out.notifications.flashTaskbar = out.code.notifyAttention;
+  } else if (!raw.notifications && out.code.notifyAttention) {
+    out.notifications.flashTaskbar = true;
+  }
+
+  if (
+    raw.shortcuts &&
+    typeof raw.shortcuts === "object" &&
+    !Array.isArray(raw.shortcuts)
+  ) {
+    const sc = raw.shortcuts as Record<string, unknown>;
+    for (const meta of WORKBENCH_SHORTCUT_ACTIONS) {
+      if (!(meta.id in sc)) continue;
+      const normalized = normalizeShortcutCombo(sc[meta.id]);
+      if (normalized === null) {
+        if (strict) {
+          throw new Error(`Invalid shortcut binding for "${meta.id}": "${String(sc[meta.id])}"`);
+        }
+        continue;
+      }
+      out.shortcuts[meta.id] = normalized;
+    }
   }
 
   return out;
@@ -325,7 +545,7 @@ function sanitizeSettingsWithBase(
 export function readDesktopSettings(filePath: string = defaultSettingsPath()): DesktopSettings {
   const defaults = createDefaultDesktopSettings();
   const parsed = readJsonObjectSafe(filePath);
-  return sanitizeSettingsWithBase(parsed, defaults);
+  return sanitizeSettingsWithBase(parsed, defaults, false);
 }
 
 export function updateDesktopSettings(
@@ -336,7 +556,7 @@ export function updateDesktopSettings(
     throw new Error("Settings patch must be a JSON object");
   }
   const current = readDesktopSettings(filePath);
-  const next = sanitizeSettingsWithBase(patch as Record<string, unknown>, current);
+  const next = sanitizeSettingsWithBase(patch as Record<string, unknown>, current, true);
   atomicWriteJsonFile(filePath, next);
   return next;
 }
@@ -1668,7 +1888,22 @@ export async function exportSettingsBundle(
     >;
   } = {}
 ): Promise<SettingsExportBundle> {
-  const settings = readDesktopSettings(options.settingsFile ?? defaultSettingsPath());
+  const rawSettings = readDesktopSettings(options.settingsFile ?? defaultSettingsPath());
+  const settings: DesktopSettings = {
+    ...rawSettings,
+    system: {
+      ...rawSettings.system,
+      proxyUrl: stripProxyCredentials(rawSettings.system.proxyUrl)
+    },
+    notifications: {
+      ...rawSettings.notifications,
+      events: { ...rawSettings.notifications.events },
+      channels: {
+        ...rawSettings.notifications.channels,
+        telegramBotToken: ""
+      }
+    }
+  };
   const connectorPolicies = readConnectorPolicies(
     options.connectorPoliciesFile ?? defaultConnectorPoliciesPath()
   );

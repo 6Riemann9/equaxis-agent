@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
-  Bell,
   Check,
   Download,
   FolderCheck,
@@ -1796,58 +1795,7 @@ export const ImportExportTab: React.FC = () => {
 /* -------------------------------------------------------------------------- */
 /* 10. Notifications Tab (Phase 1 entry + existing notifyAttention)           */
 /* -------------------------------------------------------------------------- */
-
-export const NotificationsTab: React.FC = () => {
-  const settings = useDesktopStore((s) => s.settings);
-  const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
-
-  return (
-    <div className="space-y-6">
-      <SettingSection
-        title={isZh ? "桌面端提醒" : "Desktop notifications"}
-        description={
-          isZh
-            ? "阶段 3 将接入原生系统通知中心、提示音与按事件粒度订阅"
-            : "OS native banners, sound cues, and per-event filters arrive in Phase 3"
-        }
-      >
-        <SettingRow
-          icon={<Bell className="h-4 w-4 text-[var(--accent-primary)]" />}
-          title={isZh ? "需要关注时任务栏闪烁" : "Draw attention on notifications"}
-          description={
-            isZh
-              ? "会话需要审批或长耗时任务待处理时突出提醒窗口"
-              : "Highlight the app window when attention or approval is needed"
-          }
-          control={
-            <ToggleSwitch
-              checked={settings.code.notifyAttention}
-              label="Notify attention"
-              onChange={(notifyAttention) => void updateSettings({ code: { notifyAttention } })}
-            />
-          }
-        />
-      </SettingSection>
-
-      <SettingSection title={isZh ? "通知渠道规划" : "Upcoming notification channels"}>
-        <div className="space-y-1.5 px-4 py-3.5 text-[12px] text-[var(--text-secondary)]">
-          <div className="font-medium text-[var(--text-primary)]">
-            {isZh ? "计划支持（阶段 3）" : "Planned for Phase 3"}
-          </div>
-          <p className="leading-relaxed">
-            {isZh
-              ? "支持 Electron 原生弹窗、仅失焦提醒、提示音选择，以及与伴生通知模块（OS Toast / Telegram / ntfy / Webhook）的统一配置。"
-              : "Native OS notifications, unfocused-only gating, chime selection, and unified Webhook / Telegram / ntfy channels."}
-          </p>
-        </div>
-      </SettingSection>
-    </div>
-  );
-};
-
-/* -------------------------------------------------------------------------- */
-/* 11. Browser Tab (Phase 1 entry + Phase 4 roadmap)                          */
+/* 10. Browser Tab (Phase 1 entry + Phase 4 roadmap)                          */
 /* -------------------------------------------------------------------------- */
 
 export const BrowserTab: React.FC = () => {

@@ -8,6 +8,7 @@ import type {
   ApprovalItem,
   ChatMessage,
   DesktopSessionInfo,
+  DesktopSettings,
   ExecutionEnv,
   InlineReviewComment,
   ModelDescriptor,
@@ -92,7 +93,7 @@ interface PiCodingAgentModule {
   RpcClient: new (options: {
     cliPath?: string;
     cwd?: string;
-    env?: Record<string, string>;
+    env?: Record<string, string | undefined>;
     args?: string[];
   }) => PiRpcClientInstance;
 }
@@ -121,6 +122,7 @@ interface ManagedSessionRuntime {
   sshHost?: string;
   connectorPolicySignature: string;
   projectEnvSignature: string;
+  proxySignature: string;
   currentMessageId: string | null;
   lastAssistantMessageId: string | null;
   currentModelLabel?: string;
@@ -202,6 +204,44 @@ function buildConnectorPolicySnapshot(filePath: string): {
   }
   const json = JSON.stringify(sorted);
   return { json, signature: json };
+}
+
+interface ProxyRuntimeConfig {
+  mode: "system" | "direct" | "custom";
+  proxyUrl: string;
+  noProxy: string;
+}
+
+function buildProxyRuntimeSnapshot(settings: DesktopSettings): {
+  signature: string;
+  config: ProxyRuntimeConfig;
+} {
+  const mode = settings.system?.proxyMode ?? "system";
+  if (mode === "custom") {
+    const proxyUrl = String(settings.system?.proxyUrl ?? "").trim();
+    const rawBypass = String(settings.system?.proxyBypassRules ?? "").trim();
+    const noProxy = rawBypass
+      .split(/[;\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(",");
+    if (proxyUrl) {
+      return {
+        signature: JSON.stringify(["custom", proxyUrl, noProxy]),
+        config: { mode: "custom", proxyUrl, noProxy }
+      };
+    }
+  }
+  if (mode === "direct") {
+    return {
+      signature: JSON.stringify(["direct"]),
+      config: { mode: "direct", proxyUrl: "", noProxy: "" }
+    };
+  }
+  return {
+    signature: JSON.stringify(["system"]),
+    config: { mode: "system", proxyUrl: "", noProxy: "" }
+  };
 }
 
 async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: string): Promise<void> {
@@ -1297,6 +1337,8 @@ export class AgentBridge {
     connectorPoliciesJson: string;
     projectEnvSignature: string;
     projectEnv: Record<string, string>;
+    proxySignature: string;
+    proxyConfig: ProxyRuntimeConfig;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
@@ -1308,7 +1350,8 @@ export class AgentBridge {
         inFlight.executionEnv === params.executionEnv &&
         (inFlight.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
         inFlight.connectorPolicySignature === params.connectorPolicySignature &&
-        inFlight.projectEnvSignature === params.projectEnvSignature
+        inFlight.projectEnvSignature === params.projectEnvSignature &&
+        inFlight.proxySignature === params.proxySignature
       ) {
         inFlight.permissionMode = params.permissionMode;
         return inFlight;
@@ -1323,7 +1366,8 @@ export class AgentBridge {
       existing.executionEnv === params.executionEnv &&
       (existing.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
       existing.connectorPolicySignature === params.connectorPolicySignature &&
-      existing.projectEnvSignature === params.projectEnvSignature
+      existing.projectEnvSignature === params.projectEnvSignature &&
+      existing.proxySignature === params.proxySignature
     ) {
       existing.permissionMode = params.permissionMode;
       return existing;
@@ -1351,6 +1395,8 @@ export class AgentBridge {
     connectorPoliciesJson: string;
     projectEnvSignature: string;
     projectEnv: Record<string, string>;
+    proxySignature: string;
+    proxyConfig: ProxyRuntimeConfig;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
@@ -1373,13 +1419,36 @@ export class AgentBridge {
       args.push("--session-id", params.sessionId);
     }
 
-    const rpcEnv: Record<string, string> = {
-      ...(process.env as Record<string, string>),
+    const rpcEnv: Record<string, string | undefined> = {
+      ...process.env,
       ...params.projectEnv,
       EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
       EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,
       EQUAXIS_DESKTOP_CONNECTOR_POLICIES: params.connectorPoliciesJson
     };
+    if (params.proxyConfig.mode === "custom" && params.proxyConfig.proxyUrl) {
+      rpcEnv.HTTP_PROXY = params.proxyConfig.proxyUrl;
+      rpcEnv.HTTPS_PROXY = params.proxyConfig.proxyUrl;
+      rpcEnv.ALL_PROXY = params.proxyConfig.proxyUrl;
+      rpcEnv.http_proxy = params.proxyConfig.proxyUrl;
+      rpcEnv.https_proxy = params.proxyConfig.proxyUrl;
+      rpcEnv.all_proxy = params.proxyConfig.proxyUrl;
+      if (params.proxyConfig.noProxy) {
+        rpcEnv.NO_PROXY = params.proxyConfig.noProxy;
+        rpcEnv.no_proxy = params.proxyConfig.noProxy;
+      }
+    } else if (params.proxyConfig.mode === "direct") {
+      // RpcClient merges `{ ...process.env, ...options.env }`, so keys must be
+      // explicitly shadowed as `undefined` rather than deleted.
+      rpcEnv.HTTP_PROXY = undefined;
+      rpcEnv.HTTPS_PROXY = undefined;
+      rpcEnv.ALL_PROXY = undefined;
+      rpcEnv.http_proxy = undefined;
+      rpcEnv.https_proxy = undefined;
+      rpcEnv.all_proxy = undefined;
+      rpcEnv.NO_PROXY = undefined;
+      rpcEnv.no_proxy = undefined;
+    }
     if (params.executionEnv === "ssh" && params.sshHost) {
       rpcEnv.EQUAXIS_DESKTOP_SSH_HOST = params.sshHost;
     } else if (process.env.EQUAXIS_DESKTOP_SSH_HOST !== undefined) {
@@ -1405,6 +1474,7 @@ export class AgentBridge {
       sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
       connectorPolicySignature: params.connectorPolicySignature,
       projectEnvSignature: params.projectEnvSignature,
+      proxySignature: params.proxySignature,
       currentMessageId: null,
       lastAssistantMessageId: null,
       activeTools: new Map(),
@@ -1553,6 +1623,8 @@ export class AgentBridge {
 
     const policySnapshot = buildConnectorPolicySnapshot(this.connectorPoliciesFile);
     const projectOverrides = readProjectRuntimeOverrides(params.cwd);
+    const desktopSettings = readDesktopSettings(this.settingsFile);
+    const proxySnapshot = buildProxyRuntimeSnapshot(desktopSettings);
     const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
     const prevRuntime = this.runtimes.get(params.sessionId) ?? null;
     const runtime = await this.ensureRuntime({
@@ -1566,6 +1638,8 @@ export class AgentBridge {
       connectorPoliciesJson: policySnapshot.json,
       projectEnvSignature: projectOverrides.envSignature,
       projectEnv: projectOverrides.env,
+      proxySignature: proxySnapshot.signature,
+      proxyConfig: proxySnapshot.config,
       model: params.model,
       thinkingLevel: params.thinkingLevel
     });
@@ -1603,7 +1677,6 @@ export class AgentBridge {
       outgoing = `${outgoing}\n\n${reviewBlock}`;
     }
 
-    const desktopSettings = readDesktopSettings(this.settingsFile);
     const prefParts: string[] = [];
     if (desktopSettings.profile.globalInstructions.trim()) {
       prefParts.push(`User instructions:\n${desktopSettings.profile.globalInstructions.trim()}`);

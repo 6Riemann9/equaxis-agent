@@ -10,8 +10,10 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  Notification,
   powerSaveBlocker,
   protocol,
+  session,
   shell,
   Tray
 } from "electron";
@@ -235,7 +237,10 @@ function registerIpcHandlers(
     "sessionsDelete",
     "sessionsReassign",
     "sessionsExport",
-    "sessionsCreateUnassigned"
+    "sessionsCreateUnassigned",
+    "notificationsDispatch",
+    "notificationsTest",
+    "systemCheckUpdates"
   ] as const;
 
   for (const method of rpcMethods) {
@@ -433,12 +438,44 @@ async function bootstrapElectronApp(): Promise<void> {
     }
 
     syncPowerSaveBlocker();
+
+    try {
+      if (settings.system.proxyMode === "direct") {
+        void session.defaultSession.setProxy({ mode: "direct" });
+      } else if (settings.system.proxyMode === "custom" && settings.system.proxyUrl) {
+        void session.defaultSession.setProxy({
+          mode: "fixed_servers",
+          proxyRules: settings.system.proxyUrl,
+          proxyBypassRules: settings.system.proxyBypassRules || "<local>"
+        });
+      } else {
+        void session.defaultSession.setProxy({ mode: "system" });
+      }
+    } catch {
+      // ignore unsupported session proxy error
+    }
   };
 
   const runtime = new DesktopRuntime({
     desktopRoot,
     onSettingsChanged: (nextSettings) => {
       applySystemSettings(nextSettings);
+    },
+    isWindowFocused: () =>
+      Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    showNativeNotification: ({ title, body }) => {
+      if (!Notification.isSupported()) return false;
+      const n = new Notification({ title, body, silent: true });
+      n.on("click", () => {
+        void showOrCreateWindow();
+      });
+      n.show();
+      return true;
+    },
+    flashAttention: () => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
+        mainWindow.flashFrame(true);
+      }
     },
     pickDirectoryImpl: async () => {
       const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
@@ -521,7 +558,12 @@ async function bootstrapElectronApp(): Promise<void> {
     });
 
     win.on("close", (event) => {
-      if (!isQuitting && trayEnabled && tray) {
+      if (
+        !isQuitting &&
+        currentSettings.system.closeBehavior === "tray" &&
+        trayEnabled &&
+        tray
+      ) {
         event.preventDefault();
         win.hide();
       }

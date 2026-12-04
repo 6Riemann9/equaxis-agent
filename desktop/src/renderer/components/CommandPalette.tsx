@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Command, FileCode2, Search, Zap } from "lucide-react";
 import type { FileSearchMatch } from "@shared/protocol";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -16,6 +17,7 @@ export const CommandPalette: React.FC = () => {
   const open = useDesktopStore((s) => s.commandPaletteOpen);
   const setOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const locale = useDesktopStore((s) => s.locale);
+  const shortcuts = useDesktopStore((s) => s.settings.shortcuts);
   const cwd = useDesktopStore((s) => s.cwd);
   const sidebarOpen = useDesktopStore((s) => s.sidebarOpen);
 
@@ -47,6 +49,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "new-session",
         label: translate(locale, "cmdNewSession"),
+        shortcut: formatShortcutForDisplay(shortcuts.newSession) || undefined,
         run: () => createSession().then(() => undefined)
       },
       {
@@ -65,7 +68,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "cycle-perm",
         label: translate(locale, "cmdCyclePermission"),
-        shortcut: "Shift+Tab",
+        shortcut: formatShortcutForDisplay(shortcuts.cyclePermissionMode) || undefined,
         run: () => cyclePermissionMode()
       },
       {
@@ -89,7 +92,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "toggle-terminal",
         label: translate(locale, "cmdToggleTerminal"),
-        shortcut: "Ctrl+`",
+        shortcut: formatShortcutForDisplay(shortcuts.toggleTerminal) || undefined,
         run: () => {
           setSidebarView("sessions");
           setTopMode("code");
@@ -108,7 +111,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "open-sidechat",
         label: translate(locale, "cmdOpenSideChat"),
-        shortcut: "Ctrl+;",
+        shortcut: formatShortcutForDisplay(shortcuts.toggleSideChat) || undefined,
         run: () => {
           setSidebarView("sessions");
           setTopMode("code");
@@ -118,7 +121,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "cycle-verbosity",
         label: translate(locale, "cmdToggleVerbosity"),
-        shortcut: "Ctrl+O",
+        shortcut: formatShortcutForDisplay(shortcuts.cycleVerbosity) || undefined,
         run: () => cycleVerbosity()
       },
       {
@@ -149,7 +152,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "toggle-sidebar",
         label: translate(locale, "cmdToggleSidebar"),
-        shortcut: "Ctrl+B",
+        shortcut: formatShortcutForDisplay(shortcuts.toggleSidebar) || undefined,
         run: () => setSidebarOpen(!sidebarOpen)
       },
       {
@@ -160,6 +163,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "open-settings",
         label: translate(locale, "cmdOpenSettings"),
+        shortcut: formatShortcutForDisplay(shortcuts.openSettings) || undefined,
         run: () => setSettingsOpen(true)
       },
       {
@@ -200,6 +204,7 @@ export const CommandPalette: React.FC = () => {
       setSidebarOpen,
       setSidebarView,
       setTopMode,
+      shortcuts,
       sidebarOpen,
       toggleLocale,
       togglePane,
