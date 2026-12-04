@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { redactSecretText } from "#protocol/secrets";
+import {
+  NON_SECRET_TOKEN_COUNT_KEY_RE,
+  SENSITIVE_KEY_RE,
+  STRUCTURAL_METADATA_KEYS,
+  redactSecretText
+} from "#protocol/secrets";
 import { killProcessTree } from "#sandbox/process-tree";
 
 /** 默认严格绑定本地回环地址，禁止默认监听 0.0.0.0。 */
@@ -16,11 +21,29 @@ export const DEFAULT_HUB_PORT = 30142;
 export const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
 /** 默认轮转归档文件保留数量。 */
 export const DEFAULT_MAX_LOG_FILES = 3;
+/** 默认托管事件环形缓冲区最大条目数。 */
+export const DEFAULT_MAX_EVENT_BUFFER_SIZE = 2000;
 /** 控制面 JSON 请求体上限（64 KiB）。 */
 const MAX_CONTROL_BODY_BYTES = 64 * 1024;
+/** 会话提示词 JSON 请求体上限（16 MiB，允许携带图片或长上下文）。 */
+const MAX_PROMPT_BODY_BYTES = 16 * 1024 * 1024;
 /** 最大合法 PID 上界（防 POSIX kill(-1) 或溢出）。 */
 const MAX_VALID_PID = 2_147_483_647;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const VALID_PERMISSION_MODES = new Set(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]);
+const VALID_EXECUTION_ENVS = new Set(["local", "cloud", "ssh"]);
+const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-\[\]]+$/;
+const STRUCTURAL_EVENT_KEYS = new Set([
+  ...STRUCTURAL_METADATA_KEYS,
+  "messageId",
+  "toolId",
+  "approvalId",
+  "id",
+  "type",
+  "modelLabel",
+  "thinkingLevel",
+  "executionEnv"
+]);
 const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
 const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 
@@ -262,10 +285,10 @@ function sanitizeIdentifier(value, fallback = "") {
   return cleaned.slice(0, 128) || fallback;
 }
 
-function scrubValueSecrets(value, activeToken = "", depth = 0) {
+function scrubValueSecrets(value, activeToken = "", depth = 0, structuralKey = false) {
   if (depth > 8 || value === null || value === undefined) return value;
   if (typeof value === "string") {
-    let out = redactSecretText(value, { mode: "full" });
+    let out = redactSecretText(value, { mode: "full", structuralKey });
     if (activeToken && activeToken.length >= 8) {
       out = out.split(activeToken).join("[REDACTED:hub_token]");
     }
@@ -273,20 +296,863 @@ function scrubValueSecrets(value, activeToken = "", depth = 0) {
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (Array.isArray(value)) {
-    return value.slice(0, 100).map((item) => scrubValueSecrets(item, activeToken, depth + 1));
+    return value.slice(0, 100).map((item) => scrubValueSecrets(item, activeToken, depth + 1, false));
   }
   if (typeof value === "object") {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (/^(?:hubToken|authToken|apiKey|password|secret|token)$/i.test(k)) {
+      const isStructural = STRUCTURAL_EVENT_KEYS.has(k);
+      if (
+        !isStructural &&
+        !NON_SECRET_TOKEN_COUNT_KEY_RE.test(k) &&
+        SENSITIVE_KEY_RE.test(k)
+      ) {
         out[k] = "[REDACTED]";
       } else {
-        out[k] = scrubValueSecrets(v, activeToken, depth + 1);
+        out[k] = scrubValueSecrets(v, activeToken, depth + 1, isStructural);
       }
     }
     return out;
   }
   return String(value);
+}
+
+function summarizeToolArgs(args) {
+  if (!args || typeof args !== "object") return "";
+  if (typeof args.path === "string") return args.path;
+  if (typeof args.command === "string") return args.command.slice(0, 120);
+  if (typeof args.query === "string") return args.query.slice(0, 100);
+  if (typeof args.url === "string") return args.url.slice(0, 120);
+  try {
+    return JSON.stringify(args).slice(0, 140);
+  } catch {
+    return "";
+  }
+}
+
+function extractTextFromContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => (block && typeof block === "object" && block.type === "text" ? String(block.text ?? "") : ""))
+    .filter(Boolean)
+    .join("\n");
+}
+
+function formatToolOutput(result) {
+  if (typeof result === "string") return result;
+  if (!result || typeof result !== "object") return "";
+  if (Array.isArray(result.content)) {
+    const txt = extractTextFromContent(result.content);
+    if (txt) return txt;
+    return typeof result.output === "string" ? result.output : "";
+  }
+  if (typeof result.output === "string") return result.output;
+  try {
+    return JSON.stringify(result, null, 2);
+  } catch {
+    return String(result);
+  }
+}
+
+function parseApprovalMetaFallback(titleRaw, messageRaw, fallbackId) {
+  const combined = `${titleRaw}\n${messageRaw}`;
+  const isEscalation = /\[sandbox-escalation\]|sandbox escalation/i.test(combined);
+  const tagMatch =
+    /\[approval:([^\]]+)\]/.exec(titleRaw) ?? /\[approval:([^\]]+)\]/.exec(messageRaw);
+  const approvalId = tagMatch?.[1]?.trim() || fallbackId;
+  const cleanedTitle = titleRaw
+    .replace(/\[approval:[^\]]+\]/g, "")
+    .replace(/\[sandbox-escalation\]/gi, "")
+    .trim();
+  const cleanedMessage = messageRaw
+    .replace(/\[approval:[^\]]+\]/g, "")
+    .replace(/\[sandbox-escalation\]/gi, "")
+    .trim();
+  const toolMatch = /High-risk\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle);
+  const toolName = isEscalation
+    ? "sandbox_escalation"
+    : toolMatch?.[1] ?? (cleanedTitle ? cleanedTitle.slice(0, 48) : "tool");
+  const summary = cleanedMessage || cleanedTitle || "Requires explicit confirmation";
+  return { approvalId, isEscalation, toolName, summary };
+}
+
+function parseStructuredStatusApproval(statusText) {
+  if (typeof statusText !== "string" || !statusText.trim()) return null;
+  const trimmed = statusText.trim();
+  const jsonPart = trimmed.startsWith("equaxis.event:")
+    ? trimmed.slice("equaxis.event:".length).trim()
+    : trimmed;
+  if (!jsonPart.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(jsonPart);
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.kind !== "approval.request" && parsed.kind !== "sandbox.escalation") return null;
+    return {
+      approvalId: typeof parsed.approvalId === "string" && parsed.approvalId ? parsed.approvalId : undefined,
+      isEscalation: parsed.kind === "sandbox.escalation" || parsed.isEscalation === true,
+      toolName: typeof parsed.toolName === "string" && parsed.toolName ? parsed.toolName : undefined,
+      summary: typeof parsed.summary === "string" && parsed.summary ? parsed.summary : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+function pickSelectOptionForDecision(options, decision) {
+  const list = Array.isArray(options) ? options.map(String).filter(Boolean) : [];
+  if (list.length === 0) {
+    return decision === "approve" ? { value: "Approve this call" } : { cancelled: true };
+  }
+  if (decision === "approve") {
+    const chosen = list.find((o) => /^(approve|allow|yes|retry|once)/i.test(o.trim())) ?? list[0];
+    return { value: chosen };
+  }
+  const denyOpt =
+    list.find((o) => /^(deny|reject|block|cancel|no)/i.test(o.trim())) ??
+    list.find((o) => !/^(approve|allow|yes|retry|once)/i.test(o.trim()));
+  return denyOpt ? { value: denyOpt } : { cancelled: true };
+}
+
+/**
+ * 创建带全局单调递增游标（1 起步）的有界环形事件缓冲。
+ */
+function createManagedEventBuffer(maxSize = DEFAULT_MAX_EVENT_BUFFER_SIZE, activeTokenResolver = () => "") {
+  const capacity = Number.isInteger(maxSize) && maxSize >= 1 ? maxSize : DEFAULT_MAX_EVENT_BUFFER_SIZE;
+  const entries = [];
+  let nextCursor = 1;
+  let latestCursor = 0;
+
+  return {
+    push(rawEvent) {
+      const token = activeTokenResolver() || "";
+      const cleaned = scrubValueSecrets(rawEvent && typeof rawEvent === "object" ? rawEvent : { data: rawEvent }, token);
+      const cursor = nextCursor;
+      nextCursor += 1;
+      latestCursor = cursor;
+      const record = {
+        ...cleaned,
+        cursor,
+        sessionId: sanitizeIdentifier(cleaned?.sessionId, ""),
+        timestamp: typeof cleaned?.timestamp === "string" && cleaned.timestamp ? cleaned.timestamp : nowIso()
+      };
+      entries.push(record);
+      while (entries.length > capacity) {
+        entries.shift();
+      }
+      return record;
+    },
+    query({ sessionId = "", since = 0, limit = 200 } = {}) {
+      const cleanSince = Number.isInteger(since) && since >= 0 ? since : 0;
+      const cleanLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, capacity) : Math.min(200, capacity);
+      if (entries.length === 0) {
+        return {
+          ok: true,
+          events: [],
+          latestCursor,
+          oldestCursor: 0,
+          gap: false,
+          hasMore: false
+        };
+      }
+      const oldestCursor = entries[0].cursor;
+      const gap = cleanSince > 0 && cleanSince < oldestCursor - 1;
+      const matched = entries.filter(
+        (ev) => ev.cursor > cleanSince && (!sessionId || ev.sessionId === sessionId)
+      );
+      const hasMore = matched.length > cleanLimit;
+      const events = hasMore ? matched.slice(0, cleanLimit) : matched;
+      return {
+        ok: true,
+        events,
+        latestCursor,
+        oldestCursor,
+        gap,
+        hasMore
+      };
+    },
+    getLatestCursor() {
+      return latestCursor;
+    }
+  };
+}
+
+/**
+ * 创建 Hub 默认 Pi RPC 托管会话后端：直接驱动 `--mode rpc` 子进程并在 Hub 内管理审批与事件流。
+ */
+function createDefaultPiRpcSessionBackend({
+  cliPath,
+  platform = process.platform,
+  spawnImpl = spawn,
+  isSandboxed = () => false,
+  onChildPid = () => {}
+} = {}) {
+  const eventListeners = new Set();
+  const exitListeners = new Set();
+  const pendingRequests = new Map();
+  const pendingApprovalDialogs = new Map();
+  const stagedStructuredApprovals = [];
+  const activeTools = new Map();
+  const toolMessageByCallId = new Map();
+
+  let child = null;
+  let stopping = false;
+  let stdoutBuffer = "";
+  let stderrBuffer = "";
+  let reqSeq = 0;
+  let sessionId = "";
+  let sessionFile;
+  let permissionMode = "default";
+  let isRunning = false;
+  let currentMessageId = null;
+  let lastAssistantMessageId = null;
+  let currentModelLabel;
+  let thinkingLevel;
+
+  const emit = (ev) => {
+    for (const listener of [...eventListeners]) {
+      try {
+        listener(ev);
+      } catch {
+        // 单个订阅方异常不影响其他监听者
+      }
+    }
+  };
+
+  const emitExit = (info) => {
+    for (const listener of [...exitListeners]) {
+      try {
+        listener(info);
+      } catch {
+        // 忽略退出监听器异常
+      }
+    }
+  };
+
+  const sendExtensionUiResponse = (id, payload) => {
+    const stdin = child?.stdin;
+    if (!stdin || !stdin.writable || stdin.destroyed) return;
+    try {
+      stdin.write(`${JSON.stringify({ type: "extension_ui_response", id, ...payload })}\n`);
+    } catch {
+      // 忽略关闭过程中的写入竞态
+    }
+  };
+
+  const clearPendingApprovals = () => {
+    for (const [key, dialog] of pendingApprovalDialogs.entries()) {
+      if (dialog.timer) clearTimeout(dialog.timer);
+      pendingApprovalDialogs.delete(key);
+      sendExtensionUiResponse(dialog.id, { cancelled: true });
+      emit({
+        sessionId,
+        type: "approval_resolved",
+        id: dialog.approvalId,
+        decision: "deny"
+      });
+    }
+  };
+
+  const rejectAllRequests = (error) => {
+    for (const [id, entry] of pendingRequests.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      pendingRequests.delete(id);
+      entry.reject(error);
+    }
+  };
+
+  const sendRpc = (command, timeoutMs = 30_000) => {
+    const stdin = child?.stdin;
+    if (!child || !stdin || child.exitCode !== null || child.signalCode !== null || !stdin.writable || stdin.destroyed) {
+      return Promise.reject(new Error("Pi RPC session process is not alive"));
+    }
+    const id = `hub_rpc_${++reqSeq}`;
+    const payload = { ...command, id };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingRequests.delete(id);
+        reject(new Error(`Timeout waiting for Pi RPC response to ${command.type}`));
+      }, timeoutMs);
+      timer.unref?.();
+      pendingRequests.set(id, {
+        resolve: (resp) => {
+          clearTimeout(timer);
+          resolve(resp);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+        timer
+      });
+      try {
+        stdin.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        pendingRequests.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  };
+
+  const handleRpcEvent = (raw) => {
+    const type = String(raw?.type ?? "");
+
+    if (type === "extension_ui_request") {
+      const reqId = String(raw.id ?? "");
+      const method = String(raw.method ?? "");
+
+      if (method === "setStatus" && raw.statusKey === "equaxis.event") {
+        const structured = parseStructuredStatusApproval(raw.statusText);
+        if (structured) {
+          stagedStructuredApprovals.push(structured);
+          if (stagedStructuredApprovals.length > 32) stagedStructuredApprovals.shift();
+        }
+        return;
+      }
+
+      if (method === "notify") {
+        const level =
+          raw.notifyType === "error"
+            ? "error"
+            : raw.notifyType === "warning"
+              ? "warn"
+              : "info";
+        emit({
+          sessionId,
+          type: "system_notice",
+          level,
+          message: String(raw.message ?? "")
+        });
+        return;
+      }
+
+      if (method === "confirm" || method === "select") {
+        const rawTitle = String(raw.title ?? "");
+        const rawMessage = String(raw.message ?? "");
+        const fallback = parseApprovalMetaFallback(rawTitle, rawMessage, reqId);
+        const stagedIdx = stagedStructuredApprovals.findIndex(
+          (item) => !item.approvalId || item.approvalId === fallback.approvalId
+        );
+        const staged = stagedIdx >= 0 ? stagedStructuredApprovals.splice(stagedIdx, 1)[0] : null;
+        const meta = {
+          approvalId: staged?.approvalId ?? fallback.approvalId,
+          isEscalation: staged?.isEscalation ?? fallback.isEscalation,
+          toolName: staged?.toolName ?? fallback.toolName,
+          summary: staged?.summary ?? fallback.summary
+        };
+
+        if (permissionMode === "plan" || permissionMode === "dontAsk") {
+          sendExtensionUiResponse(reqId, { cancelled: true });
+          emit({
+            sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `Blocked interactive approval in ${permissionMode} mode: ${meta.summary}`
+          });
+          return;
+        }
+
+        const allowAutoApprove =
+          (!meta.isEscalation && permissionMode === "auto") ||
+          (permissionMode === "bypass" && isSandboxed());
+
+        if (allowAutoApprove) {
+          if (method === "confirm") {
+            sendExtensionUiResponse(reqId, { confirmed: true });
+          } else {
+            const opts = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
+            sendExtensionUiResponse(reqId, pickSelectOptionForDecision(opts, "approve"));
+          }
+          return;
+        }
+
+        const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
+        const timeoutMs = typeof raw.timeout === "number" && raw.timeout > 0 ? raw.timeout : 120_000;
+        const createdAt = nowIso();
+        const existing = pendingApprovalDialogs.get(meta.approvalId);
+        if (existing?.timer) clearTimeout(existing.timer);
+
+        const timer = setTimeout(() => {
+          const cur = pendingApprovalDialogs.get(meta.approvalId);
+          if (!cur || cur.id !== reqId) return;
+          pendingApprovalDialogs.delete(meta.approvalId);
+          sendExtensionUiResponse(reqId, { cancelled: true });
+          emit({
+            sessionId,
+            type: "approval_resolved",
+            id: meta.approvalId,
+            decision: "deny"
+          });
+        }, timeoutMs);
+        timer.unref?.();
+
+        pendingApprovalDialogs.set(meta.approvalId, {
+          id: reqId,
+          approvalId: meta.approvalId,
+          method,
+          options,
+          toolName: meta.toolName,
+          summary: meta.summary,
+          createdAt,
+          isEscalation: meta.isEscalation,
+          timer
+        });
+
+        emit({
+          sessionId,
+          type: "approval_requested",
+          approval: {
+            id: meta.approvalId,
+            toolName: meta.toolName,
+            summary: meta.summary,
+            risk: "high",
+            createdAt,
+            status: "pending"
+          }
+        });
+        emit({
+          sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: meta.isEscalation
+            ? `Sandbox escalation requested: ${meta.summary} — please approve or deny.`
+            : `Approval requested (${meta.toolName}): ${meta.summary}`
+        });
+        return;
+      }
+
+      if (method === "input" || method === "editor") {
+        sendExtensionUiResponse(reqId, { cancelled: true });
+      }
+      return;
+    }
+
+    if (type === "extension_error") {
+      emit({
+        sessionId,
+        type: "system_notice",
+        level: "error",
+        message: `Extension error (${String(raw.extensionPath ?? "unknown")}): ${String(raw.error ?? "")}`
+      });
+      return;
+    }
+
+    if (type === "agent_start") {
+      isRunning = true;
+      emit({ sessionId, type: "status", isRunning: true });
+      return;
+    }
+
+    if (type === "message_start") {
+      const msg = raw.message;
+      if (msg?.role === "assistant") {
+        const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        currentMessageId = messageId;
+        lastAssistantMessageId = messageId;
+        const modelLabel =
+          msg.provider && msg.model ? `${msg.provider}/${msg.model}` : currentModelLabel;
+        currentModelLabel = modelLabel;
+        emit({
+          sessionId,
+          type: "message_start",
+          messageId,
+          ...(modelLabel ? { modelLabel } : {})
+        });
+      }
+      return;
+    }
+
+    if (type === "message_update") {
+      const messageId = currentMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      currentMessageId = messageId;
+      lastAssistantMessageId = messageId;
+      const ev = raw.assistantMessageEvent;
+      if (!ev) return;
+      if (ev.type === "text_delta" && typeof ev.delta === "string") {
+        emit({ sessionId, type: "text_delta", messageId, delta: ev.delta });
+      } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
+        emit({ sessionId, type: "thinking_delta", messageId, delta: ev.delta });
+      }
+      return;
+    }
+
+    if (type === "tool_execution_start") {
+      const messageId =
+        currentMessageId ??
+        lastAssistantMessageId ??
+        `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (!currentMessageId && !lastAssistantMessageId) {
+        currentMessageId = messageId;
+      }
+      lastAssistantMessageId = messageId;
+      const tool = {
+        id: String(raw.toolCallId ?? `tool_${Date.now()}`),
+        name: String(raw.toolName ?? "tool"),
+        argsSummary: summarizeToolArgs(raw.args),
+        status: "running",
+        startedAt: Date.now()
+      };
+      activeTools.set(tool.id, tool);
+      toolMessageByCallId.set(tool.id, messageId);
+      emit({ sessionId, type: "tool_start", messageId, tool });
+      return;
+    }
+
+    if (type === "tool_execution_update") {
+      const toolId = String(raw.toolCallId ?? "");
+      const messageId = toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
+      if (!messageId) return;
+      emit({
+        sessionId,
+        type: "tool_update",
+        messageId,
+        toolId,
+        output: formatToolOutput(raw.partialResult)
+      });
+      return;
+    }
+
+    if (type === "tool_execution_end") {
+      const toolId = String(raw.toolCallId ?? "");
+      const messageId = toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
+      activeTools.delete(toolId);
+      toolMessageByCallId.delete(toolId);
+      if (!messageId) return;
+      emit({
+        sessionId,
+        type: "tool_end",
+        messageId,
+        toolId,
+        status: raw.isError ? "error" : "done",
+        output: formatToolOutput(raw.result),
+        ...(typeof raw.durationMs === "number" ? { durationMs: raw.durationMs } : {})
+      });
+      return;
+    }
+
+    if (type === "message_end") {
+      const msg = raw.message;
+      if (msg?.role === "assistant") {
+        const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}`;
+        const stopReason = String(msg.stopReason ?? "");
+        if (stopReason === "error" && msg.errorMessage) {
+          emit({ sessionId, type: "error", message: String(msg.errorMessage) });
+        }
+        const planPending = permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error";
+        emit({
+          sessionId,
+          type: "message_end",
+          messageId,
+          ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
+          ...(planPending ? { planPending: true } : {})
+        });
+        currentMessageId = null;
+      }
+      return;
+    }
+
+    if (type === "agent_end") {
+      emit({ sessionId, type: "agent_end" });
+      return;
+    }
+
+    if (type === "agent_settled") {
+      isRunning = false;
+      activeTools.clear();
+      toolMessageByCallId.clear();
+      emit({ sessionId, type: "status", isRunning: false });
+    }
+  };
+
+  const handleStdoutChunk = (chunk) => {
+    stdoutBuffer += chunk;
+    let nl = stdoutBuffer.indexOf("\n");
+    while (nl !== -1) {
+      const line = stdoutBuffer.slice(0, nl).replace(/\r$/, "").trim();
+      stdoutBuffer = stdoutBuffer.slice(nl + 1);
+      if (line) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.type === "response" && parsed.id && pendingRequests.has(parsed.id)) {
+            const pending = pendingRequests.get(parsed.id);
+            pendingRequests.delete(parsed.id);
+            pending.resolve(parsed);
+          } else {
+            handleRpcEvent(parsed);
+          }
+        } catch {
+          // 忽略非 JSON 标准输出行
+        }
+      }
+      nl = stdoutBuffer.indexOf("\n");
+    }
+  };
+
+  const api = {
+    get pid() {
+      return child?.pid ?? null;
+    },
+    isAlive() {
+      return (
+        !stopping &&
+        Boolean(child && child.exitCode === null && child.signalCode === null && child.stdin?.writable && !child.stdin?.destroyed)
+      );
+    },
+    onEvent(listener) {
+      eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
+    },
+    onExit(listener) {
+      exitListeners.add(listener);
+      return () => exitListeners.delete(listener);
+    },
+    async start(startOpts) {
+      if (child) {
+        await api.stop();
+      }
+      stopping = false;
+      sessionId = startOpts.sessionId;
+      sessionFile = startOpts.sessionFile;
+      permissionMode = startOpts.permissionMode ?? "default";
+      isRunning = false;
+      currentMessageId = null;
+      lastAssistantMessageId = null;
+      currentModelLabel = undefined;
+      thinkingLevel = startOpts.thinkingLevel;
+      stdoutBuffer = "";
+      stderrBuffer = "";
+      activeTools.clear();
+      toolMessageByCallId.clear();
+      stagedStructuredApprovals.length = 0;
+
+      const resolvedCliPath = path.resolve(String(cliPath ?? path.join(REPO_ROOT, "scripts", "equaxis.mjs")));
+      const resolvedCwd = path.resolve(String(startOpts.cwd || process.cwd()));
+      const args = [resolvedCliPath, "--mode", "rpc", "--no-banner"];
+      if (startOpts.sessionFile && fs.existsSync(startOpts.sessionFile)) {
+        args.push("--session", startOpts.sessionFile);
+      } else if (/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sessionId)) {
+        args.push("--session-id", sessionId);
+      }
+      if (Array.isArray(startOpts.args) && startOpts.args.length > 0) {
+        args.push(...startOpts.args.map(String));
+      }
+
+      const childEnv = {
+        ...process.env,
+        ...(startOpts.env && typeof startOpts.env === "object" ? startOpts.env : {}),
+        EQUAXIS_DESKTOP_PERMISSION_MODE: permissionMode,
+        EQUAXIS_DESKTOP_EXECUTION_ENV: startOpts.executionEnv ?? "local"
+      };
+      if (startOpts.executionEnv === "ssh" && startOpts.sshHost) {
+        childEnv.EQUAXIS_DESKTOP_SSH_HOST = startOpts.sshHost;
+      }
+
+      const spawned = spawnImpl(process.execPath, args, {
+        cwd: resolvedCwd,
+        env: childEnv,
+        detached: platform !== "win32",
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      child = spawned;
+      if (spawned?.pid) {
+        onChildPid(spawned.pid);
+      }
+
+      spawned.stdout?.setEncoding?.("utf8");
+      spawned.stderr?.setEncoding?.("utf8");
+      spawned.stdout?.on("data", (chunk) => {
+        if (child !== spawned) return;
+        handleStdoutChunk(String(chunk));
+      });
+      spawned.stderr?.on("data", (chunk) => {
+        if (child !== spawned) return;
+        stderrBuffer = `${stderrBuffer}${String(chunk)}`.slice(-16 * 1024);
+      });
+      spawned.stdin?.on("error", (err) => {
+        if (child !== spawned) return;
+        rejectAllRequests(new Error(`Pi RPC stdin error: ${err.message}`));
+      });
+
+      let earlyExitError = null;
+      spawned.once("error", (err) => {
+        if (child !== spawned) return;
+        earlyExitError = new Error(`Failed to spawn Pi RPC process: ${err.message}`);
+        rejectAllRequests(earlyExitError);
+        clearPendingApprovals();
+        child = null;
+        if (isRunning) {
+          isRunning = false;
+          emit({ sessionId, type: "status", isRunning: false });
+        }
+        emitExit({ code: 1, signal: null });
+      });
+
+      spawned.once("exit", (code, signal) => {
+        if (child !== spawned) return;
+        earlyExitError = new Error(
+          `Pi RPC process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrBuffer ? `: ${stderrBuffer.trim()}` : ""}`
+        );
+        rejectAllRequests(earlyExitError);
+        clearPendingApprovals();
+        activeTools.clear();
+        toolMessageByCallId.clear();
+        child = null;
+        if (isRunning) {
+          isRunning = false;
+          emit({ sessionId, type: "status", isRunning: false });
+        }
+        emitExit({ code: typeof code === "number" ? code : null, signal: signal ?? null });
+      });
+
+      await pauseAsyncMs(100);
+      if (earlyExitError) {
+        throw earlyExitError;
+      }
+
+      if (startOpts.model?.provider && startOpts.model?.modelId) {
+        try {
+          await api.setModel(startOpts.model.provider, startOpts.model.modelId);
+        } catch {
+          // 首次设置模型失败时不阻塞会话启动
+        }
+      }
+      if (startOpts.thinkingLevel) {
+        try {
+          await api.setThinkingLevel(startOpts.thinkingLevel);
+        } catch {
+          // 忽略不支持的思考等级
+        }
+      }
+    },
+    async stop() {
+      stopping = true;
+      const target = child;
+      const targetPid = target?.pid;
+      child = null;
+
+      rejectAllRequests(new Error("Managed session stopped"));
+      clearPendingApprovals();
+      activeTools.clear();
+      toolMessageByCallId.clear();
+      isRunning = false;
+
+      try {
+        target?.stdin?.destroy?.();
+        target?.stdout?.destroy?.();
+        target?.stderr?.destroy?.();
+      } catch {
+        // ignore
+      }
+      if (targetPid && isPidAlive(targetPid)) {
+        await killProcessTree(targetPid, { platform, signal: "SIGKILL", timeoutMs: 2500 }).catch(() => {});
+      }
+      stopping = false;
+    },
+    async prompt(params) {
+      const resp = await sendRpc({
+        type: "prompt",
+        message: String(params?.message ?? ""),
+        ...(Array.isArray(params?.images) && params.images.length > 0 ? { images: params.images } : {}),
+        ...(params?.streamingBehavior ? { streamingBehavior: params.streamingBehavior } : {})
+      });
+      if (!resp.success) {
+        throw new Error(resp.error || "Pi RPC prompt failed");
+      }
+      const disposition = resp.data?.disposition ?? "started";
+      if (disposition === "started" && !isRunning) {
+        isRunning = true;
+        emit({ sessionId, type: "status", isRunning: true });
+      }
+      return { disposition };
+    },
+    async abort() {
+      clearPendingApprovals();
+      if (api.isAlive()) {
+        const resp = await sendRpc({ type: "abort" }, 5000).catch(() => null);
+        if (resp && resp.success === false) {
+          throw new Error(resp.error || "Pi RPC abort failed");
+        }
+      }
+      isRunning = false;
+      activeTools.clear();
+      toolMessageByCallId.clear();
+      emit({ sessionId, type: "status", isRunning: false });
+    },
+    async setMode(mode) {
+      permissionMode = mode;
+    },
+    async setModel(provider, modelId) {
+      const resp = await sendRpc({ type: "set_model", provider, modelId });
+      if (!resp.success) throw new Error(resp.error || "set_model failed");
+      currentModelLabel = `${provider}/${modelId}`;
+      return resp.data;
+    },
+    async setThinkingLevel(level) {
+      const resp = await sendRpc({ type: "set_thinking_level", level });
+      if (!resp.success) throw new Error(resp.error || "set_thinking_level failed");
+      thinkingLevel = level;
+    },
+    async getState() {
+      if (!api.isAlive()) {
+        return { isRunning: false, sessionId, sessionFile, thinkingLevel, permissionMode };
+      }
+      const resp = await sendRpc({ type: "get_state" }, 5000);
+      if (!resp.success) throw new Error(resp.error || "get_state failed");
+      if (resp.data?.sessionFile) sessionFile = resp.data.sessionFile;
+      return {
+        isRunning: Boolean(resp.data?.isStreaming ?? isRunning),
+        sessionId: resp.data?.sessionId ?? sessionId,
+        sessionFile: resp.data?.sessionFile ?? sessionFile,
+        model: resp.data?.model ? { provider: resp.data.model.provider, id: resp.data.model.id } : undefined,
+        thinkingLevel: resp.data?.thinkingLevel ?? thinkingLevel,
+        permissionMode,
+        pid: child?.pid ?? undefined
+      };
+    },
+    resolveApprovalDialog(approvalId, decision) {
+      let dialog = pendingApprovalDialogs.get(approvalId);
+      let dialogKey = approvalId;
+      if (!dialog) {
+        for (const [k, candidate] of pendingApprovalDialogs.entries()) {
+          if (candidate.id === approvalId) {
+            dialog = candidate;
+            dialogKey = k;
+            break;
+          }
+        }
+      }
+      if (!dialog) return false;
+      if (dialog.timer) clearTimeout(dialog.timer);
+      pendingApprovalDialogs.delete(dialogKey);
+      sendExtensionUiResponse(
+        dialog.id,
+        dialog.method === "confirm"
+          ? { confirmed: decision === "approve" }
+          : pickSelectOptionForDecision(dialog.options, decision)
+      );
+      emit({
+        sessionId,
+        type: "approval_resolved",
+        id: dialog.approvalId,
+        decision
+      });
+      return true;
+    },
+    getPendingApprovals() {
+      return [...pendingApprovalDialogs.values()].map((d) => ({
+        id: d.approvalId,
+        toolName: d.toolName,
+        summary: d.summary,
+        risk: "high",
+        createdAt: d.createdAt,
+        status: "pending"
+      }));
+    }
+  };
+
+  return api;
 }
 
 function normalizeClientInfo(raw = {}, activeToken = "") {
@@ -358,13 +1224,13 @@ function sendJsonResponse(res, statusCode, payload) {
   res.end(body);
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_CONTROL_BODY_BYTES) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_CONTROL_BODY_BYTES) {
+    if (total > maxBytes) {
       const err = new Error("Request body too large");
       err.statusCode = 413;
       throw err;
@@ -506,9 +1372,18 @@ export function createHubDaemonManager(options = {}) {
     Number.isInteger(options.maxLogFiles) && options.maxLogFiles >= 0
       ? options.maxLogFiles
       : DEFAULT_MAX_LOG_FILES;
+  const maxEventBufferSize =
+    Number.isInteger(options.maxEventBufferSize) && options.maxEventBufferSize >= 1
+      ? options.maxEventBufferSize
+      : DEFAULT_MAX_EVENT_BUFFER_SIZE;
   const version = String(options.version ?? HUB_DAEMON_VERSION);
   const daemonEntry = path.resolve(String(options.daemonEntry ?? DEFAULT_CLI_ENTRY));
   const spawnImpl = options.spawnImpl ?? spawn;
+  const sessionBackendFactory =
+    typeof options.sessionBackendFactory === "function" ? options.sessionBackendFactory : null;
+  const cliPathOverride = options.cliPath ? path.resolve(String(options.cliPath)) : undefined;
+  const isSandboxed = () =>
+    options.sandboxed === true || detectContainerEnvironment({ platform });
 
   const files = Object.freeze({
     stateDir,
@@ -1024,25 +1899,716 @@ export function createHubDaemonManager(options = {}) {
     let stopping = false;
     let stopPromise = null;
 
+    const eventBuffer = createManagedEventBuffer(maxEventBufferSize, () => token);
+    const managedSessions = new Map();
+    const startingSessions = new Map();
+    const trackedChildPids = new Set();
+
+    const extractBackendPid = (backend) => {
+      if (!backend) return null;
+      const direct = Number(backend.pid ?? backend.process?.pid ?? backend.getPid?.() ?? 0);
+      return Number.isInteger(direct) && direct > 1 && direct !== process.pid ? direct : null;
+    };
+
+    const isBackendAlive = (entry) => {
+      if (!entry || entry.stopping) return false;
+      if (typeof entry.backend?.isAlive === "function") {
+        return Boolean(entry.backend.isAlive());
+      }
+      return entry.status !== "stopped" && entry.status !== "exited";
+    };
+
+    const normalizePermissionMode = (rawMode, fallback = "default") => {
+      if (rawMode === undefined || rawMode === null || rawMode === "") return fallback;
+      const mode = String(rawMode).trim();
+      if (!VALID_PERMISSION_MODES.has(mode)) {
+        throw createHubError(`Invalid permissionMode "${mode}"`, "EINVAL", { statusCode: 400 });
+      }
+      if (mode === "bypass" && !isSandboxed()) {
+        throw createHubError(
+          "Bypass permission mode is only permitted inside an isolated sandbox",
+          "EFORBIDDENMODE",
+          { statusCode: 403 }
+        );
+      }
+      return mode;
+    };
+
+    const normalizeExecutionEnv = (rawEnv, fallback = "local") => {
+      if (rawEnv === undefined || rawEnv === null || rawEnv === "") return fallback;
+      const envKind = String(rawEnv).trim();
+      if (!VALID_EXECUTION_ENVS.has(envKind)) {
+        throw createHubError(`Invalid executionEnv "${envKind}"`, "EINVAL", { statusCode: 400 });
+      }
+      return envKind;
+    };
+
+    const normalizeSshHost = (rawHost) => {
+      if (rawHost === undefined || rawHost === null) return undefined;
+      if (typeof rawHost !== "string") {
+        throw createHubError("sshHost must be a string", "EINVAL", { statusCode: 400 });
+      }
+      const trimmed = rawHost.trim();
+      if (!trimmed) return undefined;
+      if (trimmed.startsWith("-") || trimmed.length > 255 || !SAFE_SSH_HOST_RE.test(trimmed)) {
+        throw createHubError(`Invalid sshHost "${trimmed}"`, "EINVAL", { statusCode: 400 });
+      }
+      return trimmed;
+    };
+
+    const syncSessionPendingApprovals = (entry) => {
+      if (typeof entry.backend?.getPendingApprovals !== "function") return;
+      try {
+        const list = entry.backend.getPendingApprovals();
+        if (!Array.isArray(list)) return;
+        for (const item of list) {
+          const aid = sanitizeIdentifier(item?.id ?? item?.approvalId);
+          if (!aid || entry.pendingApprovals.has(aid)) continue;
+          entry.pendingApprovals.set(aid, {
+            id: aid,
+            toolName: String(item?.toolName ?? "tool"),
+            summary: String(item?.summary ?? ""),
+            risk: String(item?.risk ?? "high"),
+            createdAt: typeof item?.createdAt === "string" && item.createdAt ? item.createdAt : nowIso(),
+            status: "pending"
+          });
+        }
+      } catch {
+        // 忽略后端查询异常
+      }
+    };
+
+    const summarizeManagedSession = (entry) => {
+      syncSessionPendingApprovals(entry);
+      const pendingApprovals = [...entry.pendingApprovals.values()].map((item) => ({
+        ...scrubValueSecrets(item, token),
+        sessionId: entry.sessionId,
+        cwd: entry.cwd
+      }));
+      const livePid = entry.pid ?? extractBackendPid(entry.backend);
+      if (livePid && isPidAlive(livePid)) {
+        entry.pid = livePid;
+        trackedChildPids.add(livePid);
+      } else if (entry.pid && !isPidAlive(entry.pid)) {
+        trackedChildPids.delete(entry.pid);
+        entry.pid = null;
+      }
+      const elapsedMs = entry.isRunning
+        ? Math.max(0, Date.now() - (entry.runStartedAtMs ?? entry.startedAtMs))
+        : entry.lastRunElapsedMs > 0
+          ? entry.lastRunElapsedMs
+          : Math.max(0, Date.now() - entry.startedAtMs);
+      const statusLabel =
+        entry.status === "stopped" || entry.status === "exited" || entry.status === "error"
+          ? entry.status
+          : pendingApprovals.length > 0
+            ? "waiting_approval"
+            : entry.isRunning
+              ? "running"
+              : "idle";
+      return {
+        sessionId: entry.sessionId,
+        cwd: entry.cwd,
+        ...(entry.sessionFile ? { sessionFile: entry.sessionFile } : {}),
+        status: statusLabel,
+        isRunning: Boolean(entry.isRunning),
+        startedAt: entry.startedAt,
+        elapsedMs,
+        lastCursor: entry.lastCursor,
+        pendingApprovals,
+        pendingApprovalCount: pendingApprovals.length,
+        detached: Boolean(entry.detached),
+        permissionMode: entry.permissionMode,
+        executionEnv: entry.executionEnv,
+        ...(entry.sshHost ? { sshHost: entry.sshHost } : {}),
+        ...(entry.model ? { model: entry.model } : {}),
+        ...(entry.modelLabel ? { modelLabel: entry.modelLabel } : {}),
+        ...(entry.thinkingLevel ? { thinkingLevel: entry.thinkingLevel } : {}),
+        pid: entry.pid ?? null,
+        ...(entry.error ? { error: scrubValueSecrets(entry.error, token) } : {})
+      };
+    };
+
+    const handleSessionEvent = (entry, rawEvent) => {
+      if (!rawEvent || typeof rawEvent !== "object") return;
+      const ev = {
+        ...rawEvent,
+        sessionId: sanitizeIdentifier(rawEvent.sessionId, entry.sessionId) || entry.sessionId
+      };
+
+      if (ev.type === "status") {
+        const nextRunning = Boolean(ev.isRunning);
+        if (nextRunning && !entry.isRunning) {
+          entry.runStartedAtMs = Date.now();
+        } else if (!nextRunning) {
+          if (entry.isRunning && entry.runStartedAtMs) {
+            entry.lastRunElapsedMs = Math.max(0, Date.now() - entry.runStartedAtMs);
+          }
+          entry.runStartedAtMs = null;
+          entry.sawTerminalInPrompt = true;
+        }
+        entry.isRunning = nextRunning;
+      } else if (ev.type === "agent_end") {
+        entry.sawAgentEndInPrompt = true;
+      } else if (ev.type === "message_start" && ev.modelLabel) {
+        entry.modelLabel = String(ev.modelLabel);
+      } else if (ev.type === "error" && ev.message) {
+        entry.error = String(ev.message);
+      } else if (ev.type === "approval_requested" && ev.approval) {
+        const aid = sanitizeIdentifier(ev.approval.id ?? ev.approval.approvalId);
+        if (aid) {
+          entry.pendingApprovals.set(aid, {
+            ...ev.approval,
+            id: aid,
+            status: "pending",
+            createdAt:
+              typeof ev.approval.createdAt === "string" && ev.approval.createdAt
+                ? ev.approval.createdAt
+                : nowIso()
+          });
+        }
+      } else if (ev.type === "approval_resolved" && ev.id) {
+        entry.pendingApprovals.delete(sanitizeIdentifier(ev.id));
+      }
+
+      if (entry.status !== "stopped" && entry.status !== "exited" && entry.status !== "error") {
+        entry.status =
+          entry.pendingApprovals.size > 0
+            ? "waiting_approval"
+            : entry.isRunning
+              ? "running"
+              : "idle";
+      }
+
+      const recorded = eventBuffer.push(ev);
+      entry.lastCursor = recorded.cursor;
+    };
+
+    const handleSessionExit = (entry, info = {}) => {
+      const pid = entry.pid;
+      if (pid) {
+        trackedChildPids.delete(pid);
+        entry.pid = null;
+      }
+      const wasRunning = entry.isRunning;
+      entry.isRunning = false;
+      if (entry.runStartedAtMs) {
+        entry.lastRunElapsedMs = Math.max(0, Date.now() - entry.runStartedAtMs);
+        entry.runStartedAtMs = null;
+      }
+      entry.status = entry.stopping
+        ? "stopped"
+        : info && typeof info.code === "number" && info.code !== 0
+          ? "error"
+          : "exited";
+
+      for (const [aid] of entry.pendingApprovals.entries()) {
+        entry.pendingApprovals.delete(aid);
+        const resRec = eventBuffer.push({
+          sessionId: entry.sessionId,
+          type: "approval_resolved",
+          id: aid,
+          decision: "deny"
+        });
+        entry.lastCursor = resRec.cursor;
+      }
+
+      if (wasRunning) {
+        const statusRec = eventBuffer.push({
+          sessionId: entry.sessionId,
+          type: "status",
+          isRunning: false
+        });
+        entry.lastCursor = statusRec.cursor;
+      }
+    };
+
+    const stopManagedSessionEntry = async (entry, { forget = true } = {}) => {
+      if (!entry) return false;
+      entry.stopping = true;
+      entry.unsubscribeEvent?.();
+      entry.unsubscribeExit?.();
+      const candidatePid = entry.pid ?? extractBackendPid(entry.backend);
+
+      try {
+        await Promise.race([
+          Promise.resolve(entry.backend?.stop?.()),
+          pauseAsyncMs(2000)
+        ]);
+      } catch {
+        // 忽略停止过程中后端清理异常
+      }
+
+      if (candidatePid && isPidAlive(candidatePid)) {
+        await killProcessTree(candidatePid, { platform, signal: "SIGKILL", timeoutMs: 2500 }).catch(() => {});
+      }
+      if (candidatePid) {
+        trackedChildPids.delete(candidatePid);
+      }
+      entry.pid = null;
+      entry.isRunning = false;
+      entry.status = "stopped";
+      entry.pendingApprovals.clear();
+
+      if (forget) {
+        managedSessions.delete(entry.sessionId);
+        runtimeState.detachedSessions = runtimeState.detachedSessions.filter(
+          (item) => item?.sessionId !== entry.sessionId
+        );
+      }
+      return true;
+    };
+
+    const stopAllManagedSessions = async () => {
+      const inFlight = [...startingSessions.values()];
+      startingSessions.clear();
+      for (const promise of inFlight) {
+        try {
+          const res = await Promise.race([promise, pauseAsyncMs(1000).then(() => null)]);
+          if (res?.session?.sessionId && managedSessions.has(res.session.sessionId)) {
+            await stopManagedSessionEntry(managedSessions.get(res.session.sessionId), { forget: true });
+          }
+        } catch {
+          // 忽略启动阶段清理异常
+        }
+      }
+
+      const activeEntries = [...managedSessions.values()];
+      await Promise.all(activeEntries.map((entry) => stopManagedSessionEntry(entry, { forget: true })));
+
+      for (const pid of [...trackedChildPids]) {
+        trackedChildPids.delete(pid);
+        if (isPidAlive(pid)) {
+          await killProcessTree(pid, { platform, signal: "SIGKILL", timeoutMs: 2500 }).catch(() => {});
+        }
+      }
+    };
+
+    const ensureManagedSession = async (rawParams = {}) => {
+      const sessionId = sanitizeIdentifier(rawParams.sessionId);
+      if (!sessionId) {
+        throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
+      }
+
+      while (startingSessions.has(sessionId)) {
+        await startingSessions.get(sessionId).catch(() => {});
+      }
+
+      const runEnsure = async () => {
+        const existing = managedSessions.get(sessionId);
+        const requestedCwd =
+          typeof rawParams.cwd === "string" && rawParams.cwd.trim()
+            ? path.resolve(rawParams.cwd.trim())
+            : existing?.cwd ?? process.cwd();
+        const permissionMode = normalizePermissionMode(
+          rawParams.permissionMode,
+          existing?.permissionMode ?? "default"
+        );
+        const executionEnv = normalizeExecutionEnv(
+          rawParams.executionEnv,
+          existing?.executionEnv ?? "local"
+        );
+        const sshHost =
+          rawParams.sshHost !== undefined
+            ? normalizeSshHost(rawParams.sshHost)
+            : existing?.sshHost;
+        const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
+
+        const canReuse =
+          existing &&
+          isBackendAlive(existing) &&
+          existing.cwd === requestedCwd &&
+          existing.executionEnv === executionEnv &&
+          (existing.sshHost ?? undefined) === effectiveSshHost;
+
+        if (canReuse) {
+          existing.detached = false;
+          if (rawParams.permissionMode && permissionMode !== existing.permissionMode) {
+            await existing.backend.setMode?.(permissionMode);
+            existing.permissionMode = permissionMode;
+          }
+          if (rawParams.model?.provider && rawParams.model?.modelId) {
+            await existing.backend.setModel?.(rawParams.model.provider, rawParams.model.modelId).catch(() => {});
+            existing.model = { provider: String(rawParams.model.provider), modelId: String(rawParams.model.modelId) };
+            existing.modelLabel = `${rawParams.model.provider}/${rawParams.model.modelId}`;
+          }
+          if (typeof rawParams.thinkingLevel === "string" && rawParams.thinkingLevel.trim()) {
+            await existing.backend.setThinkingLevel?.(rawParams.thinkingLevel.trim()).catch(() => {});
+            existing.thinkingLevel = rawParams.thinkingLevel.trim();
+          }
+          return {
+            ok: true,
+            reused: true,
+            created: false,
+            session: summarizeManagedSession(existing),
+            latestCursor: eventBuffer.getLatestCursor()
+          };
+        }
+
+        if (existing) {
+          await stopManagedSessionEntry(existing, { forget: true });
+        }
+
+        const sessionFile =
+          typeof rawParams.sessionFile === "string" && rawParams.sessionFile.trim()
+            ? path.resolve(rawParams.sessionFile.trim())
+            : undefined;
+        const model =
+          rawParams.model?.provider && rawParams.model?.modelId
+            ? { provider: String(rawParams.model.provider), modelId: String(rawParams.model.modelId) }
+            : undefined;
+        const thinkingLevel =
+          typeof rawParams.thinkingLevel === "string" && rawParams.thinkingLevel.trim()
+            ? rawParams.thinkingLevel.trim()
+            : undefined;
+
+        const entry = {
+          sessionId,
+          cwd: requestedCwd,
+          sessionFile,
+          permissionMode,
+          executionEnv,
+          sshHost: effectiveSshHost,
+          model,
+          modelLabel: model ? `${model.provider}/${model.modelId}` : undefined,
+          thinkingLevel,
+          startedAt: nowIso(),
+          startedAtMs: Date.now(),
+          runStartedAtMs: null,
+          lastRunElapsedMs: 0,
+          status: "idle",
+          isRunning: false,
+          detached: false,
+          stopping: false,
+          lastCursor: 0,
+          pid: null,
+          error: null,
+          pendingApprovals: new Map(),
+          backend: null,
+          unsubscribeEvent: null,
+          unsubscribeExit: null
+        };
+
+        const context = {
+          sessionId,
+          cwd: requestedCwd,
+          sessionFile,
+          permissionMode,
+          model,
+          thinkingLevel,
+          executionEnv,
+          sshHost: effectiveSshHost,
+          cliPath: cliPathOverride,
+          isSandboxed
+        };
+
+        const backend = sessionBackendFactory
+          ? await sessionBackendFactory(context)
+          : createDefaultPiRpcSessionBackend({
+              cliPath: cliPathOverride,
+              platform,
+              spawnImpl,
+              isSandboxed,
+              onChildPid: (pid) => {
+                entry.pid = pid;
+                trackedChildPids.add(pid);
+              }
+            });
+
+        entry.backend = backend;
+        entry.unsubscribeEvent = backend.onEvent?.((ev) => handleSessionEvent(entry, ev)) ?? null;
+        entry.unsubscribeExit = backend.onExit?.((info) => handleSessionExit(entry, info)) ?? null;
+
+        try {
+          await backend.start?.({
+            sessionId,
+            cwd: requestedCwd,
+            sessionFile,
+            permissionMode,
+            model,
+            thinkingLevel,
+            executionEnv,
+            sshHost: effectiveSshHost,
+            env: rawParams.env && typeof rawParams.env === "object" ? rawParams.env : undefined,
+            args: Array.isArray(rawParams.args) ? rawParams.args : undefined
+          });
+        } catch (err) {
+          entry.unsubscribeEvent?.();
+          entry.unsubscribeExit?.();
+          const failedPid = entry.pid ?? extractBackendPid(backend);
+          if (failedPid && isPidAlive(failedPid)) {
+            await killProcessTree(failedPid, { platform, signal: "SIGKILL", timeoutMs: 2000 }).catch(() => {});
+          }
+          if (failedPid) trackedChildPids.delete(failedPid);
+          throw err;
+        }
+
+        const pid = entry.pid ?? extractBackendPid(backend);
+        if (pid) {
+          entry.pid = pid;
+          trackedChildPids.add(pid);
+        }
+
+        managedSessions.set(sessionId, entry);
+        appendLog("info", "managed_session_started", {
+          sessionId,
+          cwd: requestedCwd,
+          pid: entry.pid,
+          permissionMode
+        }, token);
+
+        return {
+          ok: true,
+          reused: false,
+          created: true,
+          session: summarizeManagedSession(entry),
+          latestCursor: eventBuffer.getLatestCursor()
+        };
+      };
+
+      const ensurePromise = runEnsure();
+      startingSessions.set(sessionId, ensurePromise);
+      try {
+        return await ensurePromise;
+      } finally {
+        if (startingSessions.get(sessionId) === ensurePromise) {
+          startingSessions.delete(sessionId);
+        }
+      }
+    };
+
+    const listManagedSessions = ({ sessionId = "", cwd = "" } = {}) => {
+      const resolvedCwd = cwd ? path.resolve(cwd) : "";
+      const out = [];
+      for (const entry of managedSessions.values()) {
+        if (sessionId && entry.sessionId !== sessionId) continue;
+        if (resolvedCwd && path.resolve(entry.cwd) !== resolvedCwd) continue;
+        out.push(summarizeManagedSession(entry));
+      }
+      return out;
+    };
+
+    const promptManagedSession = async (rawParams = {}) => {
+      const sessionId = sanitizeIdentifier(rawParams.sessionId);
+      if (!sessionId) {
+        throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
+      }
+      if (typeof rawParams.message !== "string") {
+        throw createHubError("message must be a string", "EINVAL", { statusCode: 400 });
+      }
+      let entry = managedSessions.get(sessionId);
+      if (!entry && rawParams.autoEnsure === true) {
+        await ensureManagedSession(rawParams);
+        entry = managedSessions.get(sessionId);
+      }
+      if (!entry) {
+        throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", { statusCode: 404 });
+      }
+      if (!isBackendAlive(entry)) {
+        throw createHubError(`Managed session is not alive: ${sessionId}`, "ESESSIONDEAD", { statusCode: 409 });
+      }
+
+      entry.sawTerminalInPrompt = false;
+      entry.sawAgentEndInPrompt = false;
+      if (!entry.isRunning) {
+        entry.runStartedAtMs = Date.now();
+      }
+      const promptResult = await entry.backend.prompt({
+        message: rawParams.message,
+        ...(Array.isArray(rawParams.images) && rawParams.images.length > 0 ? { images: rawParams.images } : {}),
+        ...(rawParams.streamingBehavior ? { streamingBehavior: rawParams.streamingBehavior } : {})
+      });
+      const disposition =
+        typeof promptResult === "string"
+          ? promptResult
+          : String(promptResult?.disposition ?? "started");
+      if (!entry.sawTerminalInPrompt && disposition !== "handled" && !entry.isRunning) {
+        entry.isRunning = true;
+        if (entry.status !== "stopped" && entry.status !== "exited") {
+          entry.status = entry.pendingApprovals.size > 0 ? "waiting_approval" : "running";
+        }
+      }
+      return {
+        ok: true,
+        accepted: true,
+        sessionId,
+        disposition,
+        ...(promptResult && typeof promptResult === "object" && promptResult.stopReason
+          ? { stopReason: promptResult.stopReason }
+          : {}),
+        session: summarizeManagedSession(entry)
+      };
+    };
+
+    const abortManagedSession = async (rawParams = {}) => {
+      const sessionId = sanitizeIdentifier(rawParams.sessionId);
+      if (!sessionId) {
+        throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
+      }
+      const entry = managedSessions.get(sessionId);
+      if (!entry) {
+        throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", { statusCode: 404 });
+      }
+      await entry.backend.abort?.();
+      if (entry.isRunning) {
+        handleSessionEvent(entry, { sessionId, type: "status", isRunning: false });
+      }
+      return {
+        ok: true,
+        sessionId,
+        session: summarizeManagedSession(entry)
+      };
+    };
+
+    const setManagedSessionMode = async (rawParams = {}) => {
+      const sessionId = sanitizeIdentifier(rawParams.sessionId);
+      if (!sessionId) {
+        throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
+      }
+      const mode = normalizePermissionMode(rawParams.mode ?? rawParams.permissionMode, "");
+      if (!mode) {
+        throw createHubError("mode is required", "EINVAL", { statusCode: 400 });
+      }
+      const entry = managedSessions.get(sessionId);
+      if (!entry) {
+        throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", { statusCode: 404 });
+      }
+      await entry.backend.setMode?.(mode);
+      entry.permissionMode = mode;
+      return {
+        ok: true,
+        sessionId,
+        mode,
+        session: summarizeManagedSession(entry)
+      };
+    };
+
+    const stopManagedSession = async (rawParams = {}) => {
+      const sessionId = sanitizeIdentifier(rawParams.sessionId);
+      if (!sessionId) {
+        throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
+      }
+      const entry = managedSessions.get(sessionId);
+      if (!entry) {
+        return {
+          ok: true,
+          stopped: false,
+          alreadyStopped: true,
+          sessionId
+        };
+      }
+      await stopManagedSessionEntry(entry, { forget: true });
+      appendLog("info", "managed_session_stopped", { sessionId }, token);
+      return {
+        ok: true,
+        stopped: true,
+        sessionId
+      };
+    };
+
+    const listManagedApprovals = ({ sessionId = "", cwd = "" } = {}) => {
+      const resolvedCwd = cwd ? path.resolve(cwd) : "";
+      const seen = new Set();
+      const approvals = [];
+      for (const entry of managedSessions.values()) {
+        if (sessionId && entry.sessionId !== sessionId) continue;
+        if (resolvedCwd && path.resolve(entry.cwd) !== resolvedCwd) continue;
+        syncSessionPendingApprovals(entry);
+        for (const item of entry.pendingApprovals.values()) {
+          const dedupeKey = `${entry.sessionId}::${item.id}`;
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+          approvals.push({
+            ...scrubValueSecrets(item, token),
+            approvalId: item.id,
+            sessionId: entry.sessionId,
+            cwd: entry.cwd
+          });
+        }
+      }
+      return approvals;
+    };
+
+    const resolveManagedApproval = async (rawParams = {}) => {
+      const approvalId = sanitizeIdentifier(rawParams.approvalId ?? rawParams.id);
+      if (!approvalId) {
+        throw createHubError("approvalId is required", "EINVAL", { statusCode: 400 });
+      }
+      const decision = rawParams.decision === "approve" ? "approve" : rawParams.decision === "deny" ? "deny" : "";
+      if (!decision) {
+        throw createHubError("decision must be 'approve' or 'deny'", "EINVAL", { statusCode: 400 });
+      }
+      const targetSessionId = sanitizeIdentifier(rawParams.sessionId);
+      const candidates = targetSessionId
+        ? [managedSessions.get(targetSessionId)].filter(Boolean)
+        : [...managedSessions.values()];
+
+      for (const entry of candidates) {
+        syncSessionPendingApprovals(entry);
+        const hadPending = entry.pendingApprovals.has(approvalId);
+        let handled = false;
+        if (typeof entry.backend?.resolveApprovalDialog === "function") {
+          handled = Boolean(await entry.backend.resolveApprovalDialog(approvalId, decision));
+        } else if (typeof entry.backend?.resolveApproval === "function") {
+          handled = Boolean(await entry.backend.resolveApproval(approvalId, decision));
+        }
+
+        if (hadPending || handled) {
+          const stillPending = entry.pendingApprovals.has(approvalId);
+          entry.pendingApprovals.delete(approvalId);
+          if (stillPending) {
+            handleSessionEvent(entry, {
+              sessionId: entry.sessionId,
+              type: "approval_resolved",
+              id: approvalId,
+              decision
+            });
+          } else if (entry.status !== "stopped" && entry.status !== "exited") {
+            entry.status =
+              entry.pendingApprovals.size > 0
+                ? "waiting_approval"
+                : entry.isRunning
+                  ? "running"
+                  : "idle";
+          }
+          return {
+            ok: true,
+            resolved: true,
+            approvalId,
+            sessionId: entry.sessionId,
+            decision
+          };
+        }
+      }
+
+      throw createHubError(`Pending approval not found: ${approvalId}`, "ENOTFOUND", { statusCode: 404 });
+    };
+
     const persistState = () => {
       runtimeState.port = boundPort;
       runtimeState.updatedAt = nowIso();
       writeStateFile(runtimeState);
     };
 
-    const buildPublicHealth = () => ({
-      ok: true,
-      status: runtimeState.status,
-      service: "equaxis-hub",
-      version: runtimeState.version,
-      pid: runtimeState.pid,
-      host: runtimeState.host,
-      port: boundPort,
-      startedAt: runtimeState.startedAt,
-      uptimeMs: Math.max(0, Date.now() - startedMs),
-      activeClientCount: runtimeState.activeClients.length,
-      detachedSessionCount: runtimeState.detachedSessions.length
-    });
+    const buildPublicHealth = () => {
+      const sessions = listManagedSessions();
+      return {
+        ok: true,
+        status: runtimeState.status,
+        service: "equaxis-hub",
+        version: runtimeState.version,
+        pid: runtimeState.pid,
+        host: runtimeState.host,
+        port: boundPort,
+        startedAt: runtimeState.startedAt,
+        uptimeMs: Math.max(0, Date.now() - startedMs),
+        activeClientCount: runtimeState.activeClients.length,
+        detachedSessionCount: runtimeState.detachedSessions.length,
+        managedSessionCount: sessions.length,
+        runningSessionCount: sessions.filter((s) => s.isRunning).length,
+        pendingApprovalCount: sessions.reduce((sum, s) => sum + s.pendingApprovalCount, 0)
+      };
+    };
 
     const buildFullStatus = () => ({
       ok: true,
@@ -1056,6 +2622,8 @@ export function createHubDaemonManager(options = {}) {
       uptimeMs: Math.max(0, Date.now() - startedMs),
       activeClients: runtimeState.activeClients,
       detachedSessions: runtimeState.detachedSessions,
+      managedSessions: listManagedSessions(),
+      latestCursor: eventBuffer.getLatestCursor(),
       version: runtimeState.version
     });
 
@@ -1077,6 +2645,14 @@ export function createHubDaemonManager(options = {}) {
       if (claimDetached && restoredSessions.length > 0) {
         runtimeState.detachedSessions = [];
       }
+      const targetIds = Array.isArray(rawClientInfo?.sessionIds)
+        ? new Set(rawClientInfo.sessionIds.map((id) => sanitizeIdentifier(id)).filter(Boolean))
+        : null;
+      for (const entry of managedSessions.values()) {
+        if (!targetIds || targetIds.has(entry.sessionId)) {
+          entry.detached = false;
+        }
+      }
       persistState();
       appendLog("info", "client_attached", {
         clientId: client.clientId,
@@ -1091,6 +2667,8 @@ export function createHubDaemonManager(options = {}) {
         activeClients: runtimeState.activeClients,
         detachedSessions: runtimeState.detachedSessions,
         restoredSessions,
+        managedSessions: listManagedSessions(),
+        latestCursor: eventBuffer.getLatestCursor(),
         state: buildFullStatus()
       };
     };
@@ -1107,13 +2685,21 @@ export function createHubDaemonManager(options = {}) {
       for (const existing of runtimeState.detachedSessions) {
         if (existing?.sessionId) mergedMap.set(existing.sessionId, existing);
       }
+      const explicitlyDetachedIds = new Set();
       for (const rawSess of incoming) {
         const normalized = normalizeDetachedSession(rawSess, clientId, token);
         if (!normalized) continue;
+        explicitlyDetachedIds.add(normalized.sessionId);
         const prev = mergedMap.get(normalized.sessionId);
         mergedMap.set(normalized.sessionId, prev
           ? { ...prev, ...normalized, detachedAt: prev.detachedAt ?? normalized.detachedAt }
           : normalized);
+      }
+      // 严禁终止任何托管会话子进程，仅将其标记为 detached 状态以供后续重连恢复
+      for (const entry of managedSessions.values()) {
+        if (explicitlyDetachedIds.has(entry.sessionId) || runtimeState.activeClients.length === 0) {
+          entry.detached = true;
+        }
       }
       runtimeState.detachedSessions = [...mergedMap.values()];
       persistState();
@@ -1121,7 +2707,8 @@ export function createHubDaemonManager(options = {}) {
         clientId,
         savedSessions: incoming.length,
         detachedSessions: runtimeState.detachedSessions.length,
-        activeClients: runtimeState.activeClients.length
+        activeClients: runtimeState.activeClients.length,
+        managedSessions: managedSessions.size
       }, token);
 
       return {
@@ -1129,6 +2716,8 @@ export function createHubDaemonManager(options = {}) {
         clientId,
         activeClients: runtimeState.activeClients,
         detachedSessions: runtimeState.detachedSessions,
+        managedSessions: listManagedSessions(),
+        latestCursor: eventBuffer.getLatestCursor(),
         state: buildFullStatus()
       };
     };
@@ -1137,6 +2726,7 @@ export function createHubDaemonManager(options = {}) {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
         stopping = true;
+        await stopAllManagedSessions();
         runtimeState.status = "stopped";
         runtimeState.pid = null;
         runtimeState.activeClients = [];
@@ -1246,7 +2836,17 @@ export function createHubDaemonManager(options = {}) {
           pathname === "/status" ||
           pathname === "/attach" ||
           pathname === "/detach" ||
-          pathname === "/stop";
+          pathname === "/stop" ||
+          pathname === "/sessions" ||
+          pathname === "/sessions/ensure" ||
+          pathname === "/sessions/prompt" ||
+          pathname === "/sessions/abort" ||
+          pathname === "/sessions/mode" ||
+          pathname === "/sessions/stop" ||
+          pathname === "/sessions/events" ||
+          pathname === "/events" ||
+          pathname === "/approvals" ||
+          pathname === "/approvals/resolve";
 
         if (!isKnownRoute) {
           sendJsonResponse(res, 404, { ok: false, error: "Not Found" });
@@ -1270,6 +2870,66 @@ export function createHubDaemonManager(options = {}) {
           return;
         }
 
+        if (pathname === "/sessions") {
+          if (method !== "GET") {
+            sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+            return;
+          }
+          const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
+          const cwd = parsedUrl.searchParams.get("cwd") ?? "";
+          sendJsonResponse(res, 200, {
+            ok: true,
+            sessions: listManagedSessions({ sessionId, cwd }),
+            latestCursor: eventBuffer.getLatestCursor()
+          });
+          return;
+        }
+
+        if (pathname === "/sessions/events" || pathname === "/events") {
+          if (method !== "GET") {
+            sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+            return;
+          }
+          const rawSince = parsedUrl.searchParams.get("since");
+          let since = 0;
+          if (rawSince !== null && rawSince !== "") {
+            if (!/^\d+$/.test(rawSince)) {
+              sendJsonResponse(res, 400, { ok: false, error: "since must be a non-negative integer" });
+              return;
+            }
+            since = Number.parseInt(rawSince, 10);
+          }
+          const rawLimit = parsedUrl.searchParams.get("limit");
+          let limit = 200;
+          if (rawLimit !== null && rawLimit !== "") {
+            if (!/^[1-9]\d*$/.test(rawLimit)) {
+              sendJsonResponse(res, 400, { ok: false, error: "limit must be a positive integer" });
+              return;
+            }
+            limit = Number.parseInt(rawLimit, 10);
+          }
+          const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
+          sendJsonResponse(res, 200, eventBuffer.query({ sessionId, since, limit }));
+          return;
+        }
+
+        if (pathname === "/approvals") {
+          if (method !== "GET") {
+            sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+            return;
+          }
+          const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
+          const cwd = parsedUrl.searchParams.get("cwd") ?? "";
+          const approvals = listManagedApprovals({ sessionId, cwd });
+          sendJsonResponse(res, 200, {
+            ok: true,
+            approvals,
+            count: approvals.length,
+            latestCursor: eventBuffer.getLatestCursor()
+          });
+          return;
+        }
+
         if (method !== "POST") {
           sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
           return;
@@ -1286,7 +2946,10 @@ export function createHubDaemonManager(options = {}) {
           return;
         }
 
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(
+          req,
+          pathname === "/sessions/prompt" ? MAX_PROMPT_BODY_BYTES : MAX_CONTROL_BODY_BYTES
+        );
 
         if (pathname === "/attach") {
           sendJsonResponse(res, 200, applyAttach(body));
@@ -1301,6 +2964,36 @@ export function createHubDaemonManager(options = {}) {
             return;
           }
           sendJsonResponse(res, 200, applyDetach(clientId, sessions));
+          return;
+        }
+
+        if (pathname === "/sessions/ensure") {
+          sendJsonResponse(res, 200, await ensureManagedSession(body));
+          return;
+        }
+
+        if (pathname === "/sessions/prompt") {
+          sendJsonResponse(res, 200, await promptManagedSession(body));
+          return;
+        }
+
+        if (pathname === "/sessions/abort") {
+          sendJsonResponse(res, 200, await abortManagedSession(body));
+          return;
+        }
+
+        if (pathname === "/sessions/mode") {
+          sendJsonResponse(res, 200, await setManagedSessionMode(body));
+          return;
+        }
+
+        if (pathname === "/sessions/stop") {
+          sendJsonResponse(res, 200, await stopManagedSession(body));
+          return;
+        }
+
+        if (pathname === "/approvals/resolve") {
+          sendJsonResponse(res, 200, await resolveManagedApproval(body));
           return;
         }
 
@@ -1370,6 +3063,15 @@ export function createHubDaemonManager(options = {}) {
       applyAttach,
       applyDetach,
       buildFullStatus,
+      ensureManagedSession,
+      listManagedSessions,
+      promptManagedSession,
+      abortManagedSession,
+      setManagedSessionMode,
+      stopManagedSession,
+      getEventsSince: (opts) => eventBuffer.query(opts),
+      listManagedApprovals,
+      resolveManagedApproval,
       getPort: () => boundPort
     };
 
@@ -1574,14 +3276,7 @@ export function createHubDaemonManager(options = {}) {
     };
   }
 
-  /**
-   * 客户端接入/重连控制面，返回当前活跃客户端及已保留的 detached 后台会话状态。
-   */
-  async function attach(clientInfo = {}) {
-    if (ownedServer) {
-      return ownedServer.applyAttach(clientInfo);
-    }
-
+  async function requestControl(method, reqPath, body = undefined, timeoutMs = 3000) {
     const current = await status();
     if (!current.running || !current.port) {
       throw createHubError("Hub daemon is not running", "ENOTRUNNING");
@@ -1590,25 +3285,38 @@ export function createHubDaemonManager(options = {}) {
     if (!token) {
       throw createHubError("Hub token file is missing", "EMISSINGTOKEN");
     }
-
     const { host: connHost, port: connPort } = resolveConnectionFromState(current);
     const res = await requestJson({
       host: connHost,
       port: connPort,
-      method: "POST",
-      reqPath: "/attach",
+      method,
+      reqPath,
       token,
-      body: clientInfo && typeof clientInfo === "object" ? clientInfo : {},
-      timeoutMs: 3000
+      body,
+      timeoutMs
     });
-    if (res.status !== 200 || !res.json?.ok) {
+    if (res.status < 200 || res.status >= 300 || !res.json?.ok) {
       throw createHubError(
-        res.json?.error || `Failed to attach client (HTTP ${res.status})`,
+        res.json?.error || `Hub control request failed (${method} ${reqPath}, HTTP ${res.status})`,
         "ECONTROLFAILED",
         { status: res.status }
       );
     }
     return res.json;
+  }
+
+  /**
+   * 客户端接入/重连控制面，返回当前活跃客户端及已保留的 detached 后台会话状态。
+   */
+  async function attach(clientInfo = {}) {
+    if (ownedServer) {
+      return ownedServer.applyAttach(clientInfo);
+    }
+    return await requestControl(
+      "POST",
+      "/attach",
+      clientInfo && typeof clientInfo === "object" ? clientInfo : {}
+    );
   }
 
   /**
@@ -1622,37 +3330,82 @@ export function createHubDaemonManager(options = {}) {
     if (ownedServer) {
       return ownedServer.applyDetach(cleanClientId, sessions);
     }
-
-    const current = await status();
-    if (!current.running || !current.port) {
-      throw createHubError("Hub daemon is not running", "ENOTRUNNING");
-    }
-    const token = readTokenSafe();
-    if (!token) {
-      throw createHubError("Hub token file is missing", "EMISSINGTOKEN");
-    }
-
-    const { host: connHost, port: connPort } = resolveConnectionFromState(current);
-    const res = await requestJson({
-      host: connHost,
-      port: connPort,
-      method: "POST",
-      reqPath: "/detach",
-      token,
-      body: {
-        clientId: cleanClientId,
-        sessions: Array.isArray(sessions) ? sessions : []
-      },
-      timeoutMs: 3000
+    return await requestControl("POST", "/detach", {
+      clientId: cleanClientId,
+      sessions: Array.isArray(sessions) ? sessions : []
     });
-    if (res.status !== 200 || !res.json?.ok) {
-      throw createHubError(
-        res.json?.error || `Failed to detach client (HTTP ${res.status})`,
-        "ECONTROLFAILED",
-        { status: res.status }
-      );
+  }
+
+  async function ensureSession(params = {}) {
+    if (ownedServer) return await ownedServer.ensureManagedSession(params);
+    return await requestControl("POST", "/sessions/ensure", params, 10_000);
+  }
+
+  async function listSessions(filter = {}) {
+    if (ownedServer) {
+      return {
+        ok: true,
+        sessions: ownedServer.listManagedSessions(filter),
+        latestCursor: ownedServer.getEventsSince({ since: 0, limit: 1 }).latestCursor
+      };
     }
-    return res.json;
+    const qs = new URLSearchParams();
+    if (filter?.sessionId) qs.set("sessionId", String(filter.sessionId));
+    if (filter?.cwd) qs.set("cwd", String(filter.cwd));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return await requestControl("GET", `/sessions${suffix}`);
+  }
+
+  async function promptSession(params = {}) {
+    if (ownedServer) return await ownedServer.promptManagedSession(params);
+    return await requestControl("POST", "/sessions/prompt", params, 30_000);
+  }
+
+  async function abortSession(sessionId) {
+    if (ownedServer) return await ownedServer.abortManagedSession({ sessionId });
+    return await requestControl("POST", "/sessions/abort", { sessionId });
+  }
+
+  async function setSessionMode(sessionId, mode) {
+    if (ownedServer) return await ownedServer.setManagedSessionMode({ sessionId, mode });
+    return await requestControl("POST", "/sessions/mode", { sessionId, mode });
+  }
+
+  async function stopSession(sessionId) {
+    if (ownedServer) return await ownedServer.stopManagedSession({ sessionId });
+    return await requestControl("POST", "/sessions/stop", { sessionId });
+  }
+
+  async function getEvents({ sessionId = "", since = 0, limit = 200 } = {}) {
+    if (ownedServer) return ownedServer.getEventsSince({ sessionId, since, limit });
+    const qs = new URLSearchParams();
+    if (sessionId) qs.set("sessionId", String(sessionId));
+    qs.set("since", String(since));
+    if (limit !== undefined) qs.set("limit", String(limit));
+    return await requestControl("GET", `/sessions/events?${qs.toString()}`);
+  }
+
+  async function listApprovals(filter = {}) {
+    if (ownedServer) {
+      const approvals = ownedServer.listManagedApprovals(filter);
+      return { ok: true, approvals, count: approvals.length };
+    }
+    const qs = new URLSearchParams();
+    if (filter?.sessionId) qs.set("sessionId", String(filter.sessionId));
+    if (filter?.cwd) qs.set("cwd", String(filter.cwd));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return await requestControl("GET", `/approvals${suffix}`);
+  }
+
+  async function resolveApproval({ approvalId, decision, sessionId } = {}) {
+    if (ownedServer) {
+      return await ownedServer.resolveManagedApproval({ approvalId, decision, sessionId });
+    }
+    return await requestControl("POST", "/approvals/resolve", {
+      approvalId,
+      decision,
+      ...(sessionId ? { sessionId } : {})
+    });
   }
 
   /**
@@ -1778,6 +3531,15 @@ export function createHubDaemonManager(options = {}) {
     attach,
     detach,
     stop,
+    ensureSession,
+    listSessions,
+    promptSession,
+    abortSession,
+    setSessionMode,
+    stopSession,
+    getEvents,
+    listApprovals,
+    resolveApproval,
     rotateLog,
     appendLog,
     ensureToken,
