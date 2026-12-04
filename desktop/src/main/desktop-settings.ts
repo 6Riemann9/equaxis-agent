@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
   AccentColorOption,
   BrandThemeId,
@@ -2477,8 +2479,169 @@ export function importSettingsBundle(
 }
 
 /* -------------------------------------------------------------------------- */
-/* Self-contained Hooks Config (~/.equaxis/hooks.json) & Execution Logs       */
+/* Hooks Schema Protocol Bridge (~/.equaxis/hooks.json) & Execution Logs     */
 /* -------------------------------------------------------------------------- */
+
+const HOOKS_SCHEMA_PROTOCOL_REL = ["packages", "protocol", "hooks-schema.mjs"] as const;
+
+interface HooksSchemaProtocolModule {
+  HOOKS_CONFIG_SCHEMA_VERSION?: number;
+  HOOK_LIFECYCLE_EVENTS?: readonly HookLifecycleEventId[];
+  HOOK_FAILURE_POLICIES?: readonly HookFailurePolicyId[];
+  HOOK_RULE_SCOPES?: readonly HookRuleScope[];
+  HOOK_EXECUTION_STATUSES?: readonly HookExecutionStatus[];
+  validateHooksConfig: (
+    rawConfig: unknown,
+    options?: {
+      throwOnError?: boolean;
+      source?: string;
+      defaultScope?: HookRuleScope;
+      locale?: "zh" | "en";
+    }
+  ) => {
+    ok: boolean;
+    valid: boolean;
+    errors: string[];
+    config: { version: number; hooks: HookRuleRecord[] } | null;
+  };
+  normalizeHookExecutionLogRecord?: (rawRecord: unknown) => HookExecutionLogRecord | null;
+}
+
+const hooksSchemaProtocolCache = new Map<string, HooksSchemaProtocolModule>();
+
+function resolveEffectiveHooksRepoRoot(explicitRepoRoot?: string): string | null {
+  if (typeof explicitRepoRoot === "string" && explicitRepoRoot.trim()) {
+    const resolved = path.resolve(explicitRepoRoot.trim());
+    return fs.existsSync(resolved) ? resolved : null;
+  }
+  const envRoot = process.env.EQUAXIS_REPO_ROOT?.trim();
+  if (envRoot) {
+    // 显式指定 EQUAXIS_REPO_ROOT 但路径不存在时，禁止回退向上查找源码仓，确保脱离根仓兜底可验证
+    const resolved = path.resolve(envRoot);
+    return fs.existsSync(resolved) ? resolved : null;
+  }
+  const resolved = resolveRepoRoot();
+  return resolved && fs.existsSync(resolved) ? path.resolve(resolved) : null;
+}
+
+function resolveHooksSchemaProtocolFilePath(explicitRepoRoot?: string): {
+  repoRoot: string | null;
+  modulePath: string | null;
+} {
+  const repoRoot = resolveEffectiveHooksRepoRoot(explicitRepoRoot);
+  if (!repoRoot) {
+    return { repoRoot: null, modulePath: null };
+  }
+  const modulePath = path.join(repoRoot, ...HOOKS_SCHEMA_PROTOCOL_REL);
+  if (!fs.existsSync(modulePath)) {
+    return { repoRoot, modulePath: null };
+  }
+  return { repoRoot, modulePath };
+}
+
+function isValidHooksSchemaProtocolModule(
+  mod: Partial<HooksSchemaProtocolModule> | null | undefined
+): mod is HooksSchemaProtocolModule {
+  return Boolean(mod && typeof mod.validateHooksConfig === "function");
+}
+
+function tryLoadHooksSchemaProtocolSync(
+  explicitRepoRoot?: string
+): HooksSchemaProtocolModule | null {
+  const { repoRoot, modulePath } = resolveHooksSchemaProtocolFilePath(explicitRepoRoot);
+  if (!repoRoot || !modulePath) {
+    return null;
+  }
+  const cached = hooksSchemaProtocolCache.get(repoRoot);
+  if (cached) {
+    return cached;
+  }
+  try {
+    const baseUrl =
+      typeof import.meta?.url === "string" && import.meta.url
+        ? import.meta.url
+        : pathToFileURL(process.argv[1] || process.cwd()).href;
+    const req = createRequire(baseUrl);
+    const loaded = req(modulePath) as Partial<HooksSchemaProtocolModule> | null;
+    if (isValidHooksSchemaProtocolModule(loaded)) {
+      hooksSchemaProtocolCache.set(repoRoot, loaded);
+      return loaded;
+    }
+  } catch {
+    // 脱离根仓或运行环境不支持同步加载 ESM 时安全回退本地兜底校验
+  }
+  return null;
+}
+
+/**
+ * 异步预热 `packages/protocol/hooks-schema.mjs` 单一事实源并写入同步校验缓存。
+ * 脱离根仓打包态无法加载时返回 `false`，由本地兜底逻辑无缝接管。
+ */
+export async function preloadHooksSchemaProtocol(repoRoot?: string): Promise<boolean> {
+  const { repoRoot: effectiveRoot, modulePath } = resolveHooksSchemaProtocolFilePath(repoRoot);
+  if (!effectiveRoot || !modulePath) {
+    return false;
+  }
+  if (hooksSchemaProtocolCache.has(effectiveRoot)) {
+    return true;
+  }
+  try {
+    const loaded = await importRepoModule<Partial<HooksSchemaProtocolModule>>(
+      "packages/protocol/hooks-schema.mjs",
+      effectiveRoot
+    );
+    if (isValidHooksSchemaProtocolModule(loaded)) {
+      hooksSchemaProtocolCache.set(effectiveRoot, loaded);
+      return true;
+    }
+  } catch {
+    // 脱离根仓时忽略异常，回退本地兜底实现
+  }
+  return false;
+}
+
+/**
+ * 只读检查当前有效工作区是否已命中并缓存 `packages/protocol/hooks-schema.mjs`。
+ */
+export function isHooksSchemaProtocolLoaded(repoRoot?: string): boolean {
+  const { repoRoot: effectiveRoot, modulePath } = resolveHooksSchemaProtocolFilePath(repoRoot);
+  if (!effectiveRoot || !modulePath) {
+    return false;
+  }
+  return hooksSchemaProtocolCache.has(effectiveRoot);
+}
+
+/**
+ * 返回当前 Hooks Schema 校验命中的来源标识（`"packages/protocol/hooks-schema.mjs"` 或 `"fallback"`）。
+ */
+export function getHooksSchemaProtocolSource(
+  repoRoot?: string
+): "packages/protocol/hooks-schema.mjs" | "fallback" {
+  return isHooksSchemaProtocolLoaded(repoRoot)
+    ? "packages/protocol/hooks-schema.mjs"
+    : "fallback";
+}
+
+/**
+ * 返回 Hooks Schema 单一事实源诊断详情，便于互操作与脱离根仓兜底测试校验。
+ */
+export function getHooksSchemaProtocolDiagnostics(repoRoot?: string): {
+  loaded: boolean;
+  source: "packages/protocol/hooks-schema.mjs" | "fallback";
+  repoRoot: string | null;
+  modulePath: string | null;
+} {
+  const { repoRoot: effectiveRoot, modulePath } = resolveHooksSchemaProtocolFilePath(repoRoot);
+  const loaded = Boolean(
+    effectiveRoot && modulePath && hooksSchemaProtocolCache.has(effectiveRoot)
+  );
+  return {
+    loaded,
+    source: loaded ? "packages/protocol/hooks-schema.mjs" : "fallback",
+    repoRoot: effectiveRoot,
+    modulePath
+  };
+}
 
 const HOOK_EVENTS_SET = new Set<HookLifecycleEventId>([
   "SessionStart",
@@ -2531,9 +2694,9 @@ function clampHookTimeoutLocal(rawTimeoutMs: unknown): number {
 }
 
 /**
- * 桌面端自包含校验并规范化 Hooks 配置文档（100% 对齐 PR #69 schema，禁止未知字段与 shell 注入）。
+ * 打包态脱离根仓时的 Hooks 配置本地安全兜底校验（与 `#protocol/hooks-schema` 保持同等规则）。
  */
-export function validateHooksConfigDocument(
+function validateHooksConfigDocumentFallback(
   rawConfig: unknown,
   options: { throwOnError?: boolean; source?: string; defaultScope?: HookRuleScope } = {}
 ): { ok: boolean; errors: string[]; hooks: HookRuleRecord[] } {
@@ -2715,6 +2878,31 @@ export function validateHooksConfigDocument(
   return { ok: true, errors: [], hooks: normalized };
 }
 
+/**
+ * 校验并规范化 Hooks 配置文档（优先命中 `packages/protocol/hooks-schema.mjs` 单一事实源，
+ * 并在脱离根仓打包态无法加载时自动启用本地安全兜底；保持同步签名完全兼容）。
+ */
+export function validateHooksConfigDocument(
+  rawConfig: unknown,
+  options: { throwOnError?: boolean; source?: string; defaultScope?: HookRuleScope } = {}
+): { ok: boolean; errors: string[]; hooks: HookRuleRecord[] } {
+  const proto = tryLoadHooksSchemaProtocolSync();
+  if (proto) {
+    const res = proto.validateHooksConfig(rawConfig, {
+      throwOnError: options.throwOnError,
+      source: options.source,
+      defaultScope: options.defaultScope,
+      locale: "en"
+    });
+    return {
+      ok: Boolean(res.ok),
+      errors: Array.isArray(res.errors) ? res.errors : [],
+      hooks: res.config?.hooks ?? []
+    };
+  }
+  return validateHooksConfigDocumentFallback(rawConfig, options);
+}
+
 function readHooksFileSafe(
   filePath: string,
   defaultScope: HookRuleScope
@@ -2762,6 +2950,7 @@ function readRecentHooksLogSafe(logPath: string, limit: number = 200): HookExecu
       }
     }
 
+    const proto = tryLoadHooksSchemaProtocolSync();
     const lines = rawText.split(/\r?\n/);
     const entries: HookExecutionLogRecord[] = [];
     for (const line of lines) {
@@ -2770,6 +2959,13 @@ function readRecentHooksLogSafe(logPath: string, limit: number = 200): HookExecu
       try {
         const rec = JSON.parse(trimmed) as Record<string, unknown>;
         if (!rec || typeof rec !== "object") continue;
+        if (proto && typeof proto.normalizeHookExecutionLogRecord === "function") {
+          const normalized = proto.normalizeHookExecutionLogRecord(rec);
+          if (normalized) {
+            entries.push(normalized);
+          }
+          continue;
+        }
         const event = typeof rec.event === "string" ? rec.event : "";
         const status = typeof rec.status === "string" ? rec.status : "";
         if (
