@@ -45,11 +45,16 @@ import type {
   NotificationDispatchResult,
   PermissionCheckResult,
   PermissionMode,
+  PrAutoMergeInput,
+  PrAutoMergeResult,
+  PrAutofixInput,
+  PrAutofixResult,
   PreviewServerState,
   PrivacyOverviewData,
   ProjectConfigData,
   ProjectConfigPatch,
   PromptImageAttachment,
+  PrStatusSnapshot,
   PtyDataEvent,
   PtyExitEvent,
   PtySpawnResult,
@@ -131,6 +136,7 @@ import {
 } from "./notifications-service.js";
 import { resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { PreviewManager } from "./preview-manager.js";
+import { PrService, type PrExecImpl } from "./pr-service.js";
 import {
   defaultScheduleRunsPath,
   queryScheduledRunHistory
@@ -194,6 +200,8 @@ export interface DesktopRuntimeOptions {
   ) => Promise<void | ScheduleExecutionResult>;
   scheduleCaptureWorktreePatch?: CaptureWorktreePatchHook;
   autoStartScheduleRunner?: boolean;
+  prExecImpl?: PrExecImpl;
+  prService?: PrService;
 }
 
 /**
@@ -210,6 +218,7 @@ export class DesktopRuntime {
   readonly previewManager: PreviewManager;
   readonly browserManager: BrowserManager;
   readonly scheduleRunner: DesktopScheduleRunner;
+  readonly prService: PrService;
 
   private readonly recentWorkspaces: string[] = [];
   private readonly authorizedWorkspaces = new Set<string>();
@@ -306,6 +315,37 @@ export class DesktopRuntime {
       settingsFile: this.settingsFile,
       controllerOptions: options.browserControllerOptions
     });
+    this.prService =
+      options.prService ??
+      new PrService({
+        execImpl: options.prExecImpl,
+        createWorktreeImpl: async ({ cwd, branch }) => {
+          try {
+            const res = await this.nativeClient.gitWorktreeCreate({
+              cwd,
+              branch,
+              includeSync: true
+            });
+            if (res.ok && res.path) {
+              this.authorizeWorkspace(res.path);
+            }
+            return { ok: res.ok, path: res.path };
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err)
+            };
+          }
+        },
+        resolveEquaxisGateImpl: async (cwd) => {
+          try {
+            const snap = await this.services.harnessSnapshot(cwd);
+            return Boolean(snap.ok && snap.doctor?.ok);
+          } catch {
+            return false;
+          }
+        }
+      });
 
     this.restoreSavedProjectsOnStartup();
     this.authorizeWorkspace(this.defaultCwd);
@@ -694,6 +734,21 @@ export class DesktopRuntime {
   }): Promise<{ ok: boolean }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
     return await this.nativeClient.gitDiscardHunk({ ...params, cwd });
+  }
+
+  async prStatus(params: { cwd: string }): Promise<PrStatusSnapshot> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await this.prService.getPrStatus({ cwd });
+  }
+
+  async prAutofix(params: PrAutofixInput): Promise<PrAutofixResult> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await this.prService.runAutofix({ ...params, cwd });
+  }
+
+  async prAutoMerge(params: PrAutoMergeInput): Promise<PrAutoMergeResult> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await this.prService.autoMerge({ ...params, cwd });
   }
 
   async ptySpawn(params: {
@@ -1562,6 +1617,9 @@ export class DesktopRuntime {
     gitWorktreeRemove: (params) => this.gitWorktreeRemove(params),
     gitDiscard: (params) => this.gitDiscard(params),
     gitDiscardHunk: (params) => this.gitDiscardHunk(params),
+    prStatus: (params) => this.prStatus(params),
+    prAutofix: (params) => this.prAutofix(params),
+    prAutoMerge: (params) => this.prAutoMerge(params),
     ptySpawn: (params) => this.ptySpawn(params),
     ptyWrite: (params) => this.ptyWrite(params),
     ptyResize: (params) => this.ptyResize(params),
