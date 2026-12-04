@@ -664,12 +664,63 @@ export interface DesktopCoworkSettings {
   globalInstructions: string;
 }
 
+export type WindowCloseBehavior = "tray" | "quit";
+export type ProxyMode = "system" | "direct" | "custom";
+
 export interface DesktopSystemSettings {
   runOnStartup: boolean;
   quickEntryShortcut: string;
   systemTray: boolean;
   keepComputerAwake: boolean;
+  closeBehavior: WindowCloseBehavior;
+  proxyMode: ProxyMode;
+  proxyUrl: string;
+  proxyBypassRules: string;
 }
+
+export type NotificationSoundPreset = "subtle" | "bell" | "none";
+export type NotificationEventType =
+  | "agentCompleted"
+  | "approvalRequested"
+  | "agentError"
+  | "scheduleCompleted";
+
+export interface DesktopNotificationEvents {
+  agentCompleted: boolean;
+  approvalRequested: boolean;
+  agentError: boolean;
+  scheduleCompleted: boolean;
+}
+
+export interface DesktopNotificationChannels {
+  webhookUrl: string;
+  ntfyUrl: string;
+  telegramBotToken: string;
+  telegramChatId: string;
+}
+
+export interface DesktopNotificationSettings {
+  enabled: boolean;
+  nativeBanner: boolean;
+  soundEnabled: boolean;
+  soundPreset: NotificationSoundPreset;
+  onlyWhenUnfocused: boolean;
+  flashTaskbar: boolean;
+  events: DesktopNotificationEvents;
+  channels: DesktopNotificationChannels;
+}
+
+export type WorkbenchShortcutActionId =
+  | "commandPalette"
+  | "toggleSidebar"
+  | "newSession"
+  | "cyclePermissionMode"
+  | "toggleTerminal"
+  | "toggleSideChat"
+  | "cycleVerbosity"
+  | "openSettings";
+
+export type DesktopShortcutBindings = Record<WorkbenchShortcutActionId, string>;
 
 export interface DesktopSettings {
   version: 1;
@@ -679,6 +730,8 @@ export interface DesktopSettings {
   code: DesktopCodeSettings;
   cowork: DesktopCoworkSettings;
   system: DesktopSystemSettings;
+  notifications: DesktopNotificationSettings;
+  shortcuts: DesktopShortcutBindings;
 }
 
 export interface DesktopSettingsPatch {
@@ -688,6 +741,11 @@ export interface DesktopSettingsPatch {
   code?: Partial<DesktopCodeSettings>;
   cowork?: Partial<DesktopCoworkSettings>;
   system?: Partial<DesktopSystemSettings>;
+  notifications?: Partial<Omit<DesktopNotificationSettings, "events" | "channels">> & {
+    events?: Partial<DesktopNotificationEvents>;
+    channels?: Partial<DesktopNotificationChannels>;
+  };
+  shortcuts?: Partial<DesktopShortcutBindings>;
 }
 
 export interface PrivacyOverviewData {
@@ -1117,6 +1175,12 @@ export interface EquaxisDesktopApi {
     sshHost?: string;
   }): Promise<SessionDetailPayload>;
 
+  notificationsDispatch(params: NotificationDispatchInput): Promise<NotificationDispatchResult>;
+  notificationsTest(params?: {
+    channel?: "all" | "native" | "webhook" | "ntfy" | "telegram";
+  }): Promise<NotificationDispatchResult>;
+  systemCheckUpdates(): Promise<UpdateCheckResult>;
+
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;
   openPath?(targetPath: string): Promise<void>;
@@ -1196,4 +1260,37 @@ export interface SessionExportResult {
   fileName: string;
   content: string;
   savedPath?: string;
+}
+
+export interface NotificationDispatchInput {
+  event: NotificationEventType;
+  title: string;
+  body: string;
+  sessionId?: string;
+  force?: boolean;
+}
+
+export interface NotificationDispatchResult {
+  delivered: boolean;
+  skippedReason?: string;
+  channels: {
+    native: boolean;
+    flash: boolean;
+    webhook: boolean | null;
+    ntfy: boolean | null;
+    telegram: boolean | null;
+  };
+  errors: string[];
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion?: string;
+  hasUpdate: boolean;
+  releaseUrl?: string;
+  publishedAt?: string;
+  releaseNotes?: string;
+  checkedAt: string;
+  error?: string;
 }
