@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +9,6 @@ import { build } from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
-const repoRoot = path.resolve(desktopRoot, "..");
 
 const tmpBuildDir = fs.mkdtempSync(
   path.join(os.tmpdir(), `equaxis-session-index-build-${process.pid}-`)
@@ -651,10 +651,52 @@ test("resolveCachedGitBranch 支持并发单飞去重、15s TTL 过期刷新及�
   assert.equal(await store.resolveCachedGitBranch(nonGitDir), undefined);
   assert.equal(callCount, 3);
 
-  // 真实仓库分支探测测试
+  // 真实临时 Git 仓库分支探测与 detached HEAD 边界测试（避免依赖外部 CI checkout 状态）
+  const tempGitRepo = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-git-branch-probe-"));
+  t.after(() => {
+    fs.rmSync(tempGitRepo, { recursive: true, force: true });
+  });
+  execFileSync("git", ["init"], { cwd: tempGitRepo, windowsHide: true, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@equaxis.local"], {
+    cwd: tempGitRepo,
+    windowsHide: true,
+    stdio: "ignore"
+  });
+  execFileSync("git", ["config", "user.name", "Equaxis Test"], {
+    cwd: tempGitRepo,
+    windowsHide: true,
+    stdio: "ignore"
+  });
+  execFileSync("git", ["checkout", "-b", "main"], {
+    cwd: tempGitRepo,
+    windowsHide: true,
+    stdio: "ignore"
+  });
+  fs.writeFileSync(path.join(tempGitRepo, "README.md"), "# temp repo\n", "utf8");
+  execFileSync("git", ["add", "README.md"], {
+    cwd: tempGitRepo,
+    windowsHide: true,
+    stdio: "ignore"
+  });
+  execFileSync("git", ["commit", "-m", "chore: init"], {
+    cwd: tempGitRepo,
+    windowsHide: true,
+    stdio: "ignore"
+  });
+
   const realStore = fx.track(new SessionIndexStore({ dbPath: ":memory:" }));
-  const detectedBranch = await realStore.resolveCachedGitBranch(repoRoot);
-  assert.ok(typeof detectedBranch === "string" && detectedBranch.length > 0);
+  const detectedBranch = await realStore.resolveCachedGitBranch(tempGitRepo);
+  assert.equal(detectedBranch, "main");
+
+  // 切到 detached HEAD 并清缓存，验证安全返回 undefined 而非 "HEAD"
+  execFileSync("git", ["checkout", "--detach", "HEAD"], {
+    cwd: tempGitRepo,
+    windowsHide: true,
+    stdio: "ignore"
+  });
+  realStore.clearGitBranchCache(tempGitRepo);
+  const detachedBranch = await realStore.resolveCachedGitBranch(tempGitRepo);
+  assert.equal(detachedBranch, undefined);
 });
 
 test("projects-service 集成：buildGlobalSessionEntries、queryIndexedGlobalSessions 与文件生命周期同步", async (t) => {
