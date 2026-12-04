@@ -1,0 +1,356 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import { PERMISSION_MODES, projectReliabilityConfigForMode } from "#protocol/permission";
+import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import {
+  buildModeSelectOptions,
+  buildPlanConfirmationOptions,
+  buildPlanModeMessage,
+  createPermissionModeController,
+  formatPermissionModeStatus,
+  normalizePermissionModeInput,
+  parsePermissionModeSelection,
+  resolvePermissionModeTransition
+} from "../src/harness/permission-cli.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("resolvePermissionModeTransition validates all 6 modes and blocks bypass outside sandbox", () => {
+  for (const modeInfo of PERMISSION_MODES) {
+    if (modeInfo.id === "bypass") continue;
+    const res = resolvePermissionModeTransition({
+      currentMode: "default",
+      targetMode: modeInfo.id,
+      sandboxed: false
+    });
+    assert.equal(res.ok, true, `expected host transition to ${modeInfo.id} to succeed`);
+    assert.equal(res.mode, modeInfo.id);
+    assert.equal(res.meta.id, modeInfo.id);
+    assert.deepEqual(res.projected, projectReliabilityConfigForMode({}, modeInfo.id, false));
+    assert.match(res.summary, new RegExp(modeInfo.id));
+    assert.equal(res.reason, undefined);
+  }
+
+  const hostBypass = resolvePermissionModeTransition({
+    currentMode: "acceptEdits",
+    targetMode: "bypass",
+    sandboxed: false
+  });
+  assert.equal(hostBypass.ok, false);
+  assert.equal(hostBypass.mode, "acceptEdits");
+  assert.equal(hostBypass.meta.id, "acceptEdits");
+  assert.match(hostBypass.reason ?? "", /sandbox/i);
+
+  const sandboxBypass = resolvePermissionModeTransition({
+    currentMode: "default",
+    targetMode: "bypass",
+    sandboxed: true
+  });
+  assert.equal(sandboxBypass.ok, true);
+  assert.equal(sandboxBypass.mode, "bypass");
+  assert.equal(sandboxBypass.projected.mode, "audit");
+  assert.equal(sandboxBypass.projected.desktopPermissionMode, "bypass");
+
+  const invalidTarget = resolvePermissionModeTransition({
+    currentMode: "plan",
+    targetMode: "nonexistent",
+    sandboxed: false
+  });
+  assert.equal(invalidTarget.ok, false);
+  assert.equal(invalidTarget.mode, "plan");
+  assert.match(invalidTarget.reason ?? "", /Unsupported permission mode/i);
+});
+
+test("formatPermissionModeStatus, buildPlanConfirmationOptions, and selection parsers work consistently", () => {
+  const hostStatus = formatPermissionModeStatus("plan", false);
+  assert.match(hostStatus, /Active permission mode: plan/);
+  assert.match(hostStatus, /\* plan\b/);
+  assert.match(hostStatus, /blocked on host: requires isolated sandbox/);
+  for (const item of PERMISSION_MODES) {
+    assert.ok(hostStatus.includes(item.id), `status should list ${item.id}`);
+  }
+
+  const hostPlanOptions = buildPlanConfirmationOptions(false);
+  assert.deepEqual(
+    hostPlanOptions.map((o) => o.mode),
+    ["acceptEdits", "default", "auto", "plan"]
+  );
+  assert.equal(hostPlanOptions.some((o) => o.mode === "bypass"), false);
+  assert.equal(hostPlanOptions.find((o) => o.mode === "plan")?.keepPlan, true);
+  assert.equal(hostPlanOptions.find((o) => o.mode === "acceptEdits")?.keepPlan, false);
+
+  const sandboxPlanOptions = buildPlanConfirmationOptions(true);
+  assert.deepEqual(
+    sandboxPlanOptions.map((o) => o.mode),
+    ["acceptEdits", "default", "auto", "bypass", "plan"]
+  );
+
+  const selectOptions = buildModeSelectOptions("auto", false);
+  assert.equal(selectOptions.length, 6);
+  assert.match(selectOptions.find((o) => o.mode === "auto")?.label ?? "", /\[current\]/);
+  assert.match(selectOptions.find((o) => o.mode === "bypass")?.label ?? "", /\[sandbox required\]/);
+
+  for (const opt of selectOptions) {
+    assert.equal(parsePermissionModeSelection(opt.label), opt.mode);
+  }
+  assert.equal(parsePermissionModeSelection("acceptEdits"), "acceptEdits");
+  assert.equal(normalizePermissionModeInput("acceptedits"), "acceptEdits");
+  assert.equal(normalizePermissionModeInput("DONTASK"), "dontAsk");
+
+  assert.equal(buildPlanModeMessage("acceptEdits", "hello"), undefined);
+  assert.equal(buildPlanModeMessage("plan", "<equaxis_plan_mode>already</equaxis_plan_mode>"), undefined);
+  const planMsg = buildPlanModeMessage("plan", "design a module");
+  assert.equal(planMsg?.customType, "equaxis-plan-mode");
+  assert.equal(planMsg?.display, false);
+  assert.match(planMsg?.content ?? "", /<equaxis_plan_mode>/);
+
+  let currentEnv = "plan";
+  const ctrl = createPermissionModeController({ readEnvMode: () => currentEnv });
+  assert.equal(ctrl.sync(), "plan");
+  ctrl.set("acceptEdits");
+  assert.equal(ctrl.sync(), "acceptEdits");
+  currentEnv = "dontAsk";
+  assert.equal(ctrl.sync(), "dontAsk");
+});
+
+test("reliability-harness /mode hot-switches modes, guards writes/prompts, and handles Plan agent_end without blocking rpc", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-perm-cli-it-"));
+  const prevCwd = process.cwd();
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevDesktopMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  const prevSandboxed = process.env.EQUAXIS_SANDBOXED;
+  const prevBackend = process.env.EQUAXIS_SANDBOX_BACKEND;
+
+  fs.mkdirSync(path.join(workspace, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace, ".pi", "equaxis.json"),
+    JSON.stringify({
+      reliability: {
+        mode: "enforce",
+        protectPaths: [".env", ".git/", "node_modules/"],
+        approval: { highRiskBash: true, writesOutsideWorkspace: true, externalEditPolicy: "prompt" }
+      }
+    }),
+    "utf8"
+  );
+
+  process.env.EQUAXIS_HOME = path.join(workspace, ".equaxis-home");
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "default";
+  delete process.env.EQUAXIS_SANDBOXED;
+  delete process.env.EQUAXIS_SANDBOX_BACKEND;
+  process.chdir(workspace);
+
+  let harness;
+  let activeCtx = { cwd: workspace, hasUI: false };
+
+  t.after(async () => {
+    for (const h of harness?.handlers?.get("session_shutdown") ?? []) {
+      await h({}, activeCtx);
+    }
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    if (prevDesktopMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopMode;
+    if (prevSandboxed === undefined) delete process.env.EQUAXIS_SANDBOXED;
+    else process.env.EQUAXIS_SANDBOXED = prevSandboxed;
+    if (prevBackend === undefined) delete process.env.EQUAXIS_SANDBOX_BACKEND;
+    else process.env.EQUAXIS_SANDBOX_BACKEND = prevBackend;
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "reliability-harness.ts")],
+    workspace,
+    path.join(workspace, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  loaded.runtime.appendEntry = () => {};
+
+  harness = loaded.extensions.find((ext) => path.basename(ext.path) === "reliability-harness.ts");
+  assert.ok(harness, "reliability-harness.ts must load");
+  assert.ok(harness.commands.has("mode"), "/mode command must be registered");
+
+  const modeCommand = harness.commands.get("mode");
+  const completions = modeCommand.getArgumentCompletions?.("a") ?? [];
+  assert.deepEqual(completions.map((c) => c.value), ["acceptEdits", "auto"]);
+
+  const sessionStart = (harness.handlers.get("session_start") ?? [])[0];
+  const beforeStart = (harness.handlers.get("before_agent_start") ?? [])[0];
+  const toolCall = (harness.handlers.get("tool_call") ?? [])[0];
+  const agentEnd = (harness.handlers.get("agent_end") ?? [])[0];
+  assert.ok(sessionStart && beforeStart && toolCall && agentEnd);
+
+  const notifications = [];
+  const statuses = new Map();
+  const selectCalls = [];
+  let nextSelectValue = undefined;
+
+  const makeCtx = ({ hasUI = true, mode = "tui" } = {}) => ({
+    cwd: workspace,
+    hasUI,
+    mode,
+    sessionManager: {
+      getSessionId: () => "perm-cli-it-sess",
+      getBranch: () => [],
+      getEntries: () => []
+    },
+    ui: {
+      notify: (message, level = "info") => notifications.push({ message, level }),
+      setStatus: (key, value) => statuses.set(key, value),
+      select: async (title, options) => {
+        selectCalls.push({ title, options });
+        return typeof nextSelectValue === "function" ? nextSelectValue(title, options) : nextSelectValue;
+      }
+    }
+  });
+
+  const tuiCtx = makeCtx({ hasUI: true, mode: "tui" });
+  activeCtx = tuiCtx;
+  await sessionStart({ type: "session_start", reason: "startup" }, tuiCtx);
+  assert.match(statuses.get("equaxis") ?? "", /\(default\)/);
+
+  // 1) 无参 + 无 UI：输出格式化状态及 6 档选项
+  notifications.length = 0;
+  await modeCommand.handler("", makeCtx({ hasUI: false, mode: "print" }));
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].message, /Active permission mode: default/);
+  assert.match(notifications[0].message, /acceptEdits/);
+  assert.match(notifications[0].message, /bypass/);
+
+  // 2) 非沙箱拦截 /mode bypass，并保持原模式不变
+  notifications.length = 0;
+  await modeCommand.handler("bypass", tuiCtx);
+  assert.equal(notifications[notifications.length - 1].level, "warning");
+  assert.match(notifications[notifications.length - 1].message, /sandbox/i);
+
+  // 3) 运行中 /mode plan：阻断 write 与变更 bash，放行 read，且 before_agent_start 注入只读约束同时保持 systemPrompt 逐字节稳定
+  const baseUpstreamPrompt =
+    "You are an expert coding assistant operating inside pi, a coding agent harness.\n<tools>\nread\nwrite\n</tools>";
+  const baselineStart = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "inspect code", systemPrompt: baseUpstreamPrompt },
+    tuiCtx
+  );
+  assert.equal(baselineStart?.message, undefined);
+
+  await modeCommand.handler("plan", tuiCtx);
+  assert.match(statuses.get("equaxis") ?? "", /\(plan\)/);
+
+  const planStart = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "plan refactor", systemPrompt: baseUpstreamPrompt },
+    tuiCtx
+  );
+  assert.equal(planStart?.systemPrompt, baselineStart?.systemPrompt, "systemPrompt prefix must stay byte-stable across mode switches");
+  assert.doesNotMatch(planStart?.systemPrompt ?? "", /\bpi\b/i);
+  assert.equal(planStart?.message?.customType, "equaxis-plan-mode");
+  assert.match(planStart?.message?.content ?? "", /strict read-only exploration/i);
+
+  const blockedWriteInPlan = await toolCall(
+    { toolCallId: "tc-cli-plan-write", toolName: "write", input: { path: "src/demo.ts", content: "export const x = 1;\n" } },
+    tuiCtx
+  );
+  assert.equal(blockedWriteInPlan?.block, true);
+  assert.match(blockedWriteInPlan?.reason ?? "", /Plan Mode/i);
+
+  const blockedBashInPlan = await toolCall(
+    { toolCallId: "tc-cli-plan-bash", toolName: "bash", input: { command: "git commit -m test" } },
+    tuiCtx
+  );
+  assert.equal(blockedBashInPlan?.block, true);
+
+  const allowedReadInPlan = await toolCall(
+    { toolCallId: "tc-cli-plan-read", toolName: "read", input: { path: "package.json" } },
+    tuiCtx
+  );
+  assert.equal(allowedReadInPlan, undefined);
+
+  // 4) --mode rpc 无头模式下 agent_end 绝不阻塞调用 ctx.ui.select
+  selectCalls.length = 0;
+  const rpcCtx = makeCtx({ hasUI: true, mode: "rpc" });
+  await agentEnd({ type: "agent_end", messages: [] }, rpcCtx);
+  assert.equal(selectCalls.length, 0, "agent_end must never block --mode rpc with interactive select");
+
+  // 5) 交互 TUI 下 agent_end 弹出 Plan Mode 确认菜单：选保持 plan 仍停留在 plan，选 acceptEdits 后放行写入
+  nextSelectValue = (_title, options) => options.find((opt) => opt.startsWith("plan "));
+  await agentEnd({ type: "agent_end", messages: [] }, tuiCtx);
+  assert.equal(selectCalls.length, 1);
+  assert.equal(selectCalls[0].options.some((opt) => opt.startsWith("bypass ")), false);
+  const stillBlockedWrite = await toolCall(
+    { toolCallId: "tc-cli-still-plan", toolName: "write", input: { path: "src/demo.ts", content: "x" } },
+    tuiCtx
+  );
+  assert.equal(stillBlockedWrite?.block, true);
+
+  // 选 acceptEdits 退出 Plan Mode
+  nextSelectValue = (_title, options) => options.find((opt) => opt.startsWith("acceptEdits "));
+  await agentEnd({ type: "agent_end", messages: [] }, tuiCtx);
+  assert.equal(selectCalls.length, 2);
+  assert.match(statuses.get("equaxis") ?? "", /\(acceptEdits\)/);
+
+  const allowedWriteAfterExit = await toolCall(
+    { toolCallId: "tc-cli-accept-write", toolName: "write", input: { path: "src/demo.ts", content: "export const ok = true;\n" } },
+    tuiCtx
+  );
+  assert.equal(allowedWriteAfterExit, undefined);
+
+  const acceptStart = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "apply edits", systemPrompt: baseUpstreamPrompt },
+    tuiCtx
+  );
+  assert.equal(acceptStart?.systemPrompt, baselineStart?.systemPrompt);
+  assert.equal(acceptStart?.message, undefined);
+
+  // 非 plan 模式下 agent_end 不应弹出确认菜单
+  await agentEnd({ type: "agent_end", messages: [] }, tuiCtx);
+  assert.equal(selectCalls.length, 2);
+
+  // 6) 无参 + 交互 UI /mode 弹出 6 档菜单并热更新至 dontAsk（随后直拒高风险 bash）
+  nextSelectValue = (_title, options) => {
+    assert.equal(options.length, 6);
+    return options.find((opt) => opt.startsWith("dontAsk "));
+  };
+  await modeCommand.handler("", tuiCtx);
+  assert.equal(selectCalls.length, 3);
+  assert.match(statuses.get("equaxis") ?? "", /\(dontAsk\)/);
+
+  const deniedHighBash = await toolCall(
+    { toolCallId: "tc-cli-dontask-bash", toolName: "bash", input: { command: "rm -rf /tmp/equaxis-probe" } },
+    tuiCtx
+  );
+  assert.equal(deniedHighBash?.block, true);
+  assert.match(deniedHighBash?.reason ?? "", /Don't Ask/i);
+  assert.equal(selectCalls.length, 3, "dontAsk must deny without interactive select");
+
+  // 7) 切回 /mode plan 再直接通过 /mode acceptEdits 热更新放行写入
+  await modeCommand.handler("plan", tuiCtx);
+  const blockedAgain = await toolCall(
+    { toolCallId: "tc-cli-plan-again", toolName: "write", input: { path: "src/demo2.ts", content: "1" } },
+    tuiCtx
+  );
+  assert.equal(blockedAgain?.block, true);
+
+  await modeCommand.handler("acceptEdits", tuiCtx);
+  const allowedAgain = await toolCall(
+    { toolCallId: "tc-cli-accept-again", toolName: "write", input: { path: "src/demo2.ts", content: "1" } },
+    tuiCtx
+  );
+  assert.equal(allowedAgain, undefined);
+
+  const events = getExtensionTelemetrySink("reliability", workspace)?.query() ?? [];
+  assert.ok(events.some((e) => e.event === "permission_mode_changed" && e.data?.mode === "plan"));
+  assert.ok(events.some((e) => e.event === "permission_mode_changed" && e.data?.mode === "acceptEdits"));
+  assert.ok(events.some((e) => e.event === "permission_mode_rejected"));
+});
+
+test("reliability-harness.ts stays within <= 350 lines architecture gate", () => {
+  const lines = fs
+    .readFileSync(path.join(repoRoot, ".pi", "extensions", "reliability-harness.ts"), "utf8")
+    .split(/\r?\n/).length;
+  assert.ok(lines <= 350, `expected reliability-harness.ts <= 350 lines, got ${lines}`);
+});

@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
-import { evaluateDesktopPermissionMode, isValidPermissionMode, projectReliabilityConfigForMode } from "#protocol/permission";
+import { evaluateDesktopPermissionMode, projectReliabilityConfigForMode } from "#protocol/permission";
 import { sweepRegisteredChildren } from "#sandbox/process-tree";
 import { detectCurrentSandbox } from "#sandbox/probe";
 import { cleanupApprovals } from "../../src/approval-queue.mjs";
@@ -10,6 +10,7 @@ import { createToolInvocation } from "../../src/tool-contract.mjs";
 import { recordL1GateDecision, requestSessionForkApproval, requestToolApproval } from "../../src/harness/approval-flow.mjs";
 import { applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
 import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, formatValidationFailureTrace, recordFileRead, resetLoopGuardTurn, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
+import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand } from "../../src/harness/permission-cli.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, compactToolInput, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, stripPiBranding } from "../../src/harness/system-prompt.mjs";
 
@@ -30,6 +31,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   let traceFile = services.paths.telemetryFile;
   const pending = new Map<string, { startedAt: number; risk: string; reason: string; capability: string; toolName: string }>();
   const loopGuard = createLoopGuardState();
+  const permMode = createPermissionModeController();
   let activeModel = { provider: "unknown", id: "unknown" };
 
   pi.registerFlag("equaxis-mode", {
@@ -42,11 +44,9 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   };
   const updateStatus = (ctx: ExtensionContext) => {
     const risk = state.lastRisk === RISK.LOW ? "" : ` · ${state.lastRisk}`;
-    services.status.set(ctx, STATUS_KEY, `Equaxis ${state.mode} · ${state.phase}${risk} · blocked ${state.blockedCalls}`);
-  };
-  const readDesktopMode = () => {
-    const raw = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE?.trim();
-    return raw && isValidPermissionMode(raw) ? raw : null;
+    const activePerm = permMode.get();
+    const permTag = activePerm ? ` (${activePerm})` : "";
+    services.status.set(ctx, STATUS_KEY, `Equaxis ${state.mode}${permTag} · ${state.phase}${risk} · blocked ${state.blockedCalls}`);
   };
   const saveState = () => pi.appendEntry(STATE_ENTRY, persistedHarnessState(state));
   const recordBlockedL1 = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, blockReason: string) => {
@@ -72,7 +72,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     pending.clear();
     resetLoopGuardTurn(loopGuard);
     activeModel = currentModelFromContext(ctx);
-    trace(ctx, "session_start", { kind: "lifecycle", reason: event.reason, traceFile, profile: services.config.runtime.profile });
+    const activePerm = permMode.sync();
+    trace(ctx, "session_start", { kind: "lifecycle", reason: event.reason, traceFile, profile: services.config.runtime.profile, ...(activePerm ? { permissionMode: activePerm } : {}) });
     updateStatus(ctx);
   });
 
@@ -83,15 +84,17 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    const activePerm = permMode.sync();
     const promptText = beforeAgentStartText(event);
-    trace(ctx, "agent_requested", { promptLength: promptText.length, messageType: event.messageType });
+    trace(ctx, "agent_requested", { promptLength: promptText.length, messageType: event.messageType, ...(activePerm ? { permissionMode: activePerm } : {}) });
     updateMissionFromPrompt(state, promptText);
     const rawSystemPrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
-    if (!readDesktopMode() && state.mode === "off") {
+    if (!activePerm && state.mode === "off") {
       const branded = stripPiBranding(rawSystemPrompt);
       return branded !== rawSystemPrompt ? { systemPrompt: branded } : undefined;
     }
-    return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true }) };
+    const planMessage = buildPlanModeMessage(activePerm, promptText);
+    return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true }), ...(planMessage ? { message: planMessage } : {}) };
   });
 
   pi.on("model_select", async (event) => {
@@ -112,7 +115,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    const desktopMode = readDesktopMode();
+    const desktopMode = permMode.sync();
     const sandboxed = desktopMode ? detectCurrentSandbox() : false;
     const effectiveConfig = (desktopMode ? projectReliabilityConfigForMode(config, desktopMode, sandboxed) : config) as Record<string, any>;
     const effectiveMode = desktopMode && isHarnessMode(effectiveConfig.mode) ? effectiveConfig.mode : state.mode;
@@ -257,7 +260,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_result", async (event: ToolResultEvent, ctx) => {
-    if (!readDesktopMode() && state.mode === "off") return;
+    if (!permMode.sync() && state.mode === "off") return;
     const call = pending.get(event.toolCallId);
     pending.delete(event.toolCallId);
     if (event.isError) state.failedCalls += 1;
@@ -315,7 +318,11 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     updateStatus(ctx);
   });
 
-  pi.on("agent_end", async (_event, ctx) => { trace(ctx, "agent_end", { kind: "lifecycle", evaluation: buildEvalSnapshot(state) }); });
+  pi.on("agent_end", async (_event, ctx) => {
+    const activePerm = permMode.sync();
+    trace(ctx, "agent_end", { kind: "lifecycle", evaluation: buildEvalSnapshot(state), ...(activePerm ? { permissionMode: activePerm } : {}) });
+    await handlePlanModeAgentEnd({ ctx, activeMode: activePerm, sandboxed: detectCurrentSandbox(), baseConfig: config, setActiveMode: permMode.set, trace, updateStatus });
+  });
 
   pi.on("session_shutdown", async () => {
     const swept = await sweepRegisteredChildren();
@@ -328,4 +335,5 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   pi.on("session_before_fork", async (event, ctx) => requestSessionForkApproval({ event, ctx, config, state, trace }));
 
   registerHarnessCommands(pi, { getState: () => state, getConfig: () => config, getTraceFile: () => traceFile, getTelemetry: () => services.telemetry, getWorkspace: () => services.paths.workspace, saveState, trace, updateStatus });
+  registerPermissionModeCommand(pi, { getActiveMode: permMode.sync, setActiveMode: permMode.set, getConfig: () => config, isSandboxed: detectCurrentSandbox, trace, updateStatus });
 }

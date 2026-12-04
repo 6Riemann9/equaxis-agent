@@ -58,6 +58,7 @@
         "flag:equaxis-mode",
         "command:equaxis",
         "command:equaxis-mode",
+        "command:mode",
         "command:equaxis-eval",
         "command:equaxis-policy",
         "command:equaxis-trace",
@@ -68,7 +69,7 @@
       "promptImpact": {
         "systemPromptChars": 1100,
         "tools": 0,
-        "notes": "清洗上游 Pi 品牌前缀并注入 Equaxis 身份与可靠性控制提示词;每工具调用记录 L1 审计+checkpoint"
+        "notes": "清洗上游 Pi 品牌前缀并注入 Equaxis 身份与可靠性控制提示词;每工具调用记录 L1 审计+checkpoint;支持 /mode 6 档权限热更新与 Plan Mode 交互确认"
       }
     },
     {
