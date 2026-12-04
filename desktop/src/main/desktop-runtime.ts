@@ -71,6 +71,10 @@ import type {
   SlashCommandItem,
   SshHostEntry,
   StorageStatsData,
+  TeleportLockState,
+  TeleportReleaseResult,
+  TeleportSessionInput,
+  TeleportSessionResult,
   UpdateCheckResult,
   UsageSummaryData
 } from "../shared/protocol.js";
@@ -137,6 +141,7 @@ import {
 import { resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { PreviewManager } from "./preview-manager.js";
 import { PrService, type PrExecImpl } from "./pr-service.js";
+import { TeleportService } from "./teleport-service.js";
 import {
   defaultScheduleRunsPath,
   queryScheduledRunHistory
@@ -202,6 +207,8 @@ export interface DesktopRuntimeOptions {
   autoStartScheduleRunner?: boolean;
   prExecImpl?: PrExecImpl;
   prService?: PrService;
+  teleportStateDir?: string;
+  teleportService?: TeleportService;
 }
 
 /**
@@ -219,6 +226,7 @@ export class DesktopRuntime {
   readonly browserManager: BrowserManager;
   readonly scheduleRunner: DesktopScheduleRunner;
   readonly prService: PrService;
+  readonly teleportService: TeleportService;
 
   private readonly recentWorkspaces: string[] = [];
   private readonly authorizedWorkspaces = new Set<string>();
@@ -283,6 +291,12 @@ export class DesktopRuntime {
           ? path.join(customStateRoot, "scratch-sessions")
           : defaultScratchSessionsDir())
     );
+    const resolvedTeleportStateDir =
+      options.teleportStateDir ??
+      (customStateRoot ? path.join(customStateRoot, "teleport") : undefined);
+    this.teleportService =
+      options.teleportService ??
+      new TeleportService({ stateDir: resolvedTeleportStateDir });
     this.onSettingsChanged = options.onSettingsChanged;
     this.notificationDeps = {
       isWindowFocused: options.isWindowFocused,
@@ -839,6 +853,12 @@ export class DesktopRuntime {
     sshHost?: string;
   }): Promise<{ accepted: boolean; disposition?: string }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    const lock = await this.teleportService.getStatusSafe(params.sessionId);
+    if (lock?.locked && lock.holder && lock.holder !== "desktop") {
+      throw new Error(
+        `TELEPORT_LOCK_HELD: Session "${params.sessionId}" is locked by "${lock.holder}" (seq=${lock.seq}). Release or teleport back to desktop before sending.`
+      );
+    }
     return await this.agentBridge.agentSend({ ...params, cwd });
   }
 
@@ -969,6 +989,35 @@ export class DesktopRuntime {
     patch: SessionMetaOverride;
   }): Promise<Record<string, SessionMetaOverride>> {
     return updateSessionMeta(params, this.uiStateFile);
+  }
+
+  async sessionTeleport(params: TeleportSessionInput): Promise<TeleportSessionResult> {
+    const authorizedCwd =
+      typeof params?.cwd === "string" && params.cwd.trim()
+        ? this.assertAuthorizedWorkspace(params.cwd)
+        : undefined;
+    const result = await this.teleportService.teleportSession({
+      ...params,
+      ...(authorizedCwd ? { cwd: authorizedCwd } : {}),
+      pid: params?.target === "desktop" ? process.pid : null
+    });
+    if (result.ok && result.target !== "desktop") {
+      await this.agentBridge.stopSessionRuntime(result.sessionId).catch(() => {});
+    }
+    return result;
+  }
+
+  async sessionTeleportStatus(params: { sessionId: string }): Promise<TeleportLockState> {
+    return await this.teleportService.getStatus(params?.sessionId);
+  }
+
+  async sessionTeleportRelease(params: {
+    sessionId: string;
+    expectedSeq?: number;
+    holderId?: string;
+    force?: boolean;
+  }): Promise<TeleportReleaseResult> {
+    return await this.teleportService.releaseSession(params);
   }
 
   async sshHostsList(): Promise<SshHostEntry[]> {
@@ -1635,6 +1684,9 @@ export class DesktopRuntime {
     sessionsCreateUnassigned: (params) => this.sessionsCreateUnassigned(params),
     sessionMetaList: () => this.sessionMetaList(),
     sessionMetaUpdate: (params) => this.sessionMetaUpdate(params),
+    sessionTeleport: (params) => this.sessionTeleport(params),
+    sessionTeleportStatus: (params) => this.sessionTeleportStatus(params),
+    sessionTeleportRelease: (params) => this.sessionTeleportRelease(params),
     agentSend: (params) => this.agentSend(params),
     agentAbort: (params) => this.agentAbort(params),
     agentCompact: (params) => this.agentCompact(params),
