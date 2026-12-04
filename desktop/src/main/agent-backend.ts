@@ -7,7 +7,7 @@ import type {
   SlashCommandItem
 } from "../shared/protocol.js";
 
-export type AgentBackendKind = "pi" | "acp";
+export type AgentBackendKind = "pi" | "acp" | "hub";
 
 export type AgentPromptStreamingBehavior = "steer" | "followUp";
 
@@ -57,7 +57,9 @@ export interface AgentBackendExitEvent {
 export interface AgentBackend {
   readonly kind: AgentBackendKind;
   start(options: AgentBackendStartOptions): Promise<void>;
-  stop(): Promise<void>;
+  stop(options?: { terminateRemote?: boolean }): Promise<void>;
+  detach?(): Promise<void>;
+  getLastCursor?(): number;
   isAlive(): boolean;
   prompt(params: AgentBackendPromptParams): Promise<AgentBackendPromptResult>;
   abort(): Promise<void>;

@@ -32,6 +32,14 @@ import {
 import { defaultConnectorPoliciesPath, readConnectorPolicies } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import type { EquaxisServices } from "./equaxis-services.js";
+import {
+  EventCursorRingBuffer,
+  HubDaemonBackend,
+  HubDaemonClient,
+  type CursoredAgentEvent,
+  type EventCursorQueryResult,
+  type HubSessionSummary
+} from "./hub-daemon-client.js";
 import { readUserDefinedModels } from "./model-config-service.js";
 import type { NativeClient } from "./native-client.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
@@ -54,8 +62,40 @@ export {
   type AgentBackend,
   type AgentBackendFactory,
   type AgentBackendFactoryContext,
-  type AgentBackendKind
+  type AgentBackendKind,
+  type CursoredAgentEvent,
+  type EventCursorQueryResult
 };
+
+export interface BackgroundApprovalItem extends ApprovalItem {
+  sessionId: string;
+  cwd: string;
+}
+
+export interface BackgroundTaskSessionSummary {
+  sessionId: string;
+  cwd: string;
+  status: string;
+  isRunning: boolean;
+  startedAt: string;
+  elapsedMs: number;
+  lastCursor: number;
+  managedByHub: boolean;
+  detached: boolean;
+  pendingApprovals: BackgroundApprovalItem[];
+  pendingApprovalCount: number;
+}
+
+export interface BackgroundTasksSnapshot {
+  managedByHub: boolean;
+  sessions: BackgroundTaskSessionSummary[];
+  pendingApprovals: BackgroundApprovalItem[];
+  pendingApprovalCount: number;
+  totalRunning: number;
+  totalPendingApprovals: number;
+  latestCursor: number;
+  updatedAt: string;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -110,6 +150,10 @@ interface ManagedSessionRuntime {
   unsubscribeEvents: () => void;
   unsubscribeExit: () => void;
   isRunning: boolean;
+  startedAt: string;
+  startedAtMs: number;
+  runStartedAtMs: number | null;
+  lastRunElapsedMs: number;
   permissionMode: PermissionMode;
   executionEnv: ExecutionEnv;
   sshHost?: string;
@@ -403,12 +447,17 @@ export interface AgentBridgeOptions {
   backendFactory?: AgentBackendFactory;
   backendFactories?: Partial<Record<string, AgentBackendFactory>>;
   resolveBackendKind?: (sessionId: string) => AgentBackendKind | string | undefined;
+  managedHubMode?: boolean;
+  detachOnDispose?: boolean;
+  hubClient?: HubDaemonClient;
+  resolveManagedHubOptions?: () => { enabled: boolean; detachOnQuit: boolean };
+  eventBufferSize?: number;
 }
 
 /**
  * 桌面端 Agent 会话桥接层：基于 `AgentBackend` 统一边界，默认经 `PiRpcAdapter`
  * 对接 `@earendil-works/pi-coding-agent` 与 `scripts/equaxis.mjs --mode rpc`，
- * 同时支持注册并调度 `AcpAdapter` 等外部 ACP 后端。
+ * 同时支持注册并调度 `AcpAdapter`、`HubDaemonBackend` 等后端。
  */
 export class AgentBridge {
   private readonly repoRoot: string;
@@ -428,11 +477,20 @@ export class AgentBridge {
   private readonly settingsFile: string;
   private readonly cliPathOverride?: string;
   private readonly defaultBackendKind: string;
+  private readonly defaultBackendKindExplicit: boolean;
   private readonly backendFactoryOverride?: AgentBackendFactory;
   private readonly backendFactories = new Map<string, AgentBackendFactory>();
   private readonly resolveBackendKindHook?: (
     sessionId: string
   ) => AgentBackendKind | string | undefined;
+  private readonly managedHubModeDefault: boolean;
+  private readonly detachOnDisposeDefault: boolean;
+  private readonly resolveManagedHubOptionsHook?: () => {
+    enabled: boolean;
+    detachOnQuit: boolean;
+  };
+  private hubClientInstance?: HubDaemonClient;
+  private readonly eventBuffer: EventCursorRingBuffer;
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
   private piModulePromise: Promise<PiCodingAgentWithSessions> | null = null;
 
@@ -443,9 +501,15 @@ export class AgentBridge {
     this.connectorPoliciesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
     this.settingsFile = options.settingsFile ?? defaultSettingsPath();
     this.cliPathOverride = options.cliPath;
+    this.defaultBackendKindExplicit = options.defaultBackendKind !== undefined;
     this.defaultBackendKind = options.defaultBackendKind ?? "pi";
     this.backendFactoryOverride = options.backendFactory;
     this.resolveBackendKindHook = options.resolveBackendKind;
+    this.managedHubModeDefault = Boolean(options.managedHubMode);
+    this.detachOnDisposeDefault = options.detachOnDispose ?? true;
+    this.resolveManagedHubOptionsHook = options.resolveManagedHubOptions;
+    this.hubClientInstance = options.hubClient;
+    this.eventBuffer = new EventCursorRingBuffer(options.eventBufferSize);
 
     if (options.backendFactories) {
       for (const [kind, factory] of Object.entries(options.backendFactories)) {
@@ -462,6 +526,31 @@ export class AgentBridge {
     });
   }
 
+  private resolveManagedHubConfig(): { enabled: boolean; detachOnQuit: boolean } {
+    let dynamic: { enabled: boolean; detachOnQuit: boolean } | undefined;
+    if (this.resolveManagedHubOptionsHook) {
+      try {
+        dynamic = this.resolveManagedHubOptionsHook();
+      } catch {
+        dynamic = undefined;
+      }
+    }
+    return {
+      enabled: dynamic?.enabled ?? this.managedHubModeDefault,
+      detachOnQuit: dynamic?.detachOnQuit ?? this.detachOnDisposeDefault
+    };
+  }
+
+  private getOrCreateHubClient(): HubDaemonClient {
+    if (!this.hubClientInstance) {
+      this.hubClientInstance = new HubDaemonClient({
+        repoRoot: this.repoRoot,
+        autoStart: true
+      });
+    }
+    return this.hubClientInstance;
+  }
+
   registerBackendFactory(kind: string, factory: AgentBackendFactory): void {
     this.backendFactories.set(kind, factory);
   }
@@ -471,11 +560,13 @@ export class AgentBridge {
   }
 
   getSessionBackendKind(sessionId: string): string {
-    return (
-      this.sessionBackendKinds.get(sessionId) ??
-      this.resolveBackendKindHook?.(sessionId) ??
-      this.defaultBackendKind
-    );
+    const explicit = this.sessionBackendKinds.get(sessionId);
+    if (explicit) return explicit;
+    const hookKind = this.resolveBackendKindHook?.(sessionId);
+    if (hookKind) return hookKind;
+    if (this.defaultBackendKindExplicit) return this.defaultBackendKind;
+    if (this.resolveManagedHubConfig().enabled) return "hub";
+    return this.defaultBackendKind;
   }
 
   private async loadPiModule(): Promise<PiCodingAgentWithSessions> {
@@ -498,6 +589,11 @@ export class AgentBridge {
     }
     if (this.backendFactoryOverride && backendKind === this.defaultBackendKind) {
       return await this.backendFactoryOverride(context);
+    }
+    if (backendKind === "hub") {
+      return new HubDaemonBackend({
+        client: this.getOrCreateHubClient()
+      });
     }
     if (backendKind === "acp") {
       return new AcpAdapter({
@@ -523,7 +619,20 @@ export class AgentBridge {
     };
   }
 
+  getEventsSince(
+    sinceCursor: number = 0,
+    sessionId?: string,
+    limit?: number
+  ): EventCursorQueryResult {
+    return this.eventBuffer.getSince(sinceCursor, sessionId, limit);
+  }
+
+  getLatestEventCursor(): number {
+    return this.eventBuffer.getLatestCursor();
+  }
+
   private emit(event: AgentStreamEvent): void {
+    this.eventBuffer.push(event);
     for (const listener of [...this.listeners]) {
       try {
         listener(event);
@@ -612,6 +721,24 @@ export class AgentBridge {
       persisted = [];
     }
 
+    const hubRunningIds = new Set<string>();
+    const hubConfig = this.resolveManagedHubConfig();
+    if (hubConfig.enabled || this.hubClientInstance) {
+      try {
+        const client = this.getOrCreateHubClient();
+        if (this.hubClientInstance || (await client.isRunning())) {
+          const hubSessions = await client.listSessions({ cwd: targetCwd });
+          for (const hs of hubSessions) {
+            if (hs.isRunning) {
+              hubRunningIds.add(hs.sessionId);
+            }
+          }
+        }
+      } catch {
+        // Hub 不可达时忽略，不影响本地会话列表展示
+      }
+    }
+
     const byId = new Map<string, DesktopSessionInfo>();
 
     for (const item of persisted) {
@@ -631,7 +758,7 @@ export class AgentBridge {
         updatedAt,
         messageCount: item.messageCount ?? 0,
         firstMessage: item.firstMessage ?? "",
-        isRunning: Boolean(runtime?.isRunning),
+        isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(item.id)),
         permissionMode: this.getSessionPermissionMode(item.id)
       });
     }
@@ -654,7 +781,7 @@ export class AgentBridge {
         updatedAt: mem.updatedAt,
         messageCount: 0,
         firstMessage: "",
-        isRunning: Boolean(runtime?.isRunning),
+        isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(mem.id)),
         permissionMode: this.getSessionPermissionMode(mem.id)
       });
     }
@@ -929,10 +1056,13 @@ export class AgentBridge {
     }
   }
 
-  private async stopRuntimeEntry(runtime: ManagedSessionRuntime): Promise<void> {
+  private async stopRuntimeEntry(
+    runtime: ManagedSessionRuntime,
+    terminateRemote: boolean = true
+  ): Promise<void> {
     runtime.unsubscribeEvents();
     runtime.unsubscribeExit();
-    await runtime.backend.stop();
+    await runtime.backend.stop({ terminateRemote });
   }
 
   private async createRuntimeInternal(params: {
@@ -1009,6 +1139,8 @@ export class AgentBridge {
     const targetModel = params.model ?? this.sessionModels.get(params.sessionId);
     const targetThinking = params.thinkingLevel ?? this.sessionThinkingLevels.get(params.sessionId);
 
+    const nowIsoStr = new Date().toISOString();
+    const nowMs = Date.now();
     const runtime: ManagedSessionRuntime = {
       sessionId: params.sessionId,
       cwd: resolvedCwd,
@@ -1018,6 +1150,10 @@ export class AgentBridge {
       unsubscribeEvents: () => {},
       unsubscribeExit: () => {},
       isRunning: false,
+      startedAt: nowIsoStr,
+      startedAtMs: nowMs,
+      runStartedAtMs: null,
+      lastRunElapsedMs: 0,
       permissionMode: params.permissionMode,
       executionEnv: params.executionEnv,
       sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
@@ -1034,7 +1170,16 @@ export class AgentBridge {
 
     runtime.unsubscribeEvents = backend.onEvent((ev) => {
       if (ev.type === "status") {
-        runtime.isRunning = ev.isRunning;
+        const nextRunning = Boolean(ev.isRunning);
+        if (nextRunning && !runtime.isRunning) {
+          runtime.runStartedAtMs = Date.now();
+        } else if (!nextRunning && runtime.isRunning) {
+          if (runtime.runStartedAtMs) {
+            runtime.lastRunElapsedMs = Math.max(0, Date.now() - runtime.runStartedAtMs);
+          }
+          runtime.runStartedAtMs = null;
+        }
+        runtime.isRunning = nextRunning;
         if (!ev.isRunning && !runtime.sessionFile && backend.isAlive()) {
           void backend
             .getState()
@@ -1136,6 +1281,21 @@ export class AgentBridge {
       .join("\n\n");
   }
 
+  private buildRuntimeSnapshotForCwd(cwd: string) {
+    const policySnapshot = buildConnectorPolicySnapshot(this.connectorPoliciesFile);
+    const projectOverrides = readProjectRuntimeOverrides(cwd);
+    const desktopSettings = readDesktopSettings(this.settingsFile);
+    const proxySnapshot = buildProxyRuntimeSnapshot(desktopSettings);
+    const browserSnapshot = buildBrowserConfigSnapshot(desktopSettings, proxySnapshot.config);
+    return {
+      policySnapshot,
+      projectOverrides,
+      desktopSettings,
+      proxySnapshot,
+      browserSnapshot
+    };
+  }
+
   async agentSend(params: {
     sessionId: string;
     cwd: string;
@@ -1185,11 +1345,8 @@ export class AgentBridge {
       this.sessionThinkingLevels.set(params.sessionId, params.thinkingLevel);
     }
 
-    const policySnapshot = buildConnectorPolicySnapshot(this.connectorPoliciesFile);
-    const projectOverrides = readProjectRuntimeOverrides(params.cwd);
-    const desktopSettings = readDesktopSettings(this.settingsFile);
-    const proxySnapshot = buildProxyRuntimeSnapshot(desktopSettings);
-    const browserSnapshot = buildBrowserConfigSnapshot(desktopSettings, proxySnapshot.config);
+    const { policySnapshot, projectOverrides, desktopSettings, proxySnapshot, browserSnapshot } =
+      this.buildRuntimeSnapshotForCwd(params.cwd);
     const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
     const prevRuntime = this.runtimes.get(params.sessionId) ?? null;
     const runtime = await this.ensureRuntime({
@@ -1294,10 +1451,66 @@ export class AgentBridge {
     };
   }
 
+  /**
+   * 重新挂载/接管一个已在 Hub Daemon 运行的托管会话并开始从单调游标续订事件流。
+   */
+  async reattachManagedSession(params: {
+    sessionId: string;
+    cwd: string;
+    sessionFile?: string;
+    permissionMode?: PermissionMode;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+  }): Promise<void> {
+    const executionEnv =
+      params.executionEnv !== undefined
+        ? validateExecutionEnv(params.executionEnv)
+        : (this.sessionExecutionEnvs.get(params.sessionId) ?? "local");
+    const sshHost =
+      params.sshHost !== undefined
+        ? validateSshHost(params.sshHost)
+        : this.sessionSshHosts.get(params.sessionId);
+    const permissionMode =
+      params.permissionMode ?? this.getSessionPermissionMode(params.sessionId);
+
+    const { policySnapshot, projectOverrides, proxySnapshot, browserSnapshot } =
+      this.buildRuntimeSnapshotForCwd(params.cwd);
+
+    await this.ensureRuntime({
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      sessionFile: params.sessionFile,
+      backendKind: "hub",
+      permissionMode,
+      executionEnv,
+      sshHost: executionEnv === "ssh" ? sshHost : undefined,
+      connectorPolicySignature: policySnapshot.signature,
+      connectorPoliciesJson: policySnapshot.json,
+      projectEnvSignature: projectOverrides.envSignature,
+      projectEnv: projectOverrides.env,
+      proxySignature: proxySnapshot.signature,
+      proxyConfig: proxySnapshot.config,
+      browserConfigSignature: browserSnapshot.signature,
+      browserConfigJson: browserSnapshot.json
+    });
+  }
+
   async agentAbort(params: { sessionId: string }): Promise<void> {
     const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime) return;
-    await runtime.backend.abort();
+    if (runtime) {
+      await runtime.backend.abort();
+      return;
+    }
+    if (this.resolveManagedHubConfig().enabled || this.hubClientInstance) {
+      try {
+        const client = this.getOrCreateHubClient();
+        if (this.hubClientInstance || (await client.isRunning())) {
+          await client.abortSession(params.sessionId);
+        }
+      } catch {
+        // 远端会话不存在或未运行时静默忽略
+      }
+    }
   }
 
   async agentCompact(params: { sessionId: string; customInstructions?: string }): Promise<void> {
@@ -1499,7 +1712,19 @@ export class AgentBridge {
     const runtime = this.runtimes.get(sessionId);
     if (runtime) {
       this.runtimes.delete(sessionId);
-      await this.stopRuntimeEntry(runtime);
+      await this.stopRuntimeEntry(runtime, true);
+      return;
+    }
+
+    if (this.resolveManagedHubConfig().enabled || this.hubClientInstance) {
+      try {
+        const client = this.getOrCreateHubClient();
+        if (this.hubClientInstance || (await client.isRunning())) {
+          await client.stopSession(sessionId);
+        }
+      } catch {
+        // 远端会话未在 Hub 运行时静默忽略
+      }
     }
   }
 
@@ -1544,22 +1769,235 @@ export class AgentBridge {
     }
   }
 
-  async dispose(): Promise<void> {
+  /**
+   * 汇总当前后台运行中或由 Hub Daemon 托管的会话快照与待审批列表。
+   */
+  async getBackgroundTasksSnapshot(): Promise<BackgroundTasksSnapshot> {
+    const hubConfig = this.resolveManagedHubConfig();
+    let hubSessions: HubSessionSummary[] = [];
+    if (hubConfig.enabled || this.hubClientInstance) {
+      try {
+        const client = this.getOrCreateHubClient();
+        if (this.hubClientInstance || (await client.isRunning())) {
+          hubSessions = await client.listSessions();
+        }
+      } catch {
+        hubSessions = [];
+      }
+    }
+
+    const bySession = new Map<string, BackgroundTaskSessionSummary>();
+
+    for (const hs of hubSessions) {
+      const pendingApprovals: BackgroundApprovalItem[] = (hs.pendingApprovals ?? []).map((item) => ({
+        id: String(item.id || item.approvalId || ""),
+        toolName: String(item.toolName ?? "tool"),
+        summary: String(item.summary ?? ""),
+        risk: String(item.risk ?? "high"),
+        createdAt: String(item.createdAt ?? new Date().toISOString()),
+        status: String(item.status ?? "pending"),
+        sessionId: hs.sessionId,
+        cwd: hs.cwd
+      }));
+      bySession.set(hs.sessionId, {
+        sessionId: hs.sessionId,
+        cwd: hs.cwd,
+        status: hs.status,
+        isRunning: Boolean(hs.isRunning),
+        startedAt: hs.startedAt,
+        elapsedMs: Math.max(0, Number(hs.elapsedMs ?? 0)),
+        lastCursor: Number(hs.lastCursor ?? 0),
+        managedByHub: true,
+        detached: Boolean(hs.detached),
+        pendingApprovals,
+        pendingApprovalCount: pendingApprovals.length
+      });
+    }
+
+    for (const runtime of this.runtimes.values()) {
+      const localApprovals: BackgroundApprovalItem[] = (
+        runtime.backend.getPendingApprovals?.() ?? []
+      ).map((item) => ({
+        ...item,
+        sessionId: runtime.sessionId,
+        cwd: runtime.cwd
+      }));
+
+      const existing = bySession.get(runtime.sessionId);
+      if (existing) {
+        const seenIds = new Set(existing.pendingApprovals.map((a) => a.id));
+        for (const item of localApprovals) {
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            existing.pendingApprovals.push(item);
+          }
+        }
+        existing.pendingApprovalCount = existing.pendingApprovals.length;
+        const localCursor = runtime.backend.getLastCursor?.() ?? 0;
+        if (localCursor > existing.lastCursor) {
+          existing.lastCursor = localCursor;
+        }
+        continue;
+      }
+
+      const elapsedMs = runtime.isRunning
+        ? Math.max(0, Date.now() - (runtime.runStartedAtMs ?? runtime.startedAtMs))
+        : runtime.lastRunElapsedMs > 0
+          ? runtime.lastRunElapsedMs
+          : Math.max(0, Date.now() - runtime.startedAtMs);
+      const managedByHub = runtime.backendKind === "hub";
+      const status =
+        localApprovals.length > 0
+          ? "waiting_approval"
+          : runtime.isRunning
+            ? "running"
+            : "idle";
+
+      bySession.set(runtime.sessionId, {
+        sessionId: runtime.sessionId,
+        cwd: runtime.cwd,
+        status,
+        isRunning: runtime.isRunning,
+        startedAt: runtime.startedAt,
+        elapsedMs,
+        lastCursor: runtime.backend.getLastCursor?.() ?? 0,
+        managedByHub,
+        detached: false,
+        pendingApprovals: localApprovals,
+        pendingApprovalCount: localApprovals.length
+      });
+    }
+
+    const sessions = [...bySession.values()];
+    const pendingApprovals: BackgroundApprovalItem[] = [];
+    const seenApprovalKeys = new Set<string>();
+    for (const sess of sessions) {
+      for (const item of sess.pendingApprovals) {
+        const key = `${item.sessionId}::${item.id}`;
+        if (seenApprovalKeys.has(key)) continue;
+        seenApprovalKeys.add(key);
+        pendingApprovals.push(item);
+      }
+    }
+
+    return {
+      managedByHub: hubConfig.enabled || sessions.some((s) => s.managedByHub),
+      sessions,
+      pendingApprovals,
+      pendingApprovalCount: pendingApprovals.length,
+      totalRunning: sessions.filter((s) => s.isRunning).length,
+      totalPendingApprovals: pendingApprovals.length,
+      latestCursor: this.eventBuffer.getLatestCursor(),
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  /**
+   * 跨本地活跃后端与 Hub 托管会话解决指定后台待审批请求。
+   */
+  async resolveBackgroundApproval(
+    approvalId: string,
+    decision: "approve" | "deny",
+    sessionId?: string
+  ): Promise<{
+    ok: boolean;
+    approvalId: string;
+    decision: "approve" | "deny";
+    sessionId?: string;
+  }> {
+    const cleanId = String(approvalId ?? "").trim();
+    if (!cleanId) {
+      return { ok: false, approvalId: cleanId, decision };
+    }
+
+    const targetRuntimes = sessionId
+      ? [this.runtimes.get(sessionId)].filter((r): r is ManagedSessionRuntime => Boolean(r))
+      : [...this.runtimes.values()];
+
+    for (const runtime of targetRuntimes) {
+      const backend = runtime.backend as AgentBackend & {
+        resolveApprovalRemote?: (id: string, d: "approve" | "deny") => Promise<boolean>;
+      };
+      if (typeof backend.resolveApprovalRemote === "function") {
+        const ok = await backend.resolveApprovalRemote(cleanId, decision).catch(() => false);
+        if (ok) {
+          return { ok: true, approvalId: cleanId, decision, sessionId: runtime.sessionId };
+        }
+      } else if (runtime.backend.resolveApprovalDialog?.(cleanId, decision)) {
+        return { ok: true, approvalId: cleanId, decision, sessionId: runtime.sessionId };
+      }
+    }
+
+    const hubConfig = this.resolveManagedHubConfig();
+    if (hubConfig.enabled || this.hubClientInstance) {
+      try {
+        const client = this.getOrCreateHubClient();
+        if (this.hubClientInstance || (await client.isRunning())) {
+          const res = await client.resolveApproval({
+            approvalId: cleanId,
+            decision,
+            ...(sessionId ? { sessionId } : {})
+          });
+          return {
+            ok: Boolean(res.ok),
+            approvalId: cleanId,
+            decision,
+            sessionId: res.sessionId ?? sessionId
+          };
+        }
+      } catch (err) {
+        if ((err as { status?: number })?.status !== 404) {
+          throw err;
+        }
+      }
+    }
+
+    return { ok: false, approvalId: cleanId, decision, ...(sessionId ? { sessionId } : {}) };
+  }
+
+  async dispose(options?: { detachOnly?: boolean }): Promise<void> {
+    const hubConfig = this.resolveManagedHubConfig();
+    const shouldDetachOnly = hubConfig.enabled && (options?.detachOnly ?? hubConfig.detachOnQuit);
+
     const startingEntries = [...this.startingRuntimes.values()];
     this.startingRuntimes.clear();
     const entries = [...this.runtimes.values()];
     this.runtimes.clear();
 
+    const cleanupRuntime = async (runtime: ManagedSessionRuntime): Promise<void> => {
+      runtime.unsubscribeEvents();
+      runtime.unsubscribeExit();
+      if (shouldDetachOnly) {
+        if (typeof runtime.backend.detach === "function") {
+          await runtime.backend.detach();
+          return;
+        }
+        if (runtime.backendKind === "hub") {
+          await runtime.backend.stop();
+          return;
+        }
+      }
+      await runtime.backend.stop({ terminateRemote: !shouldDetachOnly });
+    };
+
     await Promise.all([
-      ...entries.map((runtime) => this.stopRuntimeEntry(runtime)),
+      ...entries.map((runtime) => cleanupRuntime(runtime)),
       ...startingEntries.map(async (promise) => {
         try {
           const runtime = await promise;
-          await this.stopRuntimeEntry(runtime);
+          await cleanupRuntime(runtime);
         } catch {
           // ignore failed startup during dispose
         }
       })
     ]);
+
+    if (
+      shouldDetachOnly &&
+      this.hubClientInstance &&
+      entries.every((r) => typeof r.backend.detach !== "function")
+    ) {
+      await this.hubClientInstance.detach([]).catch(() => {});
+    }
   }
 }

@@ -1,0 +1,528 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { createHubDaemonManager, isPidAlive } from "../../src/hub-daemon.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
+const hubModuleUrl = pathToFileURL(path.join(repoRoot, "src", "hub-daemon.mjs")).href;
+
+const RETRYABLE_RM_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
+
+/**
+ * 带指数退避重试的跨平台临时目录清理助手，规避 Windows 句柄瞬态占用。
+ */
+async function removeDirWithRetry(dirPath, options = {}) {
+  if (!dirPath) return;
+  const maxAttempts =
+    Number.isInteger(options.maxAttempts) && options.maxAttempts > 0 ? options.maxAttempts : 14;
+  const baseDelayMs =
+    Number.isFinite(options.baseDelayMs) && options.baseDelayMs >= 0 ? options.baseDelayMs : 25;
+  const maxDelayMs =
+    Number.isFinite(options.maxDelayMs) && options.maxDelayMs >= 0 ? options.maxDelayMs : 250;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await fs.promises.rm(dirPath, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : "";
+      if (code === "ENOENT") return;
+      if (!RETRYABLE_RM_CODES.has(code) || attempt === maxAttempts - 1) {
+        return;
+      }
+      const delayMs = Math.min(maxDelayMs, Math.round(baseDelayMs * Math.pow(1.6, attempt)));
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+// 严禁修改 desktop/tests/load-main.mjs：测试内自用 esbuild 编译目标 TS 模块至 os.tmpdir()
+const tmpBuildDir = fs.mkdtempSync(
+  path.join(os.tmpdir(), `equaxis-hub-managed-bridge-${process.pid}-`)
+);
+
+after(async () => {
+  await removeDirWithRetry(tmpBuildDir);
+});
+
+await build({
+  entryPoints: [
+    "hub-daemon-client.ts",
+    "agent-backend.ts",
+    "agent-bridge.ts",
+    "equaxis-services.ts",
+    "native-client.ts"
+  ].map((file) => path.join(desktopRoot, "src", "main", file)),
+  outdir: tmpBuildDir,
+  outExtension: { ".js": ".mjs" },
+  bundle: true,
+  splitting: false,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+  logLevel: "silent"
+});
+
+const loadBuilt = (name) =>
+  import(pathToFileURL(path.join(tmpBuildDir, `${name}.mjs`)).href);
+
+const [hubClientMod, agentBridgeMod, servicesMod, nativeMod] = await Promise.all([
+  loadBuilt("hub-daemon-client"),
+  loadBuilt("agent-bridge"),
+  loadBuilt("equaxis-services"),
+  loadBuilt("native-client")
+]);
+
+const {
+  EventCursorRingBuffer,
+  HubDaemonBackend,
+  HubDaemonClient
+} = hubClientMod;
+const { AgentBridge } = agentBridgeMod;
+const { EquaxisServices } = servicesMod;
+const { NativeClient } = nativeMod;
+
+function createTempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(async () => {
+    await removeDirWithRetry(dir);
+  });
+  return dir;
+}
+
+async function waitForCondition(predicate, timeoutMs = 6000, intervalMs = 25) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return null;
+}
+
+function writeMockHubRpcCli(scriptPath) {
+  fs.writeFileSync(
+    scriptPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const outFile = path.join(process.cwd(), "hub-bridge-ui-responses.jsonl");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    process.stdout.write(JSON.stringify({
+      id: cmd.id,
+      type: "response",
+      command: "prompt",
+      success: true,
+      data: { disposition: "started" }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "message_start",
+      message: { role: "assistant", provider: "deepseek", model: "deepseek-chat" }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "Hub stream chunk 1. " }
+    }) + "\\n");
+
+    if (String(cmd.message).includes("[pause-for-approval]")) {
+      process.stdout.write(JSON.stringify({
+        type: "extension_ui_request",
+        id: "ui-req-hub-1",
+        method: "confirm",
+        title: "[approval:appr-hub-1] High-risk bash action",
+        message: "Run background migration script?"
+      }) + "\\n");
+      return;
+    }
+
+    process.stdout.write(JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "Done." }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+    return;
+  }
+
+  if (cmd.type === "extension_ui_response") {
+    fs.appendFileSync(outFile, JSON.stringify(cmd) + "\\n", "utf8");
+    process.stdout.write(JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: cmd.confirmed ? "Approved and resumed." : "Denied." }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+    return;
+  }
+
+  if (cmd.type === "abort") {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "abort", success: true }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+    return;
+  }
+
+  process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+});
+    `.trim(),
+    "utf8"
+  );
+}
+
+test("EventCursorRingBuffer assigns 1-based monotonic cursors, evicts bounded cap, and flags cursor gaps", () => {
+  const smallRing = new EventCursorRingBuffer(4);
+  assert.equal(smallRing.getLatestCursor(), 0);
+  assert.deepEqual(smallRing.getSince(0), {
+    events: [],
+    latestCursor: 0,
+    oldestCursor: 0,
+    gap: false,
+    hasMore: false
+  });
+
+  for (let i = 1; i <= 7; i += 1) {
+    const rec = smallRing.push({
+      sessionId: i % 2 === 0 ? "s-even" : "s-odd",
+      type: "text_delta",
+      messageId: "m1",
+      delta: `chunk-${i}`
+    });
+    assert.equal(rec.cursor, i);
+  }
+
+  assert.equal(smallRing.size, 4);
+  assert.equal(smallRing.getLatestCursor(), 7);
+  assert.equal(smallRing.getOldestCursor(), 4);
+
+  // since === oldestCursor - 1 (3) 时未丢失任何事件
+  const exact = smallRing.getSince(3);
+  assert.equal(exact.gap, false);
+  assert.equal(exact.oldestCursor, 4);
+  assert.equal(exact.latestCursor, 7);
+  assert.deepEqual(
+    exact.events.map((e) => e.cursor),
+    [4, 5, 6, 7]
+  );
+
+  // since < oldestCursor - 1 (2) 时标记 gap=true
+  const gapped = smallRing.getSince(2);
+  assert.equal(gapped.gap, true);
+
+  // sessionId 精确过滤
+  const evenOnly = smallRing.getSince(3, "s-even");
+  assert.deepEqual(
+    evenOnly.events.map((e) => e.cursor),
+    [4, 6]
+  );
+
+  // 默认容量 2000 条
+  const defaultRing = new EventCursorRingBuffer();
+  for (let i = 1; i <= 2050; i += 1) {
+    defaultRing.push({ sessionId: "s-cap", type: "status", isRunning: true });
+  }
+  assert.equal(defaultRing.size, 2000);
+  assert.equal(defaultRing.getOldestCursor(), 51);
+  assert.equal(defaultRing.getLatestCursor(), 2050);
+  assert.equal(defaultRing.getSince(49).gap, true);
+  assert.equal(defaultRing.getSince(50).gap, false);
+});
+
+test("HubDaemonClient enforces zero importRepoModule, loopback host, state.json+token fallback, and autoStart", async (t) => {
+  // 1. 静态检查零 importRepoModule 导入与调用依赖
+  const clientSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "main", "hub-daemon-client.ts"),
+    "utf8"
+  );
+  assert.equal(
+    /\bimportRepoModule\s*[<(]|\bimport\s*\{[^}]*\bimportRepoModule\b/.test(clientSrc),
+    false
+  );
+
+  // 2. 拒绝非回环 Host
+  assert.throws(
+    () => new HubDaemonClient({ host: "192.168.1.99" }),
+    /Refusing non-loopback Hub daemon host/i
+  );
+
+  // 3. 兼容 ~/.equaxis/hub/state.json + token 命名格式与 autoStart spawn 参数
+  const tempDir = createTempDir(t, "equaxis-hub-client-autostart-");
+  const manager = createHubDaemonManager({ stateDir: tempDir, port: 0 });
+  const started = await manager.startDetached({ inProcess: true });
+  t.after(async () => {
+    await manager.stop().catch(() => {});
+  });
+
+  // 在另一状态目录写入 state.json + token 别名文件验证兼容读取
+  const aliasDir = createTempDir(t, "equaxis-hub-alias-state-");
+  fs.writeFileSync(
+    path.join(aliasDir, "state.json"),
+    JSON.stringify({
+      pid: process.pid,
+      host: "127.0.0.1",
+      port: started.port,
+      status: "running"
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(path.join(aliasDir, "token"), manager.readToken(), "utf8");
+
+  const aliasClient = new HubDaemonClient({ stateDir: aliasDir });
+  assert.equal(await aliasClient.isRunning(), true);
+  const aliasStatus = await aliasClient.status();
+  assert.equal(aliasStatus.port, started.port);
+
+  // 4. 验证 autoStart 开启时通过 spawn(process.execPath, [hubCliPath, "start", "--json", ...]) 拉起守护进程
+  const spawnCalls = [];
+  const autoDir = createTempDir(t, "equaxis-hub-spawn-probe-");
+  const mockSpawnClient = new HubDaemonClient({
+    repoRoot,
+    stateDir: autoDir,
+    autoStart: true,
+    spawnImpl(cmd, args) {
+      spawnCalls.push({ cmd, args });
+      const fake = new EventEmitter();
+      fake.stdout = new EventEmitter();
+      fake.stderr = new EventEmitter();
+      queueMicrotask(() => {
+        fs.writeFileSync(
+          path.join(autoDir, "hub.state.json"),
+          JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: started.port, status: "running" }),
+          "utf8"
+        );
+        fs.writeFileSync(path.join(autoDir, "hub.token"), manager.readToken(), "utf8");
+        fake.stdout.emit("data", JSON.stringify({ running: true, port: started.port }));
+        fake.emit("exit", 0);
+      });
+      return fake;
+    }
+  });
+  const mockSt = await mockSpawnClient.status();
+  assert.equal(mockSt.port, started.port);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].cmd, process.execPath);
+  assert.equal(spawnCalls[0].args[0], path.join(repoRoot, "scripts", "hub-daemon.mjs"));
+  assert.equal(spawnCalls[0].args[1], "start");
+  assert.equal(spawnCalls[0].args[2], "--json");
+
+  // 5. 验证真实 detached autoStart 与 HubDaemonBackend.stop() 默认走 detach
+  const realAutoDir = createTempDir(t, "equaxis-hub-real-autostart-");
+  const realAutoClient = new HubDaemonClient({
+    repoRoot,
+    stateDir: realAutoDir,
+    autoStart: true
+  });
+  t.after(async () => {
+    await realAutoClient.stopDaemon().catch(() => {});
+  });
+  const liveStatus = await realAutoClient.status();
+  assert.equal(liveStatus.running, true);
+  assert.ok(liveStatus.port > 0);
+  await realAutoClient.stopDaemon();
+});
+
+test("AgentBridge managed Hub mode: cursor streaming, snapshot, dispose default detach, reopen reattach & approval resolve", async (t) => {
+  const tempDir = createTempDir(t, "equaxis-hub-bridge-e2e-");
+  const stateDir = path.join(tempDir, "hub-state");
+  const workDir = path.join(tempDir, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const mockCliPath = path.join(tempDir, "mock-hub-rpc.mjs");
+  writeMockHubRpcCli(mockCliPath);
+
+  const hubManager = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    cliPath: mockCliPath,
+    maxEventBufferSize: 6
+  });
+  const startedHub = await hubManager.startDetached({ inProcess: true });
+  assert.equal(startedHub.running, true);
+
+  const nativeClient = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
+  });
+  const services = new EquaxisServices({ repoRoot });
+
+  let dynamicHubConfig = { enabled: true, detachOnQuit: true };
+  const clientA = new HubDaemonClient({
+    stateDir,
+    repoRoot,
+    clientId: "desktop-win-a"
+  });
+  const bridgeA = new AgentBridge({
+    repoRoot,
+    nativeClient,
+    services,
+    connectorPoliciesFile: path.join(tempDir, "policies.json"),
+    settingsFile: path.join(tempDir, "settings.json"),
+    managedHubMode: true,
+    hubClient: clientA,
+    resolveManagedHubOptions: () => dynamicHubConfig
+  });
+
+  const eventsA = [];
+  const unsubA = bridgeA.onAgentEvent((ev) => eventsA.push(ev));
+
+  let bridgeB = null;
+  t.after(async () => {
+    unsubA();
+    await bridgeA.dispose({ detachOnly: false }).catch(() => {});
+    await bridgeB?.dispose({ detachOnly: false }).catch(() => {});
+    await hubManager.stop().catch(() => {});
+    await nativeClient.dispose().catch(() => {});
+  });
+
+  // 1. 创建会话并经 Hub 托管后端发送需要审批的提示词
+  const created = await bridgeA.sessionsCreate({
+    cwd: workDir,
+    permissionMode: "default"
+  });
+  assert.equal(bridgeA.getSessionBackendKind(created.session.id), "hub");
+
+  await bridgeA.agentSend({
+    sessionId: created.session.id,
+    cwd: workDir,
+    sessionFile: created.session.path,
+    message: "Deploy release [pause-for-approval]",
+    permissionMode: "default"
+  });
+
+  // 2. 等待 bridgeA 收到审批请求事件并验证统一事件游标缓冲
+  const approvalEventA = await waitForCondition(() =>
+    eventsA.find((ev) => ev.type === "approval_requested" && ev.sessionId === created.session.id)
+  );
+  assert.ok(approvalEventA, "bridgeA should receive approval_requested from Hub cursor poll");
+  assert.equal(approvalEventA.approval.id, "appr-hub-1");
+  assert.ok(bridgeA.getLatestEventCursor() >= 1);
+
+  const cursorPageA = bridgeA.getEventsSince(0, created.session.id);
+  assert.equal(cursorPageA.gap, false);
+  assert.ok(cursorPageA.events.some((e) => e.type === "text_delta"));
+
+  // 3. 验证 getBackgroundTasksSnapshot() 聚合运行中会话与待审批计数
+  const snapA = await bridgeA.getBackgroundTasksSnapshot();
+  assert.equal(snapA.managedByHub, true);
+  assert.equal(snapA.totalRunning, 1);
+  assert.equal(snapA.totalPendingApprovals, 1);
+  assert.equal(snapA.pendingApprovalCount, 1);
+  assert.equal(snapA.sessions.length, 1);
+  assert.equal(snapA.sessions[0].sessionId, created.session.id);
+  assert.equal(snapA.sessions[0].managedByHub, true);
+  assert.ok(snapA.sessions[0].elapsedMs >= 0);
+
+  const hubSessBeforeDispose = (await hubManager.listSessions()).sessions[0];
+  const childRpcPid = hubSessBeforeDispose.pid;
+  assert.ok(Number.isInteger(childRpcPid) && isPidAlive(childRpcPid));
+
+  // 4. 桌面窗口关闭/退出：bridgeA.dispose() 默认仅 detach，绝不杀远端托管会话进程
+  await bridgeA.dispose();
+  assert.equal(isPidAlive(childRpcPid), true, "dispose 默认 detach 绝不可杀死 Hub 托管子进程");
+
+  const hubAfterDetach = await hubManager.listSessions({ sessionId: created.session.id });
+  assert.equal(hubAfterDetach.sessions.length, 1);
+  assert.equal(hubAfterDetach.sessions[0].detached, true);
+  assert.equal(hubAfterDetach.sessions[0].isRunning, true);
+
+  // 5. 模拟桌面重新打开（新 bridgeB + 新 HubDaemonClient）
+  const clientB = new HubDaemonClient({
+    stateDir,
+    repoRoot,
+    clientId: "desktop-win-b"
+  });
+  bridgeB = new AgentBridge({
+    repoRoot,
+    nativeClient,
+    services,
+    connectorPoliciesFile: path.join(tempDir, "policies.json"),
+    settingsFile: path.join(tempDir, "settings.json"),
+    managedHubMode: true,
+    hubClient: clientB,
+    resolveManagedHubOptions: () => dynamicHubConfig
+  });
+
+  const eventsB = [];
+  const unsubB = bridgeB.onAgentEvent((ev) => eventsB.push(ev));
+  t.after(() => unsubB());
+
+  // 甚至在重新附加之前，getBackgroundTasksSnapshot() 就能看到远端托管会话与待审批
+  const snapB = await bridgeB.getBackgroundTasksSnapshot();
+  assert.equal(snapB.managedByHub, true);
+  assert.equal(snapB.totalRunning, 1);
+  assert.equal(snapB.totalPendingApprovals, 1);
+  assert.equal(snapB.sessions[0].detached, true);
+
+  // 先重新挂载会话开始消费增量流，再解决后台审批
+  await bridgeB.reattachManagedSession({
+    sessionId: created.session.id,
+    cwd: workDir,
+    sessionFile: created.session.path,
+    permissionMode: "default"
+  });
+
+  const resolved = await bridgeB.resolveBackgroundApproval(
+    "appr-hub-1",
+    "approve",
+    created.session.id
+  );
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.decision, "approve");
+
+  const resumedDone = await waitForCondition(() =>
+    eventsB.find((ev) => ev.type === "status" && ev.isRunning === false)
+  );
+  assert.ok(resumedDone, "bridgeB should observe resumed turn completion after approval");
+  assert.equal(
+    eventsB.some((ev) => ev.type === "text_delta" && ev.delta.includes("Approved and resumed.")),
+    true
+  );
+
+  // 6. 验证 HubDaemonBackend 游标断层检测与快照兜底
+  const gapAlerts = [];
+  const gapBackend = new HubDaemonBackend({
+    client: clientB,
+    initialCursor: 1,
+    pollIntervalMs: 500,
+    onGapDetected: (info) => gapAlerts.push(info)
+  });
+  // 向 Hub 推送多条事件将环形缓冲（上限 6）挤出 cursor 1..2
+  for (let i = 0; i < 4; i += 1) {
+    await hubManager.promptSession({
+      sessionId: created.session.id,
+      message: `overflow-${i}`
+    });
+  }
+  await gapBackend.start({ sessionId: created.session.id, cwd: workDir });
+  assert.equal(gapAlerts.length >= 1, true, "HubDaemonBackend 检测到游标断层应触发快照兜底回调");
+  // 默认 stop() 走 detach，不会杀死远端 Hub 会话
+  await gapBackend.stop();
+  assert.equal((await hubManager.listSessions({ sessionId: created.session.id })).sessions.length, 1);
+  assert.equal(isPidAlive(childRpcPid), true);
+
+  // 7. 显式 detachOnly: false（或配置 detachOnQuit: false）时终止远端托管进程
+  dynamicHubConfig = { enabled: true, detachOnQuit: false };
+  await bridgeB.dispose();
+  const hubAfterTerminate = await hubManager.listSessions({ sessionId: created.session.id });
+  assert.equal(hubAfterTerminate.sessions.length, 0);
+  const childDead = await waitForCondition(() => !isPidAlive(childRpcPid), 3000);
+  assert.equal(childDead, true);
+});
