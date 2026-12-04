@@ -13,7 +13,11 @@ import {
   resolveNativeSource
 } from "../scripts/stage-package.mjs";
 import {
+  evaluateSigningGate,
+  isStableReleaseTag,
+  parseCliArgs as parseSigningCliArgs,
   parseLatestUpdateYaml,
+  parseReleaseTag,
   parseSha256SumsText,
   runReleaseSigningVerification,
   verifyDesktopBuildConfig,
@@ -676,4 +680,379 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   // 篡改任一安装器文件必须被 SHA256SUMS 门禁捕获
   fs.writeFileSync(path.join(releaseDir, `Equaxis-Desktop-${version}-linux-x64.AppImage`), "tampered!");
   assert.throws(() => verifySha256SumsDirectory(releaseDir), /SHA-256 不匹配/);
+});
+
+test("v1.0.0-rc.1 → v1.0.0-rc.2 → v1.0.0（beta / stable 通道）升级与防降级闭环验证", async (t) => {
+  assert.equal(compareSemVer("1.0.0-rc.1", "1.0.0-rc.2"), -1);
+  assert.equal(compareSemVer("1.0.0-rc.2", "1.0.0"), -1);
+  assert.equal(isVersionAllowedForChannel("1.0.0-rc.1", "beta"), true);
+  assert.equal(isVersionAllowedForChannel("1.0.0-rc.2", "beta"), true);
+  assert.equal(isVersionAllowedForChannel("1.0.0", "beta"), true);
+  assert.equal(isVersionAllowedForChannel("1.0.0-rc.1", "stable"), false);
+  assert.equal(isVersionAllowedForChannel("1.0.0-rc.2", "stable"), false);
+  assert.equal(isVersionAllowedForChannel("1.0.0", "stable"), true);
+
+  assert.equal(assertNoDowngrade("1.0.0-rc.1", "1.0.0-rc.2", { channel: "beta" }).isNewer, true);
+  assert.equal(assertNoDowngrade("1.0.0-rc.2", "1.0.0", { channel: "beta" }).isNewer, true);
+  assert.equal(assertNoDowngrade("1.0.0-rc.2", "1.0.0", { channel: "stable" }).isNewer, true);
+  assert.throws(
+    () => assertNoDowngrade("1.0.0-rc.2", "1.0.0-rc.1", { channel: "beta" }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_DOWNGRADE_BLOCKED"
+  );
+  assert.throws(
+    () => assertNoDowngrade("1.0.0", "1.0.0-rc.2", { channel: "beta" }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_DOWNGRADE_BLOCKED"
+  );
+  assert.throws(
+    () => assertNoDowngrade("1.0.0-rc.1", "1.0.0-rc.2", { channel: "stable" }),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_CHANNEL_MISMATCH"
+  );
+
+  // 1) beta 通道：v1.0.0-rc.1 通过 blockmap 增量差分升级到 v1.0.0-rc.2
+  const workDir = makeTempDir(t, "equaxis-rc-upgrade-");
+  const blockSize = 4096;
+  const blk0 = Buffer.alloc(blockSize, 0x31);
+  const blk1Rc1 = Buffer.alloc(blockSize, 0x32);
+  const blk1Rc2 = Buffer.alloc(blockSize, 0x77);
+  const blk1Final = Buffer.alloc(blockSize, 0x88);
+
+  const rc1Bytes = Buffer.concat([blk0, blk1Rc1]);
+  const rc2Bytes = Buffer.concat([blk0, blk1Rc2]);
+  const finalBytes = Buffer.concat([blk0, blk1Final]);
+
+  const rc1Path = path.join(workDir, "Equaxis-Desktop-1.0.0-rc.1-win-x64-setup.exe");
+  fs.writeFileSync(rc1Path, rc1Bytes);
+
+  const makeBlockmap = (name, secondBlock) =>
+    zlib.gzipSync(
+      Buffer.from(
+        JSON.stringify({
+          version: "2",
+          files: [
+            {
+              name,
+              offset: 0,
+              sizes: [blockSize, blockSize],
+              checksums: [computeBlockChecksum(blk0), computeBlockChecksum(secondBlock)]
+            }
+          ]
+        }),
+        "utf8"
+      )
+    );
+
+  const rc2Filename = "Equaxis-Desktop-1.0.0-win-x64-setup.exe";
+  const rc2Blockmap = makeBlockmap(rc2Filename, blk1Rc2);
+  const rc2Sha512 = crypto.createHash("sha512").update(rc2Bytes).digest("base64");
+  const rc2Sha256 = crypto.createHash("sha256").update(rc2Bytes).digest("hex");
+  const rc2Yaml = buildUpdateYaml({
+    version: "1.0.0-rc.2",
+    files: [
+      {
+        url: rc2Filename,
+        sha512: rc2Sha512,
+        size: rc2Bytes.byteLength,
+        blockMapSize: rc2Blockmap.byteLength
+      }
+    ]
+  });
+  const rc2Sums = `${rc2Sha256}  ${rc2Filename}\n`;
+
+  const betaUpdater = new EquaxisAutoUpdater({
+    currentVersion: "1.0.0-rc.1",
+    channel: "beta",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "dl-rc2"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/latest/download/beta.yml")) return createMockResponse({ status: 200, body: rc2Yaml });
+      if (url.endsWith("/v1.0.0-rc.2/SHA256SUMS.txt")) return createMockResponse({ status: 200, body: rc2Sums });
+      if (url.endsWith(`/v1.0.0-rc.2/${rc2Filename}.blockmap`)) {
+        return createMockResponse({ status: 200, body: rc2Blockmap });
+      }
+      if (url.endsWith(`/v1.0.0-rc.2/${rc2Filename}`)) {
+        assert.equal(init?.headers?.Range ?? init?.headers?.range, `bytes=${blockSize}-${blockSize * 2 - 1}`);
+        return createMockResponse({ status: 206, body: blk1Rc2 });
+      }
+      return createMockResponse({ status: 404 });
+    }
+  });
+
+  const rc2Check = await betaUpdater.checkForUpdates();
+  assert.equal(rc2Check.updateAvailable, true);
+  assert.equal(rc2Check.latestVersion, "1.0.0-rc.2");
+  const rc2Downloaded = await betaUpdater.downloadAndVerifyUpdate(rc2Check, {
+    baseFilePath: rc1Path,
+    requireSha256: true
+  });
+  assert.equal(rc2Downloaded.differentialUsed, true);
+  assert.equal(rc2Downloaded.reusedBytes, blockSize);
+  assert.equal(rc2Downloaded.downloadedBytes, blockSize);
+  assert.deepEqual(fs.readFileSync(rc2Downloaded.filePath), rc2Bytes);
+
+  // 2) stable 通道：拒绝 rc.2 元数据，放行正式版 1.0.0 并完成增量升级
+  const finalFilename = "Equaxis-Desktop-1.0.0-win-x64-setup.exe";
+  const finalBlockmap = makeBlockmap(finalFilename, blk1Final);
+  const finalSha512 = crypto.createHash("sha512").update(finalBytes).digest("base64");
+  const finalSha256 = crypto.createHash("sha256").update(finalBytes).digest("hex");
+  const finalYaml = buildUpdateYaml({
+    version: "1.0.0",
+    files: [
+      {
+        url: finalFilename,
+        sha512: finalSha512,
+        size: finalBytes.byteLength,
+        blockMapSize: finalBlockmap.byteLength
+      }
+    ]
+  });
+  const finalSums = `${finalSha256}  ${finalFilename}\n`;
+
+  const stableRejectsRcUpdater = new EquaxisAutoUpdater({
+    currentVersion: "1.0.0-rc.2",
+    channel: "stable",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "dl-reject"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/latest/download/latest.yml")) return createMockResponse({ status: 200, body: rc2Yaml });
+      return createMockResponse({ status: 404 });
+    }
+  });
+  await assert.rejects(
+    () => stableRejectsRcUpdater.checkForUpdates(),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_CHANNEL_MISMATCH"
+  );
+
+  const stableUpdater = new EquaxisAutoUpdater({
+    currentVersion: "1.0.0-rc.2",
+    channel: "stable",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "dl-final"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/latest/download/latest.yml")) return createMockResponse({ status: 200, body: finalYaml });
+      if (url.endsWith("/v1.0.0/SHA256SUMS.txt")) return createMockResponse({ status: 200, body: finalSums });
+      if (url.endsWith(`/v1.0.0/${finalFilename}.blockmap`)) {
+        return createMockResponse({ status: 200, body: finalBlockmap });
+      }
+      if (url.endsWith(`/v1.0.0/${finalFilename}`)) {
+        assert.equal(init?.headers?.Range ?? init?.headers?.range, `bytes=${blockSize}-${blockSize * 2 - 1}`);
+        return createMockResponse({ status: 206, body: blk1Final });
+      }
+      return createMockResponse({ status: 404 });
+    }
+  });
+  const finalCheck = await stableUpdater.checkForUpdates();
+  assert.equal(finalCheck.updateAvailable, true);
+  assert.equal(finalCheck.latestVersion, "1.0.0");
+  const finalDownloaded = await stableUpdater.downloadAndVerifyUpdate(finalCheck, {
+    baseFilePath: rc2Downloaded.filePath,
+    requireSha256: true
+  });
+  assert.equal(finalDownloaded.differentialUsed, true);
+  assert.deepEqual(fs.readFileSync(finalDownloaded.filePath), finalBytes);
+
+  // 3) 已升级到 1.0.0 后，即便切换回 beta 通道遇到旧 rc.2 也必须被防降级拦截
+  const antiRollbackUpdater = new EquaxisAutoUpdater({
+    currentVersion: "1.0.0",
+    channel: "beta",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "dl-rollback"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/latest/download/beta.yml")) return createMockResponse({ status: 200, body: rc2Yaml });
+      return createMockResponse({ status: 404 });
+    }
+  });
+  await assert.rejects(
+    () => antiRollbackUpdater.checkForUpdates(),
+    (err) => err instanceof AutoUpdaterError && err.code === "ERR_DOWNGRADE_BLOCKED"
+  );
+});
+
+test("isStableReleaseTag 与 evaluateSigningGate 边界条件、--tag 动态解析及 fail-closed 验证", () => {
+  // 1. isStableReleaseTag 边界
+  for (const stableTag of ["v0.6.0", "v1.0.0", "v2.10.3", " v1.0.0 "]) {
+    assert.equal(isStableReleaseTag(stableTag), true, `Expected stable tag: ${String(stableTag)}`);
+  }
+  for (const nonStableTag of [
+    "v1.0.0-rc.1",
+    "v1.0.0-rc.2",
+    "v1.0.0-beta.1",
+    "v1.0.0-alpha.1",
+    "v1.0.0-0",
+    "v1.0.0+build.1",
+    "1.0.0",
+    "v01.0.0",
+    "v1.0",
+    "main",
+    "",
+    "   ",
+    null,
+    undefined
+  ]) {
+    assert.equal(isStableReleaseTag(nonStableTag), false, `Expected non-stable tag: ${String(nonStableTag)}`);
+  }
+
+  assert.equal(parseReleaseTag("v1.0.0-rc.1").coreVersion, "1.0.0");
+  assert.equal(parseReleaseTag("v1.0.0-01").valid, false);
+
+  // 2. Windows 正式稳定 tag：必须 WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD 或完整企业凭据
+  assert.equal(evaluateSigningGate({ tag: "v1.0.0", platform: "win32", env: {} }).ok, false);
+  assert.equal(
+    evaluateSigningGate({ tag: "v1.0.0", platform: "win32", env: { WIN_CSC_LINK: "pfx-b64" } }).ok,
+    false
+  );
+  assert.equal(
+    evaluateSigningGate({ tag: "v1.0.0", platform: "win32", env: { WIN_CSC_KEY_PASSWORD: "secret" } }).ok,
+    false
+  );
+  // 防止 macOS CSC_LINK 凭据误绕过 Windows 门禁
+  assert.equal(
+    evaluateSigningGate({
+      tag: "v1.0.0",
+      platform: "win32",
+      env: { CSC_LINK: "mac-p12", CSC_KEY_PASSWORD: "pass" }
+    }).ok,
+    false
+  );
+  const winValid = evaluateSigningGate({
+    tag: "v1.0.0",
+    platform: "win32",
+    env: { WIN_CSC_LINK: "win-pfx", WIN_CSC_KEY_PASSWORD: "secret" }
+  });
+  assert.equal(winValid.ok, true);
+  assert.equal(winValid.requireSigning, true);
+  assert.equal(winValid.signingEnabled, true);
+  assert.equal(winValid.errors.length, 0);
+
+  const winAzureValid = evaluateSigningGate({
+    tag: "v1.0.0",
+    platform: "Windows",
+    env: {
+      AZURE_TENANT_ID: "t",
+      AZURE_CLIENT_ID: "c",
+      AZURE_CLIENT_SECRET: "s",
+      AZURE_KEY_VAULT_URI: "https://vault.example.com"
+    }
+  });
+  assert.equal(winAzureValid.ok, true);
+  assert.equal(winAzureValid.requireSigning, true);
+  assert.equal(winAzureValid.signingEnabled, true);
+
+  // 3. macOS 正式稳定 tag：必须 CSC_LINK + CSC_KEY_PASSWORD 且具备 Apple 公证凭据
+  assert.equal(
+    evaluateSigningGate({
+      tag: "v1.0.0",
+      platform: "darwin",
+      env: { CSC_LINK: "mac-p12", APPLE_API_KEY: "api-key" }
+    }).ok,
+    false
+  );
+  assert.equal(
+    evaluateSigningGate({
+      tag: "v1.0.0",
+      platform: "darwin",
+      env: { CSC_LINK: "mac-p12", CSC_KEY_PASSWORD: "pass" }
+    }).ok,
+    false
+  );
+  assert.equal(
+    evaluateSigningGate({
+      tag: "v1.0.0",
+      platform: "darwin",
+      env: { CSC_LINK: "mac-p12", CSC_KEY_PASSWORD: "pass", APPLE_ID: "dev@example.com" }
+    }).ok,
+    false
+  );
+  const macApiKeyOk = evaluateSigningGate({
+    tag: "v1.0.0",
+    platform: "macOS",
+    env: { CSC_LINK: "mac-p12", CSC_KEY_PASSWORD: "pass", APPLE_API_KEY: "key" }
+  });
+  assert.equal(macApiKeyOk.ok, true);
+  assert.equal(macApiKeyOk.requireSigning, true);
+  assert.equal(macApiKeyOk.signingEnabled, true);
+  assert.equal(macApiKeyOk.notarizationEnabled, true);
+
+  const macAppleIdOk = evaluateSigningGate({
+    tag: "v1.0.0",
+    platform: "darwin",
+    env: {
+      CSC_LINK: "mac-p12",
+      CSC_KEY_PASSWORD: "pass",
+      APPLE_ID: "dev@example.com",
+      APPLE_APP_SPECIFIC_PASSWORD: "app-pw",
+      APPLE_TEAM_ID: "TEAM123"
+    }
+  });
+  assert.equal(macAppleIdOk.ok, true);
+  assert.equal(macAppleIdOk.notarizationEnabled, true);
+
+  // 4. Linux 稳定 tag 依赖 SHA-256 / SHA-512 清单校验
+  const linuxStable = evaluateSigningGate({ tag: "v1.0.0", platform: "linux", env: {} });
+  assert.equal(linuxStable.ok, true);
+  assert.equal(linuxStable.requireSigning, true);
+
+  // 5. 预发布 tag 与无 tag 演练允许 unsigned 并输出 [signing-audit] 告警
+  for (const drillTag of ["v1.0.0-rc.1", "v1.0.0-beta.1", "", undefined]) {
+    const winDrill = evaluateSigningGate({ tag: drillTag, platform: "win32", env: {} });
+    assert.equal(winDrill.ok, true);
+    assert.equal(winDrill.requireSigning, false);
+    assert.equal(winDrill.signingEnabled, false);
+    assert.ok(winDrill.warnings.some((w) => w.includes("[signing-audit]")));
+
+    const macDrill = evaluateSigningGate({ tag: drillTag, platform: "darwin", env: {} });
+    assert.equal(macDrill.ok, true);
+    assert.equal(macDrill.requireSigning, false);
+    assert.equal(macDrill.signingEnabled, false);
+    assert.ok(macDrill.warnings.some((w) => w.includes("[signing-audit]")));
+  }
+
+  const macSignedNoNotarizeDrill = evaluateSigningGate({
+    tag: "v1.0.0-rc.1",
+    platform: "darwin",
+    env: { CSC_LINK: "mac-p12", CSC_KEY_PASSWORD: "pass" }
+  });
+  assert.equal(macSignedNoNotarizeDrill.ok, true);
+  assert.equal(macSignedNoNotarizeDrill.requireSigning, false);
+  assert.equal(macSignedNoNotarizeDrill.signingEnabled, true);
+  assert.equal(macSignedNoNotarizeDrill.notarizationEnabled, false);
+  assert.ok(macSignedNoNotarizeDrill.warnings.some((w) => w.includes("[signing-audit]")));
+
+  // 6. --tag 参数解析与动态读取 desktop/package.json 版本号
+  const parsedArgs = parseSigningCliArgs(["--mode", "signing-gate", "--tag", "v1.0.0-rc.1", "--platform", "Windows"]);
+  assert.equal(parsedArgs.mode, "signing-gate");
+  assert.equal(parsedArgs.tag, "v1.0.0-rc.1");
+  assert.equal(parsedArgs.platform, "Windows");
+
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(desktopRoot, "package.json"), "utf8"));
+  const rcStatic = runReleaseSigningVerification({
+    repoRoot,
+    mode: "static",
+    tag: `v${desktopPkg.version}-rc.1`
+  });
+  assert.equal(rcStatic.ok, true);
+  assert.equal(rcStatic.version, desktopPkg.version);
+
+  assert.throws(
+    () => runReleaseSigningVerification({ repoRoot, mode: "static", tag: "v99.99.99-rc.1" }),
+    /不匹配/
+  );
+  assert.throws(
+    () =>
+      runReleaseSigningVerification({
+        repoRoot,
+        mode: "signing-gate",
+        tag: "v1.0.0",
+        platform: "win32",
+        env: {}
+      }),
+    /WIN_CSC_LINK/
+  );
 });
