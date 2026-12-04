@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
+  ChevronDown,
+  ChevronRight,
   Globe,
   Link2,
   Lock,
   Pencil,
   Plug,
+  Plus,
   Puzzle,
   Search,
   Shield,
@@ -18,6 +21,7 @@ import type {
   ConnectorPolicyMap,
   ExtensionPluginItem,
   ExtensionsListData,
+  McpServerEntry,
   PermissionMode,
   SkillItem,
   ToolPolicyDecision
@@ -427,8 +431,103 @@ export const SkillsTab: React.FC = () => {
 };
 
 /* -------------------------------------------------------------------------- */
-/* 11. Connectors Tab (Built-in Tools + 7 Persistent Equaxis Connectors)      */
+/* 11. Connectors Tab (Built-in Tools, MCP Servers & Per-Tool Overrides)      */
 /* -------------------------------------------------------------------------- */
+
+const POLICY_KEY_RE =
+  /^[A-Za-z0-9_][A-Za-z0-9._-]*(?:[:/](?:\*|[A-Za-z0-9_][A-Za-z0-9._-]*))?$/;
+const SERVER_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+
+function isSafePolicyKey(key: string): boolean {
+  if (!key || key.length > 140) return false;
+  if (key.includes("..") || /[\s\u0000-\u001f\u007f]/.test(key)) return false;
+  return POLICY_KEY_RE.test(key);
+}
+
+interface ParsedToolOverride {
+  key: string;
+  tool: string;
+  separator: ":" | "/";
+  decision: ToolPolicyDecision;
+  isWildcard: boolean;
+}
+
+interface ConnectorCardDescriptor {
+  id: string;
+  name: string;
+  status: string;
+  subtitle?: string;
+  tools: string[];
+  isMcp?: boolean;
+  isCustomPolicyOnly?: boolean;
+}
+
+function extractToolOverridesForServer(
+  policies: ConnectorPolicyMap,
+  serverId: string
+): ParsedToolOverride[] {
+  const out: ParsedToolOverride[] = [];
+  for (const [key, decision] of Object.entries(policies)) {
+    let sep: ":" | "/" | null = null;
+    if (key.startsWith(`${serverId}:`)) sep = ":";
+    else if (key.startsWith(`${serverId}/`)) sep = "/";
+    if (!sep) continue;
+    const tool = key.slice(serverId.length + 1);
+    if (!tool) continue;
+    out.push({
+      key,
+      tool,
+      separator: sep,
+      decision,
+      isWildcard: tool === "*"
+    });
+  }
+  return out.sort((a, b) => {
+    if (a.isWildcard !== b.isWildcard) return a.isWildcard ? 1 : -1;
+    return a.key.localeCompare(b.key);
+  });
+}
+
+function normalizeServerToolRuleInput(
+  serverId: string,
+  rawInput: string,
+  isZh: boolean
+): { ok: true; key: string } | { ok: false; error: string } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: isZh ? "请输入工具名或通配符 *" : "Please enter a tool name or *"
+    };
+  }
+  let candidate = trimmed;
+  if (trimmed === "*") {
+    candidate = `${serverId}:*`;
+  } else if (trimmed.includes(":") || trimmed.includes("/")) {
+    const ownsRule =
+      trimmed.startsWith(`${serverId}:`) || trimmed.startsWith(`${serverId}/`);
+    if (!ownsRule) {
+      return {
+        ok: false,
+        error: isZh
+          ? `规则前缀必须归属当前 Server（${serverId}:tool 或 ${serverId}:*）`
+          : `Rule must start with "${serverId}:" or "${serverId}/"`
+      };
+    }
+  } else {
+    candidate = `${serverId}:${trimmed}`;
+  }
+
+  if (!isSafePolicyKey(candidate)) {
+    return {
+      ok: false,
+      error: isZh
+        ? `规则键名非法（禁止 ..、空白与控制字符，且长度 <= 140）：${candidate}`
+        : `Invalid policy key (no "..", whitespace or control chars, <= 140 chars): ${candidate}`
+    };
+  }
+  return { ok: true, key: candidate };
+}
 
 function defaultDecisionForConnector(
   id: string,
@@ -445,7 +544,283 @@ function defaultDecisionForConnector(
   return "allow";
 }
 
+const ConnectorServerPolicyCard: React.FC<{
+  item: ConnectorCardDescriptor;
+  serverDecision: ToolPolicyDecision;
+  hasExplicitServerRule: boolean;
+  toolOverrides: ParsedToolOverride[];
+  expanded: boolean;
+  saving: boolean;
+  isZh: boolean;
+  onToggleExpand: () => void;
+  onChangeServerDecision: (decision: ToolPolicyDecision) => void;
+  onUpsertToolRule: (ruleKey: string, decision: ToolPolicyDecision) => Promise<boolean>;
+  onDeleteToolRule: (ruleKey: string) => void;
+  onRemoveCustomServer?: (serverId: string) => void;
+  onValidationError: (msg: string) => void;
+}> = ({
+  item,
+  serverDecision,
+  hasExplicitServerRule,
+  toolOverrides,
+  expanded,
+  saving,
+  isZh,
+  onToggleExpand,
+  onChangeServerDecision,
+  onUpsertToolRule,
+  onDeleteToolRule,
+  onRemoveCustomServer,
+  onValidationError
+}) => {
+  const [newToolInput, setNewToolInput] = useState("");
+  const [newToolDecision, setNewToolDecision] = useState<ToolPolicyDecision>("ask");
+
+  const overrideByTool = useMemo(() => {
+    const map = new Map<string, ParsedToolOverride>();
+    for (const rule of toolOverrides) {
+      map.set(rule.tool, rule);
+    }
+    return map;
+  }, [toolOverrides]);
+
+  const quickTools = useMemo(() => {
+    const candidates = item.tools.filter((t) => !overrideByTool.has(t));
+    if (!overrideByTool.has("*")) {
+      candidates.push("*");
+    }
+    return candidates;
+  }, [item.tools, overrideByTool]);
+
+  const handleAddRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeServerToolRuleInput(item.id, newToolInput, isZh);
+    if (!normalized.ok) {
+      onValidationError(normalized.error);
+      return;
+    }
+    const ok = await onUpsertToolRule(normalized.key, newToolDecision);
+    if (ok) {
+      setNewToolInput("");
+    }
+  };
+
+  return (
+    <div className="px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleExpand}
+              aria-expanded={expanded}
+              className="inline-flex items-center gap-1.5 rounded-md py-0.5 pr-1 text-left transition-colors hover:text-[var(--accent-primary)]"
+            >
+              {expanded ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              )}
+              <Plug className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                {item.name}
+              </span>
+            </button>
+            {item.id !== item.name && (
+              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                {item.id}
+              </span>
+            )}
+            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+              {item.status}
+            </span>
+            {toolOverrides.length > 0 && (
+              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
+                {toolOverrides.length} {isZh ? "条工具规则" : "overrides"}
+              </span>
+            )}
+          </div>
+
+          {item.subtitle && (
+            <p className="mt-0.5 truncate pl-5 font-mono text-[11px] text-[var(--text-muted)]">
+              {item.subtitle}
+            </p>
+          )}
+
+          {item.tools.length > 0 && (
+            <div className="mt-1 flex flex-wrap gap-1.5 pl-5">
+              {item.tools.map((t) => {
+                const rule = overrideByTool.get(t);
+                return (
+                  <span
+                    key={t}
+                    className={`rounded border px-1.5 py-0.2 font-mono text-[10px] ${
+                      rule
+                        ? rule.decision === "block"
+                          ? "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                          : rule.decision === "ask"
+                            ? "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
+                            : "border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {t}
+                    {rule ? ` (${rule.decision})` : ""}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <SegmentedControl<ToolPolicyDecision>
+            disabled={saving}
+            value={serverDecision}
+            onChange={onChangeServerDecision}
+            options={[
+              { value: "allow", label: "Allow" },
+              { value: "ask", label: "Ask" },
+              { value: "block", label: "Block" }
+            ]}
+          />
+          {item.isCustomPolicyOnly && onRemoveCustomServer && (hasExplicitServerRule || toolOverrides.length > 0) && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => onRemoveCustomServer(item.id)}
+              title={isZh ? "移除该 Server 的所有策略" : "Remove all policies for server"}
+              className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {expanded && (
+        <div className="mt-3 ml-5 space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+            <span>
+              {isZh
+                ? `工具级覆写（优先级：${item.id}:tool > ${item.id} > ${item.id}:*）`
+                : `Tool-level overrides (priority: ${item.id}:tool > ${item.id} > ${item.id}:*)`}
+            </span>
+          </div>
+
+          {toolOverrides.length === 0 ? (
+            <div className="rounded-md border border-dashed border-[var(--border-subtle)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
+              {isZh
+                ? "暂未配置具体工具级覆写，所有工具将继承当前 Server 策略。"
+                : "No per-tool overrides configured; tools inherit the server-level decision."}
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+              {toolOverrides.map((rule) => (
+                <div
+                  key={rule.key}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
+                      {rule.key}
+                    </span>
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                      {rule.isWildcard
+                        ? isZh
+                          ? "通配"
+                          : "wildcard"
+                        : isZh
+                          ? "精确工具"
+                          : "tool"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <SegmentedControl<ToolPolicyDecision>
+                      disabled={saving}
+                      value={rule.decision}
+                      onChange={(val) => void onUpsertToolRule(rule.key, val)}
+                      options={[
+                        { value: "allow", label: "Allow" },
+                        { value: "ask", label: "Ask" },
+                        { value: "block", label: "Block" }
+                      ]}
+                    />
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => onDeleteToolRule(rule.key)}
+                      title={isZh ? "删除该工具规则" : "Delete rule"}
+                      className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {quickTools.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {isZh ? "快速填入：" : "Quick fill:"}
+              </span>
+              {quickTools.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setNewToolInput(t === "*" ? `${item.id}:*` : `${item.id}:${t}`)}
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--accent-primary)]/55 hover:text-[var(--accent-primary)]"
+                >
+                  + {t}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => void handleAddRule(e)}
+            className="flex flex-wrap items-center gap-2 pt-0.5"
+          >
+            <input
+              value={newToolInput}
+              onChange={(e) => setNewToolInput(e.target.value)}
+              disabled={saving}
+              placeholder={
+                isZh
+                  ? `输入工具名或 *（如 ${item.id}:tool 或 *）`
+                  : `Tool name or * (e.g. ${item.id}:tool or *)`
+              }
+              className="h-8 min-w-[180px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-50"
+            />
+            <SegmentedControl<ToolPolicyDecision>
+              disabled={saving}
+              value={newToolDecision}
+              onChange={setNewToolDecision}
+              options={[
+                { value: "allow", label: "Allow" },
+                { value: "ask", label: "Ask" },
+                { value: "block", label: "Block" }
+              ]}
+            />
+            <button
+              type="submit"
+              disabled={saving || !newToolInput.trim()}
+              className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{isZh ? "添加规则" : "Add"}</span>
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const ConnectorsTab: React.FC = () => {
+  const cwd = useDesktopStore((s) => s.cwd);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const harnessSnapshot = useDesktopStore((s) => s.harnessSnapshot);
   const memoryStats = useDesktopStore((s) => s.memoryStats);
@@ -457,6 +832,10 @@ export const ConnectorsTab: React.FC = () => {
 
   const [query, setQuery] = useState("");
   const [policies, setPolicies] = useState<ConnectorPolicyMap>({});
+  const [mcpServers, setMcpServers] = useState<McpServerEntry[]>([]);
+  const [expandedServers, setExpandedServers] = useState<Record<string, boolean>>({});
+  const [newServerName, setNewServerName] = useState("");
+  const [newServerDecision, setNewServerDecision] = useState<ToolPolicyDecision>("ask");
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -467,42 +846,90 @@ export const ConnectorsTab: React.FC = () => {
       .catch(() => undefined);
   }, [api]);
 
-  const setBuiltinPolicy = async (key: string, decision: "default" | "ask" | "block") => {
+  useEffect(() => {
+    if (!cwd) return;
+    void api
+      .mcpServersGet({ cwd })
+      .then((res) => setMcpServers(res?.servers ?? []))
+      .catch(() => undefined);
+  }, [api, cwd]);
+
+  const persistPolicies = async (next: ConnectorPolicyMap): Promise<boolean> => {
     const prev = policies;
+    setPolicies(next);
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const saved = await api.connectorPoliciesSet({ policies: next });
+      setPolicies(saved ?? next);
+      return true;
+    } catch (err) {
+      setPolicies(prev);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setBuiltinPolicy = async (key: string, decision: "default" | "ask" | "block") => {
     const next: ConnectorPolicyMap = { ...policies };
     if (decision === "default") {
       delete next[key];
     } else {
       next[key] = decision;
     }
-    setPolicies(next);
-    setSaving(true);
-    setErrorMsg(null);
-    try {
-      const saved = await api.connectorPoliciesSet({ policies: next });
-      setPolicies(saved ?? next);
-    } catch (err) {
-      setPolicies(prev);
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
+    await persistPolicies(next);
   };
 
   const setConnectorDecision = async (id: string, decision: ToolPolicyDecision) => {
-    const prev = policies;
-    const next: ConnectorPolicyMap = { ...policies, [id]: decision };
-    setPolicies(next);
-    setSaving(true);
-    setErrorMsg(null);
-    try {
-      const saved = await api.connectorPoliciesSet({ policies: next });
-      setPolicies(saved ?? next);
-    } catch (err) {
-      setPolicies(prev);
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
+    await persistPolicies({ ...policies, [id]: decision });
+  };
+
+  const upsertToolRule = async (
+    ruleKey: string,
+    decision: ToolPolicyDecision
+  ): Promise<boolean> => {
+    return await persistPolicies({ ...policies, [ruleKey]: decision });
+  };
+
+  const deleteToolRule = async (ruleKey: string) => {
+    const next: ConnectorPolicyMap = { ...policies };
+    delete next[ruleKey];
+    await persistPolicies(next);
+  };
+
+  const removeCustomServerRules = async (serverId: string) => {
+    const next: ConnectorPolicyMap = {};
+    for (const [k, v] of Object.entries(policies)) {
+      if (k === serverId || k.startsWith(`${serverId}:`) || k.startsWith(`${serverId}/`)) {
+        continue;
+      }
+      next[k] = v;
+    }
+    await persistPolicies(next);
+  };
+
+  const toggleExpand = (serverId: string) => {
+    setExpandedServers((prev) => ({ ...prev, [serverId]: !prev[serverId] }));
+  };
+
+  const handleAddMcpServerPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const serverId = newServerName.trim();
+    if (!serverId) return;
+    if (!SERVER_ID_RE.test(serverId) || serverId.includes("..") || serverId.length > 140) {
+      setErrorMsg(
+        isZh
+          ? `Server 名称非法：仅允许字母、数字、._-（禁止 .. 与空白）：${serverId}`
+          : `Invalid server name (letters, digits, ._- only; no ".." or whitespace): ${serverId}`
+      );
+      return;
+    }
+    const ok = await persistPolicies({ ...policies, [serverId]: newServerDecision });
+    if (ok) {
+      setNewServerName("");
+      setExpandedServers((prev) => ({ ...prev, [serverId]: true }));
     }
   };
 
@@ -533,7 +960,7 @@ export const ConnectorsTab: React.FC = () => {
     const checks = harnessSnapshot?.doctor?.checks ?? [];
     const byId = new Map(checks.map((c) => [c.id, c]));
     const engineOk = Boolean(bootstrap?.engineHealth?.ok);
-    const list = [
+    const list: ConnectorCardDescriptor[] = [
       {
         id: "mcp-bridge",
         name: "MCP & Protocol Tools Bridge",
@@ -556,7 +983,8 @@ export const ConnectorsTab: React.FC = () => {
         id: "memory-mcp",
         name: "File Memory & Wiki Store",
         status: byId.get("memory-port")?.ok === false ? "degraded" : "connected",
-        tools: [`${memoryStats?.totalMemories ?? 0} memories`]
+        subtitle: `${memoryStats?.totalMemories ?? 0} memories`,
+        tools: ["memory"]
       },
       {
         id: "rust-native",
@@ -583,15 +1011,70 @@ export const ConnectorsTab: React.FC = () => {
         tools: ["companion_submit_task", "tool_search"]
       }
     ];
+    return list;
+  }, [harnessSnapshot, bootstrap, memoryStats]);
+
+  const builtinConnectorIds = useMemo(
+    () => new Set(connectorItems.map((c) => c.id)),
+    [connectorItems]
+  );
+
+  const mcpServerItems = useMemo(() => {
+    const byId = new Map<string, ConnectorCardDescriptor>();
+    for (const srv of mcpServers) {
+      if (!srv?.name || builtinConnectorIds.has(srv.name) || byId.has(srv.name)) continue;
+      const cmdLine =
+        srv.transport === "http"
+          ? srv.url ?? ""
+          : [srv.command, ...(srv.args ?? [])].filter(Boolean).join(" ");
+      byId.set(srv.name, {
+        id: srv.name,
+        name: srv.name,
+        status: srv.enabled ? `${srv.scope} · ${srv.transport}` : "disabled",
+        subtitle: cmdLine || undefined,
+        tools: [],
+        isMcp: true,
+        isCustomPolicyOnly: false
+      });
+    }
+
+    for (const key of Object.keys(policies)) {
+      if (key.startsWith("builtin:")) continue;
+      const colonIdx = key.indexOf(":");
+      const slashIdx = key.indexOf("/");
+      const sepIdx =
+        colonIdx > 0 && slashIdx > 0
+          ? Math.min(colonIdx, slashIdx)
+          : Math.max(colonIdx, slashIdx);
+      const serverId = sepIdx > 0 ? key.slice(0, sepIdx) : key;
+      if (!serverId || serverId === "builtin" || builtinConnectorIds.has(serverId)) continue;
+      if (!byId.has(serverId)) {
+        byId.set(serverId, {
+          id: serverId,
+          name: serverId,
+          status: "policy",
+          tools: [],
+          isMcp: true,
+          isCustomPolicyOnly: true
+        });
+      }
+    }
+
+    return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }, [mcpServers, policies, builtinConnectorIds]);
+
+  const matchesSearch = (item: ConnectorCardDescriptor): boolean => {
     const q = query.trim().toLowerCase();
-    return q
-      ? list.filter(
-          (item) =>
-            item.name.toLowerCase().includes(q) ||
-            item.tools.some((t) => t.toLowerCase().includes(q))
-        )
-      : list;
-  }, [harnessSnapshot, bootstrap, memoryStats, query]);
+    if (!q) return true;
+    if (item.id.toLowerCase().includes(q) || item.name.toLowerCase().includes(q)) return true;
+    if (item.tools.some((t) => t.toLowerCase().includes(q))) return true;
+    return extractToolOverridesForServer(policies, item.id).some((r) =>
+      r.key.toLowerCase().includes(q)
+    );
+  };
+
+  const filteredConnectors = connectorItems.filter(matchesSearch);
+  const filteredMcpServers = mcpServerItems.filter(matchesSearch);
 
   return (
     <div className="space-y-5">
@@ -601,7 +1084,11 @@ export const ConnectorsTab: React.FC = () => {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={isZh ? "搜索内建工具与连接器..." : "Search built-in tools & connectors..."}
+            placeholder={
+              isZh
+                ? "搜索内建工具、MCP Server 或工具规则..."
+                : "Search built-in tools, MCP servers, or tool rules..."
+            }
             className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -651,53 +1138,106 @@ export const ConnectorsTab: React.FC = () => {
         </div>
       </section>
 
+      {/* MCP Servers (Server + per-tool overrides) */}
+      <section className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
+            {isZh
+              ? "MCP Servers（支持按 Server 与按工具细粒度策略）"
+              : "MCP Servers (Server & per-tool policies)"}
+          </h3>
+        </div>
+
+        <form
+          onSubmit={(e) => void handleAddMcpServerPolicy(e)}
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 px-3.5 py-2.5"
+        >
+          <input
+            value={newServerName}
+            onChange={(e) => setNewServerName(e.target.value)}
+            disabled={saving}
+            placeholder={
+              isZh
+                ? "添加 MCP Server 策略（如 github、postgres）"
+                : "Add MCP server policy (e.g. github, postgres)"
+            }
+            className="h-8 min-w-[200px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-50"
+          />
+          <SegmentedControl<ToolPolicyDecision>
+            disabled={saving}
+            value={newServerDecision}
+            onChange={setNewServerDecision}
+            options={[
+              { value: "allow", label: "Allow" },
+              { value: "ask", label: "Ask" },
+              { value: "block", label: "Block" }
+            ]}
+          />
+          <button
+            type="submit"
+            disabled={saving || !newServerName.trim()}
+            className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>{isZh ? "添加 Server" : "Add Server"}</span>
+          </button>
+        </form>
+
+        {filteredMcpServers.length > 0 && (
+          <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
+            {filteredMcpServers.map((srv) => {
+              const explicit = policies[srv.id];
+              const decision: ToolPolicyDecision = explicit ?? "ask";
+              const toolOverrides = extractToolOverridesForServer(policies, srv.id);
+              return (
+                <ConnectorServerPolicyCard
+                  key={srv.id}
+                  item={srv}
+                  serverDecision={decision}
+                  hasExplicitServerRule={explicit !== undefined}
+                  toolOverrides={toolOverrides}
+                  expanded={Boolean(expandedServers[srv.id])}
+                  saving={saving}
+                  isZh={isZh}
+                  onToggleExpand={() => toggleExpand(srv.id)}
+                  onChangeServerDecision={(val) => void setConnectorDecision(srv.id, val)}
+                  onUpsertToolRule={upsertToolRule}
+                  onDeleteToolRule={(ruleKey) => void deleteToolRule(ruleKey)}
+                  onRemoveCustomServer={(serverId) => void removeCustomServerRules(serverId)}
+                  onValidationError={(msg) => setErrorMsg(msg)}
+                />
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Equaxis Runtime Connectors */}
       <section className="space-y-2.5">
         <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
           {isZh ? "Equaxis 连接器与协议适配器" : "Equaxis Connectors & Protocol Bridges"}
         </h3>
         <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
-          {connectorItems.map((conn) => {
-            const decision =
-              policies[conn.id] ?? defaultDecisionForConnector(conn.id, permissionMode);
+          {filteredConnectors.map((conn) => {
+            const explicit = policies[conn.id];
+            const decision = explicit ?? defaultDecisionForConnector(conn.id, permissionMode);
+            const toolOverrides = extractToolOverridesForServer(policies, conn.id);
             return (
-              <div
+              <ConnectorServerPolicyCard
                 key={conn.id}
-                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Plug className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                      {conn.name}
-                    </span>
-                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
-                      {conn.status}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex flex-wrap gap-1.5 pl-5">
-                    {conn.tools.map((t) => (
-                      <span
-                        key={t}
-                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]"
-                      >
-                        {t}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                <SegmentedControl<ToolPolicyDecision>
-                  disabled={saving}
-                  value={decision}
-                  onChange={(val) => void setConnectorDecision(conn.id, val)}
-                  options={[
-                    { value: "allow", label: "Allow" },
-                    { value: "ask", label: "Ask" },
-                    { value: "block", label: "Block" }
-                  ]}
-                />
-              </div>
+                item={conn}
+                serverDecision={decision}
+                hasExplicitServerRule={explicit !== undefined}
+                toolOverrides={toolOverrides}
+                expanded={Boolean(expandedServers[conn.id])}
+                saving={saving}
+                isZh={isZh}
+                onToggleExpand={() => toggleExpand(conn.id)}
+                onChangeServerDecision={(val) => void setConnectorDecision(conn.id, val)}
+                onUpsertToolRule={upsertToolRule}
+                onDeleteToolRule={(ruleKey) => void deleteToolRule(ruleKey)}
+                onValidationError={(msg) => setErrorMsg(msg)}
+              />
             );
           })}
         </div>
