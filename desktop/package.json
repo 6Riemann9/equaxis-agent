@@ -1,6 +1,6 @@
 {
   "name": "@equaxis/desktop",
-  "version": "0.6.0",
+  "version": "1.0.0",
   "private": true,
   "description": "High-performance Equaxis Desktop workbench powered by Electron, Vite/React 19, Rust native engine, and Equaxis Pi runtime.",
   "author": "Equaxis Contributors",

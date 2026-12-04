@@ -2,6 +2,42 @@
 
 All notable changes to Equaxis are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow [SemVer](https://semver.org/).
 
+## [1.0.0] — 三端版本统一、桌面工作台全栈演进、Windows AppContainer 断网与 1.0 发行工程化
+
+> 覆盖基线：自 `v0.6.0` 至 `main` @ `7f77dfb` 期间合并的 **PR #27–#78** 核心交付与 `v1.0.0` 全端版本号统一（根目录 `package.json`、`desktop/package.json`、`crates/equaxis-native/Cargo.toml`）。
+
+### Equaxis Desktop 工作台与 Rust 原生核心（PR #27, #31, #32, #36, #38, #43–#45, #52, #53, #77）
+- **声明式单源 RPC 与领域 Slice 状态重构（PR #43, #44）**：建立 `desktop/src/shared/rpc/registry.ts` 与 11 个领域模块（`domains/*.ts`），以单一事实源驱动 `main` / `preload` / `client` / `protocol` 及 `isDesktopRpcMethod()` 运行期校验；将 `useDesktopStore` 拆分为 `session` / `workspace` / `layout` / `governance` 领域 Slice，并引入基于 LRU 的 `session-retention.ts` 有界会话内存淘汰（豁免当前活跃与流式会话）。
+- **Shadow Git 原子 Checkpoint 引擎（PR #45）**：新增 `crates/equaxis-native/src/checkpoint_engine.rs` 与 `packages/sandbox/shadow-checkpoint.mjs`，在独立 Shadow Git 仓库中管理整仓原子快照、Diff 与回滚，避免干扰或锁定用户仓库自身的 `.git` 索引与工作区。
+- **Worktree 退出向导与并行稳定修复（PR #27, #38）**：新增会话级 Worktree 退出闭环向导（`WorktreeExitModal.tsx` / `worktree-exit.ts`）并验证 5 并发会话隔离；串行化 Rust 原生 `git worktree` 增删消除并发竞态；引入 `scroll-follow.ts` 修复流式思考折叠（`ThinkingSection` / `ThinkingFold`）与虚拟消息流滚动跟随卡死问题。
+- **预览、语法高亮、SQLite 索引与定时治理（PR #36, #52, #53）**：`preview-manager.ts` 支持本地 HTML 与自由地址预览，对话路径胶囊（`ChatFileLinkPill.tsx`）点击默认联动预览，`FilesEditorPane` 集成 Shiki 语法高亮；`session-index.ts` 基于 `node:sqlite`（支持 JSON 降级）提供只读会话元数据缓存；`schedule-runner.ts` / `schedule-history.ts` 强制 Scheduled Tasks 运行于独立 `git worktree`，支持单次/日 USD 预算上限熔断与历史 Patch/账单持久化追溯。
+- **语音听写 STT、布局预设、快捷键速查与品牌统一（PR #31, #32, #77）**：内置 5 套工作区布局预设及按项目默认绑定（`layout-presets.ts` / `layout-slice.ts`）；新增 `ShortcutCheatsheetModal.tsx`（`Mod+/`）分组检索与一键跳转自定义；接入可配置三模式语音听写（`voice-stt-service.ts`：`browser-speech`、`local-whisper` 参数化进程执行、`openai-compatible` 含 HTTPS/loopback SSRF 校验，`Mod+Shift+M`）；接入 Hooks 设置中心读写闭环 RPC（`hooksGet` / `hooksSave`）与 Equaxis A6 三主题自适应品牌标识/README 头图。
+
+### 协议桥接、生态治理与跨端运行态（PR #28, #30, #54, #59–#62, #67–#70）
+- **双向 ACP 协议与 AgentBackend 抽象（PR #54）**：抽离 `desktop/src/main/agent-backend.ts` 与 `pi-rpc-adapter.ts`，新增双向 ACP 服务端（`src/acp/acp-server.mjs`）与桌面适配器（`acp-adapter.ts`），并将协议调用统一接入 `#protocol/path-safety`、`#protocol/permission` 与 `#sandbox/process-tree`。
+- **CLI/TUI 权限对齐与 App Preview 自修闭环（PR #28, #30, #59）**：同步 CLI/TUI 6 档权限 `/mode` 切换（`default` / `acceptEdits` / `plan` / `bypass` / `dontAsk` / `delegate`）与 Plan Mode 确认交互（`src/harness/permission-cli.mjs`）；打通 App Preview + CDP 前端控制台/页面异常观测自检与端到端自修验收（`src/preview-inspect.mjs`、`tests/preview-self-heal-e2e.test.mjs`）。
+- **Connectors 按工具策略、MCP Apps 沙箱渲染与 Hooks 引擎（PR #62, #68, #69）**：
+  - `src/policy.mjs`、`src/tool-catalog.mjs` 与 `CustomizeTabs.tsx` 支持按精确工具（`server:tool`）> Server 级（`server`）> 通配符（`server:*`）> 类别映射 4 层优先级裁决 `Allow / Ask / Block` 策略；
+  - `McpAppSandboxView.tsx` 与 `desktop/src/renderer/lib/mcp-apps.ts` 为 `ui://` 资源提供最小权限 `sandbox="allow-scripts"` `<iframe>` 渲染、严格 CSP 注入、512 KB 体积上限及随机 `nonce` `postMessage` 通信校验，接入 `AppPreviewPane`；
+  - `src/hooks-engine.mjs` 与 `HooksOrchestratorPanel.tsx` 实现 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `SessionShutdown` 五大生命周期受控执行引擎（`shell: false`、500–60,000ms 超时与进程树强杀、环境变量敏感键值剥离与 Fail-Closed 阻断）。
+- **PR 生命周期自动修复、SSH 远端工作区、自托管 Hub 与跨端 Teleport（PR #60, #61, #67, #70）**：
+  - 新增顶栏 PR 生命周期面板（`TopNavBar.tsx` / `pr-service.ts`）与 `/autofix-pr` 引擎（`src/pr-autofix.mjs`：Worktree 隔离、修复轮次与成本熔断、四重检查门禁受控 Auto-Merge）；
+  - `src/ssh-remote-workspace.mjs` 实现 SSH 远端运行态引导与强制 `127.0.0.1` loopback 隧道映射，拒绝 `-` 选项注入与非 loopback 绑定；
+  - `src/hub-daemon.mjs`、`scripts/hub-daemon.mjs` 与 `deploy/{Dockerfile.hub,docker-compose.yml,equaxis-hub.service}` 提供可选 Detached 本地 Hub Daemon（默认 `127.0.0.1`、SHA-256 `timingSafeEqual` Token 鉴权与非 root 容器/systemd 加固）；
+  - `src/session-teleport.mjs` 与 `desktop/src/main/teleport-service.ts` 实现 `equaxis teleport` 跨端接力，基于独占锁/事务锁、`seq` 乐观并发防双写（`TELEPORT_SEQ_CONFLICT` / `TELEPORT_LOCK_HELD`）与凭据自动清洗。
+
+### 安全纵深防线与 Windows 内核级断网（PR #35, #46, #51, #78）
+- **Windows 原生沙箱性能根治与 AppContainer 零网络内核隔离（PR #35, #78）**：将大仓库 NTFS ACL 设定升级为 `O(1)` 非递归 `SetKernelObjectSecurity` 并自动路由 MSYS2/Git Bash 至 PowerShell；在 `crates/equaxis-native/src/windows_sandbox.rs` 通过纯 Win32 FFI（`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`）构建零网络能力 AppContainer SID，在 `network = "none"` 模式下实现 Windows 内核级出网阻断，并在跨端探针（`packages/sandbox/{probe,os-backends,windows-sandbox}.mjs`、`packages/protocol/sandbox-spec.mjs`）诚实区分 `windows-appcontainer`（`networkEnforcedByKernel: true`）与受限令牌路径。
+- **连接层 DNS Pinning 下沉（PR #46）**：`src/web-crawler.mjs` 通过 `resolveAndPinUrl` + `createPinnedLookup` 将经公网校验的 IP 直接绑定至 `http.request` / `https.request` 建连层，禁用连接池复用并对每跳重定向重新解析校验，关闭此前 `fetch` 层的 DNS Rebinding 微秒级 TOCTOU 窗口。
+- **Indirect Prompt Injection 防线（PR #51）**：新增 `packages/protocol/prompt-injection.mjs` 并接入 `.pi/extensions/reliability-harness.ts` `tool_result` 钩子，对外部网页、浏览器与 MCP 工具输出剥离 Unicode Tag 隐写、BiDi/零宽字符混淆，支持 `warn` / `audit` / `block` / `off` 四档策略并自动脱敏拦截输出。
+
+### 发行工程化、CI 门禁与增量自动更新（PR #29, #34, #75, #76）
+- **CI 流水线并行化、路径分流与验证矩阵强化（PR #29, #34, #76）**：`verify.yml` 拆分为 `changes` / `core` / `native` / `desktop` / `verify-summary` 五阶段流水线，接入 `.github/scripts/classify-changes.mjs` 路径分流、`debugpy-site` 与精确 Rust 原生二进制缓存及 `scripts/equaxis.mjs` `100755` 模式门禁；强化离线基准 `scripts/eval-benchmark.mjs`，新增跨平台审批调度 E2E 矩阵（`tests/e2e-approval-schedule-matrix.test.mjs`、`desktop/tests/approval-schedule-e2e.test.mjs`），并根治 `preview-manager` 测试清理 `EPERM` 竞态。
+- **三端代码签名、增量自动更新与 v1.0 安全复审（PR #75）**：
+  - 完善 `.github/workflows/release.yml`、`desktop/package.json`、`desktop/scripts/stage-package.mjs` 与 `desktop/scripts/verify-release-signing.mjs`，支持 Windows `x64`/`arm64`（NSIS + ZIP + `.blockmap`）、macOS `universal`（`lipo -create` + DMG/ZIP + 条件代码签名/Apple 公证）与 Linux `x64` `AppImage`，内置 PE/Mach-O/ELF 架构校验、双架构 `latest.yml` 合并与全量 `SHA256SUMS.txt` 发布态门禁；
+  - 新增 `desktop/src/main/auto-updater.ts`，实现可信 GitHub HTTPS 源与每跳公网 DNS 校验、严格 SemVer 防降级（`ERR_DOWNGRADE_BLOCKED`）、`stable`/`beta` 通道隔离、`.blockmap` 逐块校验与 `SHA-512` + `SHA-256` 双摘要原子落盘；
+  - 新增 [RELEASE_ENGINEERING.md](docs/RELEASE_ENGINEERING.md) 并更新 [SECURITY_AUDIT_REPORT.md](docs/SECURITY_AUDIT_REPORT.md)（v1.0 复审定稿）；同步完成全仓三端版本号、锁文件与运行时 fallback 至 `1.0.0`。
+
 ## [0.6.0] — 四包微内核重构、Equaxis Desktop 原生工作台与全栈安全收敛
 
 ### 架构与微内核拆分（`packages/*` + `scripts/check-arch-deps.mjs`）
