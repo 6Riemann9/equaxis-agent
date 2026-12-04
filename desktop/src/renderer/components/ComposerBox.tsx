@@ -489,7 +489,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   const ingestFiles = async (fileList: File[]) => {
     if (fileList.length === 0) return;
-    const res = await readBrowserFilesToAttachments(fileList, attachments, locale);
+    const client = getDesktopClient();
+    const res = await readBrowserFilesToAttachments(fileList, attachments, locale, {
+      resolveFilePath: (file) => client.getPathForFile?.(file) ?? null
+    });
     if (res.added.length > 0) {
       setAttachments((prev) => [...prev, ...res.added]);
     }
@@ -818,7 +821,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.mdx,.json,.jsonc,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.rs,.go,.java,.c,.cc,.cpp,.h,.hpp,.css,.scss,.html,.xml,.svg,.yaml,.yml,.toml,.ini,.env,.sh,.ps1,.sql,.csv,.log,.vue,.svelte,.astro"
         className="hidden"
         onChange={(e) => {
           const selected = Array.from(e.target.files ?? []);
@@ -1010,10 +1012,36 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                     <X className="h-3 w-3" />
                   </button>
                 </div>
+              ) : att.kind === "file-ref" ? (
+                <div
+                  key={att.id}
+                  data-testid="composer-attachment-chip"
+                  title={att.path}
+                  className="inline-flex max-w-[280px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+                >
+                  <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                  <span className="truncate font-medium">{att.name}</span>
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                    {formatByteSize(att.size)}
+                  </span>
+                  <span className="shrink-0 rounded bg-[var(--bg-chrome)] px-1 py-0.5 text-[9.5px] text-[var(--text-muted)]">
+                    {isZh ? "本地路径" : "Local path"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                    }
+                    className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
               ) : (
                 <div
                   key={att.id}
                   data-testid="composer-attachment-chip"
+                  title={att.path ?? att.name}
                   className="inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
                 >
                   <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
@@ -1777,6 +1805,20 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                   })
                 )}
               </div>
+              <div className="mt-1 border-t border-[var(--border-subtle)] pt-1">
+                <button
+                  type="button"
+                  data-testid="composer-manage-models-btn"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    openSettingsAt("models");
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span>{isZh ? "管理模型与服务商…" : "Manage models & providers…"}</span>
+                  <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -2108,6 +2150,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 export const MessageAttachmentsList: React.FC<{
   attachments?: ChatMessageAttachment[];
 }> = ({ attachments }) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const isZh = locale === "zh";
   if (!attachments || attachments.length === 0) return null;
   return (
     <div className="mt-2 flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] pt-2">
@@ -2136,13 +2180,23 @@ export const MessageAttachmentsList: React.FC<{
         ) : (
           <span
             key={`${att.name}-${idx}`}
-            className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+            title={att.path ?? att.name}
+            className="inline-flex max-w-[280px] items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
           >
-            <FileText className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+            {att.referenceOnly ? (
+              <Paperclip className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+            ) : (
+              <FileText className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+            )}
             <span className="truncate font-mono">{att.name}</span>
             {att.size !== undefined && (
               <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                 {formatByteSize(att.size)}
+              </span>
+            )}
+            {att.referenceOnly && (
+              <span className="shrink-0 rounded bg-[var(--bg-chrome)] px-1 py-0.5 text-[9.5px] text-[var(--text-muted)]">
+                {isZh ? "本地路径" : "Local path"}
               </span>
             )}
           </span>
