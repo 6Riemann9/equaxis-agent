@@ -185,6 +185,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const connectorsOpenTimerRef = useRef<number | null>(null);
+  const connectorsCloseTimerRef = useRef<number | null>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const activeMessages = useMemo(
@@ -250,12 +252,44 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     setPathDraft(cwd);
   }, [cwd]);
 
+  const clearConnectorsTimers = () => {
+    if (connectorsOpenTimerRef.current !== null) {
+      window.clearTimeout(connectorsOpenTimerRef.current);
+      connectorsOpenTimerRef.current = null;
+    }
+    if (connectorsCloseTimerRef.current !== null) {
+      window.clearTimeout(connectorsCloseTimerRef.current);
+      connectorsCloseTimerRef.current = null;
+    }
+  };
+
+  const handleConnectorsMouseEnter = () => {
+    clearConnectorsTimers();
+    if (!folderInputOpen && !connectorsSubmenuOpen) {
+      connectorsOpenTimerRef.current = window.setTimeout(() => {
+        connectorsOpenTimerRef.current = null;
+        setConnectorsSubmenuOpen(true);
+      }, 70);
+    }
+  };
+
+  const handleConnectorsMouseLeave = () => {
+    clearConnectorsTimers();
+    connectorsCloseTimerRef.current = window.setTimeout(() => {
+      connectorsCloseTimerRef.current = null;
+      setConnectorsSubmenuOpen(false);
+    }, 120);
+  };
+
   useEffect(() => {
     if (openMenu !== "plus") {
+      clearConnectorsTimers();
       setConnectorsSubmenuOpen(false);
       setFolderInputOpen(false);
     }
   }, [openMenu]);
+
+  useEffect(() => () => clearConnectorsTimers(), []);
 
   // Close menus on outside click
   useEffect(() => {
@@ -501,6 +535,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     } catch {
       // ignore picker errors and fall back to inline path input
     }
+    clearConnectorsTimers();
     setConnectorsSubmenuOpen(false);
     setFolderInputOpen(true);
     setFolderPathDraft((prev) => prev || cwd || "");
@@ -1146,14 +1181,16 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
                 <div
                   className="relative"
-                  onMouseEnter={() => {
-                    if (!folderInputOpen) setConnectorsSubmenuOpen(true);
-                  }}
+                  onMouseEnter={handleConnectorsMouseEnter}
+                  onMouseLeave={handleConnectorsMouseLeave}
                 >
                   <button
                     type="button"
                     data-testid="plus-connectors"
-                    onClick={() => setConnectorsSubmenuOpen((v) => !v)}
+                    onClick={() => {
+                      clearConnectorsTimers();
+                      setConnectorsSubmenuOpen((v) => !v);
+                    }}
                     aria-expanded={connectorsSubmenuOpen}
                     className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors ${
                       connectorsSubmenuOpen
@@ -1169,11 +1206,12 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                   </button>
 
                   {connectorsSubmenuOpen && (
-                    <div
-                      data-testid="composer-connectors-submenu"
-                      className="mt-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] @[540px]:absolute @[540px]:bottom-0 @[540px]:left-full @[540px]:z-50 @[540px]:ml-1.5 @[540px]:mt-0 @[540px]:w-64"
-                      style={{ boxShadow: "var(--shadow-popover)" }}
-                    >
+                    <div className="pt-1 @[540px]:absolute @[540px]:bottom-0 @[540px]:left-full @[540px]:z-50 @[540px]:pl-2 @[540px]:pt-0">
+                      <div
+                        data-testid="composer-connectors-submenu"
+                        className="eq-modal-enter rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] @[540px]:w-64"
+                        style={{ boxShadow: "var(--shadow-popover)" }}
+                      >
                       <div className="max-h-72 space-y-1 overflow-y-auto">
                         <div className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                           MCP Servers
@@ -1260,6 +1298,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                         <span>{isZh ? "管理连接器…" : "Manage connectors…"}</span>
                         <ChevronRight className="h-3.5 w-3.5" />
                       </button>
+                      </div>
                     </div>
                   )}
                 </div>

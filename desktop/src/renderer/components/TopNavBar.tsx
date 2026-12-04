@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
-  PanelLeft,
   Search,
   Settings,
   X
@@ -51,16 +50,55 @@ export const TopNavBar: React.FC = () => {
 
         <button
           type="button"
+          data-testid="sidebar-toggle-btn"
           onClick={() => setSidebarOpen(!sidebarOpen)}
           title={translate(locale, "toggleSidebar")}
           aria-label={translate(locale, "toggleSidebar")}
-          className={`flex h-7 w-7 items-center justify-center rounded-md transition-all active:scale-[0.96] ${
+          aria-pressed={sidebarOpen}
+          className={`flex h-7 w-7 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
             sidebarOpen
               ? "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           }`}
         >
-          <PanelLeft className="h-4 w-4" />
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            className="h-4 w-4"
+          >
+            <rect width="18" height="18" x="3" y="3" rx="2" />
+            <rect
+              x="4"
+              y="4"
+              width="5"
+              height="16"
+              rx="1"
+              fill="currentColor"
+              stroke="none"
+              className="transition-[transform,opacity] duration-[220ms] ease-[var(--ease-out-quint)]"
+              style={{
+                transformOrigin: "4px 12px",
+                transform: sidebarOpen ? "scaleX(1)" : "scaleX(0)",
+                opacity: sidebarOpen ? 0.22 : 0
+              }}
+            />
+            <line
+              x1="9"
+              y1="3"
+              x2="9"
+              y2="21"
+              data-testid="sidebar-icon-divider"
+              className="transition-transform duration-[220ms] ease-[var(--ease-out-quint)]"
+              style={{
+                transform: sidebarOpen ? "translateX(0px)" : "translateX(-2.5px)"
+              }}
+            />
+          </svg>
         </button>
 
         <div className="flex items-center gap-0.5">

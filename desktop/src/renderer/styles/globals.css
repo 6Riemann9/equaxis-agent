@@ -311,6 +311,50 @@ html.light[data-accent="amber"] {
   animation: eqBackdropEnter 160ms ease both;
 }
 
+@keyframes eqPaneEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(12px, 0, 0) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.eq-pane-enter {
+  animation: eqPaneEnter 240ms var(--ease-out-quint) both;
+  will-change: transform, opacity;
+}
+
+.eq-sidebar-transition {
+  transition: width 260ms var(--ease-out-quint);
+  will-change: width;
+}
+
+.eq-sidebar-content-transition {
+  transition: transform 240ms var(--ease-out-quint), opacity 200ms var(--ease-out-quint);
+  will-change: transform, opacity;
+}
+
+.eq-popover-panel {
+  transform-origin: top right;
+  transition: opacity 180ms var(--ease-out-quint), transform 180ms var(--ease-out-quint);
+  will-change: transform, opacity;
+}
+
+.eq-popover-panel[data-state="closed"] {
+  opacity: 0;
+  transform: translate3d(0, -6px, 0) scale(0.95);
+  pointer-events: none;
+}
+
+.eq-popover-panel[data-state="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  pointer-events: auto;
+}
+
 /* 平嵌激活项左侧 2px 垂直强调锚线（贴面零浮空阴影） */
 .eq-active-anchor {
   position: relative;
@@ -360,6 +404,7 @@ html.light[data-accent="amber"] {
   .eq-view-enter,
   .eq-modal-enter,
   .eq-backdrop-enter,
+  .eq-pane-enter,
   .animate-equaxis-pulse {
     animation: none !important;
   }
@@ -375,6 +420,7 @@ html.light[data-accent="amber"] {
 html[data-motion="reduced"] .eq-view-enter,
 html[data-motion="reduced"] .eq-modal-enter,
 html[data-motion="reduced"] .eq-backdrop-enter,
+html[data-motion="reduced"] .eq-pane-enter,
 html[data-motion="reduced"] .animate-equaxis-pulse,
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,
