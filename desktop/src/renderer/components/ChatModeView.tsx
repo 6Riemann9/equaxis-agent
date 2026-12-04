@@ -3,8 +3,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
-  ArrowDown,
-  ChevronDown
+  ArrowDown
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView } from "@shared/protocol";
 import { resolveChatFileTarget } from "../lib/chat-file-links";
@@ -16,6 +15,7 @@ import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
+import { NerdChevronIcon } from "./NerdIcons";
 
 const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => {
   const cwd = useDesktopStore((s) => s.cwd);
@@ -198,7 +198,8 @@ const ThinkingFold: React.FC<{
             <span>
               {thinking.length} {isZh ? "字" : "chars"}
             </span>
-            <ChevronDown
+            <NerdChevronIcon
+              direction="down"
               className={`h-3.5 w-3.5 transition-transform duration-150 ${
                 open ? "rotate-180" : ""
               }`}

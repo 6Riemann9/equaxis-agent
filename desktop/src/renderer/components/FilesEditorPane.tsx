@@ -3,13 +3,7 @@ import {
   AlertTriangle,
   AtSign,
   Check,
-  ChevronDown,
-  ChevronRight,
   ChevronsDownUp,
-  FileCode2,
-  Folder,
-  FolderOpen,
-  Globe,
   ListTree,
   MoreHorizontal,
   RefreshCw,
@@ -21,11 +15,16 @@ import { isHtmlFilePath } from "../lib/chat-file-links";
 import { translate } from "../lib/i18n";
 import {
   ensureHighlighterReady,
-  getFileTypeColorClass,
   highlightCodeToHtmlSync,
   inferLanguageFromPath
 } from "../lib/shiki";
 import { useDesktopStore } from "../store/useDesktopStore";
+import {
+  NerdChevronIcon,
+  NerdFileIcon,
+  NerdFolderIcon,
+  NerdPreviewGlobeIcon
+} from "./NerdIcons";
 
 const MAX_HIGHLIGHT_CHARS = 150_000;
 
@@ -102,21 +101,16 @@ const TreeItem: React.FC<{
       >
         {isDir ? (
           <>
-            {isOpen ? (
-              <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-            ) : (
-              <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-            )}
-            {isOpen ? (
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-            ) : (
-              <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]/80" />
-            )}
+            <NerdChevronIcon
+              direction={isOpen ? "down" : "right"}
+              className="h-3 w-3 text-[var(--text-muted)]"
+            />
+            <NerdFolderIcon open={isOpen} name={node.name} className="h-3.5 w-3.5" />
           </>
         ) : (
           <>
             <span className="w-3 shrink-0" />
-            <FileCode2 className={`h-3.5 w-3.5 shrink-0 ${getFileTypeColorClass(node.name)}`} />
+            <NerdFileIcon fileName={node.name} className="h-3.5 w-3.5" />
           </>
         )}
         <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{node.name}</span>
@@ -394,6 +388,7 @@ export const FilesEditorPane: React.FC = () => {
         <div className="flex min-w-0 items-center gap-2">
           {currentRelPath ? (
             <>
+              <NerdFileIcon fileName={currentRelPath} className="h-3.5 w-3.5" />
               <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                 {currentRelPath}
               </span>
@@ -435,7 +430,7 @@ export const FilesEditorPane: React.FC = () => {
                   title={isZh ? "在 Preview 中预览此 HTML 页面" : "Preview this HTML file"}
                   className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
                 >
-                  <Globe className="h-3 w-3" />
+                  <NerdPreviewGlobeIcon className="h-3 w-3" />
                   <span>{isZh ? "预览" : "Preview"}</span>
                 </button>
               )}
@@ -616,7 +611,7 @@ export const FilesEditorPane: React.FC = () => {
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <span>{isZh ? "更多代码设置" : "More settings"}</span>
-                <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <NerdChevronIcon direction="right" className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
             </div>
           )}
@@ -634,8 +629,8 @@ export const FilesEditorPane: React.FC = () => {
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {!currentRelPath ? (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-              <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
-                <Folder className="h-5 w-5" />
+              <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--bg-surface)] text-[var(--text-muted)]">
+                <NerdFolderIcon open className="h-5 w-5" />
               </div>
               <div className="text-[13px] font-medium text-[var(--text-primary)]">
                 {isZh ? "打开的文件将显示在这里" : "Open files appear here"}

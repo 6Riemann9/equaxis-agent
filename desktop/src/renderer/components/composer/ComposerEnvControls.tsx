@@ -2,10 +2,6 @@ import React, { useEffect, useState } from "react";
 import {
   Check,
   Cloud,
-  Folder,
-  FolderOpen,
-  GitBranch,
-  GitFork,
   Laptop,
   RefreshCw,
   Server,
@@ -14,6 +10,11 @@ import {
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import {
+  NerdFolderIcon,
+  NerdGitBranchIcon,
+  NerdGitWorktreeIcon
+} from "../NerdIcons";
 
 export type ComposerEnvMenuKind = "env" | "dir" | "branch";
 
@@ -230,7 +231,7 @@ export const ComposerEnvPopovers: React.FC<{
               }}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
             >
-              <FolderOpen className="h-3 w-3 text-[var(--accent-primary)]" />
+              <NerdFolderIcon open className="h-3 w-3 text-[var(--accent-primary)]" />
               {translate(locale, "pickDirectory")}
             </button>
           </div>
@@ -300,7 +301,7 @@ export const ComposerEnvPopovers: React.FC<{
             className="mb-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-chrome)] p-2.5"
           >
             <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
-              <GitFork className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <NerdGitWorktreeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
               <span>
                 {isZh ? "创建新分支隔离 Worktree" : "Create isolated branch worktree"}
               </span>
@@ -461,7 +462,7 @@ export const ComposerEnvBar: React.FC<{
         title={cwd || translate(locale, "switchWorkspace")}
         className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-md px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
-        <Folder className="h-3 w-3 shrink-0" />
+        <NerdFolderIcon className="h-3 w-3" useSemanticColor={false} />
         <span className="truncate">{folderName}</span>
       </button>
 
@@ -472,7 +473,7 @@ export const ComposerEnvBar: React.FC<{
         onClick={() => onToggleMenu("branch")}
         className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-md px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
-        <GitBranch className="h-3 w-3 shrink-0" />
+        <NerdGitBranchIcon className="h-3 w-3" />
         <span className="truncate font-mono text-[11px]">{branchLabel}</span>
         {gitStatus?.dirty && (
           <span

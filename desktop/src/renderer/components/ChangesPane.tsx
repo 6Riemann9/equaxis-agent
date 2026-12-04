@@ -2,12 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   FilePenLine,
-  GitCompare,
   ListTree,
   MessageSquarePlus,
   MoreHorizontal,
@@ -24,6 +21,7 @@ import {
 import type { GitDiffFile, GitDiffHunk, GitDiffLine } from "@shared/protocol";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 
 type DiffLayoutMode = "unified" | "split";
 type FileListPosition = "auto" | "left" | "right";
@@ -394,7 +392,7 @@ export const ChangesPane: React.FC = () => {
                 onClick={() => handleSelectFile(file.path)}
                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
               >
-                <GitCompare className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+                <NerdFileIcon fileName={file.path} className="h-3.5 w-3.5" />
                 <span className="truncate font-mono text-[11px]">{file.path}</span>
               </button>
 
@@ -679,7 +677,7 @@ export const ChangesPane: React.FC = () => {
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <span>{isZh ? "更多代码设置" : "More settings"}</span>
-                <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <NerdChevronIcon direction="right" className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
 
               <button
@@ -812,11 +810,11 @@ export const ChangesPane: React.FC = () => {
                       }
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                     >
-                      {isCollapsed ? (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                      )}
+                      <NerdChevronIcon
+                        direction={isCollapsed ? "right" : "down"}
+                        className="h-3.5 w-3.5 text-[var(--text-muted)]"
+                      />
+                      <NerdFileIcon fileName={file.path} className="h-3.5 w-3.5" />
                       <span className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
                         {file.path}
                       </span>

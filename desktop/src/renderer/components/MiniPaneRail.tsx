@@ -1,23 +1,15 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
-  ChevronDown,
-  ChevronUp,
   ChevronsDownUp,
   ChevronsUpDown,
   Eraser,
-  FileCode2,
-  Folder,
-  GitCompare,
-  Globe,
-  Layers,
   Loader2,
   Maximize2,
   PanelLeft,
   PanelRight,
   Send,
   StickyNote,
-  TerminalSquare,
   X
 } from "lucide-react";
 import type { GitDiffFile } from "@shared/protocol";
@@ -40,6 +32,16 @@ import {
   type MiniRailState
 } from "../lib/mini-pane-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
+import {
+  NerdChevronIcon,
+  NerdCodeWorkspaceIcon,
+  NerdFileIcon,
+  NerdFolderIcon,
+  NerdGitDiffIcon,
+  NerdInspectorLayersIcon,
+  NerdPreviewGlobeIcon,
+  NerdTerminalIcon
+} from "./NerdIcons";
 
 // 悬浮预览轨中的终端与预览面板按需加载，避免同步引入 xterm 与沙箱依赖
 const AppPreviewPane = React.lazy(() =>
@@ -61,22 +63,22 @@ function getMiniPaneMeta(pane: MiniPaneId): { title: string; icon: React.ReactNo
     case "diff":
       return {
         title: "Changes",
-        icon: <GitCompare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdGitDiffIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "files":
       return {
         title: "Files",
-        icon: <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "terminal":
       return {
         title: "Terminal",
-        icon: <TerminalSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "preview":
       return {
         title: "Preview",
-        icon: <Globe className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "sidechat":
       return {
@@ -86,7 +88,7 @@ function getMiniPaneMeta(pane: MiniPaneId): { title: string; icon: React.ReactNo
     case "inspector":
       return {
         title: "Context",
-        icon: <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
   }
 }
@@ -656,7 +658,7 @@ const FilesMiniContent: React.FC<{
                   className="flex w-full items-center justify-between gap-2 rounded-md bg-[var(--bg-surface)]/80 px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)]"
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
-                    <FileCode2 className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+                    <NerdFileIcon fileName={f.path} className="h-3 w-3" />
                     <span className="truncate font-mono text-[10.5px] font-medium text-[var(--text-primary)]">
                       {name}
                     </span>
@@ -697,9 +699,9 @@ const FilesMiniContent: React.FC<{
                 className="flex w-full items-center gap-1.5 rounded-md bg-[var(--bg-surface)]/80 px-2 py-1 text-left font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 {node.kind === "dir" ? (
-                  <Folder className="h-3 w-3 shrink-0 text-[var(--accent-primary)]/85" />
+                  <NerdFolderIcon name={node.name} className="h-3 w-3" />
                 ) : (
-                  <FileCode2 className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                  <NerdFileIcon fileName={node.name} className="h-3 w-3" />
                 )}
                 <span className="truncate">{node.name}</span>
               </button>
@@ -1318,11 +1320,10 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                         }
                         className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
-                        {isCollapsed ? (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronUp className="h-3.5 w-3.5" />
-                        )}
+                        <NerdChevronIcon
+                          direction={isCollapsed ? "down" : "up"}
+                          className="h-3.5 w-3.5"
+                        />
                       </button>
                       <button
                         type="button"

@@ -3,14 +3,7 @@ import {
   ArrowDownToLine,
   ArrowRight,
   Bell,
-  Blocks,
-  Code2,
-  Cpu,
-  FileCode2,
-  FolderKanban,
-  FolderOpen,
   Gauge,
-  Globe,
   Keyboard,
   MessageSquare,
   Monitor,
@@ -21,15 +14,23 @@ import {
   Search,
   Server,
   Settings,
-  Shield,
-  SlidersHorizontal,
-  Webhook,
-  Wrench,
   X
 } from "lucide-react";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
+import {
+  NerdCodeWorkspaceIcon,
+  NerdCoworkMeshIcon,
+  NerdFolderIcon,
+  NerdHooksBoltIcon,
+  NerdMcpPlugIcon,
+  NerdModelChipIcon,
+  NerdPreviewGlobeIcon,
+  NerdSandboxShieldIcon,
+  NerdSkillBookIcon,
+  NerdTerminalIcon
+} from "./NerdIcons";
 import { BrowserTab } from "./settings/BrowserTab";
 import { ConnectorsTab, PluginsTab, SkillsTab } from "./settings/CustomizeTabs";
 import { HooksOrchestratorPanel } from "./settings/HooksOrchestratorPanel";
@@ -236,23 +237,23 @@ export const SettingsModal: React.FC = () => {
         { id: "appearance", labelKey: "settingsTabAppearance", icon: <Palette className="h-3.5 w-3.5" /> },
         { id: "shortcuts", labelKey: "settingsTabShortcuts", icon: <Keyboard className="h-3.5 w-3.5" /> },
         { id: "notifications", labelKey: "settingsTabNotifications", icon: <Bell className="h-3.5 w-3.5" /> },
-        { id: "models", labelKey: "settingsTabModels", icon: <Cpu className="h-3.5 w-3.5" /> },
-        { id: "browser", labelKey: "settingsTabBrowser", icon: <Globe className="h-3.5 w-3.5" /> }
+        { id: "models", labelKey: "settingsTabModels", icon: <NerdModelChipIcon className="h-3.5 w-3.5" /> },
+        { id: "browser", labelKey: "settingsTabBrowser", icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> }
       ]
     },
     {
       groupZh: "工作台与定制",
       groupEn: "Workbench & Customize",
       items: [
-        { id: "code", labelKey: "settingsTabCode", icon: <Code2 className="h-3.5 w-3.5" /> },
-        { id: "cowork", labelKey: "settingsTabCowork", icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
-        { id: "privacy", labelKey: "settingsTabPrivacy", icon: <Shield className="h-3.5 w-3.5" /> },
+        { id: "code", labelKey: "settingsTabCode", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
+        { id: "cowork", labelKey: "settingsTabCowork", icon: <NerdCoworkMeshIcon className="h-3.5 w-3.5" /> },
+        { id: "privacy", labelKey: "settingsTabPrivacy", icon: <NerdSandboxShieldIcon className="h-3.5 w-3.5" /> },
         { id: "usage", labelKey: "settingsTabUsage", icon: <Gauge className="h-3.5 w-3.5" /> },
         { id: "ssh", labelKey: "settingsTabSsh", icon: <Server className="h-3.5 w-3.5" /> },
-        { id: "developer", labelKey: "settingsTabDeveloper", icon: <Wrench className="h-3.5 w-3.5" /> },
-        { id: "hooks", labelKey: "settingsTabHooks", icon: <Webhook className="h-3.5 w-3.5" /> },
-        { id: "skills", labelKey: "settingsTabSkills", icon: <FileCode2 className="h-3.5 w-3.5" /> },
-        { id: "connectors", labelKey: "settingsTabConnectors", icon: <Blocks className="h-3.5 w-3.5" /> },
+        { id: "developer", labelKey: "settingsTabDeveloper", icon: <NerdTerminalIcon className="h-3.5 w-3.5" /> },
+        { id: "hooks", labelKey: "settingsTabHooks", icon: <NerdHooksBoltIcon className="h-3.5 w-3.5" /> },
+        { id: "skills", labelKey: "settingsTabSkills", icon: <NerdSkillBookIcon className="h-3.5 w-3.5" /> },
+        { id: "connectors", labelKey: "settingsTabConnectors", icon: <NerdMcpPlugIcon className="h-3.5 w-3.5" /> },
         { id: "plugins", labelKey: "settingsTabPlugins", icon: <Puzzle className="h-3.5 w-3.5" /> },
         { id: "import-export", labelKey: "settingsTabImportExport", icon: <ArrowDownToLine className="h-3.5 w-3.5" /> }
       ]
@@ -294,7 +295,7 @@ export const SettingsModal: React.FC = () => {
       ? {
           id: "projects" as SettingsTabId,
           labelKey: "settingsTabProjects" as const,
-          icon: <FolderKanban className="h-3.5 w-3.5" />
+          icon: <NerdFolderIcon open className="h-3.5 w-3.5" />
         }
       : activeTab === "unassigned"
         ? {
@@ -591,7 +592,7 @@ export const SettingsModal: React.FC = () => {
                         : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    <FolderKanban className="h-3.5 w-3.5 shrink-0" />
+                    <NerdFolderIcon className="h-3.5 w-3.5" useSemanticColor={false} />
                     <span className="truncate">{isZh ? "暂无已保存项目" : "No projects yet"}</span>
                   </button>
                 ) : (
@@ -616,8 +617,10 @@ export const SettingsModal: React.FC = () => {
                         }`}
                       >
                         <span className="flex min-w-0 items-center gap-2">
-                          <FolderOpen
-                            className={`h-3.5 w-3.5 shrink-0 ${
+                          <NerdFolderIcon
+                            open={isSelected}
+                            useSemanticColor={false}
+                            className={`h-3.5 w-3.5 ${
                               isSelected ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
                             }`}
                           />

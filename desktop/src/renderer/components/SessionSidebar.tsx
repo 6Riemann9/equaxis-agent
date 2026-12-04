@@ -9,11 +9,9 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  Code2,
   Copy,
   ListFilter,
   Lock,
-  MessageSquare,
   Monitor,
   MoreHorizontal,
   Pencil,
@@ -25,10 +23,8 @@ import {
   SlidersHorizontal,
   Smartphone,
   SplitSquareHorizontal,
-  Terminal,
   Trash2,
   Unlock,
-  Users,
   X
 } from "lucide-react";
 import type {
@@ -66,6 +62,12 @@ import {
   type WorktreeExitAction
 } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
+import {
+  NerdChatStreamIcon,
+  NerdCodeWorkspaceIcon,
+  NerdCoworkMeshIcon,
+  NerdTerminalIcon
+} from "./NerdIcons";
 import { WorktreeExitModal } from "./WorktreeExitModal";
 
 type ViewSubmenu = "group" | "sort" | "show" | null;
@@ -782,8 +784,8 @@ export const SessionSidebar: React.FC = () => {
           />
           {(
             [
-              { id: "chat" as const, labelKey: "navChat" as const, icon: MessageSquare },
-              { id: "code" as const, labelKey: "navCode" as const, icon: Code2 }
+              { id: "chat" as const, labelKey: "navChat" as const, icon: NerdChatStreamIcon },
+              { id: "code" as const, labelKey: "navCode" as const, icon: NerdCodeWorkspaceIcon }
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -846,7 +848,7 @@ export const SessionSidebar: React.FC = () => {
             }`}
           >
             <span className="flex items-center gap-2">
-              <Users
+              <NerdCoworkMeshIcon
                 className={`h-3.5 w-3.5 ${
                   sidebarView === "cowork"
                     ? "text-[var(--accent-primary)]"
@@ -1788,7 +1790,7 @@ export const SessionSidebar: React.FC = () => {
                 className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
                 <span className="flex items-center gap-2">
-                  <Terminal className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                   <span>{isZh ? "在 CLI 打开" : "Open in CLI"}</span>
                 </span>
                 <span className="font-mono text-[10px] text-[var(--text-muted)]">
