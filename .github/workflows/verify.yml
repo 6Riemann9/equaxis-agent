@@ -189,12 +189,16 @@ jobs:
 
       - name: Shared Rust native core tests & release build
         if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
+        run: |
+          cargo test --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
+
+      - name: Save compiled native binary
+        if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
         shell: bash
         env:
           BIN_NAME: ${{ runner.os == 'Windows' && 'equaxis-native.exe' || 'equaxis-native' }}
         run: |
-          cargo test --manifest-path crates/equaxis-native/Cargo.toml
-          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
           mkdir -p "$HOME/.equaxis-ci/native-bin"
           cp "crates/equaxis-native/target/release/${BIN_NAME}" "$HOME/.equaxis-ci/native-bin/${BIN_NAME}"
 

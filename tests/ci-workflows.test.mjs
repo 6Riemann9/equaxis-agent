@@ -460,9 +460,13 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
 
   const nativeBuild = nativeJob.steps.find((s) => (s.run ?? "").includes("cargo build --release --manifest-path crates/equaxis-native/Cargo.toml"));
   assert.ok(nativeBuild && nativeBuild.run.includes("cargo test --manifest-path crates/equaxis-native/Cargo.toml"));
+  assert.equal(nativeBuild.shell, undefined, "cargo test must run in runner default shell so Windows PATH keeps System32 before Git usr/bin");
   assert.ok((nativeBuild.if ?? "").includes("native-bin-cache.outputs.cache-hit != 'true'"));
   assert.ok((nativeBuild.if ?? "").includes("needs.changes.outputs.native_changed == 'true'"));
-  assert.ok(nativeBuild.run.includes(".equaxis-ci/native-bin"));
+
+  const nativeSave = nativeJob.steps.find((s) => (s.name ?? "").includes("Save compiled native binary"));
+  assert.ok(nativeSave && nativeSave.run.includes(".equaxis-ci/native-bin"), "verify.yml native must save binary to cache");
+  assert.equal(nativeSave.if, nativeBuild.if);
 
   const nativeRestore = nativeJob.steps.find((s) => (s.name ?? "").includes("Restore cached native binary"));
   assert.ok(nativeRestore, "verify.yml native must restore cached binary on cache hit");
