@@ -131,8 +131,8 @@ const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
 const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-\[\]]+$/;
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_PROMPT_IMAGES = 8;
-const MAX_SINGLE_IMAGE_BASE64_LEN = 3_000_000;
-const MAX_TOTAL_IMAGE_BASE64_LEN = 3_800_000;
+const MAX_SINGLE_IMAGE_BASE64_LEN = 28_000_000;
+const MAX_TOTAL_IMAGE_BASE64_LEN = 28_500_000;
 const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export function sanitizePromptImages(

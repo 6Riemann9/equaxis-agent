@@ -5,10 +5,11 @@ import type {
 } from "@shared/protocol";
 
 export const MAX_COMPOSER_ATTACHMENTS = 8;
-export const MAX_IMAGE_FILE_BYTES = 2 * 1024 * 1024;
-export const MAX_TEXT_FILE_BYTES = 128 * 1024;
+export const MAX_ATTACHMENT_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_IMAGE_FILE_BYTES = MAX_ATTACHMENT_FILE_BYTES;
+export const MAX_TEXT_FILE_BYTES = MAX_ATTACHMENT_FILE_BYTES;
 export const MAX_TEXT_FILE_CHARS = 48_000;
-export const MAX_TOTAL_ATTACHMENT_BYTES = 3 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENT_BYTES = MAX_ATTACHMENT_FILE_BYTES;
 
 export interface ComposerImageAttachment {
   id: string;
@@ -18,6 +19,7 @@ export interface ComposerImageAttachment {
   size: number;
   data: string;
   previewUrl: string;
+  path?: string;
 }
 
 export interface ComposerFileAttachment {
@@ -28,6 +30,17 @@ export interface ComposerFileAttachment {
   size: number;
   content: string;
   truncated?: boolean;
+  path?: string;
+}
+
+export interface ComposerFileRefAttachment {
+  id: string;
+  kind: "file-ref";
+  name: string;
+  mimeType: string;
+  size: number;
+  path: string;
+  reason: "size-limit" | "binary";
 }
 
 export interface ComposerFolderAttachment {
@@ -40,6 +53,7 @@ export interface ComposerFolderAttachment {
 export type ComposerAttachment =
   | ComposerImageAttachment
   | ComposerFileAttachment
+  | ComposerFileRefAttachment
   | ComposerFolderAttachment;
 
 const SUPPORTED_IMAGE_MIMES = new Set([
@@ -245,11 +259,18 @@ export function formatAttachmentPromptPrefix(attachments: ComposerAttachment[]):
   for (const item of attachments) {
     if (item.kind === "folder") {
       blocks.push(`<attached_folder path="${escapeXmlAttr(item.path)}" />`);
+    } else if (item.kind === "file-ref") {
+      const sizeAttr = escapeXmlAttr(formatByteSize(item.size));
+      const mimeAttr = item.mimeType ? ` mime="${escapeXmlAttr(item.mimeType)}"` : "";
+      blocks.push(
+        `<attached_file name="${escapeXmlAttr(item.name)}" path="${escapeXmlAttr(item.path)}" size="${sizeAttr}"${mimeAttr} reference="local_path" />`
+      );
     } else if (item.kind === "file") {
       const sizeAttr = escapeXmlAttr(formatByteSize(item.size));
+      const pathAttr = item.path ? ` path="${escapeXmlAttr(item.path)}"` : "";
       const truncatedAttr = item.truncated ? ' truncated="true"' : "";
       blocks.push(
-        `<attached_file name="${escapeXmlAttr(item.name)}" size="${sizeAttr}"${truncatedAttr}>\n${item.content}\n</attached_file>`
+        `<attached_file name="${escapeXmlAttr(item.name)}"${pathAttr} size="${sizeAttr}"${truncatedAttr}>\n${item.content}\n</attached_file>`
       );
     }
   }
@@ -284,7 +305,8 @@ export function toChatMessageAttachments(
         name: item.name,
         mimeType: item.mimeType,
         size: item.size,
-        previewUrl: item.previewUrl
+        previewUrl: item.previewUrl,
+        ...(item.path ? { path: item.path } : {})
       };
     }
     if (item.kind === "folder") {
@@ -294,11 +316,22 @@ export function toChatMessageAttachments(
         path: item.path
       };
     }
+    if (item.kind === "file-ref") {
+      return {
+        kind: "file",
+        name: item.name,
+        mimeType: item.mimeType || undefined,
+        size: item.size,
+        path: item.path,
+        referenceOnly: true
+      };
+    }
     return {
       kind: "file",
       name: item.name,
       mimeType: item.mimeType,
-      size: item.size
+      size: item.size,
+      ...(item.path ? { path: item.path } : {})
     };
   });
 }
@@ -372,6 +405,8 @@ export function estimateSessionContextUsage(input: {
       draftTokens += 1000;
     } else if (att.kind === "file") {
       draftTokens += estimateTokens(att.content) + 20;
+    } else if (att.kind === "file-ref") {
+      draftTokens += estimateTokens(att.path) + estimateTokens(att.name) + 16;
     } else {
       draftTokens += estimateTokens(att.path) + 12;
     }
@@ -418,13 +453,32 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 function getAttachmentSizeBytes(item: ComposerAttachment): number {
-  return item.kind === "folder" ? 0 : item.size;
+  return item.kind === "folder" || item.kind === "file-ref" ? 0 : item.size;
+}
+
+function getLocalFilePath(
+  file: File,
+  resolveFilePath?: (file: File) => string | null | undefined
+): string | null {
+  if (resolveFilePath) {
+    try {
+      const resolved = resolveFilePath(file);
+      if (typeof resolved === "string" && resolved.trim()) {
+        return resolved.trim();
+      }
+    } catch {
+      // 忽略路径解析异常，继续尝试 legacy File.path
+    }
+  }
+  const legacyPath = (file as File & { path?: unknown }).path;
+  return typeof legacyPath === "string" && legacyPath.trim() ? legacyPath.trim() : null;
 }
 
 export async function readBrowserFilesToAttachments(
   files: File[],
   existing: ComposerAttachment[],
-  locale: "zh" | "en" = "zh"
+  locale: "zh" | "en" = "zh",
+  options?: { resolveFilePath?: (file: File) => string | null | undefined }
 ): Promise<{ added: ComposerAttachment[]; errors: string[] }> {
   const added: ComposerAttachment[] = [];
   const errors: string[] = [];
@@ -432,6 +486,32 @@ export async function readBrowserFilesToAttachments(
 
   let currentCount = existing.length;
   let totalBytes = existing.reduce((sum, item) => sum + getAttachmentSizeBytes(item), 0);
+  const existingRefPaths = new Set<string>();
+  for (const item of existing) {
+    if (item.kind === "file-ref" && item.path) {
+      existingRefPaths.add(item.path.toLowerCase());
+    }
+  }
+
+  const pushLocalPathRef = (
+    file: File,
+    localPath: string,
+    reason: ComposerFileRefAttachment["reason"]
+  ) => {
+    const key = localPath.toLowerCase();
+    if (existingRefPaths.has(key)) return;
+    existingRefPaths.add(key);
+    added.push({
+      id: makeAttachmentId(),
+      kind: "file-ref",
+      name: file.name || localPath.split(/[/\\]/).pop() || "file",
+      mimeType: file.type ? file.type.toLowerCase() : "",
+      size: file.size,
+      path: localPath,
+      reason
+    });
+    currentCount += 1;
+  };
 
   for (const file of files) {
     if (currentCount >= MAX_COMPOSER_ATTACHMENTS) {
@@ -443,24 +523,33 @@ export async function readBrowserFilesToAttachments(
       break;
     }
 
-    if (totalBytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
-      errors.push(
-        isZh
-          ? `${file.name} 超出总附件大小上限 (${formatByteSize(MAX_TOTAL_ATTACHMENT_BYTES)})`
-          : `${file.name} exceeds total attachment limit (${formatByteSize(MAX_TOTAL_ATTACHMENT_BYTES)})`
-      );
+    const localPath = getLocalFilePath(file, options?.resolveFilePath);
+    const exceedsSingleLimit = file.size > MAX_ATTACHMENT_FILE_BYTES;
+    const exceedsTotalLimit = totalBytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES;
+
+    if (exceedsSingleLimit || exceedsTotalLimit) {
+      if (localPath) {
+        // 超出内联上限时直接引用本地路径，避免将大文件读入渲染进程内存
+        pushLocalPathRef(file, localPath, "size-limit");
+        continue;
+      }
+      if (exceedsSingleLimit) {
+        errors.push(
+          isZh
+            ? `${file.name} 超过 ${formatByteSize(MAX_ATTACHMENT_FILE_BYTES)} 上限且无法获取本地路径`
+            : `${file.name} exceeds ${formatByteSize(MAX_ATTACHMENT_FILE_BYTES)} limit and has no local path`
+        );
+      } else {
+        errors.push(
+          isZh
+            ? `${file.name} 超出总附件大小上限 (${formatByteSize(MAX_TOTAL_ATTACHMENT_BYTES)}) 且无法获取本地路径`
+            : `${file.name} exceeds total attachment limit (${formatByteSize(MAX_TOTAL_ATTACHMENT_BYTES)}) and has no local path`
+        );
+      }
       continue;
     }
 
     if (isSupportedImageMime(file.type)) {
-      if (file.size > MAX_IMAGE_FILE_BYTES) {
-        errors.push(
-          isZh
-            ? `图片 ${file.name} 超过 ${formatByteSize(MAX_IMAGE_FILE_BYTES)} 上限`
-            : `Image ${file.name} exceeds ${formatByteSize(MAX_IMAGE_FILE_BYTES)} limit`
-        );
-        continue;
-      }
       try {
         const dataUrl = await readFileAsDataUrl(file);
         const commaIdx = dataUrl.indexOf(",");
@@ -478,7 +567,8 @@ export async function readBrowserFilesToAttachments(
           mimeType: file.type.toLowerCase(),
           size: file.size,
           data: base64,
-          previewUrl: dataUrl
+          previewUrl: dataUrl,
+          ...(localPath ? { path: localPath } : {})
         });
         currentCount += 1;
         totalBytes += file.size;
@@ -491,6 +581,10 @@ export async function readBrowserFilesToAttachments(
     }
 
     if (!isLikelyTextFile(file.name, file.type)) {
+      if (localPath) {
+        pushLocalPathRef(file, localPath, "binary");
+        continue;
+      }
       errors.push(
         isZh
           ? `不支持二进制或未知格式文件: ${file.name}`
@@ -499,18 +593,13 @@ export async function readBrowserFilesToAttachments(
       continue;
     }
 
-    if (file.size > MAX_TEXT_FILE_BYTES) {
-      errors.push(
-        isZh
-          ? `文本文件 ${file.name} 超过 ${formatByteSize(MAX_TEXT_FILE_BYTES)} 上限`
-          : `Text file ${file.name} exceeds ${formatByteSize(MAX_TEXT_FILE_BYTES)} limit`
-      );
-      continue;
-    }
-
     try {
       const rawText = await file.text();
       if (rawText.includes("\u0000")) {
+        if (localPath) {
+          pushLocalPathRef(file, localPath, "binary");
+          continue;
+        }
         errors.push(
           isZh
             ? `跳过疑似二进制文件: ${file.name}`
@@ -527,7 +616,8 @@ export async function readBrowserFilesToAttachments(
         mimeType: file.type || "text/plain",
         size: file.size,
         content,
-        truncated
+        truncated,
+        ...(localPath ? { path: localPath } : {})
       });
       currentCount += 1;
       totalBytes += file.size;
