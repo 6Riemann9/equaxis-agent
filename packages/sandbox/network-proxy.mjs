@@ -47,7 +47,8 @@ function parseIpv4Bytes(ip) {
   if (parts.length !== 4) return null;
   const bytes = [];
   for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
+    // 严格校验无前导零十进制段，避免八进制形态被误判为十进制放行
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
     const n = Number(part);
     if (n < 0 || n > 255) return null;
     bytes.push(n);
@@ -102,6 +103,7 @@ function isPrivateOrReservedIpv4Bytes(bytes) {
   if (first === 172 && second >= 16 && second <= 31) return true; // 172.16.0.0/12
   if (first === 192 && second === 0 && third === 0) return true; // 192.0.0.0/24
   if (first === 192 && second === 0 && third === 2) return true; // TEST-NET-1
+  if (first === 192 && second === 88 && third === 99) return true; // 192.88.99.0/24 (6to4 relay anycast)
   if (first === 192 && second === 168) return true; // 192.168.0.0/16
   if (first === 198 && (second === 18 || second === 19)) return true; // benchmark
   if (first === 198 && second === 51 && third === 100) return true; // TEST-NET-2
