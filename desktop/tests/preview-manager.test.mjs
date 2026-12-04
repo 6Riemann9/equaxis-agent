@@ -9,6 +9,38 @@ import { loadMainModule, repoRoot } from "./load-main.mjs";
 
 const { PreviewManager } = await loadMainModule("preview-manager");
 
+const RETRYABLE_RM_ERROR_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
+
+/**
+ * 带指数退避重试的跨平台临时目录清理助手，消除 Windows 子进程刚退出时的句柄释放竞态（EPERM / EBUSY / ENOTEMPTY）。
+ */
+async function removeDirWithRetry(dirPath, options = {}) {
+  if (!dirPath) return;
+  const maxAttempts =
+    Number.isInteger(options.maxAttempts) && options.maxAttempts > 0 ? options.maxAttempts : 14;
+  const baseDelayMs =
+    Number.isFinite(options.baseDelayMs) && options.baseDelayMs >= 0 ? options.baseDelayMs : 25;
+  const maxDelayMs =
+    Number.isFinite(options.maxDelayMs) && options.maxDelayMs >= 0 ? options.maxDelayMs : 250;
+  const rmImpl =
+    options.rmImpl ?? ((target) => fs.promises.rm(target, { recursive: true, force: true }));
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await rmImpl(dirPath);
+      return;
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : "";
+      if (code === "ENOENT") return;
+      if (!RETRYABLE_RM_ERROR_CODES.has(code) || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      const delayMs = Math.min(maxDelayMs, Math.round(baseDelayMs * Math.pow(1.6, attempt)));
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 test("PreviewManager discovers scripts, detects listening URL, buffers logs, and cleans up process tree", async (t) => {
   const tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-preview-test-"));
   const serverScript = path.join(tempWorkspace, "dev-server.mjs");
@@ -38,7 +70,7 @@ setInterval(() => {}, 1000);
   const manager = new PreviewManager({ repoRoot });
   t.after(async () => {
     await manager.dispose();
-    fs.rmSync(tempWorkspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeDirWithRetry(tempWorkspace);
   });
 
   const initialState = manager.getState(tempWorkspace);
@@ -124,11 +156,14 @@ setInterval(() => {}, 1000);
 
   const manager = new PreviewManager({ repoRoot });
   t.after(async () => {
-    await manager.dispose();
-    fs.rmSync(tempWorkspace, { recursive: true, force: true });
-    for (const [key, val] of Object.entries(prevEnv)) {
-      if (val === undefined) delete process.env[key];
-      else process.env[key] = val;
+    try {
+      await manager.dispose();
+      await removeDirWithRetry(tempWorkspace);
+    } finally {
+      for (const [key, val] of Object.entries(prevEnv)) {
+        if (val === undefined) delete process.env[key];
+        else process.env[key] = val;
+      }
     }
   });
 
@@ -220,7 +255,7 @@ test("PreviewManager openTarget serves static HTML and relative assets, handles 
   const manager = new PreviewManager({ repoRoot });
   t.after(async () => {
     await manager.dispose();
-    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeDirWithRetry(baseDir);
   });
 
   // 1. 相对路径打开静态 HTML，检查 mode/targetPath/revision 与同工作区关联 CSS/JS 资源 MIME 及 Cache-Control
@@ -338,7 +373,7 @@ setInterval(() => {}, 1000);
   const manager = new PreviewManager({ repoRoot });
   t.after(async () => {
     await manager.dispose();
-    fs.rmSync(tempWorkspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await removeDirWithRetry(tempWorkspace);
   });
 
   await manager.start(tempWorkspace, "dev");
@@ -366,4 +401,51 @@ setInterval(() => {}, 1000);
   assert.equal(navigated.scriptName, "dev");
   assert.equal(navigated.pid, running.pid);
   assert.equal(navigated.url, "http://127.0.0.1:44123/play");
+});
+
+test("removeDirWithRetry retries transient EPERM/EBUSY/ENOTEMPTY errors with backoff and surfaces non-retryable errors", async () => {
+  const transientCodes = ["EPERM", "EBUSY", "ENOTEMPTY"];
+  let attempts = 0;
+  await removeDirWithRetry("mock-win-dir", {
+    maxAttempts: 6,
+    baseDelayMs: 2,
+    maxDelayMs: 10,
+    rmImpl: async () => {
+      if (attempts < transientCodes.length) {
+        const err = new Error(`transient ${transientCodes[attempts]}`);
+        err.code = transientCodes[attempts];
+        attempts += 1;
+        throw err;
+      }
+      attempts += 1;
+    }
+  });
+  assert.equal(attempts, 4);
+
+  // ENOENT 视为已清理完毕，静默返回
+  await removeDirWithRetry("missing-dir", {
+    rmImpl: async () => {
+      const err = new Error("missing");
+      err.code = "ENOENT";
+      throw err;
+    }
+  });
+
+  // 不可恢复异常（如 EINVAL）必须立即向上抛出，不做无意义等待
+  let fatalAttempts = 0;
+  await assert.rejects(
+    () =>
+      removeDirWithRetry("invalid-dir", {
+        maxAttempts: 5,
+        baseDelayMs: 50,
+        rmImpl: async () => {
+          fatalAttempts += 1;
+          const err = new Error("invalid path");
+          err.code = "EINVAL";
+          throw err;
+        }
+      }),
+    /invalid path/
+  );
+  assert.equal(fatalAttempts, 1);
 });
