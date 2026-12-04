@@ -8,6 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { build } from "esbuild";
 import {
+  buildSingleArchElectronConfig,
+  parsePackageArchArgs
+} from "../scripts/package-arch.mjs";
+import {
   inspectNativeBinaryArch,
   parseArgs as parseStageArgs,
   resolveNativeSource
@@ -585,6 +589,40 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   const badWinPkg = structuredClone(desktopPkg);
   badWinPkg.build.win.verifyUpdateCodeSignature = false;
   assert.throws(() => verifyDesktopBuildConfig(badWinPkg), /verifyUpdateCodeSignature/);
+
+  const badExecPkg = structuredClone(desktopPkg);
+  badExecPkg.build.executableName = "@equaxisdesktop";
+  assert.throws(() => verifyDesktopBuildConfig(badExecPkg), /executableName/);
+
+  const badMacArchPkg = structuredClone(desktopPkg);
+  delete badMacArchPkg.build.mac.x64ArchFiles;
+  assert.throws(() => verifyDesktopBuildConfig(badMacArchPkg), /x64ArchFiles/);
+
+  const badLinuxArtifactPkg = structuredClone(desktopPkg);
+  badLinuxArtifactPkg.build.linux.artifactName = "Equaxis-Desktop-${version}-linux-${arch}.${ext}";
+  assert.throws(() => verifyDesktopBuildConfig(badLinuxArtifactPkg), /linux-x64/);
+
+  const badWinScriptPkg = structuredClone(desktopPkg);
+  badWinScriptPkg.scripts["dist:win:x64"] = "electron-builder --win --x64 --publish never";
+  assert.throws(() => verifyDesktopBuildConfig(badWinScriptPkg), /package-arch\.mjs/);
+
+  // 2.5 package-arch.mjs 单架构裁剪校验（互不污染且只包含对应架构）
+  const winX64Config = buildSingleArchElectronConfig(desktopPkg, { platform: "win", arch: "x64" });
+  const winArm64Config = buildSingleArchElectronConfig(desktopPkg, { platform: "win", arch: "arm64" });
+  assert.deepEqual(winX64Config.win.target, [
+    { target: "nsis", arch: ["x64"] },
+    { target: "zip", arch: ["x64"] }
+  ]);
+  assert.deepEqual(winArm64Config.win.target, [
+    { target: "nsis", arch: ["arm64"] },
+    { target: "zip", arch: ["arm64"] }
+  ]);
+  assert.deepEqual(desktopPkg.build.win.target[0].arch, ["x64", "arm64"]);
+  assert.deepEqual(parsePackageArchArgs(["--platform", "win", "--arch", "arm64", "--dry-run"]), {
+    platform: "win",
+    arch: "arm64",
+    dryRun: true
+  });
 
   const workflowText = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
   verifyReleaseWorkflowConfig(workflowText);

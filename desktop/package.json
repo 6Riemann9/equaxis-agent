@@ -23,8 +23,8 @@
     "verify:signing": "node scripts/verify-release-signing.mjs",
     "dist:dir": "node scripts/stage-package.mjs && electron-builder --dir --publish never",
     "dist:win": "node scripts/stage-package.mjs && electron-builder --win --publish never",
-    "dist:win:x64": "node scripts/stage-package.mjs --target-arch x64 && electron-builder --win --x64 --publish never",
-    "dist:win:arm64": "node scripts/stage-package.mjs --target-arch arm64 && electron-builder --win --arm64 --publish never",
+    "dist:win:x64": "node scripts/stage-package.mjs --target-arch x64 && node scripts/package-arch.mjs --platform win --arch x64",
+    "dist:win:arm64": "node scripts/stage-package.mjs --target-arch arm64 && node scripts/package-arch.mjs --platform win --arch arm64",
     "dist:mac": "node scripts/stage-package.mjs && electron-builder --mac --publish never",
     "dist:linux": "node scripts/stage-package.mjs && electron-builder --linux --publish never"
   },
@@ -35,6 +35,7 @@
   "build": {
     "appId": "dev.equaxis.desktop",
     "productName": "Equaxis Desktop",
+    "executableName": "equaxis-desktop",
     "directories": {
       "output": "release"
     },
@@ -114,6 +115,7 @@
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "mergeASARs": true,
+      "x64ArchFiles": "Contents/Resources/runtime/node_modules/**/*.node",
       "artifactName": "Equaxis-Desktop-${version}-mac-${arch}.${ext}"
     },
     "linux": {
@@ -126,7 +128,7 @@
         }
       ],
       "category": "Development",
-      "artifactName": "Equaxis-Desktop-${version}-linux-${arch}.${ext}"
+      "artifactName": "Equaxis-Desktop-${version}-linux-x64.${ext}"
     }
   },
   "dependencies": {

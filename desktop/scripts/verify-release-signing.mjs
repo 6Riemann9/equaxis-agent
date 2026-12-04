@@ -567,6 +567,10 @@ export function verifyDesktopBuildConfig(
   if (!build.appId || !build.productName) {
     errors.push("build.appId 与 build.productName 不能为空");
   }
+  const executableName = typeof build.executableName === "string" ? build.executableName.trim() : "";
+  if (!executableName || !/^[A-Za-z0-9._ -]+$/.test(executableName)) {
+    errors.push("build.executableName 必须显式配置且仅包含安全文件名字符（禁止 @ 与 /）");
+  }
 
   // 1. Windows: x64 + arm64 (nsis + zip) & verifyUpdateCodeSignature: true
   const winTargets = normalizeTargets(build.win?.target);
@@ -605,11 +609,29 @@ export function verifyDesktopBuildConfig(
   if (build.mac?.identity === null) {
     errors.push("build.mac.identity 严禁写死为 null（否则会阻止 CSC_LINK 条件签名）");
   }
+  const x64ArchFiles = typeof build.mac?.x64ArchFiles === "string" ? build.mac.x64ArchFiles.trim() : "";
+  if (!x64ArchFiles || !x64ArchFiles.includes("runtime/node_modules") || !x64ArchFiles.includes(".node")) {
+    errors.push(
+      'build.mac.x64ArchFiles 必须配置并覆盖 runtime/node_modules 下的 .node 文件（放行 @earendil-works/pi-tui 预置单架构插件）'
+    );
+  }
 
-  // 3. Linux: AppImage
+  // 3. Linux: AppImage 且显式固定 x64 产物名（避免 electron-builder 将 ${arch} 展开为 x86_64）
   const linuxTargets = normalizeTargets(build.linux?.target);
   if (!linuxTargets.some((t) => t.target === "AppImage" && t.arch.includes("x64"))) {
     errors.push("build.linux.target 必须配置 x64 AppImage");
+  }
+  const linuxArtifactName = typeof build.linux?.artifactName === "string" ? build.linux.artifactName : "";
+  if (!linuxArtifactName.includes("-linux-x64.${ext}") || linuxArtifactName.includes("${arch}")) {
+    errors.push('build.linux.artifactName 必须固定包含 "-linux-x64.${ext}" 且禁止使用会展开为 x86_64 的 ${arch}');
+  }
+
+  // 3.5 Windows 单架构脚本隔离检查
+  for (const scriptKey of ["dist:win:x64", "dist:win:arm64"]) {
+    const scriptCmd = desktopPkg?.scripts?.[scriptKey];
+    if (typeof scriptCmd !== "string" || !scriptCmd.includes("package-arch.mjs")) {
+      errors.push(`desktopPkg.scripts["${scriptKey}"] 必须通过 package-arch.mjs 进行单架构裁剪打包`);
+    }
   }
 
   // 4. GitHub Releases publish 通道
