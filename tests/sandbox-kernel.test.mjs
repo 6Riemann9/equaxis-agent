@@ -407,7 +407,13 @@ test("executeInSandbox handles denial -> EscalationRequest -> suggestedSpec retr
 
 test(
   "Windows live native Restricted Token + NTFS ACL enforces workspace write, blocks outside/protected, and streams onData",
-  { skip: process.platform !== "win32" },
+  {
+    skip:
+      process.platform !== "win32" ||
+      (!process.env.EQUAXIS_REQUIRE_NATIVE_SANDBOX && !resolveNativeAccelerator({ repoRoot }).available
+        ? "equaxis-native.exe not built (set EQUAXIS_REQUIRE_NATIVE_SANDBOX=1 to require)"
+        : false)
+  },
   async (t) => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-win-live-"));
     const ws = path.join(base, "workspace");
