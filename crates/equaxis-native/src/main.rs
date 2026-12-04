@@ -1,3 +1,4 @@
+mod checkpoint_engine;
 mod fs_engine;
 mod git_engine;
 mod path_guard;
@@ -162,6 +163,14 @@ fn dispatch_request(
         }
         "git.discard" => to_json(git_engine::git_discard(decode_params(params)?)?),
         "git.discardHunk" => to_json(git_engine::git_discard_hunk(decode_params(params)?)?),
+        "checkpoint.snapshot" => {
+            to_json(checkpoint_engine::checkpoint_snapshot(decode_params(params)?)?)
+        }
+        "checkpoint.list" => to_json(checkpoint_engine::checkpoint_list(decode_params(params)?)?),
+        "checkpoint.diff" => to_json(checkpoint_engine::checkpoint_diff(decode_params(params)?)?),
+        "checkpoint.restore" => {
+            to_json(checkpoint_engine::checkpoint_restore(decode_params(params)?)?)
+        }
         "pty.spawn" => to_json(pty.spawn(decode_params(params)?)?),
         "pty.write" => to_json(pty.write(decode_params(params)?)?),
         "pty.resize" => to_json(pty.resize(decode_params(params)?)?),
@@ -407,6 +416,91 @@ mod tests {
 
         let bad_write = dispatch_request("fs.write", serde_json::json!({}), &pty, &sbx).unwrap_err();
         assert!(bad_write.contains("Invalid params"));
+    }
+
+    #[test]
+    fn checkpoint_rpc_validates_params_and_routes_cleanly() {
+        let pty = test_pty();
+        let sbx = test_sandbox();
+
+        for method in [
+            "checkpoint.snapshot",
+            "checkpoint.list",
+            "checkpoint.diff",
+            "checkpoint.restore",
+        ] {
+            let err = dispatch_request(method, serde_json::json!({}), &pty, &sbx).unwrap_err();
+            assert!(
+                err.contains("Invalid params"),
+                "expected Invalid params for {}, got: {}",
+                method,
+                err
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!("equaxis-main-chk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp ws");
+        std::fs::write(tmp.join("hello.txt"), "v1\n").expect("write sample");
+        let cwd = tmp.to_string_lossy().into_owned();
+
+        // 校验必填字段与路径穿越拒绝
+        let missing_from = dispatch_request(
+            "checkpoint.diff",
+            serde_json::json!({ "cwd": cwd }),
+            &pty,
+            &sbx,
+        )
+        .unwrap_err();
+        assert!(missing_from.contains("Invalid params"));
+
+        let missing_id = dispatch_request(
+            "checkpoint.restore",
+            serde_json::json!({ "cwd": cwd }),
+            &pty,
+            &sbx,
+        )
+        .unwrap_err();
+        assert!(missing_id.contains("Invalid params"));
+
+        let bad_shadow = dispatch_request(
+            "checkpoint.snapshot",
+            serde_json::json!({ "cwd": cwd, "shadowDir": "../outside.git" }),
+            &pty,
+            &sbx,
+        )
+        .unwrap_err();
+        assert!(bad_shadow.contains("Parent traversal"));
+
+        let bad_limit = dispatch_request(
+            "checkpoint.list",
+            serde_json::json!({ "cwd": cwd, "limit": 0 }),
+            &pty,
+            &sbx,
+        )
+        .unwrap_err();
+        assert!(bad_limit.contains("limit must be > 0"));
+
+        // 正常调度闭环校验
+        let snap = dispatch_request(
+            "checkpoint.snapshot",
+            serde_json::json!({ "cwd": cwd, "label": "rpc-ok" }),
+            &pty,
+            &sbx,
+        )
+        .expect("checkpoint.snapshot ok");
+        assert_eq!(snap["fileCount"], Value::from(1));
+        assert_eq!(snap["label"], Value::String("rpc-ok".to_string()));
+
+        let listed = dispatch_request(
+            "checkpoint.list",
+            serde_json::json!({ "cwd": cwd }),
+            &pty,
+            &sbx,
+        )
+        .expect("checkpoint.list ok");
+        assert_eq!(listed["checkpoints"].as_array().map(|a| a.len()), Some(1));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

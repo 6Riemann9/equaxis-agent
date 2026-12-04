@@ -10,3 +10,4 @@ export * from "./ssh-backend.mjs";
 export * from "./container-session.mjs";
 export * from "./executor.mjs";
 export * from "./session.mjs";
+export * from "./shadow-checkpoint.mjs";
