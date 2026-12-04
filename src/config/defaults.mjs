@@ -253,7 +253,11 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     }
   },
   desktop: {
-    home: ""
+    home: "",
+    instructions: "",
+    defaultPermissionMode: "",
+    worktreeLocation: "project-local",
+    env: {}
   }
 });
 

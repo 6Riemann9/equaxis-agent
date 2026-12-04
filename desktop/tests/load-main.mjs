@@ -44,6 +44,7 @@ export async function loadMainModule(name) {
         "desktop-extras.ts",
         "desktop-settings.ts",
         "model-config-service.ts",
+        "projects-service.ts",
         "agent-bridge.ts",
         "desktop-runtime.ts",
         "bridge-server.ts"

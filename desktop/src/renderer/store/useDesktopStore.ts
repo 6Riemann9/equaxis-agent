@@ -27,7 +27,9 @@ import {
   type PermissionMode,
   type PreviewServerState,
   type PromptImageAttachment,
+  type RegisteredProjectItem,
   type ScheduledTaskItem,
+  type SessionDetailPayload,
   type SessionMetaOverride,
   type SideChatMessage,
   type SidebarView,
@@ -393,6 +395,7 @@ export interface DesktopState {
   sidebarWidth: number;
   settingsOpen: boolean;
   settingsActiveTab: string;
+  settingsSelectedProject: string | null;
   commandPaletteOpen: boolean;
 
   // Preferences & Unified Settings
@@ -427,6 +430,7 @@ export interface DesktopState {
   bootstrap: BootstrapPayload | null;
   cwd: string;
   recentWorkspaces: string[];
+  registeredProjects: RegisteredProjectItem[];
   gitStatus: GitStatusResult | null;
   gitDiff: GitDiffResult | null;
   worktrees: GitWorktreeInfo[];
@@ -445,6 +449,7 @@ export interface DesktopState {
   sessions: DesktopSessionInfo[];
   activeSessionId: string | null;
   activeSessionPath: string | null;
+  activeSessionCwd: string;
   splitSessionId: string | null;
   sessionMeta: Record<string, SessionMetaOverride>;
   sessionFilter: SessionFilter;
@@ -488,7 +493,9 @@ export interface DesktopState {
   setSidebarWidth: (width: number) => void;
   setSettingsOpen: (open: boolean) => void;
   setSettingsActiveTab: (tab: string) => void;
+  setSettingsSelectedProject: (projectPath: string | null) => void;
   openSettingsAt: (tab?: string) => void;
+  openProjectSettings: (projectPath: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
 
   // Preferences & Settings actions
@@ -544,6 +551,10 @@ export interface DesktopState {
   switchWorkspace: (nextCwd: string) => Promise<void>;
   pickWorkspaceDirectory: () => Promise<void>;
   refreshWorkspace: (targetCwd?: string) => Promise<void>;
+  refreshProjects: () => Promise<void>;
+  addProject: (path?: string, name?: string) => Promise<RegisteredProjectItem | null>;
+  updateProject: (projectPath: string, patch: { name?: string; pinned?: boolean }) => Promise<void>;
+  removeProject: (projectPath: string) => Promise<void>;
   refreshGit: (targetCwd?: string) => Promise<void>;
   refreshFileTree: (targetCwd?: string) => Promise<void>;
   refreshGovernance: (targetCwd?: string) => Promise<void>;
@@ -555,7 +566,12 @@ export interface DesktopState {
   removeWorktree: (worktreePath: string, force?: boolean) => Promise<void>;
 
   // Session & meta actions
-  selectSession: (session: DesktopSessionInfo, opts?: { split?: boolean }) => Promise<void>;
+  selectSession: (
+    session: DesktopSessionInfo,
+    opts?: { split?: boolean; keepWorkspace?: boolean }
+  ) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  createUnassignedSession: () => Promise<DesktopSessionInfo | null>;
   setSplitSessionId: (sessionId: string | null) => void;
   setSessionFilter: (filter: SessionFilter) => void;
   setSessionGroupBy: (groupBy: SessionGroupBy) => void;
@@ -644,6 +660,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   sidebarWidth: 240,
   settingsOpen: false,
   settingsActiveTab: "general",
+  settingsSelectedProject: null,
   commandPaletteOpen: false,
 
   settings: DEFAULT_CLIENT_SETTINGS,
@@ -673,6 +690,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   bootstrap: null,
   cwd: "",
   recentWorkspaces: [],
+  registeredProjects: [],
   gitStatus: null,
   gitDiff: null,
   worktrees: [],
@@ -689,6 +707,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
   sessions: [],
   activeSessionId: null,
   activeSessionPath: null,
+  activeSessionCwd: "",
   splitSessionId: null,
   sessionMeta: {},
   sessionFilter: "active",
@@ -771,13 +790,15 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     }
 
     try {
-      const [bootstrap, models, sessionMeta, sshHosts, serverSettings] = await Promise.all([
-        api.getBootstrap(),
-        api.modelsList().catch(() => [] as ModelDescriptor[]),
-        api.sessionMetaList().catch(() => ({} as Record<string, SessionMetaOverride>)),
-        api.sshHostsList().catch(() => [] as SshHostEntry[]),
-        api.settingsGet().catch(() => null)
-      ]);
+      const [bootstrap, models, sessionMeta, sshHosts, serverSettings, registeredProjects] =
+        await Promise.all([
+          api.getBootstrap(),
+          api.modelsList().catch(() => [] as ModelDescriptor[]),
+          api.sessionMetaList().catch(() => ({} as Record<string, SessionMetaOverride>)),
+          api.sshHostsList().catch(() => [] as SshHostEntry[]),
+          api.settingsGet().catch(() => null),
+          api.projectsList().catch(() => [] as RegisteredProjectItem[])
+        ]);
 
       const initialCwd = bootstrap.defaultCwd || "";
       const defaultModel =
@@ -816,7 +837,10 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         bootstrapping: false,
         bootstrap,
         cwd: initialCwd,
+        activeSessionCwd: initialCwd,
         recentWorkspaces: bootstrap.recentWorkspaces ?? (initialCwd ? [initialCwd] : []),
+        registeredProjects,
+        settingsSelectedProject: registeredProjects[0]?.path ?? (initialCwd || null),
         models,
         activeModel: defaultModel,
         sessionMeta: sessionMeta ?? {},
@@ -898,11 +922,18 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     set({ sidebarWidth: Math.max(216, Math.min(420, Math.round(sidebarWidth))) }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setSettingsActiveTab: (settingsActiveTab) => set({ settingsActiveTab }),
+  setSettingsSelectedProject: (settingsSelectedProject) => set({ settingsSelectedProject }),
   openSettingsAt: (tab) =>
     set((state) => ({
       settingsOpen: true,
       settingsActiveTab: tab ?? state.settingsActiveTab
     })),
+  openProjectSettings: (projectPath) =>
+    set({
+      settingsOpen: true,
+      settingsActiveTab: "projects",
+      settingsSelectedProject: projectPath
+    }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
 
   updateSettings: async (patch) => {
@@ -1215,6 +1246,54 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     await get().openFileEditor(relPath);
   },
 
+  refreshProjects: async () => {
+    const registeredProjects = await getDesktopClient()
+      .projectsList()
+      .catch(() => get().registeredProjects);
+    set((state) => {
+      const keepSelected =
+        state.settingsSelectedProject &&
+        registeredProjects.some((p) => p.path === state.settingsSelectedProject);
+      return {
+        registeredProjects,
+        settingsSelectedProject: keepSelected
+          ? state.settingsSelectedProject
+          : registeredProjects[0]?.path ?? state.settingsSelectedProject
+      };
+    });
+  },
+
+  addProject: async (projectPath, name) => {
+    const res = await getDesktopClient().projectsAdd({
+      ...(projectPath ? { path: projectPath } : {}),
+      ...(name ? { name } : {})
+    });
+    set((state) => ({
+      registeredProjects: res.projects,
+      settingsSelectedProject: res.project?.path ?? state.settingsSelectedProject
+    }));
+    return res.project;
+  },
+
+  updateProject: async (projectPath, patch) => {
+    const registeredProjects = await getDesktopClient().projectsUpdate({
+      projectPath,
+      ...patch
+    });
+    set({ registeredProjects });
+  },
+
+  removeProject: async (projectPath) => {
+    const registeredProjects = await getDesktopClient().projectsRemove({ projectPath });
+    set((state) => ({
+      registeredProjects,
+      settingsSelectedProject:
+        state.settingsSelectedProject === projectPath
+          ? registeredProjects[0]?.path ?? null
+          : state.settingsSelectedProject
+    }));
+  },
+
   switchWorkspace: async (nextCwd) => {
     const trimmed = nextCwd.trim();
     if (!trimmed) return;
@@ -1226,6 +1305,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
     const prevRecent = get().recentWorkspaces.filter((p) => p !== trimmed);
     set({
       cwd: trimmed,
+      activeSessionCwd: trimmed,
       recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8),
       previewFile: null,
       activeEditorPath: null
@@ -1234,7 +1314,29 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       .switchWorkspace?.({ cwd: trimmed })
       .catch(() => undefined);
     if (workspaceEpoch !== epoch) return;
-    await get().refreshWorkspace(trimmed);
+    await Promise.all([get().refreshWorkspace(trimmed), get().refreshProjects()]);
+    if (workspaceEpoch !== epoch) return;
+
+    try {
+      const projCfg = await getDesktopClient().projectConfigGet({ projectPath: trimmed });
+      if (workspaceEpoch !== epoch) return;
+      if (projCfg.defaultPermissionMode) {
+        const sandboxed = Boolean(get().bootstrap?.sandboxed);
+        if (projCfg.defaultPermissionMode !== "bypass" || sandboxed) {
+          await get().setPermissionMode(projCfg.defaultPermissionMode);
+        }
+      }
+      if (projCfg.defaultProvider && projCfg.defaultModel) {
+        const matched = get().models.find(
+          (m) => m.provider === projCfg.defaultProvider && m.id === projCfg.defaultModel
+        );
+        if (matched) {
+          set({ activeModel: { provider: matched.provider, id: matched.id } });
+        }
+      }
+    } catch {
+      // ignore missing/invalid per-project overrides during switch
+    }
   },
 
   pickWorkspaceDirectory: async () => {
@@ -1508,6 +1610,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       return {
         activeSessionId: session.id,
         activeSessionPath: session.path,
+        activeSessionCwd: session.cwd || state.cwd,
         splitSessionId: state.splitSessionId === session.id ? null : state.splitSessionId,
         sidebarView: "sessions",
         permissionMode: session.permissionMode ?? state.permissionMode,
@@ -1516,7 +1619,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       };
     });
 
-    if (session.cwd && session.cwd !== get().cwd) {
+    if (!opts?.keepWorkspace && session.cwd && session.cwd !== get().cwd) {
       const swEpoch = ++workspaceEpoch;
       gitRefreshEpoch++;
       fileTreeRefreshEpoch++;
@@ -1671,6 +1774,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       sessions: [detail.session, ...state.sessions.filter((s) => s.id !== detail.session.id)],
       activeSessionId: detail.session.id,
       activeSessionPath: detail.session.path,
+      activeSessionCwd: detail.session.cwd || state.cwd,
       sidebarView: "sessions",
       messagesBySession: {
         ...state.messagesBySession,
@@ -1685,6 +1789,55 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       await get().refreshWorkspace(detail.session.cwd || cwd);
     }
 
+    return detail.session;
+  },
+
+  deleteSession: async (sessionId) => {
+    const res = await getDesktopClient().sessionsDelete({ sessionIds: [sessionId] });
+    if (!res.deletedIds.includes(sessionId)) {
+      const reason = res.errors[0]?.error || "Failed to delete session";
+      throw new Error(reason);
+    }
+    set((state) => {
+      const nextMeta = { ...state.sessionMeta };
+      delete nextMeta[sessionId];
+      const nextMessages = { ...state.messagesBySession };
+      delete nextMessages[sessionId];
+      const isRemovingActive = state.activeSessionId === sessionId;
+      return {
+        sessions: state.sessions.filter((s) => s.id !== sessionId),
+        sessionMeta: nextMeta,
+        messagesBySession: nextMessages,
+        activeSessionId: isRemovingActive ? null : state.activeSessionId,
+        activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
+        activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
+        splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId
+      };
+    });
+    void get().refreshProjects();
+  },
+
+  createUnassignedSession: async () => {
+    const api = getDesktopClient();
+    const { permissionMode, executionEnv, selectedSshHost } = get();
+    const detail = await api.sessionsCreateUnassigned({
+      permissionMode,
+      executionEnv,
+      ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
+    });
+    set((state) => ({
+      activeSessionId: detail.session.id,
+      activeSessionPath: detail.session.path,
+      activeSessionCwd: detail.session.cwd || state.cwd,
+      sidebarView: "sessions",
+      settingsOpen: false,
+      messagesBySession: {
+        ...state.messagesBySession,
+        [detail.session.id]: detail.messages
+      },
+      activeModel: detail.model ?? state.activeModel,
+      thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel
+    }));
     return detail.session;
   },
 
@@ -1768,7 +1921,8 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       sessionPath = created.path;
     }
 
-    const cwd = get().cwd;
+    const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
+    const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
     const permissionMode = get().permissionMode;
     const displayText =
       trimmed ||

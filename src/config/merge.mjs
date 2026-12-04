@@ -265,8 +265,18 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       }
     },
     desktop: {
-      ...(base.desktop ?? { home: "" }),
-      ...(normalizedCustom.desktop ?? {})
+      ...(base.desktop ?? {
+        home: "",
+        instructions: "",
+        defaultPermissionMode: "",
+        worktreeLocation: "project-local",
+        env: {}
+      }),
+      ...(normalizedCustom.desktop ?? {}),
+      env: {
+        ...(base.desktop?.env ?? {}),
+        ...(normalizedCustom.desktop?.env ?? {})
+      }
     }
   };
 }

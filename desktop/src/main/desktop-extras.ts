@@ -354,6 +354,31 @@ export function updateSessionMeta(
 }
 
 /**
+ * 在永久删除会话后清理 ui-state 中的关联元数据条目。
+ */
+export function removeSessionMetaEntries(
+  sessionIds: string[],
+  filePath: string = defaultUiStatePath()
+): Record<string, SessionMetaOverride> {
+  if (!Array.isArray(sessionIds) || sessionIds.length === 0) {
+    return listSessionMeta(filePath);
+  }
+  const doc = readUiStateDoc(filePath);
+  let changed = false;
+  for (const rawId of sessionIds) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (id && id in doc.sessionMeta) {
+      delete doc.sessionMeta[id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    atomicWriteJsonFile(filePath, doc);
+  }
+  return listSessionMeta(filePath);
+}
+
+/**
  * 解析单行 SSH 配置文本，保留引号内的空格与字面值，并在引号外遇到 `#` 时截断注释。
  */
 function tokenizeSshConfigLine(rawLine: string): string[] {

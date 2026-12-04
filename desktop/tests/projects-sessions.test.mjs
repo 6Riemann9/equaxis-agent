@@ -1,0 +1,393 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { loadMainModule, repoRoot } from "./load-main.mjs";
+
+const {
+  assertValidSessionFilePath,
+  deleteSessionFileSafe,
+  getPiEncodedSessionDir,
+  isRootFilesystemPath,
+  readProjectRuntimeOverrides,
+  reassignSessionFileSafe
+} = await loadMainModule("projects-service");
+
+const { DesktopRuntime } = await loadMainModule("desktop-runtime");
+
+function makeWorkspaceFixtures(t) {
+  const tmpBase = fs.realpathSync.native(os.tmpdir());
+  const root = fs.mkdtempSync(path.join(tmpBase, "equaxis-proj-sess-"));
+  const homeDir = path.join(root, "home");
+  const agentDir = path.join(homeDir, ".pi", "agent");
+  const projectA = path.join(root, "project-alpha");
+  const projectB = path.join(root, "project-beta");
+  const orphanProject = path.join(root, "project-orphan-gone");
+  const equaxisDir = path.join(homeDir, ".equaxis");
+
+  fs.mkdirSync(path.join(agentDir, "sessions"), { recursive: true });
+  fs.mkdirSync(equaxisDir, { recursive: true });
+  fs.mkdirSync(projectA, { recursive: true });
+  fs.mkdirSync(projectB, { recursive: true });
+  fs.mkdirSync(orphanProject, { recursive: true });
+
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  t.after(() => {
+    if (prevAgentDir === undefined) {
+      delete process.env.PI_CODING_AGENT_DIR;
+    } else {
+      process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const paths = {
+    root,
+    homeDir,
+    agentDir,
+    projectA,
+    projectB,
+    orphanProject,
+    projectsFile: path.join(equaxisDir, "desktop-projects.json"),
+    scratchSessionsDir: path.join(equaxisDir, "scratch-sessions"),
+    uiStateFile: path.join(equaxisDir, "ui-state.json"),
+    settingsFile: path.join(equaxisDir, "desktop-settings.json"),
+    schedulesFile: path.join(equaxisDir, "schedules.json"),
+    sshConfigFile: path.join(homeDir, ".ssh", "config"),
+    connectorPoliciesFile: path.join(equaxisDir, "connector-policies.json"),
+    mcpServersFile: path.join(homeDir, ".mcp.json"),
+    userSkillsDir: path.join(homeDir, ".agents", "skills")
+  };
+
+  function createRuntime(extra = {}) {
+    return new DesktopRuntime({
+      repoRoot,
+      defaultCwd: projectA,
+      piAgentHomeDir: homeDir,
+      projectsFile: paths.projectsFile,
+      scratchSessionsDir: paths.scratchSessionsDir,
+      uiStateFile: paths.uiStateFile,
+      settingsFile: paths.settingsFile,
+      schedulesFile: paths.schedulesFile,
+      sshConfigFile: paths.sshConfigFile,
+      connectorPoliciesFile: paths.connectorPoliciesFile,
+      mcpServersFile: paths.mcpServersFile,
+      userSkillsDir: paths.userSkillsDir,
+      autoStartScheduleRunner: false,
+      ...extra
+    });
+  }
+
+  return { ...paths, createRuntime };
+}
+
+test("persistent project registry restores, pins, renames, removes, and rejects root paths", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const rt1 = fx.createRuntime();
+  t.after(async () => {
+    await rt1.dispose();
+  });
+
+  const bootProjects = await rt1.projectsList();
+  assert.equal(bootProjects.length, 1);
+  assert.equal(path.resolve(bootProjects[0].path), path.resolve(fx.projectA));
+
+  // 添加项目 B 并置顶 + 重命名
+  const added = await rt1.projectsAdd({ path: fx.projectB, name: "Beta Core" });
+  assert.equal(added.project?.name, "Beta Core");
+  await rt1.projectsUpdate({ projectPath: fx.projectB, pinned: true, name: "Beta Pinned" });
+
+  // 拦截文件系统根目录注册
+  const rootPath = path.parse(fx.projectA).root;
+  assert.equal(isRootFilesystemPath(rootPath), true);
+  await assert.rejects(() => rt1.projectsAdd({ path: rootPath }), /root directory/i);
+
+  // 写入一个已失效目录到注册表，模拟磁盘目录被移动或删除后的宽容加载
+  const missingDir = path.join(fx.root, "deleted-proj");
+  fs.mkdirSync(missingDir, { recursive: true });
+  await rt1.projectsAdd({ path: missingDir, name: "Gone Project" });
+  fs.rmSync(missingDir, { recursive: true, force: true });
+
+  // 第二次启动全新 DesktopRuntime 实例，验证持久化和状态富化
+  const rt2 = fx.createRuntime();
+  t.after(async () => {
+    await rt2.dispose();
+  });
+
+  const restored = await rt2.projectsList();
+  assert.equal(restored[0].name, "Beta Pinned");
+  assert.equal(restored[0].pinned, true);
+  const goneItem = restored.find((p) => p.name === "Gone Project");
+  assert.ok(goneItem);
+  assert.equal(goneItem.exists, false);
+
+  // 移出列表后不会删除磁盘上的 projectB 目录
+  await rt2.projectsRemove({ projectPath: fx.projectB });
+  assert.equal(fs.existsSync(fx.projectB), true);
+  const afterRemove = await rt2.projectsList();
+  assert.equal(
+    afterRemove.some((p) => path.resolve(p.path) === path.resolve(fx.projectB)),
+    false
+  );
+});
+
+test("per-project config validates equaxis schema, blocks dangerous env vars, and computes envSignature", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const rt = fx.createRuntime();
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  const updated = await rt.projectConfigUpdate({
+    projectPath: fx.projectA,
+    patch: {
+      instructions: "Always run desktop unit tests.",
+      defaultProvider: "openai",
+      defaultModel: "gpt-4.1",
+      defaultPermissionMode: "acceptEdits",
+      runtimeProfile: "full",
+      reliabilityMode: "audit",
+      worktreeEnabled: false,
+      worktreeLocation: "global-root",
+      env: [
+        { key: "CUSTOM_API_FLAG", value: "enabled" },
+        { key: "FEATURE_TIER", value: "v2" }
+      ]
+    }
+  });
+
+  assert.equal(updated.instructions, "Always run desktop unit tests.");
+  assert.equal(updated.defaultProvider, "openai");
+  assert.equal(updated.defaultModel, "gpt-4.1");
+  assert.equal(updated.defaultPermissionMode, "acceptEdits");
+  assert.equal(updated.runtimeProfile, "full");
+  assert.equal(updated.reliabilityMode, "audit");
+  assert.equal(updated.worktreeEnabled, false);
+  assert.equal(updated.worktreeLocation, "global-root");
+  assert.deepEqual(updated.env, [
+    { key: "CUSTOM_API_FLAG", value: "enabled" },
+    { key: "FEATURE_TIER", value: "v2" }
+  ]);
+  assert.equal(updated.hasEquaxisConfig, true);
+  assert.equal(updated.hasPiSettings, true);
+
+  // 拒绝危险环境变量写入
+  for (const dangerousKey of ["PATH", "NODE_OPTIONS", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "EQUAXIS_TOKEN", "HOME"]) {
+    await assert.rejects(
+      () =>
+        rt.projectConfigUpdate({
+          projectPath: fx.projectA,
+          patch: { env: [{ key: dangerousKey, value: "evil" }] }
+        }),
+      /blocked for security reasons/i
+    );
+  }
+
+  // 拒绝非法 schema 值
+  await assert.rejects(
+    () =>
+      rt.projectConfigUpdate({
+        projectPath: fx.projectA,
+        patch: { reliabilityMode: "invalid-mode" }
+      }),
+    /Invalid reliabilityMode/i
+  );
+
+  // 手动在磁盘注入危险 env 时，readProjectRuntimeOverrides 也必须二次过滤
+  const equaxisFile = path.join(fx.projectA, ".pi", "equaxis.json");
+  const diskJson = JSON.parse(fs.readFileSync(equaxisFile, "utf8"));
+  diskJson.desktop.env.PATH = "/tmp/hijack";
+  diskJson.desktop.env.NODE_OPTIONS = "--require=/tmp/bad.js";
+  diskJson.desktop.env.EQUAXIS_INTERNAL = "1";
+  fs.writeFileSync(equaxisFile, JSON.stringify(diskJson, null, 2), "utf8");
+
+  const rtOverrides1 = readProjectRuntimeOverrides(fx.projectA);
+  assert.equal(rtOverrides1.instructions, "Always run desktop unit tests.");
+  assert.equal(rtOverrides1.env.CUSTOM_API_FLAG, "enabled");
+  assert.equal(rtOverrides1.env.PATH, undefined);
+  assert.equal(rtOverrides1.env.NODE_OPTIONS, undefined);
+  assert.equal(rtOverrides1.env.EQUAXIS_INTERNAL, undefined);
+
+  // env 修改后 envSignature 应发生确定性变化
+  await rt.projectConfigUpdate({
+    projectPath: fx.projectA,
+    patch: { env: [{ key: "CUSTOM_API_FLAG", value: "changed" }] }
+  });
+  const rtOverrides2 = readProjectRuntimeOverrides(fx.projectA);
+  assert.notEqual(rtOverrides1.envSignature, rtOverrides2.envSignature);
+});
+
+test("unassigned sessions, orphan aggregation, JSONL reassign, export, delete, and path security", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const rt = fx.createRuntime();
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  await rt.projectsAdd({ path: fx.projectB, name: "Beta" });
+
+  // 1. 创建未归属临时会话（不应把 scratchSessionsDir 注册为项目）
+  const scratchDetail = await rt.sessionsCreateUnassigned({ permissionMode: "default" });
+  const scratchId = scratchDetail.session.id;
+  assert.equal(
+    path.resolve(scratchDetail.session.cwd),
+    path.resolve(fx.scratchSessionsDir)
+  );
+  // 写入完整 Pi v3 header 与一条模拟对话条目，方便导出与磁盘迁移验证
+  const scratchLines = [];
+  if (!fs.existsSync(scratchDetail.session.path)) {
+    scratchLines.push(
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id: scratchId,
+        timestamp: scratchDetail.session.createdAt,
+        cwd: scratchDetail.session.cwd
+      })
+    );
+  }
+  scratchLines.push(
+    JSON.stringify({
+      type: "message",
+      id: "msg1",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "Hello unassigned scratch session" }],
+        timestamp: Date.now()
+      }
+    })
+  );
+  fs.mkdirSync(path.dirname(scratchDetail.session.path), { recursive: true });
+  fs.appendFileSync(scratchDetail.session.path, `${scratchLines.join("\n")}\n`, "utf8");
+
+  // 2. 创建项目 A 会话与一个即将被删除目录的孤立会话
+  const projADetail = await rt.sessionsCreate({ cwd: fx.projectA });
+  await rt.projectsAdd({ path: fx.orphanProject, name: "Temp Orphan" });
+  const orphanDetail = await rt.sessionsCreate({ cwd: fx.orphanProject });
+  fs.mkdirSync(path.dirname(orphanDetail.session.path), { recursive: true });
+  fs.writeFileSync(
+    orphanDetail.session.path,
+    `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: orphanDetail.session.id,
+      timestamp: orphanDetail.session.createdAt,
+      cwd: fx.orphanProject
+    })}\n`,
+    "utf8"
+  );
+  await rt.projectsRemove({ projectPath: fx.orphanProject });
+  fs.rmSync(fx.orphanProject, { recursive: true, force: true });
+
+  // 不应污染项目列表（scratchSessionsDir 不会出现在 projectsList）
+  const projs = await rt.projectsList();
+  assert.equal(
+    projs.some((p) => path.resolve(p.path) === path.resolve(fx.scratchSessionsDir)),
+    false
+  );
+
+  // 3. 验证全量聚合与筛选
+  const allEntries = await rt.sessionsListAll();
+  const scratchEntry = allEntries.find((s) => s.id === scratchId);
+  const projAEntry = allEntries.find((s) => s.id === projADetail.session.id);
+  const orphanEntry = allEntries.find((s) => s.id === orphanDetail.session.id);
+
+  assert.ok(scratchEntry);
+  assert.equal(scratchEntry.isScratchSession, true);
+  assert.equal(scratchEntry.isUnassigned, true);
+
+  assert.ok(projAEntry);
+  assert.equal(projAEntry.isUnassigned, false);
+  assert.equal(projAEntry.cwdExists, true);
+
+  assert.ok(orphanEntry);
+  assert.equal(orphanEntry.cwdExists, false);
+  assert.equal(orphanEntry.isUnassigned, true);
+
+  const unassignedOnly = await rt.sessionsListAll({ filter: "unassigned" });
+  assert.equal(unassignedOnly.some((s) => s.id === scratchId), true);
+  assert.equal(unassignedOnly.some((s) => s.id === orphanDetail.session.id), true);
+  assert.equal(unassignedOnly.some((s) => s.id === projADetail.session.id), false);
+
+  // 4. 导出 JSON / Markdown
+  const exportedMd = await rt.sessionsExport({ sessionId: scratchId, format: "markdown" });
+  assert.match(exportedMd.fileName, /\.md$/);
+  assert.match(exportedMd.content, /Hello unassigned scratch session/);
+  const exportedJson = await rt.sessionsExport({ sessionId: scratchId, format: "json" });
+  assert.match(exportedJson.fileName, /\.json$/);
+  const parsedExport = JSON.parse(exportedJson.content);
+  assert.equal(parsedExport.session.id, scratchId);
+
+  // 5. 重绑迁移：将 scratch 会话迁移至 Project B
+  const oldScratchPath = scratchEntry.path;
+  const reassignRes = await rt.sessionsReassign({
+    sessionId: scratchId,
+    targetCwd: fx.projectB
+  });
+  assert.equal(reassignRes.ok, true);
+  assert.equal(path.resolve(reassignRes.session.cwd), path.resolve(fx.projectB));
+  assert.equal(reassignRes.session.isScratchSession, false);
+  assert.equal(reassignRes.session.isUnassigned, false);
+  assert.equal(fs.existsSync(oldScratchPath), false);
+  assert.equal(fs.existsSync(reassignRes.session.path), true);
+  assert.equal(
+    fs.realpathSync.native(path.dirname(reassignRes.session.path)),
+    fs.realpathSync.native(getPiEncodedSessionDir(fx.projectB, fx.homeDir))
+  );
+  const headerLine = JSON.parse(
+    fs.readFileSync(reassignRes.session.path, "utf8").split("\n")[0]
+  );
+  assert.equal(path.resolve(headerLine.cwd), path.resolve(fx.projectB));
+
+  // 6. 永久删除：写一条 sessionMeta 置顶记录，再删除 orphan 会话验证文件与元数据一并清除
+  await rt.sessionMetaUpdate({
+    sessionId: orphanDetail.session.id,
+    patch: { pinned: true, customName: "Soon Deleted" }
+  });
+  const delRes = await rt.sessionsDelete({ sessionIds: [orphanDetail.session.id] });
+  assert.equal(delRes.ok, true);
+  assert.deepEqual(delRes.deletedIds, [orphanDetail.session.id]);
+  assert.equal(fs.existsSync(orphanDetail.session.path), false);
+  const metaAfter = await rt.sessionMetaList();
+  assert.equal(metaAfter[orphanDetail.session.id], undefined);
+
+  // 7. 安全边界校验：拦截 sessions 目录外部文件、伪装 header 与 symlink
+  const outsideJsonl = path.join(fx.root, "outside.jsonl");
+  fs.writeFileSync(
+    outsideJsonl,
+    `${JSON.stringify({ type: "session", version: 3, id: "fake", cwd: fx.projectA })}\n`,
+    "utf8"
+  );
+  assert.throws(() => deleteSessionFileSafe(outsideJsonl, fx.homeDir), /outside Pi sessions/i);
+
+  const nonSessionJsonl = path.join(getPiEncodedSessionDir(fx.projectA, fx.homeDir), "not-a-session.jsonl");
+  fs.mkdirSync(path.dirname(nonSessionJsonl), { recursive: true });
+  fs.writeFileSync(nonSessionJsonl, `${JSON.stringify({ type: "other" })}\n`, "utf8");
+  assert.throws(
+    () =>
+      reassignSessionFileSafe({
+        sessionPath: nonSessionJsonl,
+        targetCwd: fx.projectB,
+        piAgentHomeDir: fx.homeDir
+      }),
+    /not a valid Pi session/i
+  );
+
+  const symlinkPath = path.join(getPiEncodedSessionDir(fx.projectA, fx.homeDir), "sym-link.jsonl");
+  try {
+    fs.symlinkSync(outsideJsonl, symlinkPath);
+    assert.throws(
+      () => assertValidSessionFilePath(symlinkPath, fx.homeDir),
+      /symbolic link/i
+    );
+  } catch (err) {
+    if (err?.code !== "EPERM" && err?.code !== "EACCES") {
+      throw err;
+    }
+  }
+});

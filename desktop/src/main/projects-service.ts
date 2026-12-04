@@ -1,0 +1,1075 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type {
+  DesktopSessionInfo,
+  GlobalSessionEntry,
+  ModelDescriptor,
+  PermissionMode,
+  ProjectConfigData,
+  ProjectConfigPatch,
+  ProjectEnvEntry,
+  RegisteredProjectItem,
+  ReliabilityMode,
+  RuntimeProfileId,
+  SessionDetailPayload,
+  SessionExportResult,
+  SessionMetaOverride,
+  WorktreeLocationMode
+} from "../shared/protocol.js";
+import { atomicWriteJsonFile } from "./desktop-extras.js";
+import { importRepoModule, resolveRepoRoot } from "./paths.js";
+
+export interface StoredProjectRecord {
+  id: string;
+  name: string;
+  path: string;
+  pinned: boolean;
+  lastOpenedAt: number;
+  addedAt: number;
+}
+
+interface ProjectRegistryDoc {
+  version: 1;
+  projects: StoredProjectRecord[];
+}
+
+export interface ProjectRuntimeOverrides {
+  instructions: string;
+  env: Record<string, string>;
+  envSignature: string;
+}
+
+interface EquaxisConfigModule {
+  DEFAULT_EQUAXIS_CONFIG: Record<string, any>;
+  loadEquaxisConfigLayers: (
+    cwd: string,
+    options?: Record<string, unknown>
+  ) => {
+    defaults: Record<string, any>;
+    bundled: Record<string, any>;
+    global: Record<string, any>;
+    project: Record<string, any>;
+    effective: Record<string, any>;
+  };
+  mergeConfig: (base: Record<string, any>, override: Record<string, any>) => Record<string, any>;
+  migrateEquaxisConfig: (raw: Record<string, any>) => Record<string, any>;
+  validateEquaxisConfig: (config: unknown, configPath?: string) => void;
+}
+
+const MAX_REGISTERED_PROJECTS = 40;
+const MAX_PROJECT_ENV_VARS = 64;
+const MAX_ENV_VALUE_LENGTH = 16_384;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+const VALID_PERMISSION_MODES = new Set<PermissionMode>([
+  "default",
+  "acceptEdits",
+  "plan",
+  "auto",
+  "dontAsk",
+  "bypass"
+]);
+
+const VALID_RUNTIME_PROFILES = new Set<RuntimeProfileId>([
+  "raw",
+  "minimal",
+  "standard",
+  "full"
+]);
+
+const VALID_RELIABILITY_MODES = new Set<ReliabilityMode>([
+  "enforce",
+  "audit",
+  "off"
+]);
+
+const VALID_WORKTREE_LOCATIONS = new Set<WorktreeLocationMode>([
+  "project-local",
+  "global-root"
+]);
+
+const DANGEROUS_ENV_KEYS = new Set<string>([
+  "PATH",
+  "PATHEXT",
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "ELECTRON_RUN_AS_NODE",
+  "COMSPEC",
+  "SHELL",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PI_CODING_AGENT_DIR",
+  "TEMP",
+  "TMP",
+  "TMPDIR"
+]);
+
+const DANGEROUS_ENV_PREFIXES = ["DYLD_", "EQUAXIS_", "LD_"] as const;
+
+export function defaultProjectsFilePath(): string {
+  return path.join(os.homedir(), ".equaxis", "desktop-projects.json");
+}
+
+export function defaultScratchSessionsDir(): string {
+  return path.join(os.homedir(), ".equaxis", "scratch-sessions");
+}
+
+export function normalizePathForCompare(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const root = path.parse(resolved).root;
+  const trimmed =
+    resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+export function isRootFilesystemPath(targetPath: string): boolean {
+  const resolved = path.resolve(targetPath);
+  const parsed = path.parse(resolved);
+  return normalizePathForCompare(resolved) === normalizePathForCompare(parsed.root);
+}
+
+export function isExistingDirectory(targetPath: string): boolean {
+  try {
+    return fs.statSync(targetPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveRealOrResolved(targetPath: string): string {
+  try {
+    return fs.realpathSync.native(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+export function isSameOrInsidePathNormalized(
+  rootDir: string,
+  candidatePath: string
+): boolean {
+  const normRoot = normalizePathForCompare(resolveRealOrResolved(rootDir));
+  const normCandidate = normalizePathForCompare(resolveRealOrResolved(candidatePath));
+  const rel = path.relative(normRoot, normCandidate);
+  if (rel === "") return true;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+export function getPiSessionsRootDir(piUserHomeDir?: string): string {
+  const agentDir = piUserHomeDir?.trim()
+    ? path.join(path.resolve(piUserHomeDir.trim()), ".pi", "agent")
+    : process.env.PI_CODING_AGENT_DIR?.trim() ||
+      path.join(os.homedir(), ".pi", "agent");
+  return resolveRealOrResolved(path.join(agentDir, "sessions"));
+}
+
+export function encodePiSessionDirName(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+export function getPiEncodedSessionDir(
+  cwd: string,
+  piAgentHomeDir?: string
+): string {
+  return path.join(getPiSessionsRootDir(piAgentHomeDir), encodePiSessionDirName(cwd));
+}
+
+export function makeProjectId(projectPath: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(normalizePathForCompare(projectPath))
+    .digest("hex")
+    .slice(0, 12);
+}
+
+export function isDangerousEnvKey(key: string): boolean {
+  const upper = key.trim().toUpperCase();
+  if (!upper) return false;
+  if (DANGEROUS_ENV_KEYS.has(upper)) return true;
+  return DANGEROUS_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+/**
+ * 校验并清洗项目级环境变量，阻止覆盖宿主控制与注入型环境变量。
+ */
+export function sanitizeProjectEnvEntries(
+  raw: unknown,
+  strict: boolean
+): { entries: ProjectEnvEntry[]; map: Record<string, string> } {
+  const list: Array<{ key: unknown; value: unknown }> = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        list.push({ key: rec.key, value: rec.value });
+      }
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      list.push({ key, value });
+    }
+  }
+
+  const deduped = new Map<string, string>();
+  for (const item of list) {
+    const key = typeof item.key === "string" ? item.key.trim() : "";
+    if (!key) {
+      if (strict && typeof item.value === "string" && item.value.trim()) {
+        throw new Error("Environment variable name cannot be empty");
+      }
+      continue;
+    }
+    if (!ENV_KEY_RE.test(key)) {
+      if (strict) {
+        throw new Error(`Invalid environment variable name "${key}"`);
+      }
+      continue;
+    }
+    if (isDangerousEnvKey(key)) {
+      if (strict) {
+        throw new Error(`Environment variable "${key}" is blocked for security reasons`);
+      }
+      continue;
+    }
+    const rawVal = item.value === undefined || item.value === null ? "" : String(item.value);
+    if (rawVal.includes("\0") || key.includes("\0")) {
+      if (strict) {
+        throw new Error(`Environment variable "${key}" contains invalid NUL characters`);
+      }
+      continue;
+    }
+    if (rawVal.length > MAX_ENV_VALUE_LENGTH) {
+      if (strict) {
+        throw new Error(`Environment variable "${key}" exceeds ${MAX_ENV_VALUE_LENGTH} characters`);
+      }
+      continue;
+    }
+    if (deduped.size >= MAX_PROJECT_ENV_VARS && !deduped.has(key)) {
+      if (strict) {
+        throw new Error(`At most ${MAX_PROJECT_ENV_VARS} project environment variables are supported`);
+      }
+      break;
+    }
+    deduped.set(key, rawVal);
+  }
+
+  const entries: ProjectEnvEntry[] = [];
+  const map: Record<string, string> = {};
+  for (const [key, value] of deduped.entries()) {
+    entries.push({ key, value });
+    map[key] = value;
+  }
+  return { entries, map };
+}
+
+function readJsonObjectSafe(
+  filePath: string
+): { exists: boolean; data: Record<string, any>; error?: string } {
+  if (!fs.existsSync(filePath)) {
+    return { exists: false, data: {} };
+  }
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        exists: true,
+        data: {},
+        error: `${path.basename(filePath)} must be a JSON object`
+      };
+    }
+    return { exists: true, data: parsed as Record<string, any> };
+  } catch (err) {
+    return {
+      exists: true,
+      data: {},
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
+function sortProjects(items: StoredProjectRecord[]): StoredProjectRecord[] {
+  return [...items].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (b.lastOpenedAt !== a.lastOpenedAt) return b.lastOpenedAt - a.lastOpenedAt;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function enforceProjectCap(items: StoredProjectRecord[]): StoredProjectRecord[] {
+  const sorted = sortProjects(items);
+  if (sorted.length <= MAX_REGISTERED_PROJECTS) return sorted;
+  const pinned = sorted.filter((p) => p.pinned);
+  const unpinned = sorted.filter((p) => !p.pinned);
+  const keepUnpinned = Math.max(0, MAX_REGISTERED_PROJECTS - pinned.length);
+  return sortProjects([...pinned, ...unpinned.slice(0, keepUnpinned)]);
+}
+
+/**
+ * 读取持久化的项目注册表，并自动去重与规范化路径。
+ */
+export function readProjectRegistry(
+  projectsFile: string = defaultProjectsFilePath()
+): StoredProjectRecord[] {
+  const parsed = readJsonObjectSafe(projectsFile);
+  if (!parsed.exists || parsed.error) return [];
+  const rawList = Array.isArray(parsed.data.projects) ? parsed.data.projects : [];
+  const byKey = new Map<string, StoredProjectRecord>();
+  const now = Date.now();
+
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
+    if (!rawPath) continue;
+    const resolved = path.resolve(rawPath);
+    if (isRootFilesystemPath(resolved)) continue;
+    const key = normalizePathForCompare(resolved);
+    const defaultName = path.basename(resolved) || resolved;
+    const name =
+      typeof rec.name === "string" && rec.name.trim()
+        ? rec.name.trim().slice(0, 80)
+        : defaultName;
+    const pinned = Boolean(rec.pinned);
+    const addedAt =
+      typeof rec.addedAt === "number" && Number.isFinite(rec.addedAt) ? rec.addedAt : now;
+    const lastOpenedAt =
+      typeof rec.lastOpenedAt === "number" && Number.isFinite(rec.lastOpenedAt)
+        ? rec.lastOpenedAt
+        : addedAt;
+
+    const prev = byKey.get(key);
+    if (!prev || lastOpenedAt > prev.lastOpenedAt) {
+      byKey.set(key, {
+        id:
+          typeof rec.id === "string" && rec.id.trim()
+            ? rec.id.trim()
+            : makeProjectId(resolved),
+        name,
+        path: resolved,
+        pinned: prev ? prev.pinned || pinned : pinned,
+        addedAt: prev ? Math.min(prev.addedAt, addedAt) : addedAt,
+        lastOpenedAt
+      });
+    }
+  }
+
+  return sortProjects([...byKey.values()]);
+}
+
+export function writeProjectRegistry(
+  projects: StoredProjectRecord[],
+  projectsFile: string = defaultProjectsFilePath()
+): void {
+  const doc: ProjectRegistryDoc = {
+    version: 1,
+    projects: enforceProjectCap(projects)
+  };
+  atomicWriteJsonFile(projectsFile, doc);
+}
+
+/**
+ * 注册或更新已打开/手动添加的项目目录。
+ */
+export function upsertProjectInRegistry(params: {
+  projectPath: string;
+  name?: string;
+  pinned?: boolean;
+  touchLastOpened?: boolean;
+  requireExistingDir?: boolean;
+  projectsFile?: string;
+}): { record: StoredProjectRecord; projects: StoredProjectRecord[] } {
+  const projectsFile = params.projectsFile ?? defaultProjectsFilePath();
+  const resolved = path.resolve(params.projectPath);
+  if (isRootFilesystemPath(resolved)) {
+    throw new Error("Filesystem root directory cannot be registered as a project");
+  }
+  if (params.requireExistingDir !== false && !isExistingDirectory(resolved)) {
+    throw new Error(`Project directory does not exist: ${resolved}`);
+  }
+
+  const key = normalizePathForCompare(resolved);
+  const current = readProjectRegistry(projectsFile);
+  const now = Date.now();
+  const existingIdx = current.findIndex(
+    (entry) => normalizePathForCompare(entry.path) === key
+  );
+
+  const fallbackName = path.basename(resolved) || resolved;
+  const trimmedName = params.name?.trim().slice(0, 80);
+
+  let record: StoredProjectRecord;
+  if (existingIdx !== -1) {
+    const existing = current[existingIdx];
+    record = {
+      ...existing,
+      path: resolved,
+      name: trimmedName || existing.name,
+      pinned: params.pinned !== undefined ? params.pinned : existing.pinned,
+      lastOpenedAt: params.touchLastOpened !== false ? now : existing.lastOpenedAt
+    };
+    current[existingIdx] = record;
+  } else {
+    record = {
+      id: makeProjectId(resolved),
+      name: trimmedName || fallbackName,
+      path: resolved,
+      pinned: Boolean(params.pinned),
+      addedAt: now,
+      lastOpenedAt: now
+    };
+    current.push(record);
+  }
+
+  const next = enforceProjectCap(current);
+  writeProjectRegistry(next, projectsFile);
+  return { record, projects: next };
+}
+
+export function updateProjectInRegistry(params: {
+  projectPath: string;
+  name?: string;
+  pinned?: boolean;
+  projectsFile?: string;
+}): StoredProjectRecord[] {
+  const projectsFile = params.projectsFile ?? defaultProjectsFilePath();
+  const resolved = path.resolve(params.projectPath);
+  const key = normalizePathForCompare(resolved);
+  const current = readProjectRegistry(projectsFile);
+  const idx = current.findIndex((item) => normalizePathForCompare(item.path) === key);
+  if (idx === -1) {
+    throw new Error(`Project is not registered: ${resolved}`);
+  }
+
+  const target = current[idx];
+  const nextName =
+    params.name !== undefined
+      ? params.name.trim().slice(0, 80) || path.basename(target.path) || target.path
+      : target.name;
+
+  current[idx] = {
+    ...target,
+    name: nextName,
+    pinned: params.pinned !== undefined ? params.pinned : target.pinned
+  };
+
+  const next = sortProjects(current);
+  writeProjectRegistry(next, projectsFile);
+  return next;
+}
+
+export function removeProjectFromRegistry(
+  projectPath: string,
+  projectsFile: string = defaultProjectsFilePath()
+): StoredProjectRecord[] {
+  const key = normalizePathForCompare(path.resolve(projectPath));
+  const current = readProjectRegistry(projectsFile);
+  const next = current.filter((item) => normalizePathForCompare(item.path) !== key);
+  writeProjectRegistry(next, projectsFile);
+  return sortProjects(next);
+}
+
+/**
+ * 结合实时会话列表与磁盘配置文件状态，生成带状态徽标的 UI 项目列表。
+ */
+export function enrichRegisteredProjects(
+  records: StoredProjectRecord[],
+  sessions: DesktopSessionInfo[]
+): RegisteredProjectItem[] {
+  const countByPath = new Map<string, number>();
+  for (const session of sessions) {
+    if (!session.cwd) continue;
+    const key = normalizePathForCompare(session.cwd);
+    countByPath.set(key, (countByPath.get(key) ?? 0) + 1);
+  }
+
+  return sortProjects(records).map((rec) => {
+    const exists = isExistingDirectory(rec.path);
+    const hasEquaxisConfig =
+      exists && fs.existsSync(path.join(rec.path, ".pi", "equaxis.json"));
+    const hasPiSettings =
+      exists && fs.existsSync(path.join(rec.path, ".pi", "settings.json"));
+    const sessionCount = countByPath.get(normalizePathForCompare(rec.path)) ?? 0;
+
+    return {
+      ...rec,
+      exists,
+      hasEquaxisConfig,
+      hasPiSettings,
+      sessionCount
+    };
+  });
+}
+
+function readRawProjectConfigData(projectPath: string): {
+  resolved: string;
+  exists: boolean;
+  equaxisConfigPath: string;
+  piSettingsPath: string;
+  equaxisFile: { exists: boolean; data: Record<string, any>; error?: string };
+  piSettingsFile: { exists: boolean; data: Record<string, any>; error?: string };
+} {
+  const resolved = path.resolve(projectPath);
+  const exists = isExistingDirectory(resolved);
+  const equaxisConfigPath = path.join(resolved, ".pi", "equaxis.json");
+  const piSettingsPath = path.join(resolved, ".pi", "settings.json");
+  return {
+    resolved,
+    exists,
+    equaxisConfigPath,
+    piSettingsPath,
+    equaxisFile: readJsonObjectSafe(equaxisConfigPath),
+    piSettingsFile: readJsonObjectSafe(piSettingsPath)
+  };
+}
+
+/**
+ * 读取单个项目的 `.pi/equaxis.json` 与 `.pi/settings.json` 配置（带核心 schema 校验状态）。
+ */
+export async function getProjectConfig(params: {
+  projectPath: string;
+  repoRoot?: string;
+  availableModels: ModelDescriptor[];
+}): Promise<ProjectConfigData> {
+  const repoRoot = params.repoRoot ?? resolveRepoRoot(import.meta.url);
+  const files = readRawProjectConfigData(params.projectPath);
+  const rawEquaxis = files.equaxisFile.data;
+  const rawDesktop =
+    rawEquaxis.desktop && typeof rawEquaxis.desktop === "object"
+      ? (rawEquaxis.desktop as Record<string, any>)
+      : {};
+
+  let effective: Record<string, any> | null = null;
+  let validationError = files.equaxisFile.error ?? files.piSettingsFile.error;
+
+  if (files.exists && !validationError) {
+    try {
+      const mod = await importRepoModule<EquaxisConfigModule>(
+        "src/equaxis-config.mjs",
+        repoRoot
+      );
+      effective = mod.loadEquaxisConfigLayers(files.resolved).effective;
+    } catch (err) {
+      validationError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const runtimeProfileRaw =
+    rawEquaxis.runtime?.profile ?? effective?.runtime?.profile ?? "standard";
+  const runtimeProfile: RuntimeProfileId = VALID_RUNTIME_PROFILES.has(runtimeProfileRaw)
+    ? runtimeProfileRaw
+    : "standard";
+
+  const reliabilityModeRaw =
+    rawEquaxis.reliability?.mode ?? effective?.reliability?.mode ?? "enforce";
+  const reliabilityMode: ReliabilityMode = VALID_RELIABILITY_MODES.has(reliabilityModeRaw)
+    ? reliabilityModeRaw
+    : "enforce";
+
+  const worktreeEnabled =
+    typeof rawEquaxis.subagents?.isolation?.worktree === "boolean"
+      ? rawEquaxis.subagents.isolation.worktree
+      : typeof effective?.subagents?.isolation?.worktree === "boolean"
+        ? effective.subagents.isolation.worktree
+        : true;
+
+  const worktreeLocationRaw = rawDesktop.worktreeLocation ?? "project-local";
+  const worktreeLocation: WorktreeLocationMode = VALID_WORKTREE_LOCATIONS.has(
+    worktreeLocationRaw
+  )
+    ? worktreeLocationRaw
+    : "project-local";
+
+  const permRaw = rawDesktop.defaultPermissionMode ?? "";
+  const defaultPermissionMode: PermissionMode | "" =
+    typeof permRaw === "string" && VALID_PERMISSION_MODES.has(permRaw as PermissionMode)
+      ? (permRaw as PermissionMode)
+      : "";
+
+  const instructions =
+    typeof rawDesktop.instructions === "string" ? rawDesktop.instructions : "";
+  const { entries: env } = sanitizeProjectEnvEntries(rawDesktop.env, false);
+
+  const defaultProvider =
+    typeof files.piSettingsFile.data.defaultProvider === "string"
+      ? files.piSettingsFile.data.defaultProvider.trim()
+      : "";
+  const defaultModel =
+    typeof files.piSettingsFile.data.defaultModel === "string"
+      ? files.piSettingsFile.data.defaultModel.trim()
+      : "";
+
+  return {
+    projectPath: files.resolved,
+    exists: files.exists,
+    equaxisConfigPath: files.equaxisConfigPath,
+    piSettingsPath: files.piSettingsPath,
+    hasEquaxisConfig: files.equaxisFile.exists,
+    hasPiSettings: files.piSettingsFile.exists,
+    instructions,
+    defaultProvider,
+    defaultModel,
+    defaultPermissionMode,
+    runtimeProfile,
+    reliabilityMode,
+    worktreeEnabled,
+    worktreeLocation,
+    env,
+    availableModels: params.availableModels,
+    ...(validationError ? { validationError } : {})
+  };
+}
+
+function isPlainEmptyObject(value: unknown): boolean {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value as Record<string, unknown>).length === 0
+  );
+}
+
+/**
+ * 保存项目覆盖配置，并在落盘前经过 `src/equaxis-config.mjs` 的 `validateEquaxisConfig` 校验。
+ */
+export async function updateProjectConfig(params: {
+  projectPath: string;
+  patch: ProjectConfigPatch;
+  repoRoot?: string;
+  availableModels: ModelDescriptor[];
+}): Promise<ProjectConfigData> {
+  const repoRoot = params.repoRoot ?? resolveRepoRoot(import.meta.url);
+  const files = readRawProjectConfigData(params.projectPath);
+  if (!files.exists || isRootFilesystemPath(files.resolved)) {
+    throw new Error(`Invalid or missing project directory: ${files.resolved}`);
+  }
+  if (files.equaxisFile.error) {
+    throw new Error(`Cannot patch invalid .pi/equaxis.json: ${files.equaxisFile.error}`);
+  }
+
+  const { patch } = params;
+  const candidate = structuredClone(files.equaxisFile.data);
+  let equaxisTouched = false;
+
+  const ensureDesktopObj = (): Record<string, any> => {
+    if (!candidate.desktop || typeof candidate.desktop !== "object" || Array.isArray(candidate.desktop)) {
+      candidate.desktop = {};
+    }
+    return candidate.desktop as Record<string, any>;
+  };
+
+  if (patch.instructions !== undefined) {
+    equaxisTouched = true;
+    const desktopObj = ensureDesktopObj();
+    const cleaned = patch.instructions.replace(/\r\n/g, "\n").trim();
+    if (cleaned) {
+      desktopObj.instructions = cleaned;
+    } else {
+      delete desktopObj.instructions;
+    }
+  }
+
+  if (patch.defaultPermissionMode !== undefined) {
+    equaxisTouched = true;
+    const desktopObj = ensureDesktopObj();
+    if (patch.defaultPermissionMode === "") {
+      delete desktopObj.defaultPermissionMode;
+    } else if (VALID_PERMISSION_MODES.has(patch.defaultPermissionMode)) {
+      desktopObj.defaultPermissionMode = patch.defaultPermissionMode;
+    } else {
+      throw new Error(`Invalid defaultPermissionMode: "${String(patch.defaultPermissionMode)}"`);
+    }
+  }
+
+  if (patch.worktreeLocation !== undefined) {
+    equaxisTouched = true;
+    if (!VALID_WORKTREE_LOCATIONS.has(patch.worktreeLocation)) {
+      throw new Error(`Invalid worktreeLocation: "${String(patch.worktreeLocation)}"`);
+    }
+    ensureDesktopObj().worktreeLocation = patch.worktreeLocation;
+  }
+
+  if (patch.env !== undefined) {
+    equaxisTouched = true;
+    const { entries, map } = sanitizeProjectEnvEntries(patch.env, true);
+    const desktopObj = ensureDesktopObj();
+    if (entries.length > 0) {
+      desktopObj.env = map;
+    } else {
+      delete desktopObj.env;
+    }
+  }
+
+  if (candidate.desktop && isPlainEmptyObject(candidate.desktop)) {
+    delete candidate.desktop;
+  }
+
+  if (patch.runtimeProfile !== undefined) {
+    equaxisTouched = true;
+    if (!VALID_RUNTIME_PROFILES.has(patch.runtimeProfile)) {
+      throw new Error(`Invalid runtimeProfile: "${String(patch.runtimeProfile)}"`);
+    }
+    candidate.runtime = {
+      ...(candidate.runtime && typeof candidate.runtime === "object" ? candidate.runtime : {}),
+      profile: patch.runtimeProfile
+    };
+  }
+
+  if (patch.reliabilityMode !== undefined) {
+    equaxisTouched = true;
+    if (!VALID_RELIABILITY_MODES.has(patch.reliabilityMode)) {
+      throw new Error(`Invalid reliabilityMode: "${String(patch.reliabilityMode)}"`);
+    }
+    candidate.reliability = {
+      ...(candidate.reliability && typeof candidate.reliability === "object"
+        ? candidate.reliability
+        : {}),
+      mode: patch.reliabilityMode
+    };
+  }
+
+  if (patch.worktreeEnabled !== undefined) {
+    equaxisTouched = true;
+    const subagentsObj =
+      candidate.subagents && typeof candidate.subagents === "object"
+        ? { ...candidate.subagents }
+        : {};
+    const isolationObj =
+      subagentsObj.isolation && typeof subagentsObj.isolation === "object"
+        ? { ...subagentsObj.isolation }
+        : {};
+    isolationObj.worktree = Boolean(patch.worktreeEnabled);
+    subagentsObj.isolation = isolationObj;
+    candidate.subagents = subagentsObj;
+  }
+
+  if (equaxisTouched) {
+    const mod = await importRepoModule<EquaxisConfigModule>(
+      "src/equaxis-config.mjs",
+      repoRoot
+    );
+    const layers = mod.loadEquaxisConfigLayers(
+      path.join(os.tmpdir(), "__equaxis_validate_base__")
+    );
+    let base = mod.DEFAULT_EQUAXIS_CONFIG;
+    base = mod.mergeConfig(base, mod.migrateEquaxisConfig(layers.bundled ?? {}));
+    base = mod.mergeConfig(base, mod.migrateEquaxisConfig(layers.global ?? {}));
+    const mergedCandidate = mod.mergeConfig(base, mod.migrateEquaxisConfig(candidate));
+    mod.validateEquaxisConfig(mergedCandidate, files.equaxisConfigPath);
+    atomicWriteJsonFile(files.equaxisConfigPath, candidate);
+  }
+
+  if (patch.defaultProvider !== undefined || patch.defaultModel !== undefined) {
+    if (files.piSettingsFile.error) {
+      throw new Error(`Cannot patch invalid .pi/settings.json: ${files.piSettingsFile.error}`);
+    }
+    const nextPiSettings = structuredClone(files.piSettingsFile.data);
+    const nextProvider = patch.defaultProvider !== undefined
+      ? patch.defaultProvider.trim()
+      : (typeof nextPiSettings.defaultProvider === "string"
+        ? nextPiSettings.defaultProvider.trim()
+        : "");
+    const nextModel = patch.defaultModel !== undefined
+      ? patch.defaultModel.trim()
+      : (typeof nextPiSettings.defaultModel === "string"
+        ? nextPiSettings.defaultModel.trim()
+        : "");
+
+    if (nextProvider && nextModel) {
+      nextPiSettings.defaultProvider = nextProvider;
+      nextPiSettings.defaultModel = nextModel;
+    } else {
+      delete nextPiSettings.defaultProvider;
+      delete nextPiSettings.defaultModel;
+    }
+    atomicWriteJsonFile(files.piSettingsPath, nextPiSettings);
+  }
+
+  return await getProjectConfig({
+    projectPath: files.resolved,
+    repoRoot,
+    availableModels: params.availableModels
+  });
+}
+
+/**
+ * 同步读取项目运行时覆盖（系统指令与安全过滤后的环境变量），供 AgentBridge 在每次发消息前注入。
+ */
+export function readProjectRuntimeOverrides(cwd: string): ProjectRuntimeOverrides {
+  if (!cwd) {
+    return { instructions: "", env: {}, envSignature: "" };
+  }
+  const equaxisPath = path.join(path.resolve(cwd), ".pi", "equaxis.json");
+  const parsed = readJsonObjectSafe(equaxisPath);
+  if (!parsed.exists || parsed.error) {
+    return { instructions: "", env: {}, envSignature: "" };
+  }
+  const desktop =
+    parsed.data.desktop && typeof parsed.data.desktop === "object"
+      ? (parsed.data.desktop as Record<string, any>)
+      : {};
+  const instructions =
+    typeof desktop.instructions === "string" ? desktop.instructions.trim() : "";
+  const { entries, map } = sanitizeProjectEnvEntries(desktop.env, false);
+  const envSignature =
+    entries.length === 0
+      ? ""
+      : entries
+          .map((item) => `${item.key}=${item.value}`)
+          .sort()
+          .join("\n");
+
+  return { instructions, env: map, envSignature };
+}
+
+/**
+ * 校验目标路径是否真实位于 Pi 会话目录之内、未越界符号链接，且首行为有效 Pi session header。
+ */
+export function assertValidSessionFilePath(
+  sessionPath: string,
+  piAgentHomeDir?: string
+): { realPath: string; header: Record<string, any>; restText: string } {
+  const trimmed = sessionPath?.trim();
+  if (!trimmed) {
+    throw new Error("Session file path is required");
+  }
+  if (!fs.existsSync(trimmed)) {
+    throw new Error(`Session file does not exist: ${trimmed}`);
+  }
+  const stat = fs.lstatSync(trimmed);
+  if (stat.isSymbolicLink()) {
+    throw new Error("Refusing to operate on symbolic link session file");
+  }
+  const realPath = fs.realpathSync.native(trimmed);
+  const sessionsRoot = getPiSessionsRootDir(piAgentHomeDir);
+  if (!isSameOrInsidePathNormalized(sessionsRoot, realPath)) {
+    throw new Error("Session file lies outside Pi sessions directory");
+  }
+  if (path.extname(realPath).toLowerCase() !== ".jsonl") {
+    throw new Error("Refusing non-.jsonl session file operation");
+  }
+  const fileStat = fs.statSync(realPath);
+  if (!fileStat.isFile()) {
+    throw new Error("Target session path is not a regular file");
+  }
+
+  const content = fs.readFileSync(realPath, "utf8");
+  const nlIdx = content.indexOf("\n");
+  const firstLine = (nlIdx === -1 ? content : content.slice(0, nlIdx)).replace(/\r$/, "");
+  const restText = nlIdx === -1 ? "" : content.slice(nlIdx + 1);
+  let header: Record<string, any>;
+  try {
+    header = JSON.parse(firstLine) as Record<string, any>;
+  } catch {
+    throw new Error("Session file header is not valid JSON");
+  }
+  if (!header || typeof header !== "object" || header.type !== "session") {
+    throw new Error("Target file is not a valid Pi session JSONL file");
+  }
+
+  return { realPath, header, restText };
+}
+
+export function deleteSessionFileSafe(
+  sessionPath: string,
+  piAgentHomeDir?: string
+): void {
+  const { realPath } = assertValidSessionFilePath(sessionPath, piAgentHomeDir);
+  fs.unlinkSync(realPath);
+}
+
+/**
+ * 将会话文件归属到指定项目目录：重写第 1 行 header.cwd 并原子迁移到对应编码目录。
+ */
+export function reassignSessionFileSafe(params: {
+  sessionPath: string;
+  targetCwd: string;
+  piAgentHomeDir?: string;
+}): { newPath: string; newCwd: string } {
+  const targetResolved = path.resolve(params.targetCwd);
+  if (isRootFilesystemPath(targetResolved) || !isExistingDirectory(targetResolved)) {
+    throw new Error(`Invalid target project directory: ${targetResolved}`);
+  }
+
+  const { realPath, header, restText } = assertValidSessionFilePath(
+    params.sessionPath,
+    params.piAgentHomeDir
+  );
+
+  const nextHeader = { ...header, cwd: targetResolved };
+  const nextContent =
+    restText.length > 0
+      ? `${JSON.stringify(nextHeader)}\n${restText}`
+      : `${JSON.stringify(nextHeader)}\n`;
+
+  const destDir = getPiEncodedSessionDir(targetResolved, params.piAgentHomeDir);
+  fs.mkdirSync(destDir, { recursive: true });
+  const baseName = path.basename(realPath);
+  let destPath = path.join(destDir, baseName);
+
+  const sameDestination =
+    normalizePathForCompare(realPath) === normalizePathForCompare(destPath);
+  if (!sameDestination && fs.existsSync(destPath)) {
+    const stem = path.basename(baseName, ".jsonl");
+    destPath = path.join(destDir, `${stem}-${Date.now()}.jsonl`);
+  }
+
+  const tmpPath = path.join(
+    destDir,
+    `.${baseName}.${process.pid}.${Date.now()}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, nextContent, "utf8");
+    fs.renameSync(tmpPath, destPath);
+    if (!sameDestination && fs.existsSync(realPath)) {
+      fs.unlinkSync(realPath);
+    }
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  return { newPath: destPath, newCwd: targetResolved };
+}
+
+function sanitizeExportFileSlug(raw: string): string {
+  const slug = raw
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 64);
+  return slug || "session";
+}
+
+export function formatSessionExport(
+  detail: SessionDetailPayload,
+  format: "json" | "markdown"
+): SessionExportResult {
+  const title = detail.session.name || detail.session.firstMessage || detail.session.id;
+  const slug = sanitizeExportFileSlug(title);
+  if (format === "json") {
+    return {
+      format: "json",
+      fileName: `equaxis-${slug}.json`,
+      content: `${JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          session: detail.session,
+          model: detail.model ?? null,
+          thinkingLevel: detail.thinkingLevel ?? null,
+          messages: detail.messages
+        },
+        null,
+        2
+      )}\n`
+    };
+  }
+
+  const lines: string[] = [
+    `# ${title}`,
+    "",
+    `- **Session ID**: \`${detail.session.id}\``,
+    `- **Workspace**: \`${detail.session.cwd || "(none)"}\``,
+    `- **Created**: ${detail.session.createdAt}`,
+    `- **Updated**: ${detail.session.updatedAt}`
+  ];
+  if (detail.model) {
+    lines.push(`- **Model**: \`${detail.model.provider}/${detail.model.id}\``);
+  }
+  lines.push("", "---", "");
+
+  for (const msg of detail.messages) {
+    const roleLabel =
+      msg.role === "user" ? "User" : msg.role === "assistant" ? "Assistant" : "System";
+    lines.push(`## ${roleLabel}`);
+    if (msg.thinking?.trim()) {
+      lines.push("", "<details><summary>Thinking</summary>", "", msg.thinking.trim(), "", "</details>");
+    }
+    if (msg.text?.trim()) {
+      lines.push("", msg.text.trim());
+    }
+    if (Array.isArray(msg.tools) && msg.tools.length > 0) {
+      lines.push("");
+      for (const tool of msg.tools) {
+        lines.push(`- Tool \`${tool.name}\` (${tool.status}): ${tool.argsSummary}`);
+        if (tool.output?.trim()) {
+          lines.push("  ```text", tool.output.trim().slice(0, 4000), "  ```");
+        }
+      }
+    }
+    lines.push("");
+  }
+
+  return {
+    format: "markdown",
+    fileName: `equaxis-${slug}.md`,
+    content: `${lines.join("\n").trimEnd()}\n`
+  };
+}
+
+/**
+ * 富化全量会话列表，标出「未归属/临时」「目录已失效」与已注册项目归属信息。
+ */
+export function buildGlobalSessionEntries(params: {
+  sessions: DesktopSessionInfo[];
+  registeredProjects: StoredProjectRecord[];
+  sessionMeta: Record<string, SessionMetaOverride>;
+  scratchSessionsDir: string;
+}): GlobalSessionEntry[] {
+  const scratchCompare = normalizePathForCompare(params.scratchSessionsDir);
+  const projectByPath = new Map<string, StoredProjectRecord>();
+  for (const project of params.registeredProjects) {
+    projectByPath.set(normalizePathForCompare(project.path), project);
+  }
+
+  return params.sessions.map((session) => {
+    const cwd = session.cwd ?? "";
+    const normalizedCwd = cwd ? normalizePathForCompare(cwd) : "";
+    const isScratchSession = Boolean(normalizedCwd && normalizedCwd === scratchCompare);
+    const matchedProject = normalizedCwd ? projectByPath.get(normalizedCwd) : undefined;
+    const cwdExists = Boolean(cwd && !isScratchSession && isExistingDirectory(cwd));
+    const isUnassigned = !matchedProject || isScratchSession || !cwdExists;
+    const meta = params.sessionMeta[session.id];
+
+    let fileSizeBytes = 0;
+    if (session.path) {
+      try {
+        fileSizeBytes = fs.statSync(session.path).size;
+      } catch {
+        fileSizeBytes = 0;
+      }
+    }
+
+    return {
+      ...session,
+      name: meta?.customName?.trim() ? meta.customName.trim() : session.name,
+      isUnassigned,
+      isScratchSession,
+      cwdExists,
+      ...(matchedProject
+        ? {
+            registeredProjectId: matchedProject.id,
+            registeredProjectName: matchedProject.name,
+            registeredProjectPath: matchedProject.path
+          }
+        : {}),
+      ...(meta?.archived !== undefined ? { archived: meta.archived } : {}),
+      ...(meta?.pinned !== undefined ? { pinned: meta.pinned } : {}),
+      ...(meta?.customName !== undefined ? { customName: meta.customName } : {}),
+      fileSizeBytes
+    };
+  });
+}

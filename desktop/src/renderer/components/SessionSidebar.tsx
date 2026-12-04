@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Archive,
   ArchiveRestore,
@@ -17,6 +18,7 @@ import {
   Settings,
   SlidersHorizontal,
   SplitSquareHorizontal,
+  Trash2,
   Users,
   X
 } from "lucide-react";
@@ -92,10 +94,12 @@ export const SessionSidebar: React.FC = () => {
   const pinSession = useDesktopStore((s) => s.pinSession);
   const archiveSession = useDesktopStore((s) => s.archiveSession);
   const renameSession = useDesktopStore((s) => s.renameSession);
+  const deleteSession = useDesktopStore((s) => s.deleteSession);
   const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
 
   const isZh = locale === "zh";
   const [sortBy, setSortBy] = useState<SessionSortBy>(readInitialSortBy);
+  const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
   const [showSearch, setShowSearch] = useState(false);
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
@@ -172,6 +176,10 @@ export const SessionSidebar: React.FC = () => {
     top: number;
     left: number;
   } | null>(null);
+
+  useEffect(() => {
+    setConfirmDeleteSessionId(null);
+  }, [rowMenu?.session.id]);
 
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -686,7 +694,7 @@ export const SessionSidebar: React.FC = () => {
                                   setViewSubmenu(null);
                                   setRowMenu({
                                     session,
-                                    ...clampPopoverPosition(rect, 168, 152, true)
+                                    ...clampPopoverPosition(rect, 168, 196, true)
                                   });
                                 }}
                                 title={isZh ? "更多操作" : "More actions"}
@@ -712,9 +720,11 @@ export const SessionSidebar: React.FC = () => {
       </div>
 
       {/* Fixed Popup View / Filter Menu */}
-      {viewMenuPos && (
-        <div
-          ref={viewMenuRef}
+      {viewMenuPos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={viewMenuRef}
           data-testid="session-view-menu"
           role="menu"
           style={{
@@ -910,13 +920,16 @@ export const SessionSidebar: React.FC = () => {
           >
             {isZh ? "查看全部" : "View all"}
           </button>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* Fixed Row More Actions Popover */}
-      {rowMenu && (
-        <div
-          ref={rowMenuRef}
+      {rowMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={rowMenuRef}
           data-testid="session-row-menu"
           role="menu"
           style={{
@@ -993,8 +1006,44 @@ export const SessionSidebar: React.FC = () => {
               </>
             )}
           </button>
-        </div>
-      )}
+
+          {confirmDeleteSessionId === rowMenu.session.id ? (
+            <div className="mt-1 flex items-center gap-1 px-1">
+              <button
+                type="button"
+                data-testid="confirm-delete-session-btn"
+                onClick={() => {
+                  const sid = rowMenu.session.id;
+                  setConfirmDeleteSessionId(null);
+                  setRowMenu(null);
+                  void deleteSession(sid);
+                }}
+                className="flex-1 rounded-md bg-red-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
+              >
+                {translate(locale, "confirmDeleteSession")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteSessionId(null)}
+                className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                {isZh ? "取消" : "Cancel"}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="delete-session-btn"
+              onClick={() => setConfirmDeleteSessionId(rowMenu.session.id)}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-red-500 hover:bg-red-500/10"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>{translate(locale, "deleteSession")}</span>
+            </button>
+          )}
+          </div>,
+          document.body
+        )}
 
       {/* Bottom Bar: Settings trigger */}
       <div className="border-t border-[var(--border-subtle)] p-2">
