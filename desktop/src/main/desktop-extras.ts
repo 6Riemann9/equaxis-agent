@@ -28,11 +28,12 @@ function withScheduleWriteLock<T>(schedulesFile: string, fn: () => Promise<T>): 
   const prev = scheduleWriteLocks.get(key) ?? Promise.resolve();
   const next = prev.catch(() => undefined).then(fn);
   scheduleWriteLocks.set(key, next);
-  next.finally(() => {
+  const cleanup = () => {
     if (scheduleWriteLocks.get(key) === next) {
       scheduleWriteLocks.delete(key);
     }
-  });
+  };
+  next.then(cleanup, cleanup);
   return next;
 }
 
@@ -62,10 +63,17 @@ export interface PersistedUiStateDoc {
 export interface ScheduleOverrideEntry {
   enabled?: boolean;
   hidden?: boolean;
+  isolatedWorktree?: boolean;
+  enforceIsolatedWorktree?: boolean;
+  maxBudgetUsd?: number | null;
   lastRunAt?: string;
   lastStatus?: "ok" | "error" | "running";
   lastError?: string;
   nextRunAt?: string;
+  totalCostUsd?: number;
+  runCount?: number;
+  lastCostUsd?: number;
+  lastWorktreeBranch?: string;
 }
 
 export interface PersistedSchedulesDoc {
@@ -543,6 +551,59 @@ function formatIntervalMs(ms: unknown): string {
   return `every ${Math.max(1, Math.round(num / 1000))}s`;
 }
 
+function parseValidatedMaxBudgetUsd(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "boolean" || typeof raw === "object") {
+    throw new Error("maxBudgetUsd 非法：必须为非负有限数字（USD）");
+  }
+  let num: number;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    num = Number(trimmed);
+  } else if (typeof raw === "number") {
+    num = raw;
+  } else {
+    throw new Error("maxBudgetUsd 非法：必须为非负有限数字（USD）");
+  }
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`maxBudgetUsd 非法：必须为非负有限数字（收到 "${String(raw)}"）`);
+  }
+  return Number(num.toFixed(6));
+}
+
+function parseValidatedEnforceIsolated(raw: unknown): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "boolean") {
+    throw new Error("enforceIsolatedWorktree 非法：必须为布尔值");
+  }
+  return raw;
+}
+
+function parseValidatedNonNegNumber(raw: unknown, label: string): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    throw new Error(`${label} 非法：必须为非负有限数字`);
+  }
+  return Number(raw.toFixed(6));
+}
+
+function parseValidatedNonNegInt(raw: unknown, label: string): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    throw new Error(`${label} 非法：必须为非负整数`);
+  }
+  return Math.floor(raw);
+}
+
+function sanitizeOptionalNonNegNumber(raw: unknown, decimals = 6): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return undefined;
+  return Number(raw.toFixed(decimals));
+}
+
+function sanitizeOptionalNonNegInt(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return undefined;
+  return Math.floor(raw);
+}
+
 function sanitizePersistedTask(raw: unknown, fallbackCwd: string): ScheduledTaskItem | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -557,6 +618,17 @@ function sanitizePersistedTask(raw: unknown, fallbackCwd: string): ScheduledTask
     rec.source === "goal" || rec.source === "routine" || rec.source === "desktop"
       ? rec.source
       : "desktop";
+
+  const maxBudgetUsd = sanitizeOptionalNonNegNumber(rec.maxBudgetUsd);
+  const enforceIsolatedWorktree =
+    typeof rec.enforceIsolatedWorktree === "boolean" ? rec.enforceIsolatedWorktree : undefined;
+  const totalCostUsd = sanitizeOptionalNonNegNumber(rec.totalCostUsd);
+  const runCount = sanitizeOptionalNonNegInt(rec.runCount);
+  const lastCostUsd = sanitizeOptionalNonNegNumber(rec.lastCostUsd);
+  const lastWorktreeBranch =
+    typeof rec.lastWorktreeBranch === "string" && rec.lastWorktreeBranch.trim()
+      ? rec.lastWorktreeBranch.trim()
+      : undefined;
 
   return {
     id,
@@ -578,7 +650,13 @@ function sanitizePersistedTask(raw: unknown, fallbackCwd: string): ScheduledTask
       : {}),
     ...(typeof rec.nextRunAt === "string" && rec.nextRunAt.trim()
       ? { nextRunAt: rec.nextRunAt.trim() }
-      : {})
+      : {}),
+    ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+    ...(enforceIsolatedWorktree !== undefined ? { enforceIsolatedWorktree } : {}),
+    ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+    ...(runCount !== undefined ? { runCount } : {}),
+    ...(lastCostUsd !== undefined ? { lastCostUsd } : {}),
+    ...(lastWorktreeBranch !== undefined ? { lastWorktreeBranch } : {})
   };
 }
 
@@ -606,9 +684,23 @@ function readSchedulesDoc(filePath: string, fallbackCwd: string): PersistedSched
         for (const [id, entry] of Object.entries(rec.overrides as Record<string, unknown>)) {
           if (!id.trim() || !entry || typeof entry !== "object") continue;
           const ov = entry as Record<string, unknown>;
+          const ovBudget =
+            ov.maxBudgetUsd === null
+              ? null
+              : sanitizeOptionalNonNegNumber(ov.maxBudgetUsd);
+          const ovTotalCost = sanitizeOptionalNonNegNumber(ov.totalCostUsd);
+          const ovRunCount = sanitizeOptionalNonNegInt(ov.runCount);
+          const ovLastCost = sanitizeOptionalNonNegNumber(ov.lastCostUsd);
           overrides[id.trim()] = {
             ...(typeof ov.enabled === "boolean" ? { enabled: ov.enabled } : {}),
             ...(typeof ov.hidden === "boolean" ? { hidden: ov.hidden } : {}),
+            ...(typeof ov.isolatedWorktree === "boolean"
+              ? { isolatedWorktree: ov.isolatedWorktree }
+              : {}),
+            ...(typeof ov.enforceIsolatedWorktree === "boolean"
+              ? { enforceIsolatedWorktree: ov.enforceIsolatedWorktree }
+              : {}),
+            ...(ovBudget !== undefined ? { maxBudgetUsd: ovBudget } : {}),
             ...(typeof ov.lastRunAt === "string" && ov.lastRunAt.trim()
               ? { lastRunAt: ov.lastRunAt.trim() }
               : {}),
@@ -620,6 +712,12 @@ function readSchedulesDoc(filePath: string, fallbackCwd: string): PersistedSched
               : {}),
             ...(typeof ov.nextRunAt === "string" && ov.nextRunAt.trim()
               ? { nextRunAt: ov.nextRunAt.trim() }
+              : {}),
+            ...(ovTotalCost !== undefined ? { totalCostUsd: ovTotalCost } : {}),
+            ...(ovRunCount !== undefined ? { runCount: ovRunCount } : {}),
+            ...(ovLastCost !== undefined ? { lastCostUsd: ovLastCost } : {}),
+            ...(typeof ov.lastWorktreeBranch === "string" && ov.lastWorktreeBranch.trim()
+              ? { lastWorktreeBranch: ov.lastWorktreeBranch.trim() }
               : {})
           };
         }
@@ -683,6 +781,7 @@ async function discoverEquaxisWorkspaceSchedules(
             ? path.resolve(resolvedCwd, rec.cwd.trim())
             : resolvedCwd;
 
+        const routineBudget = sanitizeOptionalNonNegNumber(rec.maxBudgetUsd);
         seenIds.add(id);
         discovered.push({
           id,
@@ -695,6 +794,10 @@ async function discoverEquaxisWorkspaceSchedules(
           source: "routine",
           ...(typeof rec.lastRunAt === "string" && rec.lastRunAt.trim()
             ? { lastRunAt: rec.lastRunAt.trim() }
+            : {}),
+          ...(routineBudget !== undefined ? { maxBudgetUsd: routineBudget } : {}),
+          ...(typeof rec.enforceIsolatedWorktree === "boolean"
+            ? { enforceIsolatedWorktree: rec.enforceIsolatedWorktree }
             : {})
         });
       }
@@ -715,6 +818,7 @@ async function discoverEquaxisWorkspaceSchedules(
     const id = String(rec.id ?? "").trim();
     const prompt = String(rec.instruction ?? rec.prompt ?? "").trim();
     if (!id || !prompt || seenIds.has(id)) continue;
+    const inlineBudget = sanitizeOptionalNonNegNumber(rec.maxBudgetUsd);
     seenIds.add(id);
     discovered.push({
       id,
@@ -730,6 +834,10 @@ async function discoverEquaxisWorkspaceSchedules(
       source: "routine",
       ...(typeof rec.lastRunAt === "string" && rec.lastRunAt.trim()
         ? { lastRunAt: rec.lastRunAt.trim() }
+        : {}),
+      ...(inlineBudget !== undefined ? { maxBudgetUsd: inlineBudget } : {}),
+      ...(typeof rec.enforceIsolatedWorktree === "boolean"
+        ? { enforceIsolatedWorktree: rec.enforceIsolatedWorktree }
         : {})
     });
   }
@@ -811,29 +919,107 @@ export async function listScheduledTasks(
     if (byId.has(wsItem.id)) continue;
     const override = doc.overrides[wsItem.id];
     if (override?.hidden) continue;
-    byId.set(wsItem.id, {
+    const merged: ScheduledTaskItem = {
       ...wsItem,
       ...(typeof override?.enabled === "boolean" ? { enabled: override.enabled } : {}),
+      ...(typeof override?.isolatedWorktree === "boolean"
+        ? { isolatedWorktree: override.isolatedWorktree }
+        : {}),
+      ...(typeof override?.enforceIsolatedWorktree === "boolean"
+        ? { enforceIsolatedWorktree: override.enforceIsolatedWorktree }
+        : {}),
       ...(override?.lastRunAt ? { lastRunAt: override.lastRunAt } : {}),
       ...(override?.lastStatus ? { lastStatus: override.lastStatus } : {}),
       ...(override?.lastError ? { lastError: override.lastError } : {}),
-      ...(override?.nextRunAt ? { nextRunAt: override.nextRunAt } : {})
-    });
+      ...(override?.nextRunAt ? { nextRunAt: override.nextRunAt } : {}),
+      ...(override?.totalCostUsd !== undefined ? { totalCostUsd: override.totalCostUsd } : {}),
+      ...(override?.runCount !== undefined ? { runCount: override.runCount } : {}),
+      ...(override?.lastCostUsd !== undefined ? { lastCostUsd: override.lastCostUsd } : {}),
+      ...(override?.lastWorktreeBranch ? { lastWorktreeBranch: override.lastWorktreeBranch } : {})
+    };
+    if (override?.maxBudgetUsd === null) {
+      delete merged.maxBudgetUsd;
+    } else if (typeof override?.maxBudgetUsd === "number") {
+      merged.maxBudgetUsd = override.maxBudgetUsd;
+    }
+    byId.set(wsItem.id, merged);
   }
 
   return [...byId.values()];
+}
+
+export interface ScheduledTaskRunStatePatch {
+  lastRunAt?: string;
+  lastStatus?: "ok" | "error" | "running";
+  lastError?: string | null;
+  nextRunAt?: string | null;
+  costUsd?: number;
+  totalCostUsd?: number;
+  runCount?: number;
+  runCountDelta?: number;
+  lastCostUsd?: number;
+  lastWorktreeBranch?: string | null;
+  maxBudgetUsd?: number | null;
+  enforceIsolatedWorktree?: boolean;
+}
+
+function applyRunStatePatch(
+  target: Omit<Partial<ScheduledTaskItem>, "maxBudgetUsd"> & { maxBudgetUsd?: number | null },
+  patch: ScheduledTaskRunStatePatch
+): void {
+  if (patch.lastRunAt !== undefined) target.lastRunAt = patch.lastRunAt;
+  if (patch.lastStatus !== undefined) target.lastStatus = patch.lastStatus;
+  if (patch.lastError === null) delete target.lastError;
+  else if (patch.lastError !== undefined) target.lastError = patch.lastError;
+  if (patch.nextRunAt === null) delete target.nextRunAt;
+  else if (patch.nextRunAt !== undefined) target.nextRunAt = patch.nextRunAt;
+
+  if (patch.maxBudgetUsd === null) {
+    delete target.maxBudgetUsd;
+  } else if (patch.maxBudgetUsd !== undefined) {
+    target.maxBudgetUsd = parseValidatedMaxBudgetUsd(patch.maxBudgetUsd);
+  }
+  if (patch.enforceIsolatedWorktree !== undefined) {
+    target.enforceIsolatedWorktree = parseValidatedEnforceIsolated(patch.enforceIsolatedWorktree);
+  }
+
+  if (patch.costUsd !== undefined) {
+    const delta = parseValidatedNonNegNumber(patch.costUsd, "costUsd");
+    target.lastCostUsd = delta;
+    target.totalCostUsd = Number(((target.totalCostUsd ?? 0) + delta).toFixed(6));
+  } else {
+    if (patch.totalCostUsd !== undefined) {
+      target.totalCostUsd = parseValidatedNonNegNumber(patch.totalCostUsd, "totalCostUsd");
+    }
+    if (patch.lastCostUsd !== undefined) {
+      target.lastCostUsd = parseValidatedNonNegNumber(patch.lastCostUsd, "lastCostUsd");
+    }
+  }
+
+  if (patch.runCountDelta !== undefined) {
+    const delta = parseValidatedNonNegInt(patch.runCountDelta, "runCountDelta");
+    target.runCount = (target.runCount ?? 0) + delta;
+  } else if (patch.runCount !== undefined) {
+    target.runCount = parseValidatedNonNegInt(patch.runCount, "runCount");
+  }
+
+  if (patch.lastWorktreeBranch === null) {
+    delete target.lastWorktreeBranch;
+  } else if (patch.lastWorktreeBranch !== undefined) {
+    const trimmed = patch.lastWorktreeBranch.trim();
+    if (trimmed) {
+      target.lastWorktreeBranch = trimmed;
+    } else {
+      delete target.lastWorktreeBranch;
+    }
+  }
 }
 
 export async function updateScheduledTaskRunState(
   params: {
     cwd: string;
     id: string;
-    patch: {
-      lastRunAt?: string;
-      lastStatus?: "ok" | "error" | "running";
-      lastError?: string | null;
-      nextRunAt?: string | null;
-    };
+    patch: ScheduledTaskRunStatePatch;
   },
   services: EquaxisServices,
   schedulesFile: string = defaultSchedulesPath()
@@ -848,24 +1034,14 @@ export async function updateScheduledTaskRunState(
 
     if (idx !== -1) {
       const nextTask: ScheduledTaskItem = { ...doc.tasks[idx] };
-      if (params.patch.lastRunAt !== undefined) nextTask.lastRunAt = params.patch.lastRunAt;
-      if (params.patch.lastStatus !== undefined) nextTask.lastStatus = params.patch.lastStatus;
-      if (params.patch.lastError === null) delete nextTask.lastError;
-      else if (params.patch.lastError !== undefined) nextTask.lastError = params.patch.lastError;
-      if (params.patch.nextRunAt === null) delete nextTask.nextRunAt;
-      else if (params.patch.nextRunAt !== undefined) nextTask.nextRunAt = params.patch.nextRunAt;
+      applyRunStatePatch(nextTask, params.patch);
       doc.tasks[idx] = nextTask;
     } else {
       const workspaceTasks = await discoverEquaxisWorkspaceSchedules(resolvedCwd, services);
       if (workspaceTasks.some((t) => t.id === id)) {
         const prev = doc.overrides[id] ?? {};
         const nextOverride: ScheduleOverrideEntry = { ...prev };
-        if (params.patch.lastRunAt !== undefined) nextOverride.lastRunAt = params.patch.lastRunAt;
-        if (params.patch.lastStatus !== undefined) nextOverride.lastStatus = params.patch.lastStatus;
-        if (params.patch.lastError === null) delete nextOverride.lastError;
-        else if (params.patch.lastError !== undefined) nextOverride.lastError = params.patch.lastError;
-        if (params.patch.nextRunAt === null) delete nextOverride.nextRunAt;
-        else if (params.patch.nextRunAt !== undefined) nextOverride.nextRunAt = params.patch.nextRunAt;
+        applyRunStatePatch(nextOverride, params.patch);
         doc.overrides[id] = nextOverride;
       }
     }
@@ -894,12 +1070,33 @@ export async function upsertScheduledTask(
     if (!schedule) throw new Error("Scheduled task schedule is required");
     if (!prompt) throw new Error("Scheduled task prompt is required");
 
+    const maxBudgetUsd = parseValidatedMaxBudgetUsd(input.maxBudgetUsd);
+    const enforceIsolatedWorktree = parseValidatedEnforceIsolated(input.enforceIsolatedWorktree);
+    const inputTotalCost =
+      input.totalCostUsd !== undefined
+        ? parseValidatedNonNegNumber(input.totalCostUsd, "totalCostUsd")
+        : undefined;
+    const inputRunCount =
+      input.runCount !== undefined ? parseValidatedNonNegInt(input.runCount, "runCount") : undefined;
+    const inputLastCost =
+      input.lastCostUsd !== undefined
+        ? parseValidatedNonNegNumber(input.lastCostUsd, "lastCostUsd")
+        : undefined;
+    const inputLastBranch =
+      typeof input.lastWorktreeBranch === "string" && input.lastWorktreeBranch.trim()
+        ? input.lastWorktreeBranch.trim()
+        : undefined;
+
     const id = String(input.id ?? "").trim() || `sched-${randomUUID()}`;
     const doc = readSchedulesDoc(schedulesFile, resolvedCwd);
     const existingIdx = doc.tasks.findIndex((t) => t.id === id);
 
     if (existingIdx !== -1) {
       const prev = doc.tasks[existingIdx];
+      const totalCostUsd = inputTotalCost ?? prev.totalCostUsd;
+      const runCount = inputRunCount ?? prev.runCount;
+      const lastCostUsd = inputLastCost ?? prev.lastCostUsd;
+      const lastWorktreeBranch = inputLastBranch ?? prev.lastWorktreeBranch;
       doc.tasks[existingIdx] = {
         id,
         name,
@@ -924,17 +1121,27 @@ export async function upsertScheduledTask(
           ? { nextRunAt: input.nextRunAt.trim() }
           : prev.nextRunAt
             ? { nextRunAt: prev.nextRunAt }
-            : {})
+            : {}),
+        ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+        ...(enforceIsolatedWorktree !== undefined ? { enforceIsolatedWorktree } : {}),
+        ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+        ...(runCount !== undefined ? { runCount } : {}),
+        ...(lastCostUsd !== undefined ? { lastCostUsd } : {}),
+        ...(lastWorktreeBranch !== undefined ? { lastWorktreeBranch } : {})
       };
     } else {
       const workspaceTasks = await discoverEquaxisWorkspaceSchedules(resolvedCwd, services);
       const matchingWorkspace = workspaceTasks.find((t) => t.id === id);
       if (matchingWorkspace) {
-        doc.overrides[id] = {
+        const nextOverride: ScheduleOverrideEntry = {
           ...(doc.overrides[id] ?? {}),
           enabled: input.enabled !== false,
-          hidden: false
+          hidden: false,
+          isolatedWorktree: Boolean(input.isolatedWorktree),
+          ...(enforceIsolatedWorktree !== undefined ? { enforceIsolatedWorktree } : {}),
+          maxBudgetUsd: maxBudgetUsd ?? null
         };
+        doc.overrides[id] = nextOverride;
       } else {
         doc.tasks.push({
           id,
@@ -954,7 +1161,13 @@ export async function upsertScheduledTask(
             : {}),
           ...(typeof input.nextRunAt === "string" && input.nextRunAt.trim()
             ? { nextRunAt: input.nextRunAt.trim() }
-            : {})
+            : {}),
+          ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+          ...(enforceIsolatedWorktree !== undefined ? { enforceIsolatedWorktree } : {}),
+          ...(inputTotalCost !== undefined ? { totalCostUsd: inputTotalCost } : {}),
+          ...(inputRunCount !== undefined ? { runCount: inputRunCount } : {}),
+          ...(inputLastCost !== undefined ? { lastCostUsd: inputLastCost } : {}),
+          ...(inputLastBranch !== undefined ? { lastWorktreeBranch: inputLastBranch } : {})
         });
       }
     }

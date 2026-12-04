@@ -564,6 +564,48 @@ export interface ScheduledTaskItem {
   lastStatus?: "ok" | "error" | "running";
   lastError?: string;
   nextRunAt?: string;
+  /** 单次执行预算上限（USD） */
+  maxBudgetUsd?: number;
+  /** 是否强制在独立 Git Worktree 中执行（fail-closed） */
+  enforceIsolatedWorktree?: boolean;
+  /** 累计消费金额（USD） */
+  totalCostUsd?: number;
+  /** 累计执行次数 */
+  runCount?: number;
+  /** 最近一次执行消费（USD） */
+  lastCostUsd?: number;
+  /** 最近一次隔离执行使用的 Worktree 分支名 */
+  lastWorktreeBranch?: string;
+}
+
+export type ScheduledTaskRunStatus = "ok" | "error" | "budget_exceeded";
+
+export interface ScheduledTaskRunRecord {
+  runId: string;
+  taskId: string;
+  taskName: string;
+  cwd: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: ScheduledTaskRunStatus;
+  isolatedWorktree: boolean;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  costUsd: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  budgetUsdLimit?: number;
+  changedFilesCount?: number;
+  diffStat?: string;
+  patchPreview?: string;
+  error?: string;
+}
+
+export interface ScheduledRunHistoryResult {
+  runs: ScheduledTaskRunRecord[];
+  totalCostUsd: number;
+  totalRuns: number;
 }
 
 export interface SessionMetaOverride {
