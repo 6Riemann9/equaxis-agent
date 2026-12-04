@@ -10,7 +10,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { BrowserController } from "../src/browser-runtime.mjs";
 import { getLazyService } from "../src/lazy-lifecycle.mjs";
 import { classifyToolCall, RISK, validateToolInput } from "../src/policy.mjs";
-import { inspectPreviewPage, validateLoopbackPreviewUrl } from "../src/preview-inspect.mjs";
+import {
+  diagnosePreviewIssues,
+  inspectPreviewPage,
+  validateLoopbackPreviewUrl
+} from "../src/preview-inspect.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -533,4 +537,53 @@ test("policy validates inspect_preview URL requirements and classifies inspect_p
   );
   assert.equal(classification.risk, RISK.MEDIUM);
   assert.equal(classification.approval, false);
+});
+
+test("diagnosePreviewIssues aggregates console errors, failed network requests, and optional DOM health assertions", () => {
+  assert.throws(() => diagnosePreviewIssues(null), /valid preview inspection result/i);
+
+  const warningOnly = diagnosePreviewIssues({
+    url: "http://127.0.0.1:5173/",
+    title: "Warn App",
+    snapshot: { text: "Ready", interactive: [{ role: "button", id: "go", label: "Go" }] },
+    consoleErrors: [{ level: "warning", text: "Minor deprecation" }],
+    failedRequests: [{ url: "http://127.0.0.1:5173/favicon.ico", method: "GET", status: 404, errorText: null }]
+  }, { ignoreFavicon: true });
+  assert.equal(warningOnly.healthy, true);
+  assert.equal(warningOnly.issueCount, 0);
+
+  const withWarnings = diagnosePreviewIssues({
+    url: "http://127.0.0.1:5173/",
+    snapshot: { text: "Error Boundary triggered", interactive: [] },
+    consoleErrors: [
+      { level: "warning", text: "Minor deprecation" },
+      { level: "error", text: "Uncaught ReferenceError: app is not defined", url: "http://127.0.0.1:5173/main.js" }
+    ],
+    failedRequests: [
+      { url: "http://127.0.0.1:5173/api/down", method: "GET", status: null, errorText: "net::ERR_CONNECTION_REFUSED" }
+    ]
+  }, {
+    includeWarnings: true,
+    requireInteractive: true,
+    forbiddenText: "Error Boundary",
+    domAssertions: [
+      (snapshot) => snapshot.text.includes("Dashboard") || "missing Dashboard heading",
+      { name: "min-len", type: "min-text-length", value: 100 }
+    ]
+  });
+
+  assert.equal(withWarnings.healthy, false);
+  assert.equal(withWarnings.issueCount, 7);
+  assert.deepEqual(
+    withWarnings.issues.map((i) => i.kind),
+    [
+      "console_warning",
+      "console_error",
+      "network_error",
+      "dom_assertion",
+      "dom_assertion",
+      "dom_assertion",
+      "dom_assertion"
+    ]
+  );
 });
