@@ -4,11 +4,13 @@ import path from "node:path";
 import type {
   AccentColorOption,
   BrandThemeId,
+  BrowserMode,
   CodeThemeDark,
   CodeThemeLight,
   ConnectorPolicyMap,
   DefaultTranscriptView,
   DesktopAppearanceSettings,
+  DesktopBrowserSettings,
   DesktopCodeSettings,
   DesktopCoworkSettings,
   DesktopNotificationSettings,
@@ -98,6 +100,8 @@ const VALID_PROFILES = new Set(["raw", "minimal", "standard", "full"]);
 const VALID_CLOSE_BEHAVIORS = new Set<WindowCloseBehavior>(["tray", "quit"]);
 const VALID_PROXY_MODES = new Set<ProxyMode>(["system", "direct", "custom"]);
 const VALID_SOUND_PRESETS = new Set<NotificationSoundPreset>(["subtle", "bell", "none"]);
+const VALID_BROWSER_MODES = new Set<BrowserMode>(["managed", "cdp", "disabled"]);
+const VALID_CDP_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 const VALID_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks4a:", "socks5:", "socks5h:"]);
 
 const MCP_NAME_RE = /^[A-Za-z0-9._-]+$/;
@@ -121,6 +125,10 @@ export function defaultUserSkillsDir(): string {
 
 export function defaultCoworkArtifactsDir(): string {
   return path.join(defaultEquaxisHomeDir(), "cowork");
+}
+
+export function defaultBrowserProfileDir(): string {
+  return path.join(defaultEquaxisHomeDir(), "browser-profile");
 }
 
 export function createDefaultDesktopSettings(): DesktopSettings {
@@ -203,7 +211,22 @@ export function createDefaultDesktopSettings(): DesktopSettings {
         telegramChatId: ""
       }
     },
-    shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS }
+    shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS },
+    browser: {
+      mode: "managed",
+      executablePath: "",
+      cdpEndpoint: "http://127.0.0.1:9222",
+      headless: false,
+      persistProfile: true,
+      profileDir: defaultBrowserProfileDir(),
+      allowLocalhost: true,
+      allowedDomains: [],
+      blockedDomains: [],
+      useSystemProxy: true,
+      timeoutMs: 15000,
+      viewportWidth: 1280,
+      viewportHeight: 800
+    }
   };
 }
 
@@ -292,6 +315,84 @@ function stripProxyCredentials(rawUrl: string): string {
   }
 }
 
+function isLoopbackHostForCdp(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/\.$/, "");
+  const clean = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  return clean === "localhost" || clean === "127.0.0.1" || clean === "::1";
+}
+
+function validateCdpEndpointField(rawValue: unknown, strict: boolean, fallback: string): string {
+  if (typeof rawValue !== "string") return fallback;
+  const trimmed = rawValue.trim().slice(0, 512);
+  if (!trimmed) {
+    if (strict) throw new Error("browser.cdpEndpoint cannot be empty");
+    return fallback;
+  }
+  const normalized = validateUrlWithProtocols(
+    trimmed,
+    VALID_CDP_PROTOCOLS,
+    "browser.cdpEndpoint",
+    strict,
+    fallback
+  );
+  if (!normalized) return fallback;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.username || parsed.password) {
+      if (strict) throw new Error("browser.cdpEndpoint cannot contain credentials");
+      return fallback;
+    }
+    if (!isLoopbackHostForCdp(parsed.hostname)) {
+      if (strict) {
+        throw new Error(
+          `browser.cdpEndpoint must target loopback (127.0.0.1 / localhost / ::1), got "${parsed.hostname}"`
+        );
+      }
+      return fallback;
+    }
+    return normalized.replace(/\/+$/, "");
+  } catch (err) {
+    if (strict) throw err;
+    return fallback;
+  }
+}
+
+function sanitizeBrowserDomainList(
+  rawList: unknown,
+  fieldName: string,
+  strict: boolean,
+  fallback: string[]
+): string[] {
+  if (!Array.isArray(rawList)) return fallback;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().toLowerCase().replace(/\.$/, "").slice(0, 255);
+    if (!trimmed) continue;
+    const isWild = trimmed.startsWith("*.");
+    const hostPart = isWild ? trimmed.slice(2) : trimmed;
+    const bad =
+      trimmed.includes("\0") ||
+      /[\s/?#@\\:]/.test(trimmed) ||
+      !hostPart ||
+      hostPart.includes("*") ||
+      !/^[a-z0-9.-]+$/.test(hostPart);
+    if (bad) {
+      if (strict) {
+        throw new Error(`Invalid domain rule in ${fieldName}: "${item}"`);
+      }
+      continue;
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
 function sanitizeSettingsWithBase(
   raw: Record<string, unknown> | null,
   base: DesktopSettings,
@@ -310,7 +411,12 @@ function sanitizeSettingsWithBase(
       events: { ...base.notifications.events },
       channels: { ...base.notifications.channels }
     },
-    shortcuts: { ...base.shortcuts }
+    shortcuts: { ...base.shortcuts },
+    browser: {
+      ...base.browser,
+      allowedDomains: [...base.browser.allowedDomains],
+      blockedDomains: [...base.browser.blockedDomains]
+    }
   };
   if (!raw) return out;
 
@@ -536,6 +642,72 @@ function sanitizeSettingsWithBase(
         continue;
       }
       out.shortcuts[meta.id] = normalized;
+    }
+  }
+
+  if (raw.browser && typeof raw.browser === "object" && !Array.isArray(raw.browser)) {
+    const b = raw.browser as Record<string, unknown>;
+    if (isEnumValue(VALID_BROWSER_MODES, b.mode)) out.browser.mode = b.mode;
+    if (typeof b.executablePath === "string" && !b.executablePath.includes("\0")) {
+      const trimmed = b.executablePath.trim().slice(0, 512);
+      if (trimmed && /[\r\n]/.test(trimmed)) {
+        if (strict) throw new Error("browser.executablePath contains invalid line breaks");
+      } else {
+        out.browser.executablePath = trimmed;
+      }
+    }
+    if ("cdpEndpoint" in b) {
+      out.browser.cdpEndpoint = validateCdpEndpointField(
+        b.cdpEndpoint,
+        strict,
+        out.browser.cdpEndpoint
+      );
+    }
+    if (typeof b.headless === "boolean") out.browser.headless = b.headless;
+    if (typeof b.persistProfile === "boolean") out.browser.persistProfile = b.persistProfile;
+    if (typeof b.profileDir === "string" && b.profileDir.trim() && !b.profileDir.includes("\0")) {
+      const resolved = path.resolve(b.profileDir.trim().slice(0, 512));
+      const rootDir = path.parse(resolved).root;
+      const homeDir = path.resolve(os.homedir());
+      const sameAsRoot = resolved === rootDir;
+      const sameAsHome =
+        process.platform === "win32"
+          ? resolved.toLowerCase() === homeDir.toLowerCase()
+          : resolved === homeDir;
+      if (sameAsRoot || sameAsHome) {
+        if (strict) {
+          throw new Error(`Refusing unsafe browser.profileDir path: ${resolved}`);
+        }
+      } else {
+        out.browser.profileDir = resolved;
+      }
+    }
+    if (typeof b.allowLocalhost === "boolean") out.browser.allowLocalhost = b.allowLocalhost;
+    if ("allowedDomains" in b) {
+      out.browser.allowedDomains = sanitizeBrowserDomainList(
+        b.allowedDomains,
+        "browser.allowedDomains",
+        strict,
+        out.browser.allowedDomains
+      );
+    }
+    if ("blockedDomains" in b) {
+      out.browser.blockedDomains = sanitizeBrowserDomainList(
+        b.blockedDomains,
+        "browser.blockedDomains",
+        strict,
+        out.browser.blockedDomains
+      );
+    }
+    if (typeof b.useSystemProxy === "boolean") out.browser.useSystemProxy = b.useSystemProxy;
+    if (typeof b.timeoutMs === "number" && Number.isFinite(b.timeoutMs)) {
+      out.browser.timeoutMs = Math.min(120_000, Math.max(3_000, Math.trunc(b.timeoutMs)));
+    }
+    if (typeof b.viewportWidth === "number" && Number.isFinite(b.viewportWidth)) {
+      out.browser.viewportWidth = Math.min(3840, Math.max(320, Math.trunc(b.viewportWidth)));
+    }
+    if (typeof b.viewportHeight === "number" && Number.isFinite(b.viewportHeight)) {
+      out.browser.viewportHeight = Math.min(2160, Math.max(240, Math.trunc(b.viewportHeight)));
     }
   }
 
@@ -1902,6 +2074,11 @@ export async function exportSettingsBundle(
         ...rawSettings.notifications.channels,
         telegramBotToken: ""
       }
+    },
+    browser: {
+      ...rawSettings.browser,
+      allowedDomains: [...rawSettings.browser.allowedDomains],
+      blockedDomains: [...rawSettings.browser.blockedDomains]
     }
   };
   const connectorPolicies = readConnectorPolicies(

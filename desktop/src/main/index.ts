@@ -240,7 +240,15 @@ function registerIpcHandlers(
     "sessionsCreateUnassigned",
     "notificationsDispatch",
     "notificationsTest",
-    "systemCheckUpdates"
+    "systemCheckUpdates",
+    "browserStatus",
+    "browserDetect",
+    "browserTestConnection",
+    "browserLaunch",
+    "browserStop",
+    "browserNavigate",
+    "browserScreenshot",
+    "browserClearProfile"
   ] as const;
 
   for (const method of rpcMethods) {

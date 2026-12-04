@@ -123,6 +123,7 @@ interface ManagedSessionRuntime {
   connectorPolicySignature: string;
   projectEnvSignature: string;
   proxySignature: string;
+  browserConfigSignature: string;
   currentMessageId: string | null;
   lastAssistantMessageId: string | null;
   currentModelLabel?: string;
@@ -242,6 +243,17 @@ function buildProxyRuntimeSnapshot(settings: DesktopSettings): {
     signature: JSON.stringify(["system"]),
     config: { mode: "system", proxyUrl: "", noProxy: "" }
   };
+}
+
+function buildBrowserConfigSnapshot(
+  settings: DesktopSettings,
+  proxy: ProxyRuntimeConfig
+): { signature: string; json: string } {
+  const json = JSON.stringify({
+    browser: settings.browser,
+    proxy
+  });
+  return { signature: json, json };
 }
 
 async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: string): Promise<void> {
@@ -1339,6 +1351,8 @@ export class AgentBridge {
     projectEnv: Record<string, string>;
     proxySignature: string;
     proxyConfig: ProxyRuntimeConfig;
+    browserConfigSignature: string;
+    browserConfigJson: string;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
@@ -1351,7 +1365,8 @@ export class AgentBridge {
         (inFlight.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
         inFlight.connectorPolicySignature === params.connectorPolicySignature &&
         inFlight.projectEnvSignature === params.projectEnvSignature &&
-        inFlight.proxySignature === params.proxySignature
+        inFlight.proxySignature === params.proxySignature &&
+        inFlight.browserConfigSignature === params.browserConfigSignature
       ) {
         inFlight.permissionMode = params.permissionMode;
         return inFlight;
@@ -1367,7 +1382,8 @@ export class AgentBridge {
       (existing.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
       existing.connectorPolicySignature === params.connectorPolicySignature &&
       existing.projectEnvSignature === params.projectEnvSignature &&
-      existing.proxySignature === params.proxySignature
+      existing.proxySignature === params.proxySignature &&
+      existing.browserConfigSignature === params.browserConfigSignature
     ) {
       existing.permissionMode = params.permissionMode;
       return existing;
@@ -1397,6 +1413,8 @@ export class AgentBridge {
     projectEnv: Record<string, string>;
     proxySignature: string;
     proxyConfig: ProxyRuntimeConfig;
+    browserConfigSignature: string;
+    browserConfigJson: string;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
@@ -1424,7 +1442,8 @@ export class AgentBridge {
       ...params.projectEnv,
       EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
       EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,
-      EQUAXIS_DESKTOP_CONNECTOR_POLICIES: params.connectorPoliciesJson
+      EQUAXIS_DESKTOP_CONNECTOR_POLICIES: params.connectorPoliciesJson,
+      EQUAXIS_DESKTOP_BROWSER_CONFIG: params.browserConfigJson
     };
     if (params.proxyConfig.mode === "custom" && params.proxyConfig.proxyUrl) {
       rpcEnv.HTTP_PROXY = params.proxyConfig.proxyUrl;
@@ -1475,6 +1494,7 @@ export class AgentBridge {
       connectorPolicySignature: params.connectorPolicySignature,
       projectEnvSignature: params.projectEnvSignature,
       proxySignature: params.proxySignature,
+      browserConfigSignature: params.browserConfigSignature,
       currentMessageId: null,
       lastAssistantMessageId: null,
       activeTools: new Map(),
@@ -1625,6 +1645,7 @@ export class AgentBridge {
     const projectOverrides = readProjectRuntimeOverrides(params.cwd);
     const desktopSettings = readDesktopSettings(this.settingsFile);
     const proxySnapshot = buildProxyRuntimeSnapshot(desktopSettings);
+    const browserSnapshot = buildBrowserConfigSnapshot(desktopSettings, proxySnapshot.config);
     const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
     const prevRuntime = this.runtimes.get(params.sessionId) ?? null;
     const runtime = await this.ensureRuntime({
@@ -1640,6 +1661,8 @@ export class AgentBridge {
       projectEnv: projectOverrides.env,
       proxySignature: proxySnapshot.signature,
       proxyConfig: proxySnapshot.config,
+      browserConfigSignature: browserSnapshot.signature,
+      browserConfigJson: browserSnapshot.json,
       model: params.model,
       thinkingLevel: params.thinkingLevel
     });

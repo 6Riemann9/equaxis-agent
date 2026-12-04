@@ -2,12 +2,17 @@ import type {
   AgentStreamEvent,
   ApprovalItem,
   BootstrapPayload,
+  BrowserConnectionTestResult,
+  BrowserNavigateResult,
+  BrowserRuntimeStatus,
+  BrowserScreenshotResult,
   CompanionOverviewData,
   CompanionTaskSummary,
   ConnectorPolicyMap,
   DesktopSessionInfo,
   DesktopSettings,
   DesktopSettingsPatch,
+  DetectedBrowserEntry,
   EquaxisDesktopApi,
   ExecutionEnv,
   ExtensionsListData,
@@ -419,6 +424,16 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     notificationsTest: (params) =>
       rpcCall<NotificationDispatchResult>("notificationsTest", params),
     systemCheckUpdates: () => rpcCall<UpdateCheckResult>("systemCheckUpdates"),
+    browserStatus: () => rpcCall<BrowserRuntimeStatus>("browserStatus"),
+    browserDetect: () => rpcCall<DetectedBrowserEntry[]>("browserDetect"),
+    browserTestConnection: (params) =>
+      rpcCall<BrowserConnectionTestResult>("browserTestConnection", params),
+    browserLaunch: () => rpcCall<BrowserRuntimeStatus>("browserLaunch"),
+    browserStop: () => rpcCall<BrowserRuntimeStatus>("browserStop"),
+    browserNavigate: (params) => rpcCall<BrowserNavigateResult>("browserNavigate", params),
+    browserScreenshot: (params) => rpcCall<BrowserScreenshotResult>("browserScreenshot", params),
+    browserClearProfile: () =>
+      rpcCall<{ cleared: boolean; profileDir: string }>("browserClearProfile"),
 
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");

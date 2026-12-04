@@ -124,6 +124,15 @@ const api: EquaxisDesktopApi = {
   notificationsTest: (params) =>
     ipcRenderer.invoke("equaxis:notificationsTest", params),
   systemCheckUpdates: () => ipcRenderer.invoke("equaxis:systemCheckUpdates"),
+  browserStatus: () => ipcRenderer.invoke("equaxis:browserStatus"),
+  browserDetect: () => ipcRenderer.invoke("equaxis:browserDetect"),
+  browserTestConnection: (params) =>
+    ipcRenderer.invoke("equaxis:browserTestConnection", params),
+  browserLaunch: () => ipcRenderer.invoke("equaxis:browserLaunch"),
+  browserStop: () => ipcRenderer.invoke("equaxis:browserStop"),
+  browserNavigate: (params) => ipcRenderer.invoke("equaxis:browserNavigate", params),
+  browserScreenshot: (params) => ipcRenderer.invoke("equaxis:browserScreenshot", params),
+  browserClearProfile: () => ipcRenderer.invoke("equaxis:browserClearProfile"),
 
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
   openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),
