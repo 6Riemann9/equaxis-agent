@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -36,7 +36,11 @@ import {
 } from "../lib/mcp-apps";
 import { pickPreviewDevScripts } from "../lib/mini-pane-layout";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { McpAppSandboxView } from "./McpAppSandboxView";
+
+// 仅在用户或会话切换到 MCP App 沙箱模式时按需加载沙箱组件
+const McpAppSandboxView = React.lazy(() =>
+  import("./McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
+);
 
 export interface AppPreviewPaneProps {
   compact?: boolean;
@@ -1349,13 +1353,15 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}
               className="transition-all duration-200"
             >
-              <McpAppSandboxView
-                resource={activeMcpResource}
-                isZh={isZh}
-                reloadEpoch={reloadEpoch}
-                theme={theme}
-                onBridgeMessage={handleMcpBridgeMessage}
-              />
+              <Suspense fallback={null}>
+                <McpAppSandboxView
+                  resource={activeMcpResource}
+                  isZh={isZh}
+                  reloadEpoch={reloadEpoch}
+                  theme={theme}
+                  onBridgeMessage={handleMcpBridgeMessage}
+                />
+              </Suspense>
             </div>
           </div>
 

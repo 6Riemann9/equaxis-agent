@@ -1,4 +1,4 @@
-import { createHighlighter, type BundledLanguage, type BundledTheme, type Highlighter } from "shiki/bundle/web";
+import type { BundledLanguage, BundledTheme, Highlighter } from "shiki/bundle/web";
 
 const EXT_TO_LANG: Record<string, BundledLanguage> = {
   ts: "ts",
@@ -60,13 +60,19 @@ let highlighterPromise: Promise<Highlighter> | null = null;
 let cachedHighlighter: Highlighter | null = null;
 const loadedLangs = new Set<string>(CORE_LANGS);
 const loadedThemes = new Set<string>(["github-dark-default", "github-light-default"]);
+const pendingLangLoads = new Map<string, Promise<void>>();
+const pendingThemeLoads = new Map<string, Promise<void>>();
 
 async function getShiki(): Promise<Highlighter> {
   if (!highlighterPromise) {
-    highlighterPromise = createHighlighter({
-      themes: ["github-dark-default", "github-light-default"],
-      langs: CORE_LANGS
-    })
+    // 惰性按需加载 shiki/bundle/web，避免首屏入口主包静态打入 Shiki 引擎与语言注册表
+    highlighterPromise = import("shiki/bundle/web")
+      .then(({ createHighlighter }) =>
+        createHighlighter({
+          themes: ["github-dark-default", "github-light-default"],
+          langs: CORE_LANGS
+        })
+      )
       .then((hl) => {
         cachedHighlighter = hl;
         return hl;
@@ -79,6 +85,46 @@ async function getShiki(): Promise<Highlighter> {
   const hl = await highlighterPromise;
   cachedHighlighter = hl;
   return hl;
+}
+
+async function ensureLanguageLoaded(hl: Highlighter, lang: BundledLanguage): Promise<void> {
+  if (loadedLangs.has(lang)) return;
+  let pending = pendingLangLoads.get(lang);
+  if (!pending) {
+    pending = hl
+      .loadLanguage(lang)
+      .then(() => {
+        loadedLangs.add(lang);
+      })
+      .finally(() => {
+        pendingLangLoads.delete(lang);
+      });
+    pendingLangLoads.set(lang, pending);
+  }
+  await pending;
+}
+
+async function ensureThemeLoaded(hl: Highlighter, theme: BundledTheme): Promise<boolean> {
+  if (loadedThemes.has(theme)) return true;
+  let pending = pendingThemeLoads.get(theme);
+  if (!pending) {
+    pending = hl
+      .loadTheme(theme)
+      .then(() => {
+        loadedThemes.add(theme);
+      })
+      .finally(() => {
+        pendingThemeLoads.delete(theme);
+      });
+    pendingThemeLoads.set(theme, pending);
+  }
+  try {
+    await pending;
+    return loadedThemes.has(theme);
+  } catch {
+    // 自定义主题加载失败时回退默认内置主题
+    return false;
+  }
 }
 
 export function inferLanguageFromPath(filePath: string): string {
@@ -152,18 +198,8 @@ export async function ensureHighlighterReady(
 
   try {
     const hl = await getShiki();
-    if (!loadedLangs.has(resolved)) {
-      await hl.loadLanguage(resolved);
-      loadedLangs.add(resolved);
-    }
-    if (!loadedThemes.has(targetTheme)) {
-      try {
-        await hl.loadTheme(targetTheme);
-        loadedThemes.add(targetTheme);
-      } catch {
-        // 自定义主题加载失败时回退默认内置主题
-      }
-    }
+    await ensureLanguageLoaded(hl, resolved);
+    await ensureThemeLoaded(hl, targetTheme);
     return true;
   } catch {
     return false;
@@ -275,24 +311,14 @@ export async function highlightCodeToHtml(
 
   try {
     const hl = await getShiki();
-    if (!loadedLangs.has(resolved)) {
-      try {
-        await hl.loadLanguage(resolved);
-        loadedLangs.add(resolved);
-      } catch {
-        const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");
-        return `<pre class="shiki"><code>${lines}</code></pre>`;
-      }
+    try {
+      await ensureLanguageLoaded(hl, resolved);
+    } catch {
+      const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");
+      return `<pre class="shiki"><code>${lines}</code></pre>`;
     }
-    let activeTheme: BundledTheme = targetTheme;
-    if (!loadedThemes.has(activeTheme)) {
-      try {
-        await hl.loadTheme(activeTheme);
-        loadedThemes.add(activeTheme);
-      } catch {
-        activeTheme = defaultTheme;
-      }
-    }
+    const themeReady = await ensureThemeLoaded(hl, targetTheme);
+    const activeTheme: BundledTheme = themeReady ? targetTheme : defaultTheme;
     return hl.codeToHtml(code, {
       lang: resolved,
       theme: activeTheme

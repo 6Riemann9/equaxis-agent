@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -37,7 +37,11 @@ import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
-import { McpAppSandboxView } from "./McpAppSandboxView";
+
+// 仅在工具结果出现 ui:// 资源且卡片处于展开态时按需加载 MCP App 安全沙箱视图
+const McpAppSandboxView = React.lazy(() =>
+  import("./McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
+);
 
 export interface ChatThreadPaneProps {
   sessionId?: string;
@@ -118,13 +122,15 @@ const InlineToolMcpAppCard: React.FC<{
       </div>
 
       {!collapsed && (
-        <McpAppSandboxView
-          resource={resource}
-          isZh={isZh}
-          theme={theme}
-          compact
-          maxHeight={420}
-        />
+        <Suspense fallback={null}>
+          <McpAppSandboxView
+            resource={resource}
+            isZh={isZh}
+            theme={theme}
+            compact
+            maxHeight={420}
+          />
+        </Suspense>
       )}
     </div>
   );
