@@ -718,6 +718,52 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   // 篡改任一安装器文件必须被 SHA256SUMS 门禁捕获
   fs.writeFileSync(path.join(releaseDir, `Equaxis-Desktop-${version}-linux-x64.AppImage`), "tampered!");
   assert.throws(() => verifySha256SumsDirectory(releaseDir), /SHA-256 不匹配/);
+
+  // 4. 预发布跳过 macOS 模式（--skip-macos）校验：缺 macOS 产物可过预发布，稳定 Tag 禁止跳过
+  const parsedSkipCli = parseSigningCliArgs(["--mode", "release", "--skip-macos", "--tag", "v1.0.0-rc.1"]);
+  assert.equal(parsedSkipCli.skipMacos, true);
+
+  const noMacDir = makeTempDir(t, "equaxis-release-skip-mac-");
+  for (const [name, buf] of Object.entries(payloads)) {
+    if (name.includes("mac-universal") || name === "equaxis-native-macos-universal") continue;
+    fs.writeFileSync(path.join(noMacDir, name), buf);
+  }
+  fs.copyFileSync(path.join(releaseDir, "latest.yml"), path.join(noMacDir, "latest.yml"));
+  fs.copyFileSync(path.join(releaseDir, "latest-linux.yml"), path.join(noMacDir, "latest-linux.yml"));
+  const noMacFiles = fs.readdirSync(noMacDir).sort();
+  const noMacSums = noMacFiles
+    .map((n) => `${crypto.createHash("sha256").update(fs.readFileSync(path.join(noMacDir, n))).digest("hex")}  ${n}`)
+    .join("\n");
+  fs.writeFileSync(path.join(noMacDir, "SHA256SUMS.txt"), `${noMacSums}\n`);
+
+  const skipMacReport = verifyReleaseArtifactsDirectory({
+    dir: noMacDir,
+    version,
+    tag: `v${version}-rc.1`,
+    skipMacos: true
+  });
+  assert.equal(skipMacReport.skipMacos, true);
+  assert.deepEqual(skipMacReport.macFiles, []);
+  assert.throws(
+    () =>
+      verifyReleaseArtifactsDirectory({
+        dir: noMacDir,
+        version,
+        tag: `v${version}`,
+        skipMacos: true
+      }),
+    /严禁启用 --skip-macos/
+  );
+  assert.throws(
+    () =>
+      verifyReleaseArtifactsDirectory({
+        dir: noMacDir,
+        version,
+        tag: `v${version}-rc.1`,
+        skipMacos: false
+      }),
+    /缺少必需文件/
+  );
 });
 
 test("v1.0.0-rc.1 → v1.0.0-rc.2 → v1.0.0（beta / stable 通道）升级与防降级闭环验证", async (t) => {
