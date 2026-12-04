@@ -1,0 +1,149 @@
+import type {
+  DesktopSessionInfo,
+  ExecutionEnv,
+  GlobalSessionEntry,
+  InlineReviewComment,
+  PermissionMode,
+  PromptImageAttachment,
+  SessionDetailPayload,
+  SessionExportResult,
+  SessionMetaOverride,
+  SlashCommandItem
+} from "../../protocol.js";
+
+/** 会话管理、Agent 执行控制、斜杠命令与侧边对话领域 RPC 方法列表 */
+export const SESSION_RPC_METHODS = [
+  "sessionsList",
+  "sessionsRead",
+  "sessionsCreate",
+  "sessionsListAll",
+  "sessionsDelete",
+  "sessionsReassign",
+  "sessionsExport",
+  "sessionsCreateUnassigned",
+  "sessionMetaList",
+  "sessionMetaUpdate",
+  "agentSend",
+  "agentAbort",
+  "agentCompact",
+  "agentSetModel",
+  "agentSetThinkingLevel",
+  "commandsList",
+  "sideChatAsk"
+] as const;
+
+/** 会话与 Agent 领域 RPC 参数与返回类型契约 */
+export interface SessionRpcSchema {
+  sessionsList: {
+    params?: { cwd?: string };
+    result: DesktopSessionInfo[];
+  };
+  sessionsRead: {
+    params: { sessionPath: string; permissionMode?: PermissionMode };
+    result: SessionDetailPayload;
+  };
+  sessionsCreate: {
+    params: {
+      cwd: string;
+      isolatedWorktree?: boolean;
+      branchName?: string;
+      permissionMode?: PermissionMode;
+      executionEnv?: ExecutionEnv;
+      sshHost?: string;
+    };
+    result: SessionDetailPayload;
+  };
+  sessionsListAll: {
+    params?: {
+      query?: string;
+      filter?: "all" | "unassigned" | "archived";
+    };
+    result: GlobalSessionEntry[];
+  };
+  sessionsDelete: {
+    params: { sessionIds: string[] };
+    result: {
+      ok: boolean;
+      deletedIds: string[];
+      errors: Array<{ sessionId: string; error: string }>;
+    };
+  };
+  sessionsReassign: {
+    params: {
+      sessionId: string;
+      targetCwd: string;
+    };
+    result: { ok: boolean; session: GlobalSessionEntry };
+  };
+  sessionsExport: {
+    params: {
+      sessionId: string;
+      format: "json" | "markdown";
+      saveToDisk?: boolean;
+    };
+    result: SessionExportResult;
+  };
+  sessionsCreateUnassigned: {
+    params?: {
+      permissionMode?: PermissionMode;
+      executionEnv?: ExecutionEnv;
+      sshHost?: string;
+    };
+    result: SessionDetailPayload;
+  };
+  sessionMetaList: {
+    params: void;
+    result: Record<string, SessionMetaOverride>;
+  };
+  sessionMetaUpdate: {
+    params: {
+      sessionId: string;
+      patch: SessionMetaOverride;
+    };
+    result: Record<string, SessionMetaOverride>;
+  };
+  agentSend: {
+    params: {
+      sessionId: string;
+      cwd: string;
+      sessionFile?: string;
+      message: string;
+      permissionMode: PermissionMode;
+      reviewComments?: InlineReviewComment[];
+      images?: PromptImageAttachment[];
+      model?: { provider: string; modelId: string };
+      thinkingLevel?: string;
+      executionEnv?: ExecutionEnv;
+      sshHost?: string;
+    };
+    result: { accepted: boolean; disposition?: string };
+  };
+  agentAbort: {
+    params: { sessionId: string };
+    result: void;
+  };
+  agentCompact: {
+    params: { sessionId: string; customInstructions?: string };
+    result: void;
+  };
+  agentSetModel: {
+    params: { sessionId: string; provider: string; modelId: string };
+    result: void;
+  };
+  agentSetThinkingLevel: {
+    params: { sessionId: string; level: string };
+    result: void;
+  };
+  commandsList: {
+    params: { cwd: string };
+    result: SlashCommandItem[];
+  };
+  sideChatAsk: {
+    params: {
+      cwd: string;
+      question: string;
+      mainContextSummary: string;
+    };
+    result: { reply: string; degraded?: boolean; reason?: string };
+  };
+}

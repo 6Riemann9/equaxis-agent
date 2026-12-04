@@ -1,64 +1,11 @@
 import type {
   AgentStreamEvent,
-  ApprovalItem,
-  BootstrapPayload,
-  BrowserConnectionTestResult,
-  BrowserNavigateResult,
-  BrowserRuntimeStatus,
-  BrowserScreenshotResult,
-  CompanionOverviewData,
-  CompanionTaskSummary,
-  ConnectorPolicyMap,
-  DesktopSessionInfo,
-  DesktopSettings,
-  DesktopSettingsPatch,
-  DetectedBrowserEntry,
   EquaxisDesktopApi,
-  ExecutionEnv,
-  ExtensionsListData,
-  FileReadResult,
-  FileSearchResult,
-  FileTreeNode,
-  FileWriteResult,
-  GitDiffResult,
-  GitStatusResult,
-  GitWorktreeCreateResult,
-  GitWorktreeInfo,
-  GlobalSessionEntry,
-  HarnessSnapshotData,
-  InlineReviewComment,
-  McpConfigData,
-  MemoryEntityDetail,
-  MemoryGraphData,
-  MemorySearchItem,
-  MemoryStatsData,
-  ModelConnectionTestResult,
-  ModelDescriptor,
-  ModelsConfigSnapshot,
-  NotificationDispatchResult,
-  PermissionCheckResult,
-  PermissionMode,
   PreviewServerState,
-  PrivacyOverviewData,
-  ProjectConfigData,
-  PromptImageAttachment,
   PtyDataEvent,
-  PtyExitEvent,
-  PtySpawnResult,
-  RegisteredProjectItem,
-  ScheduledTaskItem,
-  SessionDetailPayload,
-  SessionExportResult,
-  SessionMetaOverride,
-  SettingsExportBundle,
-  SettingsImportResult,
-  SkillItem,
-  SlashCommandItem,
-  SshHostEntry,
-  StorageStatsData,
-  UpdateCheckResult,
-  UsageSummaryData
+  PtyExitEvent
 } from "@shared/protocol";
+import { DESKTOP_RPC_METHODS, type DesktopRpcApi } from "@shared/rpc/registry";
 
 declare global {
   interface Window {
@@ -260,6 +207,17 @@ async function rpcCall<T>(method: string, params?: unknown): Promise<T> {
   return data.result;
 }
 
+/**
+ * 基于单源 RPC 注册表生成 HTTP Bridge 客户端方法映射，消除近百项手写包装方法。
+ */
+function createHttpBridgeRpcApi(): DesktopRpcApi {
+  const entries = DESKTOP_RPC_METHODS.map((method) => [
+    method,
+    (params?: unknown) => rpcCall(method, params)
+  ]);
+  return Object.fromEntries(entries) as DesktopRpcApi;
+}
+
 function createHttpBridgeClient(): EquaxisDesktopApi {
   const bus = new WebSocketEventBus();
   cachedBus?.dispose();
@@ -274,168 +232,12 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
   return {
     isElectron: false,
     platform: detectedPlatform,
+    ...createHttpBridgeRpcApi(),
 
-    getBootstrap: () => rpcCall<BootstrapPayload>("getBootstrap"),
-    pickDirectory: () => rpcCall<string | null>("pickDirectory"),
-    switchWorkspace: (params: { cwd: string }) =>
-      rpcCall<{ ok: boolean; cwd: string }>("switchWorkspace", params),
-
-    fsTree: (params) => rpcCall<FileTreeNode[]>("fsTree", params),
-    fsSearch: (params) => rpcCall<FileSearchResult>("fsSearch", params),
-    fsRead: (params) => rpcCall<FileReadResult>("fsRead", params),
-    fsWrite: (params) => rpcCall<FileWriteResult>("fsWrite", params),
-
-    gitStatus: (params) => rpcCall<GitStatusResult>("gitStatus", params),
-    gitDiff: (params) => rpcCall<GitDiffResult>("gitDiff", params),
-    gitWorktrees: (params) => rpcCall<GitWorktreeInfo[]>("gitWorktrees", params),
-    gitWorktreeCreate: (params) => rpcCall<GitWorktreeCreateResult>("gitWorktreeCreate", params),
-    gitWorktreeRemove: (params) => rpcCall<{ ok: boolean }>("gitWorktreeRemove", params),
-    gitDiscard: (params) => rpcCall<{ ok: boolean }>("gitDiscard", params),
-    gitDiscardHunk: (params) => rpcCall<{ ok: boolean }>("gitDiscardHunk", params),
-
-    ptySpawn: (params) => rpcCall<PtySpawnResult>("ptySpawn", params),
-    ptyWrite: (params) => rpcCall<void>("ptyWrite", params),
-    ptyResize: (params) => rpcCall<void>("ptyResize", params),
-    ptyKill: (params) => rpcCall<void>("ptyKill", params),
     onPtyData: (listener) => bus.onPtyData(listener),
     onPtyExit: (listener) => bus.onPtyExit(listener),
-
-    setPermissionMode: (params) => rpcCall<PermissionCheckResult>("setPermissionMode", params),
-
-    sessionsList: (params) => rpcCall<DesktopSessionInfo[]>("sessionsList", params),
-    sessionsRead: (params) => rpcCall<SessionDetailPayload>("sessionsRead", params),
-    sessionsCreate: (params: {
-      cwd: string;
-      isolatedWorktree?: boolean;
-      branchName?: string;
-      permissionMode?: PermissionMode;
-      executionEnv?: ExecutionEnv;
-      sshHost?: string;
-    }) => rpcCall<SessionDetailPayload>("sessionsCreate", params),
-
-    agentSend: (params: {
-      sessionId: string;
-      cwd: string;
-      sessionFile?: string;
-      message: string;
-      permissionMode: PermissionMode;
-      reviewComments?: InlineReviewComment[];
-      images?: PromptImageAttachment[];
-      model?: { provider: string; modelId: string };
-      thinkingLevel?: string;
-      executionEnv?: ExecutionEnv;
-      sshHost?: string;
-    }) => rpcCall<{ accepted: boolean; disposition?: string }>("agentSend", params),
-    agentAbort: (params) => rpcCall<void>("agentAbort", params),
-    agentCompact: (params) => rpcCall<void>("agentCompact", params),
-    agentSetModel: (params) => rpcCall<void>("agentSetModel", params),
-    agentSetThinkingLevel: (params) => rpcCall<void>("agentSetThinkingLevel", params),
-    modelsList: () => rpcCall<ModelDescriptor[]>("modelsList"),
-    commandsList: (params) => rpcCall<SlashCommandItem[]>("commandsList", params),
     onAgentEvent: (listener) => bus.onAgentEvent(listener),
-
-    harnessSnapshot: (params) => rpcCall<HarnessSnapshotData>("harnessSnapshot", params),
-    memoryStats: (params) => rpcCall<MemoryStatsData>("memoryStats", params),
-    memorySearch: (params) => rpcCall<MemorySearchItem[]>("memorySearch", params),
-    memoryGraph: (params) => rpcCall<MemoryGraphData>("memoryGraph", params),
-    memoryEntity: (params) => rpcCall<MemoryEntityDetail>("memoryEntity", params),
-    approvalsList: (params) => rpcCall<ApprovalItem[]>("approvalsList", params),
-    approvalsResolve: (params) => rpcCall<{ ok: boolean }>("approvalsResolve", params),
-
-    previewState: (params) => rpcCall<PreviewServerState>("previewState", params),
-    previewStart: (params) => rpcCall<PreviewServerState>("previewStart", params),
-    previewStop: (params) => rpcCall<PreviewServerState>("previewStop", params),
-    previewOpenTarget: (params) => rpcCall<PreviewServerState>("previewOpenTarget", params),
     onPreviewEvent: (listener) => bus.onPreviewEvent(listener),
-
-    sessionMetaList: () => rpcCall<Record<string, SessionMetaOverride>>("sessionMetaList"),
-    sessionMetaUpdate: (params) =>
-      rpcCall<Record<string, SessionMetaOverride>>("sessionMetaUpdate", params),
-    sshHostsList: () => rpcCall<SshHostEntry[]>("sshHostsList"),
-    scheduledList: (params) => rpcCall<ScheduledTaskItem[]>("scheduledList", params),
-    scheduledUpsert: (params) => rpcCall<ScheduledTaskItem[]>("scheduledUpsert", params),
-    scheduledDelete: (params) => rpcCall<ScheduledTaskItem[]>("scheduledDelete", params),
-    schedulesRunNow: (params) =>
-      rpcCall<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] }>(
-        "schedulesRunNow",
-        params
-      ),
-    companionOverview: (params) => rpcCall<CompanionOverviewData>("companionOverview", params),
-    companionSubmitTask: (params) =>
-      rpcCall<{ ok: boolean; task: CompanionTaskSummary; overview: CompanionOverviewData }>(
-        "companionSubmitTask",
-        params
-      ),
-    connectorPoliciesGet: () => rpcCall<ConnectorPolicyMap>("connectorPoliciesGet"),
-    connectorPoliciesSet: (params) =>
-      rpcCall<ConnectorPolicyMap>("connectorPoliciesSet", params),
-    sideChatAsk: (params) =>
-      rpcCall<{ reply: string; degraded?: boolean; reason?: string }>("sideChatAsk", params),
-
-    settingsGet: () => rpcCall<DesktopSettings>("settingsGet"),
-    settingsUpdate: (params) => rpcCall<DesktopSettings>("settingsUpdate", params),
-    privacyOverview: (params) => rpcCall<PrivacyOverviewData>("privacyOverview", params),
-    usageSummary: (params) => rpcCall<UsageSummaryData>("usageSummary", params),
-    storageStats: (params) => rpcCall<StorageStatsData>("storageStats", params),
-    storageClearCache: (params) => rpcCall<StorageStatsData>("storageClearCache", params),
-    mcpServersGet: (params) => rpcCall<McpConfigData>("mcpServersGet", params),
-    mcpServersSave: (params) => rpcCall<McpConfigData>("mcpServersSave", params),
-    skillsList: (params) => rpcCall<SkillItem[]>("skillsList", params),
-    skillsUpsert: (params) => rpcCall<SkillItem[]>("skillsUpsert", params),
-    skillsDelete: (params) => rpcCall<SkillItem[]>("skillsDelete", params),
-    extensionsList: (params) => rpcCall<ExtensionsListData>("extensionsList", params),
-    extensionsUpdate: (params) => rpcCall<ExtensionsListData>("extensionsUpdate", params),
-    settingsExport: (params) => rpcCall<SettingsExportBundle>("settingsExport", params),
-    settingsImport: (params) => rpcCall<SettingsImportResult>("settingsImport", params),
-
-    modelsConfigGet: (params) => rpcCall<ModelsConfigSnapshot>("modelsConfigGet", params),
-    modelsProviderUpsert: (params) =>
-      rpcCall<ModelsConfigSnapshot>("modelsProviderUpsert", params),
-    modelsProviderDelete: (params) =>
-      rpcCall<ModelsConfigSnapshot>("modelsProviderDelete", params),
-    modelsSlotUpdate: (params) => rpcCall<ModelsConfigSnapshot>("modelsSlotUpdate", params),
-    modelsProviderTest: (params) =>
-      rpcCall<ModelConnectionTestResult>("modelsProviderTest", params),
-
-    projectsList: () => rpcCall<RegisteredProjectItem[]>("projectsList"),
-    projectsAdd: (params) =>
-      rpcCall<{
-        project: RegisteredProjectItem | null;
-        projects: RegisteredProjectItem[];
-        canceled?: boolean;
-      }>("projectsAdd", params),
-    projectsUpdate: (params) => rpcCall<RegisteredProjectItem[]>("projectsUpdate", params),
-    projectsRemove: (params) => rpcCall<RegisteredProjectItem[]>("projectsRemove", params),
-    projectConfigGet: (params) => rpcCall<ProjectConfigData>("projectConfigGet", params),
-    projectConfigUpdate: (params) =>
-      rpcCall<ProjectConfigData>("projectConfigUpdate", params),
-    sessionsListAll: (params) => rpcCall<GlobalSessionEntry[]>("sessionsListAll", params),
-    sessionsDelete: (params) =>
-      rpcCall<{
-        ok: boolean;
-        deletedIds: string[];
-        errors: Array<{ sessionId: string; error: string }>;
-      }>("sessionsDelete", params),
-    sessionsReassign: (params) =>
-      rpcCall<{ ok: boolean; session: GlobalSessionEntry }>("sessionsReassign", params),
-    sessionsExport: (params) => rpcCall<SessionExportResult>("sessionsExport", params),
-    sessionsCreateUnassigned: (params) =>
-      rpcCall<SessionDetailPayload>("sessionsCreateUnassigned", params),
-    notificationsDispatch: (params) =>
-      rpcCall<NotificationDispatchResult>("notificationsDispatch", params),
-    notificationsTest: (params) =>
-      rpcCall<NotificationDispatchResult>("notificationsTest", params),
-    systemCheckUpdates: () => rpcCall<UpdateCheckResult>("systemCheckUpdates"),
-    browserStatus: () => rpcCall<BrowserRuntimeStatus>("browserStatus"),
-    browserDetect: () => rpcCall<DetectedBrowserEntry[]>("browserDetect"),
-    browserTestConnection: (params) =>
-      rpcCall<BrowserConnectionTestResult>("browserTestConnection", params),
-    browserLaunch: () => rpcCall<BrowserRuntimeStatus>("browserLaunch"),
-    browserStop: () => rpcCall<BrowserRuntimeStatus>("browserStop"),
-    browserNavigate: (params) => rpcCall<BrowserNavigateResult>("browserNavigate", params),
-    browserScreenshot: (params) => rpcCall<BrowserScreenshotResult>("browserScreenshot", params),
-    browserClearProfile: () =>
-      rpcCall<{ cleared: boolean; profileDir: string }>("browserClearProfile"),
 
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");

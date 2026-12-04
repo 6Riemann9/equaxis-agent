@@ -18,6 +18,7 @@ import {
   Tray
 } from "electron";
 import type { BrandThemeId, DesktopSettings } from "../shared/protocol.js";
+import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
@@ -60,18 +61,20 @@ const MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2"
 };
 
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: APP_SCHEME,
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      corsEnabled: true,
-      stream: true
+if (!process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT) {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: APP_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+        stream: true
+      }
     }
-  }
-]);
+  ]);
+}
 
 function createTrayIcon() {
   // 16x16 Equaxis 定稿 A6 品牌 SVG 托盘图标
@@ -155,107 +158,12 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
   });
 }
 
-function registerIpcHandlers(
+export function registerIpcHandlers(
   runtime: DesktopRuntime,
   getMainWindow: () => BrowserWindow | null
 ): void {
-  const rpcMethods = [
-    "getBootstrap",
-    "pickDirectory",
-    "fsTree",
-    "fsSearch",
-    "fsRead",
-    "fsWrite",
-    "gitStatus",
-    "gitDiff",
-    "gitWorktrees",
-    "gitWorktreeCreate",
-    "gitWorktreeRemove",
-    "gitDiscard",
-    "gitDiscardHunk",
-    "ptySpawn",
-    "ptyWrite",
-    "ptyResize",
-    "ptyKill",
-    "setPermissionMode",
-    "sessionsList",
-    "sessionsRead",
-    "sessionsCreate",
-    "agentSend",
-    "agentAbort",
-    "agentCompact",
-    "agentSetModel",
-    "agentSetThinkingLevel",
-    "modelsList",
-    "commandsList",
-    "harnessSnapshot",
-    "memoryStats",
-    "memorySearch",
-    "memoryGraph",
-    "memoryEntity",
-    "approvalsList",
-    "approvalsResolve",
-    "previewState",
-    "previewStart",
-    "previewStop",
-    "previewOpenTarget",
-    "sessionMetaList",
-    "sessionMetaUpdate",
-    "sshHostsList",
-    "scheduledList",
-    "scheduledUpsert",
-    "scheduledDelete",
-    "schedulesRunNow",
-    "companionOverview",
-    "companionSubmitTask",
-    "connectorPoliciesGet",
-    "connectorPoliciesSet",
-    "sideChatAsk",
-    "settingsGet",
-    "settingsUpdate",
-    "privacyOverview",
-    "usageSummary",
-    "storageStats",
-    "storageClearCache",
-    "mcpServersGet",
-    "mcpServersSave",
-    "skillsList",
-    "skillsUpsert",
-    "skillsDelete",
-    "extensionsList",
-    "extensionsUpdate",
-    "settingsExport",
-    "settingsImport",
-    "modelsConfigGet",
-    "modelsProviderUpsert",
-    "modelsProviderDelete",
-    "modelsSlotUpdate",
-    "modelsProviderTest",
-    "projectsList",
-    "projectsAdd",
-    "projectsUpdate",
-    "projectsRemove",
-    "projectConfigGet",
-    "projectConfigUpdate",
-    "sessionsListAll",
-    "sessionsDelete",
-    "sessionsReassign",
-    "sessionsExport",
-    "sessionsCreateUnassigned",
-    "notificationsDispatch",
-    "notificationsTest",
-    "systemCheckUpdates",
-    "browserStatus",
-    "browserDetect",
-    "browserTestConnection",
-    "browserLaunch",
-    "browserStop",
-    "browserNavigate",
-    "browserScreenshot",
-    "browserClearProfile"
-  ] as const;
-
-  for (const method of rpcMethods) {
+  // 基于单源声明式注册表统一注册全部 RPC IPC 通道，消除手工维护列表的漂移风险
+  for (const method of DESKTOP_RPC_METHODS) {
     ipcMain.handle(`equaxis:${method}`, async (_event, params) => {
       return await runtime.invokeRpc(method, params);
     });
@@ -670,4 +578,6 @@ async function bootstrapElectronApp(): Promise<void> {
   });
 }
 
-void bootstrapElectronApp();
+if (!process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT) {
+  void bootstrapElectronApp();
+}
