@@ -6,9 +6,11 @@ import { Type } from "typebox";
 import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 type BrowserRuntimeModule = typeof import("../../src/browser-runtime.mjs");
+type PreviewInspectModule = typeof import("../../src/preview-inspect.mjs");
 
 interface BrowserExtensionOptions {
   loadBrowserRuntime?: () => Promise<BrowserRuntimeModule>;
+  loadPreviewInspect?: () => Promise<PreviewInspectModule>;
   desktopSettingsPath?: string;
 }
 
@@ -30,17 +32,21 @@ const BROWSER_ACTION_PARAMS = Type.Object({
       Type.Literal("tabs"),
       Type.Literal("select_tab"),
       Type.Literal("close_tab"),
-      Type.Literal("close")
+      Type.Literal("close"),
+      Type.Literal("inspect_preview")
     ],
     { description: "Browser action to perform" }
   ),
-  url: Type.Optional(Type.String({ description: "HTTP or HTTPS URL for navigate" })),
+  url: Type.Optional(Type.String({ description: "HTTP or HTTPS URL for navigate or inspect_preview" })),
   selector: Type.Optional(Type.String({ description: "CSS selector for click or fill" })),
   value: Type.Optional(Type.String({ description: "Input text value for fill" })),
   key: Type.Optional(Type.String({ description: "Keyboard key name for press (e.g. Enter, Tab, Escape)" })),
   deltaY: Type.Optional(Type.Number({ description: "Vertical scroll delta in pixels" })),
   expression: Type.Optional(Type.String({ description: "JavaScript expression to run in active page" })),
   fullPage: Type.Optional(Type.Boolean({ description: "Capture full scrollable page in screenshot" })),
+  includeScreenshot: Type.Optional(
+    Type.Boolean({ description: "Capture PNG screenshot during inspect_preview" })
+  ),
   maxChars: Type.Optional(Type.Integer({ minimum: 500, maximum: 30000, default: 6000 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, default: 50 })),
   targetId: Type.Optional(Type.String({ description: "Target tab ID for select_tab or close_tab" }))
@@ -108,6 +114,8 @@ export default function browserExtension(
 ): void {
   const loadRuntime =
     options.loadBrowserRuntime ?? (() => import("../../src/browser-runtime.mjs"));
+  const loadPreviewInspect =
+    options.loadPreviewInspect ?? (() => import("../../src/preview-inspect.mjs"));
 
   const browserService = createLazyService({
     name: "browser",
@@ -132,10 +140,10 @@ export default function browserExtension(
     description:
       "Operate the Equaxis managed Chromium or local Chrome/Edge CDP browser: navigate pages, inspect DOM text & interactive elements, click/fill/press/scroll, capture PNG screenshots, and inspect console/network diagnostics.",
     promptSnippet:
-      "Interactive browser control (navigate, snapshot, click, fill, screenshot, console/network)",
+      "Interactive browser control (navigate, snapshot, click, fill, screenshot, console/network, inspect_preview)",
     promptGuidelines: [
       "Use browser_action for interactive or JavaScript-rendered web pages, UI verification, screenshots, or console/network inspection.",
-      "Prefer snapshot or console over evaluate whenever standard actions suffice."
+      "Prefer snapshot, console, or inspect_preview over evaluate whenever standard actions suffice."
     ],
     parameters: BROWSER_ACTION_PARAMS,
     async execute(_toolCallId, params, _signal, onUpdate) {
@@ -260,6 +268,37 @@ export default function browserExtension(
         case "close":
           result = await controller.stop();
           break;
+        case "inspect_preview": {
+          // 按需动态加载预览诊断模块，保证扩展注册阶段保持零重导入
+          const { inspectPreviewPage } = await loadPreviewInspect();
+          const inspection = await inspectPreviewPage(controller, {
+            url: params.url ?? "",
+            includeScreenshot: Boolean(params.includeScreenshot),
+            maxChars: params.maxChars,
+            consoleLimit: params.limit,
+            networkLimit: params.limit,
+            fullPage: Boolean(params.fullPage)
+          });
+          const { screenshotBase64, ...details } = inspection;
+          const content: Array<
+            | { type: "text"; text: string }
+            | { type: "image"; data: string; mimeType: string }
+          > = [{ type: "text", text: inspection.summary.slice(0, 24000) }];
+          if (screenshotBase64) {
+            content.push({
+              type: "image",
+              data: screenshotBase64,
+              mimeType: "image/png"
+            });
+          }
+          return {
+            content,
+            details: {
+              ...details,
+              hasScreenshot: Boolean(screenshotBase64)
+            }
+          };
+        }
         default:
           throw new Error(`Unsupported browser action: ${String(params.action)}`);
       }
