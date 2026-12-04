@@ -30,6 +30,7 @@ import type {
   ModelConnectionTestResult,
   ModelDescriptor,
   ModelsConfigSnapshot,
+  NotificationDispatchResult,
   PermissionCheckResult,
   PermissionMode,
   PreviewServerState,
@@ -50,6 +51,7 @@ import type {
   SlashCommandItem,
   SshHostEntry,
   StorageStatsData,
+  UpdateCheckResult,
   UsageSummaryData
 } from "@shared/protocol";
 
@@ -412,6 +414,11 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     sessionsExport: (params) => rpcCall<SessionExportResult>("sessionsExport", params),
     sessionsCreateUnassigned: (params) =>
       rpcCall<SessionDetailPayload>("sessionsCreateUnassigned", params),
+    notificationsDispatch: (params) =>
+      rpcCall<NotificationDispatchResult>("notificationsDispatch", params),
+    notificationsTest: (params) =>
+      rpcCall<NotificationDispatchResult>("notificationsTest", params),
+    systemCheckUpdates: () => rpcCall<UpdateCheckResult>("systemCheckUpdates"),
 
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");

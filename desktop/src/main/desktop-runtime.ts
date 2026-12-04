@@ -35,6 +35,8 @@ import type {
   ModelProviderUpsertInput,
   ModelsConfigSnapshot,
   ModelSlotId,
+  NotificationDispatchInput,
+  NotificationDispatchResult,
   PermissionCheckResult,
   PermissionMode,
   PreviewServerState,
@@ -57,6 +59,7 @@ import type {
   SlashCommandItem,
   SshHostEntry,
   StorageStatsData,
+  UpdateCheckResult,
   UsageSummaryData
 } from "../shared/protocol.js";
 import { AgentBridge } from "./agent-bridge.js";
@@ -106,6 +109,13 @@ import {
   upsertModelProvider
 } from "./model-config-service.js";
 import { NativeClient } from "./native-client.js";
+import {
+  checkDesktopUpdates,
+  dispatchDesktopNotification,
+  testDesktopNotification,
+  type NotificationDispatchDeps,
+  type NotificationTestTarget
+} from "./notifications-service.js";
 import { resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { PreviewManager } from "./preview-manager.js";
 import {
@@ -213,7 +223,10 @@ export type DesktopRpcMethod =
   | "sessionsDelete"
   | "sessionsReassign"
   | "sessionsExport"
-  | "sessionsCreateUnassigned";
+  | "sessionsCreateUnassigned"
+  | "notificationsDispatch"
+  | "notificationsTest"
+  | "systemCheckUpdates";
 
 export interface DesktopRuntimeOptions {
   desktopRoot?: string;
@@ -231,6 +244,11 @@ export interface DesktopRuntimeOptions {
   projectsFile?: string;
   scratchSessionsDir?: string;
   onSettingsChanged?: (settings: DesktopSettings) => void;
+  isWindowFocused?: () => boolean;
+  showNativeNotification?: NotificationDispatchDeps["showNativeNotification"];
+  flashAttention?: () => void;
+  notificationFetchImpl?: typeof fetch;
+  appVersion?: string;
   agentCliPath?: string;
   sideChatCliRunner?: SideChatCliRunner;
   scheduleRunnerExecutor?: (context: ScheduleExecutionContext) => Promise<void>;
@@ -266,6 +284,10 @@ export class DesktopRuntime {
   private readonly projectsFile: string;
   private readonly scratchSessionsDir: string;
   private readonly onSettingsChanged?: (settings: DesktopSettings) => void;
+  private readonly notificationDeps: NotificationDispatchDeps;
+  private readonly appVersion: string;
+  private readonly recentNotifiedErrors = new Map<string, number>();
+  private readonly agentEventUnsubscribe: () => void;
   private readonly sideChatCliRunner?: SideChatCliRunner;
 
   constructor(options: DesktopRuntimeOptions = {}) {
@@ -305,6 +327,12 @@ export class DesktopRuntime {
           : defaultScratchSessionsDir())
     );
     this.onSettingsChanged = options.onSettingsChanged;
+    this.notificationDeps = {
+      isWindowFocused: options.isWindowFocused,
+      showNativeNotification: options.showNativeNotification,
+      flashAttention: options.flashAttention,
+      fetchImpl: options.notificationFetchImpl
+    };
     this.sideChatCliRunner = options.sideChatCliRunner;
 
     this.nativeClient = new NativeClient({
@@ -319,6 +347,10 @@ export class DesktopRuntime {
       connectorPoliciesFile: this.connectorPoliciesFile,
       settingsFile: this.settingsFile,
       cliPath: options.agentCliPath
+    });
+    this.appVersion = options.appVersion || this.readPackageVersion(this.desktopRoot);
+    this.agentEventUnsubscribe = this.agentBridge.onAgentEvent((event) => {
+      void this.handleAgentNotificationEvent(event);
     });
     this.previewManager = new PreviewManager({ repoRoot: this.repoRoot });
 
@@ -335,21 +367,38 @@ export class DesktopRuntime {
         const res = await this.nativeClient.gitWorktreeCreate({ cwd, branch, includeSync });
         return { ok: res.ok, path: res.path, branch: res.branch };
       },
-      executor:
-        options.scheduleRunnerExecutor ??
-        (async ({ task, runCwd }) => {
-          const created = await this.agentBridge.sessionsCreate({
-            cwd: runCwd,
-            permissionMode: "default"
+      executor: async (context) => {
+        const runExecutor =
+          options.scheduleRunnerExecutor ??
+          (async ({ task, runCwd }: ScheduleExecutionContext) => {
+            const created = await this.agentBridge.sessionsCreate({
+              cwd: runCwd,
+              permissionMode: "default"
+            });
+            await this.agentBridge.agentSend({
+              sessionId: created.session.id,
+              cwd: runCwd,
+              sessionFile: created.session.path,
+              message: task.prompt,
+              permissionMode: "default"
+            });
           });
-          await this.agentBridge.agentSend({
-            sessionId: created.session.id,
-            cwd: runCwd,
-            sessionFile: created.session.path,
-            message: task.prompt,
-            permissionMode: "default"
-          });
-        })
+        try {
+          await runExecutor(context);
+          await this.notificationsDispatch({
+            event: "scheduleCompleted",
+            title: `定时任务完成 · ${context.task.name}`,
+            body: context.runCwd
+          }).catch(() => undefined);
+        } catch (err) {
+          await this.notificationsDispatch({
+            event: "agentError",
+            title: `定时任务失败 · ${context.task.name}`,
+            body: err instanceof Error ? err.message : String(err)
+          }).catch(() => undefined);
+          throw err;
+        }
+      }
     });
     if (options.autoStartScheduleRunner !== false) {
       this.scheduleRunner.start();
@@ -1332,6 +1381,90 @@ export class DesktopRuntime {
     });
   }
 
+  async notificationsDispatch(params: NotificationDispatchInput): Promise<NotificationDispatchResult> {
+    const settings = readDesktopSettings(this.settingsFile);
+    return await dispatchDesktopNotification(params, settings, this.notificationDeps);
+  }
+
+  async notificationsTest(params?: {
+    channel?: NotificationTestTarget;
+  }): Promise<NotificationDispatchResult> {
+    const settings = readDesktopSettings(this.settingsFile);
+    return await testDesktopNotification(
+      params?.channel ?? "all",
+      settings,
+      this.notificationDeps
+    );
+  }
+
+  async systemCheckUpdates(): Promise<UpdateCheckResult> {
+    return await checkDesktopUpdates({
+      currentVersion: this.appVersion,
+      fetchImpl: this.notificationDeps.fetchImpl
+    });
+  }
+
+  private readPackageVersion(desktopRoot: string): string {
+    try {
+      const pkgPath = path.join(desktopRoot, "package.json");
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown };
+        if (typeof parsed.version === "string" && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+    return "0.6.0";
+  }
+
+  private async handleAgentNotificationEvent(event: AgentStreamEvent): Promise<void> {
+    try {
+      if (event.type === "agent_end") {
+        await this.notificationsDispatch({
+          event: "agentCompleted",
+          title: "Equaxis · 任务已完成",
+          body: `会话 ${event.sessionId.slice(0, 8)} 已完成当前回复`,
+          sessionId: event.sessionId
+        });
+        return;
+      }
+      if (event.type === "approval_requested") {
+        const toolName = event.approval?.toolName || "工具调用";
+        const summary = event.approval?.summary || "需要你的审批确认";
+        await this.notificationsDispatch({
+          event: "approvalRequested",
+          title: `Equaxis · 等待审批 (${toolName})`,
+          body: summary,
+          sessionId: event.sessionId
+        });
+        return;
+      }
+      if (event.type === "error") {
+        const msg = String(event.message ?? "执行异常").trim() || "执行异常";
+        const dedupKey = `${event.sessionId}:${msg.slice(0, 120)}`;
+        const now = Date.now();
+        const prevAt = this.recentNotifiedErrors.get(dedupKey) ?? 0;
+        if (now - prevAt < 5000) return;
+        this.recentNotifiedErrors.set(dedupKey, now);
+        if (this.recentNotifiedErrors.size > 64) {
+          for (const [k, ts] of this.recentNotifiedErrors) {
+            if (now - ts > 60_000) this.recentNotifiedErrors.delete(k);
+          }
+        }
+        await this.notificationsDispatch({
+          event: "agentError",
+          title: "Equaxis · 执行失败",
+          body: msg,
+          sessionId: event.sessionId
+        });
+      }
+    } catch {
+      // best-effort notifications must never disrupt runtime event loop
+    }
+  }
+
   async invokeRpc(method: string, params: unknown): Promise<unknown> {
     const p = (params && typeof params === "object" ? params : {}) as Record<string, any>;
     switch (method as DesktopRpcMethod) {
@@ -1575,12 +1708,21 @@ export class DesktopRuntime {
             sshHost?: string;
           }
         );
+      case "notificationsDispatch":
+        return await this.notificationsDispatch(p as NotificationDispatchInput);
+      case "notificationsTest":
+        return await this.notificationsTest(
+          p as { channel?: NotificationTestTarget }
+        );
+      case "systemCheckUpdates":
+        return await this.systemCheckUpdates();
       default:
         throw new Error(`Unknown RPC method: ${method}`);
     }
   }
 
   async dispose(): Promise<void> {
+    this.agentEventUnsubscribe();
     await this.scheduleRunner.stop().catch(() => {});
     await Promise.allSettled([
       this.agentBridge.dispose(),
