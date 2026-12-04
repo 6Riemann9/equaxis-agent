@@ -40,6 +40,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
   const setPreviewState = useDesktopStore((s) => s.setPreviewState);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
+  const browserMode = useDesktopStore((s) => s.settings.browser.mode);
 
   const isZh = locale === "zh";
   const scripts = previewState?.scripts ?? [];
@@ -393,6 +394,32 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
             className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)] disabled:opacity-40"
           >
             <Send className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="preview-browser-btn"
+            onClick={() => {
+              if (hasUrl && previewState?.url && browserMode !== "disabled") {
+                void getDesktopClient()
+                  .browserNavigate({ url: previewState.url })
+                  .catch(() => openSettingsAt("browser"));
+              } else {
+                openSettingsAt("browser");
+              }
+            }}
+            title={
+              hasUrl && browserMode !== "disabled"
+                ? isZh
+                  ? "在 Equaxis 托管/CDP 浏览器中打开预览页"
+                  : "Open preview URL in Equaxis Browser"
+                : isZh
+                  ? "配置托管浏览器与 CDP 设置"
+                  : "Configure Browser Settings"
+            }
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)]"
+          >
+            <Globe className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>

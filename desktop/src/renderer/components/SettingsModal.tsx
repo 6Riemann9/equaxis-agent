@@ -30,12 +30,12 @@ import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 import { ConnectorsTab, PluginsTab, SkillsTab } from "./settings/CustomizeTabs";
+import { BrowserTab } from "./settings/BrowserTab";
 import { ModelsTab } from "./settings/ModelsTab";
 import { NotificationsTab } from "./settings/NotificationsTab";
 import { ProjectDetailTab, SessionsGovernanceTab } from "./settings/ProjectsAndSessionsTabs";
 import {
   AppearanceTab,
-  BrowserTab,
   CodeTab,
   CoworkTab,
   GeneralTab,
@@ -122,7 +122,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "model-providers", tab: "models", titleZh: "模型服务商 (API Key / Base URL / 自定义模型)", titleEn: "Model Providers, API Keys & Custom Models", keywords: "models provider api key base url openai anthropic deepseek ollama gateway 模型 配置 服务商 密钥 中转" },
   { id: "model-slots", tab: "models", titleZh: "模型槽位 (main / dream / advisor) 与备用模型", titleEn: "Model Slots & Fallback Model", keywords: "slots main dream advisor fallback 模型槽位 默认模型 备用" },
 
-  { id: "browser-mode", tab: "browser", titleZh: "浏览器模式与 Playwright / CDP 路线", titleEn: "Browser Runtime & Playwright / CDP", keywords: "browser playwright cdp chrome preview 浏览器 网页" },
+  { id: "browser-mode", tab: "browser", titleZh: "浏览器模式（托管 Chromium / 本机 CDP / 域名白名单）", titleEn: "Browser Runtime (Managed Chromium / Local CDP / Allowlist)", keywords: "browser cdp chrome edge playwright preview headless profile allowlist localhost 浏览器 网页 截图 调试" },
 
   { id: "privacy-endpoint", tab: "privacy", titleZh: "推理端点与本地数据边界", titleEn: "Inference Endpoint & Data Boundary", keywords: "privacy endpoint provider telemetry otlp 隐私 端点 遥测" },
   { id: "privacy-toggles", tab: "privacy", titleZh: "脱敏 / 本地遥测 / 启动检查更新", titleEn: "Redact Diagnostics / Local Telemetry / Update Check", keywords: "redact telemetry updates 脱敏 更新" },
