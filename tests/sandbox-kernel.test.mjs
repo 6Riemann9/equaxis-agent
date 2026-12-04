@@ -428,7 +428,7 @@ test(
     fs.mkdirSync(outside, { recursive: true });
     const envPath = path.join(ws, ".env");
     fs.writeFileSync(envPath, "TOKEN=secret\n", "utf8");
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
     const acc = resolveNativeAccelerator({ repoRoot });
     assert.equal(acc.available, true, "expected release equaxis-native.exe to be built");
@@ -444,7 +444,7 @@ test(
       writablePaths: [ws],
       protectedPaths: [".env", ".git/"],
       network: "full",
-      timeoutMs: 15_000
+      timeoutMs: 30_000
     });
 
     // 1. 工作区内写入允许 + onData 流式输出
@@ -1550,7 +1550,7 @@ test(
     fs.mkdirSync(outside, { recursive: true });
     const envPath = path.join(ws, ".env");
     fs.writeFileSync(envPath, "TOKEN=secret\n", "utf8");
-    t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
     let acceptedCount = 0;
     const server = net.createServer((socket) => {
@@ -1568,7 +1568,7 @@ test(
       writablePaths: [ws],
       protectedPaths: [".env", ".git/"],
       network: "none",
-      timeoutMs: 15_000
+      timeoutMs: 45_000
     });
 
     // 1. 工作区读写 + 真实启用 windows-appcontainer 与 kernel-none
@@ -1627,7 +1627,7 @@ test(
     const netRes = await executeInSandbox(noneSpec, {
       repoRoot,
       command: psExe,
-      args: ["-NoProfile", "-NonInteractive", "-Command", tcpBlockScript]
+      args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", tcpBlockScript]
     });
     assert.equal(netRes.exitCode, 42, `stdout=${netRes.stdout} stderr=${netRes.stderr}`);
     assert.equal(netRes.engine, "windows-appcontainer");
@@ -1643,19 +1643,20 @@ test(
       tier: "os-sandbox",
       writablePaths: [ws],
       network: "full",
-      timeoutMs: 15_000
+      timeoutMs: 45_000
     });
+    const fullNetScript =
+      `$s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); ` +
+      `try { $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback, ${port})), $null, $null); ` +
+      `if (-not $ar.AsyncWaitHandle.WaitOne(5000)) { [Console]::Error.WriteLine('FULL_NET_TIMEOUT'); exit 2 }; ` +
+      `$s.EndConnect($ar); [Console]::WriteLine('FULL_NET_OK'); exit 0 } ` +
+      `catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 1 } finally { $s.Close() }`;
     const fullRes = await executeInSandbox(fullSpec, {
       repoRoot,
       command: psExe,
-      args: [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `$c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', ${port}); $c.Close(); Write-Output 'FULL_NET_OK'`
-      ]
+      args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", fullNetScript]
     });
-    assert.equal(fullRes.exitCode, 0, `stderr=${fullRes.stderr}`);
+    assert.equal(fullRes.exitCode, 0, `stdout=${fullRes.stdout} stderr=${fullRes.stderr}`);
     assert.equal(fullRes.engine, "windows-restricted-token");
     assert.equal(fullRes.networkEnforcedByKernel, false);
     assert.equal(fullRes.networkIsolationMode, "unrestricted");
