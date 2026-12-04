@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { loadMainModule, repoRoot } from "./load-main.mjs";
+
+const {
+  deleteModelProvider,
+  getModelsConfigSnapshot,
+  maskApiKey,
+  readUserDefinedModels,
+  testModelProviderConnection,
+  updateModelSlot,
+  upsertModelProvider
+} = await loadMainModule("model-config-service");
+const { DesktopRuntime } = await loadMainModule("desktop-runtime");
+
+function makeFixtureDirs(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-model-cfg-"));
+  const homeDir = path.join(root, "home");
+  const cwd = path.join(root, "project");
+  const settingsFile = path.join(homeDir, ".equaxis", "desktop-settings.json");
+  fs.mkdirSync(path.join(homeDir, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return { root, homeDir, cwd, settingsFile };
+}
+
+test("maskApiKey hides plaintext key while preserving identifiable ends", () => {
+  assert.equal(maskApiKey(""), null);
+  assert.equal(maskApiKey(null), null);
+  assert.equal(maskApiKey("1234"), "••••••••");
+  assert.equal(maskApiKey("sk-123456"), "••••56");
+  const masked = maskApiKey("sk-ant-api03-secretvalue-9a0f");
+  assert.ok(masked);
+  assert.equal(masked.includes("secretvalue"), false);
+  assert.match(masked, /^sk-an••••9a0f$/);
+});
+
+test("upsertModelProvider persists Pi-valid models.json & auth.json without leaking plaintext keys", async (t) => {
+  const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const modelsJsonPath = path.join(homeDir, ".pi", "agent", "models.json");
+  const authJsonPath = path.join(homeDir, ".pi", "agent", "auth.json");
+
+  // 预置一个无关服务商与自定义 compat/cost 字段，验证写入时严格保留
+  fs.writeFileSync(
+    modelsJsonPath,
+    JSON.stringify(
+      {
+        $schema: "https://pi.example/models.schema.json",
+        providers: {
+          "existing-other": {
+            baseUrl: "https://other.example.com/v1",
+            models: [{ id: "other-1" }]
+          },
+          "my-gateway": {
+            api: "openai-completions",
+            baseUrl: "https://old.example.com/v1",
+            apiKey: "sk-legacy-inline-secret",
+            compat: { supportsStore: false },
+            models: [
+              {
+                id: "my-model-1",
+                cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }
+              }
+            ]
+          }
+        }
+      },
+      null,
+      2
+    )
+  );
+
+  const secretKey = "sk-new-super-secret-value-abcd";
+  const snap = await upsertModelProvider(
+    cwd,
+    {
+      id: "my-gateway",
+      name: "My Gateway",
+      api: "openai-completions",
+      baseUrl: "https://gateway.example.com/v1",
+      apiKey: secretKey,
+      headers: { "X-Custom-Tenant": "team-a" },
+      models: [
+        {
+          id: "my-model-1",
+          name: "My Model One",
+          reasoning: true,
+          input: ["text", "image"],
+          contextWindow: 128000,
+          maxTokens: 16384
+        }
+      ]
+    },
+    { homeDir, env: {}, repoRoot, settingsFile }
+  );
+
+  // 快照里绝不能泄露明文 Key
+  assert.equal(JSON.stringify(snap).includes(secretKey), false);
+  const prov = snap.providers.find((p) => p.id === "my-gateway");
+  assert.ok(prov);
+  assert.equal(prov.hasApiKey, true);
+  assert.equal(prov.apiKeySource, "auth.json");
+  assert.match(prov.apiKeyMask, /^sk-ne••••abcd$/);
+  assert.equal(prov.headers["X-Custom-Tenant"], "team-a");
+
+  // 验证 models.json 保留了 $schema、other 服务商、compat 及 per-model cost，且无内联 apiKey
+  const writtenModels = JSON.parse(fs.readFileSync(modelsJsonPath, "utf8"));
+  assert.equal(writtenModels.$schema, "https://pi.example/models.schema.json");
+  assert.ok(writtenModels.providers["existing-other"]);
+  assert.deepEqual(writtenModels.providers["my-gateway"].compat, { supportsStore: false });
+  assert.equal("apiKey" in writtenModels.providers["my-gateway"], false);
+  assert.deepEqual(writtenModels.providers["my-gateway"].models[0].cost, {
+    input: 1,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 0
+  });
+
+  // 验证真实的 Pi ModelConfig TypeBox 校验零错误
+  const modelConfigUrl = pathToFileURL(
+    path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "core", "model-config.js")
+  ).href;
+  const { ModelConfig } = await import(modelConfigUrl);
+  const loadedCfg = await ModelConfig.load(modelsJsonPath);
+  assert.equal(loadedCfg.getError(), undefined);
+
+  // 验证 auth.json 格式
+  const auth = JSON.parse(fs.readFileSync(authJsonPath, "utf8"));
+  assert.deepEqual(auth["my-gateway"], { type: "api_key", key: secretKey });
+
+  // 留空 apiKey 更新名称 -> 必须保留原 Key
+  const snap2 = await upsertModelProvider(
+    cwd,
+    {
+      id: "my-gateway",
+      name: "My Gateway Renamed",
+      api: "openai-completions",
+      baseUrl: "https://gateway.example.com/v1",
+      models: prov.models
+    },
+    { homeDir, env: {}, repoRoot, settingsFile }
+  );
+  const prov2 = snap2.providers.find((p) => p.id === "my-gateway");
+  assert.equal(prov2.name, "My Gateway Renamed");
+  assert.equal(prov2.hasApiKey, true);
+  assert.equal(JSON.parse(fs.readFileSync(authJsonPath, "utf8"))["my-gateway"].key, secretKey);
+
+  // 显式 clearApiKey -> 移除存储 Key
+  const snap3 = await upsertModelProvider(
+    cwd,
+    {
+      id: "my-gateway",
+      name: "My Gateway Renamed",
+      clearApiKey: true,
+      models: prov.models
+    },
+    { homeDir, env: {}, repoRoot, settingsFile }
+  );
+  const prov3 = snap3.providers.find((p) => p.id === "my-gateway");
+  assert.equal(prov3.hasApiKey, false);
+  assert.equal(prov3.apiKeyMask, null);
+
+  // 验证 readUserDefinedModels
+  const userModels = readUserDefinedModels(homeDir);
+  assert.ok(userModels.some((m) => m.provider === "my-gateway" && m.id === "my-model-1"));
+});
+
+test("upsertModelProvider rejects malformed ids, URLs, CRLF headers, and non-positive limits", async (t) => {
+  const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const opts = { homeDir, env: {}, repoRoot, settingsFile };
+
+  await assert.rejects(
+    () => upsertModelProvider(cwd, { id: "bad/id", baseUrl: "https://example.com" }, opts),
+    /Invalid provider ID/i
+  );
+  await assert.rejects(
+    () => upsertModelProvider(cwd, { id: "custom-1", baseUrl: "ftp://example.com" }, opts),
+    /http:\/\/ or https:\/\//i
+  );
+  await assert.rejects(
+    () =>
+      upsertModelProvider(
+        cwd,
+        {
+          id: "custom-1",
+          baseUrl: "https://example.com/v1",
+          headers: { "X-Bad": "a\nb" }
+        },
+        opts
+      ),
+    /CR\/LF/i
+  );
+  await assert.rejects(
+    () =>
+      upsertModelProvider(
+        cwd,
+        {
+          id: "custom-1",
+          baseUrl: "https://example.com/v1",
+          models: [{ id: "m1", name: "m1", reasoning: false, input: ["text"], contextWindow: 0 }]
+        },
+        opts
+      ),
+    /contextWindow must be a positive number/i
+  );
+});
+
+test("updateModelSlot writes main to .pi/settings.json and dream/advisor to .pi/equaxis.json", async (t) => {
+  const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const opts = { homeDir, env: {}, repoRoot, settingsFile };
+
+  await upsertModelProvider(
+    cwd,
+    {
+      id: "acme-ai",
+      name: "Acme AI",
+      api: "openai-completions",
+      baseUrl: "https://api.acme.example/v1",
+      models: [
+        { id: "acme-fast", name: "Acme Fast", reasoning: false, input: ["text"] },
+        { id: "acme-pro", name: "Acme Pro", reasoning: true, input: ["text", "image"] }
+      ]
+    },
+    opts
+  );
+
+  const s1 = await updateModelSlot(cwd, { slotId: "main", provider: "acme-ai", model: "acme-pro" }, opts);
+  const mainSlot = s1.slots.find((s) => s.slot === "main");
+  assert.equal(mainSlot.configured, true);
+  assert.equal(mainSlot.resolved, "acme-ai/acme-pro");
+
+  const s2 = await updateModelSlot(
+    cwd,
+    { slotId: "dream", provider: "acme-ai", model: "acme-fast" },
+    opts
+  );
+  assert.equal(s2.slots.find((s) => s.slot === "dream")?.resolved, "acme-ai/acme-fast");
+
+  const piSettings = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "settings.json"), "utf8"));
+  assert.equal(piSettings.defaultProvider, "acme-ai");
+  assert.equal(piSettings.defaultModel, "acme-pro");
+
+  const equaxisJson = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "equaxis.json"), "utf8"));
+  assert.equal(equaxisJson.memory.dream.provider, "acme-ai");
+  assert.equal(equaxisJson.memory.dream.model, "acme-fast");
+
+  const cleared = await updateModelSlot(cwd, { slotId: "dream", clear: true }, opts);
+  assert.equal(cleared.slots.find((s) => s.slot === "dream")?.configured, false);
+});
+
+test("deleteModelProvider cleans up provider and stored credential", async (t) => {
+  const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const opts = { homeDir, env: {}, repoRoot, settingsFile };
+
+  await upsertModelProvider(
+    cwd,
+    {
+      id: "temp-prov",
+      name: "Temp",
+      baseUrl: "https://temp.example/v1",
+      apiKey: "sk-temp-1234567890"
+    },
+    opts
+  );
+
+  const afterDel = await deleteModelProvider(cwd, "temp-prov", opts);
+  assert.equal(
+    afterDel.providers.some((p) => p.id === "temp-prov"),
+    false
+  );
+});
+
+test("testModelProviderConnection sends protocol headers, extracts models, and redacts secrets", async (t) => {
+  const { homeDir, settingsFile } = makeFixtureDirs(t);
+  const captured = [];
+  const fakeFetch = async (url, init) => {
+    captured.push({ url: String(url), headers: init.headers });
+    return new Response(
+      JSON.stringify({
+        data: [{ id: "gpt-4o" }, { id: "o3-mini" }]
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const openaiRes = await testModelProviderConnection(
+    {
+      api: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-test-openai-secret"
+    },
+    { homeDir, settingsFile, env: {}, fetchImpl: fakeFetch }
+  );
+  assert.equal(openaiRes.ok, true);
+  assert.equal(openaiRes.endpoint, "https://api.openai.com/v1/models");
+  assert.deepEqual(openaiRes.discoveredModels, ["gpt-4o", "o3-mini"]);
+  assert.equal(captured[0].headers.Authorization, "Bearer sk-test-openai-secret");
+
+  const anthRes = await testModelProviderConnection(
+    {
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+      apiKey: "sk-ant-test-key"
+    },
+    { homeDir, settingsFile, env: {}, fetchImpl: fakeFetch }
+  );
+  assert.equal(anthRes.endpoint, "https://api.anthropic.com/v1/models");
+  assert.equal(captured[1].headers["x-api-key"], "sk-ant-test-key");
+  assert.equal(captured[1].headers["anthropic-version"], "2023-06-01");
+
+  const secretFailFetch = async () =>
+    new Response(
+      JSON.stringify({ error: { message: "Invalid key sk-secret-must-redact-9999" } }),
+      { status: 401 }
+    );
+  const failRes = await testModelProviderConnection(
+    {
+      api: "openai-completions",
+      baseUrl: "https://api.deepseek.com",
+      apiKey: "sk-secret-must-redact-9999"
+    },
+    { homeDir, settingsFile, env: {}, fetchImpl: secretFailFetch }
+  );
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.statusCode, 401);
+  assert.equal(failRes.message.includes("sk-secret-must-redact-9999"), false);
+  assert.match(failRes.message, /\[REDACTED\]/);
+});
+
+test("DesktopRuntime routes modelsConfigGet, modelsProviderUpsert, modelsSlotUpdate, and modelsProviderDelete via invokeRpc", async (t) => {
+  const { root, homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const runtime = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: cwd,
+    settingsFile,
+    uiStateFile: path.join(root, "ui-state.json"),
+    schedulesFile: path.join(root, "schedules.json"),
+    connectorPoliciesFile: path.join(root, "connector-policies.json"),
+    mcpServersFile: path.join(root, "mcp.json"),
+    userSkillsDir: path.join(root, "skills"),
+    piAgentHomeDir: homeDir
+  });
+  t.after(async () => {
+    await runtime.dispose();
+  });
+
+  const upserted = await runtime.invokeRpc("modelsProviderUpsert", {
+    cwd,
+    provider: {
+      id: "rpc-custom",
+      name: "RPC Custom",
+      api: "openai-completions",
+      baseUrl: "https://rpc.example/v1",
+      apiKey: "sk-rpc-1234567890",
+      models: [{ id: "rpc-model-1", name: "RPC Model 1", reasoning: true, input: ["text"] }]
+    }
+  });
+  assert.equal(
+    upserted.providers.some((p) => p.id === "rpc-custom" && p.hasApiKey),
+    true
+  );
+
+  const slotted = await runtime.invokeRpc("modelsSlotUpdate", {
+    cwd,
+    slotId: "advisor",
+    provider: "rpc-custom",
+    model: "rpc-model-1"
+  });
+  assert.equal(slotted.slots.find((s) => s.slot === "advisor")?.resolved, "rpc-custom/rpc-model-1");
+
+  const fetched = await runtime.invokeRpc("modelsConfigGet", { cwd });
+  assert.equal(fetched.slots.find((s) => s.slot === "advisor")?.resolved, "rpc-custom/rpc-model-1");
+
+  const deleted = await runtime.invokeRpc("modelsProviderDelete", {
+    cwd,
+    providerId: "rpc-custom"
+  });
+  assert.equal(
+    deleted.providers.some((p) => p.id === "rpc-custom"),
+    false
+  );
+});

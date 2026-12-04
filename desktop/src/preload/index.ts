@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 import type {
   AgentStreamEvent,
   EquaxisDesktopApi,
@@ -101,9 +101,23 @@ const api: EquaxisDesktopApi = {
   settingsExport: (params) => ipcRenderer.invoke("equaxis:settingsExport", params),
   settingsImport: (params) => ipcRenderer.invoke("equaxis:settingsImport", params),
 
+  modelsConfigGet: (params) => ipcRenderer.invoke("equaxis:modelsConfigGet", params),
+  modelsProviderUpsert: (params) => ipcRenderer.invoke("equaxis:modelsProviderUpsert", params),
+  modelsProviderDelete: (params) => ipcRenderer.invoke("equaxis:modelsProviderDelete", params),
+  modelsSlotUpdate: (params) => ipcRenderer.invoke("equaxis:modelsSlotUpdate", params),
+  modelsProviderTest: (params) => ipcRenderer.invoke("equaxis:modelsProviderTest", params),
+
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
   openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),
   openPath: (targetPath) => ipcRenderer.invoke("equaxis:openPath", targetPath),
+  getPathForFile: (file: File) => {
+    try {
+      const resolved = webUtils.getPathForFile(file);
+      return typeof resolved === "string" && resolved.trim() ? resolved.trim() : null;
+    } catch {
+      return null;
+    }
+  },
   systemFlashAttention: () => ipcRenderer.invoke("equaxis:systemFlashAttention")
 };
 

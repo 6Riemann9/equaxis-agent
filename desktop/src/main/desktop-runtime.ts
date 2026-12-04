@@ -28,7 +28,12 @@ import type {
   MemoryGraphData,
   MemorySearchItem,
   MemoryStatsData,
+  ModelConnectionTestInput,
+  ModelConnectionTestResult,
   ModelDescriptor,
+  ModelProviderUpsertInput,
+  ModelsConfigSnapshot,
+  ModelSlotId,
   PermissionCheckResult,
   PermissionMode,
   PreviewServerState,
@@ -87,6 +92,13 @@ import {
   upsertDesktopSkill
 } from "./desktop-settings.js";
 import { EquaxisServices } from "./equaxis-services.js";
+import {
+  deleteModelProvider,
+  getModelsConfigSnapshot,
+  testModelProviderConnection,
+  updateModelSlot,
+  upsertModelProvider
+} from "./model-config-service.js";
 import { NativeClient } from "./native-client.js";
 import { resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { PreviewManager } from "./preview-manager.js";
@@ -160,7 +172,12 @@ export type DesktopRpcMethod =
   | "extensionsList"
   | "extensionsUpdate"
   | "settingsExport"
-  | "settingsImport";
+  | "settingsImport"
+  | "modelsConfigGet"
+  | "modelsProviderUpsert"
+  | "modelsProviderDelete"
+  | "modelsSlotUpdate"
+  | "modelsProviderTest";
 
 export interface DesktopRuntimeOptions {
   desktopRoot?: string;
@@ -174,6 +191,7 @@ export interface DesktopRuntimeOptions {
   settingsFile?: string;
   mcpServersFile?: string;
   userSkillsDir?: string;
+  piAgentHomeDir?: string;
   onSettingsChanged?: (settings: DesktopSettings) => void;
   agentCliPath?: string;
   sideChatCliRunner?: SideChatCliRunner;
@@ -206,6 +224,7 @@ export class DesktopRuntime {
   private readonly settingsFile: string;
   private readonly mcpServersFile: string;
   private readonly userSkillsDir: string;
+  private readonly piAgentHomeDir?: string;
   private readonly onSettingsChanged?: (settings: DesktopSettings) => void;
   private readonly sideChatCliRunner?: SideChatCliRunner;
 
@@ -226,6 +245,7 @@ export class DesktopRuntime {
     this.settingsFile = options.settingsFile ?? defaultSettingsPath();
     this.mcpServersFile = options.mcpServersFile ?? defaultMcpServersPath();
     this.userSkillsDir = options.userSkillsDir ?? defaultUserSkillsDir();
+    this.piAgentHomeDir = options.piAgentHomeDir;
     this.onSettingsChanged = options.onSettingsChanged;
     this.sideChatCliRunner = options.sideChatCliRunner;
 
@@ -864,6 +884,50 @@ export class DesktopRuntime {
     return result;
   }
 
+  private getModelServiceOptions() {
+    return {
+      homeDir: this.piAgentHomeDir,
+      repoRoot: this.repoRoot,
+      settingsFile: this.settingsFile
+    };
+  }
+
+  async modelsConfigGet(params: { cwd: string }): Promise<ModelsConfigSnapshot> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await getModelsConfigSnapshot(cwd, this.getModelServiceOptions());
+  }
+
+  async modelsProviderUpsert(params: {
+    cwd: string;
+    provider: ModelProviderUpsertInput;
+  }): Promise<ModelsConfigSnapshot> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await upsertModelProvider(cwd, params.provider, this.getModelServiceOptions());
+  }
+
+  async modelsProviderDelete(params: {
+    cwd: string;
+    providerId: string;
+  }): Promise<ModelsConfigSnapshot> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await deleteModelProvider(cwd, params.providerId, this.getModelServiceOptions());
+  }
+
+  async modelsSlotUpdate(params: {
+    cwd: string;
+    slotId: ModelSlotId;
+    provider?: string;
+    model?: string;
+    clear?: boolean;
+  }): Promise<ModelsConfigSnapshot> {
+    const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    return await updateModelSlot(cwd, params, this.getModelServiceOptions());
+  }
+
+  async modelsProviderTest(params: ModelConnectionTestInput): Promise<ModelConnectionTestResult> {
+    return await testModelProviderConnection(params, this.getModelServiceOptions());
+  }
+
   async invokeRpc(method: string, params: unknown): Promise<unknown> {
     const p = (params && typeof params === "object" ? params : {}) as Record<string, any>;
     switch (method as DesktopRpcMethod) {
@@ -1049,6 +1113,26 @@ export class DesktopRuntime {
         return await this.settingsExport(p as { cwd: string; includeSessions?: boolean });
       case "settingsImport":
         return await this.settingsImport(p as { cwd: string; bundle: unknown });
+      case "modelsConfigGet":
+        return await this.modelsConfigGet(p as { cwd: string });
+      case "modelsProviderUpsert":
+        return await this.modelsProviderUpsert(
+          p as { cwd: string; provider: ModelProviderUpsertInput }
+        );
+      case "modelsProviderDelete":
+        return await this.modelsProviderDelete(p as { cwd: string; providerId: string });
+      case "modelsSlotUpdate":
+        return await this.modelsSlotUpdate(
+          p as {
+            cwd: string;
+            slotId: ModelSlotId;
+            provider?: string;
+            model?: string;
+            clear?: boolean;
+          }
+        );
+      case "modelsProviderTest":
+        return await this.modelsProviderTest(p as ModelConnectionTestInput);
       default:
         throw new Error(`Unknown RPC method: ${method}`);
     }

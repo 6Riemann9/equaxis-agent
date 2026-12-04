@@ -1,0 +1,1029 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type {
+  ModelApiProtocol,
+  ModelConnectionTestInput,
+  ModelConnectionTestResult,
+  ModelDescriptor,
+  ModelEntryConfig,
+  ModelProviderSummary,
+  ModelProviderUpsertInput,
+  ModelsConfigSnapshot,
+  ModelSlotId,
+  ModelSlotSummary
+} from "../shared/protocol.js";
+import { atomicWriteJsonFile } from "./desktop-extras.js";
+import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
+import { importRepoModule, resolveRepoRoot } from "./paths.js";
+
+const PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_CUSTOM_HEADERS = 16;
+const MAX_PROVIDER_MODELS = 128;
+const TEST_REQUEST_TIMEOUT_MS = 8_000;
+
+interface BuiltinProviderMeta {
+  id: string;
+  name: string;
+  api: ModelApiProtocol;
+  defaultBaseUrl: string;
+  envVarName?: string;
+}
+
+const BUILTIN_PROVIDERS: readonly BuiltinProviderMeta[] = [
+  {
+    id: "openai",
+    name: "OpenAI",
+    api: "openai-responses",
+    defaultBaseUrl: "https://api.openai.com/v1",
+    envVarName: "OPENAI_API_KEY"
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic",
+    api: "anthropic-messages",
+    defaultBaseUrl: "https://api.anthropic.com",
+    envVarName: "ANTHROPIC_API_KEY"
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    api: "openai-completions",
+    defaultBaseUrl: "https://api.deepseek.com",
+    envVarName: "DEEPSEEK_API_KEY"
+  },
+  {
+    id: "google",
+    name: "Google Gemini",
+    api: "google-generative-ai",
+    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    envVarName: "GEMINI_API_KEY"
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    api: "openai-completions",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    envVarName: "OPENROUTER_API_KEY"
+  },
+  {
+    id: "groq",
+    name: "Groq",
+    api: "openai-completions",
+    defaultBaseUrl: "https://api.groq.com/openai/v1",
+    envVarName: "GROQ_API_KEY"
+  },
+  {
+    id: "xai",
+    name: "xAI (Grok)",
+    api: "openai-completions",
+    defaultBaseUrl: "https://api.x.ai/v1",
+    envVarName: "XAI_API_KEY"
+  },
+  {
+    id: "mistral",
+    name: "Mistral",
+    api: "openai-completions",
+    defaultBaseUrl: "https://api.mistral.ai/v1",
+    envVarName: "MISTRAL_API_KEY"
+  },
+  {
+    id: "ollama",
+    name: "Ollama (Local)",
+    api: "openai-completions",
+    defaultBaseUrl: "http://127.0.0.1:11434/v1"
+  }
+];
+
+const BUILTIN_PROVIDER_MAP = new Map<string, BuiltinProviderMeta>(
+  BUILTIN_PROVIDERS.map((p) => [p.id, p])
+);
+
+const ADDITIONAL_ENV_VARS: Record<string, string> = {
+  "azure-openai-responses": "AZURE_OPENAI_API_KEY",
+  cerebras: "CEREBRAS_API_KEY",
+  fireworks: "FIREWORKS_API_KEY",
+  huggingface: "HF_TOKEN",
+  "kimi-coding": "MOONSHOT_API_KEY",
+  "moonshotai-cn": "MOONSHOT_API_KEY",
+  minimax: "MINIMAX_API_KEY",
+  "minimax-cn": "MINIMAX_API_KEY"
+};
+
+export interface ModelConfigServiceOptions {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  repoRoot?: string;
+  settingsFile?: string;
+  fetchImpl?: typeof fetch;
+}
+
+interface RawModelsJsonDoc {
+  $schema?: string;
+  providers: Record<string, Record<string, unknown>>;
+}
+
+interface ModelSlotsModule {
+  loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null }>>;
+  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, { name?: string | null }>>;
+  listModelSlots: (args: {
+    effective: Record<string, unknown>;
+    piSettings: Record<string, unknown>;
+    catalog: Map<string, Map<string, { name?: string | null }>>;
+  }) => Array<{
+    slot: string;
+    label: string;
+    fallback: string;
+    configured: boolean;
+    provider: string | null;
+    model: string | null;
+    resolved: string | null;
+    known: boolean;
+    unverified: boolean;
+    error: string | null;
+  }>;
+  applyModelSlot: (args: {
+    slotId: string;
+    provider?: string;
+    model?: string;
+    clear?: boolean;
+    cwd: string;
+    layers: Record<string, unknown>;
+    homeDir?: string;
+  }) => unknown;
+}
+
+interface EquaxisConfigModule {
+  loadEquaxisConfigLayers: (
+    cwd: string,
+    opts?: { globalConfigPath?: string }
+  ) => {
+    effective: Record<string, unknown>;
+    project: Record<string, unknown>;
+    projectPath: string;
+  };
+}
+
+function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOptions = {}) {
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const agentDir = path.join(homeDir, ".pi", "agent");
+  const resolvedCwd = cwd ? path.resolve(cwd) : "";
+  return {
+    homeDir,
+    agentDir,
+    modelsJsonPath: path.join(agentDir, "models.json"),
+    authJsonPath: path.join(agentDir, "auth.json"),
+    projectSettingsPath: resolvedCwd ? path.join(resolvedCwd, ".pi", "settings.json") : "",
+    projectConfigPath: resolvedCwd ? path.join(resolvedCwd, ".pi", "equaxis.json") : "",
+    globalEquaxisConfigPath: path.join(homeDir, ".equaxis", "config.json"),
+    settingsFile: options.settingsFile ?? defaultSettingsPath(),
+    repoRoot: options.repoRoot ?? resolveRepoRoot(),
+    env: options.env ?? process.env,
+    fetchImpl: options.fetchImpl ?? fetch
+  };
+}
+
+function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readUserModelsDoc(modelsJsonPath: string): RawModelsJsonDoc {
+  const parsed = readJsonObjectSafe(modelsJsonPath);
+  if (!parsed) {
+    return { providers: {} };
+  }
+  const providersRaw = parsed.providers;
+  const providers: Record<string, Record<string, unknown>> = {};
+  if (providersRaw && typeof providersRaw === "object" && !Array.isArray(providersRaw)) {
+    for (const [k, v] of Object.entries(providersRaw)) {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        providers[k] = { ...(v as Record<string, unknown>) };
+      }
+    }
+  }
+  return {
+    ...(typeof parsed.$schema === "string" && parsed.$schema.trim() ? { $schema: parsed.$schema.trim() } : {}),
+    providers
+  };
+}
+
+function readAuthDoc(authJsonPath: string): Record<string, unknown> {
+  return readJsonObjectSafe(authJsonPath) ?? {};
+}
+
+function writeAuthDocAtomic(authJsonPath: string, doc: Record<string, unknown>): void {
+  atomicWriteJsonFile(authJsonPath, doc);
+  try {
+    fs.chmodSync(authJsonPath, 0o600);
+  } catch {
+    // Windows ACLs may ignore POSIX mode bits cleanly
+  }
+}
+
+/**
+ * 脱敏展示 API Key，绝不向渲染层泄露完整明文凭据。
+ */
+export function maskApiKey(rawKey: string | null | undefined): string | null {
+  const key = typeof rawKey === "string" ? rawKey.trim() : "";
+  if (!key) return null;
+  if (key.length <= 4) return "••••••••";
+  if (key.length <= 10) return `••••${key.slice(-2)}`;
+  return `${key.slice(0, 5)}••••${key.slice(-4)}`;
+}
+
+function resolveEnvVarName(providerId: string): string | undefined {
+  return BUILTIN_PROVIDER_MAP.get(providerId)?.envVarName ?? ADDITIONAL_ENV_VARS[providerId];
+}
+
+function resolveProviderCredential(
+  providerId: string,
+  authDoc: Record<string, unknown>,
+  modelsEntry: Record<string, unknown> | undefined,
+  env: NodeJS.ProcessEnv
+): {
+  hasApiKey: boolean;
+  apiKeySource: "auth.json" | "models.json" | "env" | null;
+  apiKeyMask: string | null;
+  rawKey: string | null;
+  envVarName?: string;
+} {
+  const envVarName = resolveEnvVarName(providerId);
+
+  const authEntry = authDoc[providerId];
+  if (authEntry && typeof authEntry === "object" && !Array.isArray(authEntry)) {
+    const rec = authEntry as Record<string, unknown>;
+    const type = typeof rec.type === "string" ? rec.type : "";
+    const keyVal =
+      typeof rec.key === "string" && rec.key.trim()
+        ? rec.key.trim()
+        : typeof rec.token === "string" && rec.token.trim()
+          ? rec.token.trim()
+          : "";
+    if (keyVal) {
+      return {
+        hasApiKey: true,
+        apiKeySource: "auth.json",
+        apiKeyMask: maskApiKey(keyVal),
+        rawKey: keyVal,
+        envVarName
+      };
+    }
+    if (type === "oauth" || rec.access) {
+      return {
+        hasApiKey: true,
+        apiKeySource: "auth.json",
+        apiKeyMask: "OAuth",
+        rawKey: null,
+        envVarName
+      };
+    }
+  } else if (typeof authEntry === "string" && authEntry.trim()) {
+    const keyVal = authEntry.trim();
+    return {
+      hasApiKey: true,
+      apiKeySource: "auth.json",
+      apiKeyMask: maskApiKey(keyVal),
+      rawKey: keyVal,
+      envVarName
+    };
+  }
+
+  const inlineKey =
+    modelsEntry && typeof modelsEntry.apiKey === "string" && modelsEntry.apiKey.trim()
+      ? modelsEntry.apiKey.trim()
+      : "";
+  if (inlineKey) {
+    return {
+      hasApiKey: true,
+      apiKeySource: "models.json",
+      apiKeyMask: maskApiKey(inlineKey),
+      rawKey: inlineKey,
+      envVarName
+    };
+  }
+
+  if (envVarName) {
+    const envVal = env[envVarName]?.trim() ?? "";
+    if (envVal) {
+      return {
+        hasApiKey: true,
+        apiKeySource: "env",
+        apiKeyMask: maskApiKey(envVal),
+        rawKey: envVal,
+        envVarName
+      };
+    }
+  }
+
+  return {
+    hasApiKey: false,
+    apiKeySource: null,
+    apiKeyMask: null,
+    rawKey: null,
+    envVarName
+  };
+}
+
+function validateProviderId(rawId: unknown): string {
+  const id = typeof rawId === "string" ? rawId.trim() : "";
+  if (!id || !PROVIDER_ID_RE.test(id)) {
+    throw new Error(
+      `Invalid provider ID "${id}": must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`
+    );
+  }
+  return id;
+}
+
+function sanitizeBaseUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Base URL: "${trimmed}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Base URL must use http:// or https:// (got ${parsed.protocol})`);
+  }
+  return trimmed;
+}
+
+function sanitizeHeaders(rawHeaders: unknown): Record<string, string> {
+  if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) {
+    return {};
+  }
+  const entries = Object.entries(rawHeaders as Record<string, unknown>);
+  if (entries.length > MAX_CUSTOM_HEADERS) {
+    throw new Error(`Too many custom headers (max ${MAX_CUSTOM_HEADERS})`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    const key = String(k ?? "").trim();
+    const val = String(v ?? "").trim();
+    if (!key) continue;
+    if (/[\r\n]/.test(key) || /[\r\n]/.test(val)) {
+      throw new Error(`Invalid header "${key}": CR/LF characters are forbidden`);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function parseModelEntriesFromRaw(entry: Record<string, unknown> | undefined): ModelEntryConfig[] {
+  const modelsRaw = entry?.models;
+  if (!Array.isArray(modelsRaw)) return [];
+  const list: ModelEntryConfig[] = [];
+  for (const item of modelsRaw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const m = item as Record<string, unknown>;
+    const id = typeof m.id === "string" ? m.id.trim() : "";
+    if (!id) continue;
+    const inputRaw = Array.isArray(m.input) ? m.input : ["text"];
+    const input = inputRaw.filter((x): x is "text" | "image" => x === "text" || x === "image");
+    list.push({
+      id,
+      name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : id,
+      reasoning: Boolean(m.reasoning),
+      input: input.length > 0 ? input : ["text"],
+      ...(typeof m.contextWindow === "number" && m.contextWindow > 0
+        ? { contextWindow: Math.round(m.contextWindow) }
+        : {}),
+      ...(typeof m.maxTokens === "number" && m.maxTokens > 0
+        ? { maxTokens: Math.round(m.maxTokens) }
+        : {})
+    });
+  }
+  return list;
+}
+
+function sanitizeModelEntriesForWrite(
+  inputModels: ModelEntryConfig[] | undefined,
+  existingModelsRaw: unknown
+): Record<string, unknown>[] {
+  if (!Array.isArray(inputModels)) return [];
+  if (inputModels.length > MAX_PROVIDER_MODELS) {
+    throw new Error(`Too many models for one provider (max ${MAX_PROVIDER_MODELS})`);
+  }
+
+  const existingById = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(existingModelsRaw)) {
+    for (const item of existingModelsRaw) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id.trim() : "";
+        if (id) existingById.set(id, rec);
+      }
+    }
+  }
+
+  const seen = new Set<string>();
+  const normalized: Record<string, unknown>[] = [];
+  for (const raw of inputModels) {
+    const id = typeof raw?.id === "string" ? raw.id.trim() : "";
+    if (!id) {
+      throw new Error("Every model entry must specify a non-empty id");
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const prev = existingById.get(id) ?? {};
+    const next: Record<string, unknown> = { ...prev, id };
+    const cleanName = typeof raw.name === "string" ? raw.name.trim() : "";
+    if (cleanName) {
+      next.name = cleanName;
+    } else {
+      delete next.name;
+    }
+
+    next.reasoning = Boolean(raw.reasoning);
+    const input = Array.isArray(raw.input)
+      ? raw.input.filter((x): x is "text" | "image" => x === "text" || x === "image")
+      : [];
+    next.input = input.length > 0 ? input : ["text"];
+
+    if (raw.contextWindow !== undefined && raw.contextWindow !== null) {
+      const cw = Number(raw.contextWindow);
+      if (!Number.isFinite(cw) || cw <= 0) {
+        throw new Error(`Model "${id}" contextWindow must be a positive number`);
+      }
+      next.contextWindow = Math.round(cw);
+    } else {
+      delete next.contextWindow;
+    }
+
+    if (raw.maxTokens !== undefined && raw.maxTokens !== null) {
+      const mt = Number(raw.maxTokens);
+      if (!Number.isFinite(mt) || mt <= 0) {
+        throw new Error(`Model "${id}" maxTokens must be a positive number`);
+      }
+      next.maxTokens = Math.round(mt);
+    } else {
+      delete next.maxTokens;
+    }
+
+    normalized.push(next);
+  }
+  return normalized;
+}
+
+function readHeadersSafe(entry: Record<string, unknown> | undefined): Record<string, string> {
+  const raw = entry?.headers;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "string" && k.trim()) {
+      out[k.trim()] = v;
+    }
+  }
+  return out;
+}
+
+function sanitizeMessageSecret(message: string, secret: string | null): string {
+  if (!secret || secret.length < 4) return message;
+  return message.split(secret).join("[REDACTED]");
+}
+
+function buildProbeEndpoint(baseUrl: string, api: string): string {
+  const url = new URL(baseUrl);
+  url.username = "";
+  url.password = "";
+  url.search = "";
+  const cleanPath = url.pathname.replace(/\/+$/, "");
+
+  if (cleanPath.endsWith("/models")) {
+    return url.toString();
+  }
+
+  if (api === "anthropic-messages") {
+    url.pathname = cleanPath.endsWith("/v1") ? `${cleanPath}/models` : `${cleanPath}/v1/models`;
+    return url.toString();
+  }
+
+  if (api === "google-generative-ai") {
+    url.pathname =
+      cleanPath.endsWith("/v1beta") || cleanPath.endsWith("/v1")
+        ? `${cleanPath}/models`
+        : `${cleanPath}/v1beta/models`;
+    return url.toString();
+  }
+
+  if (!cleanPath || cleanPath === "/") {
+    url.pathname = "/v1/models";
+  } else {
+    url.pathname = `${cleanPath}/models`;
+  }
+  return url.toString();
+}
+
+function extractDiscoveredModels(payload: unknown): string[] {
+  if (!payload || typeof payload !== "object") return [];
+  const obj = payload as Record<string, unknown>;
+  const out: string[] = [];
+
+  if (Array.isArray(obj.data)) {
+    for (const item of obj.data) {
+      if (item && typeof item === "object" && typeof (item as Record<string, unknown>).id === "string") {
+        const id = String((item as Record<string, unknown>).id).trim();
+        if (id) out.push(id);
+      }
+      if (out.length >= 50) break;
+    }
+  } else if (Array.isArray(obj.models)) {
+    for (const item of obj.models) {
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        const raw = typeof rec.name === "string" ? rec.name : typeof rec.id === "string" ? rec.id : "";
+        const id = raw.replace(/^models\//, "").trim();
+        if (id) out.push(id);
+      }
+      if (out.length >= 50) break;
+    }
+  }
+
+  return [...new Set(out)];
+}
+
+/**
+ * 读取 `~/.pi/agent/models.json` 中已定义的服务商模型列表，供 `AgentBridge.modelsList` 实时合并使用。
+ */
+export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDescriptor[] {
+  const modelsDoc = readUserModelsDoc(path.join(path.resolve(homeDir), ".pi", "agent", "models.json"));
+  const descriptors: ModelDescriptor[] = [];
+  for (const [provider, entry] of Object.entries(modelsDoc.providers)) {
+    for (const m of parseModelEntriesFromRaw(entry)) {
+      descriptors.push({
+        provider,
+        id: m.id,
+        name: m.name || m.id,
+        ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+        reasoning: m.reasoning
+      });
+    }
+  }
+  return descriptors;
+}
+
+/**
+ * 聚合内置目录、`models.json`、`auth.json`、环境变量与核心层模型槽位配置。
+ */
+export async function getModelsConfigSnapshot(
+  cwd: string,
+  options: ModelConfigServiceOptions = {}
+): Promise<ModelsConfigSnapshot> {
+  const paths = resolvePaths(cwd, options);
+  const [slotsMod, equaxisConfigMod] = await Promise.all([
+    importRepoModule<ModelSlotsModule>("src/model-slots.mjs", paths.repoRoot),
+    importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", paths.repoRoot)
+  ]);
+
+  const builtinCatalog = slotsMod.loadBuiltinCatalog();
+  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
+  const authDoc = readAuthDoc(paths.authJsonPath);
+  const piSettings = readJsonObjectSafe(paths.projectSettingsPath) ?? {};
+  const layers = equaxisConfigMod.loadEquaxisConfigLayers(path.resolve(cwd), {
+    globalConfigPath: paths.globalEquaxisConfigPath
+  });
+  const desktopSettings = readDesktopSettings(paths.settingsFile);
+
+  const allProviderIds = new Set<string>();
+  for (const meta of BUILTIN_PROVIDERS) allProviderIds.add(meta.id);
+  for (const id of Object.keys(modelsDoc.providers)) allProviderIds.add(id);
+  for (const id of Object.keys(authDoc)) {
+    if (PROVIDER_ID_RE.test(id)) allProviderIds.add(id);
+  }
+  for (const id of builtinCatalog.keys()) allProviderIds.add(id);
+
+  const providers: ModelProviderSummary[] = [];
+  for (const id of allProviderIds) {
+    const builtinMeta = BUILTIN_PROVIDER_MAP.get(id);
+    const customEntry = modelsDoc.providers[id];
+    const cred = resolveProviderCredential(id, authDoc, customEntry, paths.env);
+    const builtinModelsMap = builtinCatalog.get(id);
+    const customModels = parseModelEntriesFromRaw(customEntry);
+    const isCustomDefined = Boolean(customEntry);
+    const configured = isCustomDefined || cred.hasApiKey;
+
+    const api =
+      customEntry && typeof customEntry.api === "string" && customEntry.api.trim()
+        ? customEntry.api.trim()
+        : builtinMeta?.api ?? "openai-completions";
+    const baseUrl =
+      customEntry && typeof customEntry.baseUrl === "string" && customEntry.baseUrl.trim()
+        ? customEntry.baseUrl.trim()
+        : builtinMeta?.defaultBaseUrl ?? "";
+    const name =
+      customEntry && typeof customEntry.name === "string" && customEntry.name.trim()
+        ? customEntry.name.trim()
+        : builtinMeta?.name ?? id;
+
+    providers.push({
+      id,
+      name,
+      kind: builtinMeta || builtinCatalog.has(id) ? "builtin" : "custom",
+      configured,
+      api,
+      baseUrl,
+      ...(builtinMeta?.defaultBaseUrl ? { defaultBaseUrl: builtinMeta.defaultBaseUrl } : {}),
+      headers: readHeadersSafe(customEntry),
+      ...(customEntry && typeof customEntry.authHeader === "boolean"
+        ? { authHeader: customEntry.authHeader }
+        : {}),
+      hasApiKey: cred.hasApiKey,
+      apiKeySource: cred.apiKeySource,
+      apiKeyMask: cred.apiKeyMask,
+      ...(cred.envVarName ? { envVarName: cred.envVarName } : {}),
+      models: customModels,
+      builtinModelCount: builtinModelsMap?.size ?? 0
+    });
+  }
+
+  const builtinOrder = new Map(BUILTIN_PROVIDERS.map((p, idx) => [p.id, idx]));
+  providers.sort((a, b) => {
+    if (a.configured !== b.configured) return a.configured ? -1 : 1;
+    const ai = builtinOrder.get(a.id);
+    const bi = builtinOrder.get(b.id);
+    if (ai !== undefined && bi !== undefined) return ai - bi;
+    if (ai !== undefined) return -1;
+    if (bi !== undefined) return 1;
+    return a.id.localeCompare(b.id);
+  });
+
+  // 合并生成选择器可用模型列表：优先自定义模型，同时保留内置目录能力
+  const modelMap = new Map<string, ModelDescriptor>();
+  const addDescriptor = (item: ModelDescriptor) => {
+    const key = `${item.provider}::${item.id}`;
+    const prev = modelMap.get(key);
+    if (!prev) {
+      modelMap.set(key, item);
+      return;
+    }
+    modelMap.set(key, {
+      ...prev,
+      ...item,
+      name: item.name || prev.name,
+      contextWindow: item.contextWindow ?? prev.contextWindow,
+      reasoning: item.reasoning ?? prev.reasoning
+    });
+  };
+
+  for (const prov of providers) {
+    const builtinModels = builtinCatalog.get(prov.id);
+    if (builtinModels) {
+      for (const [modelId, info] of builtinModels.entries()) {
+        addDescriptor({
+          provider: prov.id,
+          id: modelId,
+          name: info?.name || modelId
+        });
+      }
+    }
+    for (const cm of prov.models) {
+      addDescriptor({
+        provider: prov.id,
+        id: cm.id,
+        name: cm.name || cm.id,
+        ...(cm.contextWindow ? { contextWindow: cm.contextWindow } : {}),
+        reasoning: cm.reasoning
+      });
+    }
+  }
+
+  const rawSlots = slotsMod.listModelSlots({
+    effective: layers.effective ?? {},
+    piSettings,
+    catalog: slotsMod.loadModelCatalog(paths.homeDir)
+  });
+
+  const slots: ModelSlotSummary[] = rawSlots.map((slot) => ({
+    slot: slot.slot as ModelSlotId,
+    label: slot.label,
+    fallback: slot.fallback,
+    configured: slot.configured,
+    provider: slot.provider,
+    model: slot.model,
+    resolved: slot.resolved,
+    known: slot.known,
+    unverified: slot.unverified,
+    error: slot.error
+  }));
+
+  return {
+    modelsJsonPath: paths.modelsJsonPath,
+    authJsonPath: paths.authJsonPath,
+    projectSettingsPath: paths.projectSettingsPath,
+    projectConfigPath: paths.projectConfigPath,
+    providers,
+    slots,
+    fallbackProvider: desktopSettings.code.fallbackProvider ?? "",
+    fallbackModel: desktopSettings.code.fallbackModel ?? "",
+    availableModels: [...modelMap.values()]
+  };
+}
+
+/**
+ * 新增或更新一个模型服务商及其自定义模型和 API Key 凭据（严格遵循 Pi TypeBox Schema）。
+ */
+export async function upsertModelProvider(
+  cwd: string,
+  input: ModelProviderUpsertInput,
+  options: ModelConfigServiceOptions = {}
+): Promise<ModelsConfigSnapshot> {
+  const id = validateProviderId(input?.id);
+  const paths = resolvePaths(cwd, options);
+  const builtinMeta = BUILTIN_PROVIDER_MAP.get(id);
+
+  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
+  const prevProviderEntry = modelsDoc.providers[id] ? { ...modelsDoc.providers[id] } : undefined;
+  const nextEntry: Record<string, unknown> = prevProviderEntry ? { ...prevProviderEntry } : {};
+
+  // 清除历史内联明文 apiKey，统一由 auth.json 维护
+  delete nextEntry.apiKey;
+
+  if (input.name !== undefined) {
+    const cleanName = input.name.trim();
+    if (cleanName) nextEntry.name = cleanName;
+    else delete nextEntry.name;
+  }
+
+  if (input.api !== undefined) {
+    const cleanApi = input.api.trim();
+    if (cleanApi) nextEntry.api = cleanApi;
+    else delete nextEntry.api;
+  }
+
+  if (input.baseUrl !== undefined) {
+    const cleanUrl = sanitizeBaseUrl(input.baseUrl);
+    if (cleanUrl) nextEntry.baseUrl = cleanUrl;
+    else delete nextEntry.baseUrl;
+  }
+
+  if (input.headers !== undefined) {
+    const headers = sanitizeHeaders(input.headers);
+    if (Object.keys(headers).length > 0) nextEntry.headers = headers;
+    else delete nextEntry.headers;
+  }
+
+  if (typeof input.authHeader === "boolean") {
+    nextEntry.authHeader = input.authHeader;
+  }
+
+  if (input.models !== undefined) {
+    const normalizedModels = sanitizeModelEntriesForWrite(input.models, prevProviderEntry?.models);
+    if (normalizedModels.length > 0) {
+      nextEntry.models = normalizedModels;
+    } else {
+      delete nextEntry.models;
+    }
+  }
+
+  // 若是完全未做任何自定义覆写的内置服务商，避免在 models.json 中写空占位对象
+  const hasModelsJsonData =
+    Boolean(nextEntry.baseUrl) ||
+    Boolean(nextEntry.headers && Object.keys(nextEntry.headers as object).length > 0) ||
+    Boolean(Array.isArray(nextEntry.models) && nextEntry.models.length > 0) ||
+    Boolean(nextEntry.compat) ||
+    Boolean(nextEntry.modelOverrides) ||
+    Boolean(nextEntry.oauth) ||
+    !builtinMeta;
+
+  if (!builtinMeta) {
+    // 自定义服务商确保基本字段满足 models.json 可用性
+    if (!nextEntry.baseUrl && !(Array.isArray(nextEntry.models) && nextEntry.models.length > 0)) {
+      throw new Error(`Custom provider "${id}" requires either a Base URL or at least one model`);
+    }
+  }
+
+  if (hasModelsJsonData) {
+    modelsDoc.providers[id] = nextEntry;
+    atomicWriteJsonFile(paths.modelsJsonPath, modelsDoc);
+  } else if (modelsDoc.providers[id]) {
+    delete modelsDoc.providers[id];
+    atomicWriteJsonFile(paths.modelsJsonPath, modelsDoc);
+  }
+
+  const authDoc = readAuthDoc(paths.authJsonPath);
+  if (input.clearApiKey) {
+    if (id in authDoc) {
+      delete authDoc[id];
+      writeAuthDocAtomic(paths.authJsonPath, authDoc);
+    }
+  } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+    authDoc[id] = {
+      type: "api_key",
+      key: input.apiKey.trim()
+    };
+    writeAuthDocAtomic(paths.authJsonPath, authDoc);
+  }
+
+  return await getModelsConfigSnapshot(cwd, options);
+}
+
+/**
+ * 移除服务商在 `models.json` 的自定义配置及 `auth.json` 中对应的凭据。
+ */
+export async function deleteModelProvider(
+  cwd: string,
+  providerIdRaw: string,
+  options: ModelConfigServiceOptions = {}
+): Promise<ModelsConfigSnapshot> {
+  const id = validateProviderId(providerIdRaw);
+  const paths = resolvePaths(cwd, options);
+
+  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
+  if (id in modelsDoc.providers) {
+    delete modelsDoc.providers[id];
+    atomicWriteJsonFile(paths.modelsJsonPath, modelsDoc);
+  }
+
+  const authDoc = readAuthDoc(paths.authJsonPath);
+  if (id in authDoc) {
+    delete authDoc[id];
+    writeAuthDocAtomic(paths.authJsonPath, authDoc);
+  }
+
+  return await getModelsConfigSnapshot(cwd, options);
+}
+
+/**
+ * 更新 `main` / `dream` / `advisor` 模型槽位（直写 `.pi/settings.json` 或 `.pi/equaxis.json`）。
+ */
+export async function updateModelSlot(
+  cwd: string,
+  params: { slotId: ModelSlotId; provider?: string; model?: string; clear?: boolean },
+  options: ModelConfigServiceOptions = {}
+): Promise<ModelsConfigSnapshot> {
+  const paths = resolvePaths(cwd, options);
+  const resolvedCwd = path.resolve(cwd);
+  const [slotsMod, equaxisConfigMod] = await Promise.all([
+    importRepoModule<ModelSlotsModule>("src/model-slots.mjs", paths.repoRoot),
+    importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", paths.repoRoot)
+  ]);
+
+  const layers = equaxisConfigMod.loadEquaxisConfigLayers(resolvedCwd, {
+    globalConfigPath: paths.globalEquaxisConfigPath
+  });
+
+  slotsMod.applyModelSlot({
+    slotId: params.slotId,
+    provider: params.provider?.trim(),
+    model: params.model?.trim(),
+    clear: Boolean(params.clear),
+    cwd: resolvedCwd,
+    layers,
+    homeDir: paths.homeDir
+  });
+
+  return await getModelsConfigSnapshot(resolvedCwd, options);
+}
+
+/**
+ * 对服务商端点发起轻量 `/models` 连通性探测，返回耗时、状态与发现的模型列表（绝不回传 Key）。
+ */
+export async function testModelProviderConnection(
+  input: ModelConnectionTestInput,
+  options: ModelConfigServiceOptions = {}
+): Promise<ModelConnectionTestResult> {
+  const paths = resolvePaths(undefined, options);
+  const providerId = input.providerId ? validateProviderId(input.providerId) : "";
+  const builtinMeta = providerId ? BUILTIN_PROVIDER_MAP.get(providerId) : undefined;
+  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
+  const authDoc = readAuthDoc(paths.authJsonPath);
+  const existingEntry = providerId ? modelsDoc.providers[providerId] : undefined;
+
+  const api =
+    (typeof input.api === "string" && input.api.trim()) ||
+    (existingEntry && typeof existingEntry.api === "string" && existingEntry.api.trim()) ||
+    builtinMeta?.api ||
+    "openai-completions";
+
+  const candidateBaseUrl =
+    (typeof input.baseUrl === "string" && input.baseUrl.trim()) ||
+    (existingEntry && typeof existingEntry.baseUrl === "string" && existingEntry.baseUrl.trim()) ||
+    builtinMeta?.defaultBaseUrl ||
+    "";
+
+  const cleanBaseUrl = sanitizeBaseUrl(candidateBaseUrl);
+  if (!cleanBaseUrl) {
+    throw new Error("Base URL is required before testing connection");
+  }
+
+  const endpoint = buildProbeEndpoint(cleanBaseUrl, api);
+  const storedCred = providerId
+    ? resolveProviderCredential(providerId, authDoc, existingEntry, paths.env)
+    : { rawKey: null };
+
+  const rawKey =
+    typeof input.apiKey === "string" && input.apiKey.trim()
+      ? input.apiKey.trim()
+      : storedCred.rawKey;
+
+  const customHeaders = {
+    ...readHeadersSafe(existingEntry),
+    ...sanitizeHeaders(input.headers)
+  };
+
+  const reqHeaders: Record<string, string> = {
+    Accept: "application/json",
+    ...customHeaders
+  };
+
+  if (rawKey) {
+    if (api === "anthropic-messages") {
+      reqHeaders["x-api-key"] = rawKey;
+      if (!reqHeaders["anthropic-version"]) {
+        reqHeaders["anthropic-version"] = "2023-06-01";
+      }
+    } else if (api === "google-generative-ai") {
+      reqHeaders["x-goog-api-key"] = rawKey;
+    } else {
+      reqHeaders.Authorization = `Bearer ${rawKey}`;
+    }
+  } else if (api === "anthropic-messages" && !reqHeaders["anthropic-version"]) {
+    reqHeaders["anthropic-version"] = "2023-06-01";
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TEST_REQUEST_TIMEOUT_MS);
+  const startedAt = Date.now();
+
+  try {
+    const res = await paths.fetchImpl(endpoint, {
+      method: "GET",
+      headers: reqHeaders,
+      signal: controller.signal
+    });
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const bodyText = await res.text().catch(() => "");
+    let parsed: unknown = null;
+    try {
+      parsed = bodyText ? JSON.parse(bodyText) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (!res.ok) {
+      const apiErrMsg =
+        parsed &&
+        typeof parsed === "object" &&
+        "error" in parsed &&
+        parsed.error &&
+        typeof parsed.error === "object" &&
+        typeof (parsed.error as Record<string, unknown>).message === "string"
+          ? String((parsed.error as Record<string, unknown>).message)
+          : bodyText.slice(0, 180);
+      return {
+        ok: false,
+        latencyMs,
+        statusCode: res.status,
+        endpoint,
+        message: sanitizeMessageSecret(
+          `HTTP ${res.status}${apiErrMsg ? `: ${apiErrMsg}` : ""}`,
+          rawKey
+        ),
+        discoveredModels: []
+      };
+    }
+
+    const discoveredModels = extractDiscoveredModels(parsed);
+    return {
+      ok: true,
+      latencyMs,
+      statusCode: res.status,
+      endpoint,
+      message:
+        discoveredModels.length > 0
+          ? `Connected (${discoveredModels.length} models discovered)`
+          : "Connected successfully",
+      discoveredModels
+    };
+  } catch (err) {
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const rawMsg =
+      err instanceof Error
+        ? err.name === "AbortError"
+          ? `Request timed out after ${TEST_REQUEST_TIMEOUT_MS / 1000}s`
+          : err.message
+        : String(err);
+    return {
+      ok: false,
+      latencyMs,
+      endpoint,
+      message: sanitizeMessageSecret(rawMsg, rawKey),
+      discoveredModels: []
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}

@@ -219,7 +219,12 @@ function registerIpcHandlers(
     "extensionsList",
     "extensionsUpdate",
     "settingsExport",
-    "settingsImport"
+    "settingsImport",
+    "modelsConfigGet",
+    "modelsProviderUpsert",
+    "modelsProviderDelete",
+    "modelsSlotUpdate",
+    "modelsProviderTest"
   ] as const;
 
   for (const method of rpcMethods) {
