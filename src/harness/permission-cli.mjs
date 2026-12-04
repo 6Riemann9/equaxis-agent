@@ -1,0 +1,416 @@
+import {
+  PERMISSION_MODES,
+  getPermissionModeMeta,
+  isValidPermissionMode,
+  projectReliabilityConfigForMode
+} from "#protocol/permission";
+
+const VALID_MODES_TEXT = PERMISSION_MODES.map((m) => m.id).join(", ");
+const PLAN_EXIT_MODES = new Set(["acceptEdits", "default", "auto"]);
+const NON_INTERACTIVE_UI_MODES = new Set(["rpc", "print", "json"]);
+
+export const PLAN_MODE_SYSTEM_CONSTRAINT = [
+  "<equaxis_plan_mode>",
+  "You are currently in **Plan Mode** (strict read-only exploration).",
+  "Rules:",
+  "- Do NOT modify files, create files, delete files, install dependencies, or run mutating git/shell commands.",
+  "- Only perform read-only inspection (reading files, searching symbols/code, checking git status/diff).",
+  "- Produce a concise, concrete implementation plan specifying target files, step-by-step changes, edge cases, and verification commands.",
+  "- Wait for explicit user confirmation before executing any modifications.",
+  "</equaxis_plan_mode>"
+].join("\n");
+
+/**
+ * 从环境变量读取并校验桌面/CLI 注入的 6 档权限模式。
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string | null}
+ */
+export function readDesktopPermissionMode(env = process.env) {
+  const raw = typeof env?.EQUAXIS_DESKTOP_PERMISSION_MODE === "string"
+    ? env.EQUAXIS_DESKTOP_PERMISSION_MODE.trim()
+    : "";
+  return raw && isValidPermissionMode(raw) ? raw : null;
+}
+
+/**
+ * 创建会话级热更新权限模式控制器，同时兼容外部环境变量的动态覆盖（如安全测试与 Desktop RPC）。
+ * @param {{ readEnvMode?: () => string | null }} [options]
+ */
+export function createPermissionModeController({ readEnvMode = readDesktopPermissionMode } = {}) {
+  let activeMode = readEnvMode();
+  let lastEnvMode = activeMode;
+  return {
+    sync() {
+      const envMode = readEnvMode();
+      if (envMode !== lastEnvMode) {
+        lastEnvMode = envMode;
+        activeMode = envMode;
+      }
+      return activeMode;
+    },
+    get: () => activeMode,
+    set: (nextMode) => {
+      activeMode = nextMode;
+    }
+  };
+}
+
+/**
+ * 将用户输入参数规范化为已知的 6 档模式 ID（保留未知值交由 transition fail-closed 拦截）。
+ * @param {unknown} rawArg
+ * @returns {string}
+ */
+export function normalizePermissionModeInput(rawArg) {
+  const trimmed = typeof rawArg === "string" ? rawArg.trim() : "";
+  if (!trimmed) return "";
+  if (isValidPermissionMode(trimmed)) return trimmed;
+  const lower = trimmed.toLowerCase();
+  const matched = PERMISSION_MODES.find((item) => item.id.toLowerCase() === lower);
+  return matched ? matched.id : trimmed;
+}
+
+/**
+ * 校验 6 档权限模式切换合法性，并在非隔离沙箱环境下硬性拦截 bypass。
+ * @param {{ currentMode?: string | null; targetMode?: unknown; sandboxed?: boolean; baseConfig?: Record<string, unknown> }} [params]
+ */
+export function resolvePermissionModeTransition({
+  currentMode = "default",
+  targetMode,
+  sandboxed = false,
+  baseConfig = {}
+} = {}) {
+  const isSandboxed = Boolean(sandboxed);
+  const safeCurrent =
+    isValidPermissionMode(currentMode) && !(currentMode === "bypass" && !isSandboxed)
+      ? currentMode
+      : "default";
+  const rawTarget = typeof targetMode === "string" ? targetMode.trim() : "";
+
+  if (!isValidPermissionMode(rawTarget)) {
+    const meta = getPermissionModeMeta(safeCurrent);
+    const projected = projectReliabilityConfigForMode(baseConfig, safeCurrent, isSandboxed);
+    const reason = `Unsupported permission mode "${String(targetMode ?? "")}". Valid modes: ${VALID_MODES_TEXT}.`;
+    return {
+      ok: false,
+      mode: safeCurrent,
+      meta,
+      projected,
+      summary: `${reason} Keeping "${safeCurrent}" (${meta.label}).`,
+      reason
+    };
+  }
+
+  if (rawTarget === "bypass" && !isSandboxed) {
+    const meta = getPermissionModeMeta(safeCurrent);
+    const projected = projectReliabilityConfigForMode(baseConfig, safeCurrent, false);
+    const reason =
+      "Bypass mode is forbidden outside an isolated sandbox (!sandboxed): requires bwrap/container/os-sandbox.";
+    return {
+      ok: false,
+      mode: safeCurrent,
+      meta,
+      projected,
+      summary: `${reason} Keeping "${safeCurrent}" (${meta.label}).`,
+      reason
+    };
+  }
+
+  const meta = getPermissionModeMeta(rawTarget);
+  const projected = projectReliabilityConfigForMode(baseConfig, rawTarget, isSandboxed);
+  const envLabel = isSandboxed ? "isolated sandbox" : "host";
+  return {
+    ok: true,
+    mode: rawTarget,
+    meta,
+    projected,
+    summary: `Permission mode set to ${meta.id} (${meta.label} / ${meta.labelZh}) [${envLabel}]: ${meta.description}`
+  };
+}
+
+/**
+ * 格式化当前权限模式状态及全部 6 档权限选项文本（供无 UI 环境或 /mode 状态展示使用）。
+ * @param {string | null | undefined} currentMode
+ * @param {boolean} [sandboxed]
+ * @returns {string}
+ */
+export function formatPermissionModeStatus(currentMode = "default", sandboxed = false) {
+  const isSandboxed = Boolean(sandboxed);
+  const explicit = isValidPermissionMode(currentMode) ? currentMode : null;
+  const activeId = explicit ?? "default";
+  const activeMeta = getPermissionModeMeta(activeId);
+  const suffix = explicit ? "" : " (session override unset)";
+  const lines = [
+    `Active permission mode: ${activeMeta.id} (${activeMeta.label} / ${activeMeta.labelZh})${suffix} [sandbox=${isSandboxed ? "isolated" : "host"}]`,
+    `  ${activeMeta.description}`,
+    "",
+    "Available modes (use /mode <id>):"
+  ];
+  for (const item of PERMISSION_MODES) {
+    const marker = item.id === activeId ? "*" : " ";
+    const lockNote = item.requiresSandbox && !isSandboxed ? " [blocked on host: requires isolated sandbox]" : "";
+    lines.push(`  ${marker} ${item.id.padEnd(12)} ${item.label} (${item.labelZh})${lockNote}`);
+    lines.push(`    ${item.description}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 构造退出 Plan Mode 的确认跳转选项列表（acceptEdits / default / auto / 仅沙箱可选 bypass / 保持 plan）。
+ * @param {boolean} [sandboxed]
+ */
+export function buildPlanConfirmationOptions(sandboxed = false) {
+  const isSandboxed = Boolean(sandboxed);
+  const exitModes = isSandboxed ? [...PLAN_EXIT_MODES, "bypass"] : [...PLAN_EXIT_MODES];
+  const options = exitModes.map((modeId) => {
+    const meta = getPermissionModeMeta(modeId);
+    return {
+      id: modeId,
+      mode: modeId,
+      label: `${meta.id} — Switch to ${meta.label} (${meta.labelZh})`,
+      description: meta.description,
+      keepPlan: false
+    };
+  });
+  const planMeta = getPermissionModeMeta("plan");
+  options.push({
+    id: "plan",
+    mode: "plan",
+    label: `${planMeta.id} — Keep ${planMeta.label} (${planMeta.labelZh})`,
+    description: planMeta.description,
+    keepPlan: true
+  });
+  return options;
+}
+
+/**
+ * 构造 /mode 交互选择菜单的 6 档选项文本与对应模式。
+ * @param {string | null | undefined} currentMode
+ * @param {boolean} [sandboxed]
+ */
+export function buildModeSelectOptions(currentMode = "default", sandboxed = false) {
+  const isSandboxed = Boolean(sandboxed);
+  const activeId = isValidPermissionMode(currentMode) ? currentMode : null;
+  return PERMISSION_MODES.map((item) => {
+    const tags = [];
+    if (item.id === activeId) tags.push("current");
+    if (item.requiresSandbox && !isSandboxed) tags.push("sandbox required");
+    const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+    return {
+      id: item.id,
+      mode: item.id,
+      label: `${item.id} — ${item.label} (${item.labelZh})${suffix}: ${item.description}`
+    };
+  });
+}
+
+/**
+ * 从 select 返回选项字符串或裸模式 ID 中解析目标权限模式 ID。
+ * @param {unknown} selection
+ * @returns {string | null}
+ */
+export function parsePermissionModeSelection(selection) {
+  if (typeof selection !== "string") return null;
+  const trimmed = selection.trim();
+  if (!trimmed) return null;
+  if (isValidPermissionMode(trimmed)) return trimmed;
+  const token = trimmed.split(/[\s—:]+/)[0] ?? "";
+  const normalized = normalizePermissionModeInput(token);
+  if (isValidPermissionMode(normalized)) return normalized;
+  const byLabel = PERMISSION_MODES.find((item) => item.label.toLowerCase() === trimmed.toLowerCase());
+  return byLabel ? byLabel.id : null;
+}
+
+/**
+ * 在 Plan Mode 下构造附加的只读约束消息（挂载为 custom message，保持静态 systemPrompt 前缀逐字节稳定）。
+ * @param {string | null | undefined} permissionMode
+ * @param {string} [promptText]
+ */
+export function buildPlanModeMessage(permissionMode, promptText = "") {
+  if (permissionMode !== "plan") return undefined;
+  if (String(promptText).includes("<equaxis_plan_mode>")) return undefined;
+  return {
+    customType: "equaxis-plan-mode",
+    content: PLAN_MODE_SYSTEM_CONSTRAINT,
+    display: false,
+    details: { mode: "plan" }
+  };
+}
+
+/**
+ * 判断当前上下文是否支持阻塞式交互选择器；当 allowRpc=false 时绝不阻塞 --mode rpc / print / json。
+ * @param {any} ctx
+ * @param {{ allowRpc?: boolean }} [options]
+ */
+export function canUseInteractiveSelect(ctx, { allowRpc = false } = {}) {
+  if (!ctx?.hasUI || typeof ctx?.ui?.select !== "function") return false;
+  if (!allowRpc && typeof ctx?.mode === "string" && NON_INTERACTIVE_UI_MODES.has(ctx.mode)) {
+    return false;
+  }
+  return true;
+}
+
+function applyModeTransition({
+  ctx,
+  currentMode,
+  targetMode,
+  sandboxed,
+  baseConfig,
+  setActiveMode,
+  trace,
+  updateStatus,
+  source
+}) {
+  const transition = resolvePermissionModeTransition({
+    currentMode,
+    targetMode,
+    sandboxed,
+    baseConfig
+  });
+  if (!transition.ok) {
+    trace?.(ctx, "permission_mode_rejected", {
+      currentMode: currentMode ?? null,
+      targetMode,
+      sandboxed,
+      source,
+      reason: transition.reason
+    });
+    ctx?.ui?.notify?.(transition.reason ?? transition.summary, "warning");
+    return transition;
+  }
+  setActiveMode(transition.mode);
+  trace?.(ctx, "permission_mode_changed", {
+    previousMode: currentMode ?? null,
+    mode: transition.mode,
+    sandboxed,
+    source
+  });
+  updateStatus?.(ctx);
+  ctx?.ui?.notify?.(transition.summary, "info");
+  return transition;
+}
+
+/**
+ * 注册 /mode 斜杠命令：无参且有交互 UI 时弹出 6 档菜单，无 UI 时打印格式化状态；带参时校验切换。
+ * @param {any} pi
+ * @param {any} deps
+ */
+export function registerPermissionModeCommand(pi, deps) {
+  const { getActiveMode, setActiveMode, getConfig, isSandboxed, trace, updateStatus } = deps;
+
+  pi.registerCommand("mode", {
+    description: `Show or switch permission mode (${VALID_MODES_TEXT})`,
+    getArgumentCompletions: (prefix) => {
+      const q = String(prefix ?? "").trim().toLowerCase();
+      return PERMISSION_MODES
+        .filter((item) => item.id.toLowerCase().startsWith(q))
+        .map((item) => ({ value: item.id, label: `${item.id} — ${item.label}` }));
+    },
+    handler: async (args, ctx) => {
+      const sandboxed = Boolean(isSandboxed?.());
+      const currentMode = getActiveMode?.() ?? null;
+      const rawArg = String(args ?? "").trim();
+
+      if (!rawArg) {
+        if (canUseInteractiveSelect(ctx, { allowRpc: true })) {
+          const choices = buildModeSelectOptions(currentMode, sandboxed);
+          const currentLabel = currentMode ?? "default (unset)";
+          let selected;
+          try {
+            selected = await ctx.ui.select(
+              `Select Equaxis permission mode (current: ${currentLabel})`,
+              choices.map((item) => item.label),
+              ctx?.signal ? { signal: ctx.signal } : undefined
+            );
+          } catch {
+            return;
+          }
+          if (!selected) return;
+          const targetMode = parsePermissionModeSelection(selected) ?? selected;
+          applyModeTransition({
+            ctx,
+            currentMode,
+            targetMode,
+            sandboxed,
+            baseConfig: getConfig?.(),
+            setActiveMode,
+            trace,
+            updateStatus,
+            source: "command_select"
+          });
+          return;
+        }
+        ctx?.ui?.notify?.(formatPermissionModeStatus(currentMode, sandboxed), "info");
+        return;
+      }
+
+      const targetMode = normalizePermissionModeInput(rawArg);
+      applyModeTransition({
+        ctx,
+        currentMode,
+        targetMode,
+        sandboxed,
+        baseConfig: getConfig?.(),
+        setActiveMode,
+        trace,
+        updateStatus,
+        source: "command_arg"
+      });
+    }
+  });
+}
+
+/**
+ * 在 agent_end 时检查是否处于 Plan Mode 与交互 TUI；若满足则弹出确认跳转菜单，绝不阻塞 --mode rpc。
+ */
+export async function handlePlanModeAgentEnd({
+  ctx,
+  activeMode,
+  sandboxed = false,
+  baseConfig = {},
+  setActiveMode,
+  trace,
+  updateStatus
+}) {
+  if (activeMode !== "plan") return null;
+  if (!canUseInteractiveSelect(ctx, { allowRpc: false })) return null;
+
+  const isSandboxed = Boolean(sandboxed);
+  const options = buildPlanConfirmationOptions(isSandboxed);
+  let selected;
+  try {
+    selected = await ctx.ui.select(
+      "Plan Mode finished — confirm next permission mode:",
+      options.map((item) => item.label),
+      ctx?.signal ? { signal: ctx.signal } : undefined
+    );
+  } catch {
+    return { changed: false, mode: "plan", cancelled: true };
+  }
+
+  if (!selected) {
+    return { changed: false, mode: "plan", cancelled: true };
+  }
+
+  const targetMode = parsePermissionModeSelection(selected);
+  if (!targetMode || targetMode === "plan") {
+    ctx?.ui?.notify?.("Staying in Plan Mode (strict read-only).", "info");
+    return { changed: false, mode: "plan", cancelled: false };
+  }
+
+  const transition = applyModeTransition({
+    ctx,
+    currentMode: "plan",
+    targetMode,
+    sandboxed: isSandboxed,
+    baseConfig,
+    setActiveMode,
+    trace,
+    updateStatus,
+    source: "plan_confirmation"
+  });
+  return {
+    changed: transition.ok,
+    mode: transition.mode,
+    transition
+  };
+}
