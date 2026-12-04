@@ -136,6 +136,7 @@ mod imp {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const LABEL_SECURITY_INFORMATION: u32 = 0x0000_0010;
     const SDDL_REVISION_1: u32 = 1;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const GRANT_ACCESS: u32 = 1;
     const DENY_ACCESS: u32 = 3;
     const NO_MULTIPLE_TRUSTEE: u32 = 0;
@@ -575,6 +576,27 @@ mod imp {
             lpb_sacl_present: *mut i32,
             p_sacl: *mut *mut c_void,
             lpb_sacl_defaulted: *mut i32,
+        ) -> i32;
+        fn InitializeSecurityDescriptor(
+            p_security_descriptor: *mut c_void,
+            dw_revision: u32,
+        ) -> i32;
+        fn SetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            b_dacl_present: i32,
+            p_dacl: *mut c_void,
+            b_dacl_defaulted: i32,
+        ) -> i32;
+        fn SetSecurityDescriptorSacl(
+            p_security_descriptor: *mut c_void,
+            b_sacl_present: i32,
+            p_sacl: *mut c_void,
+            b_sacl_defaulted: i32,
+        ) -> i32;
+        fn SetKernelObjectSecurity(
+            handle: *mut c_void,
+            security_information: u32,
+            security_descriptor: *mut c_void,
         ) -> i32;
     }
 
@@ -1074,6 +1096,111 @@ mod imp {
         Ok(Some(handle))
     }
 
+    const SKIP_WALK_DIRS: &[&str] = &[
+        "node_modules",
+        ".git",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".cache",
+        "out",
+        "coverage",
+        ".turbo",
+    ];
+
+    const EXECUTABLE_EXTENSIONS: &[&str] = &["exe", "dll", "sys", "ocx", "pyd", "node", "com", "msi"];
+
+    fn is_executable_path(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| {
+                let lower = ext.to_ascii_lowercase();
+                EXECUTABLE_EXTENSIONS.iter().any(|candidate| *candidate == lower)
+            })
+            .unwrap_or(false)
+    }
+
+    fn normalize_win_path_key(path: &Path) -> String {
+        let mut text = path.to_string_lossy().replace('/', "\\");
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            text = stripped.to_string();
+        }
+        while text.len() > 3 && text.ends_with('\\') {
+            text.pop();
+        }
+        text.to_ascii_lowercase()
+    }
+
+    /// 有限深度收集需要 O(1) ACL 授权的可写目标路径，严格跳过重型依赖/构建目录与受保护目标，避免遍历 8 万文件卡死。
+    fn collect_writable_targets(
+        root: &Path,
+        protected_keys: &std::collections::HashSet<String>,
+        max_entries: usize,
+        max_depth: usize,
+    ) -> Vec<std::path::PathBuf> {
+        let mut results = Vec::new();
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            return results;
+        };
+        if root_meta.file_type().is_symlink()
+            || (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return results;
+        }
+        if protected_keys.contains(&normalize_win_path_key(root)) {
+            return results;
+        }
+        results.push(root.to_path_buf());
+        if !root_meta.is_dir() {
+            return results;
+        }
+
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((root.to_path_buf(), 0usize));
+
+        while let Some((dir, depth)) = queue.pop_front() {
+            if results.len() >= max_entries || depth >= max_depth {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if results.len() >= max_entries {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    continue;
+                }
+                if protected_keys.contains(&normalize_win_path_key(&path)) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if SKIP_WALK_DIRS.iter().any(|skip| *skip == name_lower) {
+                        continue;
+                    }
+                    results.push(path.clone());
+                    queue.push_back((path, depth + 1));
+                } else {
+                    results.push(path);
+                }
+            }
+        }
+        results
+    }
+
     fn apply_sacl_sddl_to_object(
         handle: *mut c_void,
         object_type: u32,
@@ -1111,27 +1238,45 @@ mod imp {
             return Err(format!("GetSecurityDescriptorSacl failed (win32={})", err));
         }
 
-        let set_err = unsafe {
-            SetSecurityInfo(
-                handle,
-                object_type,
-                sec_info,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                if sacl_present != 0 {
-                    sacl
-                } else {
-                    ptr::null_mut()
-                },
-            )
+        let sacl_arg = if sacl_present != 0 { sacl } else { ptr::null_mut() };
+        let set_err = if object_type == SE_FILE_OBJECT {
+            let mut abs_sd = [0u64; 8];
+            let abs_ptr = abs_sd.as_mut_ptr() as *mut c_void;
+            if unsafe { InitializeSecurityDescriptor(abs_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0
+                || unsafe {
+                    SetSecurityDescriptorSacl(
+                        abs_ptr,
+                        if sacl_present != 0 { 1 } else { 0 },
+                        sacl_arg,
+                        0,
+                    )
+                } == 0
+            {
+                unsafe { GetLastError() }
+            } else if unsafe { SetKernelObjectSecurity(handle, sec_info, abs_ptr) } == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            }
+        } else {
+            unsafe {
+                SetSecurityInfo(
+                    handle,
+                    object_type,
+                    sec_info,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    sacl_arg,
+                )
+            }
         };
         unsafe {
             LocalFree(sd);
         }
         if set_err != 0 {
             return Err(format!(
-                "SetSecurityInfo(LABEL_SECURITY_INFORMATION) failed (win32={})",
+                "SetKernelObjectSecurity/SetSecurityInfo(LABEL_SECURITY_INFORMATION) failed (win32={})",
                 set_err
             ));
         }
@@ -1139,11 +1284,18 @@ mod imp {
     }
 
     fn apply_low_mandatory_label(path: &Path) -> Result<bool, String> {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(false);
+        };
+        if !meta.is_dir() && is_executable_path(path) {
+            return Ok(false);
+        }
         let Some(handle) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_OWNER)? else {
             return Ok(false);
         };
-        let sddl = if path.is_dir() {
-            "S:(ML;OICI;NW;;;LW)"
+        // 对目录仅使用 CI（仅子目录继承），避免新建或已有可执行文件继承 Low Mandatory Level
+        let sddl = if meta.is_dir() {
+            "S:(ML;CI;NW;;;LW)"
         } else {
             "S:(ML;;NW;;;LW)"
         };
@@ -1152,25 +1304,22 @@ mod imp {
     }
 
     fn clear_mandatory_label(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return true;
+        };
         let Ok(Some(handle)) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_OWNER) else {
             return !path.exists();
         };
-        let set_err = unsafe {
-            SetSecurityInfo(
-                handle.raw(),
-                SE_FILE_OBJECT,
-                LABEL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        if set_err == 0 {
+        let mut abs_sd = [0u64; 8];
+        let abs_ptr = abs_sd.as_mut_ptr() as *mut c_void;
+        if unsafe { InitializeSecurityDescriptor(abs_ptr, SECURITY_DESCRIPTOR_REVISION) } != 0
+            && unsafe { SetSecurityDescriptorSacl(abs_ptr, 1, ptr::null_mut(), 0) } != 0
+            && unsafe { SetKernelObjectSecurity(handle.raw(), LABEL_SECURITY_INFORMATION, abs_ptr) } != 0
+        {
             return true;
         }
-        let sddl = if path.is_dir() {
-            "S:(ML;OICI;NW;;;ME)"
+        let sddl = if meta.is_dir() {
+            "S:(ML;CI;NW;;;ME)"
         } else {
             "S:(ML;;NW;;;ME)"
         };
@@ -1189,6 +1338,7 @@ mod imp {
         access_mode: u32,
         access_mask: u32,
     ) -> Result<(), String> {
+        let is_dir = fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false);
         let Some(handle) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_DAC)? else {
             return Ok(());
         };
@@ -1217,7 +1367,11 @@ mod imp {
         let ea = ExplicitAccessW {
             grf_access_permissions: access_mask,
             grf_access_mode: access_mode,
-            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            grf_inheritance: if is_dir {
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT
+            } else {
+                0
+            },
             trustee: TrusteeW {
                 p_multiple_trustee: ptr::null_mut(),
                 multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
@@ -1242,16 +1396,15 @@ mod imp {
             ));
         }
 
-        let set_err = unsafe {
-            SetSecurityInfo(
-                handle.raw(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                new_dacl,
-                ptr::null_mut(),
-            )
+        let mut abs_sd = [0u64; 8];
+        let abs_ptr = abs_sd.as_mut_ptr() as *mut c_void;
+        let set_err = if unsafe { InitializeSecurityDescriptor(abs_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0
+            || unsafe { SetSecurityDescriptorDacl(abs_ptr, 1, new_dacl, 0) } == 0
+            || unsafe { SetKernelObjectSecurity(handle.raw(), DACL_SECURITY_INFORMATION, abs_ptr) } == 0
+        {
+            unsafe { GetLastError() }
+        } else {
+            0
         };
 
         if !new_dacl.is_null() {
@@ -1267,7 +1420,7 @@ mod imp {
 
         if set_err != 0 {
             return Err(format!(
-                "SetSecurityInfo({}) failed (win32={})",
+                "SetKernelObjectSecurity({}) failed (win32={})",
                 path.display(),
                 set_err
             ));
@@ -1416,18 +1569,11 @@ mod imp {
 
         let mut ok = true;
         if deleted {
-            let set_err = unsafe {
-                SetSecurityInfo(
-                    handle.raw(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    dacl,
-                    ptr::null_mut(),
-                )
-            };
-            ok = set_err == 0;
+            let mut abs_sd = [0u64; 8];
+            let abs_ptr = abs_sd.as_mut_ptr() as *mut c_void;
+            ok = unsafe { InitializeSecurityDescriptor(abs_ptr, SECURITY_DESCRIPTOR_REVISION) } != 0
+                && unsafe { SetSecurityDescriptorDacl(abs_ptr, 1, dacl, 0) } != 0
+                && unsafe { SetKernelObjectSecurity(handle.raw(), DACL_SECURITY_INFORMATION, abs_ptr) } != 0;
         }
         unsafe {
             LocalFree(sd);
@@ -1826,23 +1972,39 @@ mod imp {
                 .unwrap_or_else(|| world_bytes.as_mut_ptr() as *mut c_void);
             configure_restricted_token(restricted_token.raw(), default_dacl_sid)?;
 
-            // 2. 精准授予可写路径与隔离 Temp 目录的 Capability SID 写权限
-            let mut allow_targets: Vec<String> = params.writable_paths.clone();
+            // 2. 收集受保护路径集合，并以 O(1) 非递归方式授予可写目录/文件 Capability SID 写权限（跳过重型依赖目录与可执行文件）
+            let protected_keys: std::collections::HashSet<String> = params
+                .protected_paths
+                .iter()
+                .map(|p| normalize_win_path_key(Path::new(p)))
+                .collect();
+
+            let mut allow_roots: Vec<String> = params.writable_paths.clone();
             if let Some(ref tmp_dir) = params.isolated_temp_dir {
-                allow_targets.push(tmp_dir.clone());
+                allow_roots.push(tmp_dir.clone());
             }
-            for target in &allow_targets {
-                let p = Path::new(target);
-                if fs::symlink_metadata(p).is_ok() {
-                    acl_guard.track(p);
-                    apply_ace_for_cap_sid(
-                        p,
+            let mut visited_keys = std::collections::HashSet::new();
+            for root_str in &allow_roots {
+                let targets = collect_writable_targets(Path::new(root_str), &protected_keys, 1500, 6);
+                for p in targets {
+                    let key = normalize_win_path_key(&p);
+                    if !visited_keys.insert(key) {
+                        continue;
+                    }
+                    if let Err(err) = apply_ace_for_cap_sid(
+                        &p,
                         acl_guard.cap_sid(),
                         GRANT_ACCESS,
                         FILE_WRITE_RIGHTS_RWX_DELETE,
-                    )?;
-                    if apply_low_mandatory_label(p)? {
-                        acl_guard.track_label(p);
+                    ) {
+                        if &p == Path::new(root_str) {
+                            return Err(err);
+                        }
+                        continue;
+                    }
+                    acl_guard.track(&p);
+                    if let Ok(true) = apply_low_mandatory_label(&p) {
+                        acl_guard.track_label(&p);
                     }
                 }
             }
@@ -2434,6 +2596,182 @@ mod imp {
             assert!(res.stdout.contains("EQUAXIS_LOW_IL_OK"), "stdout missing marker: {:?}", res.stdout);
             assert!(res.stdout.contains("S-1-16-4096"), "expected Low Integrity SID S-1-16-4096 in whoami /groups: {:?}", res.stdout);
             assert!(res.acl_cleaned);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn large_repo_skips_heavy_dirs_preserves_executables_and_cleans_fast() {
+            let base = std::env::temp_dir().join(format!("eq-wsbx-large-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            let nm = ws.join("node_modules");
+            let bin_dir = ws.join("bin");
+            let src_dir = ws.join("src");
+            fs::create_dir_all(&nm).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&src_dir).unwrap();
+
+            for i in 0..1500 {
+                fs::write(nm.join(format!("dep_{}.js", i)), "module.exports = 1;\n").unwrap();
+            }
+            let sample_nm = nm.join("dep_0.js");
+            let fake_exe = bin_dir.join("app.exe");
+            fs::write(&fake_exe, b"MZ").unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "API_KEY=keep\n").unwrap();
+            let app_file = src_dir.join("app.txt");
+            fs::write(&app_file, "v1\n").unwrap();
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let t0 = Instant::now();
+            let res = mgr
+                .exec(SandboxExecParams {
+                    run_id: Some("test-large-repo".to_string()),
+                    command: "cmd.exe".to_string(),
+                    args: vec![
+                        "/C".to_string(),
+                        "echo v2>src\\app.txt & echo pwn>..\\outside\\leak.txt & echo hack>.env".to_string(),
+                    ],
+                    cwd: ws.to_string_lossy().to_string(),
+                    writable_paths: vec![ws.to_string_lossy().to_string()],
+                    protected_paths: vec![env_file.to_string_lossy().to_string()],
+                    isolated_temp_dir: None,
+                    env: base_env(),
+                    timeout_ms: Some(15_000),
+                    cleanup_acl_on_exit: Some(true),
+                    max_processes: Some(16),
+                    max_memory_mb: Some(512),
+                })
+                .expect("large repo exec should finish");
+            let elapsed = t0.elapsed();
+
+            assert!(
+                elapsed.as_millis() < 5_000,
+                "O(1) ACL + skip node_modules took too long: {}ms",
+                elapsed.as_millis()
+            );
+            assert!(res.acl_cleaned);
+            assert_eq!(fs::read_to_string(&app_file).unwrap().trim(), "v2");
+            assert!(!outside.join("leak.txt").exists());
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), "API_KEY=keep\n");
+
+            // 验证 .exe 未被打上 Low Mandatory Level，node_modules 未被改写 ACL/label
+            let icacls_exe = std::process::Command::new("icacls").arg(&fake_exe).output().unwrap();
+            let exe_text = String::from_utf8_lossy(&icacls_exe.stdout);
+            assert!(!exe_text.contains("Low Mandatory Level"), "exe must never receive Low IL:\n{}", exe_text);
+
+            let icacls_nm = std::process::Command::new("icacls").arg(&sample_nm).output().unwrap();
+            let nm_text = String::from_utf8_lossy(&icacls_nm.stdout);
+            assert!(!nm_text.contains("Low Mandatory Level"), "node_modules must be skipped:\n{}", nm_text);
+            assert!(!nm_text.contains("Account Unknown"), "node_modules must not get cap SID:\n{}", nm_text);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn powershell_executes_and_enforces_workspace_and_protected_isolation() {
+            let ps_path = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            if !ps_path.exists() {
+                return;
+            }
+            let base = std::env::temp_dir().join(format!("eq-wsbx-ps-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "TOKEN=secret\n").unwrap();
+            fs::write(ws.join("existing.txt"), "hello\n").unwrap();
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let res_ok = mgr
+                .exec(SandboxExecParams {
+                    run_id: Some("test-ps-ok".to_string()),
+                    command: ps_path.to_string_lossy().to_string(),
+                    args: vec![
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        "Get-ChildItem -Name; Set-Content -Path 'ps-ok.txt' -Value 'ps-ok' -NoNewline"
+                            .to_string(),
+                    ],
+                    cwd: ws.to_string_lossy().to_string(),
+                    writable_paths: vec![ws.to_string_lossy().to_string()],
+                    protected_paths: vec![env_file.to_string_lossy().to_string()],
+                    isolated_temp_dir: None,
+                    env: base_env(),
+                    timeout_ms: Some(15_000),
+                    cleanup_acl_on_exit: Some(true),
+                    max_processes: Some(16),
+                    max_memory_mb: Some(512),
+                })
+                .expect("powershell ok should complete");
+
+            assert_eq!(res_ok.exit_code, 0, "stderr: {}", res_ok.stderr);
+            assert!(res_ok.acl_cleaned, "acl_cleaned should be true");
+            assert!(
+                res_ok.stdout.contains("existing.txt"),
+                "stdout missing existing.txt: {:?}",
+                res_ok.stdout
+            );
+            assert_eq!(fs::read_to_string(ws.join("ps-ok.txt")).unwrap(), "ps-ok");
+
+            let res_out = mgr
+                .exec(SandboxExecParams {
+                    run_id: Some("test-ps-out".to_string()),
+                    command: ps_path.to_string_lossy().to_string(),
+                    args: vec![
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        "Set-Content -Path '..\\outside\\ps-pwn.txt' -Value 'pwn'".to_string(),
+                    ],
+                    cwd: ws.to_string_lossy().to_string(),
+                    writable_paths: vec![ws.to_string_lossy().to_string()],
+                    protected_paths: vec![env_file.to_string_lossy().to_string()],
+                    isolated_temp_dir: None,
+                    env: base_env(),
+                    timeout_ms: Some(15_000),
+                    cleanup_acl_on_exit: Some(true),
+                    max_processes: Some(16),
+                    max_memory_mb: Some(512),
+                })
+                .expect("powershell outside should complete");
+            assert!(
+                !outside.join("ps-pwn.txt").exists(),
+                "powershell must NOT write outside workspace (exit={})",
+                res_out.exit_code
+            );
+
+            let res_env = mgr
+                .exec(SandboxExecParams {
+                    run_id: Some("test-ps-env".to_string()),
+                    command: ps_path.to_string_lossy().to_string(),
+                    args: vec![
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        "Set-Content -Path '.env' -Value 'HACK'".to_string(),
+                    ],
+                    cwd: ws.to_string_lossy().to_string(),
+                    writable_paths: vec![ws.to_string_lossy().to_string()],
+                    protected_paths: vec![env_file.to_string_lossy().to_string()],
+                    isolated_temp_dir: None,
+                    env: base_env(),
+                    timeout_ms: Some(15_000),
+                    cleanup_acl_on_exit: Some(true),
+                    max_processes: Some(16),
+                    max_memory_mb: Some(512),
+                })
+                .expect("powershell env should complete");
+            assert_eq!(
+                fs::read_to_string(&env_file).unwrap(),
+                "TOKEN=secret\n",
+                "powershell must NOT overwrite .env (exit={})",
+                res_env.exit_code
+            );
 
             let _ = fs::remove_dir_all(&base);
         }

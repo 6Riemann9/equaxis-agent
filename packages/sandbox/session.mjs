@@ -111,6 +111,46 @@ export function resolveDefaultPowerShell({ env = process.env } = {}) {
 }
 
 /**
+ * 判断解析出的 Shell 是否为依赖 msys-2.0.dll 的类 Unix Shell（如 Git Bash / MSYS2 / Cygwin）。
+ * 该类进程在 Windows WRITE_RESTRICTED token 下无法创建内部 signal named pipe。
+ */
+export function isMsysBashShell(shellCfg) {
+  const raw = String(shellCfg?.shell ?? "").trim();
+  if (!raw) return shellCfg?.kind === "bash";
+  const lower = raw.replace(/\\/g, "/").toLowerCase();
+  const baseName = lower.split("/").pop() || lower;
+  const isUnixShell =
+    baseName === "bash.exe" ||
+    baseName === "sh.exe" ||
+    baseName === "zsh.exe" ||
+    baseName === "dash.exe" ||
+    shellCfg?.kind === "bash";
+  if (!isUnixShell || lower.includes("/system32/")) return false;
+  return (
+    shellCfg?.kind === "bash" ||
+    lower.includes("/git/") ||
+    lower.includes("/msys") ||
+    lower.includes("/cygwin") ||
+    lower.includes("/usr/bin/")
+  );
+}
+
+/**
+ * 为 Windows os-sandbox 下自动路由到 PowerShell 的命令注入 UTF-8 输出与常用 `ls` 兼容前导函数。
+ */
+export function wrapCommandForWindowsSandboxPowerShell(command) {
+  const preamble =
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+    "Remove-Item Alias:ls -ErrorAction SilentlyContinue; " +
+    "function ls { param([Parameter(ValueFromRemainingArguments=$true)][string[]]$a); " +
+    "$p = @($a | Where-Object { $_ -and -not $_.StartsWith('-') }); " +
+    "$all = [bool]($a | Where-Object { $_ -match '^-[A-Za-z]*[aA]' }); " +
+    "if ($p.Count -eq 0) { $p = @('.') }; " +
+    "Get-ChildItem -Force:$all -Path $p }";
+  return `${preamble}\n${command}`;
+}
+
+/**
  * 创建会话级 SandboxSession：缓存环境探测、懒启/复用网络过滤代理与 OCI 容器，并提供 Pi BashOperations 与单次提权闭环。
  */
 export function createSandboxSession(options = {}) {
@@ -388,6 +428,7 @@ export function createSandboxSession(options = {}) {
         let runCommand;
         let runArgs;
         let rawCommand = false;
+        let routedToSandboxPowerShell = false;
 
         if (spec.tier === "ssh") {
           runCommand = command;
@@ -395,8 +436,25 @@ export function createSandboxSession(options = {}) {
           rawCommand = true;
         } else {
           const shellCfg = resolveShell({ spec, cwd });
-          runCommand = shellCfg.shell;
-          runArgs = [...(shellCfg.args ?? ["-c"]), command];
+          if (platform === "win32" && spec.tier === "os-sandbox" && isMsysBashShell(shellCfg)) {
+            const probe = await ensureProbe(false);
+            const winTier = probe.byTier?.["os-sandbox"];
+            if (winTier?.available && winTier?.engine === "windows-restricted-token") {
+              const psCfg = resolveDefaultPowerShell({ env: mergedEnv });
+              runCommand = psCfg.shell;
+              runArgs = [
+                ...(psCfg.args ?? ["-NoProfile", "-NonInteractive", "-Command"]),
+                wrapCommandForWindowsSandboxPowerShell(command)
+              ];
+              routedToSandboxPowerShell = true;
+            } else {
+              runCommand = shellCfg.shell;
+              runArgs = [...(shellCfg.args ?? ["-c"]), command];
+            }
+          } else {
+            runCommand = shellCfg.shell;
+            runArgs = [...(shellCfg.args ?? ["-c"]), command];
+          }
         }
 
         const result = await execWithEscalation(spec, {
@@ -430,6 +488,18 @@ export function createSandboxSession(options = {}) {
           onData(
             Buffer.from(
               `\n[equaxis-sandbox] blocked (${esc.kind}${esc.escalatable ? "" : ", non-escalatable"}): ${esc.reason}\n`,
+              "utf8"
+            )
+          );
+        } else if (
+          routedToSandboxPowerShell &&
+          result.exitCode !== 0 &&
+          !result.blockedBySandbox &&
+          typeof onData === "function"
+        ) {
+          onData(
+            Buffer.from(
+              "\n[equaxis-sandbox] Note: Windows os-sandbox runs commands via PowerShell (MSYS2 Git Bash cannot start under Windows Restricted Token); retry with PowerShell syntax if bash-only syntax failed.\n",
               "utf8"
             )
           );

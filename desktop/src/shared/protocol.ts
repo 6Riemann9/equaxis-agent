@@ -237,6 +237,7 @@ export interface ToolExecutionCard {
   status: "running" | "done" | "error";
   output?: string;
   durationMs?: number;
+  startedAt?: number;
 }
 
 export interface PromptImageAttachment {
@@ -313,7 +314,7 @@ export type AgentStreamEvent =
   | { sessionId: string; type: "tool_start"; messageId: string; tool: ToolExecutionCard }
   | { sessionId: string; type: "tool_update"; messageId: string; toolId: string; output: string }
   | { sessionId: string; type: "tool_end"; messageId: string; toolId: string; status: "done" | "error"; output?: string; durationMs?: number }
-  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean }
+  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean }
   | { sessionId: string; type: "error"; message: string }
   | { sessionId: string; type: "agent_end" }
   | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string }
