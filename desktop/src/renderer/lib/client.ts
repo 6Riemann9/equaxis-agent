@@ -19,6 +19,7 @@ import type {
   GitStatusResult,
   GitWorktreeCreateResult,
   GitWorktreeInfo,
+  GlobalSessionEntry,
   HarnessSnapshotData,
   InlineReviewComment,
   McpConfigData,
@@ -33,12 +34,15 @@ import type {
   PermissionMode,
   PreviewServerState,
   PrivacyOverviewData,
+  ProjectConfigData,
   PromptImageAttachment,
   PtyDataEvent,
   PtyExitEvent,
   PtySpawnResult,
+  RegisteredProjectItem,
   ScheduledTaskItem,
   SessionDetailPayload,
+  SessionExportResult,
   SessionMetaOverride,
   SettingsExportBundle,
   SettingsImportResult,
@@ -383,6 +387,31 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     modelsSlotUpdate: (params) => rpcCall<ModelsConfigSnapshot>("modelsSlotUpdate", params),
     modelsProviderTest: (params) =>
       rpcCall<ModelConnectionTestResult>("modelsProviderTest", params),
+
+    projectsList: () => rpcCall<RegisteredProjectItem[]>("projectsList"),
+    projectsAdd: (params) =>
+      rpcCall<{
+        project: RegisteredProjectItem | null;
+        projects: RegisteredProjectItem[];
+        canceled?: boolean;
+      }>("projectsAdd", params),
+    projectsUpdate: (params) => rpcCall<RegisteredProjectItem[]>("projectsUpdate", params),
+    projectsRemove: (params) => rpcCall<RegisteredProjectItem[]>("projectsRemove", params),
+    projectConfigGet: (params) => rpcCall<ProjectConfigData>("projectConfigGet", params),
+    projectConfigUpdate: (params) =>
+      rpcCall<ProjectConfigData>("projectConfigUpdate", params),
+    sessionsListAll: (params) => rpcCall<GlobalSessionEntry[]>("sessionsListAll", params),
+    sessionsDelete: (params) =>
+      rpcCall<{
+        ok: boolean;
+        deletedIds: string[];
+        errors: Array<{ sessionId: string; error: string }>;
+      }>("sessionsDelete", params),
+    sessionsReassign: (params) =>
+      rpcCall<{ ok: boolean; session: GlobalSessionEntry }>("sessionsReassign", params),
+    sessionsExport: (params) => rpcCall<SessionExportResult>("sessionsExport", params),
+    sessionsCreateUnassigned: (params) =>
+      rpcCall<SessionDetailPayload>("sessionsCreateUnassigned", params),
 
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");

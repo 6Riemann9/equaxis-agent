@@ -20,6 +20,7 @@ import type {
   GitStatusResult,
   GitWorktreeCreateResult,
   GitWorktreeInfo,
+  GlobalSessionEntry,
   HarnessSnapshotData,
   InlineReviewComment,
   McpConfigData,
@@ -38,12 +39,16 @@ import type {
   PermissionMode,
   PreviewServerState,
   PrivacyOverviewData,
+  ProjectConfigData,
+  ProjectConfigPatch,
   PromptImageAttachment,
   PtyDataEvent,
   PtyExitEvent,
   PtySpawnResult,
+  RegisteredProjectItem,
   ScheduledTaskItem,
   SessionDetailPayload,
+  SessionExportResult,
   SessionMetaOverride,
   SettingsExportBundle,
   SettingsImportResult,
@@ -66,6 +71,7 @@ import {
   listSessionMeta,
   listSshHosts,
   readConnectorPolicies,
+  removeSessionMetaEntries,
   type SideChatCliRunner,
   updateSessionMeta,
   upsertScheduledTask,
@@ -106,6 +112,25 @@ import {
   DesktopScheduleRunner,
   type ScheduleExecutionContext
 } from "./schedule-runner.js";
+import {
+  buildGlobalSessionEntries,
+  defaultProjectsFilePath,
+  defaultScratchSessionsDir,
+  deleteSessionFileSafe,
+  enrichRegisteredProjects,
+  formatSessionExport,
+  getPiEncodedSessionDir,
+  getProjectConfig,
+  isExistingDirectory,
+  isRootFilesystemPath,
+  normalizePathForCompare,
+  readProjectRegistry,
+  reassignSessionFileSafe,
+  removeProjectFromRegistry,
+  updateProjectConfig,
+  updateProjectInRegistry,
+  upsertProjectInRegistry
+} from "./projects-service.js";
 
 export type DesktopRpcMethod =
   | "getBootstrap"
@@ -177,7 +202,18 @@ export type DesktopRpcMethod =
   | "modelsProviderUpsert"
   | "modelsProviderDelete"
   | "modelsSlotUpdate"
-  | "modelsProviderTest";
+  | "modelsProviderTest"
+  | "projectsList"
+  | "projectsAdd"
+  | "projectsUpdate"
+  | "projectsRemove"
+  | "projectConfigGet"
+  | "projectConfigUpdate"
+  | "sessionsListAll"
+  | "sessionsDelete"
+  | "sessionsReassign"
+  | "sessionsExport"
+  | "sessionsCreateUnassigned";
 
 export interface DesktopRuntimeOptions {
   desktopRoot?: string;
@@ -192,6 +228,8 @@ export interface DesktopRuntimeOptions {
   mcpServersFile?: string;
   userSkillsDir?: string;
   piAgentHomeDir?: string;
+  projectsFile?: string;
+  scratchSessionsDir?: string;
   onSettingsChanged?: (settings: DesktopSettings) => void;
   agentCliPath?: string;
   sideChatCliRunner?: SideChatCliRunner;
@@ -225,6 +263,8 @@ export class DesktopRuntime {
   private readonly mcpServersFile: string;
   private readonly userSkillsDir: string;
   private readonly piAgentHomeDir?: string;
+  private readonly projectsFile: string;
+  private readonly scratchSessionsDir: string;
   private readonly onSettingsChanged?: (settings: DesktopSettings) => void;
   private readonly sideChatCliRunner?: SideChatCliRunner;
 
@@ -246,6 +286,24 @@ export class DesktopRuntime {
     this.mcpServersFile = options.mcpServersFile ?? defaultMcpServersPath();
     this.userSkillsDir = options.userSkillsDir ?? defaultUserSkillsDir();
     this.piAgentHomeDir = options.piAgentHomeDir;
+    const customStateRoot = options.uiStateFile
+      ? path.dirname(path.resolve(options.uiStateFile))
+      : options.settingsFile
+        ? path.dirname(path.resolve(options.settingsFile))
+        : options.schedulesFile
+          ? path.dirname(path.resolve(options.schedulesFile))
+          : null;
+    this.projectsFile =
+      options.projectsFile ??
+      (customStateRoot
+        ? path.join(customStateRoot, "desktop-projects.json")
+        : defaultProjectsFilePath());
+    this.scratchSessionsDir = path.resolve(
+      options.scratchSessionsDir ??
+        (customStateRoot
+          ? path.join(customStateRoot, "scratch-sessions")
+          : defaultScratchSessionsDir())
+    );
     this.onSettingsChanged = options.onSettingsChanged;
     this.sideChatCliRunner = options.sideChatCliRunner;
 
@@ -264,7 +322,9 @@ export class DesktopRuntime {
     });
     this.previewManager = new PreviewManager({ repoRoot: this.repoRoot });
 
+    this.restoreSavedProjectsOnStartup();
     this.authorizeWorkspace(this.defaultCwd);
+    this.authorizeDirectoryOnly(this.scratchSessionsDir);
     this.authorizeCoworkFoldersFromSettings(readDesktopSettings(this.settingsFile));
 
     this.scheduleRunner = new DesktopScheduleRunner({
@@ -311,13 +371,54 @@ export class DesktopRuntime {
     return !rel.startsWith("..") && !path.isAbsolute(rel);
   }
 
-  private authorizeWorkspace(cwd: string | undefined): string | null {
+  private isScratchWorkspace(cwd: string | undefined): boolean {
+    if (!cwd) return false;
+    return (
+      normalizePathForCompare(cwd) === normalizePathForCompare(this.scratchSessionsDir)
+    );
+  }
+
+  private authorizeDirectoryOnly(cwd: string | undefined): string | null {
     if (!cwd) return null;
     const resolved = path.resolve(cwd);
     const canonical = this.resolveCanonicalOrAbs(resolved);
     this.authorizedWorkspaces.add(resolved);
     this.authorizedWorkspaces.add(canonical);
-    this.registeredWorkspaceRoots.add(resolved);
+    return resolved;
+  }
+
+  private restoreSavedProjectsOnStartup(): void {
+    const saved = readProjectRegistry(this.projectsFile);
+    for (const project of saved) {
+      if (!isExistingDirectory(project.path) || isRootFilesystemPath(project.path)) {
+        continue;
+      }
+      const resolved = path.resolve(project.path);
+      const canonical = this.resolveCanonicalOrAbs(resolved);
+      this.authorizedWorkspaces.add(resolved);
+      this.authorizedWorkspaces.add(canonical);
+      this.registeredWorkspaceRoots.add(resolved);
+      if (
+        this.recentWorkspaces.length < 8 &&
+        !this.recentWorkspaces.includes(resolved)
+      ) {
+        this.recentWorkspaces.push(resolved);
+      }
+    }
+  }
+
+  private authorizeWorkspace(cwd: string | undefined): string | null {
+    if (!cwd) return null;
+    if (this.isScratchWorkspace(cwd)) {
+      return this.authorizeDirectoryOnly(cwd);
+    }
+    const resolved = path.resolve(cwd);
+    const canonical = this.resolveCanonicalOrAbs(resolved);
+    this.authorizedWorkspaces.add(resolved);
+    this.authorizedWorkspaces.add(canonical);
+    if (isExistingDirectory(resolved) && !isRootFilesystemPath(resolved)) {
+      this.registeredWorkspaceRoots.add(resolved);
+    }
     this.recordWorkspace(resolved);
     return resolved;
   }
@@ -385,12 +486,28 @@ export class DesktopRuntime {
   recordWorkspace(cwd: string | undefined): void {
     if (!cwd) return;
     const resolved = path.resolve(cwd);
-    if (!fs.existsSync(resolved)) return;
+    if (
+      this.isScratchWorkspace(resolved) ||
+      isRootFilesystemPath(resolved) ||
+      !isExistingDirectory(resolved)
+    ) {
+      return;
+    }
     const idx = this.recentWorkspaces.indexOf(resolved);
     if (idx !== -1) this.recentWorkspaces.splice(idx, 1);
     this.recentWorkspaces.unshift(resolved);
     if (this.recentWorkspaces.length > 8) {
       this.recentWorkspaces.length = 8;
+    }
+    try {
+      upsertProjectInRegistry({
+        projectPath: resolved,
+        touchLastOpened: true,
+        requireExistingDir: true,
+        projectsFile: this.projectsFile
+      });
+    } catch {
+      // ignore registry persistence error for transient paths
     }
   }
 
@@ -928,6 +1045,293 @@ export class DesktopRuntime {
     return await testModelProviderConnection(params, this.getModelServiceOptions());
   }
 
+  async projectsList(): Promise<RegisteredProjectItem[]> {
+    const saved = readProjectRegistry(this.projectsFile);
+    const sessions = await this.agentBridge.sessionsList(undefined);
+    return enrichRegisteredProjects(saved, sessions);
+  }
+
+  async projectsAdd(params?: {
+    path?: string;
+    name?: string;
+  }): Promise<{
+    project: RegisteredProjectItem | null;
+    projects: RegisteredProjectItem[];
+    canceled?: boolean;
+  }> {
+    let targetPath = params?.path?.trim() ?? "";
+    if (!targetPath) {
+      if (!this.pickDirectoryImpl) {
+        throw new Error("Project path is required when directory picker is unavailable");
+      }
+      const picked = await this.pickDirectoryImpl();
+      if (!picked) {
+        return { project: null, projects: await this.projectsList(), canceled: true };
+      }
+      targetPath = picked;
+    }
+
+    const resolved = path.resolve(targetPath);
+    if (this.isScratchWorkspace(resolved)) {
+      throw new Error("Scratch sessions directory cannot be registered as a project");
+    }
+
+    const { record } = upsertProjectInRegistry({
+      projectPath: resolved,
+      name: params?.name,
+      touchLastOpened: true,
+      requireExistingDir: true,
+      projectsFile: this.projectsFile
+    });
+    this.authorizeWorkspace(resolved);
+    const list = await this.projectsList();
+    const key = normalizePathForCompare(record.path);
+    const enriched =
+      list.find((item) => normalizePathForCompare(item.path) === key) ?? null;
+    return { project: enriched, projects: list };
+  }
+
+  async projectsUpdate(params: {
+    projectPath: string;
+    name?: string;
+    pinned?: boolean;
+  }): Promise<RegisteredProjectItem[]> {
+    updateProjectInRegistry({
+      projectPath: params.projectPath,
+      name: params.name,
+      pinned: params.pinned,
+      projectsFile: this.projectsFile
+    });
+    return await this.projectsList();
+  }
+
+  async projectsRemove(params: { projectPath: string }): Promise<RegisteredProjectItem[]> {
+    const targetKey = normalizePathForCompare(path.resolve(params.projectPath));
+    removeProjectFromRegistry(params.projectPath, this.projectsFile);
+    for (let i = this.recentWorkspaces.length - 1; i >= 0; i -= 1) {
+      if (normalizePathForCompare(this.recentWorkspaces[i]) === targetKey) {
+        this.recentWorkspaces.splice(i, 1);
+      }
+    }
+    return await this.projectsList();
+  }
+
+  async projectConfigGet(params: { projectPath: string }): Promise<ProjectConfigData> {
+    const resolved = path.resolve(params.projectPath);
+    const targetKey = normalizePathForCompare(resolved);
+    const isRegistered = readProjectRegistry(this.projectsFile).some(
+      (item) => normalizePathForCompare(item.path) === targetKey
+    );
+    if (!isRegistered) {
+      this.assertAuthorizedWorkspace(resolved, "projectPath");
+    }
+    const availableModels = await this.agentBridge.modelsList();
+    return await getProjectConfig({
+      projectPath: resolved,
+      repoRoot: this.repoRoot,
+      availableModels
+    });
+  }
+
+  async projectConfigUpdate(params: {
+    projectPath: string;
+    patch: ProjectConfigPatch;
+  }): Promise<ProjectConfigData> {
+    const projectPath = this.assertAuthorizedWorkspace(params.projectPath, "projectPath");
+    const availableModels = await this.agentBridge.modelsList();
+    return await updateProjectConfig({
+      projectPath,
+      patch: params.patch,
+      repoRoot: this.repoRoot,
+      availableModels
+    });
+  }
+
+  async sessionsListAll(params?: {
+    query?: string;
+    filter?: "all" | "unassigned" | "archived";
+  }): Promise<GlobalSessionEntry[]> {
+    const sessions = await this.agentBridge.sessionsList(undefined);
+    const registeredProjects = readProjectRegistry(this.projectsFile);
+    const sessionMeta = listSessionMeta(this.uiStateFile);
+    let entries = buildGlobalSessionEntries({
+      sessions,
+      registeredProjects,
+      sessionMeta,
+      scratchSessionsDir: this.scratchSessionsDir
+    });
+
+    if (params?.filter === "unassigned") {
+      entries = entries.filter((item) => item.isUnassigned);
+    } else if (params?.filter === "archived") {
+      entries = entries.filter((item) => Boolean(item.archived));
+    }
+
+    const q = params?.query?.trim().toLowerCase();
+    if (q) {
+      entries = entries.filter((item) =>
+        `${item.name} ${item.firstMessage} ${item.cwd} ${item.registeredProjectName ?? ""} ${item.id}`
+          .toLowerCase()
+          .includes(q)
+      );
+    }
+
+    return entries;
+  }
+
+  async sessionsDelete(params: { sessionIds: string[] }): Promise<{
+    ok: boolean;
+    deletedIds: string[];
+    errors: Array<{ sessionId: string; error: string }>;
+  }> {
+    const uniqueIds = [
+      ...new Set(
+        (Array.isArray(params?.sessionIds) ? params.sessionIds : [])
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter(Boolean)
+      )
+    ];
+    if (uniqueIds.length === 0) {
+      throw new Error("At least one sessionId is required");
+    }
+
+    const allSessions = await this.agentBridge.sessionsList(undefined);
+    const byId = new Map(allSessions.map((item) => [item.id, item]));
+    const deletedIds: string[] = [];
+    const errors: Array<{ sessionId: string; error: string }> = [];
+
+    for (const sid of uniqueIds) {
+      try {
+        await this.agentBridge.stopAndForgetSession(sid);
+        const info = byId.get(sid);
+        if (info?.path && fs.existsSync(info.path)) {
+          deleteSessionFileSafe(info.path, this.piAgentHomeDir);
+        } else if (!info) {
+          errors.push({ sessionId: sid, error: "Session not found" });
+          continue;
+        }
+        deletedIds.push(sid);
+      } catch (err) {
+        errors.push({
+          sessionId: sid,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+
+    if (deletedIds.length > 0) {
+      removeSessionMetaEntries(deletedIds, this.uiStateFile);
+    }
+
+    return {
+      ok: errors.length === 0,
+      deletedIds,
+      errors
+    };
+  }
+
+  async sessionsReassign(params: {
+    sessionId: string;
+    targetCwd: string;
+  }): Promise<{ ok: boolean; session: GlobalSessionEntry }> {
+    const sessionId = typeof params?.sessionId === "string" ? params.sessionId.trim() : "";
+    if (!sessionId) {
+      throw new Error("sessionId is required");
+    }
+    const targetCwd = this.assertAuthorizedWorkspace(params.targetCwd, "targetCwd");
+    if (this.isScratchWorkspace(targetCwd)) {
+      throw new Error("Cannot reassign session back to scratch folder as a target project");
+    }
+
+    const allSessions = await this.agentBridge.sessionsList(undefined);
+    const existing = allSessions.find((item) => item.id === sessionId);
+    if (!existing) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+
+    await this.agentBridge.stopSessionRuntime(sessionId);
+    let newPath: string;
+    let newCwd: string;
+    if (existing.path && fs.existsSync(existing.path)) {
+      const moved = reassignSessionFileSafe({
+        sessionPath: existing.path,
+        targetCwd,
+        piAgentHomeDir: this.piAgentHomeDir
+      });
+      newPath = moved.newPath;
+      newCwd = moved.newCwd;
+    } else {
+      const destDir = getPiEncodedSessionDir(targetCwd, this.piAgentHomeDir);
+      fs.mkdirSync(destDir, { recursive: true });
+      const fileName = existing.path ? path.basename(existing.path) : `${sessionId}.jsonl`;
+      newPath = path.join(destDir, fileName);
+      newCwd = targetCwd;
+      fs.writeFileSync(
+        newPath,
+        `${JSON.stringify({
+          type: "session",
+          version: 3,
+          id: existing.id,
+          timestamp: existing.createdAt,
+          cwd: targetCwd
+        })}\n`,
+        "utf8"
+      );
+    }
+    this.agentBridge.updateSessionPathAndCwd(sessionId, existing.path, newPath, newCwd);
+    this.recordWorkspace(newCwd);
+
+    const refreshed = await this.sessionsListAll();
+    const updated = refreshed.find((item) => item.id === sessionId);
+    if (!updated) {
+      throw new Error(`Reassigned session could not be reloaded: ${sessionId}`);
+    }
+    return { ok: true, session: updated };
+  }
+
+  async sessionsExport(params: {
+    sessionId: string;
+    format: "json" | "markdown";
+    saveToDisk?: boolean;
+  }): Promise<SessionExportResult> {
+    const sessionId = typeof params?.sessionId === "string" ? params.sessionId.trim() : "";
+    if (!sessionId) {
+      throw new Error("sessionId is required");
+    }
+    const format = params.format === "json" ? "json" : "markdown";
+    const allSessions = await this.agentBridge.sessionsList(undefined);
+    const found = allSessions.find((item) => item.id === sessionId);
+    if (!found) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+
+    const detail = await this.agentBridge.sessionsRead({ sessionPath: found.path });
+    const exported = formatSessionExport(detail, format);
+    if (params.saveToDisk) {
+      const exportsDir = path.join(path.dirname(this.projectsFile), "exports");
+      fs.mkdirSync(exportsDir, { recursive: true });
+      const targetPath = path.join(exportsDir, exported.fileName);
+      fs.writeFileSync(targetPath, exported.content, "utf8");
+      exported.savedPath = targetPath;
+    }
+    return exported;
+  }
+
+  async sessionsCreateUnassigned(params?: {
+    permissionMode?: PermissionMode;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+  }): Promise<SessionDetailPayload> {
+    fs.mkdirSync(this.scratchSessionsDir, { recursive: true });
+    this.authorizeDirectoryOnly(this.scratchSessionsDir);
+    return await this.agentBridge.sessionsCreate({
+      cwd: this.scratchSessionsDir,
+      permissionMode: params?.permissionMode,
+      executionEnv: params?.executionEnv,
+      sshHost: params?.sshHost
+    });
+  }
+
   async invokeRpc(method: string, params: unknown): Promise<unknown> {
     const p = (params && typeof params === "object" ? params : {}) as Record<string, any>;
     switch (method as DesktopRpcMethod) {
@@ -1133,6 +1537,44 @@ export class DesktopRuntime {
         );
       case "modelsProviderTest":
         return await this.modelsProviderTest(p as ModelConnectionTestInput);
+      case "projectsList":
+        return await this.projectsList();
+      case "projectsAdd":
+        return await this.projectsAdd(p as { path?: string; name?: string });
+      case "projectsUpdate":
+        return await this.projectsUpdate(
+          p as { projectPath: string; name?: string; pinned?: boolean }
+        );
+      case "projectsRemove":
+        return await this.projectsRemove(p as { projectPath: string });
+      case "projectConfigGet":
+        return await this.projectConfigGet(p as { projectPath: string });
+      case "projectConfigUpdate":
+        return await this.projectConfigUpdate(
+          p as { projectPath: string; patch: ProjectConfigPatch }
+        );
+      case "sessionsListAll":
+        return await this.sessionsListAll(
+          p as { query?: string; filter?: "all" | "unassigned" | "archived" }
+        );
+      case "sessionsDelete":
+        return await this.sessionsDelete(p as { sessionIds: string[] });
+      case "sessionsReassign":
+        return await this.sessionsReassign(
+          p as { sessionId: string; targetCwd: string }
+        );
+      case "sessionsExport":
+        return await this.sessionsExport(
+          p as { sessionId: string; format: "json" | "markdown"; saveToDisk?: boolean }
+        );
+      case "sessionsCreateUnassigned":
+        return await this.sessionsCreateUnassigned(
+          p as {
+            permissionMode?: PermissionMode;
+            executionEnv?: ExecutionEnv;
+            sshHost?: string;
+          }
+        );
       default:
         throw new Error(`Unknown RPC method: ${method}`);
     }

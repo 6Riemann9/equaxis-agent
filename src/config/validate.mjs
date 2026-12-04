@@ -438,8 +438,49 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
 
   if (config.desktop !== undefined) {
     assertRecord(config.desktop, configPath, "desktop");
-    if (config.desktop.home !== undefined && (typeof config.desktop.home !== "string" || config.desktop.home.includes("\0"))) {
-      throw configError(configPath, "desktop.home", "must be a string");
+    for (const field of ["home", "instructions"]) {
+      if (
+        config.desktop[field] !== undefined &&
+        (typeof config.desktop[field] !== "string" || config.desktop[field].includes("\0"))
+      ) {
+        throw configError(configPath, `desktop.${field}`, "must be a string");
+      }
+    }
+    if (
+      config.desktop.defaultPermissionMode !== undefined &&
+      !["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"].includes(
+        config.desktop.defaultPermissionMode
+      )
+    ) {
+      throw configError(
+        configPath,
+        "desktop.defaultPermissionMode",
+        "must be empty or a valid PermissionMode"
+      );
+    }
+    if (
+      config.desktop.worktreeLocation !== undefined &&
+      !["project-local", "global-root"].includes(config.desktop.worktreeLocation)
+    ) {
+      throw configError(
+        configPath,
+        "desktop.worktreeLocation",
+        "must be project-local or global-root"
+      );
+    }
+    if (config.desktop.env !== undefined) {
+      assertRecord(config.desktop.env, configPath, "desktop.env");
+      for (const [envKey, envVal] of Object.entries(config.desktop.env)) {
+        if (
+          typeof envKey !== "string" ||
+          !envKey ||
+          envKey.includes("\0") ||
+          typeof envVal !== "string" ||
+          envVal.includes("\0")
+        ) {
+          throw configError(configPath, `desktop.env.${envKey}`, "must be a string");
+        }
+      }
     }
   }
 

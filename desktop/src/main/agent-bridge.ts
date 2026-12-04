@@ -23,6 +23,7 @@ import type { EquaxisServices } from "./equaxis-services.js";
 import { readUserDefinedModels } from "./model-config-service.js";
 import type { NativeClient } from "./native-client.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
+import { readProjectRuntimeOverrides } from "./projects-service.js";
 import {
   buildPlanModeSystemConstraint,
   formatInlineReviewCommentsForPrompt,
@@ -119,6 +120,7 @@ interface ManagedSessionRuntime {
   executionEnv: ExecutionEnv;
   sshHost?: string;
   connectorPolicySignature: string;
+  projectEnvSignature: string;
   currentMessageId: string | null;
   lastAssistantMessageId: string | null;
   currentModelLabel?: string;
@@ -1293,6 +1295,8 @@ export class AgentBridge {
     sshHost?: string;
     connectorPolicySignature: string;
     connectorPoliciesJson: string;
+    projectEnvSignature: string;
+    projectEnv: Record<string, string>;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
@@ -1303,7 +1307,8 @@ export class AgentBridge {
         inFlight.rpc.process.stdin?.writable &&
         inFlight.executionEnv === params.executionEnv &&
         (inFlight.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
-        inFlight.connectorPolicySignature === params.connectorPolicySignature
+        inFlight.connectorPolicySignature === params.connectorPolicySignature &&
+        inFlight.projectEnvSignature === params.projectEnvSignature
       ) {
         inFlight.permissionMode = params.permissionMode;
         return inFlight;
@@ -1317,7 +1322,8 @@ export class AgentBridge {
       existing.rpc.process.stdin?.writable &&
       existing.executionEnv === params.executionEnv &&
       (existing.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
-      existing.connectorPolicySignature === params.connectorPolicySignature
+      existing.connectorPolicySignature === params.connectorPolicySignature &&
+      existing.projectEnvSignature === params.projectEnvSignature
     ) {
       existing.permissionMode = params.permissionMode;
       return existing;
@@ -1343,6 +1349,8 @@ export class AgentBridge {
     sshHost?: string;
     connectorPolicySignature: string;
     connectorPoliciesJson: string;
+    projectEnvSignature: string;
+    projectEnv: Record<string, string>;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
@@ -1367,6 +1375,7 @@ export class AgentBridge {
 
     const rpcEnv: Record<string, string> = {
       ...(process.env as Record<string, string>),
+      ...params.projectEnv,
       EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
       EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,
       EQUAXIS_DESKTOP_CONNECTOR_POLICIES: params.connectorPoliciesJson
@@ -1395,6 +1404,7 @@ export class AgentBridge {
       executionEnv: params.executionEnv,
       sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
       connectorPolicySignature: params.connectorPolicySignature,
+      projectEnvSignature: params.projectEnvSignature,
       currentMessageId: null,
       lastAssistantMessageId: null,
       activeTools: new Map(),
@@ -1542,6 +1552,7 @@ export class AgentBridge {
     }
 
     const policySnapshot = buildConnectorPolicySnapshot(this.connectorPoliciesFile);
+    const projectOverrides = readProjectRuntimeOverrides(params.cwd);
     const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
     const prevRuntime = this.runtimes.get(params.sessionId) ?? null;
     const runtime = await this.ensureRuntime({
@@ -1553,6 +1564,8 @@ export class AgentBridge {
       sshHost: effectiveSshHost,
       connectorPolicySignature: policySnapshot.signature,
       connectorPoliciesJson: policySnapshot.json,
+      projectEnvSignature: projectOverrides.envSignature,
+      projectEnv: projectOverrides.env,
       model: params.model,
       thinkingLevel: params.thinkingLevel
     });
@@ -1597,6 +1610,9 @@ export class AgentBridge {
     }
     if (desktopSettings.cowork.globalInstructions.trim()) {
       prefParts.push(`Cowork instructions:\n${desktopSettings.cowork.globalInstructions.trim()}`);
+    }
+    if (projectOverrides.instructions) {
+      prefParts.push(`Project instructions:\n${projectOverrides.instructions}`);
     }
     if (desktopSettings.code.outputStyle !== "default") {
       const styleGuide: Record<string, string> = {
@@ -1842,6 +1858,72 @@ export class AgentBridge {
     }
 
     return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * 仅停止指定会话的运行中子进程（迁移前释放文件占用，保留内存索引）。
+   */
+  async stopSessionRuntime(sessionId: string): Promise<void> {
+    const starting = this.startingRuntimes.get(sessionId);
+    if (starting) {
+      this.startingRuntimes.delete(sessionId);
+      try {
+        const rt = await starting;
+        this.clearPendingApprovals(rt, "session stopped");
+        rt.unsubscribe();
+        await stopRpcClientSafe(rt.rpc, this.repoRoot);
+      } catch {
+        // ignore startup failure during cleanup
+      }
+    }
+
+    const runtime = this.runtimes.get(sessionId);
+    if (runtime) {
+      this.runtimes.delete(sessionId);
+      this.clearPendingApprovals(runtime, "session stopped");
+      runtime.unsubscribe();
+      await stopRpcClientSafe(runtime.rpc, this.repoRoot);
+    }
+  }
+
+  /**
+   * 停止并清理指定会话关联的运行中进程及内存缓存（永久删除前调用）。
+   */
+  async stopAndForgetSession(sessionId: string): Promise<void> {
+    await this.stopSessionRuntime(sessionId);
+
+    const inMem = this.inMemorySessions.get(sessionId);
+    if (inMem) {
+      this.authorizedSessionPaths.delete(path.resolve(inMem.path));
+      this.inMemorySessions.delete(sessionId);
+    }
+
+    this.sessionModes.delete(sessionId);
+    this.sessionModels.delete(sessionId);
+    this.sessionThinkingLevels.delete(sessionId);
+    this.sessionExecutionEnvs.delete(sessionId);
+    this.sessionSshHosts.delete(sessionId);
+  }
+
+  /**
+   * 同步更新已迁移会话在桥接层中的授权路径与内存 cwd 索引。
+   */
+  updateSessionPathAndCwd(
+    sessionId: string,
+    oldPath: string,
+    newPath: string,
+    newCwd: string
+  ): void {
+    if (oldPath) {
+      this.authorizedSessionPaths.delete(path.resolve(oldPath));
+    }
+    this.authorizedSessionPaths.add(path.resolve(newPath));
+    const inMem = this.inMemorySessions.get(sessionId);
+    if (inMem) {
+      inMem.path = path.resolve(newPath);
+      inMem.cwd = path.resolve(newCwd);
+      inMem.updatedAt = new Date().toISOString();
+    }
   }
 
   async dispose(): Promise<void> {

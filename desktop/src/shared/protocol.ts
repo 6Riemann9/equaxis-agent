@@ -1072,9 +1072,128 @@ export interface EquaxisDesktopApi {
   }): Promise<ModelsConfigSnapshot>;
   modelsProviderTest(params: ModelConnectionTestInput): Promise<ModelConnectionTestResult>;
 
+  projectsList(): Promise<RegisteredProjectItem[]>;
+  projectsAdd(params?: {
+    path?: string;
+    name?: string;
+  }): Promise<{
+    project: RegisteredProjectItem | null;
+    projects: RegisteredProjectItem[];
+    canceled?: boolean;
+  }>;
+  projectsUpdate(params: {
+    projectPath: string;
+    name?: string;
+    pinned?: boolean;
+  }): Promise<RegisteredProjectItem[]>;
+  projectsRemove(params: { projectPath: string }): Promise<RegisteredProjectItem[]>;
+  projectConfigGet(params: { projectPath: string }): Promise<ProjectConfigData>;
+  projectConfigUpdate(params: {
+    projectPath: string;
+    patch: ProjectConfigPatch;
+  }): Promise<ProjectConfigData>;
+
+  sessionsListAll(params?: {
+    query?: string;
+    filter?: "all" | "unassigned" | "archived";
+  }): Promise<GlobalSessionEntry[]>;
+  sessionsDelete(params: { sessionIds: string[] }): Promise<{
+    ok: boolean;
+    deletedIds: string[];
+    errors: Array<{ sessionId: string; error: string }>;
+  }>;
+  sessionsReassign(params: {
+    sessionId: string;
+    targetCwd: string;
+  }): Promise<{ ok: boolean; session: GlobalSessionEntry }>;
+  sessionsExport(params: {
+    sessionId: string;
+    format: "json" | "markdown";
+    saveToDisk?: boolean;
+  }): Promise<SessionExportResult>;
+  sessionsCreateUnassigned(params?: {
+    permissionMode?: PermissionMode;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+  }): Promise<SessionDetailPayload>;
+
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;
   openPath?(targetPath: string): Promise<void>;
   getPathForFile?(file: File): string | null;
   systemFlashAttention?(): Promise<void>;
+}
+
+export type RuntimeProfileId = "raw" | "minimal" | "standard" | "full";
+export type ReliabilityMode = "enforce" | "audit" | "off";
+export type WorktreeLocationMode = "project-local" | "global-root";
+
+export interface RegisteredProjectItem {
+  id: string;
+  name: string;
+  path: string;
+  pinned: boolean;
+  lastOpenedAt: number;
+  addedAt: number;
+  exists: boolean;
+  hasEquaxisConfig: boolean;
+  hasPiSettings: boolean;
+  sessionCount: number;
+}
+
+export interface ProjectEnvEntry {
+  key: string;
+  value: string;
+}
+
+export interface ProjectConfigData {
+  projectPath: string;
+  exists: boolean;
+  equaxisConfigPath: string;
+  piSettingsPath: string;
+  hasEquaxisConfig: boolean;
+  hasPiSettings: boolean;
+  instructions: string;
+  defaultProvider: string;
+  defaultModel: string;
+  defaultPermissionMode: PermissionMode | "";
+  runtimeProfile: RuntimeProfileId;
+  reliabilityMode: ReliabilityMode;
+  worktreeEnabled: boolean;
+  worktreeLocation: WorktreeLocationMode;
+  env: ProjectEnvEntry[];
+  availableModels: ModelDescriptor[];
+  validationError?: string;
+}
+
+export interface ProjectConfigPatch {
+  instructions?: string;
+  defaultProvider?: string;
+  defaultModel?: string;
+  defaultPermissionMode?: PermissionMode | "";
+  runtimeProfile?: RuntimeProfileId;
+  reliabilityMode?: ReliabilityMode;
+  worktreeEnabled?: boolean;
+  worktreeLocation?: WorktreeLocationMode;
+  env?: ProjectEnvEntry[];
+}
+
+export interface GlobalSessionEntry extends DesktopSessionInfo {
+  isUnassigned: boolean;
+  isScratchSession: boolean;
+  cwdExists: boolean;
+  registeredProjectId?: string;
+  registeredProjectName?: string;
+  registeredProjectPath?: string;
+  archived?: boolean;
+  pinned?: boolean;
+  customName?: string;
+  fileSizeBytes: number;
+}
+
+export interface SessionExportResult {
+  format: "json" | "markdown";
+  fileName: string;
+  content: string;
+  savedPath?: string;
 }

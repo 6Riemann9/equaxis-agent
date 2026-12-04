@@ -107,6 +107,19 @@ const api: EquaxisDesktopApi = {
   modelsSlotUpdate: (params) => ipcRenderer.invoke("equaxis:modelsSlotUpdate", params),
   modelsProviderTest: (params) => ipcRenderer.invoke("equaxis:modelsProviderTest", params),
 
+  projectsList: () => ipcRenderer.invoke("equaxis:projectsList"),
+  projectsAdd: (params) => ipcRenderer.invoke("equaxis:projectsAdd", params),
+  projectsUpdate: (params) => ipcRenderer.invoke("equaxis:projectsUpdate", params),
+  projectsRemove: (params) => ipcRenderer.invoke("equaxis:projectsRemove", params),
+  projectConfigGet: (params) => ipcRenderer.invoke("equaxis:projectConfigGet", params),
+  projectConfigUpdate: (params) => ipcRenderer.invoke("equaxis:projectConfigUpdate", params),
+  sessionsListAll: (params) => ipcRenderer.invoke("equaxis:sessionsListAll", params),
+  sessionsDelete: (params) => ipcRenderer.invoke("equaxis:sessionsDelete", params),
+  sessionsReassign: (params) => ipcRenderer.invoke("equaxis:sessionsReassign", params),
+  sessionsExport: (params) => ipcRenderer.invoke("equaxis:sessionsExport", params),
+  sessionsCreateUnassigned: (params) =>
+    ipcRenderer.invoke("equaxis:sessionsCreateUnassigned", params),
+
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
   openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),
   openPath: (targetPath) => ipcRenderer.invoke("equaxis:openPath", targetPath),

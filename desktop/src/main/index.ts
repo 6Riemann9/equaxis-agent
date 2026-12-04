@@ -224,7 +224,18 @@ function registerIpcHandlers(
     "modelsProviderUpsert",
     "modelsProviderDelete",
     "modelsSlotUpdate",
-    "modelsProviderTest"
+    "modelsProviderTest",
+    "projectsList",
+    "projectsAdd",
+    "projectsUpdate",
+    "projectsRemove",
+    "projectConfigGet",
+    "projectConfigUpdate",
+    "sessionsListAll",
+    "sessionsDelete",
+    "sessionsReassign",
+    "sessionsExport",
+    "sessionsCreateUnassigned"
   ] as const;
 
   for (const method of rpcMethods) {
