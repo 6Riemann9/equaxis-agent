@@ -1,0 +1,310 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { createLazyService } from "../../src/lazy-lifecycle.mjs";
+
+type BrowserRuntimeModule = typeof import("../../src/browser-runtime.mjs");
+
+interface BrowserExtensionOptions {
+  loadBrowserRuntime?: () => Promise<BrowserRuntimeModule>;
+  desktopSettingsPath?: string;
+}
+
+const BROWSER_ACTION_PARAMS = Type.Object({
+  action: Type.Union(
+    [
+      Type.Literal("status"),
+      Type.Literal("launch"),
+      Type.Literal("navigate"),
+      Type.Literal("snapshot"),
+      Type.Literal("click"),
+      Type.Literal("fill"),
+      Type.Literal("press"),
+      Type.Literal("scroll"),
+      Type.Literal("screenshot"),
+      Type.Literal("console"),
+      Type.Literal("network"),
+      Type.Literal("evaluate"),
+      Type.Literal("tabs"),
+      Type.Literal("select_tab"),
+      Type.Literal("close_tab"),
+      Type.Literal("close")
+    ],
+    { description: "Browser action to perform" }
+  ),
+  url: Type.Optional(Type.String({ description: "HTTP or HTTPS URL for navigate" })),
+  selector: Type.Optional(Type.String({ description: "CSS selector for click or fill" })),
+  value: Type.Optional(Type.String({ description: "Input text value for fill" })),
+  key: Type.Optional(Type.String({ description: "Keyboard key name for press (e.g. Enter, Tab, Escape)" })),
+  deltaY: Type.Optional(Type.Number({ description: "Vertical scroll delta in pixels" })),
+  expression: Type.Optional(Type.String({ description: "JavaScript expression to run in active page" })),
+  fullPage: Type.Optional(Type.Boolean({ description: "Capture full scrollable page in screenshot" })),
+  maxChars: Type.Optional(Type.Integer({ minimum: 500, maximum: 30000, default: 6000 })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, default: 50 })),
+  targetId: Type.Optional(Type.String({ description: "Target tab ID for select_tab or close_tab" }))
+});
+
+function readEffectiveBrowserSettings(desktopSettingsPath?: string): {
+  browser: Record<string, unknown>;
+  proxy: { mode: string; proxyUrl: string; noProxy: string };
+} {
+  const envJson = process.env.EQUAXIS_DESKTOP_BROWSER_CONFIG?.trim();
+  if (envJson) {
+    try {
+      const parsed = JSON.parse(envJson) as {
+        browser?: Record<string, unknown>;
+        proxy?: { mode?: string; proxyUrl?: string; noProxy?: string };
+      };
+      return {
+        browser: parsed.browser && typeof parsed.browser === "object" ? parsed.browser : {},
+        proxy: {
+          mode: parsed.proxy?.mode ?? "system",
+          proxyUrl: parsed.proxy?.proxyUrl ?? "",
+          noProxy: parsed.proxy?.noProxy ?? ""
+        }
+      };
+    } catch {
+      // fall through to settings file
+    }
+  }
+
+  const filePath =
+    desktopSettingsPath ?? path.join(os.homedir(), ".equaxis", "desktop-settings.json");
+  try {
+    if (fs.existsSync(filePath)) {
+      const doc = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+        browser?: Record<string, unknown>;
+        system?: { proxyMode?: string; proxyUrl?: string; proxyBypassRules?: string };
+      };
+      const noProxy = String(doc.system?.proxyBypassRules ?? "")
+        .split(/[;\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join(",");
+      return {
+        browser: doc.browser && typeof doc.browser === "object" ? doc.browser : {},
+        proxy: {
+          mode: doc.system?.proxyMode ?? "system",
+          proxyUrl: doc.system?.proxyUrl ?? "",
+          noProxy
+        }
+      };
+    }
+  } catch {
+    // ignore invalid settings file
+  }
+
+  return {
+    browser: {},
+    proxy: { mode: "system", proxyUrl: "", noProxy: "" }
+  };
+}
+
+export default function browserExtension(
+  pi: ExtensionAPI,
+  options: BrowserExtensionOptions = {}
+): void {
+  const loadRuntime =
+    options.loadBrowserRuntime ?? (() => import("../../src/browser-runtime.mjs"));
+
+  const browserService = createLazyService({
+    name: "browser",
+    owner: pi,
+    load: async () => {
+      const mod = await loadRuntime();
+      const cfg = readEffectiveBrowserSettings(options.desktopSettingsPath);
+      const controller = new mod.BrowserController({
+        browserConfig: cfg.browser,
+        proxyConfig: cfg.proxy
+      });
+      return { mod, controller };
+    },
+    dispose: async (instance) => {
+      await instance.controller.dispose();
+    }
+  });
+
+  pi.registerTool({
+    name: "browser_action",
+    label: "Browser Control",
+    description:
+      "Operate the Equaxis managed Chromium or local Chrome/Edge CDP browser: navigate pages, inspect DOM text & interactive elements, click/fill/press/scroll, capture PNG screenshots, and inspect console/network diagnostics.",
+    promptSnippet:
+      "Interactive browser control (navigate, snapshot, click, fill, screenshot, console/network)",
+    promptGuidelines: [
+      "Use browser_action for interactive or JavaScript-rendered web pages, UI verification, screenshots, or console/network inspection.",
+      "Prefer snapshot or console over evaluate whenever standard actions suffice."
+    ],
+    parameters: BROWSER_ACTION_PARAMS,
+    async execute(_toolCallId, params, _signal, onUpdate) {
+      onUpdate?.({
+        content: [{ type: "text", text: `Browser action: ${params.action}` }],
+        details: undefined
+      });
+
+      const init = await browserService.tryEnsure();
+      if (!init.ok) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Browser runtime unavailable (${init.status}): ${init.reason}`
+            }
+          ],
+          details: {
+            ok: false,
+            degraded: true,
+            service: browserService.name,
+            status: init.status,
+            reason: init.reason
+          }
+        };
+      }
+
+      const { controller } = init.value;
+      const cfg = readEffectiveBrowserSettings(options.desktopSettingsPath);
+      controller.configure(cfg.browser, cfg.proxy);
+
+      if (controller.config.mode === "disabled" && params.action !== "status") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Browser tool is disabled in Equaxis Desktop Settings -> Browser."
+            }
+          ],
+          details: { ok: false, disabled: true }
+        };
+      }
+
+      let result: unknown;
+      switch (params.action) {
+        case "status":
+          result = {
+            ...controller.getStatus(),
+            detectedBrowsers: controller.detectBrowsers()
+          };
+          break;
+        case "launch":
+          result = await controller.launch();
+          break;
+        case "navigate":
+          result = await controller.navigate(params.url ?? "");
+          break;
+        case "snapshot":
+          result = await controller.snapshot({ maxChars: params.maxChars });
+          break;
+        case "click":
+          result = await controller.click(params.selector ?? "");
+          break;
+        case "fill":
+          result = await controller.fill(params.selector ?? "", params.value ?? "");
+          break;
+        case "press":
+          result = await controller.press(params.key ?? "Enter");
+          break;
+        case "scroll":
+          result = await controller.scroll({ deltaY: params.deltaY });
+          break;
+        case "screenshot": {
+          const shot = await controller.screenshot({ fullPage: params.fullPage });
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ok: shot.ok,
+                    url: shot.url,
+                    title: shot.title,
+                    capturedAt: shot.capturedAt
+                  },
+                  null,
+                  2
+                )
+              },
+              {
+                type: "image",
+                data: shot.dataBase64,
+                mimeType: "image/png"
+              }
+            ],
+            details: {
+              ok: true,
+              url: shot.url,
+              title: shot.title,
+              capturedAt: shot.capturedAt
+            }
+          };
+        }
+        case "console":
+          result = { logs: controller.getConsoleLogs({ limit: params.limit }) };
+          break;
+        case "network":
+          result = { requests: controller.getNetworkRequests({ limit: params.limit }) };
+          break;
+        case "evaluate":
+          result = await controller.evaluate(params.expression ?? "");
+          break;
+        case "tabs":
+          result = { tabs: await controller.listTabs() };
+          break;
+        case "select_tab":
+          result = await controller.selectTab(params.targetId ?? "");
+          break;
+        case "close_tab":
+          result = await controller.closeTab(params.targetId ?? "");
+          break;
+        case "close":
+          result = await controller.stop();
+          break;
+        default:
+          throw new Error(`Unsupported browser action: ${String(params.action)}`);
+      }
+
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2).slice(0, 24000) }],
+        details: result
+      };
+    }
+  });
+
+  pi.registerCommand("browser", {
+    description: "Inspect or control Equaxis browser runtime: /browser status | open <url> | stop",
+    handler: async (rawArgs, ctx) => {
+      const args = rawArgs.trim();
+      const [sub, ...rest] = args.split(/\s+/);
+      const init = await browserService.tryEnsure();
+      if (!init.ok) {
+        ctx.ui.notify(`Browser unavailable (${init.status}): ${init.reason}`, "warning");
+        return;
+      }
+      const { controller } = init.value;
+      controller.configure(
+        readEffectiveBrowserSettings(options.desktopSettingsPath).browser,
+        readEffectiveBrowserSettings(options.desktopSettingsPath).proxy
+      );
+      try {
+        if (!sub || sub === "status") {
+          ctx.ui.notify(JSON.stringify(controller.getStatus(), null, 2), "info");
+        } else if (sub === "open" && rest[0]) {
+          const nav = await controller.navigate(rest[0]);
+          ctx.ui.notify(`Navigated to ${nav.url} (${nav.title})`, "info");
+        } else if (sub === "stop") {
+          await controller.stop();
+          ctx.ui.notify("Browser runtime stopped.", "info");
+        } else {
+          ctx.ui.notify("Usage: /browser status | /browser open <url> | /browser stop", "warning");
+        }
+      } catch (err) {
+        ctx.ui.notify(`Browser command failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    await browserService.dispose();
+  });
+}

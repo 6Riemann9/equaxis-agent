@@ -315,6 +315,7 @@ const REQUIRED_STRING_FIELDS = Object.freeze({
   edit: ["path"],
   bash: ["command"],
   web_crawl: ["url"],
+  browser_action: ["action"],
   memory: ["command"],
   advisor_consult: ["kind"],
   lsp_probe: [],
@@ -344,6 +345,49 @@ export function validateToolInput(toolName, input) {
     try { url = new URL(input.url); } catch { return { code: "INVALID_URL", field: "url", message: "url must be an absolute HTTP(S) URL", retryable: true }; }
     if (!/^https?:$/.test(url.protocol)) {
       return { code: "INVALID_URL_SCHEME", field: "url", message: "only http and https are allowed", retryable: true };
+    }
+  }
+  if (toolName === "browser_action") {
+    const validActions = new Set([
+      "status",
+      "launch",
+      "navigate",
+      "snapshot",
+      "click",
+      "fill",
+      "press",
+      "scroll",
+      "screenshot",
+      "console",
+      "network",
+      "evaluate",
+      "tabs",
+      "select_tab",
+      "close_tab",
+      "close"
+    ]);
+    const act = String(input.action ?? "").trim();
+    if (!validActions.has(act)) {
+      return { code: "INVALID_ARGUMENT", field: "action", message: `Unsupported browser action "${act}"`, retryable: true };
+    }
+    if (act === "navigate") {
+      if (typeof input.url !== "string" || !input.url.trim()) {
+        return { code: "MISSING_ARGUMENT", field: "url", message: "url is required for browser navigate", retryable: true };
+      }
+      let url;
+      try { url = new URL(input.url); } catch { return { code: "INVALID_URL", field: "url", message: "url must be an absolute HTTP(S) URL", retryable: true }; }
+      if (!/^https?:$/.test(url.protocol)) {
+        return { code: "INVALID_URL_SCHEME", field: "url", message: "only http and https are allowed", retryable: true };
+      }
+    }
+    if ((act === "click" || act === "fill") && (typeof input.selector !== "string" || !input.selector.trim())) {
+      return { code: "MISSING_ARGUMENT", field: "selector", message: `selector is required for browser ${act}`, retryable: true };
+    }
+    if (act === "evaluate" && (typeof input.expression !== "string" || !input.expression.trim())) {
+      return { code: "MISSING_ARGUMENT", field: "expression", message: "expression is required for browser evaluate", retryable: true };
+    }
+    if (act === "press" && (typeof input.key !== "string" || !input.key.trim())) {
+      return { code: "MISSING_ARGUMENT", field: "key", message: "key is required for browser press", retryable: true };
     }
   }
   if (toolName === "ast_rename" && !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(String(input.newName ?? ""))) {
@@ -425,6 +469,21 @@ export function classifyToolCall(toolName, input, config, cwd) {
 
   if (toolName === "web_crawl") {
     return { risk: RISK.MEDIUM, reason: "external network request", approval: false };
+  }
+
+  if (toolName === "browser_action") {
+    const readOnlyBrowserActions = new Set([
+      "status",
+      "snapshot",
+      "console",
+      "network",
+      "tabs",
+      "screenshot"
+    ]);
+    if (readOnlyBrowserActions.has(String(input?.action ?? ""))) {
+      return { risk: RISK.LOW, reason: "read-only browser inspection", approval: false };
+    }
+    return { risk: RISK.MEDIUM, reason: "interactive browser control", approval: false };
   }
 
   if (toolName === "advisor_consult") {

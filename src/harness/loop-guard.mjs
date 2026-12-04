@@ -248,7 +248,7 @@ export function evaluateConnectorPolicy(
     candidates.push("web-crawler", "browser", "search", "firecrawl");
   } else if (lower.startsWith("web_")) {
     candidates.push("browser", "search", "firecrawl");
-  } else if (lower.startsWith("browser_") || lower.startsWith("playwright_")) {
+  } else if (lower === "browser" || lower.startsWith("browser_") || lower.startsWith("playwright_")) {
     candidates.push("browser");
   } else if (lower.startsWith("firecrawl")) {
     candidates.push("firecrawl", "search");
