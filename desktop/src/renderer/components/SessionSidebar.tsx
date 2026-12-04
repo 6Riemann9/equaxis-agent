@@ -26,6 +26,13 @@ import type { DesktopSessionInfo } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { translate } from "../lib/i18n";
 import {
+  orderQuickSwitchSessions,
+  readSessionSortBy,
+  SESSION_SORT_STORAGE_KEY,
+  sortSessionList,
+  type SessionSortBy
+} from "../lib/session-order";
+import {
   BRAND_THEME_META,
   createSpring,
   isReducedMotionActive,
@@ -34,20 +41,7 @@ import {
 } from "../lib/spring";
 import { useDesktopStore } from "../store/useDesktopStore";
 
-type SessionSortBy = "updated" | "created" | "name";
 type ViewSubmenu = "group" | "sort" | "show" | null;
-
-const SORT_STORAGE_KEY = "equaxis.desktop.sessionSortBy.v1";
-
-function readInitialSortBy(): SessionSortBy {
-  try {
-    const raw = localStorage.getItem(SORT_STORAGE_KEY);
-    if (raw === "updated" || raw === "created" || raw === "name") return raw;
-  } catch {
-    // ignore storage failures
-  }
-  return "updated";
-}
 
 function extractProjectName(cwd: string): string {
   const parts = cwd.split(/[/\\]/).filter(Boolean);
@@ -100,7 +94,7 @@ export const SessionSidebar: React.FC = () => {
   const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
 
   const isZh = locale === "zh";
-  const [sortBy, setSortBy] = useState<SessionSortBy>(readInitialSortBy);
+  const [sortBy, setSortBy] = useState<SessionSortBy>(readSessionSortBy);
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
   const [showSearch, setShowSearch] = useState(false);
   const [query, setQuery] = useState("");
@@ -194,7 +188,7 @@ export const SessionSidebar: React.FC = () => {
 
   useEffect(() => {
     try {
-      localStorage.setItem(SORT_STORAGE_KEY, sortBy);
+      localStorage.setItem(SESSION_SORT_STORAGE_KEY, sortBy);
     } catch {
       // ignore
     }
@@ -264,21 +258,15 @@ export const SessionSidebar: React.FC = () => {
       return title.includes(q) || project.includes(q);
     });
 
-    return list.sort((a, b) => {
-      const pinA = sessionMeta[a.id]?.pinned ? 1 : 0;
-      const pinB = sessionMeta[b.id]?.pinned ? 1 : 0;
-      if (pinA !== pinB) return pinB - pinA;
-      if (sortBy === "name") {
-        const titleA = sessionMeta[a.id]?.customName || a.name || a.firstMessage || a.id;
-        const titleB = sessionMeta[b.id]?.customName || b.name || b.firstMessage || b.id;
-        return titleA.localeCompare(titleB);
-      }
-      if (sortBy === "created") {
-        return Date.parse(b.createdAt) - Date.parse(a.createdAt);
-      }
-      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-    });
+    return sortSessionList(list, sessionMeta, sortBy);
   }, [query, sessionFilter, sessionMeta, sessions, sortBy]);
+
+  const quickSlotBySessionId = useMemo(() => {
+    const map = new Map<string, number>();
+    const ordered = orderQuickSwitchSessions(sessions, sessionMeta, sortBy).slice(0, 9);
+    ordered.forEach((session, index) => map.set(session.id, index + 1));
+    return map;
+  }, [sessionMeta, sessions, sortBy]);
 
   const groupedSessions = useMemo(() => {
     if (sessionGroupBy === "recent") {
@@ -612,6 +600,13 @@ export const SessionSidebar: React.FC = () => {
                         const title = getSessionTitle(session);
                         const isEditing = editingSessionId === session.id;
                         const isRowMenuOpen = rowMenu?.session.id === session.id;
+                        const quickSlot =
+                          sessionFilter === "archived"
+                            ? undefined
+                            : quickSlotBySessionId.get(session.id);
+                        const rowTooltip = quickSlot
+                          ? `${title} (${formatShortcutForDisplay(`Mod+Alt+${quickSlot}`)})`
+                          : title;
 
                         return (
                           <div
@@ -619,6 +614,7 @@ export const SessionSidebar: React.FC = () => {
                             data-testid={`session-row-${session.id}`}
                             role="button"
                             tabIndex={0}
+                            title={rowTooltip}
                             onPointerEnter={(e) => trackMercuryPlate(e.currentTarget, isActive)}
                             onClick={(e) => {
                               if (isEditing) return;

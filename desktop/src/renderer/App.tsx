@@ -7,7 +7,8 @@ import { CustomizeView } from "./components/CustomizeView";
 import { ScheduledTasksView } from "./components/ScheduledTasksView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsModal } from "./components/SettingsModal";
-import { matchesShortcutEvent } from "@shared/shortcuts";
+import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
+import { orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
 import { TopNavBar } from "./components/TopNavBar";
 import { useDesktopStore } from "./store/useDesktopStore";
 
@@ -72,6 +73,22 @@ export const App: React.FC = () => {
       }
 
       if (state.settingsOpen) return;
+
+      const slotIdx = matchSessionSlotShortcut(e);
+      if (slotIdx !== null) {
+        const ordered = orderQuickSwitchSessions(
+          state.sessions,
+          state.sessionMeta,
+          readSessionSortBy()
+        );
+        const targetSession = ordered[slotIdx];
+        if (targetSession) {
+          e.preventDefault();
+          state.setSidebarView("sessions");
+          void state.selectSession(targetSession);
+        }
+        return;
+      }
 
       if (matchesShortcutEvent(shortcuts.commandPalette, e)) {
         e.preventDefault();
