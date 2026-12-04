@@ -29,6 +29,7 @@ import {
   formatMcpAppBytes,
   MCP_APP_ALLOWED_MIME_TYPES,
   MCP_APP_MAX_HTML_BYTES,
+  normalizeMcpAppResource,
   validateMcpAppResource,
   type McpAppBridgeMessage,
   type McpAppResourceInput
@@ -124,6 +125,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const theme = useDesktopStore((s) => s.theme);
   const cwd = useDesktopStore((s) => s.cwd);
   const previewState = useDesktopStore((s) => s.previewState);
+  const activePreviewMcpApp = useDesktopStore((s) => s.activePreviewMcpApp);
+  const clearPreviewMcpApp = useDesktopStore((s) => s.clearPreviewMcpApp);
   const startPreview = useDesktopStore((s) => s.startPreview);
   const stopPreview = useDesktopStore((s) => s.stopPreview);
   const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
@@ -172,6 +175,40 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
 
   const menuRef = useRef<HTMLDivElement>(null);
   const miniPreviewBoxRef = useRef<HTMLDivElement>(null);
+  const prevPreviewMcpAppRef = useRef<McpAppResourceInput | null>(null);
+
+  // 监听来自会话流工具卡片展开的 MCP App（ui://）资源，自动切换至沙箱自定义视图渲染
+  useEffect(() => {
+    if (!activePreviewMcpApp) {
+      prevPreviewMcpAppRef.current = null;
+      return;
+    }
+    const normalizedResource = normalizeMcpAppResource(activePreviewMcpApp);
+    if (!normalizedResource) {
+      return;
+    }
+
+    setSurfaceMode("mcp-app");
+    setMcpSourceKind("custom");
+    setCustomUri(normalizedResource.uri);
+    if ((MCP_APP_ALLOWED_MIME_TYPES as readonly string[]).includes(normalizedResource.mimeType)) {
+      setCustomMimeChoice(normalizedResource.mimeType);
+      setCustomMimeText(normalizedResource.mimeType);
+    } else {
+      setCustomMimeChoice("__custom__");
+      setCustomMimeText(normalizedResource.mimeType);
+    }
+    setCustomHtml(normalizedResource.html);
+    setAppliedCustomResource({
+      ...normalizedResource,
+      title: normalizedResource.title || "Custom MCP App"
+    });
+    setCustomEditorExpanded(false);
+    if (prevPreviewMcpAppRef.current !== null) {
+      setReloadEpoch((v) => v + 1);
+    }
+    prevPreviewMcpAppRef.current = activePreviewMcpApp;
+  }, [activePreviewMcpApp]);
 
   useEffect(() => {
     setAddressInput(previewState?.url ?? "");
@@ -443,36 +480,45 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
     const devScripts = pickPreviewDevScripts(scripts);
     const primaryScript = devScripts[0] ?? null;
     const stderrCount = rawLogs.filter((entry) => entry.stream === "stderr").length;
+    const hasActiveMcpPreview = Boolean(activePreviewMcpApp);
 
     return (
       <div className="flex h-full items-center justify-between gap-2.5 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)]">
-            <Globe className="h-4 w-4" />
+            {hasActiveMcpPreview ? (
+              <ShieldCheck className="h-4 w-4 text-[var(--status-ok)]" />
+            ) : (
+              <Globe className="h-4 w-4" />
+            )}
           </div>
           <div className="min-w-0">
             <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
-              {previewState?.targetPath || previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
+              {hasActiveMcpPreview
+                ? activePreviewMcpApp?.title || activePreviewMcpApp?.uri
+                : previewState?.targetPath || previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
             </div>
             <div className="mt-0.5 flex items-center gap-1.5 truncate text-[10.5px] text-[var(--text-muted)]">
               <span className="truncate">
-                {isStarting
-                  ? isZh
-                    ? "正在启动服务..."
-                    : "Starting server..."
-                  : status === "error"
+                {hasActiveMcpPreview
+                  ? `MCP App · ${activePreviewMcpApp?.mimeType}`
+                  : isStarting
                     ? isZh
-                      ? "服务启动失败"
-                      : "Server error"
-                    : primaryScript
+                      ? "正在启动服务..."
+                      : "Starting server..."
+                    : status === "error"
                       ? isZh
-                        ? `可执行 ${primaryScript.name}`
-                        : `Ready: ${primaryScript.name}`
-                      : isZh
-                        ? "未发现开发服务脚本"
-                        : "No dev script found"}
+                        ? "服务启动失败"
+                        : "Server error"
+                      : primaryScript
+                        ? isZh
+                          ? `可执行 ${primaryScript.name}`
+                          : `Ready: ${primaryScript.name}`
+                        : isZh
+                          ? "未发现开发服务脚本"
+                          : "No dev script found"}
               </span>
-              {stderrCount > 0 && (
+              {!hasActiveMcpPreview && stderrCount > 0 && (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--status-danger)]">
                   {stderrCount} err
                 </span>
@@ -481,7 +527,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          {primaryScript && !isStarting ? (
+          {!hasActiveMcpPreview && primaryScript && !isStarting ? (
             <button
               type="button"
               onClick={() => void handleStart(primaryScript.name)}
@@ -490,7 +536,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               <Play className="h-2.5 w-2.5 fill-current" />
               <span>{isZh ? `启动 ${primaryScript.name}` : `Run ${primaryScript.name}`}</span>
             </button>
-          ) : (
+          ) : !hasActiveMcpPreview ? (
             <button
               type="button"
               onClick={() => void handleDetectServer()}
@@ -500,7 +546,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             >
               <Radar className="h-3 w-3" />
             </button>
-          )}
+          ) : null}
           {onRestore && (
             <button
               type="button"
@@ -656,7 +702,11 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               <button
                 type="button"
                 onClick={() => {
-                  setSurfaceMode((prev) => (prev === "web" ? "mcp-app" : "web"));
+                  const nextMode = surfaceMode === "web" ? "mcp-app" : "web";
+                  setSurfaceMode(nextMode);
+                  if (nextMode === "web" && activePreviewMcpApp) {
+                    clearPreviewMcpApp?.();
+                  }
                   setMenuOpen(false);
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
@@ -698,7 +748,12 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             role="tab"
             aria-selected={surfaceMode === "web"}
             data-testid="preview-mode-web-btn"
-            onClick={() => setSurfaceMode("web")}
+            onClick={() => {
+              setSurfaceMode("web");
+              if (activePreviewMcpApp) {
+                clearPreviewMcpApp?.();
+              }
+            }}
             className={`flex h-full items-center gap-1 rounded px-2 font-medium transition ${
               surfaceMode === "web"
                 ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
@@ -1102,7 +1157,12 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 <button
                   type="button"
                   data-testid="mcp-app-source-sample-btn"
-                  onClick={() => setMcpSourceKind("sample")}
+                  onClick={() => {
+                    setMcpSourceKind("sample");
+                    if (activePreviewMcpApp) {
+                      clearPreviewMcpApp?.();
+                    }
+                  }}
                   className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
                     mcpSourceKind === "sample"
                       ? "border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] text-[var(--accent-primary)]"
@@ -1135,19 +1195,37 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   {isZh ? "复制当前示例到自定义编辑器" : "Clone sample to custom"}
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => setCustomEditorExpanded((prev) => !prev)}
-                  className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                >
-                  {customEditorExpanded
-                    ? isZh
-                      ? "收起编辑区"
-                      : "Collapse editor"
-                    : isZh
-                      ? "展开编辑区"
-                      : "Expand editor"}
-                </button>
+                <div className="flex items-center gap-2">
+                  {activePreviewMcpApp ? (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--status-ok)]">
+                      <span>{isZh ? "来自会话工具" : "From Chat"}</span>
+                      {clearPreviewMcpApp ? (
+                        <button
+                          type="button"
+                          data-testid="mcp-app-clear-preview-btn"
+                          onClick={() => clearPreviewMcpApp()}
+                          title={isZh ? "清除关联提示" : "Clear chat link"}
+                          className="rounded p-0.5 opacity-80 transition hover:opacity-100"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      ) : null}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => setCustomEditorExpanded((prev) => !prev)}
+                    className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    {customEditorExpanded
+                      ? isZh
+                        ? "收起编辑区"
+                        : "Collapse editor"
+                      : isZh
+                        ? "展开编辑区"
+                        : "Expand editor"}
+                  </button>
+                </div>
               )}
             </div>
 

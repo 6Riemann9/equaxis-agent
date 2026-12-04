@@ -1,5 +1,6 @@
 import type { GitWorktreeInfo } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { normalizeMcpAppResource, type McpAppResourceInput } from "../../lib/mcp-apps";
 import {
   collectPanes,
   containsPane,
@@ -33,6 +34,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   editorSaving: false,
 
   previewState: null,
+  activePreviewMcpApp: null,
 
   terminalTabs: [],
   activeTerminalTabId: null,
@@ -386,6 +388,27 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   },
 
   setPreviewState: (previewState) => set({ previewState }),
+
+  openMcpAppInPreview: (resource) => {
+    const normalizedResource = normalizeMcpAppResource(resource);
+    if (!normalizedResource) {
+      return;
+    }
+    set({
+      activePreviewMcpApp: normalizedResource,
+      rightPanelOpen: true,
+      rightTab: "preview"
+    });
+    if (get().sidebarView !== "sessions") {
+      get().setSidebarView?.("sessions");
+    }
+    if (get().topMode !== "code") {
+      get().setTopMode?.("code");
+    }
+    get().openPane?.("preview");
+  },
+
+  clearPreviewMcpApp: () => set({ activePreviewMcpApp: null }),
 
   addTerminalTab: (cwdOverride) => {
     const cwd = cwdOverride ?? get().cwd;
