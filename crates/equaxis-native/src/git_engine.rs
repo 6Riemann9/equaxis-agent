@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -1255,6 +1256,12 @@ fn sanitize_branch_for_dir(branch: &str) -> String {
     cleaned.trim_matches('.').trim_matches('-').to_string()
 }
 
+static WORKTREE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn worktree_mutation_lock() -> &'static Mutex<()> {
+    WORKTREE_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Create a new git worktree and optionally sync `.worktreeinclude` files.
 pub fn git_worktree_create(
     params: GitWorktreeCreateParams,
@@ -1291,23 +1298,28 @@ pub fn git_worktree_create(
     };
 
     let target_path = parent_dir.join(&folder_name);
-    if target_path.exists() {
-        return Err(format!(
-            "Target worktree path already exists: {}",
-            target_path.display()
-        ));
-    }
+    {
+        let _guard = worktree_mutation_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if target_path.exists() {
+            return Err(format!(
+                "Target worktree path already exists: {}",
+                target_path.display()
+            ));
+        }
 
-    let ref_name = format!("refs/heads/{}", branch);
-    let branch_exists = run_git(&main_root, &["show-ref", "--verify", "--quiet", &ref_name])
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        let ref_name = format!("refs/heads/{}", branch);
+        let branch_exists = run_git(&main_root, &["show-ref", "--verify", "--quiet", &ref_name])
+            .map(|o| o.status.success())
+            .unwrap_or(false);
 
-    let target_str = target_path.to_string_lossy().into_owned();
-    if branch_exists {
-        run_git_checked(&main_root, &["worktree", "add", &target_str, branch])?;
-    } else {
-        run_git_checked(&main_root, &["worktree", "add", "-b", branch, &target_str])?;
+        let target_str = target_path.to_string_lossy().into_owned();
+        if branch_exists {
+            run_git_checked(&main_root, &["worktree", "add", &target_str, branch])?;
+        } else {
+            run_git_checked(&main_root, &["worktree", "add", "-b", branch, &target_str])?;
+        }
     }
 
     let canon_target = path_guard::canonical_path(&target_path)
@@ -1339,41 +1351,46 @@ pub fn git_worktree_remove(params: GitWorktreeRemoveParams) -> Result<OkResult, 
     let req_norm = path_guard::canonical_path(req_path)
         .unwrap_or_else(|_| path_guard::strip_windows_verbatim(req_path));
 
-    let existing = git_worktrees(GitCwdParams {
-        cwd: canon_cwd.to_string_lossy().into_owned(),
-    })?;
+    {
+        let _guard = worktree_mutation_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let existing = git_worktrees(GitCwdParams {
+            cwd: canon_cwd.to_string_lossy().into_owned(),
+        })?;
 
-    let matched = existing.into_iter().find(|wt| {
-        let wt_p = Path::new(&wt.path);
-        #[cfg(windows)]
-        {
-            wt_p.to_string_lossy()
-                .eq_ignore_ascii_case(&req_norm.to_string_lossy())
+        let matched = existing.into_iter().find(|wt| {
+            let wt_p = Path::new(&wt.path);
+            #[cfg(windows)]
+            {
+                wt_p.to_string_lossy()
+                    .eq_ignore_ascii_case(&req_norm.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                wt_p == req_norm
+            }
+        });
+
+        let wt = matched.ok_or_else(|| {
+            format!(
+                "Path is not a registered git worktree: {}",
+                params.worktree_path
+            )
+        })?;
+        if wt.is_main {
+            return Err("Cannot remove the main git worktree".to_string());
         }
-        #[cfg(not(windows))]
-        {
-            wt_p == req_norm
+
+        let mut args = vec!["worktree", "remove"];
+        if params.force.unwrap_or(false) {
+            args.push("--force");
         }
-    });
+        args.push("--");
+        args.push(&wt.path);
 
-    let wt = matched.ok_or_else(|| {
-        format!(
-            "Path is not a registered git worktree: {}",
-            params.worktree_path
-        )
-    })?;
-    if wt.is_main {
-        return Err("Cannot remove the main git worktree".to_string());
+        run_git_checked(&canon_cwd, &args)?;
     }
-
-    let mut args = vec!["worktree", "remove"];
-    if params.force.unwrap_or(false) {
-        args.push("--force");
-    }
-    args.push("--");
-    args.push(&wt.path);
-
-    run_git_checked(&canon_cwd, &args)?;
     Ok(OkResult { ok: true })
 }
 
@@ -1934,5 +1951,64 @@ diff --git a/single.txt b/single.txt
         })
         .unwrap_err();
         assert!(untracked.contains("tracked text files"));
+    }
+
+    #[test]
+    fn git_worktree_create_and_remove_serialize_concurrent_calls() {
+        let guard = TempDirGuard::new("equaxis-wt-race");
+        let repo = guard.path.join("main-repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        run_git_checked(&repo, &["init", "-b", "main"]).unwrap();
+        run_git_checked(&repo, &["config", "user.email", "test@equaxis.dev"]).unwrap();
+        run_git_checked(&repo, &["config", "user.name", "Equaxis Test"]).unwrap();
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git_checked(&repo, &["add", "."]).unwrap();
+        run_git_checked(&repo, &["commit", "-m", "init"]).unwrap();
+
+        let cwd_str = repo.to_string_lossy().into_owned();
+        let handles: Vec<_> = (1..=5)
+            .map(|i| {
+                let cwd = cwd_str.clone();
+                std::thread::spawn(move || {
+                    git_worktree_create(GitWorktreeCreateParams {
+                        cwd,
+                        branch: format!("feat/race-{}", i),
+                        dir_name: None,
+                        include_sync: Some(false),
+                    })
+                })
+            })
+            .collect();
+
+        let mut created_paths = Vec::with_capacity(5);
+        for h in handles {
+            let res = h.join().unwrap().expect("concurrent git_worktree_create must succeed");
+            assert!(res.ok);
+            created_paths.push(res.path);
+        }
+        let unique: std::collections::HashSet<_> = created_paths.iter().collect();
+        assert_eq!(unique.len(), 5);
+
+        let rm_handles: Vec<_> = created_paths
+            .into_iter()
+            .map(|wt_path| {
+                let cwd = cwd_str.clone();
+                std::thread::spawn(move || {
+                    git_worktree_remove(GitWorktreeRemoveParams {
+                        cwd,
+                        worktree_path: wt_path,
+                        force: Some(true),
+                    })
+                })
+            })
+            .collect();
+        for h in rm_handles {
+            let res = h.join().unwrap().expect("concurrent git_worktree_remove must succeed");
+            assert!(res.ok);
+        }
+
+        let remaining = git_worktrees(GitCwdParams { cwd: cwd_str }).unwrap();
+        assert_eq!(remaining.len(), 1);
     }
 }

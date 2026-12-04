@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -22,6 +22,7 @@ import {
 import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { translate } from "../lib/i18n";
+import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { CodeBlock } from "./CodeBlock";
@@ -158,6 +159,11 @@ const ThinkingSection: React.FC<{
   const preferExpanded =
     Boolean(streaming) || verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose";
   const [open, setOpen] = useState(preferExpanded);
+  const [autoFollow, setAutoFollow] = useState(true);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  const programmaticRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
 
   useEffect(() => {
     if (verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose") {
@@ -167,27 +173,115 @@ const ThinkingSection: React.FC<{
     }
   }, [verbosity, defaultView, streaming]);
 
+  useEffect(() => {
+    if (open && streaming) {
+      stickRef.current = true;
+      setAutoFollow(true);
+    }
+  }, [open, streaming]);
+
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (!el || !open || !streaming || !stickRef.current) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - targetTop) > 1) {
+      programmaticRef.current = true;
+      el.scrollTop = targetTop;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [thinking, open, streaming]);
+
+  const handleBodyWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = bodyRef.current;
+    if (!el) return;
+    if (el.scrollHeight > el.clientHeight + 1) {
+      e.stopPropagation();
+      programmaticRef.current = false;
+      if (e.deltaY < 0 && stickRef.current) {
+        stickRef.current = false;
+        setAutoFollow(false);
+      }
+    }
+  };
+
+  const handleBodyScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const nextFollow = computeNextAutoFollowState({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      currentFollow: stickRef.current,
+      prevScrollTop: lastScrollTopRef.current,
+      thresholdPx: 24,
+      isProgrammatic: programmaticRef.current
+    });
+    programmaticRef.current = false;
+    lastScrollTopRef.current = el.scrollTop;
+    if (nextFollow !== stickRef.current) {
+      stickRef.current = nextFollow;
+      setAutoFollow(nextFollow);
+    }
+  };
+
+  const handleResumeFollow = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    stickRef.current = true;
+    setAutoFollow(true);
+    const el = bodyRef.current;
+    if (el) {
+      programmaticRef.current = true;
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  };
+
   return (
     <div className="mb-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/70">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
-      >
-        <span className="flex items-center gap-1.5 font-medium">
+      <div className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium"
+        >
           <Brain
-            className={`h-3.5 w-3.5 text-[var(--accent-primary)] ${
+            className={`h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)] ${
               streaming ? "animate-pulse" : ""
             }`}
           />
-          <span>{translate(locale, "thinkingLabel")}</span>
-        </span>
-        <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
-          {thinking.length} chars {open ? "▲" : "▼"}
-        </span>
-      </button>
+          <span className="truncate">{translate(locale, "thinkingLabel")}</span>
+        </button>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {open && streaming && !autoFollow && (
+            <button
+              type="button"
+              data-testid="thinking-follow-btn"
+              onClick={handleResumeFollow}
+              className="rounded border border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
+            >
+              {locale === "zh" ? "跟随最新" : "Follow"}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]"
+          >
+            {thinking.length} chars {open ? "▲" : "▼"}
+          </button>
+        </div>
+      </div>
       {open && (
-        <div className="max-h-56 overflow-y-auto border-t border-[var(--border-subtle)] px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
+        <div
+          ref={bodyRef}
+          onWheel={handleBodyWheel}
+          onPointerDown={() => {
+            programmaticRef.current = false;
+          }}
+          onScroll={handleBodyScroll}
+          className="max-h-56 overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none]"
+        >
           {thinking}
         </div>
       )}
@@ -475,6 +569,9 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
+  const outerStickRef = useRef(true);
+  const outerProgrammaticRef = useRef(false);
+  const outerLastScrollTopRef = useRef(0);
 
   const virtualizer = useVirtualizer({
     count: messages.length,
@@ -484,9 +581,23 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   });
 
   useEffect(() => {
-    if (!stickToBottom || messages.length === 0) return;
+    if (!outerStickRef.current || !stickToBottom || messages.length === 0) return;
     const raf = window.requestAnimationFrame(() => {
-      virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+      const el = scrollParentRef.current;
+      if (!el || !outerStickRef.current) return;
+      const vItems = virtualizer.getVirtualItems();
+      const lastRendered = vItems.some((item) => item.index === messages.length - 1);
+      if (lastRendered) {
+        const dist = computeDistanceFromBottom(el);
+        if (dist > 2) {
+          outerProgrammaticRef.current = true;
+          el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          outerLastScrollTopRef.current = el.scrollTop;
+        }
+      } else {
+        outerProgrammaticRef.current = true;
+        virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+      }
     });
     return () => window.cancelAnimationFrame(raf);
   }, [messages, stickToBottom, virtualizer]);
@@ -494,8 +605,43 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const handleScroll = () => {
     const el = scrollParentRef.current;
     if (!el) return;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setStickToBottom(dist < 80);
+    const nextFollow = computeNextAutoFollowState({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      currentFollow: outerStickRef.current,
+      prevScrollTop: outerLastScrollTopRef.current,
+      thresholdPx: 48,
+      isProgrammatic: outerProgrammaticRef.current
+    });
+    outerProgrammaticRef.current = false;
+    outerLastScrollTopRef.current = el.scrollTop;
+    if (nextFollow !== outerStickRef.current) {
+      outerStickRef.current = nextFollow;
+      setStickToBottom(nextFollow);
+    }
+  };
+
+  const handleOuterWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      virtualizer.cancelScroll();
+      outerProgrammaticRef.current = false;
+      if (outerStickRef.current) {
+        outerStickRef.current = false;
+        setStickToBottom(false);
+      }
+    }
+  };
+
+  const handleOuterPointerDown = () => {
+    virtualizer.cancelScroll();
+    outerProgrammaticRef.current = false;
+  };
+
+  const enableOuterStick = () => {
+    outerStickRef.current = true;
+    outerProgrammaticRef.current = true;
+    setStickToBottom(true);
   };
 
   const splitTitle = targetSession
@@ -558,7 +704,9 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       <div
         ref={scrollParentRef}
         onScroll={handleScroll}
-        className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4"
+        onWheel={handleOuterWheel}
+        onPointerDown={handleOuterPointerDown}
+        className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]"
       >
         {messages.length === 0 ? (
           isSplitCompare ? (
@@ -578,7 +726,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               {/* Centered Equaxis Workbench Composer */}
               <ComposerBox
                 textareaRef={composerTextareaRef}
-                onSubmitted={() => setStickToBottom(true)}
+                onSubmitted={enableOuterStick}
               />
             </div>
           )
@@ -653,7 +801,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
           <button
             type="button"
             onClick={() => {
-              setStickToBottom(true);
+              enableOuterStick();
               virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
             }}
             style={{ boxShadow: "var(--shadow-popover)" }}
@@ -733,7 +881,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         <div className="shrink-0 bg-[var(--bg-canvas)] px-4 pb-3 pt-2">
           <ComposerBox
             textareaRef={composerTextareaRef}
-            onSubmitted={() => setStickToBottom(true)}
+            onSubmitted={enableOuterStick}
           />
         </div>
       )}
