@@ -437,9 +437,215 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
 export interface TerminalPaneProps {
   compact?: boolean;
+  onRestore?: () => void;
 }
 
-export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false }) => {
+const TerminalCompactPreview: React.FC<{
+  cwd: string;
+  tabs: TerminalTabItem[];
+  activeTab: TerminalTabItem | null;
+  isZh: boolean;
+  onAddTab: () => void;
+  onSendToAgent: () => void;
+  onRestore?: () => void;
+}> = ({ cwd, tabs, activeTab, isZh, onAddTab, onSendToAgent, onRestore }) => {
+  const appendTerminalOutput = useDesktopStore((s) => s.appendTerminalOutput);
+  const markTerminalTabExited = useDesktopStore((s) => s.markTerminalTabExited);
+  const outputRef = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const [cmdDraft, setCmdDraft] = useState("");
+
+  // 最小化期间轻量保活 PTY 输出订阅，避免恢复分屏后丢失历史输出
+  useEffect(() => {
+    const api = getDesktopClient();
+    const decoders = new Map<string, TextDecoder>();
+    const unsubData = api.onPtyData((ev) => {
+      if (!tabsRef.current.some((t) => t.ptyId === ev.id)) return;
+      try {
+        const bytes = decodeBase64ToUint8Array(ev.dataBase64);
+        let decoder = decoders.get(ev.id);
+        if (!decoder) {
+          decoder = new TextDecoder("utf-8", { fatal: false });
+          decoders.set(ev.id, decoder);
+        }
+        const chunk = decoder.decode(bytes, { stream: true });
+        if (chunk) {
+          appendTerminalOutput(ev.id, chunk);
+        }
+      } catch {
+        // ignore invalid base64 frame
+      }
+    });
+    const unsubExit = api.onPtyExit((ev) => {
+      if (!tabsRef.current.some((t) => t.ptyId === ev.id)) return;
+      const decoder = decoders.get(ev.id);
+      if (decoder) {
+        const tail = decoder.decode();
+        if (tail) appendTerminalOutput(ev.id, tail);
+        decoders.delete(ev.id);
+      }
+      markTerminalTabExited(ev.id, ev.code);
+    });
+    return () => {
+      unsubData();
+      unsubExit();
+    };
+  }, [appendTerminalOutput, markTerminalTabExited]);
+
+  const tailText = React.useMemo(() => {
+    if (!activeTab?.recentOutput) return "";
+    const lines = activeTab.recentOutput
+      .split(/\r?\n/)
+      .map((line) => line.replace(/\s+$/, ""))
+      .filter((line) => line.trim().length > 0);
+    return lines.slice(-10).join("\n");
+  }, [activeTab?.recentOutput]);
+
+  useEffect(() => {
+    const el = outputRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [tailText]);
+
+  const handleSendCommand = () => {
+    const cmd = cmdDraft.trim();
+    if (!cmd || !activeTab?.ptyId || activeTab.status !== "ready") return;
+    setCmdDraft("");
+    void getDesktopClient()
+      .ptyWrite({
+        id: activeTab.ptyId,
+        dataBase64: encodeUtf8ToBase64(`${cmd}\r`)
+      })
+      .catch(() => undefined);
+  };
+
+  const dirName = cwd ? cwd.split(/[/\\]/).filter(Boolean).pop() || cwd : "~";
+
+  if (tabs.length === 0 || !activeTab) {
+    return (
+      <div className="flex h-full items-center justify-between gap-2.5 px-3 py-2 text-[11px]">
+        <div className="min-w-0">
+          <div className="truncate font-mono font-medium text-[var(--text-primary)]">
+            $ {dirName}
+          </div>
+          <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-muted)]">
+            {isZh ? "尚未打开终端标签" : "No active terminal"}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            onAddTab();
+            onRestore?.();
+          }}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/60"
+        >
+          <Plus className="h-3 w-3 text-[var(--accent-primary)]" />
+          <span>{isZh ? "新建终端" : "New"}</span>
+        </button>
+      </div>
+    );
+  }
+
+  const dotClass =
+    activeTab.status === "ready"
+      ? "bg-[var(--status-ok)]"
+      : activeTab.status === "connecting"
+        ? "bg-[var(--status-warn)] animate-pulse"
+        : "bg-[var(--text-muted)]";
+
+  const hasOutput = Boolean(activeTab.recentOutput.trim());
+  const canSendCommand = activeTab.status === "ready" && Boolean(activeTab.ptyId);
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      <div className="flex h-6 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/55 px-2.5 text-[10.5px]">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+          <span className="truncate font-mono font-medium text-[var(--text-primary)]">
+            {activeTab.title}
+          </span>
+          {tabs.length > 1 && (
+            <span className="rounded bg-[var(--bg-hover)] px-1 font-mono text-[9.5px] text-[var(--text-muted)]">
+              {tabs.length}
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {hasOutput && (
+            <button
+              type="button"
+              onClick={onSendToAgent}
+              title={isZh ? "把近期输出发给 Agent" : "Send output to Agent"}
+              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
+            >
+              <Send className="h-3 w-3" />
+            </button>
+          )}
+          {onRestore && (
+            <button
+              type="button"
+              onClick={onRestore}
+              className="shrink-0 text-[10.5px] text-[var(--accent-primary)] hover:underline"
+            >
+              {isZh ? "展开" : "Expand"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div
+        ref={outputRef}
+        className="min-h-0 flex-1 overflow-y-auto px-2.5 py-1.5 font-mono text-[10.5px] leading-[1.4]"
+      >
+        {tailText ? (
+          <pre className="whitespace-pre-wrap break-all text-[var(--text-primary)]">
+            {tailText}
+          </pre>
+        ) : (
+          <div className="space-y-1">
+            <div className="flex items-center gap-1.5 text-[var(--text-primary)]">
+              <span className="text-[var(--accent-primary)]">$</span>
+              <span className="truncate">{dirName}</span>
+            </div>
+            <div className="text-[var(--text-muted)]">
+              {activeTab.status === "exited"
+                ? isZh
+                  ? `进程已退出 (${activeTab.exitCode ?? 0})`
+                  : `Process exited (${activeTab.exitCode ?? 0})`
+                : isZh
+                  ? "终端运行中，等待命令输出"
+                  : "Terminal ready · awaiting output"}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {canSendCommand && (
+        <div className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/55 px-2 py-1">
+          <span className="font-mono text-[10.5px] text-[var(--accent-primary)]">$</span>
+          <input
+            type="text"
+            value={cmdDraft}
+            onChange={(e) => setCmdDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSendCommand();
+              }
+            }}
+            placeholder={isZh ? "输入命令按 Enter 执行..." : "Run command..."}
+            className="min-w-0 flex-1 bg-transparent font-mono text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onRestore }) => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
   const openPanes = useDesktopStore((s) => s.openPanes);
@@ -515,27 +721,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false }) =
 
   if (compact) {
     return (
-      <div className="h-full w-full overflow-hidden bg-[var(--bg-canvas)] p-2">
-        {terminalTabs.length === 0 ? (
-          <div className="flex h-full items-center justify-center font-mono text-[11px] text-[var(--text-muted)]">
-            {isZh ? "等待启动终端..." : "Terminal idle"}
-          </div>
-        ) : (
-          terminalTabs.map((tab) => (
-            <TerminalSurface
-              key={`${tab.id}-compact`}
-              tab={tab}
-              active={tab.id === activeTerminalTabId}
-              paneVisible={paneVisible}
-              compact
-              prefs={prefs}
-              registerClearHandler={(id, fn) => {
-                clearHandlersRef.current[id] = fn;
-              }}
-            />
-          ))
-        )}
-      </div>
+      <TerminalCompactPreview
+        cwd={cwd}
+        tabs={terminalTabs}
+        activeTab={activeTab}
+        isZh={isZh}
+        onAddTab={addTerminalTab}
+        onSendToAgent={handleSendOutputToAgent}
+        onRestore={onRestore}
+      />
     );
   }
 
