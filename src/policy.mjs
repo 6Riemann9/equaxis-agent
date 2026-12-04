@@ -364,15 +364,16 @@ export function validateToolInput(toolName, input) {
       "tabs",
       "select_tab",
       "close_tab",
-      "close"
+      "close",
+      "inspect_preview"
     ]);
     const act = String(input.action ?? "").trim();
     if (!validActions.has(act)) {
       return { code: "INVALID_ARGUMENT", field: "action", message: `Unsupported browser action "${act}"`, retryable: true };
     }
-    if (act === "navigate") {
+    if (act === "navigate" || act === "inspect_preview") {
       if (typeof input.url !== "string" || !input.url.trim()) {
-        return { code: "MISSING_ARGUMENT", field: "url", message: "url is required for browser navigate", retryable: true };
+        return { code: "MISSING_ARGUMENT", field: "url", message: `url is required for browser ${act}`, retryable: true };
       }
       let url;
       try { url = new URL(input.url); } catch { return { code: "INVALID_URL", field: "url", message: "url must be an absolute HTTP(S) URL", retryable: true }; }

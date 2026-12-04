@@ -11,6 +11,7 @@ import {
   Send,
   Settings,
   Smartphone,
+  Sparkles,
   Square,
   Tablet,
   TerminalSquare,
@@ -55,6 +56,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const [showLogs, setShowLogs] = useState(false);
   const [clearedLogCount, setClearedLogCount] = useState(0);
   const [detecting, setDetecting] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
   const [miniScale, setMiniScale] = useState(284 / 960);
 
   const menuRef = useRef<HTMLDivElement>(null);
@@ -145,6 +147,34 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
       ? `请结合以下本地预览服务的最近输出，诊断异常或确认运行状态：\n\n\`\`\`\n${formatted}\n\`\`\``
       : `Review the recent preview server logs below and diagnose any issue or verify status:\n\n\`\`\`\n${formatted}\n\`\`\``;
     await sendPrompt(prompt);
+  };
+
+  const handleAgentInspect = async () => {
+    const url = previewState?.url;
+    if (!url || inspecting) return;
+    setInspecting(true);
+    try {
+      const errorLogs = visibleLogs
+        .filter(
+          (entry) =>
+            entry.stream === "stderr" ||
+            /\b(error|exception|uncaught|failed|fatal)\b/i.test(entry.text)
+        )
+        .slice(-20);
+      const recentLogs = errorLogs.length > 0 ? errorLogs : visibleLogs.slice(-15);
+      const formatted = recentLogs.map((entry) => `[${entry.stream}] ${entry.text}`).join("\n");
+      const logsSection = formatted
+        ? isZh
+          ? `\n\n最近预览控制台/服务输出：\n\`\`\`\n${formatted}\n\`\`\``
+          : `\n\nRecent preview console/server logs:\n\`\`\`\n${formatted}\n\`\`\``
+        : "";
+      const prompt = isZh
+        ? `请对当前运行中的本地预览页面进行自检：调用 \`browser_action(action: "inspect_preview", url: ${JSON.stringify(url)}, includeScreenshot: true)\` 收集 DOM 快照、控制台报错、失败网络请求与页面截图，结合以下控制台日志分析问题根因并自动修复，修复后再次自检确认。${logsSection}`
+        : `Please run an automated preview self-check: call \`browser_action(action: "inspect_preview", url: ${JSON.stringify(url)}, includeScreenshot: true)\` to inspect DOM snapshot, console errors/warnings, failed network requests, and screenshot, correlate with the recent logs below, fix any root causes automatically, and re-verify.${logsSection}`;
+      await sendPrompt(prompt);
+    } finally {
+      setInspecting(false);
+    }
   };
 
   if (compact) {
@@ -509,6 +539,24 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
           >
             <Send className="h-3.5 w-3.5" />
           </button>
+
+          {isRunning && previewState?.url ? (
+            <button
+              type="button"
+              data-testid="preview-agent-inspect-btn"
+              onClick={() => void handleAgentInspect()}
+              disabled={inspecting}
+              title={
+                isZh
+                  ? "引导 Agent 通过 CDP 观测预览页面并联合控制台报错自动修复"
+                  : "Ask Agent to inspect preview via CDP and auto-fix issues"
+              }
+              className="flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:opacity-40"
+            >
+              <Sparkles className="h-3 w-3 shrink-0" />
+              <span>{isZh ? "Agent 自检" : "Agent Inspect"}</span>
+            </button>
+          ) : null}
 
           <button
             type="button"
