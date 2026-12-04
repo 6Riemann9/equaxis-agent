@@ -1,9 +1,17 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { isolationTierRank, validateSandboxSpec } from "#protocol/sandbox-spec";
 import { createContainerSession } from "./container-session.mjs";
-import { executeInSandbox } from "./executor.mjs";
-import { createNetworkFilterProxy, parseHostPort } from "./network-proxy.mjs";
-import { probeSandboxEnvironments } from "./probe.mjs";
+import { classifySandboxDenial, executeInSandbox } from "./executor.mjs";
+import {
+  createNetworkFilterProxy,
+  parseHostPort,
+  startUnixSocketProxyBridge
+} from "./network-proxy.mjs";
+import { buildLinuxBwrapInvocation } from "./os-backends.mjs";
+import { probeKernelNetworkAllowlist, probeSandboxEnvironments } from "./probe.mjs";
+import { killProcessTree, spawnTracked } from "./process-tree.mjs";
 
 /**
  * @typedef {Object} SandboxTierProbeEntry
@@ -160,6 +168,8 @@ export function createSandboxSession(options = {}) {
 
   let cachedProbe = null;
   let probePromise = null;
+  let cachedKernelNetProbe = null;
+  let kernelNetProbePromise = null;
   let proxy = null;
   let proxyStartPromise = null;
   let disposed = false;
@@ -180,6 +190,8 @@ export function createSandboxSession(options = {}) {
     if (force) {
       cachedProbe = null;
       probePromise = null;
+      cachedKernelNetProbe = null;
+      kernelNetProbePromise = null;
     }
     if (cachedProbe) return cachedProbe;
     if (!probePromise) {
@@ -204,6 +216,128 @@ export function createSandboxSession(options = {}) {
         });
     }
     return probePromise;
+  }
+
+  async function ensureKernelNetworkAllowlistProbe(force = false, probe = null) {
+    if (force) {
+      cachedKernelNetProbe = null;
+      kernelNetProbePromise = null;
+    }
+    if (cachedKernelNetProbe) return cachedKernelNetProbe;
+    if (!kernelNetProbePromise) {
+      const kernelProbeImpl = options.probeKernelNetworkAllowlistImpl ?? probeKernelNetworkAllowlist;
+      kernelNetProbePromise = Promise.resolve(
+        kernelProbeImpl({
+          platform,
+          env: options.baseEnv ?? process.env,
+          execFileImpl: options.execFileImpl,
+          existsSyncImpl: options.existsSyncImpl,
+          spawnImpl: options.spawnImpl,
+          nativeBinaryPath: options.nativeBinaryPath,
+          repoRoot: options.repoRoot,
+          elevatedUser: options.elevatedUser,
+          bwrapPath: probe?.byTier?.["os-sandbox"]?.binary ?? undefined
+        })
+      )
+        .then((res) => {
+          cachedKernelNetProbe = res;
+          return res;
+        })
+        .finally(() => {
+          kernelNetProbePromise = null;
+        });
+    }
+    return kernelNetProbePromise;
+  }
+
+  async function runSpawnInvocation(invocation, spec, execOpts) {
+    const activeSpawn = execOpts.spawnImpl ?? options.spawnImpl ?? spawn;
+    const startMs = Date.now();
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+
+      const child = spawnTracked({
+        command: invocation.command,
+        args: invocation.args,
+        options: {
+          cwd: spec.cwd,
+          env: invocation.env,
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: platform !== "win32",
+          windowsHide: true
+        },
+        label: "sandbox:os-sandbox",
+        spawnImpl: activeSpawn
+      });
+
+      let stdout = "";
+      let stderr = "";
+
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        if (execOpts.signal && onAbort) {
+          execOpts.signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (child?.pid) {
+          void killProcessTree(child.pid, { platform }).catch(() => {});
+        }
+      }, spec.timeoutMs);
+      timer.unref?.();
+
+      const onAbort = () => {
+        aborted = true;
+        if (child?.pid) {
+          void killProcessTree(child.pid, { platform }).catch(() => {});
+        }
+      };
+      if (execOpts.signal) {
+        if (execOpts.signal.aborted) {
+          onAbort();
+        } else {
+          execOpts.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
+
+      child.stdout?.on?.("data", (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        stdout += buf.toString("utf8");
+        if (typeof execOpts.onData === "function") execOpts.onData(buf);
+      });
+
+      child.stderr?.on?.("data", (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        stderr += buf.toString("utf8");
+        if (typeof execOpts.onData === "function") execOpts.onData(buf);
+      });
+
+      child.once?.("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(err);
+      });
+
+      child.once?.("close", (code, sig) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolve({
+          exitCode: typeof code === "number" ? code : 1,
+          signal: sig ?? null,
+          timedOut,
+          aborted,
+          durationMs: Date.now() - startMs,
+          stdout,
+          stderr
+        });
+      });
+    });
   }
 
   function mergedAllowedHosts(specHosts = []) {
@@ -327,6 +461,123 @@ export function createSandboxSession(options = {}) {
       }
 
       try {
+        // Linux bwrap + allowlist/loopback 优先探测并启用 0o600 UDS 代理桥接进入 --unshare-net 命名空间；不可用时透明回退 proxy-env
+        const canTryLinuxKernelAllowlist =
+          platform === "linux" &&
+          effectiveSpec.tier === "os-sandbox" &&
+          (effectiveSpec.network === "allowlist" || effectiveSpec.network === "loopback") &&
+          probe.byTier?.["os-sandbox"]?.available === true &&
+          probe.byTier?.["os-sandbox"]?.engine === "bwrap" &&
+          options.enableNetworkProxy !== false &&
+          options.enableKernelNetworkAllowlist !== false &&
+          execOpts.enableKernelNetworkAllowlist !== false &&
+          Boolean(activeProxy?.port);
+
+        let fallbackKernelReason = null;
+        if (canTryLinuxKernelAllowlist) {
+          const check = validateSandboxSpec(effectiveSpec);
+          if (!check.ok) {
+            throw new Error(`Invalid SandboxSpec: ${check.errors.join("; ")}`);
+          }
+          if (!String(execOpts.command ?? "").trim()) {
+            throw new Error("executeInSandbox: command is required");
+          }
+
+          const kernelNetProbe = execOpts.kernelNetworkAllowlistProbe
+            ? await Promise.resolve(execOpts.kernelNetworkAllowlistProbe)
+            : await ensureKernelNetworkAllowlistProbe(false, probe);
+
+          if (kernelNetProbe?.supported) {
+            const startBridge =
+              execOpts.startUnixSocketProxyBridgeImpl ??
+              options.startUnixSocketProxyBridgeImpl ??
+              startUnixSocketProxyBridge;
+            let udsBridge = null;
+            let bridgeStarted = false;
+            try {
+              udsBridge = await startBridge({ proxy: activeProxy });
+              bridgeStarted = true;
+            } catch (bridgeErr) {
+              fallbackKernelReason = `UDS proxy bridge unavailable (${
+                bridgeErr instanceof Error ? bridgeErr.message : String(bridgeErr)
+              }); falling back to proxy-env`;
+            }
+
+            if (bridgeStarted && udsBridge) {
+              try {
+                const denialWindowStartMs = Date.now();
+                const denialStartId = activeProxy.lastDenialId ?? 0;
+                const invocation = buildLinuxBwrapInvocation(
+                  effectiveSpec,
+                  execOpts.command,
+                  execOpts.args ?? [],
+                  {
+                    bwrapPath: probe.byTier["os-sandbox"].binary ?? "bwrap",
+                    baseEnv: execOpts.baseEnv ?? options.baseEnv ?? process.env,
+                    proxyPort: activeProxy.port,
+                    kernelProxyBridge: {
+                      hostSocketPath: udsBridge.hostSocketPath ?? udsBridge.socketPath,
+                      guestSocketPath: execOpts.guestSocketPath ?? "/tmp/.equaxis-proxy.sock"
+                    },
+                    nodePath: execOpts.nodePath ?? options.nodePath
+                  }
+                );
+                const runOutcome = await runSpawnInvocation(invocation, effectiveSpec, execOpts);
+                const proxyDenials = activeProxy.drainDenials({
+                  sinceMs: denialWindowStartMs,
+                  sinceId: denialStartId
+                });
+                const escalation =
+                  !runOutcome.timedOut && !runOutcome.aborted
+                    ? classifySandboxDenial({
+                        exitCode: runOutcome.exitCode,
+                        stderr: runOutcome.stderr,
+                        spec: effectiveSpec,
+                        command: [execOpts.command, ...(execOpts.args ?? [])].join(" ").trim(),
+                        toolCallId: execOpts.toolCallId,
+                        proxyDenials
+                      })
+                    : null;
+
+                const bridgeRes = {
+                  ok: runOutcome.exitCode === 0 && !runOutcome.timedOut && !runOutcome.aborted,
+                  exitCode: runOutcome.exitCode,
+                  signal: runOutcome.signal ?? null,
+                  timedOut: Boolean(runOutcome.timedOut),
+                  aborted: Boolean(runOutcome.aborted),
+                  durationMs: runOutcome.durationMs,
+                  stdout: runOutcome.stdout,
+                  stderr: runOutcome.stderr,
+                  requestedTier: effectiveSpec.tier,
+                  effectiveTier: "os-sandbox",
+                  fallbackUsed: false,
+                  kernelIsolated: true,
+                  networkEnforcedByKernel: Boolean(invocation.networkEnforcedByKernel),
+                  networkIsolationMode: invocation.networkIsolationMode,
+                  ...(invocation.networkIsolationReason
+                    ? { networkIsolationReason: invocation.networkIsolationReason }
+                    : {}),
+                  engine: "bwrap",
+                  tierRank: isolationTierRank("os-sandbox"),
+                  proxyDenials,
+                  blockedBySandbox: Boolean(escalation),
+                  escalation
+                };
+                if (bridgeRes.blockedBySandbox) {
+                  blockedCount += 1;
+                }
+                return bridgeRes;
+              } finally {
+                await udsBridge.close();
+              }
+            }
+          } else {
+            fallbackKernelReason =
+              kernelNetProbe?.reason ||
+              "Linux bwrap --unshare-net UDS bridge unavailable; falling back to proxy-env";
+          }
+        }
+
         const containerSession = await getContainerSession(effectiveSpec, probe, {
           isolatedProxyPort: activeProxy?.port ?? null
         });
@@ -345,6 +596,13 @@ export function createSandboxSession(options = {}) {
           repoRoot: execOpts.repoRoot ?? options.repoRoot,
           useNativeWindows: execOpts.useNativeWindows ?? options.useNativeWindows
         });
+
+        // 当 Linux 降级回退或运行未启内核桥接的 allowlist/loopback 时，诚实上报 proxy-env 与原因
+        if (fallbackKernelReason && (effectiveSpec.network === "allowlist" || effectiveSpec.network === "loopback")) {
+          res.networkEnforcedByKernel = false;
+          res.networkIsolationMode = activeProxy?.port ? "proxy-env" : "unrestricted";
+          res.networkIsolationReason = fallbackKernelReason;
+        }
 
         if (res.blockedBySandbox) {
           blockedCount += 1;
@@ -522,6 +780,7 @@ export function createSandboxSession(options = {}) {
       disposed,
       probeCached: Boolean(cachedProbe),
       probe: cachedProbe,
+      kernelNetworkAllowlist: cachedKernelNetProbe,
       proxy: proxy
         ? {
             running: proxy.running,
