@@ -1,0 +1,549 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+const workflowsDir = path.join(repoRoot, ".github", "workflows");
+
+/**
+ * 轻量缩进式 YAML 解析器（零第三方依赖），专门提取 GitHub Actions 工作流的
+ * 顶层属性（name / on / permissions / concurrency / jobs）、各 job 配置与 steps。
+ */
+function parseWorkflowYaml(text, fileName) {
+  const lines = text.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    assert.equal(/^\t/.test(lines[idx]), false, `${fileName}:${idx + 1} must not use tabs for indentation`);
+  }
+
+  const cleanScalar = (raw) => {
+    const trimmed = raw.trim();
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+      return trimmed.slice(1, -1);
+    }
+    return trimmed;
+  };
+
+  const parseInlineArray = (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(",").map((item) => cleanScalar(item)).filter(Boolean);
+  };
+
+  const collectBlockScalar = (startIndex, baseIndent) => {
+    const blockLines = [];
+    let i = startIndex + 1;
+    let contentIndent = null;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) {
+        blockLines.push("");
+        i += 1;
+        continue;
+      }
+      const indent = line.search(/\S/);
+      if (indent <= baseIndent) break;
+      if (contentIndent === null) contentIndent = indent;
+      blockLines.push(line.slice(Math.min(contentIndent, indent)));
+      i += 1;
+    }
+    return { text: blockLines.join("\n"), nextIndex: i - 1 };
+  };
+
+  const parseKeyValueMap = (startIndex, expectedIndent) => {
+    const map = {};
+    let i = startIndex;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim() || line.trim().startsWith("#")) {
+        i += 1;
+        continue;
+      }
+      const indent = line.search(/\S/);
+      if (indent < expectedIndent) break;
+      if (indent > expectedIndent) {
+        i += 1;
+        continue;
+      }
+      const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line.trim());
+      if (!match) break;
+      const [, key, rest] = match;
+      if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+        const block = collectBlockScalar(i, indent);
+        map[key] = block.text;
+        i = block.nextIndex + 1;
+      } else {
+        map[key] = cleanScalar(rest);
+        i += 1;
+      }
+    }
+    return { map, nextIndex: i - 1 };
+  };
+
+  const parseJobSteps = (startIndex, stepsIndent) => {
+    const steps = [];
+    let i = startIndex;
+    let current = null;
+    let section = null;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim() || line.trim().startsWith("#")) {
+        i += 1;
+        continue;
+      }
+      const indent = line.search(/\S/);
+      if (indent < stepsIndent) break;
+
+      const trimmed = line.trim();
+      if (indent === stepsIndent && trimmed.startsWith("- ")) {
+        if (current) steps.push(current);
+        current = { with: {}, env: {} };
+        section = null;
+        const afterDash = trimmed.slice(2).trim();
+        const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(afterDash);
+        if (kv) {
+          const [, key, rest] = kv;
+          if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+            const block = collectBlockScalar(i, indent + 2);
+            current[key] = block.text;
+            i = block.nextIndex + 1;
+            continue;
+          }
+          current[key] = cleanScalar(rest);
+        }
+        i += 1;
+        continue;
+      }
+
+      if (!current) {
+        i += 1;
+        continue;
+      }
+
+      if (indent === stepsIndent + 2) {
+        section = null;
+        const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(trimmed);
+        if (kv) {
+          const [, key, rest] = kv;
+          if ((key === "with" || key === "env") && rest === "") {
+            section = key;
+          } else if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+            const block = collectBlockScalar(i, indent);
+            current[key] = block.text;
+            i = block.nextIndex + 1;
+            continue;
+          } else {
+            current[key] = cleanScalar(rest);
+          }
+        }
+        i += 1;
+        continue;
+      }
+
+      if (section && indent >= stepsIndent + 4) {
+        const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(trimmed);
+        if (kv) {
+          const [, key, rest] = kv;
+          if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+            const block = collectBlockScalar(i, indent);
+            current[section][key] = block.text;
+            i = block.nextIndex + 1;
+            continue;
+          }
+          current[section][key] = cleanScalar(rest);
+        }
+      }
+
+      i += 1;
+    }
+
+    if (current) steps.push(current);
+    return { steps, nextIndex: i - 1 };
+  };
+
+  const doc = {
+    name: "",
+    permissions: null,
+    concurrency: null,
+    jobs: {},
+    raw: text
+  };
+
+  let inJobs = false;
+  let currentJob = null;
+  let inMatrixInclude = false;
+  let matrixIncludeItem = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = line.search(/\S/);
+    const trimmed = line.trim();
+
+    if (indent === 0) {
+      inJobs = false;
+      currentJob = null;
+      inMatrixInclude = false;
+      matrixIncludeItem = null;
+      const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(trimmed);
+      if (!kv) continue;
+      const [, key, rest] = kv;
+      if (key === "name") {
+        doc.name = cleanScalar(rest);
+      } else if (key === "permissions") {
+        if (rest) {
+          doc.permissions = cleanScalar(rest);
+        } else {
+          const parsed = parseKeyValueMap(i + 1, 2);
+          doc.permissions = parsed.map;
+          i = parsed.nextIndex;
+        }
+      } else if (key === "concurrency") {
+        const parsed = parseKeyValueMap(i + 1, 2);
+        doc.concurrency = parsed.map;
+        i = parsed.nextIndex;
+      } else if (key === "jobs") {
+        inJobs = true;
+      }
+      continue;
+    }
+
+    if (!inJobs) continue;
+
+    if (indent === 2) {
+      const jobMatch = /^([A-Za-z0-9_-]+):\s*$/.exec(trimmed);
+      if (jobMatch) {
+        currentJob = {
+          id: jobMatch[1],
+          name: "",
+          needs: [],
+          if: "",
+          runsOn: "",
+          timeoutMinutes: null,
+          permissions: null,
+          matrixOs: [],
+          matrixInclude: [],
+          steps: []
+        };
+        doc.jobs[currentJob.id] = currentJob;
+        inMatrixInclude = false;
+        matrixIncludeItem = null;
+      }
+      continue;
+    }
+
+    if (!currentJob) continue;
+
+    if (indent === 4) {
+      inMatrixInclude = false;
+      matrixIncludeItem = null;
+      const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(trimmed);
+      if (!kv) continue;
+      const [, key, rest] = kv;
+      if (key === "name") currentJob.name = cleanScalar(rest);
+      else if (key === "if") currentJob.if = cleanScalar(rest);
+      else if (key === "runs-on") currentJob.runsOn = cleanScalar(rest);
+      else if (key === "timeout-minutes") currentJob.timeoutMinutes = Number(rest);
+      else if (key === "needs") {
+        const arr = parseInlineArray(rest);
+        currentJob.needs = arr ?? (rest ? [cleanScalar(rest)] : []);
+      } else if (key === "permissions") {
+        if (rest) {
+          currentJob.permissions = cleanScalar(rest);
+        } else {
+          const parsed = parseKeyValueMap(i + 1, 6);
+          currentJob.permissions = parsed.map;
+          i = parsed.nextIndex;
+        }
+      } else if (key === "steps") {
+        const parsedSteps = parseJobSteps(i + 1, 6);
+        currentJob.steps = parsedSteps.steps;
+        i = parsedSteps.nextIndex;
+      }
+      continue;
+    }
+
+    if (indent === 8 && trimmed.startsWith("os:")) {
+      const arr = parseInlineArray(trimmed.slice(3));
+      if (arr) currentJob.matrixOs = arr;
+      continue;
+    }
+
+    if (indent === 8 && trimmed === "include:") {
+      inMatrixInclude = true;
+      matrixIncludeItem = null;
+      continue;
+    }
+
+    if (inMatrixInclude && indent === 10 && trimmed.startsWith("- ")) {
+      matrixIncludeItem = {};
+      currentJob.matrixInclude.push(matrixIncludeItem);
+      const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(trimmed.slice(2).trim());
+      if (kv) matrixIncludeItem[kv[1]] = cleanScalar(kv[2]);
+      continue;
+    }
+
+    if (inMatrixInclude && matrixIncludeItem && indent === 12) {
+      const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(trimmed);
+      if (kv) {
+        if (kv[2] === "|" || kv[2] === "|-") {
+          const block = collectBlockScalar(i, indent);
+          matrixIncludeItem[kv[1]] = block.text;
+          i = block.nextIndex;
+        } else {
+          matrixIncludeItem[kv[1]] = cleanScalar(kv[2]);
+        }
+      }
+    }
+  }
+
+  return doc;
+}
+
+function loadAllWorkflows() {
+  const files = fs.readdirSync(workflowsDir).filter((name) => /\.(yml|yaml)$/.test(name)).sort();
+  return Object.fromEntries(
+    files.map((name) => [name, parseWorkflowYaml(fs.readFileSync(path.join(workflowsDir, name), "utf8"), name)])
+  );
+}
+
+test("all GitHub workflows declare bounded timeout-minutes, minimal top-level permissions, and concurrency", () => {
+  const workflows = loadAllWorkflows();
+  assert.deepEqual(Object.keys(workflows), ["pr.yml", "release.yml", "verify.yml"]);
+
+  for (const [fileName, wf] of Object.entries(workflows)) {
+    assert.ok(wf.name, `${fileName} must declare workflow name`);
+    assert.ok(wf.permissions && typeof wf.permissions === "object", `${fileName} must declare explicit top-level permissions map`);
+    for (const [scope, access] of Object.entries(wf.permissions)) {
+      assert.equal(access, "read", `${fileName} top-level permission ${scope} must be read-only (got ${access})`);
+    }
+
+    assert.ok(wf.concurrency?.group, `${fileName} must declare concurrency.group`);
+    if (fileName === "release.yml") {
+      assert.equal(wf.concurrency["cancel-in-progress"], "false", "release.yml must not cancel in-progress releases");
+    } else {
+      assert.equal(wf.concurrency["cancel-in-progress"], "true", `${fileName} must set cancel-in-progress: true`);
+    }
+
+    const jobIds = Object.keys(wf.jobs);
+    assert.ok(jobIds.length > 0, `${fileName} must define at least one job`);
+    for (const job of Object.values(wf.jobs)) {
+      assert.equal(
+        Number.isInteger(job.timeoutMinutes) && job.timeoutMinutes > 0 && job.timeoutMinutes <= 60,
+        true,
+        `${fileName}:${job.id} must define timeout-minutes in 1..60 (got ${job.timeoutMinutes})`
+      );
+      if (job.permissions && typeof job.permissions === "object") {
+        for (const [scope, access] of Object.entries(job.permissions)) {
+          if (access === "write") {
+            assert.equal(fileName, "release.yml", `only release.yml publishing jobs may request write permission (${fileName}:${job.id}.${scope})`);
+            assert.ok(
+              job.id === "publish-release" || job.id === "publish-npm",
+              `unexpected write permission on ${fileName}:${job.id}.${scope}`
+            );
+          }
+        }
+      }
+    }
+  }
+});
+
+test("verify.yml splits core, native, desktop, and verify-summary with parallel execution and artifact handoff", () => {
+  const { "verify.yml": verify } = loadAllWorkflows();
+  assert.deepEqual(Object.keys(verify.jobs), ["core", "native", "desktop", "verify-summary"]);
+
+  const { core, native: nativeJob, desktop, "verify-summary": summary } = verify.jobs;
+
+  // core 与 native 完全并行，desktop 仅依赖 native
+  assert.deepEqual(core.needs, []);
+  assert.deepEqual(nativeJob.needs, []);
+  assert.deepEqual(desktop.needs, ["native"]);
+  assert.deepEqual(summary.needs, ["core", "native", "desktop"]);
+  assert.equal(summary.if, "always()");
+  assert.equal(summary.runsOn, "ubuntu-latest");
+  assert.equal(summary.timeoutMinutes, 5);
+
+  assert.deepEqual(core.matrixOs, ["ubuntu-latest", "windows-latest"]);
+  assert.deepEqual(nativeJob.matrixOs, ["ubuntu-latest", "windows-latest"]);
+  assert.deepEqual(desktop.matrixOs, ["ubuntu-latest", "windows-latest"]);
+  assert.equal(core.timeoutMinutes, 15);
+  assert.equal(nativeJob.timeoutMinutes, 20);
+  assert.equal(desktop.timeoutMinutes, 20);
+
+  // core: 100755 校验、actions/cache@v4 缓存 pip（禁止 setup-python cache: pip）、offline npm ci 与完整门禁命令
+  const coreGitModeStep = core.steps.find((s) => (s.run ?? "").includes("git ls-files --stage scripts/equaxis.mjs"));
+  assert.ok(coreGitModeStep && coreGitModeStep.run.includes("100755"), "verify.yml core must check scripts/equaxis.mjs git mode 100755");
+
+  const coreSetupPython = core.steps.find((s) => (s.uses ?? "").startsWith("actions/setup-python@"));
+  assert.ok(coreSetupPython, "verify.yml core must set up Python");
+  assert.equal(coreSetupPython.with.cache, undefined, "setup-python must not use cache: pip without requirements file");
+
+  const corePipCache = core.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("pip")
+  );
+  assert.ok(corePipCache, "verify.yml core must cache pip directory via actions/cache@v4");
+
+  const coreAllRuns = core.steps.map((s) => s.run ?? "").join("\n");
+  for (const requiredCmd of [
+    "npm ci --prefer-offline --no-audit --no-fund",
+    "python -m pip install debugpy",
+    "npm run check",
+    "npm test",
+    "npm --prefix .pi/extensions/vendor/my-pi-setup test",
+    "npm run eval:bench -- --json",
+    "npm run test:protocols",
+    "npm pack --dry-run --json"
+  ]) {
+    assert.ok(coreAllRuns.includes(requiredCmd), `verify.yml core missing command: ${requiredCmd}`);
+  }
+
+  // native: rust-cache、cargo test/build、按 matrix os 上传且 retention-days: 1
+  const nativeRustCache = nativeJob.steps.find((s) => (s.uses ?? "").startsWith("Swatinem/rust-cache@"));
+  assert.ok(nativeRustCache, "verify.yml native must use Swatinem/rust-cache");
+  const nativeRuns = nativeJob.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(nativeRuns.includes("cargo test --manifest-path crates/equaxis-native/Cargo.toml"));
+  assert.ok(nativeRuns.includes("cargo build --release --manifest-path crates/equaxis-native/Cargo.toml"));
+
+  const nativeUpload = nativeJob.steps.find((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"));
+  assert.ok(nativeUpload, "verify.yml native must upload binary artifact");
+  assert.equal(nativeUpload.with["retention-days"], "1");
+  assert.equal(nativeUpload.with.name, "equaxis-native-${{ matrix.os }}");
+
+  // desktop: 下载同一名称 artifact、非 Windows chmod +x、Electron 缓存、offline ci、typecheck/test/build/smoke
+  const desktopDownload = desktop.steps.find((s) => (s.uses ?? "").startsWith("actions/download-artifact@"));
+  assert.ok(desktopDownload, "verify.yml desktop must download native binary artifact");
+  assert.equal(desktopDownload.with.name, nativeUpload.with.name, "desktop artifact download name must match native upload name");
+  assert.equal(desktopDownload.with.path, "crates/equaxis-native/target/release");
+
+  const chmodStep = desktop.steps.find((s) => (s.run ?? "").includes("chmod +x crates/equaxis-native/target/release/equaxis-native"));
+  assert.ok(chmodStep && (chmodStep.if ?? "").includes("Windows"), "desktop must chmod +x native binary on non-Windows");
+
+  const electronCache = desktop.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").toLowerCase().includes("electron")
+  );
+  assert.ok(electronCache, "verify.yml desktop must cache Electron download directory");
+  assert.ok(electronCache.with.path.includes("~/.cache/electron"));
+  assert.ok(electronCache.with.path.includes("AppData/Local/electron/Cache"));
+
+  const desktopAllRuns = desktop.steps.map((s) => s.run ?? "").join("\n");
+  for (const requiredCmd of [
+    "npm ci --prefer-offline --no-audit --no-fund",
+    'node --test --test-name-pattern="Windows live native" tests/sandbox-kernel.test.mjs',
+    "npm --prefix desktop ci --prefer-offline --no-audit --no-fund",
+    "npm --prefix desktop run typecheck",
+    "npm --prefix desktop test",
+    "npm --prefix desktop run build",
+    "npm run smoke:desktop"
+  ]) {
+    assert.ok(desktopAllRuns.includes(requiredCmd), `verify.yml desktop missing command: ${requiredCmd}`);
+  }
+
+  const winNativeStep = desktop.steps.find((s) => (s.run ?? "").includes("tests/sandbox-kernel.test.mjs"));
+  assert.ok(winNativeStep, "verify.yml desktop must run Windows live native sandbox test");
+  assert.equal(winNativeStep.if, "runner.os == 'Windows'");
+  assert.equal(winNativeStep.env.EQUAXIS_REQUIRE_NATIVE_SANDBOX, "1");
+
+  // verify-summary: 严格校验三路 result === success
+  const summaryStep = summary.steps.find((s) => (s.run ?? "").includes("CORE_RESULT") || (s.run ?? "").includes("needs.core.result"));
+  assert.ok(summaryStep, "verify-summary must validate upstream job results");
+  assert.equal(summaryStep.env.CORE_RESULT, "${{ needs.core.result }}");
+  assert.equal(summaryStep.env.NATIVE_RESULT, "${{ needs.native.result }}");
+  assert.equal(summaryStep.env.DESKTOP_RESULT, "${{ needs.desktop.result }}");
+  assert.ok(summaryStep.run.includes("success"));
+});
+
+test("pr.yml configures concurrency cancellation and 5-minute timeout", () => {
+  const { "pr.yml": pr } = loadAllWorkflows();
+  assert.equal(pr.permissions["pull-requests"], "read");
+  assert.equal(pr.concurrency["cancel-in-progress"], "true");
+  assert.equal(pr.jobs["semantic-title"]?.timeoutMinutes, 5);
+});
+
+test("release.yml enforces artifact retention, matching handoffs, desktop cache + typecheck, and tri-manifest check", () => {
+  const { "release.yml": release } = loadAllWorkflows();
+  const {
+    "verify-and-pack": verifyPack,
+    "build-native": buildNative,
+    "build-desktop": buildDesktop,
+    "publish-release": publishRelease,
+    "publish-npm": publishNpm
+  } = release.jobs;
+
+  assert.ok(verifyPack && buildNative && buildDesktop && publishRelease && publishNpm);
+
+  // 所有 upload-artifact 均设置 retention-days: 7
+  const allUploads = Object.values(release.jobs).flatMap((job) =>
+    job.steps
+      .filter((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"))
+      .map((s) => ({ job: job.id, step: s }))
+  );
+  assert.equal(allUploads.length, 3);
+  for (const { job, step } of allUploads) {
+    assert.equal(step.with["retention-days"], "7", `release.yml:${job} upload-artifact must set retention-days: 7`);
+  }
+
+  // 三端原生二进制 upload / download 命名精确配对
+  const nativeAssets = new Set(buildNative.matrixInclude.map((item) => item.asset));
+  const desktopNativeAssets = new Set(buildDesktop.matrixInclude.map((item) => item.nativeAsset));
+  assert.deepEqual(
+    [...nativeAssets].sort(),
+    ["equaxis-native-linux-x64", "equaxis-native-macos-arm64", "equaxis-native-windows-x64.exe"]
+  );
+  assert.deepEqual([...desktopNativeAssets].sort(), [...nativeAssets].sort());
+
+  // npm tarball 产物 upload / download 命名精确配对
+  const packUpload = verifyPack.steps.find((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"));
+  const npmDownload = publishNpm.steps.find((s) => (s.uses ?? "").startsWith("actions/download-artifact@"));
+  assert.equal(packUpload?.with.name, "release-npm-tarball");
+  assert.equal(npmDownload?.with.name, "release-npm-tarball");
+
+  // build-desktop 补齐 Electron / electron-builder 缓存、offline ci 与 typecheck（且位于 build 前）
+  const desktopCache = buildDesktop.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("electronCache")
+  );
+  assert.ok(desktopCache, "release.yml build-desktop must cache Electron and electron-builder");
+  assert.ok(
+    buildDesktop.matrixInclude.every((m) => m.electronCache && m.electronBuilderCache),
+    "every OS matrix entry in build-desktop must define electronCache and electronBuilderCache"
+  );
+
+  const desktopRuns = buildDesktop.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(desktopRuns.includes("npm --prefix desktop ci --prefer-offline --no-audit --no-fund"));
+  const typecheckIdx = desktopRuns.indexOf("npm --prefix desktop run typecheck");
+  const buildIdx = desktopRuns.indexOf("npm --prefix desktop run build");
+  assert.ok(typecheckIdx !== -1 && buildIdx !== -1 && typecheckIdx < buildIdx, "desktop typecheck must run before build");
+
+  // verify-and-pack 校验三端版本号（root package.json / desktop/package.json / Cargo.toml）与 tag 对齐
+  const versionStep = verifyPack.steps.find((s) => (s.name ?? "").includes("tri-manifest version"));
+  assert.ok(versionStep, "release.yml verify-and-pack must include tri-manifest version alignment step");
+  assert.ok(versionStep.run.includes("package.json"));
+  assert.ok(versionStep.run.includes("desktop/package.json"));
+  assert.ok(versionStep.run.includes("crates/equaxis-native/Cargo.toml"));
+});
+
+test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 100755 git mode", () => {
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
+  const cargoToml = fs.readFileSync(path.join(repoRoot, "crates", "equaxis-native", "Cargo.toml"), "utf8");
+  const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+
+  assert.equal(rootPkg.version, desktopPkg.version);
+  assert.equal(rootPkg.version, cargoVersion);
+
+  const equaxisEntry = path.join(repoRoot, "scripts", "equaxis.mjs");
+  assert.equal(fs.existsSync(equaxisEntry), true);
+  if (fs.existsSync(path.join(repoRoot, ".git"))) {
+    const stage = execFileSync("git", ["ls-files", "--stage", "scripts/equaxis.mjs"], {
+      cwd: repoRoot,
+      encoding: "utf8"
+    }).trim();
+    assert.match(stage, /^100755\s+/);
+  }
+});

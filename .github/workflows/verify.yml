@@ -14,9 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
+  core:
+    name: Verify Core (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -41,23 +42,22 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            desktop/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache pip packages
+        uses: actions/cache@v4
         with:
-          workspaces: crates/equaxis-native -> target
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || '~/.cache/pip' }}
+          key: ${{ runner.os }}-pip-debugpy-${{ hashFiles('.github/workflows/verify.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-debugpy-
 
       - name: Install Node dependencies
-        run: npm ci
-
-      - name: Install desktop dependencies
-        run: npm --prefix desktop ci
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Install DAP test dependency (debugpy)
         run: python -m pip install debugpy
@@ -65,31 +65,14 @@ jobs:
       - name: Type check & architecture dependency gates
         run: npm run check
 
-      - name: Shared Rust native core tests & release build
-        run: |
-          cargo test --manifest-path crates/equaxis-native/Cargo.toml
-          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
-
-      - name: Desktop type check
-        run: npm --prefix desktop run typecheck
-
       - name: Root Node test suite
         run: npm test
 
       - name: Vendored extensions test suite
         run: npm --prefix .pi/extensions/vendor/my-pi-setup test
 
-      - name: Desktop test suite
-        run: npm --prefix desktop test
-
       - name: Offline eval benchmark suite
         run: npm run eval:bench -- --json
-
-      - name: Desktop build
-        run: npm --prefix desktop run build
-
-      - name: Desktop smoke suite
-        run: npm run smoke:desktop
 
       - name: Protocol regression
         run: npm run test:protocols
@@ -125,3 +108,114 @@ jobs:
           }
           console.log(`npm pack hygiene OK: ${pack.id} (${pack.entryCount} files, ${pack.unpackedSize} bytes)`);
           EOF
+
+  native:
+    name: Build & Test Native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/equaxis-native -> target
+
+      - name: Shared Rust native core tests & release build
+        run: |
+          cargo test --manifest-path crates/equaxis-native/Cargo.toml
+          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: equaxis-native-${{ matrix.os }}
+          path: crates/equaxis-native/target/release/${{ runner.os == 'Windows' && 'equaxis-native.exe' || 'equaxis-native' }}
+          retention-days: 1
+          if-no-files-found: error
+
+  desktop:
+    name: Verify Desktop (${{ matrix.os }})
+    needs: [native]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Download native binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: equaxis-native-${{ matrix.os }}
+          path: crates/equaxis-native/target/release
+
+      - name: Restore native binary executable permission
+        if: runner.os != 'Windows'
+        shell: bash
+        run: chmod +x crates/equaxis-native/target/release/equaxis-native
+
+      - name: Cache Electron binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/electron/Cache' || '~/.cache/electron' }}
+          key: ${{ runner.os }}-electron-${{ hashFiles('desktop/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
+
+      - name: Install Node dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Windows live native sandbox test
+        if: runner.os == 'Windows'
+        env:
+          EQUAXIS_REQUIRE_NATIVE_SANDBOX: "1"
+        run: node --test --test-name-pattern="Windows live native" tests/sandbox-kernel.test.mjs
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci --prefer-offline --no-audit --no-fund
+
+      - name: Desktop type check
+        run: npm --prefix desktop run typecheck
+
+      - name: Desktop test suite
+        run: npm --prefix desktop test
+
+      - name: Desktop build
+        run: npm --prefix desktop run build
+
+      - name: Desktop smoke suite
+        run: npm run smoke:desktop
+
+  verify-summary:
+    name: Verify All
+    needs: [core, native, desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all upstream jobs succeeded
+        shell: bash
+        env:
+          CORE_RESULT: ${{ needs.core.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+        run: |
+          echo "core=$CORE_RESULT native=$NATIVE_RESULT desktop=$DESKTOP_RESULT"
+          if [ "$CORE_RESULT" != "success" ] || [ "$NATIVE_RESULT" != "success" ] || [ "$DESKTOP_RESULT" != "success" ]; then
+            echo "ERROR: Required verify job did not succeed (core=$CORE_RESULT, native=$NATIVE_RESULT, desktop=$DESKTOP_RESULT)" >&2
+            exit 1
+          fi

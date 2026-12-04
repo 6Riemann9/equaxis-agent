@@ -22,6 +22,7 @@ jobs:
   verify-and-pack:
     name: Verify manifests & pack tarball
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
@@ -39,9 +40,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-debugpy-${{ hashFiles('.github/workflows/release.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-debugpy-
+
       - name: Install Node dependencies & debugpy
         run: |
-          npm ci
+          npm ci --prefer-offline --no-audit --no-fund
           python -m pip install debugpy
 
       - name: Verify tri-manifest version alignment against tag
@@ -96,11 +105,13 @@ jobs:
         with:
           name: release-npm-tarball
           path: release-assets/*.tgz
+          retention-days: 7
           if-no-files-found: error
 
   build-native:
     name: Build equaxis-native (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -156,12 +167,14 @@ jobs:
         with:
           name: ${{ matrix.asset }}
           path: release-assets/${{ matrix.asset }}
+          retention-days: 7
           if-no-files-found: error
 
   build-desktop:
     name: Build Equaxis Desktop (${{ matrix.os }})
     needs: [verify-and-pack, build-native]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +182,8 @@ jobs:
           - os: windows-latest
             nativeAsset: equaxis-native-windows-x64.exe
             nativeBin: equaxis-native.exe
+            electronCache: ~/AppData/Local/electron/Cache
+            electronBuilderCache: ~/AppData/Local/electron-builder/Cache
             distScript: dist:win
             artifactGlob: |
               desktop/release/*.exe
@@ -177,12 +192,16 @@ jobs:
           - os: macos-latest
             nativeAsset: equaxis-native-macos-arm64
             nativeBin: equaxis-native
+            electronCache: ~/Library/Caches/electron
+            electronBuilderCache: ~/Library/Caches/electron-builder
             distScript: dist:mac
             artifactGlob: desktop/release/*.dmg
             artifactName: release-desktop-macos
           - os: ubuntu-latest
             nativeAsset: equaxis-native-linux-x64
             nativeBin: equaxis-native
+            electronCache: ~/.cache/electron
+            electronBuilderCache: ~/.cache/electron-builder
             distScript: dist:linux
             artifactGlob: desktop/release/*.AppImage
             artifactName: release-desktop-linux
@@ -229,9 +248,20 @@ jobs:
           console.log(`Ready for desktop packaging: ${dst}`);
           EOF
 
-      - name: Install desktop dependencies & build bundles
+      - name: Cache Electron & electron-builder
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ matrix.electronCache }}
+            ${{ matrix.electronBuilderCache }}
+          key: ${{ runner.os }}-electron-builder-${{ hashFiles('desktop/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-builder-
+
+      - name: Install desktop dependencies, typecheck & build bundles
         run: |
-          npm --prefix desktop ci
+          npm --prefix desktop ci --prefer-offline --no-audit --no-fund
+          npm --prefix desktop run typecheck
           npm --prefix desktop run build
 
       - name: Package Equaxis Desktop installer
@@ -243,6 +273,7 @@ jobs:
         with:
           name: ${{ matrix.artifactName }}
           path: ${{ matrix.artifactGlob }}
+          retention-days: 7
           if-no-files-found: error
 
   publish-release:
@@ -250,6 +281,7 @@ jobs:
     needs: [verify-and-pack, build-native, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -318,6 +350,7 @@ jobs:
     needs: [verify-and-pack, publish-release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
