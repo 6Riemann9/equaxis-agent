@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { classifyChangedPaths, isDocOrAssetPath } from "../.github/scripts/classify-changes.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const workflowsDir = path.join(repoRoot, ".github", "workflows");
@@ -228,6 +229,7 @@ function parseWorkflowYaml(text, fileName) {
           runsOn: "",
           timeoutMinutes: null,
           permissions: null,
+          outputs: {},
           matrixOs: [],
           matrixInclude: [],
           steps: []
@@ -254,6 +256,10 @@ function parseWorkflowYaml(text, fileName) {
       else if (key === "needs") {
         const arr = parseInlineArray(rest);
         currentJob.needs = arr ?? (rest ? [cleanScalar(rest)] : []);
+      } else if (key === "outputs") {
+        const parsed = parseKeyValueMap(i + 1, 6);
+        currentJob.outputs = parsed.map;
+        i = parsed.nextIndex;
       } else if (key === "permissions") {
         if (rest) {
           currentJob.permissions = cleanScalar(rest);
@@ -355,17 +361,35 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
   }
 });
 
-test("verify.yml splits core, native, desktop, and verify-summary with parallel execution and artifact handoff", () => {
+test("verify.yml configures path-filter changes, binary native cache, Windows deduplication, and verify-summary", () => {
   const { "verify.yml": verify } = loadAllWorkflows();
-  assert.deepEqual(Object.keys(verify.jobs), ["core", "native", "desktop", "verify-summary"]);
+  assert.deepEqual(Object.keys(verify.jobs), ["changes", "core", "native", "desktop", "verify-summary"]);
 
-  const { core, native: nativeJob, desktop, "verify-summary": summary } = verify.jobs;
+  const { changes, core, native: nativeJob, desktop, "verify-summary": summary } = verify.jobs;
 
-  // core 与 native 完全并行，desktop 仅依赖 native
-  assert.deepEqual(core.needs, []);
-  assert.deepEqual(nativeJob.needs, []);
-  assert.deepEqual(desktop.needs, ["native"]);
-  assert.deepEqual(summary.needs, ["core", "native", "desktop"]);
+  // 1. changes 前置检测（fetch-depth: 0 + 原生 git diff 分流脚本 + 5 路输出）
+  assert.deepEqual(changes.needs, []);
+  assert.equal(changes.runsOn, "ubuntu-latest");
+  assert.equal(changes.timeoutMinutes, 5);
+  assert.deepEqual(
+    Object.keys(changes.outputs).sort(),
+    ["docs_only", "native_changed", "run_core", "run_desktop", "run_native"]
+  );
+  const changesCheckout = changes.steps.find((s) => (s.uses ?? "").startsWith("actions/checkout@"));
+  assert.equal(changesCheckout?.with["fetch-depth"], "0");
+  const classifyStep = changes.steps.find((s) => (s.run ?? "").includes("node .github/scripts/classify-changes.mjs"));
+  assert.ok(classifyStep, "verify.yml changes must run .github/scripts/classify-changes.mjs");
+  assert.equal(classifyStep.env.PR_BASE_SHA, "${{ github.event.pull_request.base.sha }}");
+  assert.equal(classifyStep.env.PUSH_BEFORE_SHA, "${{ github.event.before }}");
+
+  // 2. 拓扑依赖与条件门槛
+  assert.deepEqual(core.needs, ["changes"]);
+  assert.equal(core.if, "needs.changes.outputs.run_core == 'true'");
+  assert.deepEqual(nativeJob.needs, ["changes"]);
+  assert.equal(nativeJob.if, "needs.changes.outputs.run_native == 'true' || needs.changes.outputs.run_desktop == 'true'");
+  assert.deepEqual(desktop.needs, ["changes", "native"]);
+  assert.equal(desktop.if, "needs.changes.outputs.run_desktop == 'true' && needs.native.result == 'success'");
+  assert.deepEqual(summary.needs, ["changes", "core", "native", "desktop"]);
   assert.equal(summary.if, "always()");
   assert.equal(summary.runsOn, "ubuntu-latest");
   assert.equal(summary.timeoutMinutes, 5);
@@ -377,46 +401,80 @@ test("verify.yml splits core, native, desktop, and verify-summary with parallel 
   assert.equal(nativeJob.timeoutMinutes, 20);
   assert.equal(desktop.timeoutMinutes, 20);
 
-  // core: 100755 校验、actions/cache@v4 缓存 pip（禁止 setup-python cache: pip）、offline npm ci 与完整门禁命令
+  // 3. core: debugpy-site 缓存 + PYTHONPATH 验证、Linux 跑平台无关项、双端保留 npm test 与 test:protocols
   const coreGitModeStep = core.steps.find((s) => (s.run ?? "").includes("git ls-files --stage scripts/equaxis.mjs"));
-  assert.ok(coreGitModeStep && coreGitModeStep.run.includes("100755"), "verify.yml core must check scripts/equaxis.mjs git mode 100755");
+  assert.ok(coreGitModeStep && coreGitModeStep.run.includes("100755"));
+  assert.equal(coreGitModeStep.if, "runner.os == 'Linux'");
 
   const coreSetupPython = core.steps.find((s) => (s.uses ?? "").startsWith("actions/setup-python@"));
   assert.ok(coreSetupPython, "verify.yml core must set up Python");
   assert.equal(coreSetupPython.with.cache, undefined, "setup-python must not use cache: pip without requirements file");
 
-  const corePipCache = core.steps.find(
-    (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("pip")
+  const debugpyCache = core.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("debugpy-site")
   );
-  assert.ok(corePipCache, "verify.yml core must cache pip directory via actions/cache@v4");
+  assert.ok(debugpyCache, "verify.yml core must cache ~/.equaxis-ci/debugpy-site");
+  assert.equal(debugpyCache.with.path, "~/.equaxis-ci/debugpy-site");
+  assert.ok((debugpyCache.with.key ?? "").includes("debugpy-site"));
 
-  const coreAllRuns = core.steps.map((s) => s.run ?? "").join("\n");
-  for (const requiredCmd of [
-    "npm ci --prefer-offline --no-audit --no-fund",
-    "python -m pip install debugpy",
+  const installDebugpy = core.steps.find((s) => (s.run ?? "").includes("pip install") && (s.run ?? "").includes("debugpy"));
+  assert.ok(installDebugpy, "verify.yml core must install debugpy into debugpy-site on cache miss");
+  assert.ok((installDebugpy.if ?? "").includes("cache-hit != 'true'"));
+
+  const verifyDebugpy = core.steps.find((s) => (s.run ?? "").includes("import debugpy.adapter"));
+  assert.ok(verifyDebugpy, "verify.yml core must inject PYTHONPATH and verify import debugpy.adapter");
+  assert.ok(verifyDebugpy.run.includes("GITHUB_ENV"));
+  assert.ok(verifyDebugpy.run.includes("PYTHONPATH"));
+
+  const linuxOnlyCoreSteps = [
     "npm run check",
-    "npm test",
     "npm --prefix .pi/extensions/vendor/my-pi-setup test",
     "npm run eval:bench -- --json",
-    "npm run test:protocols",
     "npm pack --dry-run --json"
-  ]) {
-    assert.ok(coreAllRuns.includes(requiredCmd), `verify.yml core missing command: ${requiredCmd}`);
+  ];
+  for (const cmd of linuxOnlyCoreSteps) {
+    const step = core.steps.find((s) => (s.run ?? "").includes(cmd));
+    assert.ok(step, `verify.yml core missing command: ${cmd}`);
+    assert.equal(step.if, "runner.os == 'Linux'", `verify.yml core step '${cmd}' should be Linux-only`);
   }
 
-  // native: rust-cache、cargo test/build、按 matrix os 上传且 retention-days: 1
+  for (const bothOsCmd of ["npm ci --prefer-offline --no-audit --no-fund", "npm test", "npm run test:protocols"]) {
+    const step = core.steps.find((s) => (s.run ?? "").includes(bothOsCmd));
+    assert.ok(step, `verify.yml core missing command: ${bothOsCmd}`);
+    assert.equal(step.if, undefined, `verify.yml core step '${bothOsCmd}' must run on both Linux and Windows`);
+  }
+
+  // 4. native: 精确二进制缓存（禁止 restore-keys）、条件执行 rust-cache/cargo、恢复与上传
+  const nativeBinCache = nativeJob.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("native-bin")
+  );
+  assert.ok(nativeBinCache, "verify.yml native must cache ~/.equaxis-ci/native-bin");
+  assert.equal(nativeBinCache.with.path, "~/.equaxis-ci/native-bin");
+  assert.ok((nativeBinCache.with.key ?? "").includes("hashFiles('crates/equaxis-native/**')"));
+  assert.equal(nativeBinCache.with["restore-keys"], undefined, "native binary cache must not use restore-keys");
+
   const nativeRustCache = nativeJob.steps.find((s) => (s.uses ?? "").startsWith("Swatinem/rust-cache@"));
   assert.ok(nativeRustCache, "verify.yml native must use Swatinem/rust-cache");
-  const nativeRuns = nativeJob.steps.map((s) => s.run ?? "").join("\n");
-  assert.ok(nativeRuns.includes("cargo test --manifest-path crates/equaxis-native/Cargo.toml"));
-  assert.ok(nativeRuns.includes("cargo build --release --manifest-path crates/equaxis-native/Cargo.toml"));
+  assert.ok((nativeRustCache.if ?? "").includes("native-bin-cache.outputs.cache-hit != 'true'"));
+  assert.ok((nativeRustCache.if ?? "").includes("needs.changes.outputs.native_changed == 'true'"));
+
+  const nativeBuild = nativeJob.steps.find((s) => (s.run ?? "").includes("cargo build --release --manifest-path crates/equaxis-native/Cargo.toml"));
+  assert.ok(nativeBuild && nativeBuild.run.includes("cargo test --manifest-path crates/equaxis-native/Cargo.toml"));
+  assert.ok((nativeBuild.if ?? "").includes("native-bin-cache.outputs.cache-hit != 'true'"));
+  assert.ok((nativeBuild.if ?? "").includes("needs.changes.outputs.native_changed == 'true'"));
+  assert.ok(nativeBuild.run.includes(".equaxis-ci/native-bin"));
+
+  const nativeRestore = nativeJob.steps.find((s) => (s.name ?? "").includes("Restore cached native binary"));
+  assert.ok(nativeRestore, "verify.yml native must restore cached binary on cache hit");
+  assert.ok((nativeRestore.if ?? "").includes("native-bin-cache.outputs.cache-hit == 'true'"));
+  assert.ok((nativeRestore.if ?? "").includes("needs.changes.outputs.native_changed != 'true'"));
 
   const nativeUpload = nativeJob.steps.find((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"));
   assert.ok(nativeUpload, "verify.yml native must upload binary artifact");
   assert.equal(nativeUpload.with["retention-days"], "1");
   assert.equal(nativeUpload.with.name, "equaxis-native-${{ matrix.os }}");
 
-  // desktop: 下载同一名称 artifact、非 Windows chmod +x、Electron 缓存、offline ci、typecheck/test/build/smoke
+  // 5. desktop: 下载 native、Linux-only typecheck、Windows live native 强制实测、双端 test/build/smoke
   const desktopDownload = desktop.steps.find((s) => (s.uses ?? "").startsWith("actions/download-artifact@"));
   assert.ok(desktopDownload, "verify.yml desktop must download native binary artifact");
   assert.equal(desktopDownload.with.name, nativeUpload.with.name, "desktop artifact download name must match native upload name");
@@ -432,12 +490,15 @@ test("verify.yml splits core, native, desktop, and verify-summary with parallel 
   assert.ok(electronCache.with.path.includes("~/.cache/electron"));
   assert.ok(electronCache.with.path.includes("AppData/Local/electron/Cache"));
 
+  const desktopTypecheck = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run typecheck"));
+  assert.ok(desktopTypecheck, "verify.yml desktop must include typecheck");
+  assert.equal(desktopTypecheck.if, "runner.os == 'Linux'");
+
   const desktopAllRuns = desktop.steps.map((s) => s.run ?? "").join("\n");
   for (const requiredCmd of [
     "npm ci --prefer-offline --no-audit --no-fund",
     'node --test --test-name-pattern="Windows live native" tests/sandbox-kernel.test.mjs',
     "npm --prefix desktop ci --prefer-offline --no-audit --no-fund",
-    "npm --prefix desktop run typecheck",
     "npm --prefix desktop test",
     "npm --prefix desktop run build",
     "npm run smoke:desktop"
@@ -450,13 +511,99 @@ test("verify.yml splits core, native, desktop, and verify-summary with parallel 
   assert.equal(winNativeStep.if, "runner.os == 'Windows'");
   assert.equal(winNativeStep.env.EQUAXIS_REQUIRE_NATIVE_SANDBOX, "1");
 
-  // verify-summary: 严格校验三路 result === success
-  const summaryStep = summary.steps.find((s) => (s.run ?? "").includes("CORE_RESULT") || (s.run ?? "").includes("needs.core.result"));
-  assert.ok(summaryStep, "verify-summary must validate upstream job results");
+  // 6. verify-summary: 核对 changes 成功且 RUN_* 与实际 *_RESULT 严格配对
+  const summaryStep = summary.steps.find((s) => (s.run ?? "").includes("CHANGES_RESULT"));
+  assert.ok(summaryStep, "verify-summary must validate changes and upstream job results");
+  assert.equal(summaryStep.env.CHANGES_RESULT, "${{ needs.changes.result }}");
+  assert.equal(summaryStep.env.RUN_CORE, "${{ needs.changes.outputs.run_core }}");
   assert.equal(summaryStep.env.CORE_RESULT, "${{ needs.core.result }}");
+  assert.equal(summaryStep.env.RUN_NATIVE, "${{ needs.changes.outputs.run_native }}");
   assert.equal(summaryStep.env.NATIVE_RESULT, "${{ needs.native.result }}");
+  assert.equal(summaryStep.env.RUN_DESKTOP, "${{ needs.changes.outputs.run_desktop }}");
   assert.equal(summaryStep.env.DESKTOP_RESULT, "${{ needs.desktop.result }}");
-  assert.ok(summaryStep.run.includes("success"));
+});
+
+test("classify-changes handles docs-only, mixed desktop/assets, native, workflow, and fail-closed fallbacks", () => {
+  // 纯文档与静态资产（PR 与 push main 均跳过重构建）
+  for (const eventName of ["pull_request", "push"]) {
+    assert.deepEqual(
+      classifyChangedPaths(["README.md", "README.zh-CN.md", "assets/equaxis-logo-dark.svg", "docs/guide.md"], {
+        eventName
+      }),
+      {
+        docs_only: true,
+        run_core: false,
+        run_native: false,
+        run_desktop: false,
+        native_changed: false
+      }
+    );
+  }
+
+  // .pi/** 等非根文档 markdown 绝对不可跳过（fail-closed）
+  assert.equal(isDocOrAssetPath(".pi/skills/demo.md"), false);
+  assert.equal(isDocOrAssetPath("desktop/README.md"), false);
+  assert.deepEqual(classifyChangedPaths([".pi/skills/demo.md"], { eventName: "pull_request" }), {
+    docs_only: false,
+    run_core: true,
+    run_native: true,
+    run_desktop: true,
+    native_changed: false
+  });
+
+  // 类似 PR #31：仅改 desktop/ + assets/ + README，需跑 core/native/desktop 但 native_changed=false（可复用缓存）
+  assert.deepEqual(
+    classifyChangedPaths(
+      ["README.md", "assets/equaxis-logo-dark.svg", "desktop/src/renderer/components/EquaxisMark.tsx"],
+      { eventName: "pull_request" }
+    ),
+    {
+      docs_only: false,
+      run_core: true,
+      run_native: true,
+      run_desktop: true,
+      native_changed: false
+    }
+  );
+
+  // 改动 Rust native 源码：native_changed=true（强制编译与测试）
+  assert.deepEqual(
+    classifyChangedPaths(["crates/equaxis-native/src/git_engine.rs"], { eventName: "pull_request" }),
+    {
+      docs_only: false,
+      run_core: true,
+      run_native: true,
+      run_desktop: true,
+      native_changed: true
+    }
+  );
+
+  // 改动 CI workflow/scripts：native_changed=true（强制完整验证流水线与编译路径）
+  assert.deepEqual(
+    classifyChangedPaths([".github/workflows/verify.yml"], { eventName: "pull_request" }),
+    {
+      docs_only: false,
+      run_core: true,
+      run_native: true,
+      run_desktop: true,
+      native_changed: true
+    }
+  );
+
+  // workflow_dispatch 与空列表/null 均 fail-closed 全量执行
+  for (const args of [
+    [["README.md"], { eventName: "workflow_dispatch" }],
+    [[], { eventName: "pull_request" }],
+    [null, { eventName: "push" }]
+  ]) {
+    assert.deepEqual(classifyChangedPaths(args[0], args[1]), {
+      docs_only: false,
+      run_core: true,
+      run_native: true,
+      run_desktop: true,
+      native_changed: true
+    });
+  }
 });
 
 test("pr.yml configures concurrency cancellation and 5-minute timeout", () => {
