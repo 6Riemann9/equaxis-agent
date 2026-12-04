@@ -12,6 +12,7 @@ import type {
   InlineReviewComment,
   ModelDescriptor,
   PermissionMode,
+  PromptImageAttachment,
   SessionDetailPayload,
   SlashCommandItem,
   ToolExecutionCard
@@ -128,6 +129,40 @@ interface ManagedSessionRuntime {
 
 const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
 const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-\[\]]+$/;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MAX_PROMPT_IMAGES = 8;
+const MAX_SINGLE_IMAGE_BASE64_LEN = 3_000_000;
+const MAX_TOTAL_IMAGE_BASE64_LEN = 3_800_000;
+const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export function sanitizePromptImages(
+  raw?: PromptImageAttachment[]
+): Array<{ type: "image"; data: string; mimeType: string }> {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const sanitized: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  let totalLen = 0;
+  for (const item of raw) {
+    if (
+      !item ||
+      item.type !== "image" ||
+      typeof item.data !== "string" ||
+      typeof item.mimeType !== "string"
+    ) {
+      continue;
+    }
+    const mimeType = item.mimeType.trim().toLowerCase();
+    if (!ALLOWED_IMAGE_MIMES.has(mimeType)) continue;
+    const data = item.data.trim().replace(/\s+/g, "");
+    if (!data || data.length > MAX_SINGLE_IMAGE_BASE64_LEN || !BASE64_BODY_RE.test(data)) {
+      continue;
+    }
+    if (totalLen + data.length > MAX_TOTAL_IMAGE_BASE64_LEN) break;
+    totalLen += data.length;
+    sanitized.push({ type: "image", data, mimeType });
+    if (sanitized.length >= MAX_PROMPT_IMAGES) break;
+  }
+  return sanitized;
+}
 
 export function validateExecutionEnv(raw: unknown): ExecutionEnv {
   if (raw === undefined || raw === null || raw === "") return "local";
@@ -1469,6 +1504,7 @@ export class AgentBridge {
     message: string;
     permissionMode: PermissionMode;
     reviewComments?: InlineReviewComment[];
+    images?: PromptImageAttachment[];
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
     executionEnv?: ExecutionEnv;
@@ -1584,7 +1620,12 @@ export class AgentBridge {
 
     try {
       const streamingBehavior = runtime.isRunning ? "steer" : undefined;
-      const disposition = await runtime.rpc.prompt(outgoing, undefined, streamingBehavior);
+      const rpcImages = sanitizePromptImages(params.images);
+      const disposition = await runtime.rpc.prompt(
+        outgoing,
+        rpcImages.length > 0 ? rpcImages : undefined,
+        streamingBehavior
+      );
       if (disposition === "started") {
         runtime.isRunning = true;
         this.emit({ sessionId: params.sessionId, type: "status", isRunning: true });

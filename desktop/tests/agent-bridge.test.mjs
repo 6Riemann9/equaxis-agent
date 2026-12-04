@@ -536,3 +536,89 @@ test("EquaxisServices.companionOverview skips missing store without disk writes 
     /not found/i
   );
 });
+
+test("AgentBridge.agentSend forwards sanitized images to rpc.prompt and filters invalid MIME types", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ab-images-"));
+  const policiesFile = path.join(tempDir, "connector-policies.json");
+  const mockCliPath = path.join(tempDir, "mock-pi-rpc.mjs");
+  const promptLogPath = path.join(tempDir, "prompt-log.jsonl");
+
+  writeConnectorPolicies({}, policiesFile);
+
+  fs.writeFileSync(
+    mockCliPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const logFile = path.join(process.cwd(), "prompt-log.jsonl");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    fs.appendFileSync(
+      logFile,
+      JSON.stringify({ message: cmd.message, images: cmd.images ?? null }) + "\\n",
+      "utf8"
+    );
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const nativeClient = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
+  });
+  const services = new EquaxisServices({ repoRoot });
+  const bridge = new AgentBridge({
+    repoRoot,
+    nativeClient,
+    services,
+    connectorPoliciesFile: policiesFile,
+    cliPath: mockCliPath
+  });
+
+  t.after(async () => {
+    await bridge.dispose();
+    await nativeClient.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const created = await bridge.sessionsCreate({ cwd: tempDir, permissionMode: "default" });
+
+  await bridge.agentSend({
+    sessionId: created.session.id,
+    cwd: tempDir,
+    sessionFile: created.session.path,
+    message: "describe this screenshot",
+    permissionMode: "default",
+    images: [
+      { type: "image", data: "aGVsbG8=", mimeType: "image/png", name: "ok.png" },
+      { type: "image", data: "PHN2Zz4=", mimeType: "image/svg+xml", name: "bad.svg" },
+      { type: "image", data: "not!base64", mimeType: "image/jpeg", name: "corrupt.jpg" }
+    ]
+  });
+
+  const entries = fs
+    .readFileSync(promptLogPath, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0].images, [
+    { type: "image", data: "aGVsbG8=", mimeType: "image/png" }
+  ]);
+});

@@ -31,6 +31,7 @@ import type {
   PermissionMode,
   PreviewServerState,
   PrivacyOverviewData,
+  PromptImageAttachment,
   PtyDataEvent,
   PtyExitEvent,
   PtySpawnResult,
@@ -305,6 +306,7 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
       message: string;
       permissionMode: PermissionMode;
       reviewComments?: InlineReviewComment[];
+      images?: PromptImageAttachment[];
       model?: { provider: string; modelId: string };
       thinkingLevel?: string;
       executionEnv?: ExecutionEnv;
