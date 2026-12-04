@@ -292,6 +292,11 @@ test("PreviewManager openTarget serves static HTML and relative assets, handles 
   await assert.rejects(() => manager.openTarget(workspace, outsideHtml), /outside authorized/i);
   await assert.rejects(() => manager.openTarget(workspace, "../outside/secret.html"), /outside authorized/i);
   await assert.rejects(() => manager.openTarget(workspace, "missing.html"), /does not exist/i);
+  await assert.rejects(() => manager.openTarget(workspace, "missing-dir/missing.html"), /does not exist/i);
+  await assert.rejects(
+    () => manager.openTarget(workspace, path.join(workspace, "abs-missing.html")),
+    /does not exist/i
+  );
   await assert.rejects(() => manager.openTarget(workspace, "https://example.com/"), /localhost\/loopback/i);
   await assert.rejects(() => manager.openTarget(workspace, "javascript:alert(1)"), /Unsupported preview/i);
 

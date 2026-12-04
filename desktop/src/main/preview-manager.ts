@@ -137,7 +137,23 @@ function resolveCanonicalPath(targetPath: string): string {
   try {
     return fs.realpathSync.native(resolved);
   } catch {
-    return resolved;
+    // 目标尚不存在时向上解析最近存在的祖先真实路径，避免 Windows RUNNER~1 短路径或 /tmp 符号链接导致误判越界
+    let probe = resolved;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        return resolved;
+      }
+      tail.unshift(path.basename(probe));
+      probe = parent;
+      try {
+        const realAncestor = fs.realpathSync.native(probe);
+        return tail.length > 0 ? path.join(realAncestor, ...tail) : realAncestor;
+      } catch {
+        // 继续向上探测存在的祖先目录
+      }
+    }
   }
 }
 
