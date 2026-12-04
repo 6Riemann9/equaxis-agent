@@ -1,5 +1,6 @@
-import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { evaluateDesktopPermissionMode, projectReliabilityConfigForMode } from "#protocol/permission";
+import { evaluateToolResultPromptInjection } from "#protocol/prompt-injection";
 import { sweepRegisteredChildren } from "#sandbox/process-tree";
 import { detectCurrentSandbox } from "#sandbox/probe";
 import { cleanupApprovals } from "../../src/approval-queue.mjs";
@@ -287,7 +288,13 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     if (contractRes && !contractRes.complete) {
       trace(ctx, "tool_result_contract_failed", { toolCallId: event.toolCallId, toolName: event.toolName, missing: contractRes.missing, warnings: contractRes.warnings, confidence: contractRes.confidence });
     }
+    const piGuard = evaluateToolResultPromptInjection(event, config.promptInjection) as { action: string; detected: boolean; audit?: Record<string, unknown>; result?: ToolResultEventResult };
+    if (piGuard.detected) {
+      if (piGuard.action === "block") state.blockedCalls += 1;
+      trace(ctx, "prompt_injection_detected", { toolCallId: event.toolCallId, action: piGuard.action, ...piGuard.audit });
+    }
     updateStatus(ctx);
+    if (piGuard.result) return piGuard.result;
   });
 
   pi.on("turn_end", async (event, ctx) => {

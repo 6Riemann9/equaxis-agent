@@ -71,7 +71,8 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     limits: { maxToolCallsPerTurn: 30, maxHighRiskCallsPerTurn: 3, maxRepairAttemptsPerError: 2, maxRepeatedCalls: 3 },
     toolRouting: { enabled: true, maxCandidates: 5 },
     costBrake: { enabled: true, maxSessionCostUsd: 2.0, warnAtFraction: 0.8 },
-    commandAllowlist: { enabled: true, extraCommands: [] }
+    commandAllowlist: { enabled: true, extraCommands: [] },
+    promptInjection: { enabled: true, mode: "warn", minSeverity: "medium" }
   },
   advisor: {
     enabled: false,

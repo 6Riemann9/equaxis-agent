@@ -417,6 +417,32 @@
               "type": "string"
             }
           }
+        },
+        "promptInjection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "warn",
+                "audit",
+                "block",
+                "off"
+              ]
+            },
+            "minSeverity": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            }
+          }
         }
       }
     },
