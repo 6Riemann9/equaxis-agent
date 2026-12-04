@@ -15,6 +15,7 @@
     "build": "npm run build:main && npm run build:renderer",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",
+    "test:e2e": "playwright test --config=playwright.config.ts",
     "dev": "node scripts/dev.mjs",
     "dev:web": "node dist/main/bridge-server.mjs",
     "start": "electron dist/main/index.mjs",
@@ -143,6 +144,7 @@
     "zustand": "^5.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/vite": "^4.1.0",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
