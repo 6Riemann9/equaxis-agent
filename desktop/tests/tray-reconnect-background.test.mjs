@@ -43,10 +43,23 @@ async function removeDirWithRetry(dirPath, options = {}) {
   }
 }
 
-// 严禁修改 desktop/tests/load-main.mjs：测试文件内独立使用 esbuild 编译至 os.tmpdir()
-const tmpBuildDir = fs.mkdtempSync(
-  path.join(os.tmpdir(), `equaxis-tray-reconnect-${process.pid}-`)
+// 严禁修改 desktop/tests/load-main.mjs：测试文件内独立使用 esbuild 编译至进程隔离缓存目录
+// 编译输出位于 desktop/node_modules/.cache 下，确保 Node ESM 能向上解析外部依赖 ws（兼容 Linux/Windows CI）
+const tmpBuildDir = path.join(
+  desktopRoot,
+  "node_modules",
+  ".cache",
+  `equaxis-tray-test-${process.pid}`
 );
+fs.mkdirSync(tmpBuildDir, { recursive: true });
+
+process.on("exit", () => {
+  try {
+    fs.rmSync(tmpBuildDir, { recursive: true, force: true });
+  } catch {
+    // 清理临时编译目录失败时忽略
+  }
+});
 
 after(async () => {
   await removeDirWithRetry(tmpBuildDir);
