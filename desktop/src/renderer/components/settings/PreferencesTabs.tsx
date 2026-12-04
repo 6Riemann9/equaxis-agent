@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
+  Bell,
   Check,
   Download,
   FolderCheck,
   FolderOpen,
   FolderPlus,
+  Globe,
   Lock,
+  MessageSquare,
   Monitor,
   RefreshCw,
   Shield,
@@ -105,8 +108,6 @@ function formatTokenCount(n: number): string {
 
 export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   const settings = useDesktopStore((s) => s.settings);
-  const brandTheme = useDesktopStore((s) => s.brandTheme);
-  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const isZh = settings.appearance.locale === "zh";
 
@@ -240,6 +241,38 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
         </div>
       </SettingSection>
 
+      <SettingSection title={isZh ? "语言与区域" : "Language & Region"}>
+        <SettingRow
+          title={translate(settings.appearance.locale, "settingsLanguage")}
+          control={
+            <SegmentedControl<"zh" | "en">
+              value={settings.appearance.locale}
+              onChange={(locale) => void updateSettings({ appearance: { locale } })}
+              options={[
+                { value: "zh", label: "简体中文" },
+                { value: "en", label: "English" }
+              ]}
+            />
+          }
+        />
+      </SettingSection>
+    </div>
+  );
+};
+
+/* -------------------------------------------------------------------------- */
+/* 1b. Appearance Tab                                                         */
+/* -------------------------------------------------------------------------- */
+
+export const AppearanceTab: React.FC = () => {
+  const settings = useDesktopStore((s) => s.settings);
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
+  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
+  const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const isZh = settings.appearance.locale === "zh";
+
+  return (
+    <div className="space-y-6">
       <SettingSection title={isZh ? "外观与排版" : "Appearance"}>
         <div className="space-y-3 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -355,20 +388,6 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                 );
               })}
             </div>
-          }
-        />
-
-        <SettingRow
-          title={translate(settings.appearance.locale, "settingsLanguage")}
-          control={
-            <SegmentedControl<"zh" | "en">
-              value={settings.appearance.locale}
-              onChange={(locale) => void updateSettings({ appearance: { locale } })}
-              options={[
-                { value: "zh", label: "简体中文" },
-                { value: "en", label: "English" }
-              ]}
-            />
           }
         />
 
@@ -1768,6 +1787,241 @@ export const ImportExportTab: React.FC = () => {
                 </button>
               )}
             </div>
+          }
+        />
+      </SettingSection>
+    </div>
+  );
+};
+
+/* -------------------------------------------------------------------------- */
+/* 10. Notifications Tab (Phase 1 entry + existing notifyAttention)           */
+/* -------------------------------------------------------------------------- */
+
+export const NotificationsTab: React.FC = () => {
+  const settings = useDesktopStore((s) => s.settings);
+  const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const isZh = settings.appearance.locale === "zh";
+
+  return (
+    <div className="space-y-6">
+      <SettingSection
+        title={isZh ? "桌面端提醒" : "Desktop notifications"}
+        description={
+          isZh
+            ? "阶段 3 将接入原生系统通知中心、提示音与按事件粒度订阅"
+            : "OS native banners, sound cues, and per-event filters arrive in Phase 3"
+        }
+      >
+        <SettingRow
+          icon={<Bell className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={isZh ? "需要关注时任务栏闪烁" : "Draw attention on notifications"}
+          description={
+            isZh
+              ? "会话需要审批或长耗时任务待处理时突出提醒窗口"
+              : "Highlight the app window when attention or approval is needed"
+          }
+          control={
+            <ToggleSwitch
+              checked={settings.code.notifyAttention}
+              label="Notify attention"
+              onChange={(notifyAttention) => void updateSettings({ code: { notifyAttention } })}
+            />
+          }
+        />
+      </SettingSection>
+
+      <SettingSection title={isZh ? "通知渠道规划" : "Upcoming notification channels"}>
+        <div className="space-y-1.5 px-4 py-3.5 text-[12px] text-[var(--text-secondary)]">
+          <div className="font-medium text-[var(--text-primary)]">
+            {isZh ? "计划支持（阶段 3）" : "Planned for Phase 3"}
+          </div>
+          <p className="leading-relaxed">
+            {isZh
+              ? "支持 Electron 原生弹窗、仅失焦提醒、提示音选择，以及与伴生通知模块（OS Toast / Telegram / ntfy / Webhook）的统一配置。"
+              : "Native OS notifications, unfocused-only gating, chime selection, and unified Webhook / Telegram / ntfy channels."}
+          </p>
+        </div>
+      </SettingSection>
+    </div>
+  );
+};
+
+/* -------------------------------------------------------------------------- */
+/* 11. Browser Tab (Phase 1 entry + Phase 4 roadmap)                          */
+/* -------------------------------------------------------------------------- */
+
+export const BrowserTab: React.FC = () => {
+  const locale = useDesktopStore((s) => s.locale);
+  const isZh = locale === "zh";
+
+  return (
+    <div className="space-y-6">
+      <SettingSection
+        title={isZh ? "浏览器执行能力" : "Browser runtime"}
+        description={
+          isZh
+            ? "当前仅支持本地 Dev Server 预览与静态网页抓取；阶段 4 将接入双模式托管浏览器"
+            : "Dual-mode Playwright & local Chrome/Edge CDP arrives in Phase 4"
+        }
+      >
+        <SettingRow
+          icon={<Globe className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={isZh ? "当前工作模式" : "Active browser mode"}
+          description={
+            isZh
+              ? "App Preview 仅限本地 127.0.0.1 / localhost；外网网页使用只读 web-crawler 扩展"
+              : "App Preview is scoped to loopback servers; external pages use static web-crawler"
+          }
+          control={
+            <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
+              {isZh ? "仅预览 & 静态抓取" : "Preview + Crawler"}
+            </span>
+          }
+        />
+      </SettingSection>
+
+      <SettingSection title={isZh ? "双模式路线图（阶段 4）" : "Dual-mode roadmap (Phase 4)"}>
+        <div className="space-y-1.5 px-4 py-3.5 text-[12px] text-[var(--text-secondary)]">
+          <div className="font-medium text-[var(--text-primary)]">
+            {isZh ? "托管 Playwright + 连接本机 Chrome / Edge CDP" : "Managed Playwright + Chrome/Edge CDP"}
+          </div>
+          <p className="leading-relaxed">
+            {isZh
+              ? "支持 JS 渲染页面、点击填表、截图、Console/Network 排查、本机登录态复用、域名白名单与代理配置。"
+              : "Full interactive navigation, screenshots, console/network diagnostics, local browser profile attachment via CDP, and domain allowlists."}
+          </p>
+        </div>
+      </SettingSection>
+    </div>
+  );
+};
+
+/* -------------------------------------------------------------------------- */
+/* 12. Projects & Unassigned Sessions Tabs (Phase 1 entries -> Phase 2 full)  */
+/* -------------------------------------------------------------------------- */
+
+export const ProjectsTab: React.FC = () => {
+  const cwd = useDesktopStore((s) => s.cwd);
+  const recentWorkspaces = useDesktopStore((s) => s.recentWorkspaces);
+  const switchWorkspace = useDesktopStore((s) => s.switchWorkspace);
+  const pickWorkspaceDirectory = useDesktopStore((s) => s.pickWorkspaceDirectory);
+  const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
+  const locale = useDesktopStore((s) => s.locale);
+  const isZh = locale === "zh";
+
+  const projects = useMemo(() => {
+    const out: string[] = [];
+    for (const item of [cwd, ...recentWorkspaces]) {
+      const clean = item?.trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+    return out;
+  }, [cwd, recentWorkspaces]);
+
+  return (
+    <div className="space-y-6">
+      <SettingSection
+        title={isZh ? "已打开项目列表" : "Projects"}
+        description={
+          isZh
+            ? "快速切换当前活动项目；阶段 2 将持久化项目注册表并开放单项目 .pi/equaxis.json 独立配置"
+            : "Switch active workspaces; Phase 2 adds persistence and per-project .pi/equaxis.json overrides"
+        }
+        action={
+          <button
+            type="button"
+            onClick={() => void pickWorkspaceDirectory()}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+          >
+            <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span>{isZh ? "打开项目..." : "Open project..."}</span>
+          </button>
+        }
+      >
+        {projects.length === 0 ? (
+          <div className="px-4 py-6 text-center text-[12px] text-[var(--text-muted)]">
+            {isZh ? "暂未打开任何工作区目录" : "No workspace folders opened yet"}
+          </div>
+        ) : (
+          projects.map((projPath) => {
+            const active = projPath === cwd;
+            const folderName = projPath.split(/[\\/]/).filter(Boolean).pop() || projPath;
+            return (
+              <div
+                key={projPath}
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[12px]"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <FolderCheck
+                    className={`h-4 w-4 shrink-0 ${
+                      active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
+                    }`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-medium text-[var(--text-primary)]">
+                        {folderName}
+                      </span>
+                      {active && (
+                        <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                          {isZh ? "当前活动" : "Active"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                      {projPath}
+                    </div>
+                  </div>
+                </div>
+                {!active && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await switchWorkspace(projPath);
+                      setSettingsOpen(false);
+                    }}
+                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                  >
+                    {isZh ? "切换工作区" : "Switch"}
+                  </button>
+                )}
+              </div>
+            );
+          })
+        )}
+      </SettingSection>
+    </div>
+  );
+};
+
+export const UnassignedSessionsTab: React.FC = () => {
+  const sessions = useDesktopStore((s) => s.sessions);
+  const locale = useDesktopStore((s) => s.locale);
+  const isZh = locale === "zh";
+
+  return (
+    <div className="space-y-6">
+      <SettingSection
+        title={isZh ? "未归属项目 / 会话管理" : "Unassigned & Orphan Sessions"}
+        description={
+          isZh
+            ? "阶段 2 将汇集全量跨项目与目录失效的孤立会话，支持永久删除、重新归属项目与批量清理"
+            : "Phase 2 brings global session aggregation, project reassignment, and permanent JSONL deletion"
+        }
+      >
+        <SettingRow
+          icon={<MessageSquare className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={isZh ? "当前工作区已加载会话数" : "Sessions in active workspace"}
+          description={
+            isZh
+              ? "目前侧栏按当前活动目录加载历史会话；全量索引与清理入口将在下一步补齐"
+              : "Currently scoped to active workspace; full cross-project browser arriving next"
+          }
+          control={
+            <span className="tabular-nums rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[12px] font-semibold text-[var(--text-primary)]">
+              {sessions.length}
+            </span>
           }
         />
       </SettingSection>

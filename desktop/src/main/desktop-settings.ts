@@ -150,6 +150,8 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       archiveInactiveSessions: "never",
       worktreeLocation: "inside-project",
       autoSwitchModels: true,
+      fallbackProvider: "",
+      fallbackModel: "",
       outputStyle: "default"
     },
     cowork: {
@@ -282,6 +284,12 @@ function sanitizeSettingsWithBase(
       out.code.worktreeLocation = c.worktreeLocation;
     }
     if (typeof c.autoSwitchModels === "boolean") out.code.autoSwitchModels = c.autoSwitchModels;
+    if (typeof c.fallbackProvider === "string") {
+      out.code.fallbackProvider = c.fallbackProvider.trim().slice(0, 120);
+    }
+    if (typeof c.fallbackModel === "string") {
+      out.code.fallbackModel = c.fallbackModel.trim().slice(0, 120);
+    }
     if (isEnumValue(VALID_OUTPUT_STYLES, c.outputStyle)) out.code.outputStyle = c.outputStyle;
   }
 

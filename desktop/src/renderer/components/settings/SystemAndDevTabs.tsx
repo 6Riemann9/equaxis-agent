@@ -75,7 +75,6 @@ export const SystemTab: React.FC = () => {
   const engineOk = Boolean(bootstrap?.engineHealth?.ok);
   const api = getDesktopClient();
 
-  const [recordingShortcut, setRecordingShortcut] = useState(false);
   const [manageStorage, setManageStorage] = useState(false);
   const [storage, setStorage] = useState<StorageStatsData | null>(null);
   const [loadingStorage, setLoadingStorage] = useState(false);
@@ -109,21 +108,9 @@ export const SystemTab: React.FC = () => {
     }
   };
 
-  const shortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
-    { keys: "Ctrl/Cmd + K", descZh: "打开命令面板与文件搜索", descEn: "Open Command Palette & file search" },
-    { keys: "Ctrl/Cmd + B", descZh: "展开 / 收起侧栏", descEn: "Toggle sidebar" },
-    { keys: "Shift + Tab", descZh: "切换权限模式", descEn: "Cycle permission mode" },
-    { keys: "Ctrl/Cmd + `", descZh: "展开 / 关闭集成终端", descEn: "Toggle terminal pane" },
-    { keys: "Ctrl/Cmd + ;", descZh: "展开 / 关闭 Side chat", descEn: "Toggle Side chat pane" },
-    { keys: "Ctrl/Cmd + O", descZh: "切换消息详略模式", descEn: "Cycle verbosity" },
-    { keys: "Ctrl/Cmd + S", descZh: "保存当前文件", descEn: "Save active file" },
-    { keys: "Ctrl/Cmd + Click", descZh: "分屏对比会话", descEn: "Compare session side-by-side" },
-    { keys: "Enter / Shift+Enter", descZh: "发送 / 换行", descEn: "Send / Newline" }
-  ];
-
   return (
     <div className="space-y-6">
-      <SettingSection title={isZh ? "应用与系统集成" : "System"}>
+      <SettingSection title={isZh ? "应用与系统集成" : "App settings"}>
         <SettingRow
           title={isZh ? "桌面端与核心引擎版本" : "Desktop app version"}
           description={
@@ -149,51 +136,6 @@ export const SystemTab: React.FC = () => {
               label="Run on startup"
               onChange={(runOnStartup) => void updateSettings({ system: { runOnStartup } })}
             />
-          }
-        />
-
-        <SettingRow
-          title={isZh ? "Quick Entry 全局唤起快捷键" : "Quick Entry keyboard shortcut"}
-          control={
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setRecordingShortcut(true)}
-                onBlur={() => setRecordingShortcut(false)}
-                onKeyDown={(e) => {
-                  if (!recordingShortcut) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const combo = keyEventToAccelerator(e);
-                  if (!combo) return;
-                  setRecordingShortcut(false);
-                  if (combo !== "__CANCEL__") {
-                    void updateSettings({ system: { quickEntryShortcut: combo } });
-                  }
-                }}
-                className={`flex h-8 min-w-[152px] items-center justify-center rounded-lg border px-3 font-mono text-[12px] transition-colors ${
-                  recordingShortcut
-                    ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/60"
-                }`}
-              >
-                {recordingShortcut
-                  ? isZh
-                    ? "请按下组合键..."
-                    : "Press shortcut..."
-                  : settings.system.quickEntryShortcut || (isZh ? "点击录制快捷键" : "Record shortcut")}
-              </button>
-              {settings.system.quickEntryShortcut && (
-                <button
-                  type="button"
-                  title={isZh ? "清除快捷键" : "Clear shortcut"}
-                  onClick={() => void updateSettings({ system: { quickEntryShortcut: "" } })}
-                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
           }
         />
 
@@ -301,9 +243,92 @@ export const SystemTab: React.FC = () => {
           </div>
         )}
       </SettingSection>
+    </div>
+  );
+};
 
-      {/* 完整快捷键速查表（原 Shortcuts 栏功能完整保留） */}
-      <SettingSection title={isZh ? "工作台快捷键" : "Keyboard shortcuts"}>
+/* -------------------------------------------------------------------------- */
+/* 7b. Shortcuts Tab                                                          */
+/* -------------------------------------------------------------------------- */
+
+export const ShortcutsTab: React.FC = () => {
+  const settings = useDesktopStore((s) => s.settings);
+  const updateSettings = useDesktopStore((s) => s.updateSettings);
+
+  const locale = settings.appearance.locale;
+  const isZh = locale === "zh";
+  const [recordingShortcut, setRecordingShortcut] = useState(false);
+
+  const shortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
+    { keys: "Ctrl/Cmd + K", descZh: "打开命令面板与文件搜索", descEn: "Open Command Palette & file search" },
+    { keys: "Ctrl/Cmd + B", descZh: "展开 / 收起侧栏", descEn: "Toggle sidebar" },
+    { keys: "Ctrl/Cmd + N", descZh: "新建会话（规划期绑定）", descEn: "New session" },
+    { keys: "Shift + Tab", descZh: "切换权限模式", descEn: "Cycle permission mode" },
+    { keys: "Ctrl/Cmd + `", descZh: "展开 / 关闭集成终端", descEn: "Toggle terminal pane" },
+    { keys: "Ctrl/Cmd + ;", descZh: "展开 / 关闭 Side chat", descEn: "Toggle Side chat pane" },
+    { keys: "Ctrl/Cmd + O", descZh: "切换消息详略模式", descEn: "Cycle verbosity" },
+    { keys: "Ctrl/Cmd + S", descZh: "保存当前文件", descEn: "Save active file" },
+    { keys: "Ctrl/Cmd + Click", descZh: "分屏对比会话", descEn: "Compare session side-by-side" },
+    { keys: "Enter / Shift+Enter", descZh: "发送 / 换行", descEn: "Send / Newline" }
+  ];
+
+  return (
+    <div className="space-y-6">
+      <SettingSection
+        title={isZh ? "全局唤起键" : "Global trigger"}
+        description={
+          isZh
+            ? "阶段 3 将继续开放全部工作台快捷键自定义录制与冲突校验"
+            : "Per-action workbench keybinding customization arrives in Phase 3"
+        }
+      >
+        <SettingRow
+          title={isZh ? "Quick Entry 全局唤起快捷键" : "Quick Entry keyboard shortcut"}
+          control={
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setRecordingShortcut(true)}
+                onBlur={() => setRecordingShortcut(false)}
+                onKeyDown={(e) => {
+                  if (!recordingShortcut) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const combo = keyEventToAccelerator(e);
+                  if (!combo) return;
+                  setRecordingShortcut(false);
+                  if (combo !== "__CANCEL__") {
+                    void updateSettings({ system: { quickEntryShortcut: combo } });
+                  }
+                }}
+                className={`flex h-8 min-w-[152px] items-center justify-center rounded-lg border px-3 font-mono text-[12px] transition-colors ${
+                  recordingShortcut
+                    ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/60"
+                }`}
+              >
+                {recordingShortcut
+                  ? isZh
+                    ? "请按下组合键..."
+                    : "Press shortcut..."
+                  : settings.system.quickEntryShortcut || (isZh ? "点击录制快捷键" : "Record shortcut")}
+              </button>
+              {settings.system.quickEntryShortcut && (
+                <button
+                  type="button"
+                  title={isZh ? "清除快捷键" : "Clear shortcut"}
+                  onClick={() => void updateSettings({ system: { quickEntryShortcut: "" } })}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          }
+        />
+      </SettingSection>
+
+      <SettingSection title={isZh ? "工作台快捷键" : "Workbench keyboard shortcuts"}>
         {shortcuts.map((item) => (
           <div
             key={item.keys}

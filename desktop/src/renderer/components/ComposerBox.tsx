@@ -1805,6 +1805,20 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                   })
                 )}
               </div>
+              <div className="mt-1 border-t border-[var(--border-subtle)] pt-1">
+                <button
+                  type="button"
+                  data-testid="composer-manage-models-btn"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    openSettingsAt("models");
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span>{isZh ? "管理模型与服务商…" : "Manage models & providers…"}</span>
+                  <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                </button>
+              </div>
             </div>
           </div>
         )}

@@ -20,6 +20,7 @@ import type {
 import { defaultConnectorPoliciesPath, readConnectorPolicies } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import type { EquaxisServices } from "./equaxis-services.js";
+import { readUserDefinedModels } from "./model-config-service.js";
 import type { NativeClient } from "./native-client.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 import {
@@ -1684,44 +1685,72 @@ export class AgentBridge {
   }
 
   async modelsList(): Promise<ModelDescriptor[]> {
-    // 优先询问运行中的 RpcClient，若无活跃进程则直接聚合根仓模型目录（冷启动即用）
+    const merged = new Map<string, ModelDescriptor>();
+    const addModel = (m: ModelDescriptor) => {
+      const key = `${m.provider}::${m.id}`;
+      const prev = merged.get(key);
+      if (!prev) {
+        merged.set(key, m);
+        return;
+      }
+      merged.set(key, {
+        ...prev,
+        ...m,
+        name: m.name || prev.name,
+        contextWindow: m.contextWindow ?? prev.contextWindow,
+        reasoning: m.reasoning ?? prev.reasoning
+      });
+    };
+
+    // 优先询问运行中的 RpcClient，若无活跃进程则回落根仓模型目录
+    let loadedFromRuntime = false;
     for (const runtime of this.runtimes.values()) {
       try {
         const models = await runtime.rpc.getAvailableModels();
         if (Array.isArray(models) && models.length > 0) {
-          return models.map((m) => ({
-            provider: String(m.provider),
-            id: String(m.id),
-            name: String(m.name ?? m.id),
-            contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : undefined,
-            reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined
-          }));
+          for (const m of models) {
+            addModel({
+              provider: String(m.provider),
+              id: String(m.id),
+              name: String(m.name ?? m.id),
+              contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : undefined,
+              reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined
+            });
+          }
+          loadedFromRuntime = true;
+          break;
         }
       } catch {
         // try next or fallback to local catalog
       }
     }
 
-    try {
-      const modelSlots = await importRepoModule<{
-        loadModelCatalog: () => Map<string, Map<string, { name?: string | null }>>;
-        hasCredentials: (provider: string) => { ok: boolean };
-      }>("src/model-slots.mjs", this.repoRoot);
-      const catalog = modelSlots.loadModelCatalog();
-      const descriptors: ModelDescriptor[] = [];
-      for (const [provider, models] of catalog.entries()) {
-        for (const [id, info] of models.entries()) {
-          descriptors.push({
-            provider,
-            id,
-            name: info?.name || id
-          });
+    if (!loadedFromRuntime) {
+      try {
+        const modelSlots = await importRepoModule<{
+          loadModelCatalog: () => Map<string, Map<string, { name?: string | null }>>;
+        }>("src/model-slots.mjs", this.repoRoot);
+        const catalog = modelSlots.loadModelCatalog();
+        for (const [provider, models] of catalog.entries()) {
+          for (const [id, info] of models.entries()) {
+            addModel({
+              provider,
+              id,
+              name: info?.name || id
+            });
+          }
         }
+      } catch {
+        // ignore catalog read errors
       }
-      return descriptors.slice(0, 200);
-    } catch {
-      return [];
     }
+
+    // 始终叠加用户最新在 ~/.pi/agent/models.json 新增/修改的自定义模型（无需重启运行中 Agent）
+    for (const userModel of readUserDefinedModels()) {
+      addModel(userModel);
+    }
+
+    return [...merged.values()].slice(0, 260);
   }
 
   async commandsList(params: { cwd: string }): Promise<SlashCommandItem[]> {

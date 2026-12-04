@@ -26,7 +26,9 @@ import type {
   MemoryGraphData,
   MemorySearchItem,
   MemoryStatsData,
+  ModelConnectionTestResult,
   ModelDescriptor,
+  ModelsConfigSnapshot,
   PermissionCheckResult,
   PermissionMode,
   PreviewServerState,
@@ -372,6 +374,15 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     extensionsUpdate: (params) => rpcCall<ExtensionsListData>("extensionsUpdate", params),
     settingsExport: (params) => rpcCall<SettingsExportBundle>("settingsExport", params),
     settingsImport: (params) => rpcCall<SettingsImportResult>("settingsImport", params),
+
+    modelsConfigGet: (params) => rpcCall<ModelsConfigSnapshot>("modelsConfigGet", params),
+    modelsProviderUpsert: (params) =>
+      rpcCall<ModelsConfigSnapshot>("modelsProviderUpsert", params),
+    modelsProviderDelete: (params) =>
+      rpcCall<ModelsConfigSnapshot>("modelsProviderDelete", params),
+    modelsSlotUpdate: (params) => rpcCall<ModelsConfigSnapshot>("modelsSlotUpdate", params),
+    modelsProviderTest: (params) =>
+      rpcCall<ModelConnectionTestResult>("modelsProviderTest", params),
 
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");

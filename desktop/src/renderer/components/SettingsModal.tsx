@@ -2,11 +2,18 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowDownToLine,
   ArrowRight,
+  Bell,
   Blocks,
   Code2,
+  Cpu,
   FileCode2,
+  FolderKanban,
   Gauge,
+  Globe,
+  Keyboard,
+  MessageSquare,
   Monitor,
+  Palette,
   Puzzle,
   Search,
   Server,
@@ -20,45 +27,65 @@ import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 import { ConnectorsTab, PluginsTab, SkillsTab } from "./settings/CustomizeTabs";
+import { ModelsTab } from "./settings/ModelsTab";
 import {
+  AppearanceTab,
+  BrowserTab,
   CodeTab,
   CoworkTab,
   GeneralTab,
   ImportExportTab,
+  NotificationsTab,
   PrivacyTab,
+  ProjectsTab,
+  UnassignedSessionsTab,
   UsageTab
 } from "./settings/PreferencesTabs";
-import { DeveloperTab, SshRemoteTab, SystemTab } from "./settings/SystemAndDevTabs";
+import { DeveloperTab, ShortcutsTab, SshRemoteTab, SystemTab } from "./settings/SystemAndDevTabs";
 
 export type SettingsTabId =
   | "general"
+  | "system"
+  | "appearance"
+  | "shortcuts"
+  | "notifications"
+  | "models"
+  | "browser"
   | "privacy"
   | "usage"
   | "code"
   | "cowork"
   | "import-export"
-  | "system"
   | "ssh"
   | "developer"
   | "skills"
   | "connectors"
-  | "plugins";
+  | "plugins"
+  | "projects"
+  | "unassigned";
 
 interface NavItem {
   id: SettingsTabId;
   labelKey:
     | "settingsTabGeneral"
+    | "settingsTabSystem"
+    | "settingsTabAppearance"
+    | "settingsTabShortcuts"
+    | "settingsTabNotifications"
+    | "settingsTabModels"
+    | "settingsTabBrowser"
     | "settingsTabPrivacy"
     | "settingsTabUsage"
     | "settingsTabCode"
     | "settingsTabCowork"
     | "settingsTabImportExport"
-    | "settingsTabSystem"
     | "settingsTabSsh"
     | "settingsTabDeveloper"
     | "settingsTabSkills"
     | "settingsTabConnectors"
-    | "settingsTabPlugins";
+    | "settingsTabPlugins"
+    | "settingsTabProjects"
+    | "settingsTabUnassigned";
   icon: React.ReactNode;
 }
 
@@ -74,10 +101,24 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "avatar", tab: "general", titleZh: "头像与显示名称", titleEn: "Avatar & Display Name", keywords: "profile name avatar 个人资料 头像 昵称" },
   { id: "work-role", tab: "general", titleZh: "工作角色", titleEn: "Work Role", keywords: "role work engineering 职业 角色" },
   { id: "global-instr", tab: "general", titleZh: "全局给 Equaxis 的指令", titleEn: "Instructions for Equaxis", keywords: "prompt system instructions 全局指令 偏好" },
-  { id: "theme", tab: "general", titleZh: "主题模式 (系统 / 浅色 / 深色)", titleEn: "Theme (System / Light / Dark)", keywords: "dark light system obsidian porcelain 主题 暗色 浅色" },
-  { id: "accent", tab: "general", titleZh: "品牌强调色 (玉青 / 钴蓝 / 翡翠 / 琥珀)", titleEn: "Accent Color", keywords: "accent color teal cobalt emerald amber 强调色 配色" },
   { id: "language", tab: "general", titleZh: "界面语言 (简体中文 / English)", titleEn: "Language", keywords: "locale chinese english 语言 中文 英文" },
-  { id: "fonts", tab: "general", titleZh: "界面字体 / 回复字体 / 字号 / 动效", titleEn: "Interface & Response Fonts / Text Size / Motion", keywords: "font serif sans mono size motion reduced 字体 大小 动画" },
+
+  { id: "sys-version", tab: "system", titleZh: "版本、开机自启、系统托盘与防休眠", titleEn: "Version, Startup, Tray & Awake", keywords: "version startup tray awake 应用设置 版本 自启 托盘 唤醒" },
+  { id: "sys-storage", tab: "system", titleZh: "本机存储空间分析与日志缓存清理", titleEn: "Storage Management & Cache Cleanup", keywords: "storage disk clear logs cache 存储 磁盘 清理 缓存 日志" },
+
+  { id: "theme", tab: "appearance", titleZh: "主题模式 (曜石 / 瓷青 / 宣纸 / 系统)", titleEn: "Theme (Obsidian / Celadon / Atelier / System)", keywords: "dark light system obsidian celadon atelier 主题 外观 暗色 浅色" },
+  { id: "accent", tab: "appearance", titleZh: "品牌强调色 (原色 / 钴蓝 / 翡翠 / 琥珀)", titleEn: "Accent Color", keywords: "accent color teal cobalt emerald amber 强调色 配色 外观" },
+  { id: "fonts", tab: "appearance", titleZh: "界面字体 / 回复字体 / 字号 / 动效", titleEn: "Interface & Response Fonts / Text Size / Motion", keywords: "font serif sans mono size motion reduced 字体 大小 动画 外观" },
+
+  { id: "quick-entry", tab: "shortcuts", titleZh: "Quick Entry 全局唤起快捷键", titleEn: "Quick Entry Global Shortcut", keywords: "shortcut hotkey quick entry 快捷键 全局" },
+  { id: "sys-shortcuts", tab: "shortcuts", titleZh: "工作台键盘快捷键速查表", titleEn: "Workbench Keyboard Shortcuts", keywords: "shortcuts keybindings ctrl+k shift+tab 快捷键 速查" },
+
+  { id: "notify-attention", tab: "notifications", titleZh: "任务栏闪烁与系统通知提醒", titleEn: "Taskbar Attention & Notifications", keywords: "notifications alert flash chime webhook 通知 提醒 声音" },
+
+  { id: "model-providers", tab: "models", titleZh: "模型服务商 (API Key / Base URL / 自定义模型)", titleEn: "Model Providers, API Keys & Custom Models", keywords: "models provider api key base url openai anthropic deepseek ollama gateway 模型 配置 服务商 密钥 中转" },
+  { id: "model-slots", tab: "models", titleZh: "模型槽位 (main / dream / advisor) 与备用模型", titleEn: "Model Slots & Fallback Model", keywords: "slots main dream advisor fallback 模型槽位 默认模型 备用" },
+
+  { id: "browser-mode", tab: "browser", titleZh: "浏览器模式与 Playwright / CDP 路线", titleEn: "Browser Runtime & Playwright / CDP", keywords: "browser playwright cdp chrome preview 浏览器 网页" },
 
   { id: "privacy-endpoint", tab: "privacy", titleZh: "推理端点与本地数据边界", titleEn: "Inference Endpoint & Data Boundary", keywords: "privacy endpoint provider telemetry otlp 隐私 端点 遥测" },
   { id: "privacy-toggles", tab: "privacy", titleZh: "脱敏 / 本地遥测 / 启动检查更新", titleEn: "Redact Diagnostics / Local Telemetry / Update Check", keywords: "redact telemetry updates 脱敏 更新" },
@@ -90,8 +131,8 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "code-font", tab: "code", titleZh: "代码字体与字号 (终端 & Diff)", titleEn: "Code Font & Size", keywords: "monospace font size terminal codeblock 代码字体 字号 终端" },
   { id: "transcript-layout", tab: "code", titleZh: "对话宽度与默认思考展开视图", titleEn: "Transcript Width & Default View", keywords: "narrow wide full thinking verbose 宽度 思考过程" },
   { id: "code-bypass", tab: "code", titleZh: "允许沙箱内 Bypass 权限模式", titleEn: "Allow Bypass Permissions Mode", keywords: "bypass sandbox permissions 跳过" },
-  { id: "code-parallel", tab: "code", titleZh: "多智能体并行工作流 / 任务栏提醒 / 防休眠", titleEn: "Parallel Workflows / Attention / Keep Awake", keywords: "parallel flash attention battery awake 并行 提醒 电池 休眠" },
-  { id: "code-sessions", tab: "code", titleZh: "自动归档 / Worktree 位置 / 备用模型 / 输出风格", titleEn: "Archive / Worktree Location / Auto Switch / Output Style", keywords: "archive worktree model fallback output style concise technical 归档 输出风格" },
+  { id: "code-parallel", tab: "code", titleZh: "多智能体并行工作流与防休眠", titleEn: "Parallel Workflows & Keep Awake", keywords: "parallel battery awake 并行 电池 休眠" },
+  { id: "code-sessions", tab: "code", titleZh: "自动归档 / Worktree 位置 / 输出风格", titleEn: "Archive / Worktree Location / Output Style", keywords: "archive worktree output style concise technical 归档 输出风格" },
 
   { id: "cowork-dir", tab: "cowork", titleZh: "Cowork 文件与产物目录", titleEn: "Cowork Files Directory", keywords: "artifacts directory folder 目录 产物" },
   { id: "cowork-trust", tab: "cowork", titleZh: "受信任的 Cowork 文件夹", titleEn: "Trusted Cowork Folders", keywords: "trusted folders whitelist 信任 文件夹" },
@@ -100,10 +141,6 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "export", tab: "import-export", titleZh: "导出设置与策略 JSON 备份", titleEn: "Export Settings Bundle", keywords: "export backup json 导出 备份" },
   { id: "import", tab: "import-export", titleZh: "导入恢复本地 JSON 配置", titleEn: "Import Settings Bundle", keywords: "import restore json 导入 恢复" },
 
-  { id: "sys-version", tab: "system", titleZh: "版本、自启动、Quick Entry 全局快捷键", titleEn: "Version, Startup, Quick Entry Shortcut", keywords: "version startup shortcut hotkey tray awake 版本 自启 快捷键 托盘 唤醒" },
-  { id: "sys-storage", tab: "system", titleZh: "本机存储空间分析与日志缓存清理", titleEn: "Storage Management & Cache Cleanup", keywords: "storage disk clear logs cache 存储 磁盘 清理 缓存 日志" },
-  { id: "sys-shortcuts", tab: "system", titleZh: "工作台键盘快捷键速查表", titleEn: "Workbench Keyboard Shortcuts", keywords: "shortcuts keybindings ctrl+k shift+tab 快捷键 速查" },
-
   { id: "ssh-env", tab: "ssh", titleZh: "执行环境 (Local / Cloud / SSH) 与主机配置", titleEn: "Execution Environment & SSH Hosts", keywords: "ssh host local cloud remote 远程 主机" },
 
   { id: "dev-mcp", tab: "developer", titleZh: "Local MCP Servers 添加与 JSON 配置", titleEn: "Local MCP Servers & Edit Config", keywords: "mcp server stdio http json config 开发者" },
@@ -111,22 +148,32 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
 
   { id: "skills-manage", tab: "skills", titleZh: "SKILL.md 技能创建、编辑、删除与斜杠命令", titleEn: "Manage SKILL.md & Slash Commands", keywords: "skill markdown slash command 技能 斜杠" },
   { id: "connectors-builtin", tab: "connectors", titleZh: "Built-in tools 与 Equaxis 连接器权限策略", titleEn: "Built-in Tools & Connector Policies", keywords: "connectors web search fetch shell allow ask block 连接器 工具策略" },
-  { id: "plugins-ext", tab: "plugins", titleZh: "Equaxis Extensions / Plugins 合约启停", titleEn: "Equaxis Extensions & Fatal Protection", keywords: "plugins extensions contracts fatal 插件 扩展" }
+  { id: "plugins-ext", tab: "plugins", titleZh: "Equaxis Extensions / Plugins 合约启停", titleEn: "Equaxis Extensions & Fatal Protection", keywords: "plugins extensions contracts fatal 插件 扩展" },
+
+  { id: "projects-list", tab: "projects", titleZh: "项目列表与工作区切换", titleEn: "Projects & Workspace Switching", keywords: "projects workspace folder equaxis.json 项目 工作区" },
+  { id: "unassigned-sessions", tab: "unassigned", titleZh: "未归属项目与全量会话治理", titleEn: "Unassigned & Orphan Sessions", keywords: "unassigned orphan sessions delete 会话 未归属 删除" }
 ];
 
 const VALID_TAB_IDS = new Set<SettingsTabId>([
   "general",
+  "system",
+  "appearance",
+  "shortcuts",
+  "notifications",
+  "models",
+  "browser",
   "privacy",
   "usage",
   "code",
   "cowork",
   "import-export",
-  "system",
   "ssh",
   "developer",
   "skills",
   "connectors",
-  "plugins"
+  "plugins",
+  "projects",
+  "unassigned"
 ]);
 
 export const SettingsModal: React.FC = () => {
@@ -157,33 +204,40 @@ export const SettingsModal: React.FC = () => {
 
   const navGroups: Array<{ groupZh: string; groupEn: string; items: NavItem[] }> = [
     {
-      groupZh: "偏好",
-      groupEn: "Preferences",
+      groupZh: "全局设置",
+      groupEn: "Global",
       items: [
         { id: "general", labelKey: "settingsTabGeneral", icon: <Settings className="h-3.5 w-3.5" /> },
-        { id: "privacy", labelKey: "settingsTabPrivacy", icon: <Shield className="h-3.5 w-3.5" /> },
-        { id: "usage", labelKey: "settingsTabUsage", icon: <Gauge className="h-3.5 w-3.5" /> },
+        { id: "system", labelKey: "settingsTabSystem", icon: <Monitor className="h-3.5 w-3.5" /> },
+        { id: "appearance", labelKey: "settingsTabAppearance", icon: <Palette className="h-3.5 w-3.5" /> },
+        { id: "shortcuts", labelKey: "settingsTabShortcuts", icon: <Keyboard className="h-3.5 w-3.5" /> },
+        { id: "notifications", labelKey: "settingsTabNotifications", icon: <Bell className="h-3.5 w-3.5" /> },
+        { id: "models", labelKey: "settingsTabModels", icon: <Cpu className="h-3.5 w-3.5" /> },
+        { id: "browser", labelKey: "settingsTabBrowser", icon: <Globe className="h-3.5 w-3.5" /> }
+      ]
+    },
+    {
+      groupZh: "工作台与定制",
+      groupEn: "Workbench & Customize",
+      items: [
         { id: "code", labelKey: "settingsTabCode", icon: <Code2 className="h-3.5 w-3.5" /> },
         { id: "cowork", labelKey: "settingsTabCowork", icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
+        { id: "privacy", labelKey: "settingsTabPrivacy", icon: <Shield className="h-3.5 w-3.5" /> },
+        { id: "usage", labelKey: "settingsTabUsage", icon: <Gauge className="h-3.5 w-3.5" /> },
+        { id: "ssh", labelKey: "settingsTabSsh", icon: <Server className="h-3.5 w-3.5" /> },
+        { id: "developer", labelKey: "settingsTabDeveloper", icon: <Wrench className="h-3.5 w-3.5" /> },
+        { id: "skills", labelKey: "settingsTabSkills", icon: <FileCode2 className="h-3.5 w-3.5" /> },
+        { id: "connectors", labelKey: "settingsTabConnectors", icon: <Blocks className="h-3.5 w-3.5" /> },
+        { id: "plugins", labelKey: "settingsTabPlugins", icon: <Puzzle className="h-3.5 w-3.5" /> },
         { id: "import-export", labelKey: "settingsTabImportExport", icon: <ArrowDownToLine className="h-3.5 w-3.5" /> }
       ]
     },
     {
-      groupZh: "本机",
-      groupEn: "This computer",
+      groupZh: "项目与会话",
+      groupEn: "Projects & Sessions",
       items: [
-        { id: "system", labelKey: "settingsTabSystem", icon: <Monitor className="h-3.5 w-3.5" /> },
-        { id: "ssh", labelKey: "settingsTabSsh", icon: <Server className="h-3.5 w-3.5" /> },
-        { id: "developer", labelKey: "settingsTabDeveloper", icon: <Wrench className="h-3.5 w-3.5" /> }
-      ]
-    },
-    {
-      groupZh: "定制",
-      groupEn: "Customize",
-      items: [
-        { id: "skills", labelKey: "settingsTabSkills", icon: <FileCode2 className="h-3.5 w-3.5" /> },
-        { id: "connectors", labelKey: "settingsTabConnectors", icon: <Blocks className="h-3.5 w-3.5" /> },
-        { id: "plugins", labelKey: "settingsTabPlugins", icon: <Puzzle className="h-3.5 w-3.5" /> }
+        { id: "projects", labelKey: "settingsTabProjects", icon: <FolderKanban className="h-3.5 w-3.5" /> },
+        { id: "unassigned", labelKey: "settingsTabUnassigned", icon: <MessageSquare className="h-3.5 w-3.5" /> }
       ]
     }
   ];
@@ -218,6 +272,18 @@ export const SettingsModal: React.FC = () => {
     switch (activeTab) {
       case "general":
         return <GeneralTab />;
+      case "system":
+        return <SystemTab />;
+      case "appearance":
+        return <AppearanceTab />;
+      case "shortcuts":
+        return <ShortcutsTab />;
+      case "notifications":
+        return <NotificationsTab />;
+      case "models":
+        return <ModelsTab />;
+      case "browser":
+        return <BrowserTab />;
       case "privacy":
         return <PrivacyTab />;
       case "usage":
@@ -228,8 +294,6 @@ export const SettingsModal: React.FC = () => {
         return <CoworkTab />;
       case "import-export":
         return <ImportExportTab />;
-      case "system":
-        return <SystemTab />;
       case "ssh":
         return <SshRemoteTab />;
       case "developer":
@@ -240,6 +304,10 @@ export const SettingsModal: React.FC = () => {
         return <ConnectorsTab />;
       case "plugins":
         return <PluginsTab />;
+      case "projects":
+        return <ProjectsTab />;
+      case "unassigned":
+        return <UnassignedSessionsTab />;
     }
   };
 
@@ -254,7 +322,7 @@ export const SettingsModal: React.FC = () => {
         role="dialog"
         aria-modal="true"
         aria-label={translate(locale, "settingsTitle")}
-        className="eq-modal-enter flex h-[680px] max-h-[88vh] w-full max-w-[960px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+        className="eq-modal-enter flex h-[700px] max-h-[88vh] w-full max-w-[980px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         {/* Header */}
@@ -318,6 +386,7 @@ export const SettingsModal: React.FC = () => {
                       <button
                         key={item.id}
                         type="button"
+                        data-testid={`settings-tab-${item.id}`}
                         onClick={() => {
                           setSettingsActiveTab(item.id);
                         }}

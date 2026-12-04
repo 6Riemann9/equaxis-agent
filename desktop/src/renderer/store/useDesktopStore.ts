@@ -227,6 +227,8 @@ const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
     archiveInactiveSessions: "never",
     worktreeLocation: "inside-project",
     autoSwitchModels: true,
+    fallbackProvider: "",
+    fallbackModel: "",
     outputStyle: "default"
   },
   cowork: {
@@ -583,6 +585,7 @@ export interface DesktopState {
   abortAgent: () => Promise<void>;
   compactSession: () => Promise<void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
+  refreshModels: () => Promise<void>;
   setThinkingLevel: (level: string) => Promise<void>;
   handleAgentEvent: (event: AgentStreamEvent) => void;
 
@@ -1889,6 +1892,18 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
       } catch (err) {
         set({ permissionNotice: err instanceof Error ? err.message : String(err) });
       }
+    }
+  },
+
+  refreshModels: async () => {
+    try {
+      const models = await getDesktopClient().modelsList();
+      set((state) => ({
+        models,
+        activeModel: state.activeModel ?? (models[0] ? { provider: models[0].provider, id: models[0].id } : null)
+      }));
+    } catch {
+      // ignore refresh failures
     }
   },
 
