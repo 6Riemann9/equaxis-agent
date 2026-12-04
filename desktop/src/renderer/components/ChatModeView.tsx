@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView } from "@shared/protocol";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
+import { AgentActivityBar } from "./AgentActivityBar";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
@@ -131,8 +132,8 @@ const ChatMessageItem: React.FC<{
               </span>
             )}
             {message.streaming && (
-              <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--accent-primary)]">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--status-ok)]">
+                <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
                 {isZh ? "生成中" : "Writing"}
               </span>
             )}
@@ -164,12 +165,15 @@ const ChatMessageItem: React.FC<{
 
 export const ChatModeView: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
+  const abortAgent = useDesktopStore((s) => s.abortAgent);
   const transcriptWidth = useDesktopStore((s) => s.settings.code.transcriptWidth);
   const defaultTranscriptView = useDesktopStore((s) => s.settings.code.defaultTranscriptView);
   const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
   const widthClass = getTranscriptWidthClass(transcriptWidth);
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
   const isZh = locale === "zh";
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -259,6 +263,18 @@ export const ChatModeView: React.FC = () => {
           <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           <span>{isZh ? "回到底部" : "Jump to latest"}</span>
         </button>
+      )}
+
+      {Boolean(activeSession?.isRunning) && (
+        <div className="shrink-0 px-6 pb-2">
+          <AgentActivityBar
+            isRunning={Boolean(activeSession?.isRunning)}
+            messages={messages}
+            locale={locale}
+            widthClass={widthClass}
+            onAbort={() => void abortAgent()}
+          />
+        </div>
       )}
 
       <div className="shrink-0 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)] to-transparent px-6 pt-2 pb-5">

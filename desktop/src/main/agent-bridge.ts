@@ -383,13 +383,15 @@ function formatCredentialHint(rawError: string): string {
   ].join("\n\n");
 }
 
-function formatToolOutput(result: unknown): string {
+export function formatToolOutput(result: unknown): string {
   if (typeof result === "string") return result;
   if (!result || typeof result !== "object") return "";
   const rec = result as Record<string, unknown>;
   if (Array.isArray(rec.content)) {
     const txt = extractTextFromContent(rec.content);
     if (txt) return txt;
+    if (typeof rec.output === "string") return rec.output;
+    return "";
   }
   if (typeof rec.output === "string") return rec.output;
   try {
@@ -1235,7 +1237,8 @@ export class AgentBridge {
         id: String(raw.toolCallId ?? `tool_${Date.now()}`),
         name: String(raw.toolName ?? "tool"),
         argsSummary: summarizeToolArgs(raw.args),
-        status: "running"
+        status: "running",
+        startedAt: Date.now()
       };
       runtime.activeTools.set(tool.id, tool);
       runtime.toolMessageByCallId.set(tool.id, messageId);
@@ -1299,6 +1302,7 @@ export class AgentBridge {
           sessionId,
           type: "message_end",
           messageId,
+          ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
           ...(planPending ? { planPending: true } : {})
         });
         runtime.currentMessageId = null;
