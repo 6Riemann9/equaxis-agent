@@ -1555,10 +1555,19 @@ test(
     let acceptedCount = 0;
     const server = net.createServer((socket) => {
       acceptedCount += 1;
-      socket.destroy();
+      socket.on("error", () => {});
+      let responded = false;
+      socket.on("data", () => {
+        if (responded) return;
+        responded = true;
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nFULL_NET_OK");
+      });
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise((resolve) => server.close(() => resolve())));
+    t.after(() => new Promise((resolve) => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    }));
     const port = server.address().port;
 
     const noneSpec = createSandboxSpec({
@@ -1606,34 +1615,54 @@ test(
     assert.equal(fs.readFileSync(envPath, "utf8"), "TOKEN=secret\n");
 
     // 3. 子进程 TCP 连接本机监听端口与外网 IP 被内核直接阻断
-    const psExe = path.join(
-      process.env.SystemRoot || "C:\\Windows",
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe"
-    );
-    const tcpBlockScript =
-      `function Test-Blocked([System.Net.IPAddress]$ip, [int]$p) { ` +
-      `$s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); ` +
-      `try { $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint($ip, $p)), $null, $null); ` +
-      `if ($ar.AsyncWaitHandle.WaitOne(800)) { $s.EndConnect($ar); return 'CONNECTED' }; return 'KERNEL_DROP_TIMEOUT' } ` +
-      `catch { return ('SOCKET_ERR:' + $_.Exception.Message) } finally { $s.Close() } }; ` +
-      `$r1 = Test-Blocked ([System.Net.IPAddress]::Loopback) ${port}; ` +
-      `$r2 = Test-Blocked ([System.Net.IPAddress]::Parse('1.1.1.1')) 80; ` +
-      `Write-Output ('LOOP=' + $r1); Write-Output ('EXT=' + $r2); ` +
-      `if ($r1 -eq 'CONNECTED' -or $r2 -eq 'CONNECTED') { exit 10 }; exit 42`;
+    // 优先使用 System32 原生 curl.exe（纯 C 二进制，避免 Restricted Token 下启动 PowerShell/.NET CLR 触发 45s 超时抖动）
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const curlExe = path.join(sysRoot, "System32", "curl.exe");
+    const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const useCurlProbe = fs.existsSync(curlExe);
+    const localUrl = `http://127.0.0.1:${port}/`;
 
-    const netRes = await executeInSandbox(noneSpec, {
-      repoRoot,
-      command: psExe,
-      args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", tcpBlockScript]
-    });
-    assert.equal(netRes.exitCode, 42, `stdout=${netRes.stdout} stderr=${netRes.stderr}`);
-    assert.equal(netRes.engine, "windows-appcontainer");
-    assert.equal(netRes.kernelIsolated, true);
-    assert.equal(netRes.networkEnforcedByKernel, true);
-    assert.equal(netRes.networkIsolationMode, "kernel-none");
+    if (useCurlProbe) {
+      for (const targetUrl of [localUrl, "http://1.1.1.1/"]) {
+        const netRes = await executeInSandbox(noneSpec, {
+          repoRoot,
+          command: curlExe,
+          args: ["-sS", "--noproxy", "*", "--connect-timeout", "2", "--max-time", "3", targetUrl]
+        });
+        assert.notEqual(
+          netRes.exitCode,
+          0,
+          `expected non-zero exit for blocked ${targetUrl}, stdout=${netRes.stdout} stderr=${netRes.stderr}`
+        );
+        assert.equal(netRes.timedOut, false, `unexpected Job Object timeout for ${targetUrl}`);
+        assert.equal(netRes.engine, "windows-appcontainer");
+        assert.equal(netRes.kernelIsolated, true);
+        assert.equal(netRes.networkEnforcedByKernel, true);
+        assert.equal(netRes.networkIsolationMode, "kernel-none");
+      }
+    } else {
+      const tcpBlockScript =
+        `function Test-Blocked([System.Net.IPAddress]$ip, [int]$p) { ` +
+        `$s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); ` +
+        `try { $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint($ip, $p)), $null, $null); ` +
+        `if ($ar.AsyncWaitHandle.WaitOne(800)) { $s.EndConnect($ar); return 'CONNECTED' }; return 'KERNEL_DROP_TIMEOUT' } ` +
+        `catch { return ('SOCKET_ERR:' + $_.Exception.Message) } finally { $s.Close() } }; ` +
+        `$r1 = Test-Blocked ([System.Net.IPAddress]::Loopback) ${port}; ` +
+        `$r2 = Test-Blocked ([System.Net.IPAddress]::Parse('1.1.1.1')) 80; ` +
+        `Write-Output ('LOOP=' + $r1); Write-Output ('EXT=' + $r2); ` +
+        `if ($r1 -eq 'CONNECTED' -or $r2 -eq 'CONNECTED') { exit 10 }; exit 42`;
+
+      const netRes = await executeInSandbox(noneSpec, {
+        repoRoot,
+        command: psExe,
+        args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", tcpBlockScript]
+      });
+      assert.equal(netRes.exitCode, 42, `stdout=${netRes.stdout} stderr=${netRes.stderr}`);
+      assert.equal(netRes.engine, "windows-appcontainer");
+      assert.equal(netRes.kernelIsolated, true);
+      assert.equal(netRes.networkEnforcedByKernel, true);
+      assert.equal(netRes.networkIsolationMode, "kernel-none");
+    }
     assert.equal(acceptedCount, 0, "AppContainer network=none must never connect to local TCP listener");
 
     // 4. network=full 回退 Restricted Token 并诚实上报 unrestricted（同时验证本机监听端口本身可达）
@@ -1643,20 +1672,32 @@ test(
       tier: "os-sandbox",
       writablePaths: [ws],
       network: "full",
-      timeoutMs: 45_000
+      timeoutMs: 30_000
     });
-    const fullNetScript =
-      `$s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); ` +
-      `try { $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback, ${port})), $null, $null); ` +
-      `if (-not $ar.AsyncWaitHandle.WaitOne(5000)) { [Console]::Error.WriteLine('FULL_NET_TIMEOUT'); exit 2 }; ` +
-      `$s.EndConnect($ar); [Console]::WriteLine('FULL_NET_OK'); exit 0 } ` +
-      `catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 1 } finally { $s.Close() }`;
-    const fullRes = await executeInSandbox(fullSpec, {
-      repoRoot,
-      command: psExe,
-      args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", fullNetScript]
-    });
+    const fullRes = useCurlProbe
+      ? await executeInSandbox(fullSpec, {
+          repoRoot,
+          command: curlExe,
+          args: ["-sS", "--noproxy", "*", "--connect-timeout", "5", "--max-time", "10", localUrl]
+        })
+      : await executeInSandbox(fullSpec, {
+          repoRoot,
+          command: psExe,
+          args: [
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-Command",
+            `$s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); ` +
+              `try { $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback, ${port})), $null, $null); ` +
+              `if (-not $ar.AsyncWaitHandle.WaitOne(5000)) { [Console]::Error.WriteLine('FULL_NET_TIMEOUT'); exit 2 }; ` +
+              `$s.EndConnect($ar); [Console]::WriteLine('FULL_NET_OK'); exit 0 } ` +
+              `catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 1 } finally { $s.Close() }`
+          ]
+        });
     assert.equal(fullRes.exitCode, 0, `stdout=${fullRes.stdout} stderr=${fullRes.stderr}`);
+    assert.equal(fullRes.stdout.includes("FULL_NET_OK"), true, `stdout=${fullRes.stdout} stderr=${fullRes.stderr}`);
     assert.equal(fullRes.engine, "windows-restricted-token");
     assert.equal(fullRes.networkEnforcedByKernel, false);
     assert.equal(fullRes.networkIsolationMode, "unrestricted");
