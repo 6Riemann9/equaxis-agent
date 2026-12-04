@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  AgentEventsDeltaPayload,
   AgentStreamEvent,
   ApprovalItem,
+  BackgroundApprovalItem,
+  BackgroundApprovalResolveInput,
+  BackgroundApprovalResolveResult,
+  BackgroundSessionTaskItem,
+  BackgroundTasksSnapshot,
   BootstrapPayload,
   BrowserConnectionTestResult,
   BrowserNavigateResult,
@@ -89,6 +95,7 @@ import {
   type DesktopRpcMethod
 } from "../shared/rpc/registry.js";
 import { AgentBridge } from "./agent-bridge.js";
+import type { HubDaemonClient } from "./hub-daemon-client.js";
 import { BrowserManager } from "./browser-manager.js";
 import {
   askSideChat,
@@ -213,6 +220,8 @@ export interface DesktopRuntimeOptions {
   ) => Promise<VoiceTranscribeResult>;
   appVersion?: string;
   agentCliPath?: string;
+  hubClient?: HubDaemonClient;
+  eventBufferSize?: number;
   browserControllerOptions?: Record<string, unknown>;
   sideChatCliRunner?: SideChatCliRunner;
   scheduleRunnerExecutor?: (
@@ -340,7 +349,16 @@ export class DesktopRuntime {
       services: this.services,
       connectorPoliciesFile: this.connectorPoliciesFile,
       settingsFile: this.settingsFile,
-      cliPath: options.agentCliPath
+      cliPath: options.agentCliPath,
+      ...(options.hubClient ? { hubClient: options.hubClient } : {}),
+      ...(options.eventBufferSize ? { eventBufferSize: options.eventBufferSize } : {}),
+      resolveManagedHubOptions: () => {
+        const sys = this.readCurrentSettings().system;
+        return {
+          enabled: Boolean(sys.hubDaemonManaged),
+          detachOnQuit: sys.detachOnQuit !== false
+        };
+      }
     });
     this.appVersion = options.appVersion || this.readPackageVersion(this.desktopRoot);
     this.agentEventUnsubscribe = this.agentBridge.onAgentEvent((event) => {
@@ -972,6 +990,221 @@ export class DesktopRuntime {
   }): Promise<{ ok: boolean }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
     return await this.services.approvalsResolve(cwd, params.id, params.decision);
+  }
+
+  private readCurrentSettings(): DesktopSettings {
+    return readDesktopSettings(this.settingsFile);
+  }
+
+  private collectAuthorizedApprovalWorkspaces(
+    explicitCwd?: string,
+    extraCwds: readonly string[] = []
+  ): string[] {
+    const roots = new Set<string>();
+    if (explicitCwd && explicitCwd.trim()) {
+      roots.add(this.assertAuthorizedWorkspace(explicitCwd));
+    } else {
+      roots.add(this.defaultCwd);
+      for (const root of this.registeredWorkspaceRoots) {
+        roots.add(root);
+      }
+    }
+    for (const candidate of extraCwds) {
+      if (candidate && candidate.trim() && this.isAuthorizedPath(candidate)) {
+        roots.add(path.resolve(candidate));
+      }
+    }
+    return [...roots];
+  }
+
+  /**
+   * 聚合 AgentBridge 运行中/Hub 托管会话及各授权工作区队列/Companion 待审批请求快照。
+   */
+  async backgroundTasksSnapshot(params?: { cwd?: string }): Promise<BackgroundTasksSnapshot> {
+    const bridgeSnap = await this.agentBridge.getBackgroundTasksSnapshot();
+    let sessionMeta: Record<string, SessionMetaOverride> = {};
+    try {
+      sessionMeta = listSessionMeta(this.uiStateFile);
+    } catch {
+      sessionMeta = {};
+    }
+
+    const sessions: BackgroundSessionTaskItem[] = bridgeSnap.sessions.map((sess) => {
+      const customName = sessionMeta[sess.sessionId]?.customName?.trim();
+      return {
+        ...sess,
+        ...(customName ? { name: customName } : {}),
+        pendingApprovals: sess.pendingApprovals.map((item) => ({
+          ...item,
+          source: "session" as const
+        }))
+      };
+    });
+
+    const pendingApprovals: BackgroundApprovalItem[] = [];
+    const seenApprovalIds = new Set<string>();
+    for (const sess of sessions) {
+      for (const item of sess.pendingApprovals) {
+        if (item.id && !seenApprovalIds.has(item.id)) {
+          seenApprovalIds.add(item.id);
+          pendingApprovals.push(item);
+        }
+      }
+    }
+    for (const item of bridgeSnap.pendingApprovals) {
+      if (item.id && !seenApprovalIds.has(item.id)) {
+        seenApprovalIds.add(item.id);
+        pendingApprovals.push({ ...item, source: "session" });
+      }
+    }
+
+    const candidateCwds = this.collectAuthorizedApprovalWorkspaces(
+      params?.cwd,
+      sessions.map((s) => s.cwd)
+    );
+    const queuedResults = await Promise.allSettled(
+      candidateCwds.map(async (targetCwd) => ({
+        cwd: targetCwd,
+        items: await this.services.approvalsList(targetCwd)
+      }))
+    );
+
+    for (const settled of queuedResults) {
+      if (settled.status !== "fulfilled") continue;
+      const { cwd: targetCwd, items } = settled.value;
+      const hasCompanionDir = fs.existsSync(path.join(targetCwd, ".pi", "companion"));
+      const matchingSessions = sessions.filter(
+        (s) => s.cwd && path.resolve(s.cwd) === path.resolve(targetCwd)
+      );
+      const soleSession = matchingSessions.length === 1 ? matchingSessions[0] : undefined;
+
+      for (const item of items) {
+        if (!item.id || seenApprovalIds.has(item.id)) continue;
+        seenApprovalIds.add(item.id);
+        const queuedItem: BackgroundApprovalItem = {
+          ...item,
+          sessionId: soleSession?.sessionId ?? "",
+          cwd: targetCwd,
+          source: hasCompanionDir ? "companion" : "queue"
+        };
+        pendingApprovals.push(queuedItem);
+        if (soleSession) {
+          soleSession.pendingApprovals.push(queuedItem);
+          soleSession.pendingApprovalCount = soleSession.pendingApprovals.length;
+        }
+      }
+    }
+
+    return {
+      managedByHub: bridgeSnap.managedByHub,
+      sessions,
+      pendingApprovals,
+      pendingApprovalCount: pendingApprovals.length,
+      totalRunning: sessions.filter((s) => s.isRunning).length,
+      totalPendingApprovals: pendingApprovals.length,
+      latestCursor: bridgeSnap.latestCursor,
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  /**
+   * 免开窗快捷处理后台审批：优先尝试 AgentBridge，同时联动工作区文件/Companion 审批队列。
+   */
+  async backgroundApprovalResolve(
+    params: BackgroundApprovalResolveInput
+  ): Promise<BackgroundApprovalResolveResult> {
+    const legacyId = (params as { id?: string } | undefined)?.id;
+    const approvalId = String(params?.approvalId ?? legacyId ?? "").trim();
+    const decision = params?.decision;
+    if (decision !== "approve" && decision !== "deny") {
+      throw new Error("decision must be approve or deny");
+    }
+    if (!approvalId) {
+      return { ok: false, approvalId, decision };
+    }
+
+    const explicitCwd =
+      typeof params?.cwd === "string" && params.cwd.trim()
+        ? this.assertAuthorizedWorkspace(params.cwd)
+        : undefined;
+    const rawSessionId =
+      typeof params?.sessionId === "string" && params.sessionId.trim()
+        ? params.sessionId.trim()
+        : undefined;
+    const cleanSessionId =
+      rawSessionId && !rawSessionId.startsWith("queue:") ? rawSessionId : undefined;
+
+    let bridgeResolved = false;
+    let resolvedSessionId = cleanSessionId;
+    try {
+      const bridgeRes = await this.agentBridge.resolveBackgroundApproval(
+        approvalId,
+        decision,
+        cleanSessionId
+      );
+      if (bridgeRes.ok) {
+        bridgeResolved = true;
+        resolvedSessionId = bridgeRes.sessionId ?? resolvedSessionId;
+      }
+    } catch {
+      // Hub/Bridge 远端异常时继续尝试本地审批队列联动
+    }
+
+    let queueResolved = false;
+    const bridgeCwds =
+      (await this.agentBridge.getBackgroundTasksSnapshot().catch(() => null))?.sessions.map(
+        (s) => s.cwd
+      ) ?? [];
+    const candidateCwds = this.collectAuthorizedApprovalWorkspaces(explicitCwd, bridgeCwds);
+    for (const targetCwd of candidateCwds) {
+      try {
+        const queued = await this.services.approvalsList(targetCwd);
+        if (queued.some((item) => item.id === approvalId)) {
+          const res = await this.services.approvalsResolve(targetCwd, approvalId, decision);
+          if (res.ok) {
+            queueResolved = true;
+          }
+        }
+      } catch {
+        // 忽略单个工作区审批队列检查异常
+      }
+    }
+
+    return {
+      ok: bridgeResolved || queueResolved,
+      approvalId,
+      decision,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      ...(bridgeResolved
+        ? { source: "bridge" as const }
+        : queueResolved
+          ? { source: "queue" as const }
+          : {})
+    };
+  }
+
+  /**
+   * 按单调游标增量拉取 AgentStreamEvent（供 WS resume 与 HTTP delta 回退使用）。
+   */
+  async agentEventsDelta(params?: {
+    since?: number;
+    sessionId?: string;
+    limit?: number;
+  }): Promise<AgentEventsDeltaPayload> {
+    const rawSince = params?.since;
+    const since =
+      typeof rawSince === "number" && Number.isFinite(rawSince) && rawSince >= 0
+        ? Math.floor(rawSince)
+        : 0;
+    const sessionId =
+      typeof params?.sessionId === "string" && params.sessionId.trim()
+        ? params.sessionId.trim()
+        : undefined;
+    const limit =
+      typeof params?.limit === "number" && Number.isInteger(params.limit) && params.limit > 0
+        ? params.limit
+        : undefined;
+    return this.agentBridge.getEventsSince(since, sessionId, limit);
   }
 
   async previewState(params: { cwd: string }): Promise<PreviewServerState> {
@@ -1797,6 +2030,9 @@ export class DesktopRuntime {
     notificationsDispatch: (params) => this.notificationsDispatch(params),
     notificationsTest: (params) => this.notificationsTest(params),
     systemCheckUpdates: () => this.systemCheckUpdates(),
+    backgroundTasksSnapshot: (params) => this.backgroundTasksSnapshot(params),
+    backgroundApprovalResolve: (params) => this.backgroundApprovalResolve(params),
+    agentEventsDelta: (params) => this.agentEventsDelta(params),
     browserStatus: () => this.browserStatus(),
     browserDetect: () => this.browserDetect(),
     browserTestConnection: (params) => this.browserTestConnection(params),
@@ -1853,8 +2089,9 @@ export class DesktopRuntime {
   async dispose(): Promise<void> {
     this.agentEventUnsubscribe();
     await this.scheduleRunner.stop().catch(() => {});
+    const detachOnly = this.readCurrentSettings().system.detachOnQuit !== false;
     await Promise.allSettled([
-      this.agentBridge.dispose(),
+      this.agentBridge.dispose({ detachOnly }),
       this.previewManager.dispose(),
       this.browserManager.dispose(),
       this.nativeClient.dispose()

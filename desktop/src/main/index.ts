@@ -17,11 +17,21 @@ import {
   shell,
   Tray
 } from "electron";
-import type { BrandThemeId, DesktopSettings } from "../shared/protocol.js";
+import type {
+  BackgroundApprovalItem,
+  BackgroundTasksSnapshot,
+  BrandThemeId,
+  DesktopSettings
+} from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
+import {
+  buildTrayMenuTemplate,
+  buildTrayTooltip,
+  createTrayRefreshController
+} from "./tray-controller.js";
 
 const APP_SCHEME = "equaxis";
 
@@ -248,36 +258,71 @@ async function bootstrapElectronApp(): Promise<void> {
   const runningSessions = new Set<string>();
   let isQuitting = false;
   let electronReady = false;
+  let lastTraySnapshot: BackgroundTasksSnapshot | null = null;
+
+  const renderTray = (snapshot: BackgroundTasksSnapshot | null): void => {
+    lastTraySnapshot = snapshot;
+    if (!tray || !trayEnabled) return;
+    try {
+      tray.setToolTip(buildTrayTooltip(snapshot));
+      tray.setContextMenu(
+        Menu.buildFromTemplate(
+          buildTrayMenuTemplate(snapshot, {
+            onShowWindow: () => {
+              void showOrCreateWindow();
+            },
+            onHideWindow: () => {
+              mainWindow?.hide();
+            },
+            onQuit: () => {
+              isQuitting = true;
+              app.quit();
+            },
+            onApprove: (item) => {
+              void handleTrayApprovalDecision(item, "approve");
+            },
+            onDeny: (item) => {
+              void handleTrayApprovalDecision(item, "deny");
+            }
+          })
+        )
+      );
+    } catch {
+      // 无图形托盘环境或销毁竞态安全忽略
+    }
+  };
+
+  const trayRefreshController = createTrayRefreshController({
+    fetchSnapshot: async () => await runtime.backgroundTasksSnapshot(),
+    onSnapshot: (snapshot) => {
+      renderTray(snapshot);
+    },
+    intervalMs: 3000
+  });
+
+  const handleTrayApprovalDecision = async (
+    item: BackgroundApprovalItem,
+    decision: "approve" | "deny"
+  ): Promise<void> => {
+    try {
+      await runtime.backgroundApprovalResolve({
+        approvalId: item.id,
+        decision,
+        ...(item.sessionId ? { sessionId: item.sessionId } : {}),
+        ...(item.cwd ? { cwd: item.cwd } : {})
+      });
+    } catch {
+      // 忽略单次免开窗审批调用异常，随后刷新托盘状态
+    } finally {
+      await trayRefreshController.refreshNow();
+    }
+  };
 
   const ensureTrayCreated = (): void => {
     if (tray) return;
     try {
       tray = new Tray(createTrayIcon());
-      tray.setToolTip("Equaxis Desktop");
-      tray.setContextMenu(
-        Menu.buildFromTemplate([
-          {
-            label: "显示 Equaxis Desktop",
-            click: () => {
-              void showOrCreateWindow();
-            }
-          },
-          {
-            label: "隐藏窗口",
-            click: () => {
-              mainWindow?.hide();
-            }
-          },
-          { type: "separator" },
-          {
-            label: "退出",
-            click: () => {
-              isQuitting = true;
-              app.quit();
-            }
-          }
-        ])
-      );
+      renderTray(lastTraySnapshot);
       tray.on("click", () => {
         if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
           mainWindow.hide();
@@ -336,9 +381,13 @@ async function bootstrapElectronApp(): Promise<void> {
     trayEnabled = Boolean(settings.system.systemTray);
     if (trayEnabled) {
       ensureTrayCreated();
-    } else if (tray) {
-      tray.destroy();
-      tray = null;
+      void trayRefreshController.refreshNow();
+    } else {
+      trayRefreshController.stop();
+      if (tray) {
+        tray.destroy();
+        tray = null;
+      }
     }
 
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -423,9 +472,18 @@ async function bootstrapElectronApp(): Promise<void> {
       if (ev.isRunning) runningSessions.add(ev.sessionId);
       else runningSessions.delete(ev.sessionId);
       syncPowerSaveBlocker();
+      if (trayEnabled) void trayRefreshController.refreshNow();
     } else if (ev.type === "agent_end") {
       runningSessions.delete(ev.sessionId);
       syncPowerSaveBlocker();
+      if (trayEnabled) void trayRefreshController.refreshNow();
+    } else if (
+      trayEnabled &&
+      (ev.type === "approval_requested" ||
+        ev.type === "approval_resolved" ||
+        ev.type === "error")
+    ) {
+      void trayRefreshController.refreshNow();
     }
     emitToRenderer("equaxis:event:agent.event", ev);
   });
@@ -520,6 +578,7 @@ async function bootstrapElectronApp(): Promise<void> {
   const cleanup = (): Promise<void> => {
     if (cleanupPromise) return cleanupPromise;
     cleanupPromise = (async () => {
+      trayRefreshController.dispose();
       unsubPtyData();
       unsubPtyExit();
       unsubAgent();

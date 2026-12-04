@@ -234,6 +234,8 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       systemTray: true,
       keepComputerAwake: false,
       closeBehavior: "tray",
+      hubDaemonManaged: false,
+      detachOnQuit: true,
       proxyMode: "system",
       proxyUrl: "",
       proxyBypassRules: "localhost,127.0.0.1,::1"
@@ -723,6 +725,20 @@ function sanitizeSettingsWithBase(
     if (typeof sys.keepComputerAwake === "boolean") out.system.keepComputerAwake = sys.keepComputerAwake;
     if (isEnumValue(VALID_CLOSE_BEHAVIORS, sys.closeBehavior)) {
       out.system.closeBehavior = sys.closeBehavior;
+    }
+    if ("hubDaemonManaged" in sys) {
+      if (typeof sys.hubDaemonManaged === "boolean") {
+        out.system.hubDaemonManaged = sys.hubDaemonManaged;
+      } else if (strict) {
+        throw new Error("system.hubDaemonManaged must be a boolean");
+      }
+    }
+    if ("detachOnQuit" in sys) {
+      if (typeof sys.detachOnQuit === "boolean") {
+        out.system.detachOnQuit = sys.detachOnQuit;
+      } else if (strict) {
+        throw new Error("system.detachOnQuit must be a boolean");
+      }
     }
     if (isEnumValue(VALID_PROXY_MODES, sys.proxyMode)) {
       out.system.proxyMode = sys.proxyMode;

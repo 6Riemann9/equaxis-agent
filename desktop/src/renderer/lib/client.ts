@@ -1,5 +1,7 @@
 import type {
+  AgentEventsDeltaPayload,
   AgentStreamEvent,
+  BackgroundTasksSnapshot,
   EquaxisDesktopApi,
   PreviewServerState,
   PtyDataEvent,
@@ -35,6 +37,10 @@ type WsServerFrame =
   | { event: "pty.data"; payload: PtyDataEvent }
   | { event: "pty.exit"; payload: PtyExitEvent }
   | { event: "agent.event"; payload: AgentStreamEvent }
+  | {
+      event: "agent.cursor_gap";
+      payload: { latestCursor: number; oldestCursor: number; sessionId?: string };
+    }
   | { event: "preview.event"; payload: PreviewServerState };
 
 class WebSocketEventBus {
@@ -43,6 +49,7 @@ class WebSocketEventBus {
   private backoffMs = 400;
   private closedManually = false;
   private hasConnectedOnce = false;
+  private lastEventCursor = 0;
 
   private ptyDataListeners = new Set<(ev: PtyDataEvent) => void>();
   private ptyExitListeners = new Set<(ev: PtyExitEvent) => void>();
@@ -71,8 +78,17 @@ class WebSocketEventBus {
         const isReconnect = this.hasConnectedOnce;
         this.hasConnectedOnce = true;
         this.backoffMs = 400;
-        if (isReconnect && typeof window !== "undefined") {
-          window.dispatchEvent(new CustomEvent("equaxis:ws-reconnected"));
+        if (isReconnect && this.lastEventCursor > 0) {
+          try {
+            socket.send(
+              JSON.stringify({
+                type: "resume",
+                since: this.lastEventCursor
+              })
+            );
+          } catch {
+            // 忽略单次恢复消息发送失败，等待后续重连
+          }
         }
       };
 
@@ -87,9 +103,35 @@ class WebSocketEventBus {
             case "pty.exit":
               for (const fn of this.ptyExitListeners) fn(parsed.payload);
               break;
-            case "agent.event":
-              for (const fn of this.agentListeners) fn(parsed.payload);
+            case "agent.event": {
+              const ev = parsed.payload;
+              if (ev && typeof ev.cursor === "number" && Number.isFinite(ev.cursor)) {
+                if (ev.cursor <= this.lastEventCursor) {
+                  break;
+                }
+                this.lastEventCursor = ev.cursor;
+              }
+              for (const fn of this.agentListeners) fn(ev);
               break;
+            }
+            case "agent.cursor_gap": {
+              const latest = parsed.payload?.latestCursor;
+              if (
+                typeof latest === "number" &&
+                Number.isFinite(latest) &&
+                latest > this.lastEventCursor
+              ) {
+                this.lastEventCursor = latest;
+              }
+              if (typeof window !== "undefined") {
+                const reconnectEv =
+                  typeof CustomEvent === "function"
+                    ? new CustomEvent("equaxis:ws-reconnected", { detail: parsed.payload })
+                    : ({ type: "equaxis:ws-reconnected" } as Event);
+                window.dispatchEvent(reconnectEv);
+              }
+              break;
+            }
             case "preview.event":
               for (const fn of this.previewListeners) fn(parsed.payload);
               break;
@@ -177,6 +219,15 @@ class WebSocketEventBus {
   }
 }
 
+class RpcHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function rpcCall<T>(method: string, params?: unknown): Promise<T> {
   const token = readBridgeToken();
   const headers: Record<string, string> = {
@@ -196,25 +247,104 @@ async function rpcCall<T>(method: string, params?: unknown): Promise<T> {
   try {
     data = (await res.json()) as RpcResponseEnvelope<T>;
   } catch {
-    throw new Error(`RPC ${method} failed with HTTP ${res.status}`);
+    throw new RpcHttpError(`RPC ${method} failed with HTTP ${res.status}`, res.status);
   }
 
   if (!res.ok || !data || !data.ok) {
     const errMsg = data && !data.ok && data.error ? data.error : `RPC ${method} failed (${res.status})`;
-    throw new Error(errMsg);
+    throw new RpcHttpError(errMsg, res.status);
   }
 
   return data.result;
 }
 
+async function httpGetJson<T>(urlPath: string): Promise<T> {
+  const token = readBridgeToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers["X-Equaxis-Token"] = token;
+  }
+  const res = await fetch(urlPath, { method: "GET", headers });
+  if (!res.ok) {
+    throw new RpcHttpError(`HTTP GET ${urlPath} failed (${res.status})`, res.status);
+  }
+  return (await res.json()) as T;
+}
+
 /**
- * 基于单源 RPC 注册表生成 HTTP Bridge 客户端方法映射，消除近百项手写包装方法。
+ * 基于单源 RPC 注册表生成 HTTP Bridge 客户端方法映射，消除近百项手写包装方法，
+ * 并为游标增量拉取与后台任务快照提供 GET REST 回退路径。
  */
 function createHttpBridgeRpcApi(): DesktopRpcApi {
-  const entries = DESKTOP_RPC_METHODS.map((method) => [
-    method,
-    (params?: unknown) => rpcCall(method, params)
-  ]);
+  const entries = DESKTOP_RPC_METHODS.map((method) => {
+    if (method === "backgroundTasksSnapshot") {
+      return [
+        method,
+        async (params?: { cwd?: string }) => {
+          try {
+            return await rpcCall<BackgroundTasksSnapshot>(method, params);
+          } catch (err) {
+            if (err instanceof RpcHttpError && err.status === 404) {
+              const query = params?.cwd ? `?cwd=${encodeURIComponent(params.cwd)}` : "";
+              return await httpGetJson<BackgroundTasksSnapshot>(`/api/background-tasks${query}`);
+            }
+            throw err;
+          }
+        }
+      ];
+    }
+    if (method === "agentEventsDelta") {
+      return [
+        method,
+        async (params?: { since?: number; sessionId?: string; limit?: number }) => {
+          try {
+            return await rpcCall<AgentEventsDeltaPayload>(method, params);
+          } catch (err) {
+            if (err instanceof RpcHttpError && err.status === 404) {
+              const qs = new URLSearchParams();
+              qs.set("since", String(Math.max(0, Math.floor(Number(params?.since ?? 0)))));
+              if (params?.sessionId) qs.set("sessionId", params.sessionId);
+              if (params?.limit) qs.set("limit", String(params.limit));
+              return await httpGetJson<AgentEventsDeltaPayload>(`/api/events/delta?${qs.toString()}`);
+            }
+            throw err;
+          }
+        }
+      ];
+    }
+    if (method === "backgroundApprovalResolve") {
+      return [
+        method,
+        async (params: {
+          approvalId: string;
+          decision: "approve" | "deny";
+          sessionId?: string;
+          cwd?: string;
+        }) => {
+          try {
+            return await rpcCall(method, params);
+          } catch (err) {
+            if (err instanceof RpcHttpError && err.status === 404 && params?.cwd) {
+              const legacy = await rpcCall<{ ok: boolean }>("approvalsResolve", {
+                cwd: params.cwd,
+                id: params.approvalId,
+                decision: params.decision
+              });
+              return {
+                ok: Boolean(legacy.ok),
+                approvalId: params.approvalId,
+                decision: params.decision,
+                ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+                source: "queue" as const
+              };
+            }
+            throw err;
+          }
+        }
+      ];
+    }
+    return [method, (params?: unknown) => rpcCall(method, params)];
+  });
   return Object.fromEntries(entries) as DesktopRpcApi;
 }
 

@@ -2,6 +2,8 @@ import type { StateCreator } from "zustand";
 import type {
   AgentStreamEvent,
   ApprovalItem,
+  BackgroundApprovalResolveResult,
+  BackgroundTasksSnapshot,
   BootstrapPayload,
   BrandThemeId,
   ChatMessage,
@@ -273,6 +275,8 @@ export interface SessionSlice {
   sessionAccessOrder: string[];
   /** 当前处于流式执行中的会话 ID 列表 */
   streamingSessionIds: string[];
+  /** 后台运行会话与跨会话待审批聚合快照 */
+  backgroundTasks: BackgroundTasksSnapshot | null;
 
   activeModel: { provider: string; id: string } | null;
   thinkingLevel: string;
@@ -332,6 +336,13 @@ export interface SessionSlice {
   setModel: (provider: string, modelId: string) => Promise<void>;
   setThinkingLevel: (level: string) => Promise<void>;
   handleAgentEvent: (event: AgentStreamEvent) => void;
+  refreshBackgroundTasks: (targetCwd?: string) => Promise<BackgroundTasksSnapshot | null>;
+  resolveBackgroundApproval: (params: {
+    approvalId: string;
+    decision: "approve" | "deny";
+    sessionId?: string;
+    cwd?: string;
+  }) => Promise<BackgroundApprovalResolveResult | null>;
 
   askSideChat: (question: string) => Promise<void>;
   clearSideChat: () => void;
