@@ -1,0 +1,584 @@
+import type {
+  BrandThemeId,
+  DesktopSettings,
+  ThemePreference,
+  TopNavMode,
+  SidebarView,
+  TranscriptWidthOption,
+  VerbosityMode,
+  WorkspacePaneId
+} from "@shared/protocol";
+import { getDesktopClient } from "../../lib/client";
+import type { Locale } from "../../lib/i18n";
+import {
+  clampRatio,
+  collectPanes,
+  createDefaultLayout,
+  insertPane,
+  movePane as moveSplitLayoutPane,
+  removePane as removeSplitLayoutPane,
+  resetPaneLayout as buildResetPaneLayout,
+  setSplitRatio as updateSplitLayoutRatio,
+  toggleParentSplitDirection,
+  validateAndNormalizeLayout
+} from "../../lib/split-layout";
+import type {
+  DesktopSliceCreator,
+  LayoutSlice,
+  NavHistoryEntry,
+  SecondaryPaneId,
+  ThemeMode
+} from "./types";
+
+const PANE_LAYOUT_STORAGE_KEY = "equaxis.desktop.paneLayout.v1";
+const MINIMIZED_PANES_STORAGE_KEY = "equaxis.desktop.minimizedPanes.v1";
+const VALID_SECONDARY_PANES = new Set<string>([
+  "diff",
+  "files",
+  "terminal",
+  "preview",
+  "sidechat",
+  "inspector"
+]);
+
+export const THEME_STORAGE_KEY = "equaxis.desktop.theme";
+export const BRAND_THEME_STORAGE_KEY = "equaxis.desktop.brandTheme";
+export const LOCALE_STORAGE_KEY = "equaxis.desktop.locale";
+const VERBOSITY_STORAGE_KEY = "equaxis.desktop.verbosity";
+
+function readInitialPaneLayout() {
+  try {
+    const raw = localStorage.getItem(PANE_LAYOUT_STORAGE_KEY);
+    if (raw) {
+      return validateAndNormalizeLayout(JSON.parse(raw));
+    }
+  } catch {
+    // 忽略本地存储读取异常
+  }
+  return createDefaultLayout();
+}
+
+export function persistPaneLayout(layout: ReturnType<typeof createDefaultLayout>): void {
+  try {
+    localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+  } catch {
+    // 忽略存储配额等异常
+  }
+}
+
+function readInitialMinimizedPanes(openPanes: WorkspacePaneId[]): SecondaryPaneId[] {
+  try {
+    const raw = localStorage.getItem(MINIMIZED_PANES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<SecondaryPaneId>();
+    for (const item of parsed) {
+      if (
+        typeof item === "string" &&
+        VALID_SECONDARY_PANES.has(item) &&
+        !openPanes.includes(item as WorkspacePaneId)
+      ) {
+        seen.add(item as SecondaryPaneId);
+      }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
+
+function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
+  try {
+    localStorage.setItem(MINIMIZED_PANES_STORAGE_KEY, JSON.stringify(panes));
+  } catch {
+    // 忽略存储配额等异常
+  }
+}
+
+export function readInitialThemePreference(): ThemePreference {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "system" || saved === "light" || saved === "dark") return saved;
+  } catch {
+    // 忽略本地存储异常
+  }
+  return "dark";
+}
+
+export function readInitialBrandTheme(): BrandThemeId {
+  try {
+    const saved = localStorage.getItem(BRAND_THEME_STORAGE_KEY);
+    if (saved === "obsidian" || saved === "celadon" || saved === "atelier") return saved;
+  } catch {
+    // 忽略本地存储异常
+  }
+  return "obsidian";
+}
+
+export function readInitialLocale(): Locale {
+  try {
+    const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (saved === "zh" || saved === "en") return saved;
+  } catch {
+    // 忽略本地存储异常
+  }
+  return "zh";
+}
+
+function readInitialVerbosity(): VerbosityMode {
+  try {
+    const saved = localStorage.getItem(VERBOSITY_STORAGE_KEY);
+    if (saved === "normal" || saved === "verbose" || saved === "summary") return saved;
+  } catch {
+    // 忽略本地存储异常
+  }
+  return "normal";
+}
+
+const INTERFACE_FONT_STACKS = {
+  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  system: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+  serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif'
+} as const;
+
+const RESPONSE_FONT_STACKS = {
+  serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif',
+  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  mono: '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, monospace'
+} as const;
+
+const TRANSCRIPT_SIZE_VALUES = {
+  small: "13px",
+  medium: "14px",
+  large: "15.5px"
+} as const;
+
+const DEFAULT_CODE_FONT_STACK =
+  '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+/** 根据自定义字体名称构造代码等宽字体栈 */
+export function buildCodeFontStack(customFont: string): string {
+  const safe = customFont.replace(/["\\;{}]/g, "").trim();
+  if (!safe) return DEFAULT_CODE_FONT_STACK;
+  return `"${safe}", ${DEFAULT_CODE_FONT_STACK}`;
+}
+
+/** 返回对话流内容区对应的宽度 Tailwind 类名 */
+export function getTranscriptWidthClass(width: TranscriptWidthOption | undefined): string {
+  if (width === "full") return "max-w-none";
+  if (width === "wide") return "max-w-[980px]";
+  return "max-w-[740px]";
+}
+
+/** 解析主题偏好（含跟随系统深浅色判定） */
+export function resolveThemePreference(pref: ThemePreference): ThemeMode {
+  if (pref === "light" || pref === "dark") return pref;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "dark";
+}
+
+/** 根据明暗模式解析最终品牌配色主题 */
+export function resolveBrandTheme(
+  appearance: DesktopSettings["appearance"],
+  resolvedTheme: ThemeMode
+): BrandThemeId {
+  if (resolvedTheme === "dark") return "obsidian";
+  return appearance.brandTheme === "atelier" ? "atelier" : "celadon";
+}
+
+function applyThemeToDom(theme: ThemeMode, brandTheme: BrandThemeId) {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  const bgMap: Record<BrandThemeId, string> = {
+    obsidian: "#0C0D10",
+    celadon: "#F2F6F8",
+    atelier: "#F7F5EF"
+  };
+  root.classList.remove("dark", "light");
+  root.classList.add(theme);
+  root.dataset.brand = brandTheme;
+  root.style.backgroundColor = bgMap[brandTheme] ?? "#0C0D10";
+}
+
+function applyLocaleToDom(locale: Locale) {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+}
+
+/** 将桌面设置中的主题、字体、动效与语言应用到 DOM 根节点 */
+export function applySettingsToDom(settings: DesktopSettings): {
+  theme: ThemeMode;
+  brandTheme: BrandThemeId;
+} {
+  const resolved = resolveThemePreference(settings.appearance.theme);
+  const brandTheme = resolveBrandTheme(settings.appearance, resolved);
+  applyThemeToDom(resolved, brandTheme);
+  applyLocaleToDom(settings.appearance.locale);
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    root.dataset.accent = settings.appearance.accentColor || "teal";
+    root.dataset.motion = settings.appearance.motion || "system";
+    root.style.setProperty(
+      "--font-ui",
+      INTERFACE_FONT_STACKS[settings.appearance.interfaceFont] ?? INTERFACE_FONT_STACKS.sans
+    );
+    root.style.setProperty(
+      "--font-response",
+      RESPONSE_FONT_STACKS[settings.appearance.responseFont] ?? RESPONSE_FONT_STACKS.sans
+    );
+    root.style.setProperty("--font-code", buildCodeFontStack(settings.code.codeFont));
+    root.style.setProperty(
+      "--font-transcript-size",
+      TRANSCRIPT_SIZE_VALUES[settings.appearance.transcriptTextSize] ?? "14px"
+    );
+    const codePx = Math.max(11, Math.min(18, Math.round(settings.code.codeFontSize || 13)));
+    root.style.setProperty("--font-code-size", `${codePx}px`);
+  }
+  return { theme: resolved, brandTheme };
+}
+
+/** 创建桌面布局、主题、导航历史与弹窗 UI 状态 Slice */
+export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) => {
+  const initialThemePref = readInitialThemePreference();
+  const initialBrandPref = readInitialBrandTheme();
+  const initialLocale = readInitialLocale();
+  const initialTheme = resolveThemePreference(initialThemePref);
+  const initialBrandTheme = resolveBrandTheme(
+    {
+      theme: initialThemePref,
+      brandTheme: initialBrandPref,
+      accentColor: "teal",
+      locale: initialLocale,
+      interfaceFont: "sans",
+      responseFont: "sans",
+      transcriptTextSize: "medium",
+      motion: "system"
+    },
+    initialTheme
+  );
+  const initialVerbosity = readInitialVerbosity();
+  const initialPaneLayout = readInitialPaneLayout();
+  const initialOpenPanes = collectPanes(initialPaneLayout);
+  const initialMinimizedPanes = readInitialMinimizedPanes(initialOpenPanes);
+
+  return {
+    topMode: "code",
+    sidebarView: "sessions",
+    navHistory: [{ topMode: "code", sidebarView: "sessions" }],
+    navHistoryIndex: 0,
+    sidebarOpen: true,
+    sidebarWidth: 240,
+    settingsOpen: false,
+    settingsActiveTab: "general",
+    settingsSelectedProject: null,
+    commandPaletteOpen: false,
+    sessionFilter: "active",
+    sessionGroupBy: "project",
+
+    theme: initialTheme,
+    brandTheme: initialBrandTheme,
+    themePreference: initialThemePref,
+    locale: initialLocale,
+    verbosity: initialVerbosity,
+
+    paneLayout: initialPaneLayout,
+    openPanes: initialOpenPanes,
+    minimizedPanes: initialMinimizedPanes,
+    maximizedPane: null,
+    splitCompareRatio: 0.5,
+
+    rightPanelOpen: true,
+    rightPanelWidth: 370,
+    rightTab: "diff",
+    terminalOpen: false,
+    terminalHeight: 240,
+
+    setTopMode: (topMode: TopNavMode) => {
+      set((state) => {
+        const targetView: SidebarView = "sessions";
+        if (state.topMode === topMode && state.sidebarView === targetView) {
+          return state;
+        }
+        const base = state.navHistory.slice(0, state.navHistoryIndex + 1);
+        const nextEntry: NavHistoryEntry = { topMode, sidebarView: targetView };
+        return {
+          topMode,
+          sidebarView: targetView,
+          navHistory: [...base, nextEntry].slice(-30),
+          navHistoryIndex: Math.min(base.length, 29)
+        };
+      });
+    },
+
+    setSidebarView: (sidebarView: SidebarView) => {
+      set((state) => {
+        if (state.sidebarView === sidebarView) return state;
+        const base = state.navHistory.slice(0, state.navHistoryIndex + 1);
+        const nextEntry: NavHistoryEntry = { topMode: state.topMode, sidebarView };
+        return {
+          sidebarView,
+          navHistory: [...base, nextEntry].slice(-30),
+          navHistoryIndex: Math.min(base.length, 29)
+        };
+      });
+    },
+
+    navigateBack: () => {
+      set((state) => {
+        if (state.navHistoryIndex <= 0) return state;
+        const nextIdx = state.navHistoryIndex - 1;
+        const entry = state.navHistory[nextIdx];
+        if (!entry) return state;
+        return {
+          topMode: entry.topMode,
+          sidebarView: entry.sidebarView,
+          navHistoryIndex: nextIdx
+        };
+      });
+    },
+
+    navigateForward: () => {
+      set((state) => {
+        if (state.navHistoryIndex >= state.navHistory.length - 1) return state;
+        const nextIdx = state.navHistoryIndex + 1;
+        const entry = state.navHistory[nextIdx];
+        if (!entry) return state;
+        return {
+          topMode: entry.topMode,
+          sidebarView: entry.sidebarView,
+          navHistoryIndex: nextIdx
+        };
+      });
+    },
+
+    setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+    setSidebarWidth: (sidebarWidth) =>
+      set({ sidebarWidth: Math.max(216, Math.min(420, Math.round(sidebarWidth))) }),
+    setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+    setSettingsActiveTab: (settingsActiveTab) => set({ settingsActiveTab }),
+    setSettingsSelectedProject: (settingsSelectedProject) => set({ settingsSelectedProject }),
+    openSettingsAt: (tab) =>
+      set((state) => ({
+        settingsOpen: true,
+        settingsActiveTab: tab ?? state.settingsActiveTab
+      })),
+    openProjectSettings: (projectPath) =>
+      set({
+        settingsOpen: true,
+        settingsActiveTab: "projects",
+        settingsSelectedProject: projectPath
+      }),
+    setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+    setSessionFilter: (sessionFilter) => set({ sessionFilter }),
+    setSessionGroupBy: (sessionGroupBy) => set({ sessionGroupBy }),
+
+    setTheme: (theme) => {
+      void get().updateSettings({ appearance: { theme } });
+    },
+
+    setBrandTheme: (brandTheme) => {
+      const theme: ThemePreference = brandTheme === "obsidian" ? "dark" : "light";
+      void get().updateSettings({ appearance: { brandTheme, theme } });
+    },
+
+    toggleTheme: () => {
+      const order: BrandThemeId[] = ["obsidian", "celadon", "atelier"];
+      const idx = order.indexOf(get().brandTheme);
+      const next = order[(idx + 1) % order.length];
+      get().setBrandTheme(next);
+    },
+
+    setLocale: (locale) => {
+      void get().updateSettings({ appearance: { locale } });
+    },
+
+    toggleLocale: () => {
+      const next: Locale = get().locale === "zh" ? "en" : "zh";
+      void get().updateSettings({ appearance: { locale: next } });
+    },
+
+    setVerbosity: (verbosity) => {
+      try {
+        localStorage.setItem(VERBOSITY_STORAGE_KEY, verbosity);
+      } catch {
+        // 忽略本地存储异常
+      }
+      set({ verbosity });
+    },
+
+    cycleVerbosity: () => {
+      const order: VerbosityMode[] = ["normal", "verbose", "summary"];
+      const idx = order.indexOf(get().verbosity);
+      get().setVerbosity(order[(idx + 1) % order.length]);
+    },
+
+    togglePane: (pane) => {
+      const isCurrentlyOpen = get().openPanes.includes(pane);
+      if (isCurrentlyOpen) {
+        get().closePane(pane);
+      } else {
+        get().openPane(pane);
+      }
+    },
+
+    openPane: (pane, opts) => {
+      let shouldAddTerminal = false;
+      let shouldRefreshGit = false;
+
+      set((state) => {
+        if (pane === "terminal" && state.terminalTabs.length === 0) {
+          shouldAddTerminal = true;
+        }
+        if (pane === "diff" && !state.gitDiff && state.cwd) {
+          shouldRefreshGit = true;
+        }
+        const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+        if (nextMinimized.length !== state.minimizedPanes.length) {
+          persistMinimizedPanes(nextMinimized);
+        }
+        const nextLayout = insertPane(state.paneLayout, pane, opts);
+        if (nextLayout !== state.paneLayout) {
+          persistPaneLayout(nextLayout);
+        }
+        return {
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout),
+          minimizedPanes: nextMinimized,
+          maximizedPane:
+            state.maximizedPane && state.maximizedPane !== pane ? null : state.maximizedPane
+        };
+      });
+
+      if (shouldAddTerminal) {
+        get().addTerminalTab();
+      }
+      if (shouldRefreshGit) {
+        void get().refreshGit();
+      }
+    },
+
+    closePane: (pane) => {
+      const tabsToKill = pane === "terminal" ? [...get().terminalTabs] : [];
+      set((state) => {
+        const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+        persistPaneLayout(nextLayout);
+        const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
+        if (nextMinimized.length !== state.minimizedPanes.length) {
+          persistMinimizedPanes(nextMinimized);
+        }
+        return {
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout),
+          minimizedPanes: nextMinimized,
+          maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane,
+          ...(pane === "terminal"
+            ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
+            : {})
+        };
+      });
+      if (tabsToKill.length > 0) {
+        const api = getDesktopClient();
+        for (const tab of tabsToKill) {
+          if (tab.ptyId) {
+            void api.ptyKill({ id: tab.ptyId }).catch(() => undefined);
+          }
+        }
+      }
+    },
+
+    minimizePane: (pane) => {
+      set((state) => {
+        const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+        persistPaneLayout(nextLayout);
+        const nextMinimized = state.minimizedPanes.includes(pane)
+          ? state.minimizedPanes
+          : [...state.minimizedPanes, pane];
+        persistMinimizedPanes(nextMinimized);
+        return {
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout),
+          minimizedPanes: nextMinimized,
+          maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane
+        };
+      });
+    },
+
+    restoreMinimizedPane: (pane) => {
+      get().openPane(pane);
+    },
+
+    movePane: (sourcePane, targetPane, zone) => {
+      set((state) => {
+        const nextLayout = moveSplitLayoutPane(state.paneLayout, sourcePane, targetPane, zone);
+        if (nextLayout === state.paneLayout) return state;
+        persistPaneLayout(nextLayout);
+        return {
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout)
+        };
+      });
+    },
+
+    setSplitRatio: (splitId, ratio, persist = false) => {
+      set((state) => {
+        const nextLayout = updateSplitLayoutRatio(state.paneLayout, splitId, ratio);
+        if (nextLayout === state.paneLayout) return state;
+        if (persist) {
+          persistPaneLayout(nextLayout);
+        }
+        return {
+          paneLayout: nextLayout
+        };
+      });
+    },
+
+    commitPaneLayout: () => {
+      persistPaneLayout(get().paneLayout);
+    },
+
+    togglePaneSplitDirection: (pane) => {
+      set((state) => {
+        const nextLayout = toggleParentSplitDirection(state.paneLayout, pane);
+        if (nextLayout === state.paneLayout) return state;
+        persistPaneLayout(nextLayout);
+        return {
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout)
+        };
+      });
+    },
+
+    resetPaneLayout: () => {
+      set((state) => {
+        const nextLayout = buildResetPaneLayout(state.openPanes);
+        persistPaneLayout(nextLayout);
+        return {
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout),
+          maximizedPane: null
+        };
+      });
+    },
+
+    setSplitCompareRatio: (ratio) => set({ splitCompareRatio: clampRatio(ratio, 0.2, 0.8) }),
+
+    setMaximizedPane: (maximizedPane) => set({ maximizedPane }),
+
+    setRightPanelOpen: (rightPanelOpen) => set({ rightPanelOpen }),
+    setRightPanelWidth: (rightPanelWidth) =>
+      set({ rightPanelWidth: Math.max(320, Math.min(780, rightPanelWidth)) }),
+    setRightTab: (rightTab) => set({ rightTab, rightPanelOpen: true }),
+    setTerminalOpen: (terminalOpen) => {
+      const tabs = get().terminalTabs;
+      set({ terminalOpen });
+      if (terminalOpen && tabs.length === 0) {
+        get().addTerminalTab();
+      }
+    },
+    setTerminalHeight: (terminalHeight) =>
+      set({ terminalHeight: Math.max(150, Math.min(520, terminalHeight)) })
+  };
+};

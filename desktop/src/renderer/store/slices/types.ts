@@ -1,0 +1,375 @@
+import type { StateCreator } from "zustand";
+import type {
+  AgentStreamEvent,
+  ApprovalItem,
+  BootstrapPayload,
+  BrandThemeId,
+  ChatMessage,
+  ChatMessageAttachment,
+  CompanionOverviewData,
+  CompanionTaskSummary,
+  DesktopSessionInfo,
+  DesktopSettings,
+  DesktopSettingsPatch,
+  ExecutionEnv,
+  FileReadResult,
+  FileTreeNode,
+  GitDiffResult,
+  GitStatusResult,
+  GitWorktreeInfo,
+  HarnessSnapshotData,
+  InlineReviewComment,
+  MemoryGraphData,
+  MemorySearchItem,
+  MemoryStatsData,
+  ModelDescriptor,
+  PermissionMode,
+  PreviewServerState,
+  PromptImageAttachment,
+  RegisteredProjectItem,
+  ScheduledTaskItem,
+  SessionMetaOverride,
+  SideChatMessage,
+  SidebarView,
+  SlashCommandItem,
+  SshHostEntry,
+  ThemePreference,
+  TopNavMode,
+  UpdateCheckResult,
+  VerbosityMode,
+  WorkspacePaneId
+} from "@shared/protocol";
+import type { ComposerAttachment } from "../../lib/composer-attachments";
+import type { Locale } from "../../lib/i18n";
+import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/split-layout";
+
+export type RightTab = "diff" | "preview" | "governance" | "file";
+export type ThemeMode = "dark" | "light";
+export type SessionFilter = "active" | "archived";
+export type SessionGroupBy = "recent" | "project";
+
+export interface NavHistoryEntry {
+  topMode: TopNavMode;
+  sidebarView: SidebarView;
+}
+
+export interface TerminalTabItem {
+  id: string;
+  ptyId: string | null;
+  title: string;
+  cwd: string;
+  status: "connecting" | "ready" | "exited";
+  exitCode?: number | null;
+  recentOutput: string;
+}
+
+export type SecondaryPaneId = Exclude<WorkspacePaneId, "chat">;
+
+/** 跨 Slice 共享的异步请求世代计数器，用于丢弃过期并发响应 */
+export const storeEpochs = {
+  workspace: 0,
+  gitRefresh: 0,
+  fileTreeRefresh: 0,
+  governanceRefresh: 0,
+  sessionSelect: 0
+};
+
+/** 生成渲染层本地消息/页签/批注 ID */
+export function makeLocalId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** 布局、外观主题、导航历史与弹窗 UI 状态 Slice */
+export interface LayoutSlice {
+  // Shell & navigation
+  topMode: TopNavMode;
+  sidebarView: SidebarView;
+  navHistory: NavHistoryEntry[];
+  navHistoryIndex: number;
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  settingsOpen: boolean;
+  settingsActiveTab: string;
+  settingsSelectedProject: string | null;
+  commandPaletteOpen: boolean;
+  sessionFilter: SessionFilter;
+  sessionGroupBy: SessionGroupBy;
+
+  // Preferences visuals
+  theme: ThemeMode;
+  brandTheme: BrandThemeId;
+  themePreference: ThemePreference;
+  locale: Locale;
+  verbosity: VerbosityMode;
+
+  // Modular workspace panes (binary split tree)
+  paneLayout: SplitLayoutNode;
+  openPanes: WorkspacePaneId[];
+  minimizedPanes: SecondaryPaneId[];
+  maximizedPane: WorkspacePaneId | null;
+  splitCompareRatio: number;
+
+  // Legacy layout fields retained for backward compatibility
+  rightPanelOpen: boolean;
+  rightPanelWidth: number;
+  rightTab: RightTab;
+  terminalOpen: boolean;
+  terminalHeight: number;
+
+  // Actions
+  setTopMode: (mode: TopNavMode) => void;
+  setSidebarView: (view: SidebarView) => void;
+  navigateBack: () => void;
+  navigateForward: () => void;
+  setSidebarOpen: (open: boolean) => void;
+  setSidebarWidth: (width: number) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setSettingsActiveTab: (tab: string) => void;
+  setSettingsSelectedProject: (projectPath: string | null) => void;
+  openSettingsAt: (tab?: string) => void;
+  openProjectSettings: (projectPath: string) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  setSessionFilter: (filter: SessionFilter) => void;
+  setSessionGroupBy: (groupBy: SessionGroupBy) => void;
+
+  setTheme: (theme: ThemeMode) => void;
+  setBrandTheme: (brandTheme: BrandThemeId) => void;
+  toggleTheme: () => void;
+  setLocale: (locale: Locale) => void;
+  toggleLocale: () => void;
+  setVerbosity: (mode: VerbosityMode) => void;
+  cycleVerbosity: () => void;
+
+  togglePane: (pane: WorkspacePaneId) => void;
+  openPane: (
+    pane: WorkspacePaneId,
+    opts?: {
+      direction?: SplitDirection;
+      position?: "first" | "second";
+      ratio?: number;
+      targetPane?: WorkspacePaneId;
+    }
+  ) => void;
+  closePane: (pane: WorkspacePaneId) => void;
+  minimizePane: (pane: SecondaryPaneId) => void;
+  restoreMinimizedPane: (pane: SecondaryPaneId) => void;
+  movePane: (
+    sourcePane: WorkspacePaneId,
+    targetPane: WorkspacePaneId | null,
+    zone: PaneDropZone
+  ) => void;
+  setSplitRatio: (splitId: string, ratio: number, persist?: boolean) => void;
+  commitPaneLayout: () => void;
+  togglePaneSplitDirection: (pane: WorkspacePaneId) => void;
+  resetPaneLayout: () => void;
+  setSplitCompareRatio: (ratio: number) => void;
+  setMaximizedPane: (pane: WorkspacePaneId | null) => void;
+
+  setRightPanelOpen: (open: boolean) => void;
+  setRightPanelWidth: (width: number) => void;
+  setRightTab: (tab: RightTab) => void;
+  setTerminalOpen: (open: boolean) => void;
+  setTerminalHeight: (height: number) => void;
+}
+
+/** 工作区文件树、编辑器、Git、Worktree、终端与 Preview 状态 Slice */
+export interface WorkspaceSlice {
+  cwd: string;
+  recentWorkspaces: string[];
+  gitStatus: GitStatusResult | null;
+  gitDiff: GitDiffResult | null;
+  worktrees: GitWorktreeInfo[];
+  fileTree: FileTreeNode[];
+  treeLoading: boolean;
+  previewFile: FileReadResult | null;
+  previewFileLoading: boolean;
+
+  activeEditorPath: string | null;
+  editorDrafts: Record<string, string>;
+  editorDirty: Record<string, boolean>;
+  editorSaving: boolean;
+
+  previewState: PreviewServerState | null;
+
+  terminalTabs: TerminalTabItem[];
+  activeTerminalTabId: string | null;
+
+  switchWorkspace: (nextCwd: string) => Promise<void>;
+  pickWorkspaceDirectory: () => Promise<void>;
+  refreshWorkspace: (targetCwd?: string) => Promise<void>;
+  refreshGit: (targetCwd?: string) => Promise<void>;
+  refreshFileTree: (targetCwd?: string) => Promise<void>;
+  openFilePreview: (relPath: string) => Promise<void>;
+  openFileEditor: (relPath: string) => Promise<void>;
+  setEditorDraft: (relPath: string, content: string) => void;
+  saveFileEditor: (relPath: string) => Promise<boolean>;
+  discardGitFile: (filePath: string) => Promise<void>;
+  discardGitHunk: (params: {
+    filePath: string;
+    hunkIndex: number;
+    oldStart?: number;
+    newStart?: number;
+    staged?: boolean;
+  }) => Promise<void>;
+  createWorktree: (branch: string, includeSync?: boolean) => Promise<void>;
+  removeWorktree: (worktreePath: string, force?: boolean) => Promise<void>;
+
+  startPreview: (scriptName?: string) => Promise<void>;
+  stopPreview: () => Promise<void>;
+  openPreviewTarget: (
+    target: string,
+    opts?: { focusPane?: boolean }
+  ) => Promise<PreviewServerState | null>;
+  setPreviewState: (state: PreviewServerState) => void;
+
+  addTerminalTab: (cwdOverride?: string) => void;
+  closeTerminalTab: (tabId: string) => Promise<void>;
+  setActiveTerminalTab: (tabId: string) => void;
+  setTerminalTabPty: (tabId: string, ptyId: string, title?: string) => void;
+  markTerminalTabExited: (ptyId: string, code: number | null) => void;
+  appendTerminalOutput: (ptyId: string, chunk: string) => void;
+}
+
+/** 会话管理、消息缓存淘汰、Agent 流式事件、输入草稿与 SideChat Slice */
+export interface SessionSlice {
+  sessions: DesktopSessionInfo[];
+  activeSessionId: string | null;
+  activeSessionPath: string | null;
+  activeSessionCwd: string;
+  splitSessionId: string | null;
+  sessionMeta: Record<string, SessionMetaOverride>;
+  messagesBySession: Record<string, ChatMessage[]>;
+  /** 会话最近访问顺序（队首最久未用，队尾最近使用），供 LRU 淘汰使用 */
+  sessionAccessOrder: string[];
+  /** 当前处于流式执行中的会话 ID 列表 */
+  streamingSessionIds: string[];
+
+  activeModel: { provider: string; id: string } | null;
+  thinkingLevel: string;
+  slashCommands: SlashCommandItem[];
+  permissionMode: PermissionMode;
+  permissionNotice: string | null;
+  reviewComments: InlineReviewComment[];
+  composerDraft: string;
+  composerAttachments: ComposerAttachment[];
+
+  executionEnv: ExecutionEnv;
+  sshHosts: SshHostEntry[];
+  selectedSshHost: string | null;
+
+  sideChatMessages: SideChatMessage[];
+  sideChatLoading: boolean;
+
+  setExecutionEnv: (env: ExecutionEnv) => void;
+  setSelectedSshHost: (alias: string | null) => void;
+  refreshSshHosts: () => Promise<void>;
+
+  selectSession: (
+    session: DesktopSessionInfo,
+    opts?: { split?: boolean; keepWorkspace?: boolean }
+  ) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  createUnassignedSession: () => Promise<DesktopSessionInfo | null>;
+  setSplitSessionId: (sessionId: string | null) => void;
+  pinSession: (sessionId: string, pinned?: boolean) => Promise<void>;
+  archiveSession: (sessionId: string, archived?: boolean) => Promise<void>;
+  renameSession: (sessionId: string, customName: string) => Promise<void>;
+  createSession: (opts?: {
+    cwd?: string;
+    isolatedWorktree?: boolean;
+    branchName?: string;
+  }) => Promise<DesktopSessionInfo | null>;
+  setPermissionMode: (mode: PermissionMode) => Promise<void>;
+  cyclePermissionMode: () => Promise<void>;
+  clearPermissionNotice: () => void;
+
+  setComposerDraft: (value: string) => void;
+  setComposerAttachments: (
+    updater: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[])
+  ) => void;
+  appendToComposer: (snippet: string) => void;
+  sendPrompt: (
+    text: string,
+    overrideComments?: InlineReviewComment[],
+    opts?: {
+      images?: PromptImageAttachment[];
+      displayAttachments?: ChatMessageAttachment[];
+      promptPrefix?: string;
+    }
+  ) => Promise<void>;
+  abortAgent: () => Promise<void>;
+  compactSession: () => Promise<void>;
+  setModel: (provider: string, modelId: string) => Promise<void>;
+  setThinkingLevel: (level: string) => Promise<void>;
+  handleAgentEvent: (event: AgentStreamEvent) => void;
+
+  askSideChat: (question: string) => Promise<void>;
+  clearSideChat: () => void;
+
+  addReviewComment: (comment: Omit<InlineReviewComment, "id" | "createdAt">) => void;
+  removeReviewComment: (id: string) => void;
+  clearReviewComments: () => void;
+}
+
+/** 系统设置、模型、项目、审批、记忆图谱、治理快照、调度任务与 Companion Slice */
+export interface GovernanceSlice {
+  settings: DesktopSettings;
+  updateStatus: UpdateCheckResult | null;
+  checkingUpdates: boolean;
+  models: ModelDescriptor[];
+  registeredProjects: RegisteredProjectItem[];
+  harnessSnapshot: HarnessSnapshotData | null;
+  memoryStats: MemoryStatsData | null;
+  memoryResults: MemorySearchItem[];
+  memoryGraph: MemoryGraphData | null;
+  approvals: ApprovalItem[];
+  companionOverview: CompanionOverviewData | null;
+  scheduledTasks: ScheduledTaskItem[];
+
+  checkUpdates: () => Promise<UpdateCheckResult | null>;
+  updateSettings: (
+    patch: DesktopSettingsPatch,
+    opts?: { throwOnError?: boolean }
+  ) => Promise<void>;
+  refreshModels: () => Promise<void>;
+  refreshProjects: () => Promise<void>;
+  addProject: (path?: string, name?: string) => Promise<RegisteredProjectItem | null>;
+  updateProject: (projectPath: string, patch: { name?: string; pinned?: boolean }) => Promise<void>;
+  removeProject: (projectPath: string) => Promise<void>;
+  refreshGovernance: (targetCwd?: string) => Promise<void>;
+  resolveApproval: (id: string, decision: "approve" | "deny") => Promise<void>;
+  refreshCompanion: (targetCwd?: string) => Promise<void>;
+  submitCompanionTask: (params: {
+    teammate: string;
+    instruction: string;
+    priority?: number;
+  }) => Promise<CompanionTaskSummary | null>;
+  searchMemory: (query: string) => Promise<void>;
+  refreshScheduled: (targetCwd?: string) => Promise<void>;
+  upsertScheduledTask: (task: Omit<ScheduledTaskItem, "source">) => Promise<void>;
+  deleteScheduledTask: (id: string) => Promise<void>;
+  runScheduledNow: (
+    id: string,
+    targetCwd?: string
+  ) => Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] } | null>;
+}
+
+/** 顶层应用启动与跨 Slice 初始化接口 */
+export interface AppBootstrapSlice {
+  bootstrapping: boolean;
+  bootstrap: BootstrapPayload | null;
+  initDesktop: () => Promise<void>;
+}
+
+export type DesktopStoreState = LayoutSlice &
+  WorkspaceSlice &
+  SessionSlice &
+  GovernanceSlice &
+  AppBootstrapSlice;
+
+export type DesktopState = DesktopStoreState;
+
+export type DesktopSliceCreator<T> = StateCreator<DesktopStoreState, [], [], T>;
