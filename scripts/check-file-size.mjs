@@ -186,13 +186,16 @@ const isEntrypoint =
   Boolean(process.argv[1]) &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
-if (isEntrypoint) {
+function runCheckFileSizeCli(argv = process.argv.slice(2)) {
   let args;
   try {
-    args = parseCheckFileSizeArgs(process.argv.slice(2));
+    args = parseCheckFileSizeArgs(argv);
   } catch (err) {
-    console.error(`[file-size] 参数错误：${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    process.stderr.write(
+      `[file-size] 参数错误：${err instanceof Error ? err.message : String(err)}\n`
+    );
+    process.exitCode = 1;
+    return;
   }
 
   const report = checkFileSizes({
@@ -201,18 +204,24 @@ if (isEntrypoint) {
   });
   const ok = args.strict ? report.withinLimit : true;
 
+  // 避免在 stdout/stderr 管道尚未排空前调用 process.exit() 导致 Linux 管道输出被提前截断
   if (args.json) {
-    console.log(JSON.stringify({ ...report, strict: args.strict, ok }, null, 2));
+    process.stdout.write(`${JSON.stringify({ ...report, strict: args.strict, ok }, null, 2)}\n`);
   } else {
-    for (const line of formatSummaryLines(report)) {
-      console.log(line);
+    const lines = formatSummaryLines(report);
+    if (lines.length > 0) {
+      process.stdout.write(`${lines.join("\n")}\n`);
     }
     if (args.strict && !report.withinLimit) {
-      console.error(
-        `[file-size] 严格模式失败：共 ${report.oversizedCount} 个源码文件超过 ${report.maxLines} 行上限。`
+      process.stderr.write(
+        `[file-size] 严格模式失败：共 ${report.oversizedCount} 个源码文件超过 ${report.maxLines} 行上限。\n`
       );
     }
   }
 
-  process.exit(ok ? 0 : 1);
+  process.exitCode = ok ? 0 : 1;
+}
+
+if (isEntrypoint) {
+  runCheckFileSizeCli();
 }
