@@ -1,6 +1,9 @@
 import dns from "node:dns/promises";
+import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 
 const DEFAULT_MAX_DENIALS = 50;
 
@@ -669,4 +672,193 @@ export function createNetworkFilterProxy({
       });
     }
   };
+}
+
+/**
+ * 启动宿主机侧受限权限（0o600）Unix Domain Socket 过滤代理桥接，
+ * 复用现有域名白名单/DNS Pinning 代理，供 Linux `--unshare-net` 命名空间内仅通过单一 UDS 通道访问外部网络。
+ */
+export async function startUnixSocketProxyBridge(options = {}) {
+  const ownsProxy = !options.proxy;
+  const targetProxy =
+    options.proxy ??
+    createNetworkFilterProxy({
+      allowedHosts: options.allowedHosts,
+      policy: options.policy ?? "allowlist",
+      allowLoopback: Boolean(options.allowLoopback),
+      maxDenialHistory: options.maxDenialHistory ?? DEFAULT_MAX_DENIALS,
+      lookupImpl: options.lookupImpl ?? dns.lookup
+    });
+
+  let ownsDir = false;
+  let socketDir = null;
+  let socketPath = typeof options.socketPath === "string" ? options.socketPath.trim() : "";
+  const isNamedPipe = socketPath.startsWith("\\\\.\\pipe\\");
+
+  try {
+    if (!targetProxy.running) {
+      await targetProxy.start();
+    }
+    const proxyPort = targetProxy.port;
+    if (!Number.isInteger(proxyPort) || proxyPort <= 0 || proxyPort > 65535) {
+      throw new Error("startUnixSocketProxyBridge: target proxy did not bind a valid local port");
+    }
+
+    if (!socketPath) {
+      if (process.platform === "win32") {
+        throw new Error("startUnixSocketProxyBridge: Unix domain socket files are unsupported on win32");
+      }
+      const prefix = String(options.tempDirPrefix ?? "eqx-netns-");
+      let baseTmp = os.tmpdir();
+      // Linux sun_path 长度上限为 108 字节；若自定义 TMPDIR 过长则回退标准 /tmp
+      if (Buffer.byteLength(path.join(baseTmp, `${prefix}123456`, "p.sock")) > 100 && fs.existsSync("/tmp")) {
+        baseTmp = "/tmp";
+      }
+      socketDir = fs.mkdtempSync(path.join(baseTmp, prefix));
+      fs.chmodSync(socketDir, 0o700);
+      ownsDir = true;
+      socketPath = path.join(socketDir, "p.sock");
+    } else if (!isNamedPipe) {
+      const parentDir = path.dirname(socketPath);
+      fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    }
+
+    const activeBridgeSockets = new Set();
+    const trackBridgeSocket = (sock) => {
+      activeBridgeSockets.add(sock);
+      sock.once("close", () => activeBridgeSockets.delete(sock));
+    };
+
+    let udsServer = net.createServer((clientSocket) => {
+      trackBridgeSocket(clientSocket);
+      const upstream = net.connect({ host: "127.0.0.1", port: proxyPort });
+      trackBridgeSocket(upstream);
+
+      const destroyPair = () => {
+        if (!upstream.destroyed) upstream.destroy();
+        if (!clientSocket.destroyed) clientSocket.destroy();
+      };
+
+      clientSocket.once("error", destroyPair);
+      upstream.once("error", destroyPair);
+
+      upstream.once("connect", () => {
+        if (clientSocket.destroyed) {
+          upstream.destroy();
+          return;
+        }
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+      });
+    });
+
+    await new Promise((resolve, reject) => {
+      const onError = (err) => reject(err);
+      udsServer.once("error", onError);
+      udsServer.listen(socketPath, () => {
+        udsServer.removeListener("error", onError);
+        try {
+          if (!isNamedPipe) {
+            fs.chmodSync(socketPath, 0o600);
+          }
+          resolve();
+        } catch (err) {
+          try {
+            udsServer.close();
+          } catch {
+            // ignore
+          }
+          reject(err);
+        }
+      });
+    });
+
+    let closed = false;
+    return {
+      socketPath,
+      hostSocketPath: socketPath,
+      socketDir,
+      mode: isNamedPipe ? null : 0o600,
+      proxy: targetProxy,
+      proxyPort,
+      proxyUrl: targetProxy.url,
+      ownsProxy,
+      get running() {
+        return !closed && Boolean(udsServer);
+      },
+      get lastDenialId() {
+        return targetProxy.lastDenialId;
+      },
+      getDenials(opts) {
+        return targetProxy.getDenials(opts);
+      },
+      drainDenials(opts) {
+        return targetProxy.drainDenials(opts);
+      },
+      allowHost(hostPattern) {
+        return targetProxy.allowHost(hostPattern);
+      },
+      updatePolicy(opts) {
+        return targetProxy.updatePolicy(opts);
+      },
+      snapshotPolicy() {
+        return targetProxy.snapshotPolicy();
+      },
+      async close() {
+        if (closed) return;
+        closed = true;
+        for (const sock of activeBridgeSockets) {
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        activeBridgeSockets.clear();
+        if (udsServer) {
+          const closing = udsServer;
+          udsServer = null;
+          await new Promise((resolve) => {
+            closing.close(() => resolve());
+          });
+        }
+        if (ownsProxy) {
+          await targetProxy.close();
+        }
+        if (!isNamedPipe && socketPath) {
+          try {
+            fs.rmSync(socketPath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+        if (ownsDir && socketDir) {
+          try {
+            fs.rmSync(socketDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+  } catch (err) {
+    if (ownsProxy && targetProxy.running) {
+      await targetProxy.close().catch(() => {});
+    }
+    if (!isNamedPipe && socketPath) {
+      try {
+        fs.rmSync(socketPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    if (ownsDir && socketDir) {
+      try {
+        fs.rmSync(socketDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  }
 }

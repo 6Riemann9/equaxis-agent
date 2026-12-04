@@ -141,38 +141,161 @@ const DANGEROUS_CONTAINER_MOUNTS = new Set([
   "//./pipe/docker_engine"
 ]);
 
+const LINUX_NETNS_UDS_BRIDGE_SCRIPT = [
+  'const net=require("node:net"),{spawn}=require("node:child_process");',
+  "const [sock,cmd,...args]=process.argv.slice(1);",
+  "if(!sock||!cmd){process.exit(2);}",
+  "const socks=new Set();",
+  "const srv=net.createServer((c)=>{",
+  "  socks.add(c);c.once('close',()=>socks.delete(c));",
+  "  const u=net.connect(sock);socks.add(u);u.once('close',()=>socks.delete(u));",
+  "  const drop=()=>{if(!u.destroyed)u.destroy();if(!c.destroyed)c.destroy();};",
+  "  c.once('error',drop);u.once('error',drop);",
+  "  u.once('connect',()=>{if(c.destroyed){u.destroy();return;}c.pipe(u);u.pipe(c);});",
+  "});",
+  "srv.once('error',(e)=>{process.stderr.write((e&&e.message||String(e))+'\\n');process.exit(126);});",
+  "srv.listen(0,'127.0.0.1',()=>{",
+  "  const port=srv.address().port,url='http://127.0.0.1:'+port;",
+  "  const env={...process.env,HTTP_PROXY:url,HTTPS_PROXY:url,ALL_PROXY:url,http_proxy:url,https_proxy:url,all_proxy:url,NO_PROXY:'localhost,127.0.0.1,::1',no_proxy:'localhost,127.0.0.1,::1',EQUAXIS_SANDBOX_PROXY:'1'};",
+  "  const ch=spawn(cmd,args,{stdio:'inherit',env});",
+  "  const fwd=(s)=>{try{if(ch.pid)ch.kill(s);}catch{}};",
+  "  process.on('SIGTERM',()=>fwd('SIGTERM'));process.on('SIGINT',()=>fwd('SIGINT'));",
+  "  const done=(code)=>{for(const s of socks){try{s.destroy();}catch{}}try{srv.close();}catch{}process.exit(code);};",
+  "  ch.once('error',(e)=>{process.stderr.write((e&&e.message||String(e))+'\\n');done(127);});",
+  "  ch.once('close',(code,sig)=>{if(typeof code==='number')done(code);else done(sig==='SIGTERM'?143:sig==='SIGINT'?130:1);});",
+  "});"
+].join("");
+
 /**
- * 计算沙箱隔离后端的网络约束诚实元数据，明确区分内核级断网、环境变量软代理和无限制出网。
- * @param {{ spec: any; backend?: string; proxyPort?: number | null; fallbackUsed?: boolean; windowsNetworkIsolated?: boolean }} input
- * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "proxy-env" | "unrestricted" }}
+ * 计算沙箱隔离后端的网络约束诚实元数据，明确区分内核级断网、内核级白名单/回环桥接、环境变量软代理和无限制出网。
+ * @param {{
+ *   spec: any;
+ *   backend?: string;
+ *   proxyPort?: number | null;
+ *   fallbackUsed?: boolean;
+ *   windowsNetworkIsolated?: boolean;
+ *   kernelProxyBridge?: { hostSocketPath?: string; socketPath?: string; guestSocketPath?: string } | boolean | null;
+ *   kernelNetworkEnforced?: boolean;
+ *   wfpEvaluation?: { supported?: boolean; requiresElevation?: boolean; wfpRulesActive?: boolean; reason?: string } | null;
+ *   networkIsolationReason?: string;
+ *   reason?: string;
+ *   includeReason?: boolean;
+ * }} input
+ * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
  */
 export function resolveNetworkIsolationMetadata({
   spec,
   backend = "host",
   proxyPort = null,
   fallbackUsed = false,
-  windowsNetworkIsolated = false
+  windowsNetworkIsolated = false,
+  kernelProxyBridge = null,
+  kernelNetworkEnforced = undefined,
+  wfpEvaluation = null,
+  networkIsolationReason = undefined,
+  reason = undefined,
+  includeReason = false
 }) {
   const portNum = proxyPort === null || proxyPort === undefined ? NaN : Number(proxyPort);
   const validProxyPort = Number.isInteger(portNum) && portNum > 0 && portNum <= 65535;
+  const isWindowsBackend =
+    backend === "windows-appcontainer" ||
+    backend === "windows-restricted" ||
+    backend === "windows-restricted-token";
   const isWindowsAppContainer =
     backend === "windows-appcontainer" ||
     ((backend === "windows-restricted" || backend === "windows-restricted-token") &&
       Boolean(windowsNetworkIsolated));
-  const kernelCapable =
+  const kernelCapableNone =
     !fallbackUsed &&
     (backend === "bwrap" || backend === "seatbelt" || backend === "container" || isWindowsAppContainer);
-  const networkEnforcedByKernel = Boolean(kernelCapable && spec?.network === "none");
 
-  /** @type {"kernel-none" | "proxy-env" | "unrestricted"} */
+  const bridgeHostPath =
+    kernelProxyBridge && typeof kernelProxyBridge === "object"
+      ? String(kernelProxyBridge.hostSocketPath ?? kernelProxyBridge.socketPath ?? "").trim()
+      : "";
+  const hasBwrapKernelAllowlistBridge =
+    !fallbackUsed &&
+    backend === "bwrap" &&
+    Boolean(bridgeHostPath) &&
+    kernelNetworkEnforced !== false;
+
+  const netPolicy = spec?.network;
+  let networkEnforcedByKernel = false;
+  /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"} */
   let networkIsolationMode = "unrestricted";
-  if (networkEnforcedByKernel) {
-    networkIsolationMode = "kernel-none";
-  } else if (backend !== "ssh" && validProxyPort && (spec?.network === "allowlist" || spec?.network === "loopback")) {
-    networkIsolationMode = "proxy-env";
+  let computedReason = "";
+
+  if (netPolicy === "none") {
+    if (kernelCapableNone) {
+      networkEnforcedByKernel = true;
+      networkIsolationMode = "kernel-none";
+      computedReason =
+        backend === "bwrap"
+          ? "Linux bwrap --unshare-net enforces zero-network isolation"
+          : isWindowsAppContainer
+            ? "Windows zero-capability AppContainer enforces kernel-none network isolation"
+            : `Kernel network=none isolation active via ${backend}`;
+    } else {
+      networkEnforcedByKernel = false;
+      networkIsolationMode = "unrestricted";
+      computedReason = fallbackUsed
+        ? "Fallback to host disabled kernel network isolation"
+        : isWindowsBackend
+          ? "Windows Restricted Token does not isolate network (AppContainer required for kernel-none)"
+          : `Backend "${backend}" does not enforce kernel network=none isolation`;
+    }
+  } else if (netPolicy === "allowlist" || netPolicy === "loopback") {
+    if (hasBwrapKernelAllowlistBridge) {
+      networkEnforcedByKernel = true;
+      networkIsolationMode = netPolicy === "loopback" ? "kernel-loopback" : "kernel-allowlist";
+      computedReason = `Linux bwrap --unshare-net with 0o600 UDS filtering proxy bridge enforces ${networkIsolationMode}`;
+    } else if (backend !== "ssh" && validProxyPort) {
+      networkEnforcedByKernel = false;
+      networkIsolationMode = "proxy-env";
+      computedReason = fallbackUsed
+        ? "Fallback to host uses soft HTTP_PROXY/HTTPS_PROXY environment variables only"
+        : isWindowsBackend
+          ? String(
+              wfpEvaluation?.reason ||
+                "Windows WFP AppContainer SID filtering inactive; falling back to soft proxy-env"
+            )
+          : backend === "bwrap"
+            ? "Linux bwrap running without --unshare-net UDS bridge; using soft proxy-env"
+            : `Backend "${backend}" enforces ${netPolicy} via soft HTTP_PROXY/HTTPS_PROXY environment variables`;
+    } else {
+      networkEnforcedByKernel = false;
+      networkIsolationMode = "unrestricted";
+      computedReason =
+        backend === "ssh"
+          ? "SSH backend does not enforce host network allowlist/loopback policy"
+          : "No filtering proxy configured; outbound sockets unrestricted";
+    }
+  } else {
+    networkEnforcedByKernel = false;
+    networkIsolationMode = "unrestricted";
+    computedReason = "Sandbox network policy is full (unrestricted)";
   }
 
-  return { networkEnforcedByKernel, networkIsolationMode };
+  const explicitReason =
+    typeof (networkIsolationReason ?? reason) === "string"
+      ? String(networkIsolationReason ?? reason).trim()
+      : "";
+  const shouldIncludeReason = Boolean(
+    explicitReason ||
+      includeReason ||
+      (kernelProxyBridge !== null && kernelProxyBridge !== undefined) ||
+      kernelNetworkEnforced !== undefined ||
+      (wfpEvaluation !== null && wfpEvaluation !== undefined) ||
+      networkIsolationMode === "kernel-allowlist" ||
+      networkIsolationMode === "kernel-loopback"
+  );
+
+  return {
+    networkEnforcedByKernel,
+    networkIsolationMode,
+    ...(shouldIncludeReason ? { networkIsolationReason: explicitReason || computedReason } : {})
+  };
 }
 
 /**
@@ -257,8 +380,50 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
     "--new-session"
   ];
 
-  if (spec.network === "none") {
+  const isNetFilterPolicy = spec.network === "allowlist" || spec.network === "loopback";
+  const rawBridge = options.kernelProxyBridge;
+  const hostSocketPath =
+    rawBridge && typeof rawBridge === "object"
+      ? String(rawBridge.hostSocketPath ?? rawBridge.socketPath ?? "").trim()
+      : "";
+  const useKernelProxyBridge = Boolean(
+    isNetFilterPolicy && hostSocketPath && options.kernelNetworkEnforced !== false
+  );
+  const guestSocketPath = useKernelProxyBridge
+    ? String(rawBridge.guestSocketPath ?? "/tmp/.equaxis-proxy.sock").trim() || "/tmp/.equaxis-proxy.sock"
+    : null;
+  const bridgeNodeBin = useKernelProxyBridge
+    ? typeof options.nodePath === "string" && options.nodePath.trim()
+      ? options.nodePath.trim()
+      : process.platform === "linux" && process.execPath.startsWith("/")
+        ? process.execPath
+        : "node"
+    : null;
+
+  if (spec.network === "none" || useKernelProxyBridge) {
     bwrapArgs.push("--unshare-net");
+  }
+  if (
+    useKernelProxyBridge &&
+    bridgeNodeBin &&
+    bridgeNodeBin.startsWith("/") &&
+    !/^\/(?:usr|bin|sbin|lib|lib64)(?:\/|$)/.test(bridgeNodeBin)
+  ) {
+    // 若宿主机 Node 位于 /opt/hostedtoolcache 或 ~/.nvm 等非 /usr 目录，显式只读挂载供内联转发桥执行
+    bwrapArgs.push("--ro-bind-try", bridgeNodeBin, bridgeNodeBin);
+    if (process.platform === "linux") {
+      try {
+        const realNodeBin = fs.realpathSync(bridgeNodeBin);
+        if (
+          realNodeBin !== bridgeNodeBin &&
+          !/^\/(?:usr|bin|sbin|lib|lib64)(?:\/|$)/.test(realNodeBin)
+        ) {
+          bwrapArgs.push("--ro-bind-try", realNodeBin, realNodeBin);
+        }
+      } catch {
+        // ignore realpath failure
+      }
+    }
   }
 
   const projectRootPosix = resolvePosix(spec.projectRoot || spec.cwd);
@@ -314,6 +479,11 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
     }
   }
 
+  if (useKernelProxyBridge && guestSocketPath) {
+    // 将宿主机 0o600 UDS 过滤代理文件绑定至沙箱挂载点，放在可写/保护挂载之后避免被遮蔽
+    bwrapArgs.push("--bind", hostSocketPath, guestSocketPath);
+  }
+
   bwrapArgs.push("--chdir", resolvePosix(spec.cwd));
 
   const validProxyPort =
@@ -322,15 +492,35 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
       : null;
 
   const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
-  if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+  if (!useKernelProxyBridge && validProxyPort && isNetFilterPolicy) {
     Object.assign(env, buildProxyEnv(`http://127.0.0.1:${validProxyPort}`));
+  } else if (useKernelProxyBridge && guestSocketPath) {
+    env.EQUAXIS_SANDBOX_UDS_BRIDGE = guestSocketPath;
   }
+
+  const execTail =
+    useKernelProxyBridge && guestSocketPath && bridgeNodeBin
+      ? [bridgeNodeBin, "-e", LINUX_NETNS_UDS_BRIDGE_SCRIPT, guestSocketPath, command, ...args]
+      : [command, ...args];
 
   return {
     command: bwrapPath,
-    args: [...bwrapArgs, "--", command, ...args],
+    args: [...bwrapArgs, "--", ...execTail],
     env,
-    ...resolveNetworkIsolationMetadata({ spec, backend: "bwrap", proxyPort: validProxyPort })
+    ...resolveNetworkIsolationMetadata({
+      spec,
+      backend: "bwrap",
+      proxyPort: validProxyPort,
+      kernelProxyBridge: useKernelProxyBridge ? { hostSocketPath, guestSocketPath } : options.kernelProxyBridge,
+      kernelNetworkEnforced: useKernelProxyBridge ? true : options.kernelNetworkEnforced,
+      networkIsolationReason: options.networkIsolationReason,
+      includeReason: Boolean(
+        options.includeReason ||
+          options.networkIsolationReason ||
+          options.kernelProxyBridge !== undefined ||
+          isNetFilterPolicy
+      )
+    })
   };
 }
 
@@ -449,7 +639,16 @@ export function buildWindowsRestrictedInvocation(spec, command, args = [], optio
       spec,
       backend,
       proxyPort: validProxyPort,
-      windowsNetworkIsolated
+      windowsNetworkIsolated,
+      wfpEvaluation: options.wfpEvaluation,
+      networkIsolationReason: options.networkIsolationReason,
+      includeReason: Boolean(
+        options.includeReason ||
+          options.wfpEvaluation ||
+          options.networkIsolationReason ||
+          spec?.network === "allowlist" ||
+          spec?.network === "loopback"
+      )
     })
   };
 }

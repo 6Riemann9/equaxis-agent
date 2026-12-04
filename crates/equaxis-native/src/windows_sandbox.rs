@@ -23,6 +23,23 @@ pub struct SandboxProbeParams {
     pub elevated_user: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WfpAppContainerEval {
+    pub supported: bool,
+    pub prerequisites_met: bool,
+    pub requires_elevation: bool,
+    pub token_elevated: bool,
+    pub bfe_service_running: bool,
+    pub wfp_api_available: bool,
+    pub ale_package_id_supported: bool,
+    pub app_container_supported: bool,
+    pub wfp_rules_active: bool,
+    pub condition_guid: &'static str,
+    pub mode: &'static str,
+    pub reason: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxProbeResult {
@@ -35,6 +52,7 @@ pub struct SandboxProbeResult {
     pub job_object: bool,
     pub app_container: bool,
     pub network_isolation: bool,
+    pub wfp_app_container_eval: WfpAppContainerEval,
     pub elevated_user: String,
     pub elevated_user_ready: bool,
     pub detail: String,
@@ -129,7 +147,14 @@ mod imp {
     const TOKEN_GROUPS_CLASS: u32 = 2;
     const TOKEN_DEFAULT_DACL_CLASS: u32 = 6;
     const TOKEN_LINKED_TOKEN_CLASS: u32 = 19;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
     const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SC_STATUS_PROCESS_INFO: u32 = 0;
+    const SERVICE_RUNNING: u32 = 4;
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    const FWPM_CONDITION_ALE_PACKAGE_ID_GUID: &str = "71bc78fa-f17c-4997-a602-6abb261f351c";
     const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
     const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
     const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
@@ -376,12 +401,46 @@ mod imp {
         reserved: u32,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ServiceStatusProcess {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+        dw_process_id: u32,
+        dw_service_flags: u32,
+    }
+
+    #[repr(C)]
+    struct OsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn GetLastError() -> u32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
         fn CreatePipe(
             h_read_pipe: *mut *mut c_void,
             h_write_pipe: *mut *mut c_void,
@@ -633,6 +692,24 @@ mod imp {
             security_information: u32,
             security_descriptor: *mut c_void,
         ) -> i32;
+        fn OpenSCManagerW(
+            lp_machine_name: *const u16,
+            lp_database_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn OpenServiceW(
+            h_sc_manager: *mut c_void,
+            lp_service_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn QueryServiceStatusEx(
+            h_service: *mut c_void,
+            info_level: u32,
+            lp_buffer: *mut u8,
+            cb_buf_size: u32,
+            pcb_bytes_needed: *mut u32,
+        ) -> i32;
+        fn CloseServiceHandle(h_sc_object: *mut c_void) -> i32;
     }
 
     #[link(name = "user32")]
@@ -1750,6 +1827,204 @@ mod imp {
         unsafe { EqualSid(profile.sid_raw(), derived.raw()) != 0 }
     }
 
+    struct OwnedScHandle(*mut c_void);
+    impl Drop for OwnedScHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseServiceHandle(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    struct OwnedModule(*mut c_void);
+    impl Drop for OwnedModule {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    fn is_process_token_elevated() -> bool {
+        let mut proc_token_raw: *mut c_void = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token_raw) } == 0
+            || proc_token_raw.is_null()
+        {
+            return false;
+        }
+        let proc_token = OwnedHandle(proc_token_raw);
+        let mut elevation = TokenElevation::default();
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                proc_token.raw(),
+                TOKEN_ELEVATION_CLASS,
+                &mut elevation as *mut _ as *mut c_void,
+                std::mem::size_of::<TokenElevation>() as u32,
+                &mut needed,
+            )
+        };
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+
+    fn is_bfe_service_running() -> bool {
+        let scm_raw = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+        if scm_raw.is_null() {
+            return false;
+        }
+        let scm = OwnedScHandle(scm_raw);
+        let bfe_name = to_wide_z("BFE");
+        let svc_raw = unsafe { OpenServiceW(scm.0, bfe_name.as_ptr(), SERVICE_QUERY_STATUS) };
+        if svc_raw.is_null() {
+            return false;
+        }
+        let svc = OwnedScHandle(svc_raw);
+        let mut status = ServiceStatusProcess::default();
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                svc.0,
+                SC_STATUS_PROCESS_INFO,
+                &mut status as *mut _ as *mut u8,
+                std::mem::size_of::<ServiceStatusProcess>() as u32,
+                &mut needed,
+            )
+        };
+        ok != 0 && status.dw_current_state == SERVICE_RUNNING
+    }
+
+    fn is_windows_8_or_newer() -> bool {
+        let ntdll_wide = to_wide_z("ntdll.dll");
+        let ntdll = unsafe { GetModuleHandleW(ntdll_wide.as_ptr()) };
+        if ntdll.is_null() {
+            return false;
+        }
+        let proc = unsafe { GetProcAddress(ntdll, b"RtlGetVersion\0".as_ptr()) };
+        if proc.is_null() {
+            return false;
+        }
+        let rtl_get_version: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 =
+            unsafe { std::mem::transmute(proc) };
+        let mut info = OsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        let status = unsafe { rtl_get_version(&mut info) };
+        status == 0 && (info.dw_major_version > 6 || (info.dw_major_version == 6 && info.dw_minor_version >= 2))
+    }
+
+    fn probe_wfp_api_and_engine() -> (bool, Option<u32>) {
+        let dll_wide = to_wide_z("fwpuclnt.dll");
+        let module_raw = unsafe { LoadLibraryW(dll_wide.as_ptr()) };
+        if module_raw.is_null() {
+            return (false, None);
+        }
+        let module = OwnedModule(module_raw);
+        let open_ptr = unsafe { GetProcAddress(module.0, b"FwpmEngineOpen0\0".as_ptr()) };
+        let close_ptr = unsafe { GetProcAddress(module.0, b"FwpmEngineClose0\0".as_ptr()) };
+        let filter_add_ptr = unsafe { GetProcAddress(module.0, b"FwpmFilterAdd0\0".as_ptr()) };
+        if open_ptr.is_null() || close_ptr.is_null() || filter_add_ptr.is_null() {
+            return (false, None);
+        }
+        type FwpmEngineOpenFn = unsafe extern "system" fn(
+            *const u16,
+            u32,
+            *const c_void,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> u32;
+        type FwpmEngineCloseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        let open_fn: FwpmEngineOpenFn = unsafe { std::mem::transmute(open_ptr) };
+        let close_fn: FwpmEngineCloseFn = unsafe { std::mem::transmute(close_ptr) };
+        let mut engine_handle: *mut c_void = ptr::null_mut();
+        let status = unsafe {
+            open_fn(
+                ptr::null(),
+                RPC_C_AUTHN_WINNT,
+                ptr::null(),
+                ptr::null(),
+                &mut engine_handle,
+            )
+        };
+        if status == 0 && !engine_handle.is_null() {
+            unsafe {
+                let _ = close_fn(engine_handle);
+            }
+        }
+        (true, Some(status))
+    }
+
+    fn evaluate_wfp_app_container_with_ac(app_container_supported: bool) -> WfpAppContainerEval {
+        let token_elevated = is_process_token_elevated();
+        let bfe_service_running = is_bfe_service_running();
+        let (wfp_api_available, wfp_open_status) = probe_wfp_api_and_engine();
+        let ale_package_id_supported =
+            app_container_supported && bfe_service_running && wfp_api_available && is_windows_8_or_newer();
+        let prerequisites_met = app_container_supported
+            && bfe_service_running
+            && wfp_api_available
+            && ale_package_id_supported;
+        let requires_elevation = !token_elevated;
+        // 当前版本仅执行只读 WFP 先决条件探测，不写入动态 WFP 过滤规则，因此 allowlist/loopback 绝不虚标内核强制
+        let wfp_rules_active = false;
+        let supported = false;
+        let mode = "proxy-env";
+        let open_desc = wfp_open_status
+            .map(|code| format!("0x{:08x}", code))
+            .unwrap_or_else(|| "unavailable".to_string());
+
+        let reason = if !app_container_supported {
+            "Windows AppContainer profile creation unavailable; using soft proxy-env".to_string()
+        } else if !bfe_service_running {
+            "Base Filtering Engine (BFE) service is not running; WFP AppContainer SID filtering unavailable (using soft proxy-env)".to_string()
+        } else if !wfp_api_available {
+            "Windows Filtering Platform (fwpuclnt.dll) APIs unavailable; using soft proxy-env".to_string()
+        } else if !ale_package_id_supported {
+            "WFP FWPM_CONDITION_ALE_PACKAGE_ID prerequisite unsupported on this OS build; using soft proxy-env".to_string()
+        } else if !token_elevated {
+            format!(
+                "Process lacks Administrator elevation (TokenElevation=0, wfpOpen={}); WFP FWPM_CONDITION_ALE_PACKAGE_ID rules inactive, using soft proxy-env",
+                open_desc
+            )
+        } else {
+            format!(
+                "WFP prerequisites verified (TokenElevation=1, BFE running, FWPM_CONDITION_ALE_PACKAGE_ID ready, wfpOpen={}), read-only probe with no active WFP rules; using soft proxy-env",
+                open_desc
+            )
+        };
+
+        WfpAppContainerEval {
+            supported,
+            prerequisites_met,
+            requires_elevation,
+            token_elevated,
+            bfe_service_running,
+            wfp_api_available,
+            ale_package_id_supported,
+            app_container_supported,
+            wfp_rules_active,
+            condition_guid: FWPM_CONDITION_ALE_PACKAGE_ID_GUID,
+            mode,
+            reason,
+        }
+    }
+
+    /// 只读探测当前 Windows 宿主环境对基于 AppContainer SID 的 WFP（FWPM_CONDITION_ALE_PACKAGE_ID）过滤能力。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn evaluate_wfp_app_container_support() -> WfpAppContainerEval {
+        evaluate_wfp_app_container_with_ac(probe_app_container_support())
+    }
+
     struct AclCleanupGuard {
         cap_sid: AlignedSid,
         touched_paths: Vec<std::path::PathBuf>,
@@ -2477,6 +2752,7 @@ mod imp {
             let elevated_ready = lookup_local_account(&user);
             let app_container = probe_app_container_support();
             let network_isolation = app_container;
+            let wfp_app_container_eval = evaluate_wfp_app_container_with_ac(app_container);
             let detail = match (app_container, elevated_ready) {
                 (true, true) => format!(
                     "Windows Restricted Token + AppContainer (network=none) + NTFS ACL + Job Object ready (elevated user '{}' configured)",
@@ -2503,6 +2779,7 @@ mod imp {
                 job_object: true,
                 app_container,
                 network_isolation,
+                wfp_app_container_eval,
                 elevated_user: user,
                 elevated_user_ready: elevated_ready,
                 detail,
@@ -2962,6 +3239,22 @@ mod imp {
                 ));
             }
 
+            let has_proxy_env = params.env.iter().any(|(k, v)| {
+                !v.trim().is_empty()
+                    && (k.eq_ignore_ascii_case("HTTP_PROXY")
+                        || k.eq_ignore_ascii_case("HTTPS_PROXY")
+                        || k.eq_ignore_ascii_case("EQUAXIS_SANDBOX_PROXY"))
+            });
+            let rt_network_mode = if matches!(
+                params.network_mode.as_deref(),
+                Some("allowlist") | Some("loopback")
+            ) && has_proxy_env
+            {
+                "proxy-env"
+            } else {
+                "unrestricted"
+            };
+
             self.run_spawned_process(
                 run_id,
                 start,
@@ -2974,7 +3267,7 @@ mod imp {
                 &mut acl_guard,
                 "windows-restricted-token",
                 false,
-                "unrestricted",
+                rt_network_mode,
             )
         }
 
@@ -3074,6 +3367,45 @@ mod imp {
             assert!(res.job_object);
             assert_eq!(res.app_container, res.network_isolation);
             assert_eq!(res.engine, "windows-restricted-token");
+            assert_eq!(res.wfp_app_container_eval.condition_guid, FWPM_CONDITION_ALE_PACKAGE_ID_GUID);
+            assert!(!res.wfp_app_container_eval.wfp_rules_active);
+            assert!(!res.wfp_app_container_eval.supported);
+            assert_eq!(res.wfp_app_container_eval.mode, "proxy-env");
+        }
+
+        #[test]
+        fn wfp_appcontainer_eval_and_allowlist_honest_fallback() {
+            let eval = evaluate_wfp_app_container_support();
+            assert_eq!(eval.condition_guid, FWPM_CONDITION_ALE_PACKAGE_ID_GUID);
+            assert_eq!(eval.requires_elevation, !eval.token_elevated);
+            assert!(!eval.wfp_rules_active);
+            assert!(!eval.supported);
+            assert_eq!(eval.mode, "proxy-env");
+            assert!(!eval.reason.trim().is_empty());
+
+            let base = std::env::temp_dir().join(format!("eq-wsbx-wfp-{}", Uuid::new_v4()));
+            fs::create_dir_all(&base).unwrap();
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let mut env = base_env();
+            env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:45123".to_string());
+            env.insert("EQUAXIS_SANDBOX_PROXY".to_string(), "1".to_string());
+            let mut allow_params = base_exec_params(
+                "test-allowlist-honest",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo allow-honest".to_string()],
+                &base,
+                vec![base.to_string_lossy().to_string()],
+                vec![],
+                None,
+                env,
+            );
+            allow_params.network_mode = Some("allowlist".to_string());
+            let res = mgr.exec(allow_params).expect("allowlist restricted-token exec should run");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.engine, "windows-restricted-token");
+            assert!(!res.network_enforced_by_kernel);
+            assert_eq!(res.network_isolation_mode, "proxy-env");
+            let _ = fs::remove_dir_all(&base);
         }
 
         fn base_exec_params(
@@ -3707,6 +4039,25 @@ mod imp {
 mod imp {
     use super::*;
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn evaluate_wfp_app_container_support() -> WfpAppContainerEval {
+        WfpAppContainerEval {
+            supported: false,
+            prerequisites_met: false,
+            requires_elevation: false,
+            token_elevated: false,
+            bfe_service_running: false,
+            wfp_api_available: false,
+            ale_package_id_supported: false,
+            app_container_supported: false,
+            wfp_rules_active: false,
+            condition_guid: "71bc78fa-f17c-4997-a602-6abb261f351c",
+            mode: "unrestricted",
+            reason: "Windows WFP AppContainer SID filtering is only available on Windows"
+                .to_string(),
+        }
+    }
+
     pub struct SandboxManager;
 
     impl SandboxManager {
@@ -3725,6 +4076,7 @@ mod imp {
                 job_object: false,
                 app_container: false,
                 network_isolation: false,
+                wfp_app_container_eval: evaluate_wfp_app_container_support(),
                 elevated_user: params
                     .elevated_user
                     .unwrap_or_else(|| "equaxis-sandbox".to_string()),
@@ -3748,4 +4100,5 @@ mod imp {
     }
 }
 
-pub use imp::SandboxManager;
+#[allow(unused_imports)]
+pub use imp::{evaluate_wfp_app_container_support, SandboxManager};

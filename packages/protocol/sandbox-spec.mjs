@@ -3,7 +3,44 @@ import { randomUUID } from "node:crypto";
 export const SANDBOX_SPEC_VERSION = 1;
 export const ISOLATION_TIERS = ["host", "worktree", "os-sandbox", "container", "ssh"];
 export const NETWORK_POLICIES = ["none", "loopback", "allowlist", "full"];
+export const NETWORK_ISOLATION_MODES = Object.freeze([
+  "kernel-none",
+  "kernel-allowlist",
+  "kernel-loopback",
+  "proxy-env",
+  "unrestricted"
+]);
 export const ESCALATION_KINDS = ["filesystem", "network", "process", "capability"];
+
+/**
+ * 校验 networkIsolationMode 是否属于受支持的协议枚举值。
+ * @param {unknown} mode
+ * @returns {boolean}
+ */
+export function isValidNetworkIsolationMode(mode) {
+  return typeof mode === "string" && NETWORK_ISOLATION_MODES.includes(mode.trim());
+}
+
+/**
+ * 规范化网络隔离状态元数据，保留可选诊断说明字段。
+ * @param {{ networkEnforcedByKernel?: boolean; networkIsolationMode?: string; networkIsolationReason?: string }} [input]
+ * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
+ */
+export function normalizeNetworkIsolationMetadata(input = {}) {
+  const mode = String(input?.networkIsolationMode ?? "unrestricted").trim();
+  if (!NETWORK_ISOLATION_MODES.includes(mode)) {
+    throw new Error(`Invalid networkIsolationMode: "${mode}"`);
+  }
+  const reason =
+    typeof input?.networkIsolationReason === "string" && input.networkIsolationReason.trim()
+      ? input.networkIsolationReason.trim()
+      : undefined;
+  return {
+    networkEnforcedByKernel: Boolean(input?.networkEnforcedByKernel),
+    networkIsolationMode: /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"} */ (mode),
+    ...(reason ? { networkIsolationReason: reason } : {})
+  };
+}
 
 /**
  * 返回隔离等级数值权重，数值越高隔离越强。
@@ -184,6 +221,19 @@ export function createSandboxSpec(input = {}) {
   const windowsSandbox = normalizeWindowsSandboxSpec(input.windowsSandbox);
   const containerImage = (input.containerImage ? String(input.containerImage).trim() : undefined) ?? container?.image;
 
+  let networkIsolationMode;
+  if (input.networkIsolationMode !== undefined && input.networkIsolationMode !== null) {
+    const candidateMode = String(input.networkIsolationMode).trim();
+    if (!NETWORK_ISOLATION_MODES.includes(candidateMode)) {
+      throw new Error(`Invalid SandboxSpec.networkIsolationMode: "${candidateMode}"`);
+    }
+    networkIsolationMode = candidateMode;
+  }
+  const networkIsolationReason =
+    typeof input.networkIsolationReason === "string" && input.networkIsolationReason.trim()
+      ? input.networkIsolationReason.trim()
+      : undefined;
+
   return {
     version: SANDBOX_SPEC_VERSION,
     cwd,
@@ -194,6 +244,8 @@ export function createSandboxSpec(input = {}) {
     readOnlyPaths: normalizeStringList(input.readOnlyPaths),
     protectedPaths: normalizeStringList(input.protectedPaths),
     network,
+    ...(networkIsolationMode ? { networkIsolationMode } : {}),
+    ...(networkIsolationReason ? { networkIsolationReason } : {}),
     allowedHosts: normalizeStringList(input.allowedHosts),
     timeoutMs,
     envPolicy,
@@ -236,6 +288,19 @@ export function validateSandboxSpec(spec) {
     if (!["restricted-token", "elevated-user", "appcontainer", "auto"].includes(winMode)) {
       errors.push(`invalid windowsSandbox.mode: ${winMode}`);
     }
+  }
+  if (spec.networkIsolationMode !== undefined && spec.networkIsolationMode !== null) {
+    const mode = String(spec.networkIsolationMode).trim();
+    if (!NETWORK_ISOLATION_MODES.includes(mode)) {
+      errors.push(`invalid networkIsolationMode: ${spec.networkIsolationMode}`);
+    }
+  }
+  if (
+    spec.networkIsolationReason !== undefined &&
+    spec.networkIsolationReason !== null &&
+    typeof spec.networkIsolationReason !== "string"
+  ) {
+    errors.push("networkIsolationReason must be a string");
   }
   return { ok: errors.length === 0, errors };
 }

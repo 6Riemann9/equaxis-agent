@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { ISOLATED_SANDBOX_BACKENDS } from "#protocol/permission";
+import { startUnixSocketProxyBridge } from "./network-proxy.mjs";
 import { probeSshBackend } from "./ssh-backend.mjs";
-import { probeWindowsNativeSandbox } from "./windows-sandbox.mjs";
+import { normalizeWfpAppContainerEval, probeWindowsNativeSandbox } from "./windows-sandbox.mjs";
 
 const ISOLATED_BACKENDS = new Set(ISOLATED_SANDBOX_BACKENDS);
 
@@ -156,6 +157,7 @@ export async function probeSandboxEnvironments(options = {}) {
       kernelIsolated: Boolean(winProbe.kernelIsolated && winNativeReady),
       appContainer,
       networkIsolation,
+      ...(winProbe.wfpAppContainerEval ? { wfpAppContainerEval: winProbe.wfpAppContainerEval } : {}),
       elevatedUserReady: winProbe.elevatedUserReady,
       detail: winProbe.detail
     });
@@ -237,5 +239,190 @@ export async function probeSandboxEnvironments(options = {}) {
     currentlySandboxed: detectCurrentSandbox(env, { platform, fileExists: existsSyncImpl }),
     tiers,
     byTier
+  };
+}
+
+const LINUX_UDS_PROBE_SCRIPT = [
+  'const net=require("node:net");',
+  "const sock=process.argv[1];",
+  "if(!sock){process.exit(2);}",
+  "const c=net.connect(sock);",
+  "let out='';",
+  "c.setEncoding('utf8');",
+  "c.on('data',(d)=>{out+=d;if(out.includes('403')||out.includes('X-Equaxis-Sandbox-Deny')){c.destroy();process.stdout.write('UDS_BRIDGE_PROBE_OK');process.exit(0);}});",
+  "c.on('connect',()=>{c.write('GET http://probe-check.invalid/ HTTP/1.1\\r\\nHost: probe-check.invalid\\r\\nConnection: close\\r\\n\\r\\n');});",
+  "c.on('error',(e)=>{process.stderr.write((e&&e.message||String(e))+'\\n');process.exit(1);});",
+  "c.on('end',()=>{process.exit(out.includes('403')?0:1);});"
+].join("");
+
+async function probeWindowsElevationFallback({ platform, execFileImpl }) {
+  if (platform !== "win32" || process.platform !== "win32") {
+    return null;
+  }
+  const whoamiRes = await runProbeCmd("whoami", ["/groups"], { execFileImpl, timeout: 1500 });
+  if (!whoamiRes.ok || !whoamiRes.stdout) return null;
+  return whoamiRes.stdout.includes("S-1-16-12288");
+}
+
+/**
+ * 探测当前平台是否真正具备内核级网络白名单（allowlist / loopback）强制能力。
+ * - Linux：实测探测 `bwrap --unshare-net` + `0o600` UDS 过滤代理桥接跨命名空间联通性；
+ * - Windows：调用原生 WFP AppContainer SID 只读评估（检测 TokenElevation、BFE 服务与 FWPM_CONDITION_ALE_PACKAGE_ID 先决条件），未提权或无活跃规则时诚实返回 `mode: "proxy-env"`。
+ * @returns {Promise<{ supported: boolean; requiresElevation: boolean; mode: "kernel-allowlist" | "proxy-env" | "unrestricted"; reason: string; backend?: string; binary?: string | null; wfp?: any }>}
+ */
+export async function probeKernelNetworkAllowlist(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const execFileImpl = options.execFileImpl ?? execFile;
+  const existsSyncImpl = options.existsSyncImpl ?? fs.existsSync;
+
+  if (platform === "linux") {
+    const bwrapBin = options.bwrapPath ?? (await whichCmd("bwrap", { platform, execFileImpl }));
+    if (!bwrapBin) {
+      return {
+        supported: false,
+        requiresElevation: false,
+        mode: "proxy-env",
+        backend: "bwrap",
+        binary: null,
+        reason: "bwrap binary not installed on Linux host; falling back to proxy-env"
+      };
+    }
+
+    const startBridge = options.startUdsBridgeImpl ?? startUnixSocketProxyBridge;
+    let bridge = null;
+    try {
+      bridge = await startBridge({ policy: "allowlist", allowedHosts: [] });
+      const guestSocketPath = "/tmp/.equaxis-probe.sock";
+      const nodeBin =
+        typeof options.nodePath === "string" && options.nodePath.trim()
+          ? options.nodePath.trim()
+          : process.platform === "linux" && process.execPath.startsWith("/")
+            ? process.execPath
+            : "node";
+
+      const args = [
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind-try", "/lib", "/lib",
+        "--ro-bind-try", "/lib64", "/lib64",
+        "--ro-bind-try", "/bin", "/bin",
+        "--ro-bind-try", "/sbin", "/sbin",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--unshare-net",
+        "--die-with-parent"
+      ];
+      if (
+        nodeBin.startsWith("/") &&
+        !/^\/(?:usr|bin|sbin|lib|lib64)(?:\/|$)/.test(nodeBin)
+      ) {
+        args.push("--ro-bind-try", nodeBin, nodeBin);
+      }
+      args.push(
+        "--bind",
+        bridge.hostSocketPath ?? bridge.socketPath,
+        guestSocketPath,
+        "--",
+        nodeBin,
+        "-e",
+        LINUX_UDS_PROBE_SCRIPT,
+        guestSocketPath
+      );
+
+      const probeRes = await runProbeCmd(bwrapBin, args, {
+        execFileImpl,
+        timeout: options.probeTimeoutMs ?? 4000
+      });
+      if (probeRes.ok) {
+        return {
+          supported: true,
+          requiresElevation: false,
+          mode: "kernel-allowlist",
+          backend: "bwrap",
+          binary: bwrapBin,
+          reason: "bwrap --unshare-net + 0o600 UDS filtering proxy bridge verified"
+        };
+      }
+
+      const detail =
+        probeRes.stderr ||
+        probeRes.stdout ||
+        (probeRes.error ? probeRes.error.message : "") ||
+        "unknown probe error";
+      return {
+        supported: false,
+        requiresElevation: false,
+        mode: "proxy-env",
+        backend: "bwrap",
+        binary: bwrapBin,
+        reason: `bwrap --unshare-net UDS bridge probe failed (${detail}); falling back to proxy-env`
+      };
+    } catch (err) {
+      return {
+        supported: false,
+        requiresElevation: false,
+        mode: "proxy-env",
+        backend: "bwrap",
+        binary: bwrapBin,
+        reason: `UDS proxy bridge unavailable (${err instanceof Error ? err.message : String(err)}); falling back to proxy-env`
+      };
+    } finally {
+      if (bridge) {
+        await bridge.close().catch(() => {});
+      }
+    }
+  }
+
+  if (platform === "win32") {
+    const winProbe =
+      options.windowsNativeProbe ??
+      (await probeWindowsNativeSandbox({
+        platform,
+        repoRoot: options.repoRoot,
+        explicitPath: options.nativeBinaryPath,
+        env,
+        elevatedUser: options.elevatedUser,
+        spawnImpl: options.spawnImpl,
+        existsSyncImpl
+      }));
+
+    if (winProbe.available && winProbe.wfpAppContainerEval) {
+      const wfp = normalizeWfpAppContainerEval(winProbe.wfpAppContainerEval, {
+        appContainer: winProbe.appContainer
+      });
+      const supported = Boolean(wfp.supported && wfp.wfpRulesActive && !wfp.requiresElevation);
+      return {
+        supported,
+        requiresElevation: wfp.requiresElevation,
+        mode: supported ? "kernel-allowlist" : "proxy-env",
+        backend: winProbe.engine || "windows-restricted-token",
+        reason: wfp.reason,
+        wfp
+      };
+    }
+
+    const tokenElev = await probeWindowsElevationFallback({ platform, execFileImpl });
+    const requiresElevation = tokenElev === null ? true : !tokenElev;
+    const wfp = normalizeWfpAppContainerEval(winProbe.wfpAppContainerEval, {
+      appContainer: Boolean(winProbe.appContainer),
+      defaultReason: winProbe.detail || "Windows native WFP evaluator unavailable; using soft proxy-env"
+    });
+    return {
+      supported: false,
+      requiresElevation,
+      mode: "proxy-env",
+      backend: winProbe.engine || "win-restricted",
+      reason: wfp.reason,
+      wfp
+    };
+  }
+
+  return {
+    supported: false,
+    requiresElevation: false,
+    mode: "proxy-env",
+    backend: platform === "darwin" ? "seatbelt" : platform,
+    reason: `Kernel-enforced network allowlist unsupported on ${platform}; using soft proxy-env`
   };
 }
