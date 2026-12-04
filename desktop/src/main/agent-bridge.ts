@@ -18,18 +18,44 @@ import type {
   SlashCommandItem,
   ToolExecutionCard
 } from "../shared/protocol.js";
+import { AcpAdapter } from "./acp-adapter.js";
+import {
+  extractTextFromContent,
+  extractThinkingFromContent,
+  formatToolOutput,
+  summarizeToolArgs,
+  type AgentBackend,
+  type AgentBackendFactory,
+  type AgentBackendFactoryContext,
+  type AgentBackendKind
+} from "./agent-backend.js";
 import { defaultConnectorPoliciesPath, readConnectorPolicies } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import type { EquaxisServices } from "./equaxis-services.js";
 import { readUserDefinedModels } from "./model-config-service.js";
 import type { NativeClient } from "./native-client.js";
-import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
-import { readProjectRuntimeOverrides } from "./projects-service.js";
+import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import {
   buildPlanModeSystemConstraint,
   formatInlineReviewCommentsForPrompt,
   validatePermissionModeChange
 } from "./permission-modes.js";
+import {
+  PiRpcAdapter,
+  stopRpcClientSafe,
+  type PiCodingAgentModule,
+  type PiRpcClientInstance
+} from "./pi-rpc-adapter.js";
+import { readProjectRuntimeOverrides } from "./projects-service.js";
+
+export {
+  formatToolOutput,
+  stopRpcClientSafe,
+  type AgentBackend,
+  type AgentBackendFactory,
+  type AgentBackendFactoryContext,
+  type AgentBackendKind
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -65,30 +91,7 @@ interface PiSessionManagerStatic {
   listAll(): Promise<PiSessionInfoRaw[]>;
 }
 
-interface PiRpcClientInstance {
-  process?: { pid?: number; stdin?: { writable?: boolean; destroyed?: boolean; write: (chunk: string) => void } } | null;
-  start(): Promise<void>;
-  stop(): Promise<void>;
-  onEvent(listener: (event: Record<string, any>) => void): () => void;
-  getStderr(): string;
-  prompt(message: string, images?: unknown[], streamingBehavior?: "steer" | "followUp"): Promise<string>;
-  abort(): Promise<void>;
-  compact(customInstructions?: string): Promise<unknown>;
-  setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }>;
-  setThinkingLevel(level: string): Promise<void>;
-  getState(): Promise<{
-    model?: { provider: string; id: string };
-    thinkingLevel?: string;
-    isStreaming?: boolean;
-    sessionFile?: string;
-    sessionId?: string;
-    sessionName?: string;
-  }>;
-  getAvailableModels(): Promise<Array<{ provider: string; id: string; name?: string; contextWindow?: number; reasoning?: boolean }>>;
-  getCommands(): Promise<Array<{ name: string; description?: string; source?: string }>>;
-}
-
-interface PiCodingAgentModule {
+interface PiCodingAgentWithSessions extends PiCodingAgentModule {
   SessionManager: PiSessionManagerStatic;
   RpcClient: new (options: {
     cliPath?: string;
@@ -98,24 +101,14 @@ interface PiCodingAgentModule {
   }) => PiRpcClientInstance;
 }
 
-interface PendingApprovalDialogEntry {
-  id: string;
-  approvalId: string;
-  method: "select" | "confirm";
-  options?: string[];
-  toolName: string;
-  summary: string;
-  createdAt: string;
-  isEscalation: boolean;
-  timer?: ReturnType<typeof setTimeout>;
-}
-
 interface ManagedSessionRuntime {
   sessionId: string;
   cwd: string;
   sessionFile?: string;
-  rpc: PiRpcClientInstance;
-  unsubscribe: () => void;
+  backendKind: string;
+  backend: AgentBackend;
+  unsubscribeEvents: () => void;
+  unsubscribeExit: () => void;
   isRunning: boolean;
   permissionMode: PermissionMode;
   executionEnv: ExecutionEnv;
@@ -124,13 +117,8 @@ interface ManagedSessionRuntime {
   projectEnvSignature: string;
   proxySignature: string;
   browserConfigSignature: string;
-  currentMessageId: string | null;
-  lastAssistantMessageId: string | null;
   currentModelLabel?: string;
   thinkingLevel?: string;
-  activeTools: Map<string, ToolExecutionCard>;
-  toolMessageByCallId: Map<string, string>;
-  pendingApprovalDialogs: Map<string, PendingApprovalDialogEntry>;
 }
 
 const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
@@ -256,61 +244,6 @@ function buildBrowserConfigSnapshot(
   return { signature: json, json };
 }
 
-async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: string): Promise<void> {
-  // 清理 RpcClient 内部未决请求定时器，规避 upstream stop() 直接 clear() 导致 30s timer 泄漏与句柄残留
-  const internal = rpc as unknown as {
-    pendingRequests?: Map<string, { reject?: (err: Error) => void }>;
-    process?: {
-      pid?: number;
-      exitCode?: number | null;
-      signalCode?: string | null;
-      stdin?: { destroy?: () => void };
-      stdout?: { destroy?: () => void };
-      stderr?: { destroy?: () => void };
-      once?: (event: string, listener: () => void) => void;
-    } | null;
-  };
-  if (internal.pendingRequests instanceof Map) {
-    const entries = [...internal.pendingRequests.values()];
-    internal.pendingRequests.clear();
-    const stopErr = new Error("RPC client stopped");
-    for (const entry of entries) {
-      try {
-        entry?.reject?.(stopErr);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  const proc = internal.process;
-  const pid = proc?.pid;
-  const closePromise =
-    proc && typeof proc.once === "function" && proc.exitCode === null && proc.signalCode === null
-      ? new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 600);
-          timer.unref?.();
-          proc.once!("close", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        })
-      : Promise.resolve();
-
-  await rpc.stop().catch(() => {});
-  try {
-    proc?.stdin?.destroy?.();
-    proc?.stdout?.destroy?.();
-    proc?.stderr?.destroy?.();
-  } catch {
-    // ignore
-  }
-  await closePromise;
-  if (pid) {
-    await killProcessTreeSafe(pid, { repoRoot }).catch(() => {});
-  }
-}
-
 interface InMemorySessionRecord {
   id: string;
   path: string;
@@ -322,83 +255,11 @@ interface InMemorySessionRecord {
   permissionMode: PermissionMode;
 }
 
-function summarizeToolArgs(args: unknown): string {
-  if (!args || typeof args !== "object") return "";
-  const rec = args as Record<string, unknown>;
-  if (typeof rec.path === "string") return rec.path;
-  if (typeof rec.command === "string") return rec.command.slice(0, 120);
-  if (typeof rec.query === "string") return rec.query.slice(0, 100);
-  if (typeof rec.url === "string") return rec.url.slice(0, 120);
-  try {
-    return JSON.stringify(rec).slice(0, 140);
-  } catch {
-    return "";
-  }
-}
-
-function extractTextFromContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((block) => {
-      if (block && typeof block === "object" && (block as { type?: string }).type === "text") {
-        return String((block as { text?: unknown }).text ?? "");
-      }
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n");
-}
-
-function extractThinkingFromContent(content: unknown): string | undefined {
-  if (!Array.isArray(content)) return undefined;
-  const chunks = content
-    .map((block) => {
-      if (block && typeof block === "object" && (block as { type?: string }).type === "thinking") {
-        return String((block as { thinking?: unknown }).thinking ?? "");
-      }
-      return "";
-    })
-    .filter(Boolean);
-  return chunks.length > 0 ? chunks.join("\n\n") : undefined;
-}
-
 function sanitizeBranchSegment(raw: string): string {
   return raw
     .trim()
     .replace(/[^A-Za-z0-9._/-]+/g, "-")
     .replace(/^\/+|\/+$/g, "");
-}
-
-function isCredentialErrorText(message: string): boolean {
-  return /no api key|api key|credential|unauthorized|401|no model|not logged in|authentication/i.test(
-    message
-  );
-}
-
-function formatCredentialHint(rawError: string): string {
-  return [
-    rawError,
-    "未检测到可用的模型凭证（API Key）或默认模型。请在 ~/.pi/agent/auth.json、~/.pi/agent/models.json 中配置模型提供商，或设置环境变量（如 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY），也可在终端运行 `equaxis` 后执行 `/login` 完成登录。"
-  ].join("\n\n");
-}
-
-export function formatToolOutput(result: unknown): string {
-  if (typeof result === "string") return result;
-  if (!result || typeof result !== "object") return "";
-  const rec = result as Record<string, unknown>;
-  if (Array.isArray(rec.content)) {
-    const txt = extractTextFromContent(rec.content);
-    if (txt) return txt;
-    if (typeof rec.output === "string") return rec.output;
-    return "";
-  }
-  if (typeof rec.output === "string") return rec.output;
-  try {
-    return JSON.stringify(result, null, 2);
-  } catch {
-    return String(result);
-  }
 }
 
 /**
@@ -531,58 +392,23 @@ function getPiSessionsRootDir(): string {
   return resolveExistingOrNearestReal(path.join(agentDir, "sessions"));
 }
 
-function parseApprovalMeta(
-  titleRaw: string,
-  messageRaw: string,
-  fallbackId: string
-): {
-  approvalId: string;
-  isEscalation: boolean;
-  toolName: string;
-  summary: string;
-} {
-  const combined = `${titleRaw}\n${messageRaw}`;
-  const isEscalation = /\[sandbox-escalation\]|sandbox escalation/i.test(combined);
-  const tagMatch = /\[approval:([^\]]+)\]/.exec(titleRaw) ?? /\[approval:([^\]]+)\]/.exec(messageRaw);
-  const approvalId = tagMatch?.[1]?.trim() || fallbackId;
-  const cleanedTitle = titleRaw
-    .replace(/\[approval:[^\]]+\]/g, "")
-    .replace(/\[sandbox-escalation\]/gi, "")
-    .trim();
-  const cleanedMessage = messageRaw
-    .replace(/\[approval:[^\]]+\]/g, "")
-    .replace(/\[sandbox-escalation\]/gi, "")
-    .trim();
-
-  const toolMatch = /High-risk\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle);
-  const toolName = isEscalation
-    ? "sandbox_escalation"
-    : toolMatch?.[1] ?? (cleanedTitle ? cleanedTitle.slice(0, 48) : "tool");
-
-  const summary = cleanedMessage || cleanedTitle || "Requires explicit confirmation";
-  return { approvalId, isEscalation, toolName, summary };
-}
-
-function pickSelectOptionForDecision(
-  options: string[] | undefined,
-  decision: "approve" | "deny"
-): { value: string } | { cancelled: true } {
-  const list = Array.isArray(options) ? options.map(String).filter(Boolean) : [];
-  if (list.length === 0) {
-    return decision === "approve" ? { value: "Approve this call" } : { cancelled: true };
-  }
-  if (decision === "approve") {
-    const chosen = list.find((o) => /^(approve|allow|yes|retry|once)/i.test(o.trim())) ?? list[0];
-    return { value: chosen };
-  }
-  const denyOpt =
-    list.find((o) => /^(deny|reject|block|cancel|no)/i.test(o.trim())) ??
-    list.find((o) => !/^(approve|allow|yes|retry|once)/i.test(o.trim()));
-  return denyOpt ? { value: denyOpt } : { cancelled: true };
+export interface AgentBridgeOptions {
+  repoRoot?: string;
+  nativeClient: NativeClient;
+  services: EquaxisServices;
+  connectorPoliciesFile?: string;
+  settingsFile?: string;
+  cliPath?: string;
+  defaultBackendKind?: AgentBackendKind | string;
+  backendFactory?: AgentBackendFactory;
+  backendFactories?: Partial<Record<string, AgentBackendFactory>>;
+  resolveBackendKind?: (sessionId: string) => AgentBackendKind | string | undefined;
 }
 
 /**
- * 对接根仓 @earendil-works/pi-coding-agent（SessionManager + RpcClient）与 scripts/equaxis.mjs --mode rpc。
+ * 桌面端 Agent 会话桥接层：基于 `AgentBackend` 统一边界，默认经 `PiRpcAdapter`
+ * 对接 `@earendil-works/pi-coding-agent` 与 `scripts/equaxis.mjs --mode rpc`，
+ * 同时支持注册并调度 `AcpAdapter` 等外部 ACP 后端。
  */
 export class AgentBridge {
   private readonly repoRoot: string;
@@ -597,69 +423,97 @@ export class AgentBridge {
   private readonly sessionThinkingLevels = new Map<string, string>();
   private readonly sessionExecutionEnvs = new Map<string, ExecutionEnv>();
   private readonly sessionSshHosts = new Map<string, string | undefined>();
+  private readonly sessionBackendKinds = new Map<string, string>();
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
   private readonly cliPathOverride?: string;
+  private readonly defaultBackendKind: string;
+  private readonly backendFactoryOverride?: AgentBackendFactory;
+  private readonly backendFactories = new Map<string, AgentBackendFactory>();
+  private readonly resolveBackendKindHook?: (
+    sessionId: string
+  ) => AgentBackendKind | string | undefined;
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
-  private piModulePromise: Promise<PiCodingAgentModule> | null = null;
+  private piModulePromise: Promise<PiCodingAgentWithSessions> | null = null;
 
-  constructor(options: {
-    repoRoot?: string;
-    nativeClient: NativeClient;
-    services: EquaxisServices;
-    connectorPoliciesFile?: string;
-    settingsFile?: string;
-    cliPath?: string;
-  }) {
+  constructor(options: AgentBridgeOptions) {
     this.repoRoot = options.repoRoot ?? resolveRepoRoot();
     this.nativeClient = options.nativeClient;
     this.services = options.services;
     this.connectorPoliciesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
     this.settingsFile = options.settingsFile ?? defaultSettingsPath();
     this.cliPathOverride = options.cliPath;
+    this.defaultBackendKind = options.defaultBackendKind ?? "pi";
+    this.backendFactoryOverride = options.backendFactory;
+    this.resolveBackendKindHook = options.resolveBackendKind;
+
+    if (options.backendFactories) {
+      for (const [kind, factory] of Object.entries(options.backendFactories)) {
+        if (factory) {
+          this.backendFactories.set(kind, factory);
+        }
+      }
+    }
 
     this.services.onApprovalResolved(({ id, decision }) => {
       for (const runtime of this.runtimes.values()) {
-        let dialog = runtime.pendingApprovalDialogs.get(id);
-        let dialogKey = id;
-        if (!dialog) {
-          for (const [k, candidate] of runtime.pendingApprovalDialogs.entries()) {
-            if (candidate.id === id) {
-              dialog = candidate;
-              dialogKey = k;
-              break;
-            }
-          }
-        }
-        if (!dialog) continue;
-
-        if (dialog.timer) clearTimeout(dialog.timer);
-        runtime.pendingApprovalDialogs.delete(dialogKey);
-        this.sendExtensionUiResponse(
-          runtime,
-          dialog.id,
-          dialog.method === "confirm"
-            ? { confirmed: decision === "approve" }
-            : pickSelectOptionForDecision(dialog.options, decision)
-        );
-        this.emit({
-          sessionId: runtime.sessionId,
-          type: "approval_resolved",
-          id: dialog.approvalId,
-          decision
-        });
+        runtime.backend.resolveApprovalDialog?.(id, decision);
       }
     });
   }
 
-  private async loadPiModule(): Promise<PiCodingAgentModule> {
+  registerBackendFactory(kind: string, factory: AgentBackendFactory): void {
+    this.backendFactories.set(kind, factory);
+  }
+
+  setSessionBackendKind(sessionId: string, kind: string): void {
+    this.sessionBackendKinds.set(sessionId, kind);
+  }
+
+  getSessionBackendKind(sessionId: string): string {
+    return (
+      this.sessionBackendKinds.get(sessionId) ??
+      this.resolveBackendKindHook?.(sessionId) ??
+      this.defaultBackendKind
+    );
+  }
+
+  private async loadPiModule(): Promise<PiCodingAgentWithSessions> {
     if (!this.piModulePromise) {
-      this.piModulePromise = importRepoModule<PiCodingAgentModule>(
+      this.piModulePromise = importRepoModule<PiCodingAgentWithSessions>(
         "node_modules/@earendil-works/pi-coding-agent/dist/index.js",
         this.repoRoot
       );
     }
     return this.piModulePromise;
+  }
+
+  private async createBackendForSession(
+    backendKind: string,
+    context: AgentBackendFactoryContext
+  ): Promise<AgentBackend> {
+    const registered = this.backendFactories.get(backendKind);
+    if (registered) {
+      return await registered(context);
+    }
+    if (this.backendFactoryOverride && backendKind === this.defaultBackendKind) {
+      return await this.backendFactoryOverride(context);
+    }
+    if (backendKind === "acp") {
+      return new AcpAdapter({
+        repoRoot: this.repoRoot,
+        cwd: context.cwd,
+        command: this.cliPathOverride ? process.execPath : undefined,
+        args: this.cliPathOverride ? [this.cliPathOverride, "--acp"] : undefined,
+        isSandboxed: () => this.services.isSandboxed()
+      });
+    }
+    return new PiRpcAdapter({
+      repoRoot: this.repoRoot,
+      cliPath: this.cliPathOverride,
+      isSandboxed: () => this.services.isSandboxed(),
+      loadPiModule: () => this.loadPiModule()
+    });
   }
 
   onAgentEvent(listener: (event: AgentStreamEvent) => void): () => void {
@@ -717,7 +571,10 @@ export class AgentBridge {
       const mem = this.inMemorySessions.get(params.sessionId);
       if (mem) mem.permissionMode = result.mode;
       const runtime = this.runtimes.get(params.sessionId);
-      if (runtime) runtime.permissionMode = result.mode;
+      if (runtime) {
+        runtime.permissionMode = result.mode;
+        await runtime.backend.setMode?.(result.mode);
+      }
     }
     return result;
   }
@@ -924,6 +781,7 @@ export class AgentBridge {
     permissionMode?: PermissionMode;
     executionEnv?: ExecutionEnv;
     sshHost?: string;
+    backendKind?: AgentBackendKind | string;
   }): Promise<SessionDetailPayload> {
     let targetCwd = path.resolve(params.cwd);
     const requestedMode = params.permissionMode ?? "default";
@@ -974,6 +832,10 @@ export class AgentBridge {
     if (sshHost !== undefined) {
       this.sessionSshHosts.set(id, sshHost);
     }
+    if (params.backendKind) {
+      this.sessionBackendKinds.set(id, params.backendKind);
+    }
+
     const record: InMemorySessionRecord = {
       id,
       path: sessionPath,
@@ -998,354 +860,26 @@ export class AgentBridge {
     };
   }
 
-  private sendExtensionUiResponse(
-    runtime: ManagedSessionRuntime,
-    id: string,
-    payload: { value: string } | { confirmed: boolean } | { cancelled: true }
-  ): void {
-    const stdin = runtime.rpc.process?.stdin;
-    if (!stdin || !stdin.writable || stdin.destroyed) return;
-    try {
-      stdin.write(JSON.stringify({ type: "extension_ui_response", id, ...payload }) + "\n");
-    } catch {
-      // ignore write race during shutdown
-    }
-  }
-
-  private clearPendingApprovals(runtime: ManagedSessionRuntime, reason?: string): void {
-    for (const [key, dialog] of runtime.pendingApprovalDialogs.entries()) {
-      if (dialog.timer) clearTimeout(dialog.timer);
-      runtime.pendingApprovalDialogs.delete(key);
-      this.sendExtensionUiResponse(runtime, dialog.id, { cancelled: true });
-      this.emit({
-        sessionId: runtime.sessionId,
-        type: "approval_resolved",
-        id: dialog.approvalId,
-        decision: "deny"
-      });
-    }
-    if (reason && runtime.pendingApprovalDialogs.size > 0) {
-      runtime.pendingApprovalDialogs.clear();
-    }
-  }
-
   getPendingApprovals(cwd?: string): ApprovalItem[] {
     const resolvedFilter = cwd ? path.resolve(cwd) : null;
     const seen = new Set<string>();
     const items: ApprovalItem[] = [];
     for (const runtime of this.runtimes.values()) {
       if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
-      for (const dialog of runtime.pendingApprovalDialogs.values()) {
-        if (seen.has(dialog.approvalId)) continue;
-        seen.add(dialog.approvalId);
-        items.push({
-          id: dialog.approvalId,
-          toolName: dialog.toolName,
-          summary: dialog.summary,
-          risk: "high",
-          createdAt: dialog.createdAt,
-          status: "pending"
-        });
+      for (const item of runtime.backend.getPendingApprovals?.() ?? []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
       }
     }
     return items;
-  }
-
-  private handleRpcEvent(runtime: ManagedSessionRuntime, raw: Record<string, any>): void {
-    const sessionId = runtime.sessionId;
-    const type = String(raw?.type ?? "");
-
-    if (type === "extension_ui_request") {
-      const reqId = String(raw.id ?? "");
-      const method = String(raw.method ?? "");
-      if (method === "notify") {
-        const level =
-          raw.notifyType === "error"
-            ? "error"
-            : raw.notifyType === "warning"
-              ? "warn"
-              : "info";
-        this.emit({
-          sessionId,
-          type: "system_notice",
-          level,
-          message: String(raw.message ?? "")
-        });
-        return;
-      }
-
-      if (method === "confirm" || method === "select") {
-        const mode = runtime.permissionMode;
-        const rawTitle = String(raw.title ?? "");
-        const rawMessage = String(raw.message ?? "");
-        const meta = parseApprovalMeta(rawTitle, rawMessage, reqId);
-
-        if (mode === "plan" || mode === "dontAsk") {
-          this.sendExtensionUiResponse(runtime, reqId, { cancelled: true });
-          this.emit({
-            sessionId,
-            type: "system_notice",
-            level: "warn",
-            message: `Blocked interactive approval in ${mode} mode: ${meta.summary}`
-          });
-          return;
-        }
-
-        // [sandbox-escalation] 请求严禁在 auto 模式下自动批准；仅真正隔离沙箱下的 bypass 允许放行
-        const allowAutoApprove =
-          (!meta.isEscalation && mode === "auto") || (mode === "bypass" && this.services.isSandboxed());
-
-        if (allowAutoApprove) {
-          if (method === "confirm") {
-            this.sendExtensionUiResponse(runtime, reqId, { confirmed: true });
-          } else {
-            const opts = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
-            this.sendExtensionUiResponse(
-              runtime,
-              reqId,
-              pickSelectOptionForDecision(opts, "approve")
-            );
-          }
-          return;
-        }
-
-        // default / acceptEdits 或任意模式下需要人工审校的 sandbox-escalation：挂起并与审批队列双向关联
-        const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
-        const timeoutMs =
-          typeof raw.timeout === "number" && raw.timeout > 0 ? raw.timeout : 120_000;
-        const createdAt = new Date().toISOString();
-
-        const existing = runtime.pendingApprovalDialogs.get(meta.approvalId);
-        if (existing?.timer) clearTimeout(existing.timer);
-
-        const timer = setTimeout(() => {
-          const current = runtime.pendingApprovalDialogs.get(meta.approvalId);
-          if (!current || current.id !== reqId) return;
-          runtime.pendingApprovalDialogs.delete(meta.approvalId);
-          this.sendExtensionUiResponse(runtime, reqId, { cancelled: true });
-          this.emit({
-            sessionId,
-            type: "approval_resolved",
-            id: meta.approvalId,
-            decision: "deny"
-          });
-        }, timeoutMs);
-        timer.unref?.();
-
-        runtime.pendingApprovalDialogs.set(meta.approvalId, {
-          id: reqId,
-          approvalId: meta.approvalId,
-          method: method as "select" | "confirm",
-          options,
-          toolName: meta.toolName,
-          summary: meta.summary,
-          createdAt,
-          isEscalation: meta.isEscalation,
-          timer
-        });
-
-        this.emit({
-          sessionId,
-          type: "approval_requested",
-          approval: {
-            id: meta.approvalId,
-            toolName: meta.toolName,
-            summary: meta.summary,
-            risk: "high",
-            createdAt,
-            status: "pending"
-          }
-        });
-        this.emit({
-          sessionId,
-          type: "system_notice",
-          level: "warn",
-          message: meta.isEscalation
-            ? `Sandbox escalation requested: ${meta.summary} — please approve or deny.`
-            : `Approval requested (${meta.toolName}): ${meta.summary}`
-        });
-        return;
-      }
-
-      if (method === "input" || method === "editor") {
-        this.sendExtensionUiResponse(runtime, reqId, { cancelled: true });
-      }
-      return;
-    }
-
-    if (type === "extension_error") {
-      this.emit({
-        sessionId,
-        type: "system_notice",
-        level: "error",
-        message: `Extension error (${String(raw.extensionPath ?? "unknown")}): ${String(raw.error ?? "")}`
-      });
-      return;
-    }
-
-    if (type === "agent_start") {
-      runtime.isRunning = true;
-      this.emit({ sessionId, type: "status", isRunning: true });
-      return;
-    }
-
-    if (type === "message_start") {
-      const msg = raw.message as Record<string, any> | undefined;
-      if (msg?.role === "assistant") {
-        const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        runtime.currentMessageId = messageId;
-        runtime.lastAssistantMessageId = messageId;
-        const modelLabel =
-          msg.provider && msg.model ? `${msg.provider}/${msg.model}` : runtime.currentModelLabel;
-        runtime.currentModelLabel = modelLabel;
-        this.emit({
-          sessionId,
-          type: "message_start",
-          messageId,
-          ...(modelLabel ? { modelLabel } : {})
-        });
-      }
-      return;
-    }
-
-    if (type === "message_update") {
-      const messageId =
-        runtime.currentMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      runtime.currentMessageId = messageId;
-      runtime.lastAssistantMessageId = messageId;
-      const ev = raw.assistantMessageEvent as Record<string, any> | undefined;
-      if (!ev) return;
-
-      if (ev.type === "text_delta" && typeof ev.delta === "string") {
-        this.emit({ sessionId, type: "text_delta", messageId, delta: ev.delta });
-      } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
-        this.emit({ sessionId, type: "thinking_delta", messageId, delta: ev.delta });
-      }
-      return;
-    }
-
-    if (type === "tool_execution_start") {
-      const messageId =
-        runtime.currentMessageId ??
-        runtime.lastAssistantMessageId ??
-        `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      if (!runtime.currentMessageId && !runtime.lastAssistantMessageId) {
-        runtime.currentMessageId = messageId;
-      }
-      runtime.lastAssistantMessageId = messageId;
-      const tool: ToolExecutionCard = {
-        id: String(raw.toolCallId ?? `tool_${Date.now()}`),
-        name: String(raw.toolName ?? "tool"),
-        argsSummary: summarizeToolArgs(raw.args),
-        status: "running",
-        startedAt: Date.now()
-      };
-      runtime.activeTools.set(tool.id, tool);
-      runtime.toolMessageByCallId.set(tool.id, messageId);
-      this.emit({ sessionId, type: "tool_start", messageId, tool });
-      return;
-    }
-
-    if (type === "tool_execution_update") {
-      const toolId = String(raw.toolCallId ?? "");
-      const messageId =
-        runtime.toolMessageByCallId.get(toolId) ??
-        runtime.currentMessageId ??
-        runtime.lastAssistantMessageId;
-      if (!messageId) return;
-      const output = formatToolOutput(raw.partialResult);
-      this.emit({ sessionId, type: "tool_update", messageId, toolId, output });
-      return;
-    }
-
-    if (type === "tool_execution_end") {
-      const toolId = String(raw.toolCallId ?? "");
-      const messageId =
-        runtime.toolMessageByCallId.get(toolId) ??
-        runtime.currentMessageId ??
-        runtime.lastAssistantMessageId;
-      runtime.activeTools.delete(toolId);
-      runtime.toolMessageByCallId.delete(toolId);
-      if (!messageId) return;
-      const status = raw.isError ? "error" : "done";
-      const output = formatToolOutput(raw.result);
-      const durationMs = typeof raw.durationMs === "number" ? raw.durationMs : undefined;
-      this.emit({
-        sessionId,
-        type: "tool_end",
-        messageId,
-        toolId,
-        status,
-        output,
-        durationMs
-      });
-      return;
-    }
-
-    if (type === "message_end") {
-      const msg = raw.message as Record<string, any> | undefined;
-      if (msg?.role === "assistant") {
-        const messageId =
-          runtime.currentMessageId ?? runtime.lastAssistantMessageId ?? `msg_${Date.now()}`;
-        const stopReason = String(msg.stopReason ?? "");
-        if (stopReason === "error" && msg.errorMessage) {
-          const errMsg = String(msg.errorMessage);
-          this.emit({
-            sessionId,
-            type: "error",
-            message: isCredentialErrorText(errMsg) ? formatCredentialHint(errMsg) : errMsg
-          });
-        }
-        const planPending =
-          runtime.permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error";
-        this.emit({
-          sessionId,
-          type: "message_end",
-          messageId,
-          ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
-          ...(planPending ? { planPending: true } : {})
-        });
-        runtime.currentMessageId = null;
-      }
-      return;
-    }
-
-    if (type === "agent_end") {
-      this.emit({ sessionId, type: "agent_end" });
-      return;
-    }
-
-    if (type === "agent_settled") {
-      runtime.isRunning = false;
-      runtime.activeTools.clear();
-      runtime.toolMessageByCallId.clear();
-      this.emit({ sessionId, type: "status", isRunning: false });
-      if (!runtime.sessionFile) {
-        void runtime.rpc
-          .getState()
-          .then((st) => {
-            if (this.runtimes.get(sessionId) !== runtime) return;
-            if (st?.sessionFile) {
-              runtime.sessionFile = st.sessionFile;
-              this.authorizedSessionPaths.add(path.resolve(st.sessionFile));
-              const mem = this.inMemorySessions.get(sessionId);
-              if (mem) {
-                mem.path = st.sessionFile;
-                mem.updatedAt = new Date().toISOString();
-              }
-            }
-          })
-          .catch(() => {
-            // ignore
-          });
-      }
-    }
   }
 
   private async ensureRuntime(params: {
     sessionId: string;
     cwd: string;
     sessionFile?: string;
+    backendKind: string;
     permissionMode: PermissionMode;
     executionEnv: ExecutionEnv;
     sshHost?: string;
@@ -1360,35 +894,26 @@ export class AgentBridge {
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
+    const matchesConfig = (rt: ManagedSessionRuntime) =>
+      rt.backend.isAlive() &&
+      rt.backendKind === params.backendKind &&
+      rt.executionEnv === params.executionEnv &&
+      (rt.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
+      rt.connectorPolicySignature === params.connectorPolicySignature &&
+      rt.projectEnvSignature === params.projectEnvSignature &&
+      rt.proxySignature === params.proxySignature &&
+      rt.browserConfigSignature === params.browserConfigSignature;
+
     while (this.startingRuntimes.has(params.sessionId)) {
       const inFlight = await this.startingRuntimes.get(params.sessionId)!;
-      if (
-        inFlight.rpc.process &&
-        inFlight.rpc.process.stdin?.writable &&
-        inFlight.executionEnv === params.executionEnv &&
-        (inFlight.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
-        inFlight.connectorPolicySignature === params.connectorPolicySignature &&
-        inFlight.projectEnvSignature === params.projectEnvSignature &&
-        inFlight.proxySignature === params.proxySignature &&
-        inFlight.browserConfigSignature === params.browserConfigSignature
-      ) {
+      if (matchesConfig(inFlight)) {
         inFlight.permissionMode = params.permissionMode;
         return inFlight;
       }
     }
 
     const existing = this.runtimes.get(params.sessionId);
-    if (
-      existing &&
-      existing.rpc.process &&
-      existing.rpc.process.stdin?.writable &&
-      existing.executionEnv === params.executionEnv &&
-      (existing.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
-      existing.connectorPolicySignature === params.connectorPolicySignature &&
-      existing.projectEnvSignature === params.projectEnvSignature &&
-      existing.proxySignature === params.proxySignature &&
-      existing.browserConfigSignature === params.browserConfigSignature
-    ) {
+    if (existing && matchesConfig(existing)) {
       existing.permissionMode = params.permissionMode;
       return existing;
     }
@@ -1404,10 +929,17 @@ export class AgentBridge {
     }
   }
 
+  private async stopRuntimeEntry(runtime: ManagedSessionRuntime): Promise<void> {
+    runtime.unsubscribeEvents();
+    runtime.unsubscribeExit();
+    await runtime.backend.stop();
+  }
+
   private async createRuntimeInternal(params: {
     sessionId: string;
     cwd: string;
     sessionFile?: string;
+    backendKind: string;
     permissionMode: PermissionMode;
     executionEnv: ExecutionEnv;
     sshHost?: string;
@@ -1424,24 +956,21 @@ export class AgentBridge {
   }): Promise<ManagedSessionRuntime> {
     const existing = this.runtimes.get(params.sessionId);
     if (existing) {
-      this.clearPendingApprovals(existing, "runtime replaced");
-      existing.unsubscribe();
-      await stopRpcClientSafe(existing.rpc, this.repoRoot);
       this.runtimes.delete(params.sessionId);
+      await this.stopRuntimeEntry(existing);
     }
 
-    const { RpcClient } = await this.loadPiModule();
-    const cliPath = this.cliPathOverride ?? path.join(this.repoRoot, "scripts", "equaxis.mjs");
     const resolvedCwd = path.resolve(params.cwd);
-    const args: string[] = ["--no-banner"];
+    const backend = await this.createBackendForSession(params.backendKind, {
+      sessionId: params.sessionId,
+      cwd: resolvedCwd,
+      repoRoot: this.repoRoot,
+      sandboxed: this.services.isSandboxed(),
+      permissionMode: params.permissionMode,
+      cliPath: this.cliPathOverride
+    });
 
-    if (params.sessionFile && fs.existsSync(params.sessionFile)) {
-      args.push("--session", params.sessionFile);
-    } else if (/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(params.sessionId)) {
-      args.push("--session-id", params.sessionId);
-    }
-
-    const rpcEnv: Record<string, string | undefined> = {
+    const backendEnv: Record<string, string | undefined> = {
       ...process.env,
       ...params.projectEnv,
       EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
@@ -1450,47 +979,44 @@ export class AgentBridge {
       EQUAXIS_DESKTOP_BROWSER_CONFIG: params.browserConfigJson
     };
     if (params.proxyConfig.mode === "custom" && params.proxyConfig.proxyUrl) {
-      rpcEnv.HTTP_PROXY = params.proxyConfig.proxyUrl;
-      rpcEnv.HTTPS_PROXY = params.proxyConfig.proxyUrl;
-      rpcEnv.ALL_PROXY = params.proxyConfig.proxyUrl;
-      rpcEnv.http_proxy = params.proxyConfig.proxyUrl;
-      rpcEnv.https_proxy = params.proxyConfig.proxyUrl;
-      rpcEnv.all_proxy = params.proxyConfig.proxyUrl;
+      backendEnv.HTTP_PROXY = params.proxyConfig.proxyUrl;
+      backendEnv.HTTPS_PROXY = params.proxyConfig.proxyUrl;
+      backendEnv.ALL_PROXY = params.proxyConfig.proxyUrl;
+      backendEnv.http_proxy = params.proxyConfig.proxyUrl;
+      backendEnv.https_proxy = params.proxyConfig.proxyUrl;
+      backendEnv.all_proxy = params.proxyConfig.proxyUrl;
       if (params.proxyConfig.noProxy) {
-        rpcEnv.NO_PROXY = params.proxyConfig.noProxy;
-        rpcEnv.no_proxy = params.proxyConfig.noProxy;
+        backendEnv.NO_PROXY = params.proxyConfig.noProxy;
+        backendEnv.no_proxy = params.proxyConfig.noProxy;
       }
     } else if (params.proxyConfig.mode === "direct") {
-      // RpcClient merges `{ ...process.env, ...options.env }`, so keys must be
-      // explicitly shadowed as `undefined` rather than deleted.
-      rpcEnv.HTTP_PROXY = undefined;
-      rpcEnv.HTTPS_PROXY = undefined;
-      rpcEnv.ALL_PROXY = undefined;
-      rpcEnv.http_proxy = undefined;
-      rpcEnv.https_proxy = undefined;
-      rpcEnv.all_proxy = undefined;
-      rpcEnv.NO_PROXY = undefined;
-      rpcEnv.no_proxy = undefined;
+      // 显式置 undefined 覆盖 process.env 中继承的代理环境变量
+      backendEnv.HTTP_PROXY = undefined;
+      backendEnv.HTTPS_PROXY = undefined;
+      backendEnv.ALL_PROXY = undefined;
+      backendEnv.http_proxy = undefined;
+      backendEnv.https_proxy = undefined;
+      backendEnv.all_proxy = undefined;
+      backendEnv.NO_PROXY = undefined;
+      backendEnv.no_proxy = undefined;
     }
     if (params.executionEnv === "ssh" && params.sshHost) {
-      rpcEnv.EQUAXIS_DESKTOP_SSH_HOST = params.sshHost;
+      backendEnv.EQUAXIS_DESKTOP_SSH_HOST = params.sshHost;
     } else if (process.env.EQUAXIS_DESKTOP_SSH_HOST !== undefined) {
-      rpcEnv.EQUAXIS_DESKTOP_SSH_HOST = "";
+      backendEnv.EQUAXIS_DESKTOP_SSH_HOST = "";
     }
 
-    const rpc = new RpcClient({
-      cliPath,
-      cwd: resolvedCwd,
-      env: rpcEnv,
-      args
-    });
+    const targetModel = params.model ?? this.sessionModels.get(params.sessionId);
+    const targetThinking = params.thinkingLevel ?? this.sessionThinkingLevels.get(params.sessionId);
 
     const runtime: ManagedSessionRuntime = {
       sessionId: params.sessionId,
       cwd: resolvedCwd,
       sessionFile: params.sessionFile,
-      rpc,
-      unsubscribe: () => {},
+      backendKind: params.backendKind,
+      backend,
+      unsubscribeEvents: () => {},
+      unsubscribeExit: () => {},
       isRunning: false,
       permissionMode: params.permissionMode,
       executionEnv: params.executionEnv,
@@ -1499,66 +1025,72 @@ export class AgentBridge {
       projectEnvSignature: params.projectEnvSignature,
       proxySignature: params.proxySignature,
       browserConfigSignature: params.browserConfigSignature,
-      currentMessageId: null,
-      lastAssistantMessageId: null,
-      activeTools: new Map(),
-      toolMessageByCallId: new Map(),
-      pendingApprovalDialogs: new Map()
+      currentModelLabel:
+        targetModel?.provider && targetModel?.modelId
+          ? `${targetModel.provider}/${targetModel.modelId}`
+          : undefined,
+      thinkingLevel: targetThinking
     };
 
-    runtime.unsubscribe = rpc.onEvent((ev) => {
-      this.handleRpcEvent(runtime, ev);
+    runtime.unsubscribeEvents = backend.onEvent((ev) => {
+      if (ev.type === "status") {
+        runtime.isRunning = ev.isRunning;
+        if (!ev.isRunning && !runtime.sessionFile && backend.isAlive()) {
+          void backend
+            .getState()
+            .then((st) => {
+              if (this.runtimes.get(params.sessionId) !== runtime) return;
+              if (st?.sessionFile) {
+                runtime.sessionFile = st.sessionFile;
+                this.authorizedSessionPaths.add(path.resolve(st.sessionFile));
+                const mem = this.inMemorySessions.get(params.sessionId);
+                if (mem) {
+                  mem.path = st.sessionFile;
+                  mem.updatedAt = new Date().toISOString();
+                }
+              }
+            })
+            .catch(() => {
+              // ignore
+            });
+        }
+      } else if (ev.type === "message_start" && ev.modelLabel) {
+        runtime.currentModelLabel = ev.modelLabel;
+      }
+      this.emit(ev);
     });
+
+    runtime.unsubscribeExit =
+      backend.onExit?.(() => {
+        if (this.runtimes.get(params.sessionId) !== runtime) return;
+        runtime.unsubscribeEvents();
+        runtime.unsubscribeExit();
+        this.runtimes.delete(params.sessionId);
+        if (runtime.isRunning) {
+          runtime.isRunning = false;
+          this.emit({ sessionId: params.sessionId, type: "status", isRunning: false });
+        }
+      }) ?? (() => {});
 
     try {
-      await rpc.start();
+      await backend.start({
+        sessionId: params.sessionId,
+        cwd: resolvedCwd,
+        sessionFile: params.sessionFile,
+        permissionMode: params.permissionMode,
+        model: targetModel,
+        thinkingLevel: targetThinking,
+        executionEnv: params.executionEnv,
+        sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
+        env: backendEnv
+      });
     } catch (err) {
-      runtime.unsubscribe();
-      const raw = err instanceof Error ? err.message : String(err);
-      const stderr = rpc.getStderr();
-      const combined = stderr ? `${raw}\n${stderr}` : raw;
-      throw new Error(isCredentialErrorText(combined) ? formatCredentialHint(combined) : combined);
+      runtime.unsubscribeEvents();
+      runtime.unsubscribeExit();
+      throw err;
     }
-
-    const proc = rpc.process as
-      | (PiRpcClientInstance["process"] & { once?: (ev: string, cb: () => void) => void })
-      | null
-      | undefined;
-    proc?.once?.("exit", () => {
-      if (this.runtimes.get(params.sessionId) !== runtime) return;
-      this.clearPendingApprovals(runtime, "agent process exited");
-      runtime.unsubscribe();
-      runtime.activeTools.clear();
-      runtime.toolMessageByCallId.clear();
-      this.runtimes.delete(params.sessionId);
-      if (runtime.isRunning) {
-        runtime.isRunning = false;
-        this.emit({ sessionId: params.sessionId, type: "status", isRunning: false });
-      }
-    });
 
     this.runtimes.set(params.sessionId, runtime);
-
-    const targetModel = params.model ?? this.sessionModels.get(params.sessionId);
-    if (targetModel?.provider && targetModel?.modelId) {
-      try {
-        await rpc.setModel(targetModel.provider, targetModel.modelId);
-        runtime.currentModelLabel = `${targetModel.provider}/${targetModel.modelId}`;
-      } catch {
-        // 首次设置模型失败时不阻塞会话继续，由后续提示处理
-      }
-    }
-
-    const targetThinking = params.thinkingLevel ?? this.sessionThinkingLevels.get(params.sessionId);
-    if (targetThinking) {
-      try {
-        await rpc.setThinkingLevel(targetThinking);
-        runtime.thinkingLevel = targetThinking;
-      } catch {
-        // ignore unsupported thinking level on selected model
-      }
-    }
-
     return runtime;
   }
 
@@ -1596,7 +1128,9 @@ export class AgentBridge {
       "Check correctness, edge cases, security boundaries, resource lifecycle, and missing tests.",
       "Cite exact file paths and line numbers for every finding, ranked by severity (P0/P1/P2).",
       extraInstructions ? `Additional user focus:\n${extraInstructions}` : "",
-      diffSummary ? `Current diff context:\n\`\`\`diff\n${diffSummary}\n\`\`\`` : "Inspect `git status` and `git diff` in the workspace first."
+      diffSummary
+        ? `Current diff context:\n\`\`\`diff\n${diffSummary}\n\`\`\``
+        : "Inspect `git status` and `git diff` in the workspace first."
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -1614,6 +1148,7 @@ export class AgentBridge {
     thinkingLevel?: string;
     executionEnv?: ExecutionEnv;
     sshHost?: string;
+    backendKind?: AgentBackendKind | string;
   }): Promise<{ accepted: boolean; disposition?: string }> {
     const executionEnv =
       params.executionEnv !== undefined
@@ -1632,6 +1167,11 @@ export class AgentBridge {
     if (!modeCheck.ok) {
       throw new Error(modeCheck.reason ?? `Permission mode "${params.permissionMode}" is denied`);
     }
+
+    if (params.backendKind) {
+      this.sessionBackendKinds.set(params.sessionId, params.backendKind);
+    }
+    const backendKind = params.backendKind ?? this.getSessionBackendKind(params.sessionId);
 
     this.sessionExecutionEnvs.set(params.sessionId, executionEnv);
     if (sshHost !== undefined || params.sshHost !== undefined) {
@@ -1656,6 +1196,7 @@ export class AgentBridge {
       sessionId: params.sessionId,
       cwd: params.cwd,
       sessionFile: params.sessionFile,
+      backendKind,
       permissionMode: modeCheck.mode,
       executionEnv,
       sshHost: effectiveSshHost,
@@ -1672,20 +1213,25 @@ export class AgentBridge {
     });
     const reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
 
-    if (reusedRuntime && params.model?.provider && params.model?.modelId) {
+    if (reusedRuntime && params.model?.provider && params.model?.modelId && runtime.backend.setModel) {
       const targetLabel = `${params.model.provider}/${params.model.modelId}`;
       if (runtime.currentModelLabel !== targetLabel) {
         try {
-          await runtime.rpc.setModel(params.model.provider, params.model.modelId);
+          await runtime.backend.setModel(params.model.provider, params.model.modelId);
           runtime.currentModelLabel = targetLabel;
         } catch {
           // ignore if runtime rejects switch mid-stream
         }
       }
     }
-    if (reusedRuntime && params.thinkingLevel && runtime.thinkingLevel !== params.thinkingLevel) {
+    if (
+      reusedRuntime &&
+      params.thinkingLevel &&
+      runtime.thinkingLevel !== params.thinkingLevel &&
+      runtime.backend.setThinkingLevel
+    ) {
       try {
-        await runtime.rpc.setThinkingLevel(params.thinkingLevel);
+        await runtime.backend.setThinkingLevel(params.thinkingLevel);
         runtime.thinkingLevel = params.thinkingLevel;
       } catch {
         // ignore unsupported thinking level
@@ -1735,38 +1281,23 @@ export class AgentBridge {
       outgoing = `${buildPlanModeSystemConstraint()}\n\nUser request:\n${outgoing}`;
     }
 
-    try {
-      const streamingBehavior = runtime.isRunning ? "steer" : undefined;
-      const rpcImages = sanitizePromptImages(params.images);
-      const disposition = await runtime.rpc.prompt(
-        outgoing,
-        rpcImages.length > 0 ? rpcImages : undefined,
-        streamingBehavior
-      );
-      if (disposition === "started") {
-        runtime.isRunning = true;
-        this.emit({ sessionId: params.sessionId, type: "status", isRunning: true });
-      }
-      return { accepted: true, disposition };
-    } catch (err) {
-      runtime.isRunning = false;
-      this.emit({ sessionId: params.sessionId, type: "status", isRunning: false });
-      const raw = err instanceof Error ? err.message : String(err);
-      const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
-      this.emit({ sessionId: params.sessionId, type: "error", message: formatted });
-      throw new Error(formatted);
-    }
+    const streamingBehavior = runtime.isRunning ? "steer" : undefined;
+    const rpcImages = sanitizePromptImages(params.images);
+    const result = await runtime.backend.prompt({
+      message: outgoing,
+      images: rpcImages.length > 0 ? rpcImages : undefined,
+      streamingBehavior
+    });
+    return {
+      accepted: true,
+      disposition: result.disposition ?? "started"
+    };
   }
 
   async agentAbort(params: { sessionId: string }): Promise<void> {
     const runtime = this.runtimes.get(params.sessionId);
     if (!runtime) return;
-    this.clearPendingApprovals(runtime, "agent aborted");
-    await runtime.rpc.abort();
-    runtime.isRunning = false;
-    runtime.activeTools.clear();
-    runtime.toolMessageByCallId.clear();
-    this.emit({ sessionId: params.sessionId, type: "status", isRunning: false });
+    await runtime.backend.abort();
   }
 
   async agentCompact(params: { sessionId: string; customInstructions?: string }): Promise<void> {
@@ -1774,7 +1305,10 @@ export class AgentBridge {
     if (!runtime) {
       throw new Error("Session has no active agent process to compact");
     }
-    await runtime.rpc.compact(params.customInstructions);
+    if (!runtime.backend.compact) {
+      throw new Error(`Agent backend "${runtime.backendKind}" does not support compaction`);
+    }
+    await runtime.backend.compact(params.customInstructions);
   }
 
   async agentSetModel(params: {
@@ -1787,16 +1321,16 @@ export class AgentBridge {
       modelId: params.modelId
     });
     const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime) return;
-    await runtime.rpc.setModel(params.provider, params.modelId);
+    if (!runtime || !runtime.backend.setModel) return;
+    await runtime.backend.setModel(params.provider, params.modelId);
     runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
   }
 
   async agentSetThinkingLevel(params: { sessionId: string; level: string }): Promise<void> {
     this.sessionThinkingLevels.set(params.sessionId, params.level);
     const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime) return;
-    await runtime.rpc.setThinkingLevel(params.level);
+    if (!runtime || !runtime.backend.setThinkingLevel) return;
+    await runtime.backend.setThinkingLevel(params.level);
     runtime.thinkingLevel = params.level;
   }
 
@@ -1818,20 +1352,15 @@ export class AgentBridge {
       });
     };
 
-    // 优先询问运行中的 RpcClient，若无活跃进程则回落根仓模型目录
+    // 优先询问运行中的活跃后端，若无活跃进程则回落根仓模型目录
     let loadedFromRuntime = false;
     for (const runtime of this.runtimes.values()) {
+      if (!runtime.backend.getAvailableModels) continue;
       try {
-        const models = await runtime.rpc.getAvailableModels();
+        const models = await runtime.backend.getAvailableModels();
         if (Array.isArray(models) && models.length > 0) {
           for (const m of models) {
-            addModel({
-              provider: String(m.provider),
-              id: String(m.id),
-              name: String(m.name ?? m.id),
-              contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : undefined,
-              reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined
-            });
+            addModel(m);
           }
           loadedFromRuntime = true;
           break;
@@ -1884,22 +1413,14 @@ export class AgentBridge {
       source: "builtin"
     });
 
-    // 若该 cwd 有活跃 RPC 会话，优先收集真实扩展/模板/技能命令
+    // 若该 cwd 有活跃后端会话，优先收集真实扩展/模板/技能命令
     const resolvedCwd = path.resolve(params.cwd);
     for (const runtime of this.runtimes.values()) {
-      if (path.resolve(runtime.cwd) !== resolvedCwd) continue;
+      if (path.resolve(runtime.cwd) !== resolvedCwd || !runtime.backend.getCommands) continue;
       try {
-        const cmds = await runtime.rpc.getCommands();
+        const cmds = await runtime.backend.getCommands();
         for (const cmd of cmds) {
-          const src =
-            cmd.source === "extension" || cmd.source === "prompt" || cmd.source === "skill"
-              ? cmd.source
-              : "extension";
-          byName.set(cmd.name, {
-            name: cmd.name,
-            description: cmd.description ?? "",
-            source: src
-          });
+          byName.set(cmd.name, cmd);
         }
       } catch {
         // ignore and supplement from contracts
@@ -1969,9 +1490,7 @@ export class AgentBridge {
       this.startingRuntimes.delete(sessionId);
       try {
         const rt = await starting;
-        this.clearPendingApprovals(rt, "session stopped");
-        rt.unsubscribe();
-        await stopRpcClientSafe(rt.rpc, this.repoRoot);
+        await this.stopRuntimeEntry(rt);
       } catch {
         // ignore startup failure during cleanup
       }
@@ -1980,9 +1499,7 @@ export class AgentBridge {
     const runtime = this.runtimes.get(sessionId);
     if (runtime) {
       this.runtimes.delete(sessionId);
-      this.clearPendingApprovals(runtime, "session stopped");
-      runtime.unsubscribe();
-      await stopRpcClientSafe(runtime.rpc, this.repoRoot);
+      await this.stopRuntimeEntry(runtime);
     }
   }
 
@@ -2003,6 +1520,7 @@ export class AgentBridge {
     this.sessionThinkingLevels.delete(sessionId);
     this.sessionExecutionEnvs.delete(sessionId);
     this.sessionSshHosts.delete(sessionId);
+    this.sessionBackendKinds.delete(sessionId);
   }
 
   /**
@@ -2027,15 +1545,21 @@ export class AgentBridge {
   }
 
   async dispose(): Promise<void> {
+    const startingEntries = [...this.startingRuntimes.values()];
+    this.startingRuntimes.clear();
     const entries = [...this.runtimes.values()];
     this.runtimes.clear();
 
-    await Promise.all(
-      entries.map(async (runtime) => {
-        this.clearPendingApprovals(runtime, "bridge disposed");
-        runtime.unsubscribe();
-        await stopRpcClientSafe(runtime.rpc, this.repoRoot);
+    await Promise.all([
+      ...entries.map((runtime) => this.stopRuntimeEntry(runtime)),
+      ...startingEntries.map(async (promise) => {
+        try {
+          const runtime = await promise;
+          await this.stopRuntimeEntry(runtime);
+        } catch {
+          // ignore failed startup during dispose
+        }
       })
-    );
+    ]);
   }
 }
