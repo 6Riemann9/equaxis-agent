@@ -8,9 +8,28 @@ const desktopRoot = path.resolve(__dirname, "..");
 
 const EXTERNALS = ["electron", "ws", "@earendil-works/*", "fsevents"];
 
+const RUNTIME_ICON_FILES = ["icon-256.png", "tray-icon-16.png", "tray-icon-32.png"];
+
+/**
+ * 将运行期窗口与托盘所需的 PNG 位图拷贝至 dist/main/assets/ 供 ASAR 内直接加载。
+ */
+function copyDesktopIconAssets() {
+  const srcDir = path.join(desktopRoot, "build");
+  const dstDir = path.join(desktopRoot, "dist", "main", "assets");
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const name of RUNTIME_ICON_FILES) {
+    const src = path.join(srcDir, name);
+    if (!fs.existsSync(src)) {
+      throw new Error(`Missing required desktop icon asset: ${src}. Run "node desktop/scripts/generate-icons.mjs" first.`);
+    }
+    fs.copyFileSync(src, path.join(dstDir, name));
+  }
+}
+
 export async function buildDesktopMain() {
   fs.mkdirSync(path.join(desktopRoot, "dist", "main"), { recursive: true });
   fs.mkdirSync(path.join(desktopRoot, "dist", "preload"), { recursive: true });
+  copyDesktopIconAssets();
 
   await Promise.all([
     build({

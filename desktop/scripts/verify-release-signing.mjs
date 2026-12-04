@@ -552,12 +552,36 @@ function normalizeTargets(targetConfig) {
   });
 }
 
+const PNG_SIGNATURE_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function assertBinaryIconFile(absPath, kind, errors) {
+  if (!fs.existsSync(absPath)) {
+    errors.push(`缺少桌面品牌图标文件: ${absPath}`);
+    return;
+  }
+  const buf = fs.readFileSync(absPath);
+  if (kind === "ico") {
+    if (buf.length < 22 || buf.readUInt16LE(0) !== 0 || buf.readUInt16LE(2) !== 1 || buf.readUInt16LE(4) < 4) {
+      errors.push(`Windows ICO 图标格式非法或帧数不足: ${absPath}`);
+    }
+  } else if (kind === "icns") {
+    if (buf.length < 16 || buf.subarray(0, 4).toString("ascii") !== "icns") {
+      errors.push(`macOS ICNS 图标魔数非法: ${absPath}`);
+    }
+  } else if (kind === "png") {
+    if (buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIGNATURE_BYTES)) {
+      errors.push(`Linux PNG 图标魔数非法: ${absPath}`);
+    }
+  }
+}
+
 /**
- * 静态门禁校验 desktop/package.json 的 1.0 三端多架构、签名与 GitHub publish 配置。
+ * 静态门禁校验 desktop/package.json 的 1.0 三端多架构、签名、品牌图标与 GitHub publish 配置。
  */
 export function verifyDesktopBuildConfig(
   desktopPkg,
-  expectedRepo = { owner: "6Riemann9", repo: "equaxis-agent" }
+  expectedRepo = { owner: "6Riemann9", repo: "equaxis-agent" },
+  desktopRoot = null
 ) {
   const errors = [];
   const build = desktopPkg?.build;
@@ -632,6 +656,25 @@ export function verifyDesktopBuildConfig(
     if (typeof scriptCmd !== "string" || !scriptCmd.includes("package-arch.mjs")) {
       errors.push(`desktopPkg.scripts["${scriptKey}"] 必须通过 package-arch.mjs 进行单架构裁剪打包`);
     }
+  }
+
+  // 3.6 三端桌面应用图标配置与资产二进制校验
+  const winIcon = typeof build.win?.icon === "string" ? build.win.icon.trim() : "";
+  const macIcon = typeof build.mac?.icon === "string" ? build.mac.icon.trim() : "";
+  const linuxIcon = typeof build.linux?.icon === "string" ? build.linux.icon.trim() : "";
+  if (!winIcon || !winIcon.toLowerCase().endsWith(".ico")) {
+    errors.push("build.win.icon 必须显式配置为 .ico 图标路径（例如 build/icon.ico）");
+  }
+  if (!macIcon || !macIcon.toLowerCase().endsWith(".icns")) {
+    errors.push("build.mac.icon 必须显式配置为 .icns 图标路径（例如 build/icon.icns）");
+  }
+  if (!linuxIcon || !linuxIcon.toLowerCase().endsWith(".png")) {
+    errors.push("build.linux.icon 必须显式配置为 .png 图标路径（例如 build/icon.png）");
+  }
+  if (desktopRoot) {
+    if (winIcon) assertBinaryIconFile(path.resolve(desktopRoot, winIcon), "ico", errors);
+    if (macIcon) assertBinaryIconFile(path.resolve(desktopRoot, macIcon), "icns", errors);
+    if (linuxIcon) assertBinaryIconFile(path.resolve(desktopRoot, linuxIcon), "png", errors);
   }
 
   // 4. GitHub Releases publish 通道
@@ -983,7 +1026,11 @@ export function runReleaseSigningVerification({
     assertTagMatchesManifestVersion(normalizedTag, desktopVersion);
   }
 
-  const buildReport = verifyDesktopBuildConfig(desktopPkg);
+  const buildReport = verifyDesktopBuildConfig(
+    desktopPkg,
+    { owner: "6Riemann9", repo: "equaxis-agent" },
+    path.join(repoRoot, "desktop")
+  );
   const releaseWorkflowText = fs.readFileSync(
     path.join(repoRoot, ".github", "workflows", "release.yml"),
     "utf8"
