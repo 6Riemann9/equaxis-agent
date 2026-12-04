@@ -7,42 +7,80 @@ import {
   Brain
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView } from "@shared/protocol";
+import { resolveChatFileTarget } from "../lib/chat-file-links";
+import { getDesktopClient } from "../lib/client";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
+import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 
-const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => (
-  <div className="equaxis-markdown">
-    <Markdown
-      remarkPlugins={[remarkGfm]}
-      components={{
-        code(props) {
-          const { className, children, ...rest } = props;
-          const raw = String(children ?? "").replace(/\n$/, "");
-          const match = /language-([^\s]+)/.exec(className || "");
-          const isBlock = Boolean(match) || raw.includes("\n");
-          if (!isBlock) {
+const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => {
+  const cwd = useDesktopStore((s) => s.cwd);
+  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
+  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+
+  return (
+    <div className="equaxis-markdown">
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          code(props) {
+            const { className, children, ...rest } = props;
+            const raw = String(children ?? "").replace(/\n$/, "");
+            const match = /language-([^\s]+)/.exec(className || "");
+            const isBlock = Boolean(match) || raw.includes("\n");
+            if (!isBlock) {
+              const fileTarget = resolveChatFileTarget(raw, cwd);
+              if (fileTarget) {
+                return <ChatFileLinkPill target={fileTarget} label={children} />;
+              }
+              return (
+                <code
+                  {...rest}
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--accent-primary)]"
+                >
+                  {children}
+                </code>
+              );
+            }
+            return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
+          },
+          a(props) {
+            const { href = "", children, ...rest } = props;
+            const fileTarget = resolveChatFileTarget(href, cwd);
             return (
-              <code
+              <a
                 {...rest}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--accent-primary)]"
+                href={href}
+                onClick={(e) => {
+                  if (fileTarget) {
+                    e.preventDefault();
+                    if (fileTarget.isHtml) {
+                      void openPreviewTarget(fileTarget.relPath).catch(() => undefined);
+                    } else {
+                      void openFileEditor(fileTarget.relPath);
+                    }
+                  } else if (/^https?:\/\//i.test(href)) {
+                    e.preventDefault();
+                    void getDesktopClient().openExternal?.(href);
+                  }
+                }}
               >
                 {children}
-              </code>
+              </a>
             );
+          },
+          pre({ children }) {
+            return <>{children}</>;
           }
-          return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
-        },
-        pre({ children }) {
-          return <>{children}</>;
-        }
-      }}
-    >
-      {text}
-    </Markdown>
-  </div>
-);
+        }}
+      >
+        {text}
+      </Markdown>
+    </div>
+  );
+};
 
 const ThinkingFold: React.FC<{
   thinking: string;

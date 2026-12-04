@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileCode,
+  Globe,
   Lock,
   MessageSquarePlus,
   Play,
@@ -19,8 +20,11 @@ import {
   X
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
+import { resolveChatFileTarget } from "../lib/chat-file-links";
+import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
+import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
@@ -36,6 +40,10 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
   verbosity
 }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
+  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
+  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const isZh = locale === "zh";
   const [expanded, setExpanded] = useState(
     tool.status === "error" || verbosity === "verbose"
   );
@@ -47,6 +55,14 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
       setExpanded(false);
     }
   }, [verbosity, tool.status]);
+
+  const toolFileTarget = useMemo(
+    () =>
+      tool.status === "done" && tool.argsSummary
+        ? resolveChatFileTarget(tool.argsSummary, cwd)
+        : null,
+    [tool.status, tool.argsSummary, cwd]
+  );
 
   const statusColor =
     tool.status === "running"
@@ -64,12 +80,12 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]"
-      >
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
           {expanded ? (
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           ) : (
@@ -82,9 +98,39 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
               {tool.argsSummary}
             </span>
           )}
-        </div>
+        </button>
 
         <div className="flex shrink-0 items-center gap-2">
+          {toolFileTarget ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (toolFileTarget.isHtml) {
+                  void openPreviewTarget(toolFileTarget.relPath).catch(() => undefined);
+                } else {
+                  void openFileEditor(toolFileTarget.relPath);
+                }
+              }}
+              title={
+                toolFileTarget.isHtml
+                  ? isZh
+                    ? `在 Preview 中预览 ${toolFileTarget.relPath}`
+                    : `Preview ${toolFileTarget.relPath}`
+                  : isZh
+                    ? `在 Files 中打开 ${toolFileTarget.relPath}`
+                    : `Open ${toolFileTarget.relPath} in Files`
+              }
+              className="inline-flex items-center gap-1 rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+            >
+              {toolFileTarget.isHtml ? (
+                <Globe className="h-2.5 w-2.5" />
+              ) : (
+                <FileCode className="h-2.5 w-2.5" />
+              )}
+              <span>{toolFileTarget.isHtml ? (isZh ? "预览" : "Preview") : isZh ? "打开" : "Open"}</span>
+            </button>
+          ) : null}
           {typeof tool.durationMs === "number" && (
             <span className="tabular-nums font-mono text-[10.5px] text-[var(--text-muted)]">
               {tool.durationMs}ms
@@ -94,7 +140,7 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
             {statusText}
           </span>
         </div>
-      </button>
+      </div>
 
       {expanded && tool.output && (
         <pre className="max-h-60 overflow-auto border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
@@ -153,6 +199,10 @@ const ThinkingSection: React.FC<{
 };
 
 const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
+  const cwd = useDesktopStore((s) => s.cwd);
+  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
+  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+
   return (
     <div className="equaxis-markdown">
       <Markdown
@@ -164,6 +214,10 @@ const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
             const match = /language-([^\s]+)/.exec(className || "");
             const isBlock = Boolean(match) || raw.includes("\n");
             if (!isBlock) {
+              const fileTarget = resolveChatFileTarget(raw, cwd);
+              if (fileTarget) {
+                return <ChatFileLinkPill target={fileTarget} label={children} />;
+              }
               return (
                 <code
                   {...rest}
@@ -174,6 +228,31 @@ const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
               );
             }
             return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
+          },
+          a(props) {
+            const { href = "", children, ...rest } = props;
+            const fileTarget = resolveChatFileTarget(href, cwd);
+            return (
+              <a
+                {...rest}
+                href={href}
+                onClick={(e) => {
+                  if (fileTarget) {
+                    e.preventDefault();
+                    if (fileTarget.isHtml) {
+                      void openPreviewTarget(fileTarget.relPath).catch(() => undefined);
+                    } else {
+                      void openFileEditor(fileTarget.relPath);
+                    }
+                  } else if (/^https?:\/\//i.test(href)) {
+                    e.preventDefault();
+                    void getDesktopClient().openExternal?.(href);
+                  }
+                }}
+              >
+                {children}
+              </a>
+            );
           },
           pre({ children }) {
             return <>{children}</>;

@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   Check,
   ChevronDown,
+  CornerDownLeft,
   ExternalLink,
   Globe,
   Monitor,
@@ -15,7 +17,8 @@ import {
   Square,
   Tablet,
   TerminalSquare,
-  Trash2
+  Trash2,
+  X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
 import { pickPreviewDevScripts } from "../lib/mini-pane-layout";
@@ -40,6 +43,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const previewState = useDesktopStore((s) => s.previewState);
   const startPreview = useDesktopStore((s) => s.startPreview);
   const stopPreview = useDesktopStore((s) => s.stopPreview);
+  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const setPreviewState = useDesktopStore((s) => s.setPreviewState);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
@@ -58,9 +62,17 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const [detecting, setDetecting] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [miniScale, setMiniScale] = useState(284 / 960);
+  const [addressInput, setAddressInput] = useState(previewState?.url ?? "");
+  const [navigating, setNavigating] = useState(false);
+  const [addressError, setAddressError] = useState<string | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const miniPreviewBoxRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setAddressInput(previewState?.url ?? "");
+    setAddressError(null);
+  }, [previewState?.url, previewState?.targetPath]);
 
   useEffect(() => {
     if (previewState?.scriptName) {
@@ -136,7 +148,23 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const handleStart = async (scriptOverride?: string) => {
     const targetScript = scriptOverride || selectedScript || scripts[0]?.name || "dev";
     setSelectedScript(targetScript);
+    setAddressError(null);
     await startPreview(targetScript);
+  };
+
+  const handleNavigateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = addressInput.trim();
+    if (!target || navigating || !cwd) return;
+    setNavigating(true);
+    setAddressError(null);
+    try {
+      await openPreviewTarget(target, { focusPane: false });
+    } catch (err) {
+      setAddressError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNavigating(false);
+    }
   };
 
   const handleFeedLogs = async () => {
@@ -185,7 +213,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
               <span className="truncate font-mono text-[var(--text-secondary)]">
-                {previewState.url}
+                {previewState.targetPath || previewState.url}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1">
@@ -218,7 +246,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
           </div>
           <div ref={miniPreviewBoxRef} className="relative min-h-0 flex-1 overflow-hidden bg-white">
             <iframe
-              key={`compact-${previewState.url}-${reloadEpoch}`}
+              key={`compact-${previewState.url}-${previewState.revision ?? 0}-${reloadEpoch}`}
               src={previewState.url}
               title="App Preview Mini"
               style={{
@@ -247,7 +275,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
           </div>
           <div className="min-w-0">
             <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
-              {previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
+              {previewState?.targetPath || previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
             </div>
             <div className="mt-0.5 flex items-center gap-1.5 truncate text-[10.5px] text-[var(--text-muted)]">
               <span className="truncate">
@@ -444,32 +472,72 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         </div>
 
         {/* Address Bar Pill */}
-        <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs">
+        <form
+          onSubmit={(e) => void handleNavigateSubmit(e)}
+          className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs focus-within:border-[var(--accent-primary)]/60"
+        >
           <span
             className={`h-2 w-2 shrink-0 rounded-full ${
               isRunning
                 ? "bg-[var(--accent-primary)]"
-                : isStarting
+                : isStarting || navigating
                   ? "animate-pulse bg-[var(--status-warn)]"
-                  : status === "error"
+                  : status === "error" || addressError
                     ? "bg-[var(--status-danger)]"
                     : "bg-[var(--text-muted)]/50"
             }`}
           />
-          <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-            {previewState?.url || (isZh ? "未检测到服务" : "No server running")}
-          </span>
+          <input
+            type="text"
+            data-testid="preview-address-input"
+            value={addressInput}
+            onChange={(e) => {
+              setAddressInput(e.target.value);
+              if (addressError) setAddressError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setAddressInput(previewState?.url ?? "");
+                setAddressError(null);
+                e.currentTarget.blur();
+              }
+            }}
+            disabled={!cwd || navigating}
+            placeholder={
+              isZh
+                ? "输入 localhost 地址或本地 HTML 路径（如 snake.html）..."
+                : "Enter localhost URL or local HTML path (e.g. snake.html)..."
+            }
+            className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          />
+          {previewState?.mode === "static" && previewState?.targetPath ? (
+            <span
+              title={previewState.targetPath}
+              className="hidden max-w-[140px] shrink-0 truncate rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)] md:inline"
+            >
+              {previewState.targetPath}
+            </span>
+          ) : null}
+          <button
+            type="submit"
+            data-testid="preview-address-go-btn"
+            disabled={!addressInput.trim() || navigating || !cwd}
+            title={isZh ? "打开地址或本地文件" : "Open URL or local file"}
+            className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-35"
+          >
+            <CornerDownLeft className="h-3 w-3" />
+          </button>
           {previewState?.url ? (
             <button
               type="button"
               onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
               title={isZh ? "在系统浏览器中打开" : "Open externally"}
-              className="ml-auto shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <ExternalLink className="h-3 w-3" />
             </button>
           ) : null}
-        </div>
+        </form>
 
         {/* Right Controls: Start/Stop, Viewport, Refresh, Feed Logs */}
         <div className="flex shrink-0 items-center gap-1">
@@ -586,6 +654,25 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         </div>
       </div>
 
+      {addressError ? (
+        <div
+          data-testid="preview-address-error"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[11px] text-[var(--status-danger)]"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{addressError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setAddressError(null)}
+            className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/20"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      ) : null}
+
       {/* Main Preview Canvas or Empty State */}
       <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto bg-[var(--bg-canvas)] p-3">
         {isRunning && previewState?.url ? (
@@ -594,7 +681,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             className="h-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-white shadow-lg transition-all duration-200"
           >
             <iframe
-              key={`${previewState.url}-${reloadEpoch}`}
+              key={`${previewState.url}-${previewState.revision ?? 0}-${reloadEpoch}`}
               src={previewState.url}
               title="App Live Preview"
               className="h-full w-full border-0 bg-white"
@@ -610,7 +697,9 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               {isZh ? "预览你的应用" : "Preview your app"}
             </h3>
             <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-              {isZh ? "启动开发服务器以预览页面" : "Start a dev server to preview."}
+              {isZh
+                ? "启动开发服务器，或在上方地址栏输入 localhost 地址 / 本地 HTML 文件路径预览"
+                : "Start a dev server, or enter a localhost URL / local HTML path above"}
             </p>
 
             {status === "error" && previewState?.error ? (
