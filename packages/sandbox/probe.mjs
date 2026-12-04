@@ -145,6 +145,8 @@ export async function probeSandboxEnvironments(options = {}) {
       existsSyncImpl
     });
     const winNativeReady = Boolean(winProbe.available && winProbe.binary);
+    const appContainer = Boolean(winProbe.appContainer && winNativeReady);
+    const networkIsolation = Boolean((winProbe.networkIsolation ?? winProbe.appContainer) && winNativeReady);
     tiers.push({
       tier: "os-sandbox",
       label: winProbe.kernelIsolated ? "Windows Restricted Token" : "Windows Process Confine",
@@ -152,6 +154,8 @@ export async function probeSandboxEnvironments(options = {}) {
       available: winNativeReady,
       binary: winProbe.binary,
       kernelIsolated: Boolean(winProbe.kernelIsolated && winNativeReady),
+      appContainer,
+      networkIsolation,
       elevatedUserReady: winProbe.elevatedUserReady,
       detail: winProbe.detail
     });

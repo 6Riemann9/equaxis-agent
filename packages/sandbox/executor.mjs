@@ -124,7 +124,7 @@ export function compileSandboxSpecFromPolicy({
 const FILESYSTEM_DENIAL_RE =
   /(?:EROFS|EACCES|EPERM|Read-only file system|Permission denied|Operation not permitted|deny\(\d+\)\s+file-write|read-only filesystem|Access is denied|拒绝访问|UnauthorizedAccessException|ERROR_ACCESS_DENIED)/i;
 const NETWORK_DENIAL_RE =
-  /(?:ENETUNREACH|EAI_AGAIN|ECONNREFUSED|network-outbound|Operation not permitted.*(?:socket|connect)|X-Equaxis-Sandbox-Deny|403 Forbidden)/i;
+  /(?:ENETUNREACH|EAI_AGAIN|ECONNREFUSED|WSAEACCES|connect EACCES|access a socket in a way forbidden|访问套接字|SocketException|network-outbound|Operation not permitted.*(?:socket|connect)|X-Equaxis-Sandbox-Deny|403 Forbidden)/i;
 const CAPABILITY_DENIAL_RE =
   /(?:bwrap:|sandbox-exec:|docker:|podman:|ssh:|equaxis-native:).*(?:denied|operation not permitted|read-only|capability)/i;
 
@@ -466,9 +466,11 @@ function buildInvocationForTier(tier, probe, spec, command, args, options) {
       };
     }
 
+    const isWindowsNativeEngine =
+      tierInfo.engine === "windows-restricted-token" || tierInfo.engine === "windows-appcontainer";
     const useNativeWindows =
       options.platform === "win32" &&
-      tierInfo.engine === "windows-restricted-token" &&
+      isWindowsNativeEngine &&
       Boolean(tierInfo.binary) &&
       !options.hasCustomSpawn &&
       options.useNativeWindows !== false;
@@ -494,11 +496,21 @@ function buildInvocationForTier(tier, probe, spec, command, args, options) {
 
     const isolatedTmp = options.isolatedTempDir ?? path.join(os.tmpdir(), "equaxis-sbx");
     fs.mkdirSync(isolatedTmp, { recursive: true });
+    const windowsAppContainerCapable = Boolean(
+      tierInfo.appContainer || tierInfo.networkIsolation || tierInfo.engine === "windows-appcontainer"
+    );
+    const windowsNetworkIsolated = Boolean(
+      useNativeWindows &&
+        spec.network === "none" &&
+        spec.windowsSandbox?.mode !== "restricted-token" &&
+        windowsAppContainerCapable
+    );
     const winInv = buildWindowsRestrictedInvocation(spec, command, args, {
       baseEnv,
       isolatedTempDir: isolatedTmp,
       proxyPort,
-      engine: tierInfo.engine ?? "win-restricted"
+      engine: windowsNetworkIsolated ? "windows-appcontainer" : (tierInfo.engine ?? "win-restricted"),
+      windowsNetworkIsolated
     });
 
     return {
@@ -809,6 +821,10 @@ export async function executeInSandbox(
       : null;
 
     const effectiveKernelIsolated = runOutcome.kernelIsolated ?? resolved.kernelIsolated;
+    const effectiveNetworkEnforcedByKernel =
+      runOutcome.networkEnforcedByKernel ?? Boolean(resolved.networkEnforcedByKernel);
+    const effectiveNetworkIsolationMode =
+      runOutcome.networkIsolationMode ?? resolved.networkIsolationMode;
 
     return {
       ok: runOutcome.exitCode === 0 && !runOutcome.timedOut && !runOutcome.aborted,
@@ -824,8 +840,8 @@ export async function executeInSandbox(
       fallbackUsed: Boolean(fallbackUsed),
       ...(fallbackReason ? { fallbackReason } : {}),
       ...(effectiveKernelIsolated !== undefined ? { kernelIsolated: effectiveKernelIsolated } : {}),
-      networkEnforcedByKernel: Boolean(resolved.networkEnforcedByKernel),
-      networkIsolationMode: resolved.networkIsolationMode,
+      networkEnforcedByKernel: Boolean(effectiveNetworkEnforcedByKernel),
+      networkIsolationMode: effectiveNetworkIsolationMode,
       ...(runOutcome.engine ? { engine: runOutcome.engine } : {}),
       tierRank: isolationTierRank(effectiveTier),
       proxyDenials,

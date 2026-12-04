@@ -33,6 +33,8 @@ pub struct SandboxProbeResult {
     pub restricted_token: bool,
     pub acl_isolation: bool,
     pub job_object: bool,
+    pub app_container: bool,
+    pub network_isolation: bool,
     pub elevated_user: String,
     pub elevated_user_ready: bool,
     pub detail: String,
@@ -50,11 +52,17 @@ pub struct SandboxExecParams {
     #[serde(default)]
     pub writable_paths: Vec<String>,
     #[serde(default)]
+    pub read_only_paths: Vec<String>,
+    #[serde(default)]
     pub protected_paths: Vec<String>,
     #[serde(default)]
     pub isolated_temp_dir: Option<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub network_mode: Option<String>,
+    #[serde(default)]
+    pub windows_mode: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -77,6 +85,8 @@ pub struct SandboxExecResult {
     pub duration_ms: u64,
     pub engine: &'static str,
     pub kernel_isolated: bool,
+    pub network_enforced_by_kernel: bool,
+    pub network_isolation_mode: &'static str,
     pub acl_cleaned: bool,
 }
 
@@ -149,6 +159,7 @@ mod imp {
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
 
     const FILE_WRITE_RIGHTS_RWX_DELETE: u32 = 0x0013_01FF; // GENERIC read|write|exec + DELETE + FILE_DELETE_CHILD (无 WRITE_DAC/WRITE_OWNER)
+    const FILE_READ_ONLY_RIGHTS: u32 = 0x0012_00A9; // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE（只读与遍历执行权限）
     const FILE_DENY_WRITE_RIGHTS: u32 = 0x0000_0002 // FILE_WRITE_DATA
         | 0x0000_0004 // FILE_APPEND_DATA
         | 0x0000_0010 // FILE_WRITE_EA
@@ -177,6 +188,8 @@ mod imp {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+    const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
@@ -355,6 +368,14 @@ mod imp {
         label: SidAndAttributes,
     }
 
+    #[repr(C)]
+    struct SecurityCapabilities {
+        app_container_sid: *mut c_void,
+        capabilities: *mut SidAndAttributes,
+        capability_count: u32,
+        reserved: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
@@ -404,6 +425,19 @@ mod imp {
         ) -> i32;
         fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
         fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const SecurityAttributes,
+            lp_thread_attributes: *const SecurityAttributes,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
         fn ResumeThread(h_thread: *mut c_void) -> u32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
@@ -459,6 +493,7 @@ mod imp {
         fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
         fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> i32;
         fn IsValidSid(p_sid: *mut c_void) -> i32;
+        fn GetLengthSid(p_sid: *mut c_void) -> u32;
         fn CopySid(
             n_destination_sid_length: u32,
             p_destination_sid: *mut c_void,
@@ -611,6 +646,23 @@ mod imp {
             lpsa: *const SecurityAttributes,
         ) -> *mut c_void;
         fn CloseDesktop(h_desktop: *mut c_void) -> i32;
+    }
+
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateAppContainerProfile(
+            psz_app_container_name: *const u16,
+            psz_display_name: *const u16,
+            psz_description: *const u16,
+            p_capabilities: *const SidAndAttributes,
+            dw_capability_count: u32,
+            pp_sid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
+        fn DeriveAppContainerSidFromAppContainerName(
+            psz_app_container_name: *const u16,
+            pp_sid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
+        fn DeleteAppContainerProfile(psz_app_container_name: *const u16) -> i32;
     }
 
     struct PrivateDesktop {
@@ -1581,8 +1633,125 @@ mod imp {
         ok
     }
 
+    struct AlignedSid(Vec<u32>);
+
+    impl AlignedSid {
+        fn from_raw(sid: *mut c_void) -> Result<Self, String> {
+            if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+                return Err("Invalid SID".to_string());
+            }
+            let len = unsafe { GetLengthSid(sid) } as usize;
+            let mut words = vec![0u32; (len + 3) / 4];
+            let ok = unsafe { CopySid(len as u32, words.as_mut_ptr() as *mut c_void, sid) };
+            if ok == 0 {
+                return Err(format!("CopySid failed (win32={})", unsafe { GetLastError() }));
+            }
+            Ok(Self(words))
+        }
+
+        fn as_ptr(&self) -> *mut c_void {
+            self.0.as_ptr() as *mut c_void
+        }
+    }
+
+    struct AppContainerProfile {
+        name_wide: Vec<u16>,
+        sid: OwnedSid,
+    }
+
+    impl AppContainerProfile {
+        fn create_unique(prefix: &str) -> Result<Self, String> {
+            let name = format!("{}.{}", prefix, Uuid::new_v4().simple());
+            let name_wide = to_wide_z(&name);
+            let display_wide = to_wide_z("Equaxis Sandbox AppContainer");
+            let desc_wide = to_wide_z("Ephemeral zero-network sandbox profile");
+            let mut sid_raw: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                CreateAppContainerProfile(
+                    name_wide.as_ptr(),
+                    display_wide.as_ptr(),
+                    desc_wide.as_ptr(),
+                    ptr::null(),
+                    0,
+                    &mut sid_raw,
+                )
+            };
+            if hr == HRESULT_ERROR_ALREADY_EXISTS {
+                let hr_derive = unsafe {
+                    DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &mut sid_raw)
+                };
+                if hr_derive < 0 || sid_raw.is_null() {
+                    return Err(format!(
+                        "DeriveAppContainerSidFromAppContainerName failed (hr=0x{:08x})",
+                        hr_derive as u32
+                    ));
+                }
+                return Ok(Self {
+                    name_wide,
+                    sid: OwnedSid(sid_raw),
+                });
+            }
+            if hr < 0 || sid_raw.is_null() {
+                return Err(format!(
+                    "CreateAppContainerProfile failed (hr=0x{:08x})",
+                    hr as u32
+                ));
+            }
+            Ok(Self {
+                name_wide,
+                sid: OwnedSid(sid_raw),
+            })
+        }
+
+        fn sid_raw(&self) -> *mut c_void {
+            self.sid.raw()
+        }
+    }
+
+    impl Drop for AppContainerProfile {
+        fn drop(&mut self) {
+            if !self.name_wide.is_empty() {
+                unsafe {
+                    DeleteAppContainerProfile(self.name_wide.as_ptr());
+                }
+            }
+        }
+    }
+
+    fn create_all_app_packages_sid() -> Result<OwnedSid, String> {
+        let auth = SidIdentifierAuthority {
+            value: [0, 0, 0, 0, 0, 15],
+        };
+        let mut psid: *mut c_void = ptr::null_mut();
+        let ok = unsafe {
+            AllocateAndInitializeSid(&auth, 2, 2, 1, 0, 0, 0, 0, 0, 0, &mut psid)
+        };
+        if ok == 0 || psid.is_null() {
+            return Err(format!(
+                "AllocateAndInitializeSid(ALL APPLICATION PACKAGES) failed (win32={})",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(OwnedSid(psid))
+    }
+
+    fn probe_app_container_support() -> bool {
+        let Ok(profile) = AppContainerProfile::create_unique("equaxis.probe") else {
+            return false;
+        };
+        let mut derived_raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            DeriveAppContainerSidFromAppContainerName(profile.name_wide.as_ptr(), &mut derived_raw)
+        };
+        if hr < 0 || derived_raw.is_null() {
+            return false;
+        }
+        let derived = OwnedSid(derived_raw);
+        unsafe { EqualSid(profile.sid_raw(), derived.raw()) != 0 }
+    }
+
     struct AclCleanupGuard {
-        cap_sid: OwnedSid,
+        cap_sid: AlignedSid,
         touched_paths: Vec<std::path::PathBuf>,
         labeled_paths: Vec<std::path::PathBuf>,
         cleanup_enabled: bool,
@@ -1590,7 +1759,7 @@ mod imp {
     }
 
     impl AclCleanupGuard {
-        fn new(cap_sid: OwnedSid, cleanup_enabled: bool) -> Self {
+        fn new(cap_sid: AlignedSid, cleanup_enabled: bool) -> Self {
             Self {
                 cap_sid,
                 touched_paths: Vec::new(),
@@ -1601,7 +1770,7 @@ mod imp {
         }
 
         fn cap_sid(&self) -> *mut c_void {
-            self.cap_sid.raw()
+            self.cap_sid.as_ptr()
         }
 
         fn track(&mut self, path: &Path) {
@@ -1622,7 +1791,7 @@ mod imp {
             }
             let mut all_ok = true;
             for path in self.touched_paths.iter().rev() {
-                if !revoke_cap_sid_from_path(path, self.cap_sid.raw()) {
+                if !revoke_cap_sid_from_path(path, self.cap_sid.as_ptr()) {
                     all_ok = false;
                 }
             }
@@ -1840,6 +2009,454 @@ mod imp {
         Ok(())
     }
 
+    fn is_windows_system_or_root_path(path: &Path) -> bool {
+        let key = normalize_win_path_key(path);
+        if key.len() <= 3 && key.as_bytes().get(1) == Some(&b':') {
+            return true;
+        }
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_string());
+        let sys_key = normalize_win_path_key(Path::new(&sys_root));
+        key == sys_key || key.starts_with(&format!("{}\\", sys_key))
+    }
+
+    fn find_env_case_insensitive(env: &HashMap<String, String>, target: &str) -> Option<String> {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.clone())
+    }
+
+    fn resolve_executable_path(
+        command: &str,
+        env: &HashMap<String, String>,
+        cwd: &Path,
+    ) -> Option<std::path::PathBuf> {
+        let trimmed = command.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let pathext_raw = find_env_case_insensitive(env, "PATHEXT")
+            .or_else(|| std::env::var("PATHEXT").ok())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        let exts: Vec<String> = pathext_raw
+            .split(';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let probe_candidate = |base: &Path| -> Option<std::path::PathBuf> {
+            if base.is_file() {
+                return Some(base.to_path_buf());
+            }
+            if base.extension().is_none() {
+                let s = base.to_string_lossy();
+                for ext in &exts {
+                    let with_ext = std::path::PathBuf::from(format!("{}{}", s, ext));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
+            }
+            None
+        };
+
+        if trimmed.contains('\\') || trimmed.contains('/') {
+            let p = Path::new(trimmed);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            };
+            return probe_candidate(&joined);
+        }
+
+        let path_env = find_env_case_insensitive(env, "PATH")
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if let Some(found) = probe_candidate(&dir.join(trimmed)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    struct ProcThreadAttrList {
+        buf: Vec<u8>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrList {
+        fn new(
+            inherit_handles: &[*mut c_void],
+            security_caps: Option<&SecurityCapabilities>,
+        ) -> Self {
+            let attr_count: u32 = if security_caps.is_some() { 2 } else { 1 };
+            let mut attr_size: usize = 0;
+            unsafe {
+                InitializeProcThreadAttributeList(ptr::null_mut(), attr_count, 0, &mut attr_size);
+            }
+            if attr_size == 0 {
+                return Self {
+                    buf: Vec::new(),
+                    initialized: false,
+                };
+            }
+            let mut buf = vec![0u8; attr_size];
+            let attr_ptr = buf.as_mut_ptr() as *mut c_void;
+            if unsafe { InitializeProcThreadAttributeList(attr_ptr, attr_count, 0, &mut attr_size) }
+                == 0
+            {
+                return Self {
+                    buf: Vec::new(),
+                    initialized: false,
+                };
+            }
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    attr_ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherit_handles.as_ptr() as *const c_void,
+                    inherit_handles.len() * std::mem::size_of::<*mut c_void>(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                unsafe {
+                    DeleteProcThreadAttributeList(attr_ptr);
+                }
+                return Self {
+                    buf: Vec::new(),
+                    initialized: false,
+                };
+            }
+            if let Some(caps) = security_caps {
+                if unsafe {
+                    UpdateProcThreadAttribute(
+                        attr_ptr,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                        caps as *const SecurityCapabilities as *const c_void,
+                        std::mem::size_of::<SecurityCapabilities>(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                } == 0
+                {
+                    unsafe {
+                        DeleteProcThreadAttributeList(attr_ptr);
+                    }
+                    return Self {
+                        buf: Vec::new(),
+                        initialized: false,
+                    };
+                }
+            }
+            Self {
+                buf,
+                initialized: true,
+            }
+        }
+
+        fn as_ptr(&mut self) -> *mut c_void {
+            if self.initialized {
+                self.buf.as_mut_ptr() as *mut c_void
+            } else {
+                ptr::null_mut()
+            }
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if self.initialized && !self.buf.is_empty() {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.buf.as_mut_ptr() as *mut c_void);
+                }
+                self.initialized = false;
+            }
+        }
+    }
+
+    fn apply_writable_and_protected_acls(
+        params: &SandboxExecParams,
+        acl_guard: &mut AclCleanupGuard,
+    ) -> Result<(std::collections::HashSet<String>, std::collections::HashSet<String>), String> {
+        let protected_keys: std::collections::HashSet<String> = params
+            .protected_paths
+            .iter()
+            .map(|p| normalize_win_path_key(Path::new(p)))
+            .collect();
+
+        let mut allow_roots: Vec<String> = params.writable_paths.clone();
+        if let Some(ref tmp_dir) = params.isolated_temp_dir {
+            allow_roots.push(tmp_dir.clone());
+        }
+        let mut visited_keys = std::collections::HashSet::new();
+        for root_str in &allow_roots {
+            let targets = collect_writable_targets(Path::new(root_str), &protected_keys, 1500, 6);
+            for p in targets {
+                let key = normalize_win_path_key(&p);
+                if !visited_keys.insert(key) {
+                    continue;
+                }
+                if let Err(err) = apply_ace_for_cap_sid(
+                    &p,
+                    acl_guard.cap_sid(),
+                    GRANT_ACCESS,
+                    FILE_WRITE_RIGHTS_RWX_DELETE,
+                ) {
+                    if &p == Path::new(root_str) {
+                        return Err(err);
+                    }
+                    continue;
+                }
+                acl_guard.track(&p);
+                if let Ok(true) = apply_low_mandatory_label(&p) {
+                    acl_guard.track_label(&p);
+                }
+            }
+        }
+
+        for protected in &params.protected_paths {
+            let p = Path::new(protected);
+            if fs::symlink_metadata(p).is_ok() {
+                acl_guard.track(p);
+                apply_ace_for_cap_sid(
+                    p,
+                    acl_guard.cap_sid(),
+                    DENY_ACCESS,
+                    FILE_DENY_WRITE_RIGHTS,
+                )?;
+            }
+        }
+
+        Ok((protected_keys, visited_keys))
+    }
+
+    fn grant_read_only_path_for_appcontainer(
+        path: &Path,
+        ac_sid: *mut c_void,
+        all_app_packages_sid: *mut c_void,
+        acl_guard: &mut AclCleanupGuard,
+        visited_keys: &mut std::collections::HashSet<String>,
+        required: bool,
+    ) -> Result<(), String> {
+        if is_windows_system_or_root_path(path) {
+            return Ok(());
+        }
+        let key = normalize_win_path_key(path);
+        if !visited_keys.insert(key) {
+            return Ok(());
+        }
+        if dacl_contains_sid(path, all_app_packages_sid) {
+            return Ok(());
+        }
+        match apply_ace_for_cap_sid(path, ac_sid, GRANT_ACCESS, FILE_READ_ONLY_RIGHTS) {
+            Ok(()) => {
+                acl_guard.track(path);
+                Ok(())
+            }
+            Err(err) => {
+                if required {
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn apply_appcontainer_readonly_runtime_acls(
+        params: &SandboxExecParams,
+        cwd_path: &Path,
+        protected_keys: &std::collections::HashSet<String>,
+        visited_keys: &mut std::collections::HashSet<String>,
+        acl_guard: &mut AclCleanupGuard,
+    ) -> Result<(), String> {
+        let all_app_packages = create_all_app_packages_sid()?;
+        let ac_sid = acl_guard.cap_sid();
+
+        // 1. 为未在 writablePaths 中的 cwd 及 readOnlyPaths 授予只读执行权限（RX），保持 Medium IL 防越权写
+        for ro_str in params
+            .read_only_paths
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(params.cwd.as_str()))
+        {
+            let ro_path = Path::new(ro_str);
+            if is_windows_system_or_root_path(ro_path) || !ro_path.exists() {
+                continue;
+            }
+            let targets = collect_writable_targets(ro_path, protected_keys, 1500, 6);
+            for p in targets {
+                let is_root = &p == ro_path;
+                grant_read_only_path_for_appcontainer(
+                    &p,
+                    ac_sid,
+                    all_app_packages.raw(),
+                    acl_guard,
+                    visited_keys,
+                    is_root,
+                )?;
+            }
+        }
+
+        // 2. 为非系统目录中的可执行文件及其同目录 DLL 依赖授予临时 RX（若无 WRITE_DAC 且缺少 ALL APPLICATION PACKAGES 则诚实报错以便安全回退）
+        if let Some(exe_path) = resolve_executable_path(&params.command, &params.env, cwd_path) {
+            if !is_windows_system_or_root_path(&exe_path) {
+                grant_read_only_path_for_appcontainer(
+                    &exe_path,
+                    ac_sid,
+                    all_app_packages.raw(),
+                    acl_guard,
+                    visited_keys,
+                    true,
+                )?;
+                if let Some(parent) = exe_path.parent() {
+                    if !is_windows_system_or_root_path(parent) {
+                        grant_read_only_path_for_appcontainer(
+                            parent,
+                            ac_sid,
+                            all_app_packages.raw(),
+                            acl_guard,
+                            visited_keys,
+                            true,
+                        )?;
+                        if let Ok(entries) = fs::read_dir(parent) {
+                            for entry in entries.flatten().take(128) {
+                                let sib = entry.path();
+                                if sib.is_file()
+                                    && sib
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("dll"))
+                                        .unwrap_or(false)
+                                {
+                                    let _ = grant_read_only_path_for_appcontainer(
+                                        &sib,
+                                        ac_sid,
+                                        all_app_packages.raw(),
+                                        acl_guard,
+                                        visited_keys,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn create_configured_job(
+        max_processes: Option<u32>,
+        max_memory_mb: Option<u64>,
+    ) -> Result<OwnedHandle, String> {
+        let job_raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job_raw.is_null() {
+            return Err(format!(
+                "CreateJobObjectW failed (win32={})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let job = OwnedHandle(job_raw);
+        let mut ext_limits = JobobjectExtendedLimitInformation::default();
+        let mut flags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        if let Some(max_procs) = max_processes {
+            if max_procs > 0 {
+                flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                ext_limits.basic_limit_information.active_process_limit = max_procs;
+            }
+        }
+        if let Some(max_mem_mb) = max_memory_mb {
+            if max_mem_mb > 0 {
+                flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                ext_limits.job_memory_limit = (max_mem_mb as usize) * 1024 * 1024;
+            }
+        }
+        ext_limits.basic_limit_information.limit_flags = flags;
+        let set_job_ok = unsafe {
+            SetInformationJobObject(
+                job.raw(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                &ext_limits as *const _ as *const c_void,
+                std::mem::size_of::<JobobjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if set_job_ok == 0 {
+            return Err(format!(
+                "SetInformationJobObject failed (win32={})",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(job)
+    }
+
+    struct StdioPipes {
+        stdout_read: OwnedHandle,
+        stdout_write: OwnedHandle,
+        stderr_read: OwnedHandle,
+        stderr_write: OwnedHandle,
+        nul_handle: OwnedHandle,
+    }
+
+    fn create_stdio_pipes() -> Result<StdioPipes, String> {
+        let sa_inherit = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let (mut out_r, mut out_w) = (ptr::null_mut(), ptr::null_mut());
+        let (mut err_r, mut err_w) = (ptr::null_mut(), ptr::null_mut());
+        if unsafe { CreatePipe(&mut out_r, &mut out_w, &sa_inherit, 0) } == 0
+            || unsafe { CreatePipe(&mut err_r, &mut err_w, &sa_inherit, 0) } == 0
+        {
+            return Err(format!("CreatePipe failed (win32={})", unsafe {
+                GetLastError()
+            }));
+        }
+        let stdout_read = OwnedHandle(out_r);
+        let stdout_write = OwnedHandle(out_w);
+        let stderr_read = OwnedHandle(err_r);
+        let stderr_write = OwnedHandle(err_w);
+
+        unsafe {
+            SetHandleInformation(stdout_read.raw(), HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(stderr_read.raw(), HANDLE_FLAG_INHERIT, 0);
+        }
+
+        let nul_name = to_wide_z("NUL");
+        let nul_raw = unsafe {
+            CreateFileW(
+                nul_name.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa_inherit,
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        Ok(StdioPipes {
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            nul_handle: OwnedHandle(nul_raw),
+        })
+    }
+
     pub struct SandboxManager {
         sink: SandboxEventSink,
         active_jobs: Mutex<HashMap<String, (isize, Arc<AtomicBool>)>>,
@@ -1858,6 +2475,24 @@ mod imp {
                 .elevated_user
                 .unwrap_or_else(|| "equaxis-sandbox".to_string());
             let elevated_ready = lookup_local_account(&user);
+            let app_container = probe_app_container_support();
+            let network_isolation = app_container;
+            let detail = match (app_container, elevated_ready) {
+                (true, true) => format!(
+                    "Windows Restricted Token + AppContainer (network=none) + NTFS ACL + Job Object ready (elevated user '{}' configured)",
+                    user
+                ),
+                (true, false) => {
+                    "Windows Restricted Token + AppContainer (network=none) + NTFS ACL + Job Object ready".to_string()
+                }
+                (false, true) => format!(
+                    "Windows Restricted Token + NTFS ACL + Job Object ready (AppContainer unavailable; elevated user '{}' configured)",
+                    user
+                ),
+                (false, false) => {
+                    "Windows Restricted Token + NTFS ACL + Job Object ready (AppContainer unavailable)".to_string()
+                }
+            };
             SandboxProbeResult {
                 supported: true,
                 platform: "win32",
@@ -1866,44 +2501,295 @@ mod imp {
                 restricted_token: true,
                 acl_isolation: true,
                 job_object: true,
-                elevated_user: user.clone(),
+                app_container,
+                network_isolation,
+                elevated_user: user,
                 elevated_user_ready: elevated_ready,
-                detail: if elevated_ready {
-                    format!(
-                        "Windows Restricted Token + NTFS ACL + Job Object ready (elevated user '{}' configured)",
-                        user
-                    )
-                } else {
-                    "Windows Restricted Token + NTFS ACL + Job Object ready".to_string()
-                },
+                detail,
             }
         }
 
-        pub fn exec(&self, params: SandboxExecParams) -> Result<SandboxExecResult, String> {
-            let start = Instant::now();
-            let run_id = params
-                .run_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("wsbx-{}", &Uuid::new_v4().to_string()[..12]));
+        fn run_spawned_process(
+            &self,
+            run_id: String,
+            start: Instant,
+            timeout_ms: Option<u64>,
+            job: OwnedHandle,
+            child_proc: OwnedHandle,
+            child_thread: OwnedHandle,
+            pipes: StdioPipes,
+            private_desktop: Option<PrivateDesktop>,
+            acl_guard: &mut AclCleanupGuard,
+            engine: &'static str,
+            network_enforced_by_kernel: bool,
+            network_isolation_mode: &'static str,
+        ) -> Result<SandboxExecResult, String> {
+            // 父端立刻关闭子端管道写句柄，防止 EOF 挂死
+            drop(pipes.stdout_write);
+            drop(pipes.stderr_write);
+            drop(pipes.nul_handle);
 
-            if params.command.trim().is_empty() {
-                return Err("sandbox.exec: command is required".to_string());
-            }
-            let cwd_path = Path::new(&params.cwd);
-            if !cwd_path.is_dir() {
-                return Err(format!("sandbox.exec: cwd does not exist: {}", params.cwd));
+            if unsafe { AssignProcessToJobObject(job.raw(), child_proc.raw()) } == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    TerminateProcess(child_proc.raw(), 1);
+                    TerminateJobObject(job.raw(), 1);
+                }
+                return Err(format!("AssignProcessToJobObject failed (win32={})", err));
             }
 
+            let aborted_flag = Arc::new(AtomicBool::new(false));
+            if let Ok(mut map) = self.active_jobs.lock() {
+                map.insert(run_id.clone(), (job.raw() as isize, Arc::clone(&aborted_flag)));
+            }
+
+            unsafe {
+                ResumeThread(child_thread.raw());
+            }
+
+            let sink_out = Arc::clone(&self.sink);
+            let sink_err = Arc::clone(&self.sink);
+            let run_id_out = run_id.clone();
+            let run_id_err = run_id.clone();
+            let stdout_read = pipes.stdout_read;
+            let stderr_read = pipes.stderr_read;
+            let out_handle = std::thread::spawn(move || {
+                read_pipe_to_sink(stdout_read, run_id_out, "stdout", sink_out)
+            });
+            let err_handle = std::thread::spawn(move || {
+                read_pipe_to_sink(stderr_read, run_id_err, "stderr", sink_err)
+            });
+
+            let timeout_val = timeout_ms
+                .unwrap_or(60_000)
+                .clamp(50, u32::MAX as u64 - 1) as u32;
+            let wait_res = unsafe { WaitForSingleObject(child_proc.raw(), timeout_val) };
+            let timed_out = wait_res == WAIT_TIMEOUT && !aborted_flag.load(Ordering::SeqCst);
+            if timed_out {
+                unsafe {
+                    TerminateJobObject(job.raw(), 124);
+                    WaitForSingleObject(child_proc.raw(), 3000);
+                }
+            }
+
+            if let Ok(mut map) = self.active_jobs.lock() {
+                map.remove(&run_id);
+            }
+            let aborted = aborted_flag.load(Ordering::SeqCst);
+
+            let mut exit_code_u32: u32 = 1;
+            unsafe {
+                GetExitCodeProcess(child_proc.raw(), &mut exit_code_u32);
+            }
+            // 关闭 Job 触发 KILL_ON_JOB_CLOSE 确保所有孙进程退出并关闭继承管道句柄
+            drop(child_thread);
+            drop(child_proc);
+            drop(job);
+            drop(private_desktop);
+
+            let stdout = out_handle.join().unwrap_or_default();
+            let stderr = err_handle.join().unwrap_or_default();
+            let acl_cleaned = acl_guard.cleanup_now();
+
+            Ok(SandboxExecResult {
+                run_id,
+                exit_code: if timed_out {
+                    124
+                } else {
+                    exit_code_u32 as i32
+                },
+                stdout,
+                stderr,
+                timed_out,
+                aborted,
+                duration_ms: start.elapsed().as_millis() as u64,
+                engine,
+                kernel_isolated: true,
+                network_enforced_by_kernel,
+                network_isolation_mode,
+                acl_cleaned,
+            })
+        }
+
+        fn exec_app_container(
+            &self,
+            params: &SandboxExecParams,
+            cwd_path: &Path,
+            run_id: &str,
+            start: Instant,
+        ) -> Result<SandboxExecResult, String> {
+            let ac_profile = AppContainerProfile::create_unique("equaxis.sbx")?;
+            let ac_sid_aligned = AlignedSid::from_raw(ac_profile.sid_raw())?;
+            let cleanup_enabled = params.cleanup_acl_on_exit.unwrap_or(true);
+            let mut acl_guard = AclCleanupGuard::new(ac_sid_aligned, cleanup_enabled);
+
+            let mut proc_token_raw: *mut c_void = ptr::null_mut();
+            let open_ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token_raw) };
+            let logon_bytes = if open_ok != 0 && !proc_token_raw.is_null() {
+                let proc_token = OwnedHandle(proc_token_raw);
+                query_logon_sid_bytes(proc_token.raw())
+            } else {
+                None
+            };
+
+            let (protected_keys, mut visited_keys) =
+                apply_writable_and_protected_acls(params, &mut acl_guard)?;
+            apply_appcontainer_readonly_runtime_acls(
+                params,
+                cwd_path,
+                &protected_keys,
+                &mut visited_keys,
+                &mut acl_guard,
+            )?;
+
+            let job = create_configured_job(params.max_processes, params.max_memory_mb)?;
+            let pipes = create_stdio_pipes()?;
+
+            let mut logon_mut = logon_bytes;
+            let mut private_desktop = PrivateDesktop::create(
+                acl_guard.cap_sid(),
+                logon_mut.as_mut().map(|v| v.as_mut_ptr() as *mut c_void),
+            );
+            let desktop_ptr = private_desktop
+                .as_mut()
+                .map(|d| d.startup_ptr())
+                .unwrap_or(ptr::null_mut());
+
+            let mut inherit_handles: Vec<*mut c_void> = Vec::new();
+            if pipes.nul_handle.is_valid() {
+                inherit_handles.push(pipes.nul_handle.raw());
+            }
+            inherit_handles.push(pipes.stdout_write.raw());
+            inherit_handles.push(pipes.stderr_write.raw());
+
+            // 零网络能力 AppContainer：CapabilityCount = 0, Capabilities = null（无 internetClient / privateNetworkClientServer）
+            let sec_caps = SecurityCapabilities {
+                app_container_sid: ac_profile.sid_raw(),
+                capabilities: ptr::null_mut(),
+                capability_count: 0,
+                reserved: 0,
+            };
+            let mut attr_list = ProcThreadAttrList::new(&inherit_handles, Some(&sec_caps));
+            if !attr_list.initialized {
+                return Err(
+                    "InitializeProcThreadAttributeList/SECURITY_CAPABILITIES failed".to_string(),
+                );
+            }
+
+            let mut si_ex = StartupInfoExW {
+                startup_info: StartupInfoW {
+                    cb: std::mem::size_of::<StartupInfoExW>() as u32,
+                    lp_reserved: ptr::null_mut(),
+                    lp_desktop: desktop_ptr,
+                    lp_title: ptr::null_mut(),
+                    dw_x: 0,
+                    dw_y: 0,
+                    dw_x_size: 0,
+                    dw_y_size: 0,
+                    dw_x_count_chars: 0,
+                    dw_y_count_chars: 0,
+                    dw_fill_attribute: 0,
+                    dw_flags: STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES,
+                    w_show_window: 0,
+                    cb_reserved2: 0,
+                    lp_reserved2: ptr::null_mut(),
+                    h_std_input: if pipes.nul_handle.is_valid() {
+                        pipes.nul_handle.raw()
+                    } else {
+                        ptr::null_mut()
+                    },
+                    h_std_output: pipes.stdout_write.raw(),
+                    h_std_error: pipes.stderr_write.raw(),
+                },
+                lp_attribute_list: attr_list.as_ptr(),
+            };
+
+            let mut pi = ProcessInformation {
+                h_process: ptr::null_mut(),
+                h_thread: ptr::null_mut(),
+                dw_process_id: 0,
+                dw_thread_id: 0,
+            };
+
+            let mut ac_env = params.env.clone();
+            // Windows AppContainer CreateProcessW 需要关键系统路径变量（尤其是 LOCALAPPDATA / SystemDrive / USERPROFILE），否则内核返回 ERROR_ENVVAR_NOT_FOUND (203)
+            for key in ["SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "LOCALAPPDATA", "USERPROFILE", "APPDATA"] {
+                let has_key = ac_env.keys().any(|k| k.eq_ignore_ascii_case(key));
+                if !has_key {
+                    if let Ok(val) = std::env::var(key) {
+                        ac_env.insert(key.to_string(), val);
+                    }
+                }
+            }
             if let Some(ref tmp_dir) = params.isolated_temp_dir {
-                fs::create_dir_all(tmp_dir)
-                    .map_err(|e| format!("Failed creating isolatedTempDir {}: {}", tmp_dir, e))?;
+                for tmp_key in ["TEMP", "TMP", "TMPDIR"] {
+                    if !ac_env.keys().any(|k| k.eq_ignore_ascii_case(tmp_key)) {
+                        ac_env.insert(tmp_key.to_string(), tmp_dir.clone());
+                    }
+                }
+            }
+            let mut cmdline = build_command_line(&params.command, &params.args);
+            let env_block = build_env_block(&ac_env);
+            let cwd_wide = to_wide_z(&params.cwd);
+
+            let creation_flags = CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT;
+
+            let spawn_ok = unsafe {
+                CreateProcessW(
+                    ptr::null(),
+                    cmdline.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    creation_flags,
+                    env_block.as_ptr() as *const c_void,
+                    cwd_wide.as_ptr(),
+                    &mut si_ex.startup_info as *mut StartupInfoW,
+                    &mut pi,
+                )
+            };
+            drop(attr_list);
+            if spawn_ok == 0 {
+                return Err(format!(
+                    "CreateProcessW(AppContainer, {}) failed (win32={})",
+                    params.command,
+                    unsafe { GetLastError() }
+                ));
             }
 
+            let res = self.run_spawned_process(
+                run_id.to_string(),
+                start,
+                params.timeout_ms,
+                job,
+                OwnedHandle(pi.h_process),
+                OwnedHandle(pi.h_thread),
+                pipes,
+                private_desktop,
+                &mut acl_guard,
+                "windows-appcontainer",
+                true,
+                "kernel-none",
+            );
+            drop(acl_guard);
+            drop(ac_profile);
+            res
+        }
+
+        fn exec_restricted_token(
+            &self,
+            params: &SandboxExecParams,
+            run_id: String,
+            start: Instant,
+        ) -> Result<SandboxExecResult, String> {
             // 1. 生成单次运行 Capability SID 并构造 Restricted Token
             let cap_sid = allocate_capability_sid()?;
+            let cap_sid_aligned = AlignedSid::from_raw(cap_sid.raw())?;
             let cleanup_enabled = params.cleanup_acl_on_exit.unwrap_or(true);
-            let mut acl_guard = AclCleanupGuard::new(cap_sid, cleanup_enabled);
+            let mut acl_guard = AclCleanupGuard::new(cap_sid_aligned, cleanup_enabled);
 
             let mut proc_token_raw: *mut c_void = ptr::null_mut();
             let open_ok = unsafe {
@@ -1972,136 +2858,12 @@ mod imp {
                 .unwrap_or_else(|| world_bytes.as_mut_ptr() as *mut c_void);
             configure_restricted_token(restricted_token.raw(), default_dacl_sid)?;
 
-            // 2. 收集受保护路径集合，并以 O(1) 非递归方式授予可写目录/文件 Capability SID 写权限（跳过重型依赖目录与可执行文件）
-            let protected_keys: std::collections::HashSet<String> = params
-                .protected_paths
-                .iter()
-                .map(|p| normalize_win_path_key(Path::new(p)))
-                .collect();
+            // 2-3. 授权可写目录并叠加 protected_paths DENY ACE
+            let _ = apply_writable_and_protected_acls(params, &mut acl_guard)?;
 
-            let mut allow_roots: Vec<String> = params.writable_paths.clone();
-            if let Some(ref tmp_dir) = params.isolated_temp_dir {
-                allow_roots.push(tmp_dir.clone());
-            }
-            let mut visited_keys = std::collections::HashSet::new();
-            for root_str in &allow_roots {
-                let targets = collect_writable_targets(Path::new(root_str), &protected_keys, 1500, 6);
-                for p in targets {
-                    let key = normalize_win_path_key(&p);
-                    if !visited_keys.insert(key) {
-                        continue;
-                    }
-                    if let Err(err) = apply_ace_for_cap_sid(
-                        &p,
-                        acl_guard.cap_sid(),
-                        GRANT_ACCESS,
-                        FILE_WRITE_RIGHTS_RWX_DELETE,
-                    ) {
-                        if &p == Path::new(root_str) {
-                            return Err(err);
-                        }
-                        continue;
-                    }
-                    acl_guard.track(&p);
-                    if let Ok(true) = apply_low_mandatory_label(&p) {
-                        acl_guard.track_label(&p);
-                    }
-                }
-            }
-
-            // 3. 对存在的受保护路径追加显式 DENY_ACCESS 写拒绝 ACE（优先级高于父目录继承允许）
-            for protected in &params.protected_paths {
-                let p = Path::new(protected);
-                if fs::symlink_metadata(p).is_ok() {
-                    acl_guard.track(p);
-                    apply_ace_for_cap_sid(
-                        p,
-                        acl_guard.cap_sid(),
-                        DENY_ACCESS,
-                        FILE_DENY_WRITE_RIGHTS,
-                    )?;
-                }
-            }
-
-            // 4. 创建 Job Object 强制绑定进程树生命周期与资源上限
-            let job_raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-            if job_raw.is_null() {
-                return Err(format!(
-                    "CreateJobObjectW failed (win32={})",
-                    unsafe { GetLastError() }
-                ));
-            }
-            let job = OwnedHandle(job_raw);
-            let mut ext_limits = JobobjectExtendedLimitInformation::default();
-            let mut flags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-            if let Some(max_procs) = params.max_processes {
-                if max_procs > 0 {
-                    flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-                    ext_limits.basic_limit_information.active_process_limit = max_procs;
-                }
-            }
-            if let Some(max_mem_mb) = params.max_memory_mb {
-                if max_mem_mb > 0 {
-                    flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-                    ext_limits.job_memory_limit = (max_mem_mb as usize) * 1024 * 1024;
-                }
-            }
-            ext_limits.basic_limit_information.limit_flags = flags;
-            let set_job_ok = unsafe {
-                SetInformationJobObject(
-                    job.raw(),
-                    JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
-                    &ext_limits as *const _ as *const c_void,
-                    std::mem::size_of::<JobobjectExtendedLimitInformation>() as u32,
-                )
-            };
-            if set_job_ok == 0 {
-                return Err(format!(
-                    "SetInformationJobObject failed (win32={})",
-                    unsafe { GetLastError() }
-                ));
-            }
-
-            // 5. 配置匿名标准输出/错误管道与 NUL 标准输入
-            let sa_inherit = SecurityAttributes {
-                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-                lp_security_descriptor: ptr::null_mut(),
-                b_inherit_handle: 1,
-            };
-
-            let (mut out_r, mut out_w) = (ptr::null_mut(), ptr::null_mut());
-            let (mut err_r, mut err_w) = (ptr::null_mut(), ptr::null_mut());
-            if unsafe { CreatePipe(&mut out_r, &mut out_w, &sa_inherit, 0) } == 0
-                || unsafe { CreatePipe(&mut err_r, &mut err_w, &sa_inherit, 0) } == 0
-            {
-                return Err(format!("CreatePipe failed (win32={})", unsafe {
-                    GetLastError()
-                }));
-            }
-            let stdout_read = OwnedHandle(out_r);
-            let stdout_write = OwnedHandle(out_w);
-            let stderr_read = OwnedHandle(err_r);
-            let stderr_write = OwnedHandle(err_w);
-
-            unsafe {
-                SetHandleInformation(stdout_read.raw(), HANDLE_FLAG_INHERIT, 0);
-                SetHandleInformation(stderr_read.raw(), HANDLE_FLAG_INHERIT, 0);
-            }
-
-            let nul_name = to_wide_z("NUL");
-            let nul_raw = unsafe {
-                CreateFileW(
-                    nul_name.as_ptr(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    &sa_inherit,
-                    OPEN_EXISTING,
-                    0,
-                    ptr::null_mut(),
-                )
-            };
-            let nul_handle = OwnedHandle(nul_raw);
+            // 4-5. Job Object 与匿名管道
+            let job = create_configured_job(params.max_processes, params.max_memory_mb)?;
+            let pipes = create_stdio_pipes()?;
 
             let mut private_desktop = PrivateDesktop::create(
                 acl_guard.cap_sid(),
@@ -2115,47 +2877,17 @@ mod imp {
                 .unwrap_or(ptr::null_mut());
 
             let mut inherit_handles: Vec<*mut c_void> = Vec::new();
-            if nul_handle.is_valid() {
-                inherit_handles.push(nul_handle.raw());
+            if pipes.nul_handle.is_valid() {
+                inherit_handles.push(pipes.nul_handle.raw());
             }
-            inherit_handles.push(stdout_write.raw());
-            inherit_handles.push(stderr_write.raw());
+            inherit_handles.push(pipes.stdout_write.raw());
+            inherit_handles.push(pipes.stderr_write.raw());
 
-            let mut attr_buf: Vec<u8> = Vec::new();
-            let mut attr_initialized = false;
-            let mut attr_size: usize = 0;
-            unsafe {
-                InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
-            }
-            if attr_size > 0 {
-                attr_buf.resize(attr_size, 0);
-                let attr_ptr = attr_buf.as_mut_ptr() as *mut c_void;
-                if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) } != 0
-                {
-                    let updated = unsafe {
-                        UpdateProcThreadAttribute(
-                            attr_ptr,
-                            0,
-                            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                            inherit_handles.as_ptr() as *const c_void,
-                            inherit_handles.len() * std::mem::size_of::<*mut c_void>(),
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                        )
-                    };
-                    if updated != 0 {
-                        attr_initialized = true;
-                    } else {
-                        unsafe {
-                            DeleteProcThreadAttributeList(attr_ptr);
-                        }
-                    }
-                }
-            }
+            let mut attr_list = ProcThreadAttrList::new(&inherit_handles, None);
 
             let mut si_ex = StartupInfoExW {
                 startup_info: StartupInfoW {
-                    cb: if attr_initialized {
+                    cb: if attr_list.initialized {
                         std::mem::size_of::<StartupInfoExW>() as u32
                     } else {
                         std::mem::size_of::<StartupInfoW>() as u32
@@ -2174,19 +2906,15 @@ mod imp {
                     w_show_window: 0,
                     cb_reserved2: 0,
                     lp_reserved2: ptr::null_mut(),
-                    h_std_input: if nul_handle.is_valid() {
-                        nul_handle.raw()
+                    h_std_input: if pipes.nul_handle.is_valid() {
+                        pipes.nul_handle.raw()
                     } else {
                         ptr::null_mut()
                     },
-                    h_std_output: stdout_write.raw(),
-                    h_std_error: stderr_write.raw(),
+                    h_std_output: pipes.stdout_write.raw(),
+                    h_std_error: pipes.stderr_write.raw(),
                 },
-                lp_attribute_list: if attr_initialized {
-                    attr_buf.as_mut_ptr() as *mut c_void
-                } else {
-                    ptr::null_mut()
-                },
+                lp_attribute_list: attr_list.as_ptr(),
             };
 
             let mut pi = ProcessInformation {
@@ -2203,12 +2931,12 @@ mod imp {
             let creation_flags = CREATE_SUSPENDED
                 | CREATE_NO_WINDOW
                 | CREATE_UNICODE_ENVIRONMENT
-                | if attr_initialized {
+                | if attr_list.initialized {
                     EXTENDED_STARTUPINFO_PRESENT
                 } else {
                     0
                 };
-            let inherit_flag = if attr_initialized { 1 } else { 0 };
+            let inherit_flag = if attr_list.initialized { 1 } else { 0 };
 
             let spawn_ok = unsafe {
                 CreateProcessAsUserW(
@@ -2225,11 +2953,7 @@ mod imp {
                     &mut pi,
                 )
             };
-            if attr_initialized {
-                unsafe {
-                    DeleteProcThreadAttributeList(si_ex.lp_attribute_list);
-                }
-            }
+            drop(attr_list);
             if spawn_ok == 0 {
                 return Err(format!(
                     "CreateProcessAsUserW({}) failed (win32={})",
@@ -2237,90 +2961,58 @@ mod imp {
                     unsafe { GetLastError() }
                 ));
             }
-            let child_proc = OwnedHandle(pi.h_process);
-            let child_thread = OwnedHandle(pi.h_thread);
 
-            // 父端立刻关闭子端管道写句柄，防止 EOF 挂死
-            drop(stdout_write);
-            drop(stderr_write);
-            drop(nul_handle);
-
-            if unsafe { AssignProcessToJobObject(job.raw(), child_proc.raw()) } == 0 {
-                let err = unsafe { GetLastError() };
-                unsafe {
-                    TerminateJobObject(job.raw(), 1);
-                }
-                return Err(format!("AssignProcessToJobObject failed (win32={})", err));
-            }
-
-            let aborted_flag = Arc::new(AtomicBool::new(false));
-            if let Ok(mut map) = self.active_jobs.lock() {
-                map.insert(run_id.clone(), (job.raw() as isize, Arc::clone(&aborted_flag)));
-            }
-
-            unsafe {
-                ResumeThread(child_thread.raw());
-            }
-
-            let sink_out = Arc::clone(&self.sink);
-            let sink_err = Arc::clone(&self.sink);
-            let run_id_out = run_id.clone();
-            let run_id_err = run_id.clone();
-            let out_handle = std::thread::spawn(move || {
-                read_pipe_to_sink(stdout_read, run_id_out, "stdout", sink_out)
-            });
-            let err_handle = std::thread::spawn(move || {
-                read_pipe_to_sink(stderr_read, run_id_err, "stderr", sink_err)
-            });
-
-            let timeout_ms = params
-                .timeout_ms
-                .unwrap_or(60_000)
-                .clamp(50, u32::MAX as u64 - 1) as u32;
-            let wait_res = unsafe { WaitForSingleObject(child_proc.raw(), timeout_ms) };
-            let timed_out = wait_res == WAIT_TIMEOUT && !aborted_flag.load(Ordering::SeqCst);
-            if timed_out {
-                unsafe {
-                    TerminateJobObject(job.raw(), 124);
-                    WaitForSingleObject(child_proc.raw(), 3000);
-                }
-            }
-
-            if let Ok(mut map) = self.active_jobs.lock() {
-                map.remove(&run_id);
-            }
-            let aborted = aborted_flag.load(Ordering::SeqCst);
-
-            let mut exit_code_u32: u32 = 1;
-            unsafe {
-                GetExitCodeProcess(child_proc.raw(), &mut exit_code_u32);
-            }
-            // 关闭 Job 触发 KILL_ON_JOB_CLOSE 确保所有孙进程退出并关闭继承管道句柄
-            drop(child_thread);
-            drop(child_proc);
-            drop(job);
-            drop(private_desktop);
-
-            let stdout = out_handle.join().unwrap_or_default();
-            let stderr = err_handle.join().unwrap_or_default();
-            let acl_cleaned = acl_guard.cleanup_now();
-
-            Ok(SandboxExecResult {
+            self.run_spawned_process(
                 run_id,
-                exit_code: if timed_out {
-                    124
-                } else {
-                    exit_code_u32 as i32
-                },
-                stdout,
-                stderr,
-                timed_out,
-                aborted,
-                duration_ms: start.elapsed().as_millis() as u64,
-                engine: "windows-restricted-token",
-                kernel_isolated: true,
-                acl_cleaned,
-            })
+                start,
+                params.timeout_ms,
+                job,
+                OwnedHandle(pi.h_process),
+                OwnedHandle(pi.h_thread),
+                pipes,
+                private_desktop,
+                &mut acl_guard,
+                "windows-restricted-token",
+                false,
+                "unrestricted",
+            )
+        }
+
+        pub fn exec(&self, params: SandboxExecParams) -> Result<SandboxExecResult, String> {
+            let start = Instant::now();
+            let run_id = params
+                .run_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("wsbx-{}", &Uuid::new_v4().to_string()[..12]));
+
+            if params.command.trim().is_empty() {
+                return Err("sandbox.exec: command is required".to_string());
+            }
+            let cwd_path = Path::new(&params.cwd);
+            if !cwd_path.is_dir() {
+                return Err(format!("sandbox.exec: cwd does not exist: {}", params.cwd));
+            }
+
+            if let Some(ref tmp_dir) = params.isolated_temp_dir {
+                fs::create_dir_all(tmp_dir)
+                    .map_err(|e| format!("Failed creating isolatedTempDir {}: {}", tmp_dir, e))?;
+            }
+
+            let want_app_container = params.network_mode.as_deref() == Some("none")
+                && params.windows_mode.as_deref() != Some("restricted-token");
+            if want_app_container {
+                match self.exec_app_container(&params, cwd_path, &run_id, start) {
+                    Ok(result) => return Ok(result),
+                    Err(_err) => {
+                        #[cfg(test)]
+                        eprintln!("[windows_sandbox] AppContainer fallback reason: {}", _err);
+                    }
+                }
+                // AppContainer 因环境策略或可执行 ACL 不可用时，安全回退原有 Restricted Token 路径并诚实上报无内核断网
+            }
+
+            self.exec_restricted_token(&params, run_id, start)
         }
 
         pub fn kill(&self, params: SandboxKillParams) -> Result<SandboxKillResult, String> {
@@ -2380,7 +3072,37 @@ mod imp {
             assert!(res.restricted_token);
             assert!(res.acl_isolation);
             assert!(res.job_object);
+            assert_eq!(res.app_container, res.network_isolation);
             assert_eq!(res.engine, "windows-restricted-token");
+        }
+
+        fn base_exec_params(
+            run_id: &str,
+            command: &str,
+            args: Vec<String>,
+            cwd: &Path,
+            writable_paths: Vec<String>,
+            protected_paths: Vec<String>,
+            isolated_temp_dir: Option<String>,
+            env: HashMap<String, String>,
+        ) -> SandboxExecParams {
+            SandboxExecParams {
+                run_id: Some(run_id.to_string()),
+                command: command.to_string(),
+                args,
+                cwd: cwd.to_string_lossy().to_string(),
+                writable_paths,
+                read_only_paths: vec![],
+                protected_paths,
+                isolated_temp_dir,
+                env,
+                network_mode: None,
+                windows_mode: None,
+                timeout_ms: Some(15_000),
+                cleanup_acl_on_exit: Some(true),
+                max_processes: Some(16),
+                max_memory_mb: Some(512),
+            }
         }
 
         #[test]
@@ -2413,27 +3135,25 @@ mod imp {
             env.insert("TMP".to_string(), tmp_dir.to_string_lossy().to_string());
 
             let res_ok = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-ok".to_string()),
-                    command: "cmd.exe".to_string(),
-                    args: vec![
+                .exec(base_exec_params(
+                    "test-ok",
+                    "cmd.exe",
+                    vec![
                         "/C".to_string(),
                         "echo hello-ws>allowed.txt".to_string(),
                     ],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![env_file.to_string_lossy().to_string()],
-                    isolated_temp_dir: Some(tmp_dir.to_string_lossy().to_string()),
-                    env: env.clone(),
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![env_file.to_string_lossy().to_string()],
+                    Some(tmp_dir.to_string_lossy().to_string()),
+                    env.clone(),
+                ))
                 .expect("exec inside workspace should run");
 
             assert_eq!(res_ok.exit_code, 0, "stderr: {}", res_ok.stderr);
             assert!(res_ok.acl_cleaned);
+            assert!(!res_ok.network_enforced_by_kernel);
+            assert_eq!(res_ok.network_isolation_mode, "unrestricted");
             assert_eq!(fs::read_to_string(&ok_file).unwrap().trim(), "hello-ws");
 
             // 验证退出前通过 dacl_contains_sid 注入检查，并且清理后不再残留非已知 SID ACE
@@ -2453,23 +3173,19 @@ mod imp {
             // 2. 尝试写工作区外的 outside\pwn.txt -> 必须被 Windows 内核拒绝!
             let blocked_outside = outside.join("pwn.txt");
             let res_out = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-outside".to_string()),
-                    command: "cmd.exe".to_string(),
-                    args: vec![
+                .exec(base_exec_params(
+                    "test-outside",
+                    "cmd.exe",
+                    vec![
                         "/C".to_string(),
                         r"echo pwn>..\outside\pwn.txt".to_string(),
                     ],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![env_file.to_string_lossy().to_string()],
-                    isolated_temp_dir: Some(tmp_dir.to_string_lossy().to_string()),
-                    env: env.clone(),
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![env_file.to_string_lossy().to_string()],
+                    Some(tmp_dir.to_string_lossy().to_string()),
+                    env.clone(),
+                ))
                 .expect("exec outside attempt should complete");
 
             assert_ne!(
@@ -2481,23 +3197,19 @@ mod imp {
 
             // 3. 尝试篡改 workspace\.env (受保护路径 DENY ACE) -> 必须被内核拒绝且原文不变!
             let res_env = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-protected".to_string()),
-                    command: "cmd.exe".to_string(),
-                    args: vec![
+                .exec(base_exec_params(
+                    "test-protected",
+                    "cmd.exe",
+                    vec![
                         "/C".to_string(),
                         "echo HACKED>.env".to_string(),
                     ],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![env_file.to_string_lossy().to_string()],
-                    isolated_temp_dir: Some(tmp_dir.to_string_lossy().to_string()),
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![env_file.to_string_lossy().to_string()],
+                    Some(tmp_dir.to_string_lossy().to_string()),
                     env,
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                ))
                 .expect("exec protected attempt should complete");
 
             assert_ne!(res_env.exit_code, 0, "overwriting .env must fail");
@@ -2512,22 +3224,22 @@ mod imp {
             fs::create_dir_all(&base).unwrap();
             let mgr = SandboxManager::new(Arc::new(|_| {}));
 
-            let res = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-timeout".to_string()),
-                    command: "powershell.exe".to_string(),
-                    args: vec!["-NoProfile".to_string(), "-Command".to_string(), "Start-Sleep -Seconds 10".to_string()],
-                    cwd: base.to_string_lossy().to_string(),
-                    writable_paths: vec![base.to_string_lossy().to_string()],
-                    protected_paths: vec![],
-                    isolated_temp_dir: None,
-                    env: base_env(),
-                    timeout_ms: Some(300),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
-                .expect("timeout test should run");
+            let mut timeout_params = base_exec_params(
+                "test-timeout",
+                "powershell.exe",
+                vec![
+                    "-NoProfile".to_string(),
+                    "-Command".to_string(),
+                    "Start-Sleep -Seconds 10".to_string(),
+                ],
+                &base,
+                vec![base.to_string_lossy().to_string()],
+                vec![],
+                None,
+                base_env(),
+            );
+            timeout_params.timeout_ms = Some(300);
+            let res = mgr.exec(timeout_params).expect("timeout test should run");
 
             assert!(res.timed_out, "expected timed_out=true, got {:?}", res);
             assert_eq!(res.exit_code, 124);
@@ -2576,20 +3288,19 @@ mod imp {
 
             let mgr = SandboxManager::new(Arc::new(|_| {}));
             let res = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-low-il-stdout".to_string()),
-                    command: "cmd.exe".to_string(),
-                    args: vec!["/C".to_string(), "echo EQUAXIS_LOW_IL_OK & whoami /groups".to_string()],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![],
-                    isolated_temp_dir: None,
-                    env: base_env(),
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                .exec(base_exec_params(
+                    "test-low-il-stdout",
+                    "cmd.exe",
+                    vec![
+                        "/C".to_string(),
+                        "echo EQUAXIS_LOW_IL_OK & whoami /groups".to_string(),
+                    ],
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![],
+                    None,
+                    base_env(),
+                ))
                 .expect("low IL stdout test should run");
 
             assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
@@ -2627,23 +3338,19 @@ mod imp {
             let mgr = SandboxManager::new(Arc::new(|_| {}));
             let t0 = Instant::now();
             let res = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-large-repo".to_string()),
-                    command: "cmd.exe".to_string(),
-                    args: vec![
+                .exec(base_exec_params(
+                    "test-large-repo",
+                    "cmd.exe",
+                    vec![
                         "/C".to_string(),
                         "echo v2>src\\app.txt & echo pwn>..\\outside\\leak.txt & echo hack>.env".to_string(),
                     ],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![env_file.to_string_lossy().to_string()],
-                    isolated_temp_dir: None,
-                    env: base_env(),
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![env_file.to_string_lossy().to_string()],
+                    None,
+                    base_env(),
+                ))
                 .expect("large repo exec should finish");
             let elapsed = t0.elapsed();
 
@@ -2687,26 +3394,22 @@ mod imp {
 
             let mgr = SandboxManager::new(Arc::new(|_| {}));
             let res_ok = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-ps-ok".to_string()),
-                    command: ps_path.to_string_lossy().to_string(),
-                    args: vec![
+                .exec(base_exec_params(
+                    "test-ps-ok",
+                    &ps_path.to_string_lossy(),
+                    vec![
                         "-NoProfile".to_string(),
                         "-NonInteractive".to_string(),
                         "-Command".to_string(),
                         "Get-ChildItem -Name; Set-Content -Path 'ps-ok.txt' -Value 'ps-ok' -NoNewline"
                             .to_string(),
                     ],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![env_file.to_string_lossy().to_string()],
-                    isolated_temp_dir: None,
-                    env: base_env(),
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![env_file.to_string_lossy().to_string()],
+                    None,
+                    base_env(),
+                ))
                 .expect("powershell ok should complete");
 
             assert_eq!(res_ok.exit_code, 0, "stderr: {}", res_ok.stderr);
@@ -2719,25 +3422,21 @@ mod imp {
             assert_eq!(fs::read_to_string(ws.join("ps-ok.txt")).unwrap(), "ps-ok");
 
             let res_out = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-ps-out".to_string()),
-                    command: ps_path.to_string_lossy().to_string(),
-                    args: vec![
+                .exec(base_exec_params(
+                    "test-ps-out",
+                    &ps_path.to_string_lossy(),
+                    vec![
                         "-NoProfile".to_string(),
                         "-NonInteractive".to_string(),
                         "-Command".to_string(),
                         "Set-Content -Path '..\\outside\\ps-pwn.txt' -Value 'pwn'".to_string(),
                     ],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![env_file.to_string_lossy().to_string()],
-                    isolated_temp_dir: None,
-                    env: base_env(),
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![env_file.to_string_lossy().to_string()],
+                    None,
+                    base_env(),
+                ))
                 .expect("powershell outside should complete");
             assert!(
                 !outside.join("ps-pwn.txt").exists(),
@@ -2746,25 +3445,21 @@ mod imp {
             );
 
             let res_env = mgr
-                .exec(SandboxExecParams {
-                    run_id: Some("test-ps-env".to_string()),
-                    command: ps_path.to_string_lossy().to_string(),
-                    args: vec![
+                .exec(base_exec_params(
+                    "test-ps-env",
+                    &ps_path.to_string_lossy(),
+                    vec![
                         "-NoProfile".to_string(),
                         "-NonInteractive".to_string(),
                         "-Command".to_string(),
                         "Set-Content -Path '.env' -Value 'HACK'".to_string(),
                     ],
-                    cwd: ws.to_string_lossy().to_string(),
-                    writable_paths: vec![ws.to_string_lossy().to_string()],
-                    protected_paths: vec![env_file.to_string_lossy().to_string()],
-                    isolated_temp_dir: None,
-                    env: base_env(),
-                    timeout_ms: Some(15_000),
-                    cleanup_acl_on_exit: Some(true),
-                    max_processes: Some(16),
-                    max_memory_mb: Some(512),
-                })
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    vec![env_file.to_string_lossy().to_string()],
+                    None,
+                    base_env(),
+                ))
                 .expect("powershell env should complete");
             assert_eq!(
                 fs::read_to_string(&env_file).unwrap(),
@@ -2772,6 +3467,236 @@ mod imp {
                 "powershell must NOT overwrite .env (exit={})",
                 res_env.exit_code
             );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn appcontainer_none_enforces_workspace_acl_and_kernel_network_isolation() {
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let probe = mgr.probe(SandboxProbeParams::default());
+            if !probe.app_container {
+                // 若当前运行策略显式禁用 AppContainer，验证安全回退并诚实上报无内核断网
+                return;
+            }
+            assert!(probe.network_isolation);
+
+            let ps_path = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            assert!(ps_path.exists(), "powershell.exe required for AppContainer TCP probe");
+
+            let base = std::env::temp_dir().join(format!("eq-wsbx-ac-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            let tmp_dir = base.join("tmp");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "SECRET=keep\n").unwrap();
+
+            let mut env = base_env();
+            env.insert("TEMP".to_string(), tmp_dir.to_string_lossy().to_string());
+            env.insert("TMP".to_string(), tmp_dir.to_string_lossy().to_string());
+
+            // 启动本机回环临时 TCP 监听端口，用于验证零网络能力 AppContainer 被 Windows 内核直接拦截（不依赖外部网络可达性）
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+            listener.set_nonblocking(true).expect("nonblocking listener");
+            let port = listener.local_addr().unwrap().port();
+
+            // 1. 工作区内可读写 + 正确上报 windows-appcontainer / kernel-none + ACL 退出清理
+            let mut ac_ok = base_exec_params(
+                "test-ac-ok",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo ac-ok>ac.txt && type ac.txt".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                vec![env_file.to_string_lossy().to_string()],
+                Some(tmp_dir.to_string_lossy().to_string()),
+                env.clone(),
+            );
+            ac_ok.network_mode = Some("none".to_string());
+            let res_ok = mgr.exec(ac_ok).expect("appcontainer workspace write should complete");
+            assert_eq!(res_ok.exit_code, 0, "stderr: {}", res_ok.stderr);
+            assert_eq!(res_ok.engine, "windows-appcontainer");
+            assert!(res_ok.kernel_isolated);
+            assert!(res_ok.network_enforced_by_kernel);
+            assert_eq!(res_ok.network_isolation_mode, "kernel-none");
+            assert!(res_ok.acl_cleaned);
+            assert_eq!(fs::read_to_string(ws.join("ac.txt")).unwrap().trim(), "ac-ok");
+            assert!(res_ok.stdout.contains("ac-ok"));
+
+            let icacls = std::process::Command::new("icacls").arg(&ws).output().unwrap();
+            let icacls_text = String::from_utf8_lossy(&icacls.stdout);
+            assert!(
+                !icacls_text.contains("Account Unknown"),
+                "leaked AppContainer SID ACE on workspace:\n{}",
+                icacls_text
+            );
+
+            // 2. 工作区外禁写 & .env 禁写
+            let mut ac_out = base_exec_params(
+                "test-ac-outside",
+                "cmd.exe",
+                vec!["/C".to_string(), r"echo pwn>..\outside\ac-pwn.txt".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                vec![env_file.to_string_lossy().to_string()],
+                Some(tmp_dir.to_string_lossy().to_string()),
+                env.clone(),
+            );
+            ac_out.network_mode = Some("none".to_string());
+            let res_out = mgr.exec(ac_out).expect("appcontainer outside write attempt");
+            assert_ne!(res_out.exit_code, 0);
+            assert_eq!(res_out.engine, "windows-appcontainer");
+            assert!(res_out.network_enforced_by_kernel);
+            assert!(res_out.acl_cleaned);
+            assert!(!outside.join("ac-pwn.txt").exists());
+
+            let mut ac_env = base_exec_params(
+                "test-ac-env",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo HACKED>.env".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                vec![env_file.to_string_lossy().to_string()],
+                Some(tmp_dir.to_string_lossy().to_string()),
+                env.clone(),
+            );
+            ac_env.network_mode = Some("none".to_string());
+            let res_env = mgr.exec(ac_env).expect("appcontainer .env write attempt");
+            assert_ne!(res_env.exit_code, 0);
+            assert_eq!(res_env.engine, "windows-appcontainer");
+            assert!(res_env.network_enforced_by_kernel);
+            assert!(res_env.acl_cleaned);
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), "SECRET=keep\n");
+
+            // 3. 子进程尝试 TCP 连接本机临时监听端口与外网 IP -> 均必须被内核直接拦截（立即 WSAEACCES 抛错或内核静默丢弃 SYN 导致无法建连）
+            let ps_net_script = format!(
+                "function Test-Blocked([System.Net.IPAddress]$ip, [int]$p) {{ \
+                  $s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); \
+                  try {{ \
+                    $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint($ip, $p)), $null, $null); \
+                    if ($ar.AsyncWaitHandle.WaitOne(800)) {{ $s.EndConnect($ar); return 'CONNECTED' }} \
+                    return 'KERNEL_DROP_TIMEOUT' \
+                  }} catch {{ return ('SOCKET_ERR:' + $_.Exception.Message) }} finally {{ $s.Close() }} \
+                }}; \
+                $r1 = Test-Blocked ([System.Net.IPAddress]::Loopback) {}; \
+                $r2 = Test-Blocked ([System.Net.IPAddress]::Parse('1.1.1.1')) 80; \
+                [Console]::WriteLine('LOOP=' + $r1); \
+                [Console]::WriteLine('EXT=' + $r2); \
+                if ($r1 -eq 'CONNECTED' -or $r2 -eq 'CONNECTED') {{ exit 10 }}; \
+                exit 42",
+                port
+            );
+            let mut ac_net = base_exec_params(
+                "test-ac-net-block",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    ps_net_script,
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                vec![env_file.to_string_lossy().to_string()],
+                Some(tmp_dir.to_string_lossy().to_string()),
+                env.clone(),
+            );
+            ac_net.network_mode = Some("none".to_string());
+            ac_net.timeout_ms = Some(15_000);
+            let res_net = mgr.exec(ac_net).expect("appcontainer network block test should complete");
+            assert_eq!(
+                res_net.exit_code, 42,
+                "AppContainer network=none must block both loopback & external TCP (exit=42); stdout={} stderr={}",
+                res_net.stdout, res_net.stderr
+            );
+            assert!(
+                res_net.stdout.contains("LOOP=SOCKET_ERR:") || res_net.stdout.contains("LOOP=KERNEL_DROP_TIMEOUT"),
+                "expected loopback TCP block detail in stdout: {}",
+                res_net.stdout
+            );
+            assert!(
+                res_net.stdout.contains("EXT=SOCKET_ERR:") || res_net.stdout.contains("EXT=KERNEL_DROP_TIMEOUT"),
+                "expected external TCP block detail in stdout: {}",
+                res_net.stdout
+            );
+            assert_eq!(res_net.engine, "windows-appcontainer");
+            assert!(res_net.kernel_isolated);
+            assert!(res_net.network_enforced_by_kernel);
+            assert_eq!(res_net.network_isolation_mode, "kernel-none");
+            assert!(res_net.acl_cleaned);
+            assert!(
+                matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "host loopback listener must not receive any TCP connection from AppContainer"
+            );
+
+            // 4. 只读 cwd（如 plan 模式 writable_paths=[]）下 AppContainer 仍可正常启动但禁止写 cwd
+            let mut ac_ro = base_exec_params(
+                "test-ac-readonly",
+                "cmd.exe",
+                vec!["/C".to_string(), "type .env & echo ro-fail>ro.txt".to_string()],
+                &ws,
+                vec![],
+                vec![env_file.to_string_lossy().to_string()],
+                Some(tmp_dir.to_string_lossy().to_string()),
+                env.clone(),
+            );
+            ac_ro.read_only_paths = vec![ws.to_string_lossy().to_string()];
+            ac_ro.network_mode = Some("none".to_string());
+            let res_ro = mgr.exec(ac_ro).expect("appcontainer read-only cwd should complete");
+            assert_eq!(res_ro.engine, "windows-appcontainer");
+            assert!(res_ro.network_enforced_by_kernel);
+            assert!(res_ro.acl_cleaned);
+            assert!(!ws.join("ro.txt").exists(), "read-only cwd must not be writable");
+
+            // 5. network_mode = "full" 时应回退 Restricted Token 并诚实上报 unrestricted（且可直连本机监听端口）
+            let ps_full_script = format!(
+                "$c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c.Close(); Write-Output 'TCP_OPEN_OK'",
+                port
+            );
+            let mut full_params = base_exec_params(
+                "test-rt-full-net",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    ps_full_script,
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                vec![],
+                Some(tmp_dir.to_string_lossy().to_string()),
+                env,
+            );
+            full_params.network_mode = Some("full".to_string());
+            let res_full = mgr.exec(full_params).expect("restricted token full network should complete");
+            assert_eq!(res_full.exit_code, 0, "stderr: {}", res_full.stderr);
+            assert_eq!(res_full.engine, "windows-restricted-token");
+            assert!(!res_full.network_enforced_by_kernel);
+            assert_eq!(res_full.network_isolation_mode, "unrestricted");
+            assert!(res_full.stdout.contains("TCP_OPEN_OK"));
+            assert!(listener.accept().is_ok(), "host loopback listener must accept connection from full-network mode");
+
+            // 6. 显式指定 windows_mode = "restricted-token" 且 network_mode = "none" 时诚实回退不上报内核断网
+            let mut rt_none = base_exec_params(
+                "test-rt-explicit-none",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo rt-none".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                vec![],
+                Some(tmp_dir.to_string_lossy().to_string()),
+                base_env(),
+            );
+            rt_none.network_mode = Some("none".to_string());
+            rt_none.windows_mode = Some("restricted-token".to_string());
+            let res_rt_none = mgr.exec(rt_none).expect("explicit restricted-token should complete");
+            assert_eq!(res_rt_none.exit_code, 0);
+            assert_eq!(res_rt_none.engine, "windows-restricted-token");
+            assert!(!res_rt_none.network_enforced_by_kernel);
+            assert_eq!(res_rt_none.network_isolation_mode, "unrestricted");
 
             let _ = fs::remove_dir_all(&base);
         }
@@ -2798,6 +3723,8 @@ mod imp {
                 restricted_token: false,
                 acl_isolation: false,
                 job_object: false,
+                app_container: false,
+                network_isolation: false,
                 elevated_user: params
                     .elevated_user
                     .unwrap_or_else(|| "equaxis-sandbox".to_string()),

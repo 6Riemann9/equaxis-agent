@@ -75,6 +75,7 @@ export const ISOLATED_SANDBOX_BACKENDS = Object.freeze([
   "bwrap",
   "seatbelt",
   "windows-restricted-token",
+  "windows-appcontainer",
   "container",
   "docker",
   "podman",

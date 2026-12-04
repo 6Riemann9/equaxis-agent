@@ -112,7 +112,7 @@ function normalizeWindowsSandboxSpec(raw) {
   const rawMode = raw.mode ? String(raw.mode).trim() : "auto";
   // 兼容旧配置中的 "fallback" 写法，统一归一化为 "restricted-token"
   const mode = rawMode === "fallback" ? "restricted-token" : rawMode;
-  if (!["restricted-token", "elevated-user", "auto"].includes(mode)) {
+  if (!["restricted-token", "elevated-user", "appcontainer", "auto"].includes(mode)) {
     throw new Error(`Invalid SandboxSpec.windowsSandbox.mode: "${rawMode}"`);
   }
   const elevatedUser = raw.elevatedUser ? String(raw.elevatedUser).trim() : undefined;
@@ -229,6 +229,12 @@ export function validateSandboxSpec(spec) {
     const host = String(spec.ssh?.host ?? "").trim();
     if (!isSafeSshToken(host)) {
       errors.push("ssh.host is required and must be a valid safe host when tier is ssh");
+    }
+  }
+  if (spec.windowsSandbox !== undefined && spec.windowsSandbox !== null) {
+    const winMode = spec.windowsSandbox?.mode ? String(spec.windowsSandbox.mode) : "auto";
+    if (!["restricted-token", "elevated-user", "appcontainer", "auto"].includes(winMode)) {
+      errors.push(`invalid windowsSandbox.mode: ${winMode}`);
     }
   }
   return { ok: errors.length === 0, errors };

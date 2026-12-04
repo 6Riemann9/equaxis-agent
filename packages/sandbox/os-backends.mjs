@@ -143,13 +143,25 @@ const DANGEROUS_CONTAINER_MOUNTS = new Set([
 
 /**
  * 计算沙箱隔离后端的网络约束诚实元数据，明确区分内核级断网、环境变量软代理和无限制出网。
- * @param {{ spec: any; backend?: string; proxyPort?: number | null; fallbackUsed?: boolean }} input
+ * @param {{ spec: any; backend?: string; proxyPort?: number | null; fallbackUsed?: boolean; windowsNetworkIsolated?: boolean }} input
  * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "proxy-env" | "unrestricted" }}
  */
-export function resolveNetworkIsolationMetadata({ spec, backend = "host", proxyPort = null, fallbackUsed = false }) {
+export function resolveNetworkIsolationMetadata({
+  spec,
+  backend = "host",
+  proxyPort = null,
+  fallbackUsed = false,
+  windowsNetworkIsolated = false
+}) {
   const portNum = proxyPort === null || proxyPort === undefined ? NaN : Number(proxyPort);
   const validProxyPort = Number.isInteger(portNum) && portNum > 0 && portNum <= 65535;
-  const kernelCapable = !fallbackUsed && (backend === "bwrap" || backend === "seatbelt" || backend === "container");
+  const isWindowsAppContainer =
+    backend === "windows-appcontainer" ||
+    ((backend === "windows-restricted" || backend === "windows-restricted-token") &&
+      Boolean(windowsNetworkIsolated));
+  const kernelCapable =
+    !fallbackUsed &&
+    (backend === "bwrap" || backend === "seatbelt" || backend === "container" || isWindowsAppContainer);
   const networkEnforcedByKernel = Boolean(kernelCapable && spec?.network === "none");
 
   /** @type {"kernel-none" | "proxy-env" | "unrestricted"} */
@@ -409,22 +421,36 @@ export function buildWindowsRestrictedInvocation(spec, command, args = [], optio
     Number.isInteger(Number(options.proxyPort)) && Number(options.proxyPort) > 0 && Number(options.proxyPort) <= 65535
       ? Number(options.proxyPort)
       : null;
+  const windowsNetworkIsolated = Boolean(
+    options.windowsNetworkIsolated || options.engine === "windows-appcontainer"
+  );
+  const effectiveEngine =
+    options.engine ?? (windowsNetworkIsolated && spec?.network === "none" ? "windows-appcontainer" : "win-restricted");
   const env = buildSanitizedEnv(
     options.baseEnv ?? process.env,
     spec.envPolicy,
     options.isolatedTempDir ?? null
   );
-  env.EQUAXIS_SANDBOX_TIER = options.engine ?? "win-restricted";
+  env.EQUAXIS_SANDBOX_TIER = effectiveEngine;
   env.EQUAXIS_SANDBOX_NETWORK = spec.network;
   env.EQUAXIS_SANDBOX_WRITABLE_PATHS = (spec.writablePaths ?? []).join(";");
   if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
     Object.assign(env, buildProxyEnv(`http://127.0.0.1:${validProxyPort}`));
   }
+  const backend =
+    effectiveEngine === "windows-appcontainer" || windowsNetworkIsolated
+      ? "windows-appcontainer"
+      : "windows-restricted";
   return {
     command,
     args: [...args],
     env,
-    ...resolveNetworkIsolationMetadata({ spec, backend: "windows-restricted", proxyPort: validProxyPort })
+    ...resolveNetworkIsolationMetadata({
+      spec,
+      backend,
+      proxyPort: validProxyPort,
+      windowsNetworkIsolated
+    })
   };
 }
 
