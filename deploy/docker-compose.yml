@@ -1,0 +1,41 @@
+services:
+  equaxis-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.hub
+    image: equaxis-hub:local
+    container_name: equaxis-hub
+    restart: unless-stopped
+    init: true
+    # 默认仅暴露宿主机 127.0.0.1 回环端口，严禁直接映射公网/全网卡接口
+    ports:
+      - "127.0.0.1:${EQUAXIS_HUB_PORT:-30142}:30142"
+    environment:
+      NODE_ENV: production
+      EQUAXIS_HUB_STATE_DIR: /var/lib/equaxis/hub
+      EQUAXIS_HUB_PORT: "30142"
+    # 容器内以只读根文件系统 + 受限 tmpfs + 禁止提权 + 全能力丢弃加固；
+    # Token 由守护进程首次启动时在持久化卷内自动生成（0o600），不在此处硬编码任何凭据。
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - equaxis-hub-data:/var/lib/equaxis/hub
+    command:
+      - node
+      - scripts/hub-daemon.mjs
+      - start
+      - --foreground
+      - --state-dir
+      - /var/lib/equaxis/hub
+      - --port
+      - "30142"
+      - --container-bridge
+
+volumes:
+  equaxis-hub-data:
+    driver: local

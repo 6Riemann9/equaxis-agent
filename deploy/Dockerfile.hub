@@ -1,0 +1,35 @@
+# Equaxis Detached Local Hub Daemon 容器镜像（轻量 Node 24 + 非 root 运行时）
+FROM node:24-alpine
+
+ENV NODE_ENV=production \
+    EQUAXIS_HUB_STATE_DIR=/var/lib/equaxis/hub \
+    EQUAXIS_HUB_PORT=30142
+
+WORKDIR /app
+
+# 创建专用非 root 用户与私有状态目录（仅属主可读写）
+RUN addgroup -S equaxis \
+ && adduser -S -G equaxis -h /home/equaxis equaxis \
+ && mkdir -p /var/lib/equaxis/hub /home/equaxis \
+ && chown -R equaxis:equaxis /var/lib/equaxis /home/equaxis \
+ && chmod 0700 /var/lib/equaxis/hub
+
+# 仅复制 Hub Daemon 所需的零三方依赖微内核与控制面入口
+COPY --chown=root:root package.json ./package.json
+COPY --chown=root:root packages/protocol ./packages/protocol
+COPY --chown=root:root packages/sandbox ./packages/sandbox
+COPY --chown=root:root src/hub-daemon.mjs ./src/hub-daemon.mjs
+COPY --chown=root:root scripts/hub-daemon.mjs ./scripts/hub-daemon.mjs
+
+RUN chmod -R a+rX /app
+
+USER equaxis
+
+EXPOSE 30142
+VOLUME ["/var/lib/equaxis/hub"]
+
+# 使用 Node 内置 fetch 探测公开 /healthz 探针（零额外 curl 依赖，不携带凭据）
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.EQUAXIS_HUB_PORT || '30142') + '/healthz').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+
+CMD ["node", "scripts/hub-daemon.mjs", "start", "--foreground", "--state-dir", "/var/lib/equaxis/hub", "--port", "30142"]

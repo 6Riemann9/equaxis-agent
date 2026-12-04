@@ -1,0 +1,43 @@
+# Equaxis Detached Local Hub Daemon systemd 服务单元模板
+# 部署前请将仓库置于 /opt/equaxis-agent 并创建专用低权系统账号 equaxis，
+# 或改为 ~/.config/systemd/user/equaxis-hub.service 用户级服务运行。
+
+[Unit]
+Description=Equaxis Detached Local Hub Daemon
+Documentation=https://github.com/6Riemann9/equaxis-agent/blob/main/docs/SELF_HOSTED_HUB.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=equaxis
+Group=equaxis
+WorkingDirectory=/opt/equaxis-agent
+StateDirectory=equaxis-hub
+StateDirectoryMode=0700
+UMask=0077
+Environment=NODE_ENV=production
+Environment=EQUAXIS_HUB_STATE_DIR=/var/lib/equaxis-hub
+Environment=EQUAXIS_HUB_PORT=30142
+ExecStart=/usr/bin/node /opt/equaxis-agent/scripts/hub-daemon.mjs start --foreground --state-dir /var/lib/equaxis-hub --port 30142
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# 安全基线加固（仅允许读写专属 StateDirectory，严格限制权限扩展与系统目录写入）
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
