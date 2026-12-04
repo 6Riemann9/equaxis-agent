@@ -66,9 +66,9 @@
         "core:trace"
       ],
       "promptImpact": {
-        "systemPromptChars": 380,
+        "systemPromptChars": 1100,
         "tools": 0,
-        "notes": "RELIABILITY_PROMPT 固定注入;每工具调用记录 L1 审计+checkpoint"
+        "notes": "清洗上游 Pi 品牌前缀并注入 Equaxis 身份与可靠性控制提示词;每工具调用记录 L1 审计+checkpoint"
       }
     },
     {

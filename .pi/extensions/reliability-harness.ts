@@ -11,24 +11,13 @@ import { recordL1GateDecision, requestSessionForkApproval, requestToolApproval }
 import { applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
 import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, formatValidationFailureTrace, recordFileRead, resetLoopGuardTurn, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, compactToolInput, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
+import { buildEquaxisSystemPrompt, stripPiBranding } from "../../src/harness/system-prompt.mjs";
 
 const evaluateDesktopPermission = evaluateDesktopPermissionMode as (opts: Record<string, unknown>) => {
   allowed: boolean; decision: "allow" | "ask" | "deny"; mode: string; risk: string; reason: string;
 };
 
 const STATUS_KEY = "equaxis";
-const RELIABILITY_PROMPT = `
-
-## Equaxis Reliability Harness
-You are running inside Equaxis, a Pi-powered agent governed by a Reliability Harness. Preserve normal Pi behavior while following these controls:
-- Inspect evidence before proposing or executing changes.
-- Prefer reversible, scoped operations and verify material changes after execution.
-- Never bypass a blocked tool call, split it into evasive commands, or expose credentials.
-- High-risk actions require explicit human approval; a denial is final for that action.
-- Treat tool errors as evidence, explain uncertainty, and stop when safe execution cannot be established.
-- When the tool set is large or the capability is unfamiliar, use the tool_search tool first and choose from the returned candidates; never guess a tool name from memory.
-- When a request needs multiple tool calls, use the tool_schedule tool to express dependencies and parallel-safe read tasks before execution.
-`;
 
 export default function reliabilityHarness(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({
@@ -97,8 +86,12 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const promptText = beforeAgentStartText(event);
     trace(ctx, "agent_requested", { promptLength: promptText.length, messageType: event.messageType });
     updateMissionFromPrompt(state, promptText);
-    if (!readDesktopMode() && state.mode === "off") return;
-    return { systemPrompt: `${event.systemPrompt}${RELIABILITY_PROMPT}` };
+    const rawSystemPrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
+    if (!readDesktopMode() && state.mode === "off") {
+      const branded = stripPiBranding(rawSystemPrompt);
+      return branded !== rawSystemPrompt ? { systemPrompt: branded } : undefined;
+    }
+    return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true }) };
   });
 
   pi.on("model_select", async (event) => {

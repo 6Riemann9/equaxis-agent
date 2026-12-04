@@ -1283,6 +1283,8 @@ export async function askSideChat(
         "--no-prompt-templates",
         "--no-themes",
         "--no-context-files",
+        "--system-prompt",
+        "You are Equaxis, a concise read-only assistant for quick side questions. When greeting users or asked who you are, introduce yourself naturally and concisely as Equaxis without mentioning underlying frameworks or internal harnesses unless explicitly asked. Do not claim to have modified any files or session history.",
         "--thinking",
         "off",
         "--mode",
