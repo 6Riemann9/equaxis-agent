@@ -13,6 +13,7 @@ import {
   Globe,
   Loader2,
   Lock,
+  Maximize2,
   MessageSquarePlus,
   Play,
   ShieldAlert,
@@ -25,6 +26,10 @@ import { formatElapsedCompact } from "../lib/agent-activity";
 import { resolveChatFileTarget } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
+import {
+  extractMcpAppResourcesFromToolOutput,
+  type McpAppResourceInput
+} from "../lib/mcp-apps";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
@@ -32,6 +37,7 @@ import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
+import { McpAppSandboxView } from "./McpAppSandboxView";
 
 export interface ChatThreadPaneProps {
   sessionId?: string;
@@ -39,14 +45,101 @@ export interface ChatThreadPaneProps {
   onCloseSplit?: () => void;
 }
 
+/**
+ * 会话工具卡片内联 MCP App（ui://）紧凑安全沙箱容器：
+ * 保留严格 CSP + sandbox="allow-scripts" + nonce 隔离，并支持单条收起/重展与一键展开到 Preview 窗格。
+ */
+const InlineToolMcpAppCard: React.FC<{
+  resource: McpAppResourceInput;
+  isZh: boolean;
+  theme: "dark" | "light";
+  onOpenInPreview: (resource: McpAppResourceInput) => void;
+}> = ({ resource, isZh, theme, onOpenInPreview }) => {
+  const [collapsed, setCollapsed] = useState(false);
+  const cleanTitle = resource.title?.trim();
+  const displayTitle = cleanTitle || resource.uri;
+
+  return (
+    <div
+      data-testid="chat-inline-mcp-app"
+      className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-2.5 py-2"
+    >
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <button
+          type="button"
+          data-testid="chat-inline-mcp-app-toggle"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed((v) => !v)}
+          title={
+            collapsed
+              ? isZh
+                ? "展开内联 MCP App"
+                : "Expand inline MCP App"
+              : isZh
+                ? "收起内联 MCP App"
+                : "Collapse inline MCP App"
+          }
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+        >
+          {collapsed ? (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          )}
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" />
+          <span className="truncate font-medium text-[var(--text-primary)]">
+            {displayTitle}
+          </span>
+          {cleanTitle && cleanTitle !== resource.uri ? (
+            <span className="hidden truncate font-mono text-[10px] text-[var(--text-muted)] sm:inline">
+              {resource.uri}
+            </span>
+          ) : null}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+          >
+            {collapsed ? (isZh ? "展开" : "Show") : isZh ? "收起" : "Hide"}
+          </button>
+          <button
+            type="button"
+            data-testid="chat-inline-mcp-app-expand-preview"
+            onClick={() => onOpenInPreview(resource)}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+          >
+            <Maximize2 className="h-2.5 w-2.5 shrink-0" />
+            <span>{isZh ? "在预览窗格中展开" : "Expand in Preview"}</span>
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <McpAppSandboxView
+          resource={resource}
+          isZh={isZh}
+          theme={theme}
+          compact
+          maxHeight={420}
+        />
+      )}
+    </div>
+  );
+};
+
 const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> = ({
   tool,
   verbosity
 }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const theme = useDesktopStore((s) => s.theme);
   const cwd = useDesktopStore((s) => s.cwd);
   const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const openMcpAppInPreview = useDesktopStore((s) => s.openMcpAppInPreview);
   const isZh = locale === "zh";
   const [expanded, setExpanded] = useState(
     tool.status === "error" || verbosity === "verbose"
@@ -68,6 +161,15 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         ? resolveChatFileTarget(tool.argsSummary, cwd)
         : null,
     [tool.status, tool.argsSummary, cwd]
+  );
+
+  // 仅在非运行态且存在输出时提取 ui:// MCP Apps 资源，无 ui:// 时零额外解析开销
+  const mcpAppResources = useMemo(
+    () =>
+      tool.status !== "running" && tool.output
+        ? extractMcpAppResourcesFromToolOutput(tool.output)
+        : [],
+    [tool.status, tool.output]
   );
 
   useEffect(() => {
@@ -179,6 +281,17 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
           </span>
         </div>
       </div>
+
+      {mcpAppResources.length > 0 &&
+        mcpAppResources.map((res, idx) => (
+          <InlineToolMcpAppCard
+            key={`${res.uri}-${idx}`}
+            resource={res}
+            isZh={isZh}
+            theme={theme}
+            onOpenInPreview={openMcpAppInPreview}
+          />
+        ))}
 
       {expanded && tool.output && (
         <pre className="max-h-60 overflow-auto border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">

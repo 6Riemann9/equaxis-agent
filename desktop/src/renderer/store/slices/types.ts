@@ -44,6 +44,7 @@ import type {
 } from "@shared/protocol";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import type { Locale } from "../../lib/i18n";
+import type { McpAppResourceInput } from "../../lib/mcp-apps";
 import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/split-layout";
 
 export type RightTab = "diff" | "preview" | "governance" | "file";
@@ -213,6 +214,8 @@ export interface WorkspaceSlice {
   editorSaving: boolean;
 
   previewState: PreviewServerState | null;
+  /** 从会话流展开到 Preview 窗格的 MCP App（ui://）沙箱资源 */
+  activePreviewMcpApp: McpAppResourceInput | null;
 
   terminalTabs: TerminalTabItem[];
   activeTerminalTabId: string | null;
@@ -244,6 +247,10 @@ export interface WorkspaceSlice {
     opts?: { focusPane?: boolean }
   ) => Promise<PreviewServerState | null>;
   setPreviewState: (state: PreviewServerState) => void;
+  /** 校验并打开/聚焦 Preview 窗格展示指定 MCP App（ui://）资源 */
+  openMcpAppInPreview: (resource: McpAppResourceInput) => void;
+  /** 清除从会话流传入 Preview 窗格的 MCP App 资源 */
+  clearPreviewMcpApp?: () => void;
 
   addTerminalTab: (cwdOverride?: string) => void;
   closeTerminalTab: (tabId: string) => Promise<void>;
