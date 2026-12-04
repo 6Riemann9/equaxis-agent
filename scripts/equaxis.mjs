@@ -352,9 +352,9 @@ async function handleLocalCommand(args) {
 
 function readPackageVersion() {
   try {
-    return JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")).version ?? "0.6.0";
+    return JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")).version ?? "1.0.0";
   } catch {
-    return "0.6.0";
+    return "1.0.0";
   }
 }
 

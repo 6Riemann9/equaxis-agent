@@ -1646,7 +1646,7 @@ export class DesktopRuntime {
     } catch {
       // ignore invalid package.json
     }
-    return "0.6.0";
+    return "1.0.0";
   }
 
   private async handleAgentNotificationEvent(event: AgentStreamEvent): Promise<void> {
