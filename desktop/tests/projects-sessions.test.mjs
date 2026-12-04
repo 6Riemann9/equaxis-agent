@@ -17,7 +17,8 @@ const {
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
 
 function makeWorkspaceFixtures(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-proj-sess-"));
+  const tmpBase = fs.realpathSync.native(os.tmpdir());
+  const root = fs.mkdtempSync(path.join(tmpBase, "equaxis-proj-sess-"));
   const homeDir = path.join(root, "home");
   const agentDir = path.join(homeDir, ".pi", "agent");
   const projectA = path.join(root, "project-alpha");
@@ -335,8 +336,8 @@ test("unassigned sessions, orphan aggregation, JSONL reassign, export, delete, a
   assert.equal(fs.existsSync(oldScratchPath), false);
   assert.equal(fs.existsSync(reassignRes.session.path), true);
   assert.equal(
-    path.resolve(path.dirname(reassignRes.session.path)),
-    path.resolve(getPiEncodedSessionDir(fx.projectB, fx.homeDir))
+    fs.realpathSync.native(path.dirname(reassignRes.session.path)),
+    fs.realpathSync.native(getPiEncodedSessionDir(fx.projectB, fx.homeDir))
   );
   const headerLine = JSON.parse(
     fs.readFileSync(reassignRes.session.path, "utf8").split("\n")[0]
