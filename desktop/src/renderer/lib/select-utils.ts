@@ -1,0 +1,176 @@
+export interface SelectOptionItem<T extends string = string> {
+  value: T;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+}
+
+export interface SelectOptionGroup<T extends string = string> {
+  label: string;
+  options: readonly SelectOptionItem<T>[];
+}
+
+export interface NormalizedSelectSection<T extends string = string> {
+  groupLabel: string | null;
+  options: SelectOptionItem<T>[];
+}
+
+export interface TriggerRectLike {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+export interface ViewportLike {
+  width: number;
+  height: number;
+}
+
+export interface DropdownPlacementResult {
+  top: number;
+  left: number;
+  minWidth: number;
+  maxWidth: number;
+  maxHeight: number;
+  placement: "bottom" | "top";
+}
+
+/**
+ * 将平铺选项与分组选项归一化为有序分区列表，保持稳定展示顺序。
+ */
+export function normalizeSelectSections<T extends string>(
+  options: readonly SelectOptionItem<T>[] = [],
+  groups: readonly SelectOptionGroup<T>[] = []
+): NormalizedSelectSection<T>[] {
+  const sections: NormalizedSelectSection<T>[] = [];
+  if (options.length > 0) {
+    sections.push({
+      groupLabel: null,
+      options: [...options]
+    });
+  }
+  for (const group of groups) {
+    if (group.options.length > 0) {
+      sections.push({
+        groupLabel: group.label,
+        options: [...group.options]
+      });
+    }
+  }
+  return sections;
+}
+
+/**
+ * 按关键字过滤归一化后的选项分区（同时匹配标题、描述、值与所属分组名）。
+ */
+export function filterSelectSections<T extends string>(
+  sections: readonly NormalizedSelectSection<T>[],
+  query: string
+): NormalizedSelectSection<T>[] {
+  const q = query.trim().toLowerCase();
+  if (!q) {
+    return sections.map((sec) => ({
+      groupLabel: sec.groupLabel,
+      options: [...sec.options]
+    }));
+  }
+
+  const filtered: NormalizedSelectSection<T>[] = [];
+  for (const sec of sections) {
+    const groupHit = Boolean(sec.groupLabel && sec.groupLabel.toLowerCase().includes(q));
+    const matchedOptions = groupHit
+      ? [...sec.options]
+      : sec.options.filter(
+          (opt) =>
+            opt.label.toLowerCase().includes(q) ||
+            opt.value.toLowerCase().includes(q) ||
+            Boolean(opt.description && opt.description.toLowerCase().includes(q))
+        );
+    if (matchedOptions.length > 0) {
+      filtered.push({
+        groupLabel: sec.groupLabel,
+        options: matchedOptions
+      });
+    }
+  }
+  return filtered;
+}
+
+/**
+ * 将分组结构展开为平铺选项列表，便于键盘索引导航与当前值查找。
+ */
+export function flattenSelectSections<T extends string>(
+  sections: readonly NormalizedSelectSection<T>[]
+): SelectOptionItem<T>[] {
+  const flat: SelectOptionItem<T>[] = [];
+  for (const sec of sections) {
+    for (const opt of sec.options) {
+      flat.push(opt);
+    }
+  }
+  return flat;
+}
+
+/**
+ * 在过滤后的平铺选项中计算下一个可用（非 disabled）索引，支持循环步进与首尾跳转。
+ */
+export function stepEnabledOptionIndex<T extends string>(
+  items: readonly SelectOptionItem<T>[],
+  currentIndex: number,
+  action: number | "first" | "last"
+): number {
+  if (items.length === 0) return -1;
+  const enabledIndices: number[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    if (!items[i].disabled) enabledIndices.push(i);
+  }
+  if (enabledIndices.length === 0) return -1;
+
+  if (action === "first") return enabledIndices[0];
+  if (action === "last") return enabledIndices[enabledIndices.length - 1];
+
+  const pos = enabledIndices.indexOf(currentIndex);
+  if (pos === -1) {
+    return action >= 0 ? enabledIndices[0] : enabledIndices[enabledIndices.length - 1];
+  }
+  const nextPos = (pos + action + enabledIndices.length) % enabledIndices.length;
+  return enabledIndices[nextPos];
+}
+
+/**
+ * 根据触发器位置和视口尺寸计算 Portal 下拉面板的最佳位置与最大高度，防止越界或被外层容器裁切。
+ */
+export function computeDropdownPlacement(
+  triggerRect: TriggerRectLike,
+  viewport: ViewportLike,
+  preferredMaxHeight = 296,
+  gap = 6,
+  edgePadding = 10
+): DropdownPlacementResult {
+  const spaceBelow = Math.max(0, viewport.height - triggerRect.bottom - gap - edgePadding);
+  const spaceAbove = Math.max(0, triggerRect.top - gap - edgePadding);
+  const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+  const availableSpace = openUp ? spaceAbove : spaceBelow;
+  const maxHeight = Math.max(120, Math.min(preferredMaxHeight, availableSpace));
+  const minWidth = Math.max(140, Math.round(triggerRect.width));
+  const maxWidth = Math.max(minWidth, Math.min(420, viewport.width - edgePadding * 2));
+  const left = Math.max(
+    edgePadding,
+    Math.min(triggerRect.left, Math.max(edgePadding, viewport.width - minWidth - edgePadding))
+  );
+  const top = openUp
+    ? Math.max(edgePadding, triggerRect.top - gap)
+    : Math.min(viewport.height - edgePadding, triggerRect.bottom + gap);
+
+  return {
+    top,
+    left,
+    minWidth,
+    maxWidth,
+    maxHeight,
+    placement: openUp ? "top" : "bottom"
+  };
+}

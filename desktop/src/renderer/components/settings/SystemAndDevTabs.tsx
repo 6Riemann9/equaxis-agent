@@ -565,7 +565,7 @@ export const SystemTab: React.FC = () => {
                   value={proxyUrlDraft}
                   onChange={(e) => setProxyUrlDraft(e.target.value)}
                   placeholder="http://127.0.0.1:7890"
-                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
               </div>
               <div className="space-y-1.5">
@@ -577,7 +577,7 @@ export const SystemTab: React.FC = () => {
                   value={proxyBypassDraft}
                   onChange={(e) => setProxyBypassDraft(e.target.value)}
                   placeholder="localhost;127.0.0.1;[::1]"
-                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
               </div>
             </div>
@@ -680,7 +680,7 @@ export const SystemTab: React.FC = () => {
                 value={voiceLanguageDraft}
                 onChange={(e) => setVoiceLanguageDraft(e.target.value)}
                 placeholder="zh-CN / en-US / auto"
-                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
             </div>
 
@@ -694,7 +694,7 @@ export const SystemTab: React.FC = () => {
                 value={voiceModelDraft}
                 onChange={(e) => setVoiceModelDraft(e.target.value)}
                 placeholder={voiceProviderDraft === "local-whisper" ? "base / small" : "whisper-1"}
-                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
             </div>
           </div>
@@ -710,7 +710,7 @@ export const SystemTab: React.FC = () => {
                 value={voiceBinaryDraft}
                 onChange={(e) => setVoiceBinaryDraft(e.target.value)}
                 placeholder="whisper / whisper-cli"
-                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
             </div>
           )}
@@ -727,7 +727,7 @@ export const SystemTab: React.FC = () => {
                   value={voiceEndpointDraft}
                   onChange={(e) => setVoiceEndpointDraft(e.target.value)}
                   placeholder="https://api.openai.com/v1/audio/transcriptions"
-                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
               </div>
 
@@ -741,7 +741,7 @@ export const SystemTab: React.FC = () => {
                   value={voiceEnvVarDraft}
                   onChange={(e) => setVoiceEnvVarDraft(e.target.value)}
                   placeholder="OPENAI_API_KEY"
-                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
               </div>
             </div>
@@ -1188,10 +1188,10 @@ export const SshRemoteTab: React.FC = () => {
               return (
                 <div
                   key={host.alias}
-                  className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${
+                  className={`flex items-center justify-between rounded-xl px-3.5 py-2.5 transition-all ${
                     active
-                      ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70"
+                      ? "bg-[var(--bg-active)] ring-1.5 ring-[var(--accent-primary)]"
+                      : "bg-[var(--bg-surface)]/80 ring-1 ring-[var(--border-subtle)]/75"
                   }`}
                 >
                   <div className="min-w-0">
@@ -1512,7 +1512,7 @@ export const DeveloperTab: React.FC = () => {
             {userServers.map((srv) => (
               <div
                 key={`user-${srv.name}`}
-                className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3.5 py-2.5"
+                className="flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface)]/82 px-3.5 py-2.5 ring-1 ring-[var(--border-subtle)]/75"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">

@@ -305,6 +305,45 @@ export const SettingsModal: React.FC = () => {
         : navGroups.flatMap((g) => g.items).find((item) => item.id === activeTab) ??
           navGroups[0].items[0];
 
+  const tabLabelById = useMemo(() => {
+    const map = new Map<SettingsTabId, string>();
+    for (const group of navGroups) {
+      for (const item of group.items) {
+        map.set(item.id, translate(locale, item.labelKey));
+      }
+    }
+    map.set("projects", translate(locale, "settingsTabProjects"));
+    map.set("unassigned", translate(locale, "settingsTabUnassigned"));
+    return map;
+  }, [locale]);
+
+  const activeTabSubtitle = useMemo(() => {
+    const map: Record<SettingsTabId, [string, string]> = {
+      general: ["个人身份、偏好角色、全局默认指令与语言区域", "Profile identity, role, instructions & region"],
+      system: ["应用更新策略、窗口关闭行为、代理网络与本地存储语音", "Updates, close behavior, proxy, storage & speech"],
+      appearance: ["三套主题气质、人文阅读字体栈与实时排印字号", "Themes, humanist typography & live reading scale"],
+      shortcuts: ["全局快捷入口、工作台热键编排与冲突检测", "Global quick entry, workbench keybindings & conflicts"],
+      notifications: ["系统通知横幅、提示音配色与远程推送渠道", "Desktop alerts, audio cues & remote channels"],
+      models: ["服务商 API 凭据、自定义模型槽位与故障备用降级", "Providers, API keys, model slots & fallbacks"],
+      browser: ["托管 Chromium、本机 CDP 调试与域名访问护栏", "Managed Chromium, local CDP & domain policies"],
+      code: ["语法高亮主题、代码字体连字、对话视窗与工作树策略", "Syntax themes, monospace font, layout & worktree rules"],
+      cowork: ["多智能体协作目录、受信任文件夹与协同指令", "Shared artifacts directory, trusted folders & guides"],
+      privacy: ["推理端点透明度、诊断脱敏与六档确定性权限护栏", "Inference boundary, redaction & permission guardrails"],
+      usage: ["跨 Chat / Cowork / Code 模式的本地消耗统计与走势", "Token & cost analytics across workbench modes"],
+      ssh: ["执行环境切换（本机 / 云端 / SSH 远程工作区）", "Execution environment & SSH host profiles"],
+      developer: ["本地 MCP Servers 接入、运行时配置文件与诊断工具", "Local MCP servers, runtime profile & diagnostics"],
+      hooks: ["项目生命周期 Hooks 编排规则与 JSONL 执行日志", "Lifecycle hooks orchestrator & audit logs"],
+      skills: ["管理与创建 SKILL.md 工作流技能及斜杠命令", "Manage SKILL.md workflows & slash commands"],
+      connectors: ["内置工具与第三方连接器的允许/询问/拦截策略", "Built-in tools & connector guardrail policies"],
+      plugins: ["Equaxis Extensions 扩展合约启停与容错保护", "Equaxis extensions lifecycle & fault isolation"],
+      "import-export": ["导出或恢复设置与策略 JSON 备份（含安全脱敏）", "Backup & restore settings and policy bundles"],
+      projects: ["单个项目的专属指令、默认模型、权限与环境变量", "Per-project instructions, model, permissions & env"],
+      unassigned: ["全量与未归属会话筛选、迁移归属与安全清理", "Session governance, reassignment & cleanup"]
+    };
+    const entry = map[activeTab] ?? map.general;
+    return isZh ? entry[0] : entry[1];
+  }, [activeTab, isZh]);
+
   const renderTabContent = () => {
     switch (activeTab) {
       case "general":
@@ -352,7 +391,7 @@ export const SettingsModal: React.FC = () => {
 
   return (
     <div
-      className="eq-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
+      className="eq-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/48 p-3 backdrop-blur-[3px] sm:p-5"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
@@ -361,18 +400,20 @@ export const SettingsModal: React.FC = () => {
         role="dialog"
         aria-modal="true"
         aria-label={translate(locale, "settingsTitle")}
-        className="eq-modal-enter flex h-[700px] max-h-[88vh] w-full max-w-[980px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+        className="eq-modal-enter flex h-[710px] max-h-[89vh] w-full max-w-[1000px] flex-col overflow-hidden rounded-2xl bg-[var(--bg-canvas)] ring-1 ring-[var(--border-strong)]/80"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-5 py-3">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)]/70 bg-[var(--bg-chrome)] px-5 py-3">
           <div className="flex items-center gap-2.5">
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--text-primary)]">
               <EquaxisMark className="h-4.5 w-4.5" />
             </span>
-            <h2 className="font-display-equaxis text-[15.5px] font-semibold text-[var(--text-primary)]">
-              {translate(locale, "settingsTitle")}
-            </h2>
+            <div>
+              <h2 className="font-display-equaxis text-[15px] leading-tight font-semibold text-[var(--text-primary)]">
+                {translate(locale, "settingsTitle")}
+              </h2>
+            </div>
           </div>
           <button
             type="button"
@@ -386,24 +427,31 @@ export const SettingsModal: React.FC = () => {
 
         {/* Body: Left Search + 3-Group Nav, Right Panel */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <aside className="flex w-56 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+          <aside className="flex w-58 shrink-0 flex-col border-r border-[var(--border-subtle)]/70 bg-[var(--bg-sidebar)]">
             {/* Search Box */}
-            <div className="p-2.5 pb-1.5">
+            <div className="p-3 pb-1.5">
               <div className="relative">
                 <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
                 <input
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && searchMatches.length > 0) {
+                      e.preventDefault();
+                      setSettingsActiveTab(searchMatches[0].tab);
+                      setSearchQuery("");
+                    }
+                  }}
                   placeholder={translate(locale, "settingsSearchPlaceholder")}
                   aria-label={translate(locale, "settingsSearchPlaceholder")}
-                  className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-subtle)]/80 bg-[var(--bg-input)] pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
                 {searchQuery && (
                   <button
                     type="button"
                     onClick={() => setSearchQuery("")}
                     aria-label="Clear search"
-                    className="absolute top-2 right-2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    className="absolute top-2 right-2 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -633,70 +681,88 @@ export const SettingsModal: React.FC = () => {
           </aside>
 
           {/* Right Panel */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-            {/* Search Results Quick Jump Banner */}
-            {searchQuery.trim().length > 0 && (
-              <div className="mb-5 rounded-xl border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)]/35 p-3">
-                <div className="mb-2 flex items-center justify-between text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  <span>
-                    {isZh
-                      ? `设置检索结果 (${searchMatches.length})`
-                      : `Matching settings (${searchMatches.length})`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery("")}
-                    className="text-[11px] text-[var(--accent-primary)] hover:underline"
-                  >
-                    {isZh ? "退出检索" : "Clear filter"}
-                  </button>
+          <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
+            {/* 吸顶毛玻璃页眉：滚动长设置页时始终保持上下文清晰 */}
+            <div className="sticky top-0 z-20 border-b border-[var(--border-subtle)]/65 bg-[var(--bg-canvas)]/90 px-6 pt-4.5 pb-3.5 backdrop-blur-md">
+              <div className="flex items-center gap-3">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+                  {activeNavMeta.icon}
+                </span>
+                <div className="min-w-0">
+                  <h1 className="font-display-equaxis truncate text-[17px] leading-snug font-semibold text-[var(--text-primary)]">
+                    {activeTab === "projects" && selectedProjectItem
+                      ? `${translate(locale, "settingsTabProjects")} · ${selectedProjectItem.name}`
+                      : translate(locale, activeNavMeta.labelKey)}
+                  </h1>
+                  <p className="truncate text-[11.5px] text-[var(--text-muted)]">
+                    {activeTabSubtitle}
+                  </p>
                 </div>
-                {searchMatches.length === 0 ? (
-                  <div className="py-2 text-[12px] text-[var(--text-muted)]">
-                    {isZh ? "未找到匹配的设置项，请尝试更换关键字" : "No matching settings found."}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                    {searchMatches.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => {
-                          setSettingsActiveTab(m.tab);
-                          setSearchQuery("");
-                        }}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-left text-[12px] transition-colors hover:border-[var(--accent-primary)]"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-[var(--text-primary)]">
-                            {isZh ? m.titleZh : m.titleEn}
-                          </div>
-                          <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                            {m.tab}
-                          </div>
-                        </div>
-                        <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Current Section Header */}
-            <div className="mb-5 flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-              <div className="flex items-center gap-2">
-                <span className="text-[var(--accent-primary)]">{activeNavMeta.icon}</span>
-                <h1 className="font-display-equaxis text-[18px] font-semibold text-[var(--text-primary)]">
-                  {activeTab === "projects" && selectedProjectItem
-                    ? `${translate(locale, "settingsTabProjects")} · ${selectedProjectItem.name}`
-                    : translate(locale, activeNavMeta.labelKey)}
-                </h1>
               </div>
             </div>
 
-            <div key={activeTab} className="eq-view-enter">
-              {renderTabContent()}
+            <div className="px-6 py-5">
+              {/* Search Results Quick Jump Banner */}
+              {searchQuery.trim().length > 0 && (
+                <div className="mb-5 rounded-xl bg-[var(--bg-surface)]/88 p-3.5 ring-1 ring-[var(--accent-primary)]/35">
+                  <div className="mb-2.5 flex items-center justify-between text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    <span>
+                      {isZh
+                        ? `匹配到的设置项 (${searchMatches.length}) · 回车快捷跳转首项`
+                        : `Matching settings (${searchMatches.length}) · Press Enter to jump`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery("")}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-soft)]"
+                    >
+                      {isZh ? "退出检索" : "Clear filter"}
+                    </button>
+                  </div>
+                  {searchMatches.length === 0 ? (
+                    <div className="flex items-center justify-between py-1.5 text-[12px] text-[var(--text-muted)]">
+                      <span>
+                        {isZh ? "未找到匹配的设置项，请尝试更换关键字" : "No matching settings found."}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery("")}
+                        className="rounded-md bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        {isZh ? "清空关键词" : "Reset"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {searchMatches.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            setSettingsActiveTab(m.tab);
+                            setSearchQuery("");
+                          }}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/70 px-3 py-2 text-left text-[12px] ring-1 ring-[var(--border-subtle)]/70 transition-colors hover:bg-[var(--bg-active)] hover:ring-[var(--accent-primary)]/50"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-[var(--text-primary)]">
+                              {isZh ? m.titleZh : m.titleEn}
+                            </div>
+                            <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                              {tabLabelById.get(m.tab) ?? m.tab}
+                            </div>
+                          </div>
+                          <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div key={activeTab} className="eq-view-enter">
+                {renderTabContent()}
+              </div>
             </div>
           </div>
         </div>

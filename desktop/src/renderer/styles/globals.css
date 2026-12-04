@@ -404,28 +404,27 @@ html.light[data-accent="amber"] {
   pointer-events: auto;
 }
 
-/* 平嵌激活项左侧 2px 垂直强调锚线（贴面零浮空阴影） */
+/* 平嵌激活项左侧 2px 垂直强调锚线（去生硬外框，纯贴面柔光锚点） */
 .eq-active-anchor {
   position: relative;
-  box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
 
 .eq-active-anchor::before {
   content: "";
   position: absolute;
-  left: 2px;
-  top: 6px;
-  bottom: 6px;
-  width: 2px;
+  left: 3px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
   border-radius: 9999px;
   background-color: var(--accent-primary);
   pointer-events: none;
 }
 
-/* 共享弹簧滑块：纯平嵌微边线，零浮空投影 */
+/* 共享弹簧滑块：纯平嵌柔光高亮，零浮空硬边 */
 .eq-spring-pill {
   background-color: var(--bg-elevated);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
   pointer-events: none;
   will-change: transform;
 }

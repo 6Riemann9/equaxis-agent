@@ -166,7 +166,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                 }}
                 placeholder="EQ"
                 aria-label="Avatar"
-                className="h-8 w-16 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-center font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-16 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2 text-center font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
               <input
                 value={displayName}
@@ -178,7 +178,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                 }}
                 placeholder={isZh ? "显示名称" : "Display name"}
                 aria-label="Display name"
-                className="h-8 w-36 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-36 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
             </div>
           }
@@ -233,7 +233,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                 ? "例如：保持回答简洁直击要点..."
                 : "e.g. keep explanations brief and to the point"
             }
-            className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+            className="w-full rounded-xl border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
           />
         </div>
       </SettingSection>
@@ -301,7 +301,7 @@ export const AppearanceTab: React.FC = () => {
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             {BRAND_THEME_ORDER.map((id) => {
               const meta = BRAND_THEME_META[id];
               const active = brandTheme === id;
@@ -310,30 +310,53 @@ export const AppearanceTab: React.FC = () => {
                   key={id}
                   type="button"
                   onClick={() => setBrandTheme(id)}
-                  className={`group flex flex-col gap-2.5 rounded-xl border p-3 text-left transition-all active:scale-[0.985] ${
+                  className={`group flex flex-col gap-2.5 rounded-xl p-3 text-left transition-all active:scale-[0.985] ${
                     active
-                      ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                      ? "bg-[var(--bg-active)] ring-1.5 ring-[var(--accent-primary)]"
+                      : "bg-[var(--bg-canvas)]/65 ring-1 ring-[var(--border-subtle)]/80 hover:bg-[var(--bg-hover)] hover:ring-[var(--border-strong)]"
                   }`}
                 >
                   <div
-                    className="flex h-11 w-full items-center justify-between rounded-md border px-2.5"
+                    className="flex h-14 w-full overflow-hidden rounded-lg p-1.5"
                     style={{
                       backgroundColor: meta.bgHex,
-                      borderColor: meta.isDark ? "rgba(255,255,255,0.10)" : "rgba(22,34,46,0.12)"
+                      boxShadow: meta.isDark
+                        ? "inset 0 0 0 1px rgba(235,232,224,0.10)"
+                        : "inset 0 0 0 1px rgba(22,34,46,0.10)"
                     }}
                   >
                     <div
-                      className="flex h-6 flex-1 items-center justify-between rounded-md px-2"
-                      style={{ backgroundColor: meta.cardHex }}
+                      className="mr-1.5 flex w-6 shrink-0 flex-col gap-1 rounded-sm p-1 opacity-85"
+                      style={{
+                        backgroundColor: meta.isDark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.04)"
+                      }}
                     >
                       <span
-                        className="h-1.5 w-8 rounded-full"
+                        className="h-1 w-full rounded-full"
                         style={{ backgroundColor: meta.accentHex }}
                       />
                       <span
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ backgroundColor: meta.signalHex }}
+                        className="h-1 w-3/4 rounded-full opacity-40"
+                        style={{ backgroundColor: meta.isDark ? "#ECE9E2" : "#16222E" }}
+                      />
+                    </div>
+                    <div
+                      className="flex flex-1 flex-col justify-between rounded-sm px-2 py-1.5"
+                      style={{ backgroundColor: meta.cardHex }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="h-1.5 w-10 rounded-full"
+                          style={{ backgroundColor: meta.accentHex }}
+                        />
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: meta.signalHex }}
+                        />
+                      </div>
+                      <span
+                        className="h-1 w-4/5 rounded-full opacity-25"
+                        style={{ backgroundColor: meta.isDark ? "#ECE9E2" : "#16222E" }}
                       />
                     </div>
                   </div>
@@ -360,7 +383,7 @@ export const AppearanceTab: React.FC = () => {
         <SettingRow
           title={isZh ? "强调色" : "Accent color"}
           control={
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               {ACCENT_PRESETS.map((preset) => {
                 const active = settings.appearance.accentColor === preset.id;
                 const swatchColor = preset.swatch ?? BRAND_THEME_META[brandTheme].swatchHex;
@@ -370,10 +393,10 @@ export const AppearanceTab: React.FC = () => {
                     type="button"
                     title={isZh ? preset.labelZh : preset.labelEn}
                     onClick={() => void updateSettings({ appearance: { accentColor: preset.id } })}
-                    className={`flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+                    className={`flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-all ${
                       active
-                        ? "border-[var(--accent-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                        ? "bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--accent-primary)]"
+                        : "bg-[var(--bg-input)]/80 text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)]/75 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     <span
@@ -548,7 +571,7 @@ export const PrivacyTab: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* 紧凑推理端点与隐私状态条 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/75 px-4 py-3 text-[12px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/82 px-4 py-3 text-[12px] ring-1 ring-[var(--border-subtle)]/75">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[var(--text-secondary)]">
           <span>
             {isZh ? "端点" : "Endpoint"}:{" "}
@@ -661,12 +684,12 @@ export const PrivacyTab: React.FC = () => {
                 type="button"
                 disabled={bypassBlocked}
                 onClick={() => void setPermissionMode(meta.id)}
-                className={`flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-colors ${
+                className={`flex w-full items-start gap-3 rounded-xl p-3.5 text-left transition-all ${
                   bypassBlocked
-                    ? "cursor-not-allowed border-[var(--border-subtle)] opacity-50"
+                    ? "cursor-not-allowed bg-[var(--bg-surface)]/45 opacity-50 ring-1 ring-[var(--border-subtle)]/50"
                     : selected
-                      ? "border-[var(--accent-primary)] bg-[var(--bg-active)]"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 hover:border-[var(--border-strong)]"
+                      ? "bg-[var(--bg-active)] ring-1.5 ring-[var(--accent-primary)]"
+                      : "bg-[var(--bg-surface)]/75 ring-1 ring-[var(--border-subtle)]/70 hover:bg-[var(--bg-hover)] hover:ring-[var(--border-strong)]"
                 }`}
               >
                 <div className="mt-0.5 shrink-0">
@@ -805,7 +828,7 @@ export const UsageTab: React.FC = () => {
           return (
             <div
               key={card.key}
-              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-4"
+              className="rounded-xl bg-[var(--bg-surface)]/82 p-4 ring-1 ring-[var(--border-subtle)]/75"
             >
               <div className="flex items-center justify-between">
                 <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
@@ -865,7 +888,7 @@ export const UsageTab: React.FC = () => {
       </div>
 
       {/* Tokens per day chart / table */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-4">
+      <div className="rounded-xl bg-[var(--bg-surface)]/82 p-4 ring-1 ring-[var(--border-subtle)]/75">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
@@ -1208,11 +1231,15 @@ export const CodeTab: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Code appearance with live Shiki Light/Dark diff previews */}
-      <section className="space-y-3">
-        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-          {isZh ? "代码外观" : "Code appearance"}
-        </h3>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <SettingSection
+        title={isZh ? "代码外观与语法字体" : "Code appearance"}
+        description={
+          isZh
+            ? "独立定制明暗配色下的 Shiki 语法高亮主题与等宽字号"
+            : "Configure Shiki syntax highlighting themes and monospace scale"
+        }
+      >
+        <div className="grid grid-cols-1 gap-3.5 p-4 sm:grid-cols-2">
           <div className="space-y-2">
             <SelectControl<CodeThemeLight>
               className="w-full"
@@ -1243,48 +1270,46 @@ export const CodeTab: React.FC = () => {
           </div>
         </div>
 
-        <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
-          <SettingRow
-            title={isZh ? "代码字体" : "Code font"}
-            control={
-              <input
-                value={codeFontInput}
-                onChange={(e) => setCodeFontInput(e.target.value)}
-                onBlur={() => {
-                  if (codeFontInput.trim() !== settings.code.codeFont) {
-                    void updateSettings({ code: { codeFont: codeFontInput.trim() } });
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    void updateSettings({ code: { codeFont: codeFontInput.trim() } });
-                  }
-                }}
-                placeholder={isZh ? "留空默认 Maple Mono" : "Default: Maple Mono"}
-                className="h-8 w-44 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
-              />
-            }
-          />
-          <SettingRow
-            title={isZh ? "代码字号" : "Code font size"}
-            control={
-              <SelectControl<string>
-                value={String(settings.code.codeFontSize)}
-                onChange={(v) => void updateSettings({ code: { codeFontSize: Number(v) } })}
-                options={[
-                  { value: "11", label: "11 px" },
-                  { value: "12", label: "12 px" },
-                  { value: "13", label: isZh ? "默认 · 13 px" : "Default · 13 px" },
-                  { value: "14", label: "14 px" },
-                  { value: "15", label: "15 px" },
-                  { value: "16", label: "16 px" },
-                  { value: "18", label: "18 px" }
-                ]}
-              />
-            }
-          />
-        </div>
-      </section>
+        <SettingRow
+          title={isZh ? "代码字体" : "Code font"}
+          control={
+            <input
+              value={codeFontInput}
+              onChange={(e) => setCodeFontInput(e.target.value)}
+              onBlur={() => {
+                if (codeFontInput.trim() !== settings.code.codeFont) {
+                  void updateSettings({ code: { codeFont: codeFontInput.trim() } });
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  void updateSettings({ code: { codeFont: codeFontInput.trim() } });
+                }
+              }}
+              placeholder={isZh ? "留空默认 Maple Mono" : "Default: Maple Mono"}
+              className="h-8 w-44 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+            />
+          }
+        />
+        <SettingRow
+          title={isZh ? "代码字号" : "Code font size"}
+          control={
+            <SelectControl<string>
+              value={String(settings.code.codeFontSize)}
+              onChange={(v) => void updateSettings({ code: { codeFontSize: Number(v) } })}
+              options={[
+                { value: "11", label: "11 px" },
+                { value: "12", label: "12 px" },
+                { value: "13", label: isZh ? "默认 · 13 px" : "Default · 13 px" },
+                { value: "14", label: "14 px" },
+                { value: "15", label: "15 px" },
+                { value: "16", label: "16 px" },
+                { value: "18", label: "18 px" }
+              ]}
+            />
+          }
+        />
+      </SettingSection>
 
       <SettingSection title={isZh ? "对话视窗" : "Transcript layout"}>
         <SettingRow
@@ -1587,7 +1612,7 @@ export const CoworkTab: React.FC = () => {
           </div>
 
           {settings.cowork.trustedFolders.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+            <div className="rounded-lg border border-dashed border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/40 px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
               {isZh ? "暂无额外受信任目录" : "No additional trusted folders configured"}
             </div>
           ) : (
@@ -1595,7 +1620,7 @@ export const CoworkTab: React.FC = () => {
               {settings.cowork.trustedFolders.map((folder) => (
                 <div
                   key={folder}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12px]"
+                  className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/65 px-3 py-2 text-[12px] ring-1 ring-[var(--border-subtle)]/65"
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <FolderCheck className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" />
@@ -1660,7 +1685,7 @@ export const CoworkTab: React.FC = () => {
                 ? "例如：所有长篇报告输出到 artifactsDir，高危变更必须先创建 checkpoint..."
                 : "e.g. Write research summaries to Cowork artifactsDir and require checkpoints before edits..."
             }
-            className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+            className="w-full rounded-xl border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
           />
         </div>
       </SettingSection>

@@ -1,7 +1,11 @@
 import React, { useRef } from "react";
-import { ChevronDown } from "lucide-react";
 import { useSpringIndicator } from "../../lib/spring";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import {
+  EquaxisSelect,
+  type SelectOptionGroup,
+  type SelectOptionItem
+} from "../ui/EquaxisSelect";
 
 export const SettingSection: React.FC<{
   title: string;
@@ -9,17 +13,21 @@ export const SettingSection: React.FC<{
   action?: React.ReactNode;
   children: React.ReactNode;
 }> = ({ title, description, action, children }) => (
-  <section className="space-y-3">
-    <div className="flex flex-wrap items-end justify-between gap-2">
+  <section className="space-y-2.5">
+    <div className="flex flex-wrap items-end justify-between gap-2 px-0.5">
       <div>
-        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">{title}</h3>
+        <h3 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          {title}
+        </h3>
         {description && (
-          <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">{description}</p>
+          <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+            {description}
+          </p>
         )}
       </div>
       {action}
     </div>
-    <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
+    <div className="divide-y divide-[var(--border-subtle)]/60 overflow-hidden rounded-xl bg-[var(--bg-surface)]/82 ring-1 ring-[var(--border-subtle)]/75">
       {children}
     </div>
   </section>
@@ -34,9 +42,9 @@ export const SettingRow: React.FC<{
   control: React.ReactNode;
 }> = ({ title, description, icon, indented = false, highlighted = false, control }) => (
   <div
-    className={`flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between ${
-      indented ? "pl-9" : ""
-    } ${highlighted ? "bg-[var(--accent-soft)]/50 ring-1 ring-inset ring-[var(--accent-primary)]/40" : ""}`}
+    className={`flex flex-col gap-2.5 px-4.5 py-3.5 transition-colors hover:bg-[var(--bg-hover)]/45 sm:flex-row sm:items-center sm:justify-between ${
+      indented ? "pl-10" : ""
+    } ${highlighted ? "bg-[var(--accent-soft)]/45 ring-1 ring-inset ring-[var(--accent-primary)]/40" : ""}`}
   >
     <div className="flex min-w-0 flex-1 items-start gap-2.5">
       {icon && <span className="mt-0.5 shrink-0 text-[var(--text-secondary)]">{icon}</span>}
@@ -66,15 +74,17 @@ export const ToggleSwitch: React.FC<{
     aria-label={label}
     disabled={disabled}
     onClick={() => onChange(!checked)}
-    className={`relative inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-45 ${
-      checked ? "bg-[var(--accent-primary)]" : "bg-[var(--border-strong)]"
+    className={`relative inline-flex h-[22px] w-10 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-surface)] disabled:cursor-not-allowed disabled:opacity-45 ${
+      checked
+        ? "bg-[var(--accent-primary)]"
+        : "bg-[var(--border-strong)]/90 hover:bg-[var(--text-muted)]/60"
     }`}
   >
     <span
-      className={`pointer-events-none inline-block h-4 w-4 rounded-full transition-transform ${
+      className={`pointer-events-none inline-block h-[18px] w-[18px] rounded-full shadow-xs transition-transform duration-200 ${
         checked
-          ? "translate-x-5 bg-[var(--accent-ink)]"
-          : "translate-x-0.5 bg-[var(--bg-surface)]"
+          ? "translate-x-[20px] bg-[var(--accent-ink)]"
+          : "translate-x-[2px] bg-[var(--bg-elevated)] dark:bg-[#ECE9E2]"
       }`}
     />
   </button>
@@ -112,7 +122,7 @@ export function SegmentedControl<T extends string>({
   return (
     <div
       ref={containerRef}
-      className="relative inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]"
+      className="relative inline-flex rounded-lg bg-[var(--bg-input)]/95 p-[3px] ring-1 ring-inset ring-[var(--border-subtle)]/75"
     >
       <div
         ref={pillRef}
@@ -143,39 +153,49 @@ export function SegmentedControl<T extends string>({
   );
 }
 
-export interface SelectOption<T extends string> {
-  value: T;
-  label: string;
-}
+export type SelectOption<T extends string> = SelectOptionItem<T>;
 
 export function SelectControl<T extends string>({
   value,
-  options,
+  options = [],
+  groups = [],
   onChange,
   disabled = false,
-  className = "min-w-[168px]"
+  className = "min-w-[178px]",
+  ariaLabel,
+  placeholder,
+  searchable,
+  size = "md",
+  mono = false,
+  dataTestId
 }: {
   value: T;
-  options: readonly SelectOption<T>[];
+  options?: readonly SelectOption<T>[];
+  groups?: readonly SelectOptionGroup<T>[];
   onChange: (next: T) => void;
   disabled?: boolean;
   className?: string;
+  ariaLabel?: string;
+  placeholder?: string;
+  searchable?: boolean;
+  size?: "sm" | "md";
+  mono?: boolean;
+  dataTestId?: string;
 }) {
   return (
-    <div className={`relative ${className}`}>
-      <select
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value as T)}
-        className="h-8 w-full appearance-none rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] pr-8 pl-2.5 text-[12px] font-medium text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent-primary)]/60 focus:border-[var(--accent-primary)] disabled:opacity-50"
-      >
-        {options.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
-      <ChevronDown className="pointer-events-none absolute top-2 right-2.5 h-4 w-4 text-[var(--text-muted)]" />
-    </div>
+    <EquaxisSelect<T>
+      value={value}
+      options={options}
+      groups={groups}
+      onChange={onChange}
+      disabled={disabled}
+      className={className}
+      ariaLabel={ariaLabel}
+      placeholder={placeholder}
+      searchable={searchable}
+      size={size}
+      mono={mono}
+      dataTestId={dataTestId}
+    />
   );
 }
