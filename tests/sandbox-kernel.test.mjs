@@ -3,12 +3,14 @@ import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
-import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { ISOLATED_SANDBOX_BACKENDS } from "#protocol/permission";
+import { createSandboxSpec, validateSandboxSpec } from "#protocol/sandbox-spec";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import {
   CheckpointStore,
@@ -30,6 +32,7 @@ import {
   createSandboxSession,
   createWorktree,
   detectCurrentSandbox,
+  execInWindowsNativeSandbox,
   executeInSandbox,
   inspectWorktreeDirty,
   isLoopbackIp,
@@ -40,6 +43,7 @@ import {
   prepareWorktreeSandbox,
   probeSandboxEnvironments,
   probeSshBackend,
+  probeWindowsNativeSandbox,
   pruneCheckpoints,
   removeWorktree,
   resolveNativeAccelerator,
@@ -424,7 +428,7 @@ test(
     fs.mkdirSync(outside, { recursive: true });
     const envPath = path.join(ws, ".env");
     fs.writeFileSync(envPath, "TOKEN=secret\n", "utf8");
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
     const acc = resolveNativeAccelerator({ repoRoot });
     assert.equal(acc.available, true, "expected release equaxis-native.exe to be built");
@@ -440,7 +444,7 @@ test(
       writablePaths: [ws],
       protectedPaths: [".env", ".git/"],
       network: "full",
-      timeoutMs: 15_000
+      timeoutMs: 30_000
     });
 
     // 1. 工作区内写入允许 + onData 流式输出
@@ -1294,5 +1298,368 @@ test(
 
     const exeIcacls = execFileSync("icacls", [fakeExe], { encoding: "utf8" });
     assert.equal(exeIcacls.includes("Low Mandatory Level"), false);
+  }
+);
+
+test("Windows AppContainer protocol, metadata, RPC marshaling, fallback honesty, and denial classification", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-win-ac-mock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  assert.equal(ISOLATED_SANDBOX_BACKENDS.includes("windows-appcontainer"), true);
+
+  const acSpec = createSandboxSpec({
+    cwd: root,
+    projectRoot: root,
+    tier: "os-sandbox",
+    writablePaths: [root],
+    readOnlyPaths: [root],
+    protectedPaths: [".env"],
+    network: "none",
+    windowsSandbox: { mode: "appcontainer" }
+  });
+  assert.equal(acSpec.windowsSandbox.mode, "appcontainer");
+  assert.equal(validateSandboxSpec(acSpec).ok, true);
+
+  // 1. resolveNetworkIsolationMetadata & buildWindowsRestrictedInvocation 诚实语义
+  assert.deepEqual(resolveNetworkIsolationMetadata({ spec: acSpec, backend: "windows-appcontainer" }), {
+    networkEnforcedByKernel: true,
+    networkIsolationMode: "kernel-none"
+  });
+  assert.deepEqual(
+    resolveNetworkIsolationMetadata({
+      spec: acSpec,
+      backend: "windows-restricted",
+      windowsNetworkIsolated: true
+    }),
+    {
+      networkEnforcedByKernel: true,
+      networkIsolationMode: "kernel-none"
+    }
+  );
+  assert.deepEqual(resolveNetworkIsolationMetadata({ spec: acSpec, backend: "windows-restricted" }), {
+    networkEnforcedByKernel: false,
+    networkIsolationMode: "unrestricted"
+  });
+  assert.deepEqual(
+    resolveNetworkIsolationMetadata({ spec: acSpec, backend: "windows-appcontainer", fallbackUsed: true }),
+    {
+      networkEnforcedByKernel: false,
+      networkIsolationMode: "unrestricted"
+    }
+  );
+
+  const allowSpec = createSandboxSpec({ cwd: root, projectRoot: root, tier: "os-sandbox", network: "allowlist" });
+  assert.deepEqual(
+    resolveNetworkIsolationMetadata({ spec: allowSpec, backend: "windows-appcontainer", proxyPort: 45123 }),
+    {
+      networkEnforcedByKernel: false,
+      networkIsolationMode: "proxy-env"
+    }
+  );
+
+  const acInv = buildWindowsRestrictedInvocation(acSpec, "powershell.exe", ["-NoProfile"], {
+    windowsNetworkIsolated: true
+  });
+  assert.equal(acInv.networkEnforcedByKernel, true);
+  assert.equal(acInv.networkIsolationMode, "kernel-none");
+  assert.equal(acInv.env.EQUAXIS_SANDBOX_TIER, "windows-appcontainer");
+
+  const rtInv = buildWindowsRestrictedInvocation(acSpec, "powershell.exe", ["-NoProfile"], {
+    engine: "windows-restricted-token"
+  });
+  assert.equal(rtInv.networkEnforcedByKernel, false);
+  assert.equal(rtInv.networkIsolationMode, "unrestricted");
+
+  // 2. probeWindowsNativeSandbox / probeSandboxEnvironments 透传 appContainer 与 networkIsolation
+  const makeMockNativeSpawn = (rpcHandler) => () => {
+    const child = new EventEmitter();
+    child.pid = 9901;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = {
+      destroyed: false,
+      write(chunk) {
+        for (const line of String(chunk).split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          const req = JSON.parse(line);
+          if (req.method === "sandbox.kill") continue;
+          const res = rpcHandler(req);
+          queueMicrotask(() => {
+            child.stdout.write(JSON.stringify({ id: req.id, ok: true, result: res }) + "\n");
+          });
+        }
+      },
+      end() {}
+    };
+    return child;
+  };
+
+  const mockProbe = await probeWindowsNativeSandbox({
+    platform: "win32",
+    explicitPath: path.join(root, "fake-equaxis-native.exe"),
+    existsSyncImpl: () => true,
+    spawnImpl: makeMockNativeSpawn(() => ({
+      supported: true,
+      kernelIsolated: true,
+      restrictedToken: true,
+      aclIsolation: true,
+      jobObject: true,
+      appContainer: true,
+      networkIsolation: true,
+      engine: "windows-restricted-token",
+      elevatedUser: "equaxis-sandbox",
+      elevatedUserReady: false,
+      detail: "AppContainer ready"
+    }))
+  });
+  assert.equal(mockProbe.available, true);
+  assert.equal(mockProbe.appContainer, true);
+  assert.equal(mockProbe.networkIsolation, true);
+
+  const fullMockProbe = await probeSandboxEnvironments({
+    platform: "win32",
+    nativeBinaryPath: path.join(root, "fake-equaxis-native.exe"),
+    existsSyncImpl: () => true,
+    execFileImpl: (_cmd, _args, _opts, cb) => cb(new Error("skip"), "", ""),
+    spawnImpl: makeMockNativeSpawn(() => ({
+      supported: true,
+      kernelIsolated: true,
+      restrictedToken: true,
+      aclIsolation: true,
+      jobObject: true,
+      appContainer: true,
+      networkIsolation: true,
+      engine: "windows-restricted-token",
+      detail: "AppContainer ready"
+    }))
+  });
+  assert.equal(fullMockProbe.byTier["os-sandbox"].appContainer, true);
+  assert.equal(fullMockProbe.byTier["os-sandbox"].networkIsolation, true);
+
+  // 3. execInWindowsNativeSandbox 传递 networkMode 并诚实透传内核断网或回退结果
+  let capturedParams = null;
+  const acExecRes = await execInWindowsNativeSandbox(acSpec, "cmd.exe", ["/C", "echo ok"], {
+    binaryPath: path.join(root, "fake-equaxis-native.exe"),
+    spawnImpl: makeMockNativeSpawn((req) => {
+      capturedParams = req.params;
+      return {
+        runId: req.params.runId,
+        exitCode: 0,
+        stdout: "ok\n",
+        stderr: "",
+        timedOut: false,
+        aborted: false,
+        durationMs: 12,
+        engine: "windows-appcontainer",
+        kernelIsolated: true,
+        networkEnforcedByKernel: true,
+        networkIsolationMode: "kernel-none",
+        aclCleaned: true
+      };
+    })
+  });
+  assert.equal(capturedParams.networkMode, "none");
+  assert.equal(capturedParams.windowsMode, "appcontainer");
+  assert.deepEqual(capturedParams.readOnlyPaths, [root]);
+  assert.equal(acExecRes.engine, "windows-appcontainer");
+  assert.equal(acExecRes.networkEnforcedByKernel, true);
+  assert.equal(acExecRes.networkIsolationMode, "kernel-none");
+
+  const rtFallbackExecRes = await execInWindowsNativeSandbox(acSpec, "node.exe", ["-v"], {
+    binaryPath: path.join(root, "fake-equaxis-native.exe"),
+    spawnImpl: makeMockNativeSpawn((req) => ({
+      runId: req.params.runId,
+      exitCode: 0,
+      stdout: "v24\n",
+      stderr: "",
+      timedOut: false,
+      aborted: false,
+      durationMs: 8,
+      engine: "windows-restricted-token",
+      kernelIsolated: true,
+      networkEnforcedByKernel: false,
+      networkIsolationMode: "unrestricted",
+      aclCleaned: true
+    }))
+  });
+  assert.equal(rtFallbackExecRes.engine, "windows-restricted-token");
+  assert.equal(rtFallbackExecRes.networkEnforcedByKernel, false);
+  assert.equal(rtFallbackExecRes.networkIsolationMode, "unrestricted");
+
+  // 4. executeInSandbox 使用自定义 spawnImpl 时未走原生内核隔离，不得虚标 networkEnforcedByKernel
+  const customSpawn = () => {
+    const child = new EventEmitter();
+    child.pid = 9902;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    queueMicrotask(() => {
+      child.stdout.end("ok");
+      child.stderr.end("");
+      child.emit("close", 0, null);
+    });
+    return child;
+  };
+  const nonNativeRes = await executeInSandbox(acSpec, {
+    platform: "win32",
+    probe: fullMockProbe,
+    spawnImpl: customSpawn,
+    command: "echo",
+    args: ["ok"]
+  });
+  assert.equal(nonNativeRes.kernelIsolated, false);
+  assert.equal(nonNativeRes.networkEnforcedByKernel, false);
+  assert.equal(nonNativeRes.networkIsolationMode, "unrestricted");
+
+  // 5. classifySandboxDenial 识别 Windows AppContainer WSAEACCES 内核断网报错
+  const acNetDenial = classifySandboxDenial({
+    exitCode: 1,
+    stderr: "An attempt was made to access a socket in a way forbidden by its access permissions (WSAEACCES)",
+    spec: acSpec,
+    command: "curl https://example.com"
+  });
+  assert.equal(acNetDenial?.kind, "network");
+  assert.equal(acNetDenial?.escalatable, true);
+  assert.equal(acNetDenial?.suggestedSpec?.network, "allowlist");
+  assert.deepEqual(acNetDenial?.suggestedSpec?.allowedHosts, ["example.com"]);
+});
+
+test(
+  "Windows live native AppContainer network=none enforces workspace ACL and blocks loopback/external TCP",
+  {
+    skip:
+      process.platform !== "win32" ||
+      (!process.env.EQUAXIS_REQUIRE_NATIVE_SANDBOX && !resolveNativeAccelerator({ repoRoot }).available
+        ? "equaxis-native.exe not built (set EQUAXIS_REQUIRE_NATIVE_SANDBOX=1 to require)"
+        : false)
+  },
+  async (t) => {
+    const probe = await probeSandboxEnvironments({ repoRoot });
+    const osTier = probe.byTier["os-sandbox"];
+    assert.equal(osTier.available, true);
+    assert.equal(osTier.kernelIsolated, true);
+    if (!osTier.appContainer) {
+      t.skip("Windows AppContainer policy unavailable on this host");
+      return;
+    }
+    assert.equal(osTier.networkIsolation, true);
+
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-win-ac-live-"));
+    const ws = path.join(base, "ws");
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const envPath = path.join(ws, ".env");
+    fs.writeFileSync(envPath, "TOKEN=secret\n", "utf8");
+    t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+
+    let acceptedCount = 0;
+    const server = net.createServer((socket) => {
+      acceptedCount += 1;
+      socket.destroy();
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => server.close(() => resolve())));
+    const port = server.address().port;
+
+    const noneSpec = createSandboxSpec({
+      cwd: ws,
+      projectRoot: ws,
+      tier: "os-sandbox",
+      writablePaths: [ws],
+      protectedPaths: [".env", ".git/"],
+      network: "none",
+      timeoutMs: 45_000
+    });
+
+    // 1. 工作区读写 + 真实启用 windows-appcontainer 与 kernel-none
+    const writeRes = await executeInSandbox(noneSpec, {
+      repoRoot,
+      command: "cmd.exe",
+      args: ["/C", "echo ac-live-ok>ac-live.txt && type ac-live.txt"]
+    });
+    assert.equal(writeRes.exitCode, 0, `stderr=${writeRes.stderr}`);
+    assert.equal(writeRes.engine, "windows-appcontainer");
+    assert.equal(writeRes.kernelIsolated, true);
+    assert.equal(writeRes.networkEnforcedByKernel, true);
+    assert.equal(writeRes.networkIsolationMode, "kernel-none");
+    assert.equal(fs.readFileSync(path.join(ws, "ac-live.txt"), "utf8").trim(), "ac-live-ok");
+
+    // 2. 越权写工作区外及 .env 被内核拒绝
+    const outRes = await executeInSandbox(noneSpec, {
+      repoRoot,
+      command: "cmd.exe",
+      args: ["/C", "echo leak>..\\outside\\ac-leak.txt"]
+    });
+    assert.notEqual(outRes.exitCode, 0);
+    assert.equal(outRes.engine, "windows-appcontainer");
+    assert.equal(outRes.networkEnforcedByKernel, true);
+    assert.equal(fs.existsSync(path.join(outside, "ac-leak.txt")), false);
+
+    const envRes = await executeInSandbox(noneSpec, {
+      repoRoot,
+      command: "cmd.exe",
+      args: ["/C", "echo hack>.env"]
+    });
+    assert.notEqual(envRes.exitCode, 0);
+    assert.equal(envRes.engine, "windows-appcontainer");
+    assert.equal(envRes.networkEnforcedByKernel, true);
+    assert.equal(fs.readFileSync(envPath, "utf8"), "TOKEN=secret\n");
+
+    // 3. 子进程 TCP 连接本机监听端口与外网 IP 被内核直接阻断
+    const psExe = path.join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe"
+    );
+    const tcpBlockScript =
+      `function Test-Blocked([System.Net.IPAddress]$ip, [int]$p) { ` +
+      `$s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); ` +
+      `try { $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint($ip, $p)), $null, $null); ` +
+      `if ($ar.AsyncWaitHandle.WaitOne(800)) { $s.EndConnect($ar); return 'CONNECTED' }; return 'KERNEL_DROP_TIMEOUT' } ` +
+      `catch { return ('SOCKET_ERR:' + $_.Exception.Message) } finally { $s.Close() } }; ` +
+      `$r1 = Test-Blocked ([System.Net.IPAddress]::Loopback) ${port}; ` +
+      `$r2 = Test-Blocked ([System.Net.IPAddress]::Parse('1.1.1.1')) 80; ` +
+      `Write-Output ('LOOP=' + $r1); Write-Output ('EXT=' + $r2); ` +
+      `if ($r1 -eq 'CONNECTED' -or $r2 -eq 'CONNECTED') { exit 10 }; exit 42`;
+
+    const netRes = await executeInSandbox(noneSpec, {
+      repoRoot,
+      command: psExe,
+      args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", tcpBlockScript]
+    });
+    assert.equal(netRes.exitCode, 42, `stdout=${netRes.stdout} stderr=${netRes.stderr}`);
+    assert.equal(netRes.engine, "windows-appcontainer");
+    assert.equal(netRes.kernelIsolated, true);
+    assert.equal(netRes.networkEnforcedByKernel, true);
+    assert.equal(netRes.networkIsolationMode, "kernel-none");
+    assert.equal(acceptedCount, 0, "AppContainer network=none must never connect to local TCP listener");
+
+    // 4. network=full 回退 Restricted Token 并诚实上报 unrestricted（同时验证本机监听端口本身可达）
+    const fullSpec = createSandboxSpec({
+      cwd: ws,
+      projectRoot: ws,
+      tier: "os-sandbox",
+      writablePaths: [ws],
+      network: "full",
+      timeoutMs: 45_000
+    });
+    const fullNetScript =
+      `$s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); ` +
+      `try { $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback, ${port})), $null, $null); ` +
+      `if (-not $ar.AsyncWaitHandle.WaitOne(5000)) { [Console]::Error.WriteLine('FULL_NET_TIMEOUT'); exit 2 }; ` +
+      `$s.EndConnect($ar); [Console]::WriteLine('FULL_NET_OK'); exit 0 } ` +
+      `catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 1 } finally { $s.Close() }`;
+    const fullRes = await executeInSandbox(fullSpec, {
+      repoRoot,
+      command: psExe,
+      args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", fullNetScript]
+    });
+    assert.equal(fullRes.exitCode, 0, `stdout=${fullRes.stdout} stderr=${fullRes.stderr}`);
+    assert.equal(fullRes.engine, "windows-restricted-token");
+    assert.equal(fullRes.networkEnforcedByKernel, false);
+    assert.equal(fullRes.networkIsolationMode, "unrestricted");
+    assert.ok(acceptedCount >= 1);
   }
 );

@@ -269,6 +269,8 @@ export async function probeWindowsNativeSandbox({
     return {
       available: false,
       kernelIsolated: false,
+      appContainer: false,
+      networkIsolation: false,
       engine: "unsupported",
       binary: null,
       elevatedUser,
@@ -282,6 +284,8 @@ export async function probeWindowsNativeSandbox({
     return {
       available: false,
       kernelIsolated: false,
+      appContainer: false,
+      networkIsolation: false,
       engine: "win-restricted",
       binary: null,
       elevatedUser,
@@ -298,12 +302,16 @@ export async function probeWindowsNativeSandbox({
       spawnImpl,
       timeoutMs: 3500
     });
+    const appContainer = Boolean(res?.appContainer);
+    const networkIsolation = Boolean(res?.networkIsolation ?? res?.appContainer);
     return {
       available: Boolean(res?.supported),
       kernelIsolated: Boolean(res?.kernelIsolated),
       restrictedToken: Boolean(res?.restrictedToken),
       aclIsolation: Boolean(res?.aclIsolation),
       jobObject: Boolean(res?.jobObject),
+      appContainer,
+      networkIsolation,
       engine: String(res?.engine ?? "windows-restricted-token"),
       binary: acc.binaryPath,
       elevatedUser: String(res?.elevatedUser ?? elevatedUser),
@@ -314,6 +322,8 @@ export async function probeWindowsNativeSandbox({
     return {
       available: false,
       kernelIsolated: false,
+      appContainer: false,
+      networkIsolation: false,
       engine: "win-restricted",
       binary: acc.binaryPath,
       elevatedUser,
@@ -356,11 +366,14 @@ export async function execInWindowsNativeSandbox(
       args: Array.isArray(args) ? args.map(String) : [],
       cwd: spec.cwd,
       writablePaths: spec.writablePaths ?? [],
+      readOnlyPaths: spec.readOnlyPaths ?? [],
       protectedPaths: protectedTargets,
       isolatedTempDir: isolatedTempDir ?? undefined,
       env: Object.fromEntries(
         Object.entries(env).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])
       ),
+      networkMode: spec.network ?? "full",
+      windowsMode: winCfg.mode ?? "auto",
       timeoutMs: spec.timeoutMs ?? 60_000,
       cleanupAclOnExit: winCfg.cleanupAclOnExit !== false,
       maxProcesses: winCfg.maxProcesses ?? 64,
@@ -372,6 +385,11 @@ export async function execInWindowsNativeSandbox(
     onData
   });
 
+  const networkEnforcedByKernel = Boolean(result?.networkEnforcedByKernel);
+  const networkIsolationMode = String(
+    result?.networkIsolationMode ?? (networkEnforcedByKernel ? "kernel-none" : "unrestricted")
+  );
+
   return {
     exitCode: typeof result?.exitCode === "number" ? result.exitCode : 1,
     stdout: String(result?.stdout ?? ""),
@@ -381,6 +399,8 @@ export async function execInWindowsNativeSandbox(
     durationMs: Number(result?.durationMs ?? 0),
     engine: String(result?.engine ?? "windows-restricted-token"),
     kernelIsolated: Boolean(result?.kernelIsolated),
+    networkEnforcedByKernel,
+    networkIsolationMode,
     aclCleaned: Boolean(result?.aclCleaned)
   };
 }

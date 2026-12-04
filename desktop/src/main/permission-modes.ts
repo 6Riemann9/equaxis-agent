@@ -15,6 +15,7 @@ export const ISOLATED_SANDBOX_BACKENDS = new Set([
   "bwrap",
   "seatbelt",
   "windows-restricted-token",
+  "windows-appcontainer",
   "container",
   "docker",
   "podman",
