@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileCode,
+  Loader2,
   Lock,
   MessageSquarePlus,
   Play,
@@ -19,8 +20,10 @@ import {
   X
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
+import { formatElapsedCompact } from "../lib/agent-activity";
 import { translate } from "../lib/i18n";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
+import { AgentActivityBar } from "./AgentActivityBar";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
@@ -39,6 +42,8 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
   const [expanded, setExpanded] = useState(
     tool.status === "error" || verbosity === "verbose"
   );
+  const mountTimeRef = useRef<number>(Date.now());
+  const [now, setNow] = useState<number>(() => Date.now());
 
   useEffect(() => {
     if (verbosity === "verbose") {
@@ -48,9 +53,20 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
     }
   }, [verbosity, tool.status]);
 
+  useEffect(() => {
+    if (tool.status !== "running") return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => {
+      setNow(Date.now());
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [tool.status, tool.startedAt]);
+
+  const runningElapsedMs = Math.max(0, now - (tool.startedAt ?? mountTimeRef.current));
+
   const statusColor =
     tool.status === "running"
-      ? "text-[var(--accent-primary)] border-[var(--accent-primary)]/30 bg-[var(--accent-soft)]"
+      ? "text-[var(--status-ok)] border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)]"
       : tool.status === "error"
         ? "text-[var(--status-danger)] border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)]"
         : "text-[var(--status-ok)] border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)]";
@@ -63,7 +79,13 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         : translate(locale, "toolDone");
 
   return (
-    <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80">
+    <div
+      className={`overflow-hidden rounded-xl border bg-[var(--bg-surface)]/80 ${
+        tool.status === "running"
+          ? "border-[var(--status-ok)]/40"
+          : "border-[var(--border-subtle)]"
+      }`}
+    >
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
@@ -75,7 +97,11 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           )}
-          <Wrench className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+          {tool.status === "running" ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--status-ok)]" />
+          ) : (
+            <Wrench className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+          )}
           <span className="font-mono font-semibold text-[var(--text-primary)]">{tool.name}</span>
           {tool.argsSummary && (
             <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
@@ -85,12 +111,23 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {typeof tool.durationMs === "number" && (
-            <span className="tabular-nums font-mono text-[10.5px] text-[var(--text-muted)]">
-              {tool.durationMs}ms
+          {tool.status === "running" ? (
+            <span className="tabular-nums font-mono text-[10.5px] text-[var(--status-ok)]">
+              {formatElapsedCompact(runningElapsedMs)}
             </span>
+          ) : (
+            typeof tool.durationMs === "number" && (
+              <span className="tabular-nums font-mono text-[10.5px] text-[var(--text-muted)]">
+                {tool.durationMs}ms
+              </span>
+            )
           )}
-          <span className={`rounded border px-1.5 py-0.2 text-[10px] font-medium ${statusColor}`}>
+          <span
+            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.2 text-[10px] font-medium ${statusColor}`}
+          >
+            {tool.status === "running" && (
+              <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+            )}
             {statusText}
           </span>
         </div>
@@ -100,6 +137,12 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         <pre className="max-h-60 overflow-auto border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
           {tool.output}
         </pre>
+      )}
+      {expanded && !tool.output && tool.status === "running" && (
+        <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-mono text-[11px] text-[var(--text-muted)]">
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--status-ok)]" />
+          <span>{locale === "zh" ? "等待命令输出…" : "Waiting for command output…"}</span>
+        </div>
       )}
     </div>
   );
@@ -271,9 +314,23 @@ const MessageRow: React.FC<{
             </span>
           )}
           {message.streaming && (
-            <span className="inline-flex items-center gap-1.5 text-[10.5px] text-[var(--accent-primary)]">
-              <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
-              {locale === "zh" ? "生成中" : "streaming"}
+            <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--status-ok)]">
+              <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+              {message.tools?.some((t) => t.status === "running")
+                ? locale === "zh"
+                  ? "执行工具中"
+                  : "Running tool"
+                : message.text.trim().length > 0
+                  ? locale === "zh"
+                    ? "生成中"
+                    : "Generating"
+                  : (message.thinking ?? "").trim().length > 0 && (message.tools?.length ?? 0) === 0
+                    ? locale === "zh"
+                      ? "思考中"
+                      : "Thinking"
+                    : locale === "zh"
+                      ? "生成中"
+                      : "Generating"}
             </span>
           )}
         </div>
@@ -403,6 +460,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
 
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
+  const abortAgent = useDesktopStore((s) => s.abortAgent);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
@@ -604,6 +662,19 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             <ArrowDown className="h-3 w-3 text-[var(--accent-primary)]" />
             {translate(locale, "jumpBottom")}
           </button>
+        </div>
+      )}
+
+      {/* Live Agent Activity Bar */}
+      {!isSplitCompare && Boolean(targetSession?.isRunning) && (
+        <div className="shrink-0 px-4 pb-2">
+          <AgentActivityBar
+            isRunning={Boolean(targetSession?.isRunning)}
+            messages={messages}
+            locale={locale}
+            widthClass={widthClass}
+            onAbort={() => void abortAgent()}
+          />
         </div>
       )}
 

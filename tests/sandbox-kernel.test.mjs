@@ -33,6 +33,7 @@ import {
   executeInSandbox,
   inspectWorktreeDirty,
   isLoopbackIp,
+  isMsysBashShell,
   isPrivateOrReservedIp,
   listCheckpoints,
   matchAllowedHost,
@@ -43,7 +44,8 @@ import {
   removeWorktree,
   resolveNativeAccelerator,
   resolveNetworkIsolationMetadata,
-  syncWorktreeIncludes
+  syncWorktreeIncludes,
+  wrapCommandForWindowsSandboxPowerShell
 } from "#sandbox";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -1204,3 +1206,93 @@ test("cross-platform networkEnforcedByKernel/networkIsolationMode matrix and con
   assert.equal(sessRes.networkIsolationMode, "proxy-env");
   await ctrSessNoGw.dispose();
 });
+
+test("isMsysBashShell and wrapCommandForWindowsSandboxPowerShell handle Windows os-sandbox routing", () => {
+  assert.equal(isMsysBashShell({ shell: "C:\\Program Files\\Git\\bin\\bash.exe", kind: "bash" }), true);
+  assert.equal(isMsysBashShell({ shell: "C:/msys64/usr/bin/bash.exe", kind: "sh" }), true);
+  assert.equal(isMsysBashShell({ shell: "C:\\Windows\\System32\\bash.exe", kind: "sh" }), false);
+  assert.equal(
+    isMsysBashShell({
+      shell: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      kind: "powershell"
+    }),
+    false
+  );
+
+  const wrapped = wrapCommandForWindowsSandboxPowerShell("ls -la");
+  assert.match(wrapped, /OutputEncoding = \[System\.Text\.Encoding\]::UTF8/);
+  assert.match(wrapped, /Remove-Item Alias:ls/);
+  assert.match(wrapped, /function ls \{/);
+  assert.equal(wrapped.endsWith("\nls -la"), true);
+});
+
+test(
+  "Windows createPiBashOperations routes MSYS Git Bash to PowerShell under os-sandbox and skips heavy node_modules / executables",
+  {
+    skip:
+      process.platform !== "win32" ||
+      (!process.env.EQUAXIS_REQUIRE_NATIVE_SANDBOX && !resolveNativeAccelerator({ repoRoot }).available
+        ? "equaxis-native.exe not built"
+        : false)
+  },
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-win-ps-route-"));
+    const ws = path.join(base, "ws");
+    const outside = path.join(base, "outside");
+    const nm = path.join(ws, "node_modules");
+    const binDir = path.join(ws, "bin");
+    fs.mkdirSync(nm, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    for (let i = 0; i < 600; i += 1) {
+      fs.writeFileSync(path.join(nm, `dep_${i}.js`), "module.exports = 1;\n", "utf8");
+    }
+    const fakeExe = path.join(binDir, "tool.exe");
+    fs.writeFileSync(fakeExe, "MZ", "utf8");
+    const envPath = path.join(ws, ".env");
+    fs.writeFileSync(envPath, "API_KEY=keep\n", "utf8");
+    fs.writeFileSync(path.join(ws, "sample.txt"), "hello\n", "utf8");
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+    const session = createSandboxSession({ platform: "win32", repoRoot });
+    t.after(() => session.dispose());
+
+    const ops = session.createPiBashOperations({
+      resolveSpec: (cwd) =>
+        createSandboxSpec({
+          cwd,
+          projectRoot: ws,
+          tier: "os-sandbox",
+          writablePaths: [ws],
+          protectedPaths: [".env", ".git/"],
+          network: "full",
+          timeoutMs: 15_000
+        }),
+      resolveShell: () => ({ shell: "C:\\Program Files\\Git\\bin\\bash.exe", args: ["-c"], kind: "bash" })
+    });
+
+    const outChunks = [];
+    const t0 = Date.now();
+    const resOk = await ops.exec("ls -la; Set-Content -Path 'created.txt' -Value 'ok' -NoNewline", ws, {
+      onData: (b) => outChunks.push(b)
+    });
+    const elapsedMs = Date.now() - t0;
+    const output = Buffer.concat(outChunks).toString("utf8");
+
+    assert.equal(resOk.exitCode, 0, `output=${output}`);
+    assert.ok(elapsedMs < 5_000, `expected <5000ms on large repo, took ${elapsedMs}ms`);
+    assert.match(output, /sample\.txt/);
+    assert.equal(fs.readFileSync(path.join(ws, "created.txt"), "utf8"), "ok");
+
+    // 尝试写工作区外 -> 被拦截
+    await ops.exec("Set-Content -Path '..\\outside\\leak.txt' -Value 'leak'", ws, {});
+    assert.equal(fs.existsSync(path.join(outside, "leak.txt")), false);
+
+    // 尝试覆写受保护 .env -> 被拦截
+    await ops.exec("Set-Content -Path '.env' -Value 'HACK'", ws, {});
+    assert.equal(fs.readFileSync(envPath, "utf8"), "API_KEY=keep\n");
+
+    const exeIcacls = execFileSync("icacls", [fakeExe], { encoding: "utf8" });
+    assert.equal(exeIcacls.includes("Low Mandatory Level"), false);
+  }
+);

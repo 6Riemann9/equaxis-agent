@@ -36,6 +36,7 @@ import {
   type SlashCommandItem,
   type SshHostEntry,
   type ThemePreference,
+  type ToolExecutionCard,
   type TopNavMode,
   type TranscriptWidthOption,
   type UpdateCheckResult,
@@ -2259,13 +2260,21 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
           nextSessions = state.sessions.map((s) =>
             s.id === sessionId ? { ...s, isRunning: event.isRunning } : s
           );
+          if (!event.isRunning) {
+            nextMessages = prevMessages.map((m) =>
+              m.streaming ? { ...m, streaming: false } : m
+            );
+          }
           break;
         }
         case "message_start": {
           const exists = prevMessages.some((m) => m.id === event.messageId);
           if (!exists) {
+            const settled = prevMessages.map((m) =>
+              m.streaming ? { ...m, streaming: false } : m
+            );
             nextMessages = [
-              ...prevMessages,
+              ...settled,
               {
                 id: event.messageId,
                 role: "assistant",
@@ -2324,6 +2333,10 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
           break;
         }
         case "tool_start": {
+          const toolWithStart: ToolExecutionCard = {
+            ...event.tool,
+            startedAt: event.tool.startedAt ?? Date.now()
+          };
           const idx = prevMessages.findIndex((m) => m.id === event.messageId);
           if (idx === -1) {
             nextMessages = [
@@ -2332,7 +2345,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
                 id: event.messageId,
                 role: "assistant",
                 text: "",
-                tools: [event.tool],
+                tools: [toolWithStart],
                 timestamp: Date.now(),
                 streaming: true
               }
@@ -2341,18 +2354,20 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
             nextMessages = prevMessages.map((m, i) => {
               if (i !== idx) return m;
               const tools = m.tools ?? [];
-              const existing = tools.some((t) => t.id === event.tool.id);
+              const existing = tools.some((t) => t.id === toolWithStart.id);
               return {
                 ...m,
+                streaming: true,
                 tools: existing
-                  ? tools.map((t) => (t.id === event.tool.id ? event.tool : t))
-                  : [...tools, event.tool]
+                  ? tools.map((t) => (t.id === toolWithStart.id ? toolWithStart : t))
+                  : [...tools, toolWithStart]
               };
             });
           }
           break;
         }
         case "tool_update": {
+          if (!event.output) break;
           nextMessages = prevMessages.map((m) => {
             if (m.id !== event.messageId || !m.tools) return m;
             return {
@@ -2374,7 +2389,7 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
                   ? {
                       ...t,
                       status: event.status,
-                      output: event.output ?? t.output,
+                      output: event.output && event.output.length > 0 ? event.output : t.output,
                       durationMs: event.durationMs ?? t.durationMs
                     }
                   : t
@@ -2386,7 +2401,11 @@ export const useDesktopStore = create<DesktopState>((set, get) => ({
         case "message_end": {
           nextMessages = prevMessages.map((m) =>
             m.id === event.messageId
-              ? { ...m, streaming: false, planPending: event.planPending ?? m.planPending }
+              ? {
+                  ...m,
+                  streaming: Boolean(event.expectingTools),
+                  planPending: event.planPending ?? m.planPending
+                }
               : m
           );
           break;
