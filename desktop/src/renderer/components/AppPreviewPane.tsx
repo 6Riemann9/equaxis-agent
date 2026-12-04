@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertCircle,
   Check,
   ChevronDown,
+  Code2,
   CornerDownLeft,
   ExternalLink,
   Globe,
@@ -12,6 +14,7 @@ import {
   RefreshCw,
   Send,
   Settings,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   Square,
@@ -21,8 +24,18 @@ import {
   X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import {
+  BUILTIN_MCP_APP_SAMPLES,
+  formatMcpAppBytes,
+  MCP_APP_ALLOWED_MIME_TYPES,
+  MCP_APP_MAX_HTML_BYTES,
+  validateMcpAppResource,
+  type McpAppBridgeMessage,
+  type McpAppResourceInput
+} from "../lib/mcp-apps";
 import { pickPreviewDevScripts } from "../lib/mini-pane-layout";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { McpAppSandboxView } from "./McpAppSandboxView";
 
 export interface AppPreviewPaneProps {
   compact?: boolean;
@@ -30,6 +43,69 @@ export interface AppPreviewPaneProps {
 }
 
 type ViewportKind = "desktop" | "tablet" | "mobile";
+type PreviewSurfaceMode = "web" | "mcp-app";
+type McpAppSourceKind = "sample" | "custom";
+
+interface McpBridgeEventEntry {
+  id: string;
+  timestamp: number;
+  message: McpAppBridgeMessage;
+}
+
+const DEFAULT_CUSTOM_MCP_HTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Custom MCP App</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    .card {
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 10px;
+      padding: 14px;
+      background: #1e293b;
+    }
+    p {
+      margin: 6px 0 0;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #94a3b8;
+    }
+    button {
+      margin-top: 12px;
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid #38bdf8;
+      background: #0284c7;
+      color: #ffffff;
+      font-size: 12px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <strong>自定义 MCP App（ui://）沙箱组件</strong>
+    <p>运行于 sandbox="allow-scripts" 与严格 CSP 隔离中，仅允许经 nonce 校验的受控动作消息。</p>
+    <button type="button" id="ping-btn">发送示例动作 (mcp:action)</button>
+  </div>
+  <script>
+    document.getElementById("ping-btn").addEventListener("click", function () {
+      if (window.EquaxisMcpApp) {
+        window.EquaxisMcpApp.action("custom_widget_ping", { at: Date.now() });
+        window.EquaxisMcpApp.notify("success", "已通过 nonce 校验向宿主发送动作");
+      }
+    });
+  </script>
+</body>
+</html>`;
 
 const VIEWPORT_WIDTHS: Record<ViewportKind, string> = {
   desktop: "100%",
@@ -37,8 +113,15 @@ const VIEWPORT_WIDTHS: Record<ViewportKind, string> = {
   mobile: "390px"
 };
 
+const VIEWPORT_OPTIONS = [
+  { id: "desktop", icon: Monitor, labelZh: "桌面端", labelEn: "Desktop" },
+  { id: "tablet", icon: Tablet, labelZh: "平板", labelEn: "Tablet" },
+  { id: "mobile", icon: Smartphone, labelZh: "移动端", labelEn: "Mobile" }
+] as const;
+
 export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false, onRestore }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const theme = useDesktopStore((s) => s.theme);
   const cwd = useDesktopStore((s) => s.cwd);
   const previewState = useDesktopStore((s) => s.previewState);
   const startPreview = useDesktopStore((s) => s.startPreview);
@@ -65,6 +148,27 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const [addressInput, setAddressInput] = useState(previewState?.url ?? "");
   const [navigating, setNavigating] = useState(false);
   const [addressError, setAddressError] = useState<string | null>(null);
+
+  // MCP App 沙箱模式本地状态（与原有 Web/Dev Server 预览完全正交）
+  const [surfaceMode, setSurfaceMode] = useState<PreviewSurfaceMode>("web");
+  const [mcpSourceKind, setMcpSourceKind] = useState<McpAppSourceKind>("sample");
+  const [selectedSampleId, setSelectedSampleId] = useState<string>(
+    BUILTIN_MCP_APP_SAMPLES[0]?.id ?? "runtime-metrics"
+  );
+  const [customUri, setCustomUri] = useState("ui://custom/playground");
+  const [customMimeChoice, setCustomMimeChoice] = useState<string>("text/html+mcp");
+  const [customMimeText, setCustomMimeText] = useState("text/html+mcp");
+  const [customHtml, setCustomHtml] = useState(DEFAULT_CUSTOM_MCP_HTML);
+  const [appliedCustomResource, setAppliedCustomResource] = useState<McpAppResourceInput>({
+    uri: "ui://custom/playground",
+    mimeType: "text/html+mcp",
+    html: DEFAULT_CUSTOM_MCP_HTML,
+    title: "Custom MCP App"
+  });
+  const [customEditorExpanded, setCustomEditorExpanded] = useState(true);
+  const [showMcpEvents, setShowMcpEvents] = useState(true);
+  const [mcpEvents, setMcpEvents] = useState<McpBridgeEventEntry[]>([]);
+  const mcpEventSeqRef = useRef(0);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const miniPreviewBoxRef = useRef<HTMLDivElement>(null);
@@ -117,6 +221,79 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const isRunning = status === "running";
   const isStarting = status === "starting";
   const hasUrl = Boolean(previewState?.url);
+
+  const activeSample = useMemo(
+    () =>
+      BUILTIN_MCP_APP_SAMPLES.find((item) => item.id === selectedSampleId) ??
+      BUILTIN_MCP_APP_SAMPLES[0],
+    [selectedSampleId]
+  );
+
+  const effectiveCustomMime =
+    customMimeChoice === "__custom__" ? customMimeText.trim() : customMimeChoice;
+
+  const draftCustomResource = useMemo<McpAppResourceInput>(
+    () => ({
+      uri: customUri.trim(),
+      mimeType: effectiveCustomMime,
+      html: customHtml,
+      title: "Custom MCP App"
+    }),
+    [customUri, effectiveCustomMime, customHtml]
+  );
+
+  const draftCustomValidation = useMemo(
+    () => validateMcpAppResource(draftCustomResource),
+    [draftCustomResource]
+  );
+
+  const activeMcpResource = useMemo<McpAppResourceInput>(() => {
+    if (mcpSourceKind === "sample") {
+      return {
+        uri: activeSample.uri,
+        mimeType: activeSample.mimeType,
+        html: activeSample.html,
+        title: isZh ? activeSample.titleZh : activeSample.title
+      };
+    }
+    return appliedCustomResource;
+  }, [mcpSourceKind, activeSample, appliedCustomResource, isZh]);
+
+  const handleMcpBridgeMessage = useCallback((message: McpAppBridgeMessage) => {
+    mcpEventSeqRef.current += 1;
+    const entry: McpBridgeEventEntry = {
+      id: `mcp-ev-${Date.now()}-${mcpEventSeqRef.current}`,
+      timestamp: Date.now(),
+      message
+    };
+    setMcpEvents((prev) => [entry, ...prev].slice(0, 80));
+  }, []);
+
+  const handleApplyCustomMcpResource = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setAppliedCustomResource({
+      uri: customUri.trim(),
+      mimeType: effectiveCustomMime,
+      html: customHtml,
+      title: "Custom MCP App"
+    });
+    setMcpSourceKind("custom");
+  };
+
+  const handleCloneSampleToCustom = () => {
+    setCustomUri(activeSample.uri);
+    setCustomMimeChoice(activeSample.mimeType);
+    setCustomMimeText(activeSample.mimeType);
+    setCustomHtml(activeSample.html);
+    setAppliedCustomResource({
+      uri: activeSample.uri,
+      mimeType: activeSample.mimeType,
+      html: activeSample.html,
+      title: isZh ? activeSample.titleZh : activeSample.title
+    });
+    setMcpSourceKind("custom");
+    setCustomEditorExpanded(true);
+  };
 
   useEffect(() => {
     if (!compact || !isRunning || !hasUrl) return;
@@ -338,6 +515,26 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
     );
   }
 
+  const viewportSwitcher = (
+    <div className="flex h-7 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+      {VIEWPORT_OPTIONS.map(({ id, icon: Icon, labelZh, labelEn }) => (
+        <button
+          key={id}
+          type="button"
+          onClick={() => setViewport(id)}
+          title={isZh ? labelZh : labelEn}
+          className={`rounded p-1 transition ${
+            viewport === id
+              ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <Icon className="h-3.5 w-3.5" />
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Compact Browser-Style Control Bar */}
@@ -459,6 +656,25 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               <button
                 type="button"
                 onClick={() => {
+                  setSurfaceMode((prev) => (prev === "web" ? "mcp-app" : "web"));
+                  setMenuOpen(false);
+                }}
+                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+              >
+                <span className="flex items-center gap-2">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <span>{isZh ? "MCP App 沙箱模式" : "MCP App Sandbox"}</span>
+                </span>
+                {surfaceMode === "mcp-app" ? (
+                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                ) : null}
+              </button>
+
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                onClick={() => {
                   setMenuOpen(false);
                   openSettingsAt("code");
                 }}
@@ -471,337 +687,668 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
           ) : null}
         </div>
 
-        {/* Address Bar Pill */}
-        <form
-          onSubmit={(e) => void handleNavigateSubmit(e)}
-          className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs focus-within:border-[var(--accent-primary)]/60"
-        >
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              isRunning
-                ? "bg-[var(--accent-primary)]"
-                : isStarting || navigating
-                  ? "animate-pulse bg-[var(--status-warn)]"
-                  : status === "error" || addressError
-                    ? "bg-[var(--status-danger)]"
-                    : "bg-[var(--text-muted)]/50"
-            }`}
-          />
-          <input
-            type="text"
-            data-testid="preview-address-input"
-            value={addressInput}
-            onChange={(e) => {
-              setAddressInput(e.target.value);
-              if (addressError) setAddressError(null);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                setAddressInput(previewState?.url ?? "");
-                setAddressError(null);
-                e.currentTarget.blur();
-              }
-            }}
-            disabled={!cwd || navigating}
-            placeholder={
-              isZh
-                ? "输入 localhost 地址或本地 HTML 路径（如 snake.html）..."
-                : "Enter localhost URL or local HTML path (e.g. snake.html)..."
-            }
-            className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-          />
-          {previewState?.mode === "static" && previewState?.targetPath ? (
-            <span
-              title={previewState.targetPath}
-              className="hidden max-w-[140px] shrink-0 truncate rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)] md:inline"
-            >
-              {previewState.targetPath}
-            </span>
-          ) : null}
-          <button
-            type="submit"
-            data-testid="preview-address-go-btn"
-            disabled={!addressInput.trim() || navigating || !cwd}
-            title={isZh ? "打开地址或本地文件" : "Open URL or local file"}
-            className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-35"
-          >
-            <CornerDownLeft className="h-3 w-3" />
-          </button>
-          {previewState?.url ? (
-            <button
-              type="button"
-              onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
-              title={isZh ? "在系统浏览器中打开" : "Open externally"}
-              className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <ExternalLink className="h-3 w-3" />
-            </button>
-          ) : null}
-        </form>
-
-        {/* Right Controls: Start/Stop, Viewport, Refresh, Feed Logs */}
-        <div className="flex shrink-0 items-center gap-1">
-          {isRunning || isStarting ? (
-            <button
-              type="button"
-              onClick={() => void stopPreview()}
-              title={isZh ? "停止预览服务" : "Stop dev server"}
-              className="flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition hover:bg-[var(--status-danger)]/20"
-            >
-              <Square className="h-3 w-3 fill-current" />
-              <span className="hidden sm:inline">{isZh ? "停止" : "Stop"}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleStart()}
-              disabled={scripts.length === 0}
-              title={isZh ? "启动预览服务" : "Start dev server"}
-              className="flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play className="h-3 w-3 fill-current" />
-              <span className="hidden sm:inline">{isZh ? "启动" : "Start"}</span>
-            </button>
-          )}
-
-          <div className="flex h-7 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
-            {(
-              [
-                { id: "desktop", icon: Monitor, label: isZh ? "桌面端" : "Desktop" },
-                { id: "tablet", icon: Tablet, label: isZh ? "平板" : "Tablet" },
-                { id: "mobile", icon: Smartphone, label: isZh ? "移动端" : "Mobile" }
-              ] as const
-            ).map(({ id, icon: Icon, label }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setViewport(id)}
-                title={label}
-                className={`rounded p-1 transition ${
-                  viewport === id
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setReloadEpoch((v) => v + 1)}
-            disabled={!hasUrl}
-            title={isZh ? "刷新预览视图" : "Reload preview"}
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleFeedLogs()}
-            disabled={visibleLogs.length === 0}
-            title={isZh ? "发送最近日志给 Agent 排查" : "Send logs to Agent"}
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)] disabled:opacity-40"
-          >
-            <Send className="h-3.5 w-3.5" />
-          </button>
-
-          {isRunning && previewState?.url ? (
-            <button
-              type="button"
-              data-testid="preview-agent-inspect-btn"
-              onClick={() => void handleAgentInspect()}
-              disabled={inspecting}
-              title={
-                isZh
-                  ? "引导 Agent 通过 CDP 观测预览页面并联合控制台报错自动修复"
-                  : "Ask Agent to inspect preview via CDP and auto-fix issues"
-              }
-              className="flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:opacity-40"
-            >
-              <Sparkles className="h-3 w-3 shrink-0" />
-              <span>{isZh ? "Agent 自检" : "Agent Inspect"}</span>
-            </button>
-          ) : null}
-
-          <button
-            type="button"
-            data-testid="preview-browser-btn"
-            onClick={() => {
-              if (hasUrl && previewState?.url && browserMode !== "disabled") {
-                void getDesktopClient()
-                  .browserNavigate({ url: previewState.url })
-                  .catch(() => openSettingsAt("browser"));
-              } else {
-                openSettingsAt("browser");
-              }
-            }}
-            title={
-              hasUrl && browserMode !== "disabled"
-                ? isZh
-                  ? "在 Equaxis 托管/CDP 浏览器中打开预览页"
-                  : "Open preview URL in Equaxis Browser"
-                : isZh
-                  ? "配置托管浏览器与 CDP 设置"
-                  : "Configure Browser Settings"
-            }
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)]"
-          >
-            <Globe className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {addressError ? (
+        {/* 预览模式切换：网页/Dev Server 预览 vs MCP App (ui://) 安全沙箱 */}
         <div
-          data-testid="preview-address-error"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[11px] text-[var(--status-danger)]"
+          role="tablist"
+          aria-label={isZh ? "预览模式" : "Preview mode"}
+          className="flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
         >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">{addressError}</span>
-          </span>
           <button
             type="button"
-            onClick={() => setAddressError(null)}
-            className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/20"
+            role="tab"
+            aria-selected={surfaceMode === "web"}
+            data-testid="preview-mode-web-btn"
+            onClick={() => setSurfaceMode("web")}
+            className={`flex h-full items-center gap-1 rounded px-2 font-medium transition ${
+              surfaceMode === "web"
+                ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            }`}
           >
-            <X className="h-3 w-3" />
+            <Globe className="h-3 w-3 shrink-0" />
+            <span className="hidden md:inline">{isZh ? "网页预览" : "Web"}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={surfaceMode === "mcp-app"}
+            data-testid="preview-mode-mcp-app-btn"
+            onClick={() => setSurfaceMode("mcp-app")}
+            className={`flex h-full items-center gap-1 rounded px-2 font-medium transition ${
+              surfaceMode === "mcp-app"
+                ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <ShieldCheck className="h-3 w-3 shrink-0" />
+            <span>{isZh ? "MCP App 沙箱" : "MCP App"}</span>
           </button>
         </div>
-      ) : null}
 
-      {/* Main Preview Canvas or Empty State */}
-      <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto bg-[var(--bg-canvas)] p-3">
-        {isRunning && previewState?.url ? (
-          <div
-            style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}
-            className="h-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-white shadow-lg transition-all duration-200"
-          >
-            <iframe
-              key={`${previewState.url}-${previewState.revision ?? 0}-${reloadEpoch}`}
-              src={previewState.url}
-              title="App Live Preview"
-              className="h-full w-full border-0 bg-white"
-              sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
-            />
-          </div>
-        ) : (
-          <div className="mx-auto flex max-w-sm flex-col items-center text-center">
-            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)]">
-              <Globe className="h-5 w-5" />
-            </div>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-              {isZh ? "预览你的应用" : "Preview your app"}
-            </h3>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-              {isZh
-                ? "启动开发服务器，或在上方地址栏输入 localhost 地址 / 本地 HTML 文件路径预览"
-                : "Start a dev server, or enter a localhost URL / local HTML path above"}
-            </p>
+        {surfaceMode === "web" ? (
+          <>
+            {/* Address Bar Pill */}
+            <form
+              onSubmit={(e) => void handleNavigateSubmit(e)}
+              className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs focus-within:border-[var(--accent-primary)]/60"
+            >
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  isRunning
+                    ? "bg-[var(--accent-primary)]"
+                    : isStarting || navigating
+                      ? "animate-pulse bg-[var(--status-warn)]"
+                      : status === "error" || addressError
+                        ? "bg-[var(--status-danger)]"
+                        : "bg-[var(--text-muted)]/50"
+                }`}
+              />
+              <input
+                type="text"
+                data-testid="preview-address-input"
+                value={addressInput}
+                onChange={(e) => {
+                  setAddressInput(e.target.value);
+                  if (addressError) setAddressError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setAddressInput(previewState?.url ?? "");
+                    setAddressError(null);
+                    e.currentTarget.blur();
+                  }
+                }}
+                disabled={!cwd || navigating}
+                placeholder={
+                  isZh
+                    ? "输入 localhost 地址或本地 HTML 路径（如 snake.html）..."
+                    : "Enter localhost URL or local HTML path (e.g. snake.html)..."
+                }
+                className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+              />
+              {previewState?.mode === "static" && previewState?.targetPath ? (
+                <span
+                  title={previewState.targetPath}
+                  className="hidden max-w-[140px] shrink-0 truncate rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)] md:inline"
+                >
+                  {previewState.targetPath}
+                </span>
+              ) : null}
+              <button
+                type="submit"
+                data-testid="preview-address-go-btn"
+                disabled={!addressInput.trim() || navigating || !cwd}
+                title={isZh ? "打开地址或本地文件" : "Open URL or local file"}
+                className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-35"
+              >
+                <CornerDownLeft className="h-3 w-3" />
+              </button>
+              {previewState?.url ? (
+                <button
+                  type="button"
+                  onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
+                  title={isZh ? "在系统浏览器中打开" : "Open externally"}
+                  className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              ) : null}
+            </form>
 
-            {status === "error" && previewState?.error ? (
-              <div className="mt-3 w-full rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3 py-2 text-left text-[11px] text-[var(--status-danger)]">
-                <div className="font-medium">{previewState.error}</div>
-                {rawLogs.length > 0 && !showLogs ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowLogs(true)}
-                    className="mt-1 text-[var(--accent-primary)] underline underline-offset-2"
-                  >
-                    {isZh ? "展开输出日志查看详情" : "Show logs"}
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-              {scripts.length > 0 && !isStarting ? (
+            {/* Right Controls: Start/Stop, Viewport, Refresh, Feed Logs */}
+            <div className="flex shrink-0 items-center gap-1">
+              {isRunning || isStarting ? (
+                <button
+                  type="button"
+                  onClick={() => void stopPreview()}
+                  title={isZh ? "停止预览服务" : "Stop dev server"}
+                  className="flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition hover:bg-[var(--status-danger)]/20"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  <span className="hidden sm:inline">{isZh ? "停止" : "Stop"}</span>
+                </button>
+              ) : (
                 <button
                   type="button"
                   onClick={() => void handleStart()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)]"
+                  disabled={scripts.length === 0}
+                  title={isZh ? "启动预览服务" : "Start dev server"}
+                  className="flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  <span>{isZh ? `启动 ${selectedScript}` : `Start ${selectedScript}`}</span>
+                  <Play className="h-3 w-3 fill-current" />
+                  <span className="hidden sm:inline">{isZh ? "启动" : "Start"}</span>
                 </button>
-              ) : null}
+              )}
+
+              {viewportSwitcher}
+
               <button
                 type="button"
-                data-testid="preview-detect-server-btn"
-                onClick={() => void handleDetectServer()}
-                disabled={detecting}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                onClick={() => setReloadEpoch((v) => v + 1)}
+                disabled={!hasUrl}
+                title={isZh ? "刷新预览视图" : "Reload preview"}
+                className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
               >
-                <Radar className={`h-3.5 w-3.5 text-[var(--accent-primary)] ${detecting ? "animate-spin" : ""}`} />
-                <span>
-                  {detecting
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleFeedLogs()}
+                disabled={visibleLogs.length === 0}
+                title={isZh ? "发送最近日志给 Agent 排查" : "Send logs to Agent"}
+                className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)] disabled:opacity-40"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+
+              {isRunning && previewState?.url ? (
+                <button
+                  type="button"
+                  data-testid="preview-agent-inspect-btn"
+                  onClick={() => void handleAgentInspect()}
+                  disabled={inspecting}
+                  title={
+                    isZh
+                      ? "引导 Agent 通过 CDP 观测预览页面并联合控制台报错自动修复"
+                      : "Ask Agent to inspect preview via CDP and auto-fix issues"
+                  }
+                  className="flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:opacity-40"
+                >
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                  <span>{isZh ? "Agent 自检" : "Agent Inspect"}</span>
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                data-testid="preview-browser-btn"
+                onClick={() => {
+                  if (hasUrl && previewState?.url && browserMode !== "disabled") {
+                    void getDesktopClient()
+                      .browserNavigate({ url: previewState.url })
+                      .catch(() => openSettingsAt("browser"));
+                  } else {
+                    openSettingsAt("browser");
+                  }
+                }}
+                title={
+                  hasUrl && browserMode !== "disabled"
                     ? isZh
-                      ? "正在检测..."
-                      : "Detecting..."
+                      ? "在 Equaxis 托管/CDP 浏览器中打开预览页"
+                      : "Open preview URL in Equaxis Browser"
                     : isZh
-                      ? "检测开发服务器"
-                      : "Detect dev server"}
+                      ? "配置托管浏览器与 CDP 设置"
+                      : "Configure Browser Settings"
+                }
+                className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)]"
+              >
+                <Globe className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            {/* MCP App 沙箱模式顶部栏 */}
+            <div className="flex h-7 min-w-0 flex-1 items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px]">
+              <span className="truncate font-mono text-[var(--text-secondary)]">
+                {activeMcpResource.uri || "ui://"}
+              </span>
+              <span className="hidden shrink-0 rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok)] sm:inline">
+                {isZh ? "CSP + Nonce 隔离" : "CSP + Nonce"}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {viewportSwitcher}
+
+              <button
+                type="button"
+                data-testid="mcp-app-reload-btn"
+                onClick={() => setReloadEpoch((v) => v + 1)}
+                title={isZh ? "重新生成 nonce 并重载沙箱" : "Regenerate nonce and reload sandbox"}
+                className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="mcp-app-events-toggle-btn"
+                onClick={() => setShowMcpEvents((prev) => !prev)}
+                title={isZh ? "显示/隐藏动作事件日志" : "Toggle bridge event log"}
+                className={`flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
+                  showMcpEvents
+                    ? "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Activity className="h-3 w-3 shrink-0" />
+                <span className="hidden sm:inline">
+                  {isZh ? `事件 (${mcpEvents.length})` : `Events (${mcpEvents.length})`}
                 </span>
               </button>
             </div>
-          </div>
+          </>
         )}
       </div>
 
-      {/* Collapsible Output Logs Drawer (collapsed by default) */}
-      {showLogs ? (
-        <div
-          data-testid="preview-logs-drawer"
-          className="flex h-36 shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
-        >
-          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
-            <span className="font-medium text-[var(--text-secondary)]">
-              {isZh ? `服务输出日志 (${visibleLogs.length})` : `Server logs (${visibleLogs.length})`}
-            </span>
-            <div className="flex items-center gap-2">
+      {surfaceMode === "web" ? (
+        <>
+          {addressError ? (
+            <div
+              data-testid="preview-address-error"
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[11px] text-[var(--status-danger)]"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{addressError}</span>
+              </span>
               <button
                 type="button"
-                onClick={() => setClearedLogCount(rawLogs.length)}
-                className="hover:text-[var(--text-primary)]"
+                onClick={() => setAddressError(null)}
+                className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/20"
               >
-                {isZh ? "清空视图" : "Clear"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowLogs(false)}
-                className="hover:text-[var(--text-primary)]"
-              >
-                {isZh ? "收起" : "Hide"}
+                <X className="h-3 w-3" />
               </button>
             </div>
-          </div>
-          <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed">
-            {visibleLogs.length === 0 ? (
-              <div className="text-[var(--text-muted)]">
-                {isZh ? "暂无预览服务日志输出" : "No server log output yet"}
+          ) : null}
+
+          {/* Main Preview Canvas or Empty State */}
+          <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto bg-[var(--bg-canvas)] p-3">
+            {isRunning && previewState?.url ? (
+              <div
+                style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}
+                className="h-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-white shadow-lg transition-all duration-200"
+              >
+                <iframe
+                  key={`${previewState.url}-${previewState.revision ?? 0}-${reloadEpoch}`}
+                  src={previewState.url}
+                  title="App Live Preview"
+                  className="h-full w-full border-0 bg-white"
+                  sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
+                />
               </div>
             ) : (
-              visibleLogs.map((entry) => (
-                <div
-                  key={entry.id}
-                  className={
-                    entry.stream === "stderr"
-                      ? "text-[var(--status-danger)]"
-                      : entry.stream === "system"
-                        ? "text-[var(--accent-primary)]"
-                        : "text-[var(--text-secondary)]"
-                  }
-                >
-                  {entry.text}
+              <div className="mx-auto flex max-w-sm flex-col items-center text-center">
+                <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)]">
+                  <Globe className="h-5 w-5" />
                 </div>
-              ))
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  {isZh ? "预览你的应用" : "Preview your app"}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+                  {isZh
+                    ? "启动开发服务器，或在上方地址栏输入 localhost 地址 / 本地 HTML 文件路径预览"
+                    : "Start a dev server, or enter a localhost URL / local HTML path above"}
+                </p>
+
+                {status === "error" && previewState?.error ? (
+                  <div className="mt-3 w-full rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3 py-2 text-left text-[11px] text-[var(--status-danger)]">
+                    <div className="font-medium">{previewState.error}</div>
+                    {rawLogs.length > 0 && !showLogs ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowLogs(true)}
+                        className="mt-1 text-[var(--accent-primary)] underline underline-offset-2"
+                      >
+                        {isZh ? "展开输出日志查看详情" : "Show logs"}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  {scripts.length > 0 && !isStarting ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleStart()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)]"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      <span>{isZh ? `启动 ${selectedScript}` : `Start ${selectedScript}`}</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-testid="preview-detect-server-btn"
+                    onClick={() => void handleDetectServer()}
+                    disabled={detecting}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  >
+                    <Radar className={`h-3.5 w-3.5 text-[var(--accent-primary)] ${detecting ? "animate-spin" : ""}`} />
+                    <span>
+                      {detecting
+                        ? isZh
+                          ? "正在检测..."
+                          : "Detecting..."
+                        : isZh
+                          ? "检测开发服务器"
+                          : "Detect dev server"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="preview-open-mcp-app-empty-btn"
+                    onClick={() => setSurfaceMode("mcp-app")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    <span>{isZh ? "MCP App 沙箱" : "MCP App Sandbox"}</span>
+                  </button>
+                </div>
+              </div>
             )}
           </div>
-        </div>
-      ) : null}
+
+          {/* Collapsible Output Logs Drawer (collapsed by default) */}
+          {showLogs ? (
+            <div
+              data-testid="preview-logs-drawer"
+              className="flex h-36 shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
+            >
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+                <span className="font-medium text-[var(--text-secondary)]">
+                  {isZh ? `服务输出日志 (${visibleLogs.length})` : `Server logs (${visibleLogs.length})`}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setClearedLogCount(rawLogs.length)}
+                    className="hover:text-[var(--text-primary)]"
+                  >
+                    {isZh ? "清空视图" : "Clear"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowLogs(false)}
+                    className="hover:text-[var(--text-primary)]"
+                  >
+                    {isZh ? "收起" : "Hide"}
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed">
+                {visibleLogs.length === 0 ? (
+                  <div className="text-[var(--text-muted)]">
+                    {isZh ? "暂无预览服务日志输出" : "No server log output yet"}
+                  </div>
+                ) : (
+                  visibleLogs.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className={
+                        entry.stream === "stderr"
+                          ? "text-[var(--status-danger)]"
+                          : entry.stream === "system"
+                            ? "text-[var(--accent-primary)]"
+                            : "text-[var(--text-secondary)]"
+                      }
+                    >
+                      {entry.text}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <>
+          {/* MCP App (ui://) 资源选择与自定义编辑栏 */}
+          <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/80 px-3 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="mcp-app-source-sample-btn"
+                  onClick={() => setMcpSourceKind("sample")}
+                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                    mcpSourceKind === "sample"
+                      ? "border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {isZh ? "内置安全示例" : "Built-in Samples"}
+                </button>
+                <button
+                  type="button"
+                  data-testid="mcp-app-source-custom-btn"
+                  onClick={() => setMcpSourceKind("custom")}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                    mcpSourceKind === "custom"
+                      ? "border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Code2 className="h-3 w-3" />
+                  <span>{isZh ? "自定义 ui:// 资源" : "Custom ui://"}</span>
+                </button>
+              </div>
+
+              {mcpSourceKind === "sample" ? (
+                <button
+                  type="button"
+                  onClick={handleCloneSampleToCustom}
+                  className="text-[11px] text-[var(--accent-primary)] hover:underline"
+                >
+                  {isZh ? "复制当前示例到自定义编辑器" : "Clone sample to custom"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCustomEditorExpanded((prev) => !prev)}
+                  className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  {customEditorExpanded
+                    ? isZh
+                      ? "收起编辑区"
+                      : "Collapse editor"
+                    : isZh
+                      ? "展开编辑区"
+                      : "Expand editor"}
+                </button>
+              )}
+            </div>
+
+            {mcpSourceKind === "sample" ? (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {BUILTIN_MCP_APP_SAMPLES.map((sample) => {
+                  const active = sample.id === activeSample.id;
+                  return (
+                    <button
+                      key={sample.id}
+                      type="button"
+                      data-testid={`mcp-app-sample-${sample.id}`}
+                      onClick={() => setSelectedSampleId(sample.id)}
+                      title={isZh ? sample.descriptionZh : sample.description}
+                      className={`rounded-md border px-2.5 py-1 text-left text-[11px] transition ${
+                        active
+                          ? "border-[var(--accent-primary)]/50 bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span className="font-medium">{isZh ? sample.titleZh : sample.title}</span>
+                      <span className="ml-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        {sample.mimeType}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : customEditorExpanded ? (
+              <form onSubmit={handleApplyCustomMcpResource} className="mt-2 space-y-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="sm:col-span-2">
+                    <input
+                      type="text"
+                      data-testid="mcp-app-uri-input"
+                      value={customUri}
+                      onChange={(e) => setCustomUri(e.target.value)}
+                      placeholder="ui://server/tool-view"
+                      className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]/60"
+                    />
+                  </div>
+                  <div className="flex gap-1.5">
+                    <select
+                      data-testid="mcp-app-mime-select"
+                      value={customMimeChoice}
+                      onChange={(e) => setCustomMimeChoice(e.target.value)}
+                      className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]/60"
+                    >
+                      {MCP_APP_ALLOWED_MIME_TYPES.map((mime) => (
+                        <option key={mime} value={mime}>
+                          {mime}
+                        </option>
+                      ))}
+                      <option value="__custom__">
+                        {isZh ? "自定义 MIME（校验测试）..." : "Custom MIME..."}
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
+                {customMimeChoice === "__custom__" ? (
+                  <input
+                    type="text"
+                    data-testid="mcp-app-mime-custom-input"
+                    value={customMimeText}
+                    onChange={(e) => setCustomMimeText(e.target.value)}
+                    placeholder="text/html+mcp"
+                    className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]/60"
+                  />
+                ) : null}
+
+                <textarea
+                  data-testid="mcp-app-html-input"
+                  rows={5}
+                  value={customHtml}
+                  onChange={(e) => setCustomHtml(e.target.value)}
+                  spellCheck={false}
+                  placeholder={isZh ? "输入要隔离渲染的 HTML 资源内容..." : "Enter HTML payload to sandbox..."}
+                  className="w-full resize-y rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]/60"
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        draftCustomValidation.valid
+                          ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                          : "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                      }`}
+                    >
+                      {draftCustomValidation.valid
+                        ? isZh
+                          ? "预检通过"
+                          : "Valid"
+                        : isZh
+                          ? "将被拦截"
+                          : "Blocked"}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                      {formatMcpAppBytes(draftCustomValidation.byteLength)} /{" "}
+                      {formatMcpAppBytes(MCP_APP_MAX_HTML_BYTES)}
+                    </span>
+                  </div>
+
+                  <button
+                    type="submit"
+                    data-testid="mcp-app-apply-custom-btn"
+                    className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)]"
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>{isZh ? "安全渲染到沙箱" : "Render in Sandbox"}</span>
+                  </button>
+                </div>
+              </form>
+            ) : null}
+          </div>
+
+          {/* 沙箱渲染画布 */}
+          <div className="relative flex min-h-0 flex-1 flex-col items-center overflow-auto bg-[var(--bg-canvas)] p-3">
+            <div
+              style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}
+              className="transition-all duration-200"
+            >
+              <McpAppSandboxView
+                resource={activeMcpResource}
+                isZh={isZh}
+                reloadEpoch={reloadEpoch}
+                theme={theme}
+                onBridgeMessage={handleMcpBridgeMessage}
+              />
+            </div>
+          </div>
+
+          {/* 经 nonce 与来源校验的动作事件日志抽屉 */}
+          {showMcpEvents ? (
+            <div
+              data-testid="mcp-app-events-drawer"
+              className="flex h-40 shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
+            >
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-[var(--text-secondary)]">
+                    {isZh
+                      ? `已校验桥接事件日志 (${mcpEvents.length})`
+                      : `Verified Bridge Events (${mcpEvents.length})`}
+                  </span>
+                  <span className="hidden rounded bg-[var(--status-ok-soft)] px-1.5 py-0.2 text-[10px] text-[var(--status-ok)] sm:inline">
+                    {isZh ? "nonce + source 白名单校验" : "nonce + source allowlist"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMcpEvents([])}
+                    disabled={mcpEvents.length === 0}
+                    className="hover:text-[var(--text-primary)] disabled:opacity-40"
+                  >
+                    {isZh ? "清空" : "Clear"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMcpEvents(false)}
+                    className="hover:text-[var(--text-primary)]"
+                  >
+                    {isZh ? "收起" : "Hide"}
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed">
+                {mcpEvents.length === 0 ? (
+                  <div className="text-[var(--text-muted)]">
+                    {isZh
+                      ? "暂无通过校验的桥接事件；与上方沙箱组件交互后将实时显示 mcp:ready / mcp:resize / mcp:action / mcp:notify。"
+                      : "No verified bridge events yet. Interact with the sandboxed MCP App above."}
+                  </div>
+                ) : (
+                  mcpEvents.map((entry) => {
+                    const timeStr = new Date(entry.timestamp).toLocaleTimeString();
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-baseline gap-2 border-b border-[var(--border-subtle)]/40 py-1 last:border-b-0"
+                      >
+                        <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                          {timeStr}
+                        </span>
+                        <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] text-[var(--accent-primary)]">
+                          {entry.message.type}
+                        </span>
+                        <span className="min-w-0 flex-1 break-all text-[10.5px] text-[var(--text-secondary)]">
+                          {JSON.stringify(entry.message)}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          ) : null}
+        </>
+      )}
     </div>
   );
 };
