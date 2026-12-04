@@ -16,6 +16,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Shield,
   ShieldCheck,
@@ -55,6 +56,7 @@ import {
   type HookRule,
   type HookRuleStatus
 } from "../../lib/hooks-model";
+import { getDesktopClient } from "../../lib/client";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { SegmentedControl, SelectControl, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
 
@@ -78,6 +80,8 @@ export interface HooksOrchestratorPanelProps {
   onClearLogs?: () => void;
   /** 覆盖界面语言 */
   localeOverride?: "zh" | "en";
+  /** 是否接入桌面端单源 RPC（governance.hooksGet / hooksSave）持久化至 ~/.equaxis/hooks.json */
+  connectRpc?: boolean;
 }
 
 type PanelMode = "rules" | "logs";
@@ -153,9 +157,11 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
   onChangeHooks,
   onRunTestEvent,
   onClearLogs,
-  localeOverride
+  localeOverride,
+  connectRpc = false
 }) => {
   const storeLocale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const locale = localeOverride ?? storeLocale;
   const isZh = locale === "zh";
 
@@ -163,6 +169,13 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
   const [internalLogs, setInternalLogs] = useState<HookExecutionLogEntry[]>(() => initialLogs ?? []);
   const hooks = controlledHooks ?? internalHooks;
   const logs = controlledLogs ?? internalLogs;
+
+  const [rpcLoading, setRpcLoading] = useState(false);
+  const [rpcSaving, setRpcSaving] = useState(false);
+  const [rpcConfigPath, setRpcConfigPath] = useState<string>("");
+  const [rpcProjectHooksCount, setRpcProjectHooksCount] = useState(0);
+  const [rpcError, setRpcError] = useState<string | null>(null);
+  const [rpcNotice, setRpcNotice] = useState<string | null>(null);
 
   const [panelMode, setPanelMode] = useState<PanelMode>("rules");
   const [activeEvent, setActiveEvent] = useState<HookLifecycleEvent | "all">("all");
@@ -198,11 +211,70 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
     return undefined;
   }, [copiedJson]);
 
+  const loadFromRpc = async (targetCwd: string) => {
+    if (!connectRpc || !targetCwd) return;
+    setRpcLoading(true);
+    setRpcError(null);
+    try {
+      const data = await getDesktopClient().hooksGet({ cwd: targetCwd });
+      if (controlledHooks === undefined) {
+        setInternalHooks(data.hooks as HookRule[]);
+      }
+      if (controlledLogs === undefined) {
+        setInternalLogs(data.logs as HookExecutionLogEntry[]);
+      }
+      setRpcConfigPath(data.globalConfigPath);
+      setRpcProjectHooksCount(data.projectHooks.length);
+      if (data.validationError) {
+        setRpcError(data.validationError);
+      }
+    } catch (err) {
+      setRpcError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRpcLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!connectRpc || !cwd) return;
+    void loadFromRpc(cwd);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectRpc, cwd]);
+
+  useEffect(() => {
+    if (!rpcNotice) return;
+    const timer = setTimeout(() => setRpcNotice(null), 2400);
+    return () => clearTimeout(timer);
+  }, [rpcNotice]);
+
   const commitHooks = (nextHooks: HookRule[]) => {
     if (controlledHooks === undefined) {
       setInternalHooks(nextHooks);
     }
     onChangeHooks?.(nextHooks);
+    if (connectRpc && cwd) {
+      setRpcSaving(true);
+      setRpcError(null);
+      void getDesktopClient()
+        .hooksSave({ cwd, hooks: nextHooks, scope: "global" })
+        .then((saved) => {
+          if (controlledHooks === undefined) {
+            setInternalHooks(saved.hooks as HookRule[]);
+          }
+          setRpcConfigPath(saved.globalConfigPath);
+          setRpcNotice(
+            isZh
+              ? `已保存 ${saved.hooks.length} 条 Hook 规则至 ${saved.globalConfigPath}`
+              : `Saved ${saved.hooks.length} hook rule(s) to ${saved.globalConfigPath}`
+          );
+        })
+        .catch((err) => {
+          setRpcError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          setRpcSaving(false);
+        });
+    }
   };
 
   const lifecycleCounts = useMemo(() => countHooksByLifecycle(hooks), [hooks]);
@@ -471,7 +543,53 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
             </button>
           </div>
         </div>
+
+        {connectRpc && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-[11px]">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-[var(--text-muted)]">
+              <span className="truncate font-mono">
+                {rpcConfigPath || "~/.equaxis/hooks.json"}
+              </span>
+              {rpcProjectHooksCount > 0 && (
+                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] text-[var(--text-secondary)]">
+                  {isZh
+                    ? `另含项目级 .pi/hooks.json (${rpcProjectHooksCount})`
+                    : `+${rpcProjectHooksCount} project rule(s)`}
+                </span>
+              )}
+              {rpcSaving && (
+                <span className="text-[var(--accent-primary)]">
+                  {isZh ? "正在保存..." : "Saving..."}
+                </span>
+              )}
+              {rpcNotice && (
+                <span data-testid="hooks-rpc-saved-notice" className="text-[var(--status-ok)]">
+                  {rpcNotice}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="hooks-rpc-refresh-btn"
+              disabled={rpcLoading || !cwd}
+              onClick={() => void loadFromRpc(cwd)}
+              className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            >
+              <RefreshCw className={`h-3 w-3 ${rpcLoading ? "animate-spin" : ""}`} />
+              <span>{isZh ? "重新加载" : "Reload"}</span>
+            </button>
+          </div>
+        )}
       </div>
+
+      {connectRpc && rpcError && (
+        <div
+          data-testid="hooks-rpc-error"
+          className="rounded-xl border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3.5 py-2 text-[12px] text-[var(--status-danger)]"
+        >
+          {rpcError}
+        </div>
+      )}
 
       {/* JSON 导入 / 导出抽屉 */}
       {jsonDrawerOpen && (

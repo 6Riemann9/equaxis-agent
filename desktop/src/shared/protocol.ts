@@ -962,7 +962,9 @@ export type WorkbenchShortcutActionId =
   | "toggleTerminal"
   | "toggleSideChat"
   | "cycleVerbosity"
-  | "openSettings";
+  | "openSettings"
+  | "openShortcutCheatsheet"
+  | "toggleVoiceDictation";
 
 export type DesktopShortcutBindings = Record<WorkbenchShortcutActionId, string>;
 
@@ -984,6 +986,136 @@ export interface DesktopBrowserSettings {
   viewportHeight: number;
 }
 
+export type VoiceSttProvider = "browser-speech" | "local-whisper" | "openai-compatible";
+
+export interface DesktopVoiceSettings {
+  enabled: boolean;
+  provider: VoiceSttProvider;
+  endpoint: string;
+  model: string;
+  language: string;
+  localBinary: string;
+  /** 仅保存环境变量名称（如 OPENAI_API_KEY），绝不存储明文密钥 */
+  apiKeyEnvVar: string;
+}
+
+export interface VoiceTranscribeInput {
+  audioBase64: string;
+  mimeType: string;
+  fileName?: string;
+  language?: string;
+  prompt?: string;
+}
+
+export interface VoiceTranscribeResult {
+  ok: boolean;
+  text: string;
+  provider: VoiceSttProvider;
+  model?: string;
+  language?: string;
+  durationMs: number;
+  warnings?: string[];
+  error?: string;
+}
+
+export type WorkspaceSplitDirection = "horizontal" | "vertical";
+
+export type WorkspaceSplitLayoutNode =
+  | {
+      type: "leaf";
+      id: string;
+      pane: WorkspacePaneId;
+    }
+  | {
+      type: "split";
+      id: string;
+      direction: WorkspaceSplitDirection;
+      ratio: number;
+      first: WorkspaceSplitLayoutNode;
+      second: WorkspaceSplitLayoutNode;
+    };
+
+export interface WorkspaceLayoutPreset {
+  id: string;
+  name: string;
+  nameZh?: string;
+  description?: string;
+  descriptionZh?: string;
+  builtin: boolean;
+  layout: WorkspaceSplitLayoutNode;
+  minimizedPanes?: Exclude<WorkspacePaneId, "chat">[];
+  updatedAt?: string;
+}
+
+export interface DesktopLayoutPresetsSettings {
+  customPresets: WorkspaceLayoutPreset[];
+  /** 按规范化项目路径绑定的默认预设 ID */
+  projectBindings: Record<string, string>;
+  activePresetId?: string;
+}
+
+export type HookLifecycleEventId =
+  | "SessionStart"
+  | "UserPromptSubmit"
+  | "PreToolUse"
+  | "PostToolUse"
+  | "SessionShutdown";
+
+export type HookFailurePolicyId = "block" | "warn" | "ignore";
+
+export type HookRuleScope = "project" | "global";
+
+export type HookExecutionStatus = "ok" | "blocked" | "warn" | "error" | "timeout";
+
+export interface HookRuleRecord {
+  id: string;
+  name: string;
+  event: HookLifecycleEventId;
+  enabled: boolean;
+  matcher: string;
+  command: string;
+  args: string[];
+  timeoutMs: number;
+  onFailure: HookFailurePolicyId;
+  description?: string;
+  scope?: HookRuleScope;
+}
+
+export interface HookExecutionLogRecord {
+  runId: string;
+  timestamp: string;
+  event: HookLifecycleEventId;
+  ruleId: string;
+  ruleName: string;
+  matcher: string;
+  onFailure: HookFailurePolicyId;
+  target?: string;
+  ok: boolean;
+  status: HookExecutionStatus;
+  exitCode: number | null;
+  signal?: string | null;
+  timedOut: boolean;
+  blocked: boolean;
+  durationMs: number;
+  stdout?: string;
+  stderr?: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  error?: string | null;
+  reason?: string | null;
+}
+
+export interface HooksConfigData {
+  version: 1;
+  globalConfigPath: string;
+  projectConfigPath: string;
+  logPath: string;
+  hooks: HookRuleRecord[];
+  projectHooks: HookRuleRecord[];
+  logs: HookExecutionLogRecord[];
+  validationError?: string;
+}
+
 export interface DesktopSettings {
   version: 1;
   profile: DesktopProfileSettings;
@@ -995,6 +1127,8 @@ export interface DesktopSettings {
   notifications: DesktopNotificationSettings;
   shortcuts: DesktopShortcutBindings;
   browser: DesktopBrowserSettings;
+  voice?: DesktopVoiceSettings;
+  layoutPresets?: DesktopLayoutPresetsSettings;
 }
 
 export interface DesktopSettingsPatch {
@@ -1010,6 +1144,8 @@ export interface DesktopSettingsPatch {
   };
   shortcuts?: Partial<DesktopShortcutBindings>;
   browser?: Partial<DesktopBrowserSettings>;
+  voice?: Partial<DesktopVoiceSettings>;
+  layoutPresets?: Partial<DesktopLayoutPresetsSettings>;
 }
 
 export interface PrivacyOverviewData {

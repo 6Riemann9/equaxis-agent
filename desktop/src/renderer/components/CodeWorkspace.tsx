@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
+  Bookmark,
   Check,
   Columns2,
   FileCode2,
@@ -8,18 +9,27 @@ import {
   Globe,
   GripVertical,
   LayoutGrid,
+  LayoutTemplate,
   Layers,
   Maximize2,
   MessageSquare,
   Minimize2,
+  Pencil,
   PictureInPicture2,
+  Plus,
   RotateCcw,
   ShieldAlert,
   StickyNote,
   TerminalSquare,
+  Trash2,
   X
 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
+import {
+  BUILTIN_LAYOUT_PRESETS,
+  getPresetPaneSummary,
+  normalizeProjectPathKey
+} from "../lib/layout-presets";
 import {
   clampRatio,
   getPaneDockSide,
@@ -323,6 +333,9 @@ export const CodeWorkspace: React.FC = () => {
   const maximizedPane = useDesktopStore((s) => s.maximizedPane);
   const splitCompareRatio = useDesktopStore((s) => s.splitCompareRatio);
   const approvals = useDesktopStore((s) => s.approvals);
+  const customLayoutPresets = useDesktopStore((s) => s.customLayoutPresets);
+  const projectLayoutBindings = useDesktopStore((s) => s.projectLayoutBindings);
+  const activeLayoutPresetId = useDesktopStore((s) => s.activeLayoutPresetId);
 
   const togglePane = useDesktopStore((s) => s.togglePane);
   const closePane = useDesktopStore((s) => s.closePane);
@@ -335,13 +348,24 @@ export const CodeWorkspace: React.FC = () => {
   const setSplitCompareRatio = useDesktopStore((s) => s.setSplitCompareRatio);
   const setMaximizedPane = useDesktopStore((s) => s.setMaximizedPane);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
+  const applyLayoutPreset = useDesktopStore((s) => s.applyLayoutPreset);
+  const saveLayoutPreset = useDesktopStore((s) => s.saveLayoutPreset);
+  const renameLayoutPreset = useDesktopStore((s) => s.renameLayoutPreset);
+  const deleteLayoutPreset = useDesktopStore((s) => s.deleteLayoutPreset);
+  const bindProjectLayoutPreset = useDesktopStore((s) => s.bindProjectLayoutPreset);
+  const resetWorkspaceLayoutPresets = useDesktopStore((s) => s.resetWorkspaceLayoutPresets);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const paneMenuRef = useRef<HTMLDivElement>(null);
+  const presetMenuRef = useRef<HTMLDivElement>(null);
   const dockMenuRef = useRef<HTMLDivElement>(null);
   const paneElementRefs = useRef<Map<WorkspacePaneId, HTMLElement>>(new Map());
 
   const [paneMenuOpen, setPaneMenuOpen] = useState(false);
+  const [presetMenuOpen, setPresetMenuOpen] = useState(false);
+  const [newPresetName, setNewPresetName] = useState("");
+  const [renamingPresetId, setRenamingPresetId] = useState<string | null>(null);
+  const [renamePresetDraft, setRenamePresetDraft] = useState("");
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
@@ -398,6 +422,29 @@ export const CodeWorkspace: React.FC = () => {
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [paneMenuOpen]);
+
+  // 关闭顶部布局预设下拉菜单
+  useEffect(() => {
+    if (!presetMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (presetMenuRef.current && !presetMenuRef.current.contains(e.target as Node)) {
+        setPresetMenuOpen(false);
+        setRenamingPresetId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPresetMenuOpen(false);
+        setRenamingPresetId(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [presetMenuOpen]);
 
   // 关闭单个窗格停靠位置菜单
   useEffect(() => {
@@ -1060,6 +1107,13 @@ export const CodeWorkspace: React.FC = () => {
 
   const draggingMeta = paneDrag?.active ? getPaneMeta(paneDrag.sourcePane, locale) : null;
   const rightPanelActive = paneMenuOpen || hasSecondaryOpen;
+  const projectPathKey = normalizeProjectPathKey(cwd);
+  const boundPresetId = projectPathKey ? projectLayoutBindings[projectPathKey] ?? "" : "";
+  const allPresets = useMemo(
+    () => [...BUILTIN_LAYOUT_PRESETS, ...customLayoutPresets],
+    [customLayoutPresets]
+  );
+  const activePresetObj = allPresets.find((p) => p.id === activeLayoutPresetId) ?? null;
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -1091,8 +1145,8 @@ export const CodeWorkspace: React.FC = () => {
           )}
         </div>
 
-        {/* Right: Diff indicator + Pending Approvals + Workspace Panes Popover */}
-        <div ref={paneMenuRef} className="relative flex shrink-0 items-center gap-1">
+        {/* Right: Diff indicator + Pending Approvals + Layout Presets + Workspace Panes Popover */}
+        <div className="relative flex shrink-0 items-center gap-1">
           {approvals.length > 0 && (
             <button
               type="button"
@@ -1125,6 +1179,253 @@ export const CodeWorkspace: React.FC = () => {
               <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
             </button>
           )}
+
+          {/* Layout Presets Popover */}
+          <div ref={presetMenuRef} className="relative flex items-center">
+            <button
+              type="button"
+              data-testid="workspace-layout-presets-btn"
+              onClick={() => {
+                setPaneMenuOpen(false);
+                setPresetMenuOpen((v) => !v);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={presetMenuOpen}
+              title={isZh ? "多项目工作区布局预设" : "Workspace layout presets"}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all duration-150 active:scale-[0.96] ${
+                presetMenuOpen || boundPresetId
+                  ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <LayoutTemplate className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <span className="hidden max-w-[116px] truncate md:inline">
+                {activePresetObj
+                  ? isZh
+                    ? activePresetObj.nameZh ?? activePresetObj.name
+                    : activePresetObj.name
+                  : isZh
+                    ? "布局预设"
+                    : "Presets"}
+              </span>
+              {boundPresetId && (
+                <Bookmark className="h-2.5 w-2.5 shrink-0 fill-current text-[var(--accent-primary)]" />
+              )}
+            </button>
+
+            {presetMenuOpen && (
+              <div
+                role="menu"
+                data-testid="workspace-layout-presets-menu"
+                aria-label={isZh ? "工作区布局预设" : "Workspace layout presets"}
+                className="eq-modal-enter absolute right-0 top-full z-40 mt-1.5 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[12px]"
+                style={{ boxShadow: "var(--shadow-popover)" }}
+              >
+                <div className="mb-1.5 flex items-center justify-between px-1">
+                  <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+                    {isZh ? "工作区布局预设" : "Layout Presets"}
+                  </span>
+                  {cwd && (
+                    <span className="max-w-[165px] truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      {projectName}
+                    </span>
+                  )}
+                </div>
+
+                {/* Save Current Layout as Custom Preset */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!newPresetName.trim()) return;
+                    const created = saveLayoutPreset(newPresetName);
+                    if (created) {
+                      setNewPresetName("");
+                    }
+                  }}
+                  className="mb-2 flex items-center gap-1.5"
+                >
+                  <input
+                    data-testid="layout-preset-name-input"
+                    value={newPresetName}
+                    onChange={(e) => setNewPresetName(e.target.value)}
+                    placeholder={isZh ? "将当前分屏存为预设..." : "Save current layout as..."}
+                    className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-[11.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="layout-preset-save-btn"
+                    disabled={!newPresetName.trim()}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>{isZh ? "保存" : "Save"}</span>
+                  </button>
+                </form>
+
+                {/* Built-in + Custom Preset List */}
+                <div className="max-h-64 space-y-1 overflow-y-auto pr-0.5">
+                  {allPresets.map((preset) => {
+                    const isActive = activeLayoutPresetId === preset.id;
+                    const isBound = boundPresetId === preset.id;
+                    const panes = getPresetPaneSummary(preset);
+                    const isRenaming = renamingPresetId === preset.id;
+
+                    return (
+                      <div
+                        key={preset.id}
+                        className={`rounded-lg border px-2 py-1.5 transition-colors ${
+                          isActive
+                            ? "border-[var(--accent-primary)]/45 bg-[var(--bg-active)]"
+                            : "border-transparent bg-[var(--bg-elevated)]/50 hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        {isRenaming ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              if (renamePresetDraft.trim()) {
+                                renameLayoutPreset(preset.id, renamePresetDraft);
+                                setRenamingPresetId(null);
+                              }
+                            }}
+                            className="flex items-center gap-1"
+                          >
+                            <input
+                              autoFocus
+                              value={renamePresetDraft}
+                              onChange={(e) => setRenamePresetDraft(e.target.value)}
+                              className="h-6 min-w-0 flex-1 rounded border border-[var(--accent-primary)] bg-[var(--bg-input)] px-1.5 text-[11px] text-[var(--text-primary)] outline-none"
+                            />
+                            <button
+                              type="submit"
+                              className="rounded bg-[var(--accent-primary)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-ink)]"
+                            >
+                              {isZh ? "确定" : "OK"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingPresetId(null)}
+                              className="rounded px-1 py-0.5 text-[10px] text-[var(--text-muted)]"
+                            >
+                              {isZh ? "取消" : "Cancel"}
+                            </button>
+                          </form>
+                        ) : (
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              data-testid={`layout-preset-apply-${preset.id}`}
+                              onClick={() => {
+                                applyLayoutPreset(preset.id);
+                                setPresetMenuOpen(false);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-medium text-[var(--text-primary)]">
+                                  {isZh ? preset.nameZh ?? preset.name : preset.name}
+                                </span>
+                                {preset.builtin ? (
+                                  <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.2 text-[9.5px] text-[var(--text-muted)]">
+                                    {isZh ? "内置" : "Built-in"}
+                                  </span>
+                                ) : (
+                                  <span className="rounded bg-[var(--accent-soft)] px-1 py-0.2 text-[9.5px] text-[var(--accent-primary)]">
+                                    {isZh ? "自定义" : "Custom"}
+                                  </span>
+                                )}
+                                {isActive && (
+                                  <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+                                )}
+                              </div>
+                              <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                {panes.join(" · ")}
+                              </div>
+                            </button>
+
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              {cwd && (
+                                <button
+                                  type="button"
+                                  data-testid={`layout-preset-bind-${preset.id}`}
+                                  onClick={() =>
+                                    bindProjectLayoutPreset(cwd, isBound ? null : preset.id)
+                                  }
+                                  title={
+                                    isBound
+                                      ? isZh
+                                        ? "取消绑定该项目默认预设"
+                                        : "Unbind project default"
+                                      : isZh
+                                        ? "设为当前项目默认预设"
+                                        : "Set as default for this project"
+                                  }
+                                  className={`rounded p-1 transition-colors ${
+                                    isBound
+                                      ? "text-[var(--accent-primary)]"
+                                      : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                  }`}
+                                >
+                                  <Bookmark
+                                    className={`h-3 w-3 ${isBound ? "fill-current" : ""}`}
+                                  />
+                                </button>
+                              )}
+                              {!preset.builtin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRenamingPresetId(preset.id);
+                                      setRenamePresetDraft(preset.name);
+                                    }}
+                                    title={isZh ? "重命名预设" : "Rename preset"}
+                                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteLayoutPreset(preset.id)}
+                                    title={isZh ? "删除预设" : "Delete preset"}
+                                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
+                  <button
+                    type="button"
+                    data-testid="layout-preset-reset-btn"
+                    onClick={() => {
+                      resetWorkspaceLayoutPresets(cwd ? { projectPath: cwd } : undefined);
+                      setPresetMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>{isZh ? "重置当前项目布局" : "Reset project layout"}</span>
+                  </button>
+                  {boundPresetId && (
+                    <span className="text-[10px] text-[var(--accent-primary)]">
+                      {isZh ? "已绑定项目默认" : "Project bound"}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div ref={paneMenuRef} className="relative flex items-center">
 
           <button
             type="button"
@@ -1271,6 +1572,7 @@ export const CodeWorkspace: React.FC = () => {
                 </button>
               </div>
             )}
+          </div>
           </div>
         </div>
       </header>

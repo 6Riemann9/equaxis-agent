@@ -4,6 +4,9 @@ import type {
   CompanionTaskSummary,
   ConnectorPolicyMap,
   HarnessSnapshotData,
+  HookRuleRecord,
+  HookRuleScope,
+  HooksConfigData,
   MemoryEntityDetail,
   MemoryGraphData,
   MemorySearchItem,
@@ -32,7 +35,9 @@ export const GOVERNANCE_RPC_METHODS = [
   "companionOverview",
   "companionSubmitTask",
   "connectorPoliciesGet",
-  "connectorPoliciesSet"
+  "connectorPoliciesSet",
+  "hooksGet",
+  "hooksSave"
 ] as const;
 
 /** 治理与自治调度领域 RPC 参数与返回类型契约 */
@@ -119,5 +124,17 @@ export interface GovernanceRpcSchema {
   connectorPoliciesSet: {
     params: { policies: ConnectorPolicyMap };
     result: ConnectorPolicyMap;
+  };
+  hooksGet: {
+    params: { cwd: string };
+    result: HooksConfigData;
+  };
+  hooksSave: {
+    params: {
+      cwd: string;
+      hooks: HookRuleRecord[];
+      scope?: HookRuleScope;
+    };
+    result: HooksConfigData;
   };
 }

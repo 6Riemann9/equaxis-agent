@@ -8,6 +8,8 @@ import type {
   ChatMessageAttachment,
   CompanionOverviewData,
   CompanionTaskSummary,
+  DesktopAppearanceSettings,
+  DesktopLayoutPresetsSettings,
   DesktopSessionInfo,
   DesktopSettings,
   DesktopSettingsPatch,
@@ -37,6 +39,7 @@ import type {
   TopNavMode,
   UpdateCheckResult,
   VerbosityMode,
+  WorkspaceLayoutPreset,
   WorkspacePaneId
 } from "@shared/protocol";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
@@ -95,6 +98,7 @@ export interface LayoutSlice {
   settingsActiveTab: string;
   settingsSelectedProject: string | null;
   commandPaletteOpen: boolean;
+  shortcutCheatsheetOpen: boolean;
   sessionFilter: SessionFilter;
   sessionGroupBy: SessionGroupBy;
 
@@ -111,6 +115,9 @@ export interface LayoutSlice {
   minimizedPanes: SecondaryPaneId[];
   maximizedPane: WorkspacePaneId | null;
   splitCompareRatio: number;
+  customLayoutPresets: WorkspaceLayoutPreset[];
+  projectLayoutBindings: Record<string, string>;
+  activeLayoutPresetId: string | null;
 
   // Legacy layout fields retained for backward compatibility
   rightPanelOpen: boolean;
@@ -132,6 +139,7 @@ export interface LayoutSlice {
   openSettingsAt: (tab?: string) => void;
   openProjectSettings: (projectPath: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
+  setShortcutCheatsheetOpen: (open: boolean) => void;
   setSessionFilter: (filter: SessionFilter) => void;
   setSessionGroupBy: (groupBy: SessionGroupBy) => void;
 
@@ -167,6 +175,18 @@ export interface LayoutSlice {
   resetPaneLayout: () => void;
   setSplitCompareRatio: (ratio: number) => void;
   setMaximizedPane: (pane: WorkspacePaneId | null) => void;
+
+  syncLayoutPresetsFromSettings: (settingsPresets?: DesktopLayoutPresetsSettings) => void;
+  applyLayoutPreset: (presetId: string, opts?: { skipPersist?: boolean }) => boolean;
+  saveLayoutPreset: (name: string, presetId?: string) => WorkspaceLayoutPreset | null;
+  renameLayoutPreset: (presetId: string, name: string) => boolean;
+  deleteLayoutPreset: (presetId: string) => void;
+  bindProjectLayoutPreset: (projectPath: string, presetId: string | null) => void;
+  applyProjectBoundLayoutPreset: (projectPath: string) => boolean;
+  resetWorkspaceLayoutPresets: (opts?: {
+    projectPath?: string;
+    clearCustomPresets?: boolean;
+  }) => void;
 
   setRightPanelOpen: (open: boolean) => void;
   setRightPanelWidth: (width: number) => void;

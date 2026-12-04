@@ -10,10 +10,12 @@ import type {
   SkillItem,
   SkillUpsertInput,
   StorageStatsData,
-  UsageSummaryData
+  UsageSummaryData,
+  VoiceTranscribeInput,
+  VoiceTranscribeResult
 } from "../../protocol.js";
 
-/** 全局设置、隐私与用量统计、存储管理、MCP、Skills、扩展与导入导出领域 RPC 方法列表 */
+/** 全局设置、隐私与用量统计、存储管理、MCP、Skills、扩展、语音 STT 与导入导出领域 RPC 方法列表 */
 export const SETTINGS_RPC_METHODS = [
   "settingsGet",
   "settingsUpdate",
@@ -29,7 +31,8 @@ export const SETTINGS_RPC_METHODS = [
   "extensionsList",
   "extensionsUpdate",
   "settingsExport",
-  "settingsImport"
+  "settingsImport",
+  "settingsVoiceTranscribe"
 ] as const;
 
 /** 设置与定制能力领域 RPC 参数与返回类型契约 */
@@ -98,5 +101,9 @@ export interface SettingsRpcSchema {
   settingsImport: {
     params: { cwd: string; bundle: unknown };
     result: SettingsImportResult;
+  };
+  settingsVoiceTranscribe: {
+    params: VoiceTranscribeInput;
+    result: VoiceTranscribeResult;
   };
 }

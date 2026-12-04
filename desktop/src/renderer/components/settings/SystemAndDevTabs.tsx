@@ -8,8 +8,10 @@ import {
   FolderOpen,
   Globe,
   HardDrive,
+  Keyboard,
   Laptop,
   Loader2,
+  Mic,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -25,18 +27,20 @@ import type {
   McpServerEntry,
   ProxyMode,
   StorageStatsData,
+  VoiceSttProvider,
   WindowCloseBehavior,
   WorkbenchShortcutActionId
 } from "@shared/protocol";
 import {
+  ALL_WORKBENCH_SHORTCUT_ACTIONS,
   DEFAULT_WORKBENCH_SHORTCUTS,
-  WORKBENCH_SHORTCUT_ACTIONS,
   findShortcutConflicts,
   formatShortcutForDisplay,
   keyEventToShortcutCombo
 } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
+import { normalizeVoiceSettings } from "../../lib/voice-dictation";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   SegmentedControl,
@@ -103,6 +107,32 @@ export const SystemTab: React.FC = () => {
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
   const [proxySaved, setProxySaved] = useState(false);
+
+  const initialVoice = normalizeVoiceSettings(settings.voice);
+  const [voiceEnabledDraft, setVoiceEnabledDraft] = useState(initialVoice.enabled);
+  const [voiceProviderDraft, setVoiceProviderDraft] = useState<VoiceSttProvider>(
+    initialVoice.provider
+  );
+  const [voiceEndpointDraft, setVoiceEndpointDraft] = useState(initialVoice.endpoint);
+  const [voiceModelDraft, setVoiceModelDraft] = useState(initialVoice.model);
+  const [voiceLanguageDraft, setVoiceLanguageDraft] = useState(initialVoice.language);
+  const [voiceBinaryDraft, setVoiceBinaryDraft] = useState(initialVoice.localBinary);
+  const [voiceEnvVarDraft, setVoiceEnvVarDraft] = useState(initialVoice.apiKeyEnvVar);
+  const [voiceSaving, setVoiceSaving] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceSaved, setVoiceSaved] = useState(false);
+
+  useEffect(() => {
+    if (!settings.voice) return;
+    const norm = normalizeVoiceSettings(settings.voice);
+    setVoiceEnabledDraft(norm.enabled);
+    setVoiceProviderDraft(norm.provider);
+    setVoiceEndpointDraft(norm.endpoint);
+    setVoiceModelDraft(norm.model);
+    setVoiceLanguageDraft(norm.language);
+    setVoiceBinaryDraft(norm.localBinary);
+    setVoiceEnvVarDraft(norm.apiKeyEnvVar);
+  }, [settings.voice]);
 
   useEffect(() => {
     setProxyModeDraft(settings.system.proxyMode);
@@ -182,6 +212,37 @@ export const SystemTab: React.FC = () => {
       setProxyError(err instanceof Error ? err.message : String(err));
     } finally {
       setProxySaving(false);
+    }
+  };
+
+  const handleSaveVoiceSettings = async (override?: Partial<{
+    enabled: boolean;
+    provider: VoiceSttProvider;
+  }>) => {
+    setVoiceSaving(true);
+    setVoiceError(null);
+    setVoiceSaved(false);
+    try {
+      await updateSettings(
+        {
+          voice: {
+            enabled: override?.enabled ?? voiceEnabledDraft,
+            provider: override?.provider ?? voiceProviderDraft,
+            endpoint: voiceEndpointDraft.trim(),
+            model: voiceModelDraft.trim() || "whisper-1",
+            language: voiceLanguageDraft.trim() || "zh-CN",
+            localBinary: voiceBinaryDraft.trim() || "whisper",
+            apiKeyEnvVar: voiceEnvVarDraft.trim()
+          }
+        },
+        { throwOnError: true }
+      );
+      setVoiceSaved(true);
+      setTimeout(() => setVoiceSaved(false), 2000);
+    } catch (err) {
+      setVoiceError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVoiceSaving(false);
     }
   };
 
@@ -502,6 +563,170 @@ export const SystemTab: React.FC = () => {
           </div>
         )}
       </SettingSection>
+
+      <SettingSection
+        title={isZh ? "语音听写与 STT 引擎" : "Voice Dictation & STT"}
+        description={
+          isZh
+            ? "支持浏览器原生 Web Speech、本地 Whisper CLI 与兼容 OpenAI 的 HTTPS/Loopback 端点；凭据仅保存环境变量名"
+            : "Configure Web Speech, local Whisper CLI, or HTTPS/loopback OpenAI-compatible STT (env var name only)"
+        }
+      >
+        <SettingRow
+          icon={<Mic className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={isZh ? "启用输入框语音听写" : "Enable voice dictation in composer"}
+          description={
+            isZh
+              ? "在输入框右侧显示麦克风按钮，或通过快捷键触发语音转写"
+              : "Show microphone dictation button in the composer and enable shortcut trigger"
+          }
+          control={
+            <ToggleSwitch
+              checked={voiceEnabledDraft}
+              label="Enable voice dictation"
+              onChange={(next) => {
+                setVoiceEnabledDraft(next);
+                void handleSaveVoiceSettings({ enabled: next });
+              }}
+            />
+          }
+        />
+
+        <SettingRow
+          title={isZh ? "STT 识别引擎" : "STT provider"}
+          control={
+            <SegmentedControl<VoiceSttProvider>
+              value={voiceProviderDraft}
+              onChange={(next) => {
+                setVoiceProviderDraft(next);
+                if (next === "browser-speech") {
+                  void handleSaveVoiceSettings({ provider: next });
+                }
+              }}
+              options={[
+                { value: "browser-speech", label: isZh ? "浏览器语音" : "Web Speech" },
+                { value: "local-whisper", label: isZh ? "本地 Whisper" : "Local Whisper" },
+                { value: "openai-compatible", label: isZh ? "云端兼容" : "OpenAI STT" }
+              ]}
+            />
+          }
+        />
+
+        <div className="space-y-3 bg-[var(--bg-canvas)]/40 px-4 py-3.5">
+          {voiceError && (
+            <div
+              data-testid="system-voice-error"
+              className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 px-3 py-2 text-[12px] text-[var(--status-danger)]"
+            >
+              {voiceError}
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                {isZh ? "识别语言 (BCP-47 / ISO)" : "Recognition language"}
+              </label>
+              <input
+                type="text"
+                data-testid="voice-language-input"
+                value={voiceLanguageDraft}
+                onChange={(e) => setVoiceLanguageDraft(e.target.value)}
+                placeholder="zh-CN / en-US / auto"
+                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                {isZh ? "STT 模型名称" : "STT model"}
+              </label>
+              <input
+                type="text"
+                data-testid="voice-model-input"
+                value={voiceModelDraft}
+                onChange={(e) => setVoiceModelDraft(e.target.value)}
+                placeholder={voiceProviderDraft === "local-whisper" ? "base / small" : "whisper-1"}
+                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              />
+            </div>
+          </div>
+
+          {voiceProviderDraft === "local-whisper" && (
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                {isZh ? "本地 Whisper CLI 命令或路径 (shell: false)" : "Local Whisper binary (shell: false)"}
+              </label>
+              <input
+                type="text"
+                data-testid="voice-local-binary-input"
+                value={voiceBinaryDraft}
+                onChange={(e) => setVoiceBinaryDraft(e.target.value)}
+                placeholder="whisper / whisper-cli"
+                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              />
+            </div>
+          )}
+
+          {voiceProviderDraft === "openai-compatible" && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {isZh ? "STT 端点 URL（仅 HTTPS 或本机 loopback）" : "Endpoint URL (HTTPS or loopback only)"}
+                </label>
+                <input
+                  type="text"
+                  data-testid="voice-endpoint-input"
+                  value={voiceEndpointDraft}
+                  onChange={(e) => setVoiceEndpointDraft(e.target.value)}
+                  placeholder="https://api.openai.com/v1/audio/transcriptions"
+                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {isZh ? "API Key 环境变量名（绝不存明文密钥）" : "API Key env var name (never plaintext)"}
+                </label>
+                <input
+                  type="text"
+                  data-testid="voice-apikey-envvar-input"
+                  value={voiceEnvVarDraft}
+                  onChange={(e) => setVoiceEnvVarDraft(e.target.value)}
+                  placeholder="OPENAI_API_KEY"
+                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
+            <span>
+              {isZh
+                ? "所有音频限制 ≤25MB、白名单 MIME 校验，绝不在设置文件保存明文密钥"
+                : "Audio is size-capped (<=25MB), MIME-checked, and never persists plaintext keys"}
+            </span>
+            <button
+              type="button"
+              data-testid="system-voice-save-btn"
+              disabled={voiceSaving}
+              onClick={() => void handleSaveVoiceSettings()}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15 disabled:opacity-50"
+            >
+              {voiceSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>
+                {voiceSaved
+                  ? isZh
+                    ? "已保存"
+                    : "Saved"
+                  : isZh
+                    ? "保存语音设置"
+                    : "Save voice STT"}
+              </span>
+            </button>
+          </div>
+        </div>
+      </SettingSection>
     </div>
   );
 };
@@ -513,6 +738,8 @@ export const SystemTab: React.FC = () => {
 export const ShortcutsTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
+  const setShortcutCheatsheetOpen = useDesktopStore((s) => s.setShortcutCheatsheetOpen);
 
   const locale = settings.appearance.locale;
   const isZh = locale === "zh";
@@ -523,7 +750,7 @@ export const ShortcutsTab: React.FC = () => {
   const conflicts = findShortcutConflicts(settings.shortcuts);
   const conflictEntries = Object.entries(conflicts);
   const actionLabelById = new Map(
-    WORKBENCH_SHORTCUT_ACTIONS.map((a) => [a.id, isZh ? a.labelZh : a.labelEn])
+    ALL_WORKBENCH_SHORTCUT_ACTIONS.map((a) => [a.id, isZh ? a.labelZh : a.labelEn])
   );
   const conflictingActionSet = new Set<WorkbenchShortcutActionId>(
     conflictEntries.flatMap(([, ids]) => ids)
@@ -610,19 +837,33 @@ export const ShortcutsTab: React.FC = () => {
             : "Click any key pill to record a new combo, press Esc to cancel, or click × to unbind"
         }
         action={
-          <button
-            type="button"
-            data-testid="shortcuts-reset-all-btn"
-            onClick={() => {
-              setRecordingActionId(null);
-              setRecorderHint(null);
-              void updateSettings({ shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS } });
-            }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>{isZh ? "恢复全部默认" : "Reset all"}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="shortcuts-open-cheatsheet-btn"
+              onClick={() => {
+                setSettingsOpen(false);
+                setShortcutCheatsheetOpen(true);
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15"
+            >
+              <Keyboard className="h-3.5 w-3.5" />
+              <span>{isZh ? "完整快捷键速查" : "Open cheatsheet"}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="shortcuts-reset-all-btn"
+              onClick={() => {
+                setRecordingActionId(null);
+                setRecorderHint(null);
+                void updateSettings({ shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS } });
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>{isZh ? "恢复全部默认" : "Reset all"}</span>
+            </button>
+          </div>
         }
       >
         {conflictEntries.length > 0 && (
@@ -653,7 +894,7 @@ export const ShortcutsTab: React.FC = () => {
           </div>
         )}
 
-        {WORKBENCH_SHORTCUT_ACTIONS.map((action) => {
+        {ALL_WORKBENCH_SHORTCUT_ACTIONS.map((action) => {
           const isRecording = recordingActionId === action.id;
           const combo = settings.shortcuts[action.id] ?? "";
           const display = formatShortcutForDisplay(combo);
