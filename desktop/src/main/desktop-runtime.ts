@@ -54,6 +54,7 @@ import type {
   PtyExitEvent,
   PtySpawnResult,
   RegisteredProjectItem,
+  ScheduledRunHistoryResult,
   ScheduledTaskItem,
   SessionDetailPayload,
   SessionExportResult,
@@ -131,8 +132,15 @@ import {
 import { resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { PreviewManager } from "./preview-manager.js";
 import {
+  defaultScheduleRunsPath,
+  queryScheduledRunHistory
+} from "./schedule-history.js";
+import {
+  captureGitWorktreePatch,
+  type CaptureWorktreePatchHook,
   DesktopScheduleRunner,
-  type ScheduleExecutionContext
+  type ScheduleExecutionContext,
+  type ScheduleExecutionResult
 } from "./schedule-runner.js";
 import {
   buildGlobalSessionEntries,
@@ -164,6 +172,7 @@ export interface DesktopRuntimeOptions {
   uiStateFile?: string;
   sshConfigFile?: string;
   schedulesFile?: string;
+  scheduleRunsFile?: string;
   connectorPoliciesFile?: string;
   settingsFile?: string;
   mcpServersFile?: string;
@@ -180,7 +189,10 @@ export interface DesktopRuntimeOptions {
   agentCliPath?: string;
   browserControllerOptions?: Record<string, unknown>;
   sideChatCliRunner?: SideChatCliRunner;
-  scheduleRunnerExecutor?: (context: ScheduleExecutionContext) => Promise<void>;
+  scheduleRunnerExecutor?: (
+    context: ScheduleExecutionContext
+  ) => Promise<void | ScheduleExecutionResult>;
+  scheduleCaptureWorktreePatch?: CaptureWorktreePatchHook;
   autoStartScheduleRunner?: boolean;
 }
 
@@ -206,6 +218,7 @@ export class DesktopRuntime {
   private readonly uiStateFile: string;
   private readonly sshConfigFile: string;
   private readonly schedulesFile: string;
+  private readonly scheduleRunsFile: string;
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
   private readonly mcpServersFile: string;
@@ -245,6 +258,11 @@ export class DesktopRuntime {
         : options.schedulesFile
           ? path.dirname(path.resolve(options.schedulesFile))
           : null;
+    this.scheduleRunsFile =
+      options.scheduleRunsFile ??
+      (customStateRoot
+        ? path.join(customStateRoot, "desktop-schedule-runs.json")
+        : defaultScheduleRunsPath());
     this.projectsFile =
       options.projectsFile ??
       (customStateRoot
@@ -297,15 +315,34 @@ export class DesktopRuntime {
     this.scheduleRunner = new DesktopScheduleRunner({
       services: this.services,
       schedulesFile: this.schedulesFile,
+      historyFile: this.scheduleRunsFile,
       getWorkspaces: () => [...this.registeredWorkspaceRoots],
       createWorktree: async ({ cwd, branch, includeSync }) => {
         const res = await this.nativeClient.gitWorktreeCreate({ cwd, branch, includeSync });
+        if (res.ok && res.path) {
+          this.authorizeWorkspace(res.path);
+        }
         return { ok: res.ok, path: res.path, branch: res.branch };
+      },
+      captureWorktreePatch:
+        options.scheduleCaptureWorktreePatch ??
+        (async ({ runCwd, maxPatchBytes }) =>
+          await captureGitWorktreePatch(runCwd, maxPatchBytes)),
+      onRunRecorded: (record) => {
+        if (record.status === "budget_exceeded") {
+          void this.notificationsDispatch({
+            event: "agentError",
+            title: `定时任务预算超限 · ${record.taskName}`,
+            body:
+              record.error ??
+              `费用 $${record.costUsd.toFixed(4)} 超出预算上限`
+          }).catch(() => undefined);
+        }
       },
       executor: async (context) => {
         const runExecutor =
           options.scheduleRunnerExecutor ??
-          (async ({ task, runCwd }: ScheduleExecutionContext) => {
+          (async ({ task, runCwd }: ScheduleExecutionContext): Promise<ScheduleExecutionResult> => {
             const created = await this.agentBridge.sessionsCreate({
               cwd: runCwd,
               permissionMode: "default"
@@ -317,14 +354,27 @@ export class DesktopRuntime {
               message: task.prompt,
               permissionMode: "default"
             });
+            return this.readSessionUsageMetricsSafe(created.session.path);
           });
         try {
-          await runExecutor(context);
-          await this.notificationsDispatch({
-            event: "scheduleCompleted",
-            title: `定时任务完成 · ${context.task.name}`,
-            body: context.runCwd
-          }).catch(() => undefined);
+          const result = await runExecutor(context);
+          const budgetLimit =
+            typeof context.task.maxBudgetUsd === "number" &&
+            Number.isFinite(context.task.maxBudgetUsd)
+              ? context.task.maxBudgetUsd
+              : undefined;
+          const costUsd =
+            result && typeof result === "object" && typeof result.costUsd === "number"
+              ? result.costUsd
+              : 0;
+          if (budgetLimit === undefined || costUsd <= budgetLimit) {
+            await this.notificationsDispatch({
+              event: "scheduleCompleted",
+              title: `定时任务完成 · ${context.task.name}`,
+              body: context.runCwd
+            }).catch(() => undefined);
+          }
+          return result;
         } catch (err) {
           await this.notificationsDispatch({
             event: "agentError",
@@ -337,6 +387,43 @@ export class DesktopRuntime {
     });
     if (options.autoStartScheduleRunner !== false) {
       this.scheduleRunner.start();
+    }
+  }
+
+  private readSessionUsageMetricsSafe(sessionPath?: string): ScheduleExecutionResult {
+    if (!sessionPath || !fs.existsSync(sessionPath)) {
+      return { costUsd: 0 };
+    }
+    try {
+      const st = fs.statSync(sessionPath);
+      if (!st.isFile() || st.size > 8 * 1024 * 1024) {
+        return { costUsd: 0 };
+      }
+      const lines = fs.readFileSync(sessionPath, "utf8").split(/\r?\n/);
+      let costUsd = 0;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const rec = JSON.parse(line) as Record<string, any>;
+          const msg = rec.type === "message" && rec.message ? rec.message : rec;
+          if (!msg || msg.role !== "assistant" || !msg.usage) continue;
+          const u = msg.usage as Record<string, any>;
+          costUsd += Math.max(0, Number(u.cost?.total ?? 0) || 0);
+          inputTokens += Math.max(0, Number(u.inputTokens ?? u.input ?? 0) || 0);
+          outputTokens += Math.max(0, Number(u.outputTokens ?? u.output ?? 0) || 0);
+        } catch {
+          // 忽略单行解析异常
+        }
+      }
+      return {
+        costUsd: Number(costUsd.toFixed(6)),
+        ...(inputTokens > 0 ? { inputTokens: Math.floor(inputTokens) } : {}),
+        ...(outputTokens > 0 ? { outputTokens: Math.floor(outputTokens) } : {})
+      };
+    } catch {
+      return { costUsd: 0 };
     }
   }
 
@@ -857,6 +944,26 @@ export class DesktopRuntime {
   }): Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
     return await this.scheduleRunner.runTaskNow(cwd, String(params?.id ?? ""));
+  }
+
+  async scheduledRunHistory(params: {
+    cwd: string;
+    taskId?: string;
+    limit?: number;
+  }): Promise<ScheduledRunHistoryResult> {
+    const cwd = this.assertAuthorizedWorkspace(params?.cwd);
+    const taskId =
+      typeof params?.taskId === "string" && params.taskId.trim()
+        ? params.taskId.trim()
+        : undefined;
+    const limit =
+      typeof params?.limit === "number" && Number.isFinite(params.limit)
+        ? params.limit
+        : undefined;
+    return queryScheduledRunHistory(
+      { cwd, taskId, limit },
+      { historyFile: this.scheduleRunsFile }
+    );
   }
 
   async companionOverview(params: { cwd: string }): Promise<CompanionOverviewData> {
@@ -1493,6 +1600,7 @@ export class DesktopRuntime {
     scheduledUpsert: (params) => this.scheduledUpsert(params),
     scheduledDelete: (params) => this.scheduledDelete(params),
     schedulesRunNow: (params) => this.schedulesRunNow(params),
+    scheduledRunHistory: (params) => this.scheduledRunHistory(params),
     companionOverview: (params) => this.companionOverview(params),
     companionSubmitTask: (params) => this.companionSubmitTask(params),
     connectorPoliciesGet: () => this.connectorPoliciesGet(),

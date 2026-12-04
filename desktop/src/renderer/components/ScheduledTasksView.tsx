@@ -2,19 +2,29 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   CalendarClock,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  DollarSign,
+  FileCode2,
   FolderGit2,
   FolderOpen,
   GitFork,
+  History,
   Loader2,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   X
 } from "lucide-react";
-import type { ScheduledTaskItem } from "@shared/protocol";
+import type {
+  ScheduledRunHistoryResult,
+  ScheduledTaskItem,
+  ScheduledTaskRunRecord
+} from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { useDesktopStore } from "../store/useDesktopStore";
 
@@ -66,6 +76,46 @@ function sourceBadgeStyle(source: ScheduledTaskItem["source"]): string {
   }
 }
 
+function formatUsd(amount: number | undefined): string {
+  const safe = typeof amount === "number" && Number.isFinite(amount) && amount >= 0 ? amount : 0;
+  return `$${safe.toFixed(4)}`;
+}
+
+function runStatusBadgeStyle(status: ScheduledTaskRunRecord["status"]): string {
+  switch (status) {
+    case "ok":
+      return "border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] text-[var(--status-ok)]";
+    case "budget_exceeded":
+      return "border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
+    case "error":
+    default:
+      return "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]";
+  }
+}
+
+function PatchPreviewBlock({ patch }: { patch: string }) {
+  const lines = useMemo(() => patch.split(/\r?\n/), [patch]);
+  return (
+    <pre className="max-h-64 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[11px] leading-relaxed">
+      {lines.map((line, idx) => {
+        let cls = "text-[var(--text-secondary)]";
+        if (line.startsWith("+") && !line.startsWith("+++")) {
+          cls = "bg-[var(--diff-add-bg)] text-[var(--diff-add-text)]";
+        } else if (line.startsWith("-") && !line.startsWith("---")) {
+          cls = "bg-[var(--diff-del-bg)] text-[var(--diff-del-text)]";
+        } else if (line.startsWith("@@") || line.startsWith("diff --git")) {
+          cls = "text-[var(--accent-primary)] font-medium";
+        }
+        return (
+          <div key={idx} className={`whitespace-pre-wrap break-all px-1 ${cls}`}>
+            {line || " "}
+          </div>
+        );
+      })}
+    </pre>
+  );
+}
+
 export const ScheduledTasksView: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
@@ -85,6 +135,8 @@ export const ScheduledTasksView: React.FC = () => {
   const [targetCwd, setTargetCwd] = useState(cwd);
   const [prompt, setPrompt] = useState("");
   const [isolatedWorktree, setIsolatedWorktree] = useState(true);
+  const [enforceIsolatedWorktree, setEnforceIsolatedWorktree] = useState(false);
+  const [maxBudgetUsdInput, setMaxBudgetUsdInput] = useState("");
   const [enabled, setEnabled] = useState(true);
 
   const [filter, setFilter] = useState<"all" | "enabled" | "paused">("all");
@@ -93,6 +145,14 @@ export const ScheduledTasksView: React.FC = () => {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
+  const [historyByTaskId, setHistoryByTaskId] = useState<
+    Record<string, ScheduledRunHistoryResult | undefined>
+  >({});
+  const [historyLoadingIds, setHistoryLoadingIds] = useState<Record<string, boolean>>({});
+  const [historyErrors, setHistoryErrors] = useState<Record<string, string | undefined>>({});
+  const [expandedPatchRunIds, setExpandedPatchRunIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (cwd) {
@@ -108,6 +168,8 @@ export const ScheduledTasksView: React.FC = () => {
     setTargetCwd(cwd);
     setPrompt("");
     setIsolatedWorktree(true);
+    setEnforceIsolatedWorktree(false);
+    setMaxBudgetUsdInput("");
     setEnabled(true);
     setErrorMsg(null);
   };
@@ -123,10 +185,46 @@ export const ScheduledTasksView: React.FC = () => {
     setSchedule(task.schedule);
     setTargetCwd(task.cwd || cwd);
     setPrompt(task.prompt);
-    setIsolatedWorktree(task.isolatedWorktree);
+    setIsolatedWorktree(Boolean(task.isolatedWorktree || task.enforceIsolatedWorktree));
+    setEnforceIsolatedWorktree(Boolean(task.enforceIsolatedWorktree));
+    setMaxBudgetUsdInput(
+      typeof task.maxBudgetUsd === "number" && Number.isFinite(task.maxBudgetUsd)
+        ? String(task.maxBudgetUsd)
+        : ""
+    );
     setEnabled(task.enabled);
     setErrorMsg(null);
     setFormOpen(true);
+  };
+
+  const loadTaskHistory = async (task: ScheduledTaskItem) => {
+    const taskCwd = task.cwd?.trim() || cwd;
+    if (!taskCwd) return;
+    setHistoryLoadingIds((prev) => ({ ...prev, [task.id]: true }));
+    setHistoryErrors((prev) => ({ ...prev, [task.id]: undefined }));
+    try {
+      const result = await getDesktopClient().scheduledRunHistory({
+        cwd: taskCwd,
+        taskId: task.id,
+        limit: 20
+      });
+      setHistoryByTaskId((prev) => ({ ...prev, [task.id]: result }));
+    } catch (err) {
+      setHistoryErrors((prev) => ({
+        ...prev,
+        [task.id]: err instanceof Error ? err.message : String(err)
+      }));
+    } finally {
+      setHistoryLoadingIds((prev) => ({ ...prev, [task.id]: false }));
+    }
+  };
+
+  const toggleHistoryPanel = (task: ScheduledTaskItem) => {
+    const nextOpen = !expandedHistoryIds[task.id];
+    setExpandedHistoryIds((prev) => ({ ...prev, [task.id]: nextOpen }));
+    if (nextOpen) {
+      void loadTaskHistory(task);
+    }
   };
 
   const handlePickDirectory = async () => {
@@ -154,6 +252,21 @@ export const ScheduledTasksView: React.FC = () => {
       return;
     }
 
+    const trimmedBudget = maxBudgetUsdInput.trim();
+    let parsedBudget: number | undefined;
+    if (trimmedBudget !== "") {
+      const numericBudget = Number(trimmedBudget);
+      if (!Number.isFinite(numericBudget) || numericBudget < 0) {
+        setErrorMsg(
+          isZh
+            ? "单次预算上限 (USD) 必须为非负有限数字。"
+            : "Per-run budget limit (USD) must be a non-negative finite number."
+        );
+        return;
+      }
+      parsedBudget = Number(numericBudget.toFixed(6));
+    }
+
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -166,9 +279,18 @@ export const ScheduledTasksView: React.FC = () => {
         schedule: trimmedSchedule,
         prompt: trimmedPrompt,
         cwd: trimmedCwd,
-        isolatedWorktree,
+        isolatedWorktree: Boolean(isolatedWorktree || enforceIsolatedWorktree),
+        enforceIsolatedWorktree,
         enabled,
-        ...(existing?.lastRunAt ? { lastRunAt: existing.lastRunAt } : {})
+        ...(parsedBudget !== undefined ? { maxBudgetUsd: parsedBudget } : {}),
+        ...(existing?.lastRunAt ? { lastRunAt: existing.lastRunAt } : {}),
+        ...(existing?.lastStatus ? { lastStatus: existing.lastStatus } : {}),
+        ...(existing?.lastError ? { lastError: existing.lastError } : {}),
+        ...(existing?.nextRunAt ? { nextRunAt: existing.nextRunAt } : {}),
+        ...(existing?.totalCostUsd !== undefined ? { totalCostUsd: existing.totalCostUsd } : {}),
+        ...(existing?.runCount !== undefined ? { runCount: existing.runCount } : {}),
+        ...(existing?.lastCostUsd !== undefined ? { lastCostUsd: existing.lastCostUsd } : {}),
+        ...(existing?.lastWorktreeBranch ? { lastWorktreeBranch: existing.lastWorktreeBranch } : {})
       });
       resetForm();
       setFormOpen(false);
@@ -192,7 +314,18 @@ export const ScheduledTasksView: React.FC = () => {
         cwd: task.cwd,
         isolatedWorktree: task.isolatedWorktree,
         enabled: !task.enabled,
-        ...(task.lastRunAt ? { lastRunAt: task.lastRunAt } : {})
+        ...(task.enforceIsolatedWorktree !== undefined
+          ? { enforceIsolatedWorktree: task.enforceIsolatedWorktree }
+          : {}),
+        ...(task.maxBudgetUsd !== undefined ? { maxBudgetUsd: task.maxBudgetUsd } : {}),
+        ...(task.lastRunAt ? { lastRunAt: task.lastRunAt } : {}),
+        ...(task.lastStatus ? { lastStatus: task.lastStatus } : {}),
+        ...(task.lastError ? { lastError: task.lastError } : {}),
+        ...(task.nextRunAt ? { nextRunAt: task.nextRunAt } : {}),
+        ...(task.totalCostUsd !== undefined ? { totalCostUsd: task.totalCostUsd } : {}),
+        ...(task.runCount !== undefined ? { runCount: task.runCount } : {}),
+        ...(task.lastCostUsd !== undefined ? { lastCostUsd: task.lastCostUsd } : {}),
+        ...(task.lastWorktreeBranch ? { lastWorktreeBranch: task.lastWorktreeBranch } : {})
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -224,6 +357,9 @@ export const ScheduledTasksView: React.FC = () => {
       const res = await runScheduledNow(task.id, target);
       if (res && !res.ok && res.task.lastError) {
         setErrorMsg(res.task.lastError);
+      }
+      if (expandedHistoryIds[task.id] || historyByTaskId[task.id]) {
+        void loadTaskHistory(res?.task ?? task);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -453,45 +589,114 @@ export const ScheduledTasksView: React.FC = () => {
                 />
               </div>
 
-              {/* 隔离 Worktree 运行开关 + 启用开关 */}
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-3 md:col-span-2">
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={isolatedWorktree}
-                    onClick={() => setIsolatedWorktree((v) => !v)}
-                    className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-                      isolatedWorktree
-                        ? "bg-[var(--accent-primary)]"
-                        : "border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full transition-transform ${
+              {/* 治理开关与单次预算上限 */}
+              <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-4 md:col-span-2 md:grid-cols-2">
+                <div className="space-y-3">
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isolatedWorktree}
+                      onClick={() => {
+                        setIsolatedWorktree((prev) => {
+                          const next = !prev;
+                          if (!next) setEnforceIsolatedWorktree(false);
+                          return next;
+                        });
+                      }}
+                      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
                         isolatedWorktree
-                          ? "translate-x-4 bg-[var(--accent-ink)]"
-                          : "translate-x-0 bg-[var(--bg-surface)]"
+                          ? "bg-[var(--accent-primary)]"
+                          : "border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
                       }`}
-                    />
-                  </button>
-                  <div>
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full transition-transform ${
+                          isolatedWorktree
+                            ? "translate-x-4 bg-[var(--accent-ink)]"
+                            : "translate-x-0 bg-[var(--bg-surface)]"
+                        }`}
+                      />
+                    </button>
                     <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
                       <GitFork className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                       <span>{isZh ? "隔离 Worktree 运行" : "Run in isolated worktree"}</span>
                     </div>
                   </div>
+
+                  <div className="flex items-start gap-3">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={enforceIsolatedWorktree}
+                      onClick={() => {
+                        setEnforceIsolatedWorktree((prev) => {
+                          const next = !prev;
+                          if (next) setIsolatedWorktree(true);
+                          return next;
+                        });
+                      }}
+                      className={`mt-0.5 relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+                        enforceIsolatedWorktree
+                          ? "bg-[var(--status-ok)]"
+                          : "border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 h-3.5 w-3.5 rounded-full transition-transform ${
+                          enforceIsolatedWorktree
+                            ? "translate-x-4 bg-[var(--accent-ink)]"
+                            : "translate-x-0 bg-[var(--bg-surface)]"
+                        }`}
+                      />
+                    </button>
+                    <div>
+                      <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
+                        <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                        <span>
+                          {isZh ? "强制独立 Worktree 隔离" : "Enforce isolated worktree"}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        {isZh
+                          ? "Fail-Closed：创建独立 Worktree 失败时拒绝回退至主工作区执行。"
+                          : "Fail-closed: refuse execution in main workspace if worktree creation fails."}
+                      </p>
+                    </div>
+                  </div>
                 </div>
 
-                <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={enabled}
-                    onChange={(e) => setEnabled(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
-                  />
-                  <span>{isZh ? "创建后立即启用" : "Enabled immediately"}</span>
-                </label>
+                <div className="flex flex-col justify-between gap-3">
+                  <div>
+                    <label
+                      htmlFor="scheduled-max-budget-usd"
+                      className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
+                    >
+                      <DollarSign className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <span>{isZh ? "单次预算上限 (USD)" : "Per-Run Budget Limit (USD)"}</span>
+                    </label>
+                    <input
+                      id="scheduled-max-budget-usd"
+                      type="number"
+                      min="0"
+                      step="0.0001"
+                      value={maxBudgetUsdInput}
+                      onChange={(e) => setMaxBudgetUsdInput(e.target.value)}
+                      placeholder={isZh ? "留空不限（例如 0.25）" : "Leave blank for unlimited (e.g. 0.25)"}
+                      className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                    />
+                  </div>
+
+                  <label className="inline-flex cursor-pointer items-center gap-2 self-start text-[12px] text-[var(--text-secondary)] md:self-end">
+                    <input
+                      type="checkbox"
+                      checked={enabled}
+                      onChange={(e) => setEnabled(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+                    />
+                    <span>{isZh ? "创建后立即启用" : "Enabled immediately"}</span>
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -593,6 +798,10 @@ export const ScheduledTasksView: React.FC = () => {
             {filteredTasks.map((task) => {
               const isBusy = busyId === task.id;
               const confirmingDelete = confirmDeleteId === task.id;
+              const historyOpen = Boolean(expandedHistoryIds[task.id]);
+              const historyLoading = Boolean(historyLoadingIds[task.id]);
+              const historyError = historyErrors[task.id];
+              const historyData = historyByTaskId[task.id];
               return (
                 <div
                   key={task.id}
@@ -618,10 +827,27 @@ export const ScheduledTasksView: React.FC = () => {
                         <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent-primary)]">
                           {task.schedule}
                         </span>
-                        {task.isolatedWorktree && (
+                        {task.enforceIsolatedWorktree ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
+                            <ShieldCheck className="h-3 w-3" />
+                            {isZh ? "强制隔离 Worktree" : "Enforced Worktree"}
+                          </span>
+                        ) : task.isolatedWorktree ? (
                           <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                             <GitFork className="h-3 w-3 text-[var(--accent-primary)]" />
                             {isZh ? "隔离 Worktree" : "Worktree"}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                            {isZh ? "主工作区" : "Main Workspace"}
+                          </span>
+                        )}
+                        {typeof task.maxBudgetUsd === "number" && (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
+                            <DollarSign className="h-3 w-3 text-[var(--accent-primary)]" />
+                            {isZh
+                              ? `预算 ${formatUsd(task.maxBudgetUsd)}`
+                              : `Cap ${formatUsd(task.maxBudgetUsd)}`}
                           </span>
                         )}
                         {task.lastStatus && (
@@ -684,10 +910,32 @@ export const ScheduledTasksView: React.FC = () => {
                             </span>
                           </span>
                         )}
+                        <span className="inline-flex items-center gap-1 tabular-nums text-[var(--text-secondary)]">
+                          <History className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                          <span>
+                            {isZh
+                              ? `累计执行 ${task.runCount ?? 0} 次`
+                              : `${task.runCount ?? 0} runs`}
+                          </span>
+                        </span>
+                        <span className="inline-flex items-center gap-1 tabular-nums text-[var(--text-secondary)]">
+                          <DollarSign className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                          <span>
+                            {isZh
+                              ? `累计花费 ${formatUsd(task.totalCostUsd)}`
+                              : `Total ${formatUsd(task.totalCostUsd)}`}
+                          </span>
+                        </span>
+                        {task.lastWorktreeBranch && (
+                          <span className="inline-flex items-center gap-1 truncate">
+                            <GitFork className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">{task.lastWorktreeBranch}</span>
+                          </span>
+                        )}
                       </div>
                     </div>
 
-                    {/* 右侧启停、立即执行、编辑、删除 */}
+                    {/* 右侧启停、立即执行、历史与 Patch、编辑、删除 */}
                     <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
@@ -724,6 +972,25 @@ export const ScheduledTasksView: React.FC = () => {
                           <Play className="h-3 w-3 text-[var(--accent-primary)]" />
                         )}
                         <span>{isZh ? "立即执行" : "Run Now"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => toggleHistoryPanel(task)}
+                        aria-expanded={historyOpen}
+                        className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] transition-colors ${
+                          historyOpen
+                            ? "border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <History className="h-3 w-3" />
+                        <span>{isZh ? "历史记录与 Patch" : "History & Patch"}</span>
+                        {historyOpen ? (
+                          <ChevronUp className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
                       </button>
 
                       <button
@@ -765,6 +1032,158 @@ export const ScheduledTasksView: React.FC = () => {
                       )}
                     </div>
                   </div>
+
+                  {/* 可展开历史账单与 Patch 审计视图 */}
+                  {historyOpen && (
+                    <div className="mt-4 space-y-3 border-t border-[var(--border-subtle)] pt-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-primary)]">
+                          <History className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                          <span>{isZh ? "历史执行账单与代码变更" : "Run Ledger & Patch Trace"}</span>
+                          {historyData && (
+                            <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                              {isZh
+                                ? `（共 ${historyData.totalRuns} 次 · 累计 ${formatUsd(historyData.totalCostUsd)}）`
+                                : `(${historyData.totalRuns} runs · ${formatUsd(historyData.totalCostUsd)})`}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={historyLoading}
+                          onClick={() => void loadTaskHistory(task)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${historyLoading ? "animate-spin" : ""}`} />
+                          <span>{isZh ? "刷新" : "Reload"}</span>
+                        </button>
+                      </div>
+
+                      {historyError && (
+                        <div className="rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 font-mono text-[11px] text-[var(--status-danger)]">
+                          {historyError}
+                        </div>
+                      )}
+
+                      {historyLoading && !historyData ? (
+                        <div className="flex items-center gap-2 py-3 text-[12px] text-[var(--text-muted)]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)]" />
+                          <span>{isZh ? "正在加载执行历史..." : "Loading run history..."}</span>
+                        </div>
+                      ) : !historyData || historyData.runs.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-5 text-center text-[12px] text-[var(--text-muted)]">
+                          {isZh ? "暂无执行历史记录" : "No run records yet"}
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {historyData.runs.map((run) => {
+                            const patchOpen = Boolean(expandedPatchRunIds[run.runId]);
+                            return (
+                              <div
+                                key={run.runId}
+                                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 p-3 space-y-2"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium ${runStatusBadgeStyle(
+                                        run.status
+                                      )}`}
+                                    >
+                                      {run.status === "ok"
+                                        ? isZh
+                                          ? "成功"
+                                          : "ok"
+                                        : run.status === "budget_exceeded"
+                                          ? isZh
+                                            ? "预算超限"
+                                            : "budget_exceeded"
+                                          : isZh
+                                            ? "失败"
+                                            : "error"}
+                                    </span>
+                                    <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                                      {new Date(run.startedAt).toLocaleString()}
+                                    </span>
+                                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                                      {run.durationMs}ms
+                                    </span>
+                                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                                      {formatUsd(run.costUsd)}
+                                      {typeof run.budgetUsdLimit === "number"
+                                        ? ` / ${formatUsd(run.budgetUsdLimit)}`
+                                        : ""}
+                                    </span>
+                                    {(run.inputTokens !== undefined ||
+                                      run.outputTokens !== undefined) && (
+                                      <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                                        {run.inputTokens ?? 0}↑ / {run.outputTokens ?? 0}↓ tok
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {run.worktreeBranch && (
+                                      <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                                        <GitFork className="h-3 w-3 text-[var(--accent-primary)]" />
+                                        <span>{run.worktreeBranch}</span>
+                                      </span>
+                                    )}
+                                    {typeof run.changedFilesCount === "number" && (
+                                      <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
+                                        <FileCode2 className="h-3 w-3 text-[var(--accent-primary)]" />
+                                        <span>
+                                          {isZh
+                                            ? `${run.changedFilesCount} 个变更`
+                                            : `${run.changedFilesCount} changed`}
+                                        </span>
+                                      </span>
+                                    )}
+                                    {run.patchPreview && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedPatchRunIds((prev) => ({
+                                            ...prev,
+                                            [run.runId]: !prev[run.runId]
+                                          }))
+                                        }
+                                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)] hover:border-[var(--border-strong)]"
+                                      >
+                                        {patchOpen
+                                          ? isZh
+                                            ? "收起 Patch"
+                                            : "Hide Patch"
+                                          : isZh
+                                            ? "查看 Patch"
+                                            : "View Patch"}
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {run.error && (
+                                  <div className="rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2.5 py-1.5 font-mono text-[11px] break-all text-[var(--status-danger)]">
+                                    {run.error}
+                                  </div>
+                                )}
+
+                                {run.diffStat && (
+                                  <pre className="overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[11px] leading-snug text-[var(--text-secondary)]">
+                                    {run.diffStat}
+                                  </pre>
+                                )}
+
+                                {patchOpen && run.patchPreview && (
+                                  <PatchPreviewBlock patch={run.patchPreview} />
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

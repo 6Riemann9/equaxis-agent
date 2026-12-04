@@ -10,6 +10,7 @@ import type {
   MemoryStatsData,
   PermissionCheckResult,
   PermissionMode,
+  ScheduledRunHistoryResult,
   ScheduledTaskItem
 } from "../../protocol.js";
 
@@ -27,6 +28,7 @@ export const GOVERNANCE_RPC_METHODS = [
   "scheduledUpsert",
   "scheduledDelete",
   "schedulesRunNow",
+  "scheduledRunHistory",
   "companionOverview",
   "companionSubmitTask",
   "connectorPoliciesGet",
@@ -92,6 +94,10 @@ export interface GovernanceRpcSchema {
       id: string;
     };
     result: { ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] };
+  };
+  scheduledRunHistory: {
+    params: { cwd: string; taskId?: string; limit?: number };
+    result: ScheduledRunHistoryResult;
   };
   companionOverview: {
     params: { cwd: string };
