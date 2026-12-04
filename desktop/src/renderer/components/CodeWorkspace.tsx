@@ -34,6 +34,7 @@ import { ChangesPane } from "./ChangesPane";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { ContextInspectorPane } from "./ContextInspectorPane";
 import { FilesEditorPane } from "./FilesEditorPane";
+import { MiniPaneRail } from "./MiniPaneRail";
 import { SideChatPane } from "./SideChatPane";
 import { TerminalPane } from "./TerminalPane";
 
@@ -83,24 +84,6 @@ interface PaneDragState {
   active: boolean;
 }
 
-interface MiniPaneGeometry {
-  x?: number;
-  y?: number;
-  w: number;
-  h: number;
-}
-
-interface MiniPaneInteraction {
-  kind: "move" | "resize";
-  pane: SecondaryPaneId;
-  startClientX: number;
-  startClientY: number;
-  startLeft: number;
-  startTop: number;
-  startWidth: number;
-  startHeight: number;
-}
-
 interface DropTargetPreview {
   targetPane: WorkspacePaneId | null;
   zone: PaneDropZone;
@@ -109,8 +92,6 @@ interface DropTargetPreview {
 
 const ROOT_EDGE_THRESHOLD_PX = 28;
 const PANE_EDGE_RATIO = 0.28;
-const DEFAULT_MINI_WIDTH = 340;
-const DEFAULT_MINI_HEIGHT = 214;
 
 function getPaneMeta(
   pane: WorkspacePaneId,
@@ -342,14 +323,10 @@ export const CodeWorkspace: React.FC = () => {
   const maximizedPane = useDesktopStore((s) => s.maximizedPane);
   const splitCompareRatio = useDesktopStore((s) => s.splitCompareRatio);
   const approvals = useDesktopStore((s) => s.approvals);
-  const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
-  const fileTree = useDesktopStore((s) => s.fileTree);
-  const sideChatMessages = useDesktopStore((s) => s.sideChatMessages);
 
   const togglePane = useDesktopStore((s) => s.togglePane);
   const closePane = useDesktopStore((s) => s.closePane);
   const minimizePane = useDesktopStore((s) => s.minimizePane);
-  const restoreMinimizedPane = useDesktopStore((s) => s.restoreMinimizedPane);
   const movePane = useDesktopStore((s) => s.movePane);
   const setSplitRatio = useDesktopStore((s) => s.setSplitRatio);
   const commitPaneLayout = useDesktopStore((s) => s.commitPaneLayout);
@@ -368,8 +345,21 @@ export const CodeWorkspace: React.FC = () => {
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
-  const [miniGeometries, setMiniGeometries] = useState<Partial<Record<SecondaryPaneId, MiniPaneGeometry>>>({});
-  const [miniInteraction, setMiniInteraction] = useState<MiniPaneInteraction | null>(null);
+  const [miniSideHint, setMiniSideHint] = useState<{
+    pane: SecondaryPaneId;
+    side: "left" | "right";
+    seq: number;
+  } | null>(null);
+
+  const handleMinimizePane = useCallback(
+    (pane: SecondaryPaneId) => {
+      if (getPaneDockSide(paneLayout, pane) === "left") {
+        setMiniSideHint((prev) => ({ pane, side: "left", seq: (prev?.seq ?? 0) + 1 }));
+      }
+      minimizePane(pane);
+    },
+    [minimizePane, paneLayout]
+  );
 
   const resizeDragRef = useRef<ResizeDragState | null>(null);
   resizeDragRef.current = resizeDrag;
@@ -540,60 +530,6 @@ export const CodeWorkspace: React.FC = () => {
     };
   }, [movePane, paneDrag]);
 
-  // 悬浮缩小化预览窗格拖动位置与边角调尺寸
-  useEffect(() => {
-    if (!miniInteraction) return;
-
-    const onPointerMove = (e: PointerEvent) => {
-      const containerRect = containerRef.current?.getBoundingClientRect();
-      const maxW = containerRect ? Math.max(240, containerRect.width - 16) : 560;
-      const maxH = containerRect ? Math.max(150, containerRect.height - 16) : 380;
-      const dx = e.clientX - miniInteraction.startClientX;
-      const dy = e.clientY - miniInteraction.startClientY;
-
-      setMiniGeometries((prev) => {
-        if (miniInteraction.kind === "move") {
-          const w = miniInteraction.startWidth;
-          const h = miniInteraction.startHeight;
-          const nextX = Math.max(
-            8,
-            Math.min(Math.max(8, (containerRect?.width ?? 1000) - w - 8), miniInteraction.startLeft + dx)
-          );
-          const nextY = Math.max(
-            8,
-            Math.min(Math.max(8, (containerRect?.height ?? 600) - h - 8), miniInteraction.startTop + dy)
-          );
-          return {
-            ...prev,
-            [miniInteraction.pane]: { x: Math.round(nextX), y: Math.round(nextY), w, h }
-          };
-        }
-
-        const nextW = Math.max(240, Math.min(Math.min(560, maxW), miniInteraction.startWidth + dx));
-        const nextH = Math.max(150, Math.min(Math.min(380, maxH), miniInteraction.startHeight + dy));
-        return {
-          ...prev,
-          [miniInteraction.pane]: {
-            x: miniInteraction.startLeft,
-            y: miniInteraction.startTop,
-            w: Math.round(nextW),
-            h: Math.round(nextH)
-          }
-        };
-      });
-    };
-
-    const onPointerUp = () => setMiniInteraction(null);
-    window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
-    return () => {
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
-    };
-  }, [miniInteraction]);
-
   const dropTarget = useMemo(() => {
     if (!paneDrag?.active) return null;
     return computeDropTarget(
@@ -745,113 +681,6 @@ export const CodeWorkspace: React.FC = () => {
     }
   };
 
-  const renderMiniPreviewContent = (paneId: SecondaryPaneId): React.ReactNode => {
-    switch (paneId) {
-      case "terminal":
-        return <TerminalPane compact />;
-      case "diff": {
-        const diffFiles = gitDiff?.files ?? [];
-        return (
-          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
-            <div className="space-y-1.5 overflow-hidden">
-              <div className="flex items-center justify-between font-mono text-[11px]">
-                <span className="text-[var(--text-secondary)]">
-                  {diffFiles.length} {isZh ? "个变更文件" : "changed file(s)"}
-                </span>
-                <span>
-                  <span className="text-[var(--diff-add-text)]">+{addedCount}</span>{" "}
-                  <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
-                </span>
-              </div>
-              {diffFiles.length === 0 ? (
-                <div className="pt-4 text-center text-[var(--text-muted)]">
-                  {isZh ? "工作区干净，暂无未提交改动" : "Working tree clean"}
-                </div>
-              ) : (
-                diffFiles.slice(0, 5).map((f) => (
-                  <div
-                    key={f.path}
-                    className="flex items-center justify-between gap-2 rounded-md bg-[var(--bg-surface)]/75 px-2 py-1 font-mono text-[10.5px]"
-                  >
-                    <span className="truncate text-[var(--text-primary)]">{f.path}</span>
-                    <span className="shrink-0 text-[var(--text-muted)]">
-                      +{f.added}/-{f.removed}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-            <div className="pt-1 text-[10.5px] text-[var(--text-muted)]">
-              {isZh ? "点击右上角 ⤢ 展开查看完整 Diff" : "Click ⤢ to inspect full diff"}
-            </div>
-          </div>
-        );
-      }
-      case "files": {
-        const topEntries = fileTree.slice(0, 6);
-        return (
-          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
-            <div className="space-y-1.5 overflow-hidden">
-              <div className="truncate font-mono text-[11px] text-[var(--accent-primary)]">
-                {activeEditorPath ?? (isZh ? "未打开文件" : "No file opened")}
-              </div>
-              {topEntries.map((node) => (
-                <div
-                  key={node.relPath}
-                  className="truncate rounded-md bg-[var(--bg-surface)]/75 px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
-                >
-                  {node.kind === "dir" ? `📁 ${node.name}` : `📄 ${node.name}`}
-                </div>
-              ))}
-            </div>
-            <div className="pt-1 text-[10.5px] text-[var(--text-muted)]">
-              {isZh ? "点击右上角 ⤢ 回到文件编辑视图" : "Click ⤢ to open Files editor"}
-            </div>
-          </div>
-        );
-      }
-      case "preview":
-        return <AppPreviewPane compact />;
-      case "sidechat": {
-        const latest = sideChatMessages[sideChatMessages.length - 1];
-        return (
-          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
-            <div className="line-clamp-5 text-[var(--text-secondary)]">
-              {latest ? latest.text : isZh ? "便签侧聊空闲中" : "Side chat ready"}
-            </div>
-            <div className="text-[10.5px] text-[var(--text-muted)]">
-              {isZh ? "点击 ⤢ 继续对话" : "Click ⤢ to continue"}
-            </div>
-          </div>
-        );
-      }
-      case "inspector":
-        return (
-          <div className="flex h-full flex-col justify-between p-3 text-[11.5px]">
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                <span>{isZh ? "环境与上下文预算" : "Environment & Context"}</span>
-              </div>
-              <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                {gitStatus?.branch
-                  ? `${gitStatus.branch} · ${cwd.split(/[/\\]/).filter(Boolean).pop() || cwd}`
-                  : cwd}
-              </div>
-            </div>
-            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
-              <span>
-                {isZh
-                  ? `工作区产出 ${gitDiff?.files?.length ?? gitStatus?.files?.length ?? 0} 项`
-                  : `${gitDiff?.files?.length ?? gitStatus?.files?.length ?? 0} outputs`}
-              </span>
-              <span>{isZh ? "点击 ⤢ 展开" : "Restore"}</span>
-            </div>
-          </div>
-        );
-    }
-  };
-
   const renderLeafPane = (paneId: WorkspacePaneId) => {
     const meta = getPaneMeta(paneId, locale);
     const isMax = maximizedPane === paneId;
@@ -915,7 +744,7 @@ export const CodeWorkspace: React.FC = () => {
                 <button
                   type="button"
                   data-testid={`pane-minimize-btn-${paneId}`}
-                  onClick={() => minimizePane(paneId as SecondaryPaneId)}
+                  onClick={() => handleMinimizePane(paneId as SecondaryPaneId)}
                   title={isZh ? "缩小为悬浮预览" : "Minimize to floating preview"}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
@@ -1030,7 +859,7 @@ export const CodeWorkspace: React.FC = () => {
                             type="button"
                             role="menuitem"
                             onClick={() => {
-                              minimizePane(paneId as SecondaryPaneId);
+                              handleMinimizePane(paneId as SecondaryPaneId);
                               setDockMenuPane(null);
                             }}
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -1451,122 +1280,16 @@ export const CodeWorkspace: React.FC = () => {
         ref={containerRef}
         className={`relative flex min-h-0 flex-1 overflow-hidden ${
           isMultiPane || maximizedPane ? "p-1.5" : ""
-        } ${resizeDrag?.active || paneDrag?.active || miniInteraction ? "select-none" : ""}`}
+        } ${resizeDrag?.active || paneDrag?.active ? "select-none" : ""}`}
       >
         {maximizedPane && openPanes.includes(maximizedPane)
           ? renderLeafPane(maximizedPane)
           : renderSplitNode(paneLayout)}
 
-        {/* 悬浮缩小化实时预览卡片浮层 */}
-        {!maximizedPane &&
-          minimizedPanes.map((miniPaneId, idx) => {
-            const meta = getPaneMeta(miniPaneId, locale);
-            const geo = miniGeometries[miniPaneId] ?? {
-              w: DEFAULT_MINI_WIDTH,
-              h: DEFAULT_MINI_HEIGHT
-            };
-            const hasPos = typeof geo.x === "number" && typeof geo.y === "number";
-
-            return (
-              <div
-                key={`mini-${miniPaneId}`}
-                data-testid={`mini-pane-card-${miniPaneId}`}
-                style={{
-                  width: geo.w,
-                  height: geo.h,
-                  ...(hasPos
-                    ? { left: geo.x, top: geo.y }
-                    : { right: 16, bottom: 16 + idx * (DEFAULT_MINI_HEIGHT + 12) }),
-                  boxShadow: "0 18px 40px -12px rgba(0, 0, 0, 0.55)"
-                }}
-                className="absolute z-30 flex flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 backdrop-blur-md"
-              >
-                <div
-                  data-testid={`mini-pane-header-${miniPaneId}`}
-                  onDoubleClick={() => restoreMinimizedPane(miniPaneId)}
-                  onPointerDown={(e) => {
-                    if (e.button !== 0) return;
-                    const target = e.target as HTMLElement | null;
-                    if (target?.closest("button")) return;
-                    const cardEl = e.currentTarget.parentElement;
-                    const rootEl = containerRef.current;
-                    if (!cardEl || !rootEl) return;
-                    const cardRect = cardEl.getBoundingClientRect();
-                    const rootRect = rootEl.getBoundingClientRect();
-                    setMiniInteraction({
-                      kind: "move",
-                      pane: miniPaneId,
-                      startClientX: e.clientX,
-                      startClientY: e.clientY,
-                      startLeft: Math.round(cardRect.left - rootRect.left),
-                      startTop: Math.round(cardRect.top - rootRect.top),
-                      startWidth: Math.round(cardRect.width),
-                      startHeight: Math.round(cardRect.height)
-                    });
-                  }}
-                  className="flex h-[34px] shrink-0 cursor-grab items-center justify-between gap-2 px-3 select-none active:cursor-grabbing"
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    {meta.icon}
-                    <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                      {meta.title}
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    <button
-                      type="button"
-                      data-testid={`mini-pane-restore-${miniPaneId}`}
-                      onClick={() => restoreMinimizedPane(miniPaneId)}
-                      title={isZh ? "恢复到主分屏" : "Restore to workspace"}
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <Maximize2 className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`mini-pane-close-${miniPaneId}`}
-                      onClick={() => closePane(miniPaneId)}
-                      title={isZh ? "关闭窗格" : "Close pane"}
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* 内凹圆角实时内容预览区 */}
-                <div className="mx-2 mb-2 flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)]/75 bg-[var(--bg-canvas)]">
-                  {renderMiniPreviewContent(miniPaneId)}
-                </div>
-
-                {/* 右下角自由缩放手柄 */}
-                <div
-                  onPointerDown={(e) => {
-                    if (e.button !== 0) return;
-                    e.stopPropagation();
-                    e.preventDefault();
-                    const cardEl = e.currentTarget.parentElement;
-                    const rootEl = containerRef.current;
-                    if (!cardEl || !rootEl) return;
-                    const cardRect = cardEl.getBoundingClientRect();
-                    const rootRect = rootEl.getBoundingClientRect();
-                    setMiniInteraction({
-                      kind: "resize",
-                      pane: miniPaneId,
-                      startClientX: e.clientX,
-                      startClientY: e.clientY,
-                      startLeft: Math.round(cardRect.left - rootRect.left),
-                      startTop: Math.round(cardRect.top - rootRect.top),
-                      startWidth: Math.round(cardRect.width),
-                      startHeight: Math.round(cardRect.height)
-                    });
-                  }}
-                  title={isZh ? "拖拽调整小窗尺寸" : "Drag to resize floating preview"}
-                  className="absolute right-0.5 bottom-0.5 h-3.5 w-3.5 cursor-nwse-resize rounded-br-2xl"
-                />
-              </div>
-            );
-          })}
+        {/* 左右双侧自动整理悬浮预览轨 */}
+        {!maximizedPane && minimizedPanes.length > 0 && (
+          <MiniPaneRail latestSideHint={miniSideHint} />
+        )}
 
         {/* Drag-to-Dock Zone Preview Overlay */}
         {dropTarget && (
@@ -1617,13 +1340,6 @@ export const CodeWorkspace: React.FC = () => {
           />
         )}
         {paneDrag?.active && <div className="fixed inset-0 z-40 cursor-grabbing" />}
-        {miniInteraction && (
-          <div
-            className={`fixed inset-0 z-40 ${
-              miniInteraction.kind === "resize" ? "cursor-nwse-resize" : "cursor-grabbing"
-            }`}
-          />
-        )}
       </div>
     </div>
   );

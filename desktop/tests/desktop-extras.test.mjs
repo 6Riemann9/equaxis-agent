@@ -440,6 +440,11 @@ test("bridge-server GET /api/ssh/hosts, /api/scheduled, and /api/rpc new methods
   assert.equal(sideChatJson.result.degraded, false);
   assert.match(sideChatJson.result.reply, /ephemeral reply/i);
   assert.ok(observedCliArgs.includes("--no-session"));
+  const sysPromptArgIdx = observedCliArgs.indexOf("--system-prompt");
+  assert.ok(sysPromptArgIdx !== -1 && sysPromptArgIdx + 1 < observedCliArgs.length);
+  const sideChatSysPrompt = observedCliArgs[sysPromptArgIdx + 1];
+  assert.match(sideChatSysPrompt, /Equaxis/);
+  assert.doesNotMatch(sideChatSysPrompt, /\bpi\b/i);
 
   // Offline fallback path (does not hang, returns structured read-only reply + degraded reason)
   const prevOffline = process.env.EQUAXIS_SIDECHAT_OFFLINE;

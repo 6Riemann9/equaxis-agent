@@ -318,7 +318,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     promptSnippet: "Schedule a graph of subagents with dependencies",
     promptGuidelines: [
       "Use subagent_schedule when multiple subagents should run, some in parallel and some depending on others.",
-      "Each node has a name, prompt, and optional dependsOn referencing sibling names. Children run in isolated Pi JSON subprocesses.",
+      "Each node has a name, prompt, and optional dependsOn referencing sibling names. Children run in isolated Equaxis JSON subprocesses.",
       "Dependent nodes wait until their dependency nodes complete; independent nodes run concurrently (bounded by maxConcurrent).",
       "Results are delivered automatically when the parent agent is idle. Use subagent_check to peek at progress, or subagent_wait to block until done."
     ],
@@ -361,7 +361,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_spawn",
     label: "Spawn Subagent",
-    description: "Spawn a single subagent in an isolated Pi JSON subprocess, optionally depending on other subagent ids.",
+    description: "Spawn a single subagent in an isolated Equaxis JSON subprocess, optionally depending on other subagent ids.",
     promptSnippet: "Spawn one subagent",
     parameters: Type.Object({
       id: Type.Optional(Type.String({ description: "Optional explicit subagent id" })),

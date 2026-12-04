@@ -17,10 +17,12 @@ import {
   Trash2
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import { pickPreviewDevScripts } from "../lib/mini-pane-layout";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 export interface AppPreviewPaneProps {
   compact?: boolean;
+  onRestore?: () => void;
 }
 
 type ViewportKind = "desktop" | "tablet" | "mobile";
@@ -31,7 +33,7 @@ const VIEWPORT_WIDTHS: Record<ViewportKind, string> = {
   mobile: "390px"
 };
 
-export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false }) => {
+export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false, onRestore }) => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
   const previewState = useDesktopStore((s) => s.previewState);
@@ -53,8 +55,10 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
   const [showLogs, setShowLogs] = useState(false);
   const [clearedLogCount, setClearedLogCount] = useState(0);
   const [detecting, setDetecting] = useState(false);
+  const [miniScale, setMiniScale] = useState(284 / 960);
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const miniPreviewBoxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (previewState?.scriptName) {
@@ -100,6 +104,22 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
   const isStarting = status === "starting";
   const hasUrl = Boolean(previewState?.url);
 
+  useEffect(() => {
+    if (!compact || !isRunning || !hasUrl) return;
+    const el = miniPreviewBoxRef.current;
+    if (!el) return;
+    const syncScale = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) {
+        setMiniScale(Math.max(0.2, Math.min(1, w / 960)));
+      }
+    };
+    syncScale();
+    const ro = new ResizeObserver(syncScale);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact, isRunning, hasUrl]);
+
   const handleDetectServer = async () => {
     if (!cwd || detecting) return;
     setDetecting(true);
@@ -130,37 +150,131 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false 
   if (compact) {
     if (isRunning && previewState?.url) {
       return (
-        <div className="h-full w-full overflow-hidden bg-white">
-          <iframe
-            key={`compact-${previewState.url}-${reloadEpoch}`}
-            src={previewState.url}
-            title="App Preview Mini"
-            className="h-full w-full border-0 bg-white"
-            sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
-          />
+        <div className="flex h-full flex-col overflow-hidden">
+          <div className="flex h-6 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/55 px-2.5 text-[10.5px]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
+              <span className="truncate font-mono text-[var(--text-secondary)]">
+                {previewState.url}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setReloadEpoch((v) => v + 1)}
+                title={isZh ? "刷新预览" : "Reload preview"}
+                className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
+                title={isZh ? "浏览器打开" : "Open external"}
+                className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <ExternalLink className="h-3 w-3" />
+              </button>
+              {onRestore && (
+                <button
+                  type="button"
+                  onClick={onRestore}
+                  className="pl-0.5 text-[10.5px] text-[var(--accent-primary)] hover:underline"
+                >
+                  {isZh ? "展开" : "Expand"}
+                </button>
+              )}
+            </div>
+          </div>
+          <div ref={miniPreviewBoxRef} className="relative min-h-0 flex-1 overflow-hidden bg-white">
+            <iframe
+              key={`compact-${previewState.url}-${reloadEpoch}`}
+              src={previewState.url}
+              title="App Preview Mini"
+              style={{
+                width: 960,
+                height: 580,
+                transform: `scale(${miniScale})`,
+                transformOrigin: "top left"
+              }}
+              className="pointer-events-none border-0 bg-white"
+              sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
+            />
+          </div>
         </div>
       );
     }
+
+    const devScripts = pickPreviewDevScripts(scripts);
+    const primaryScript = devScripts[0] ?? null;
+    const stderrCount = rawLogs.filter((entry) => entry.stream === "stderr").length;
+
     return (
-      <div className="flex h-full flex-col items-center justify-center p-3 text-center">
-        <div className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)]">
-          <Globe className="h-4 w-4" />
+      <div className="flex h-full items-center justify-between gap-2.5 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-primary)]">
+            <Globe className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+              {previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
+            </div>
+            <div className="mt-0.5 flex items-center gap-1.5 truncate text-[10.5px] text-[var(--text-muted)]">
+              <span className="truncate">
+                {isStarting
+                  ? isZh
+                    ? "正在启动服务..."
+                    : "Starting server..."
+                  : status === "error"
+                    ? isZh
+                      ? "服务启动失败"
+                      : "Server error"
+                    : primaryScript
+                      ? isZh
+                        ? `可执行 ${primaryScript.name}`
+                        : `Ready: ${primaryScript.name}`
+                      : isZh
+                        ? "未发现开发服务脚本"
+                        : "No dev script found"}
+              </span>
+              {stderrCount > 0 && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--status-danger)]">
+                  {stderrCount} err
+                </span>
+              )}
+            </div>
+          </div>
         </div>
-        <div className="max-w-full truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
-          {previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
-        </div>
-        <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">
-          {isStarting
-            ? isZh
-              ? "正在启动..."
-              : "Starting..."
-            : status === "error"
-              ? isZh
-                ? "启动失败"
-                : "Error"
-              : isZh
-                ? "点击 ⤢ 还原并检测服务"
-                : "Restore to detect server"}
+        <div className="flex shrink-0 items-center gap-1">
+          {primaryScript && !isStarting ? (
+            <button
+              type="button"
+              onClick={() => void handleStart(primaryScript.name)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2 py-1 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+            >
+              <Play className="h-2.5 w-2.5 fill-current" />
+              <span>{isZh ? `启动 ${primaryScript.name}` : `Run ${primaryScript.name}`}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleDetectServer()}
+              disabled={detecting || !cwd}
+              title={isZh ? "检测端口服务" : "Detect server"}
+              className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            >
+              <Radar className="h-3 w-3" />
+            </button>
+          )}
+          {onRestore && (
+            <button
+              type="button"
+              onClick={onRestore}
+              className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              {isZh ? "展开" : "Open"}
+            </button>
+          )}
         </div>
       </div>
     );

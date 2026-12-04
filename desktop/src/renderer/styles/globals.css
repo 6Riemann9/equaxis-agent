@@ -73,6 +73,13 @@ html[data-brand="obsidian"] {
     0 20px 54px -12px rgba(0, 0, 0, 0.78),
     0 0 0 1px rgba(255, 255, 255, 0.12),
     inset 0 1px 0 0 rgba(255, 255, 255, 0.14);
+  --shadow-mini-pane:
+    0 10px 26px -8px rgba(0, 0, 0, 0.62),
+    0 2px 8px -2px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+  --shadow-mini-pane-active:
+    0 16px 36px -10px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(255, 255, 255, 0.16);
 
   --noise-opacity: 0;
   --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
@@ -137,6 +144,12 @@ html.light[data-brand="celadon"] {
   --shadow-popover:
     0 20px 50px -12px rgba(18, 32, 46, 0.20),
     0 0 0 1px rgba(22, 34, 46, 0.10);
+  --shadow-mini-pane:
+    0 8px 22px -10px rgba(18, 32, 46, 0.16),
+    0 2px 6px -2px rgba(18, 32, 46, 0.08);
+  --shadow-mini-pane-active:
+    0 14px 30px -12px rgba(18, 32, 46, 0.22),
+    0 0 0 1px rgba(46, 100, 133, 0.22);
 
   --noise-opacity: 0.016;
 }
@@ -189,6 +202,12 @@ html.light[data-brand="atelier"] {
   --shadow-popover:
     0 20px 50px -12px rgba(32, 26, 16, 0.22),
     0 0 0 1px rgba(28, 24, 18, 0.10);
+  --shadow-mini-pane:
+    0 8px 22px -10px rgba(32, 26, 16, 0.16),
+    0 2px 6px -2px rgba(32, 26, 16, 0.08);
+  --shadow-mini-pane-active:
+    0 14px 30px -12px rgba(32, 26, 16, 0.22),
+    0 0 0 1px rgba(200, 90, 50, 0.24);
 
   --noise-opacity: 0.036;
 }
@@ -327,6 +346,22 @@ html.light[data-accent="amber"] {
   will-change: transform, opacity;
 }
 
+@keyframes eqMiniPaneEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.eq-mini-pane-enter {
+  animation: eqMiniPaneEnter 180ms var(--ease-out-quint) both;
+  will-change: transform, opacity;
+}
+
 .eq-sidebar-transition {
   transition: width 260ms var(--ease-out-quint);
   will-change: width;
@@ -405,6 +440,7 @@ html.light[data-accent="amber"] {
   .eq-modal-enter,
   .eq-backdrop-enter,
   .eq-pane-enter,
+  .eq-mini-pane-enter,
   .animate-equaxis-pulse {
     animation: none !important;
   }
@@ -421,6 +457,7 @@ html[data-motion="reduced"] .eq-view-enter,
 html[data-motion="reduced"] .eq-modal-enter,
 html[data-motion="reduced"] .eq-backdrop-enter,
 html[data-motion="reduced"] .eq-pane-enter,
+html[data-motion="reduced"] .eq-mini-pane-enter,
 html[data-motion="reduced"] .animate-equaxis-pulse,
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,

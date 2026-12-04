@@ -78,7 +78,7 @@ const MESSAGES = {
 
     // Chat / Workspace
     welcomeTitle: "今天打算构建什么？",
-    welcomeSubtitle: "Rust 原生文件/Git/PTY 引擎 × Pi 1.3.0 智能体运行时 × 确定性安全护栏",
+    welcomeSubtitle: "Rust 原生文件/Git/PTY 引擎 × Equaxis 智能体运行时 × 确定性安全护栏",
     checkEngineOk: "Rust 原生引擎在线",
     checkEngineDown: "Rust 引擎离线（请先构建 desktop/native）",
     checkBridgeWeb: "HTTP/WS Bridge 本地调试模式",
@@ -352,7 +352,7 @@ const MESSAGES = {
 
     // Chat / Workspace
     welcomeTitle: "What are we building today?",
-    welcomeSubtitle: "Rust Native FS/Git/PTY Engine × Pi 1.3.0 Runtime × Deterministic Guardrails",
+    welcomeSubtitle: "Rust Native FS/Git/PTY Engine × Equaxis Agent Runtime × Deterministic Guardrails",
     checkEngineOk: "Rust Native Engine Ready",
     checkEngineDown: "Rust Engine Unavailable (build desktop/native)",
     checkBridgeWeb: "HTTP/WS Bridge Mode",
