@@ -1,0 +1,447 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Blocks,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  Paperclip,
+  Plug,
+  Plus
+} from "lucide-react";
+import type {
+  ConnectorPolicyMap,
+  McpConfigData,
+  ToolPolicyDecision
+} from "@shared/protocol";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
+import { getDesktopClient } from "../../lib/client";
+import { useDesktopStore } from "../../store/useDesktopStore";
+
+const BUILTIN_CONNECTOR_ITEMS = [
+  { id: "builtin:web-search", labelZh: "网页搜索", labelEn: "Web search", defaultAllowed: true },
+  { id: "builtin:web-fetch", labelZh: "网页抓取", labelEn: "Web fetch", defaultAllowed: true },
+  { id: "builtin:shell", labelZh: "Shell 命令", labelEn: "Shell / Bash", defaultAllowed: true },
+  { id: "memory-mcp", labelZh: "记忆与知识图谱", labelEn: "Memory & Wiki", defaultAllowed: true },
+  { id: "browser", labelZh: "托管 / CDP 浏览器", labelEn: "Managed Browser", defaultAllowed: true },
+  { id: "web-crawler", labelZh: "SSRF 防护爬虫", labelEn: "Web crawler", defaultAllowed: true }
+] as const;
+
+export interface ComposerPlusMenuProps {
+  isOpen: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  onPickFiles: () => void;
+  onAddFolderPath: (rawPath: string) => void;
+  onTriggerSlash: () => void;
+}
+
+/** 左侧 [+] 多功能菜单（附件、文件夹、斜杠命令、连接器二级菜单与插件） */
+export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
+  isOpen,
+  onToggle,
+  onClose,
+  onPickFiles,
+  onAddFolderPath,
+  onTriggerSlash
+}) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
+  const recentWorkspaces = useDesktopStore((s) => s.recentWorkspaces);
+  const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
+  const isZh = locale === "zh";
+
+  const connectorsOpenTimerRef = useRef<number | null>(null);
+  const connectorsCloseTimerRef = useRef<number | null>(null);
+
+  const [connectorsSubmenuOpen, setConnectorsSubmenuOpen] = useState(false);
+  const [folderInputOpen, setFolderInputOpen] = useState(false);
+  const [folderPathDraft, setFolderPathDraft] = useState("");
+
+  const [mcpConfig, setMcpConfig] = useState<McpConfigData | null>(null);
+  const [connectorPolicies, setConnectorPolicies] = useState<ConnectorPolicyMap>({});
+  const [loadingConnectors, setLoadingConnectors] = useState(false);
+  const [savingConnectorKey, setSavingConnectorKey] = useState<string | null>(null);
+
+  const clearConnectorsTimers = () => {
+    if (connectorsOpenTimerRef.current !== null) {
+      window.clearTimeout(connectorsOpenTimerRef.current);
+      connectorsOpenTimerRef.current = null;
+    }
+    if (connectorsCloseTimerRef.current !== null) {
+      window.clearTimeout(connectorsCloseTimerRef.current);
+      connectorsCloseTimerRef.current = null;
+    }
+  };
+
+  const handleConnectorsMouseEnter = () => {
+    clearConnectorsTimers();
+    if (!folderInputOpen && !connectorsSubmenuOpen) {
+      connectorsOpenTimerRef.current = window.setTimeout(() => {
+        connectorsOpenTimerRef.current = null;
+        setConnectorsSubmenuOpen(true);
+      }, 70);
+    }
+  };
+
+  const handleConnectorsMouseLeave = () => {
+    clearConnectorsTimers();
+    connectorsCloseTimerRef.current = window.setTimeout(() => {
+      connectorsCloseTimerRef.current = null;
+      setConnectorsSubmenuOpen(false);
+    }, 120);
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      clearConnectorsTimers();
+      setConnectorsSubmenuOpen(false);
+      setFolderInputOpen(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => () => clearConnectorsTimers(), []);
+
+  useEffect(() => {
+    if (!isOpen || !connectorsSubmenuOpen) return;
+    let cancelled = false;
+    setLoadingConnectors(true);
+    const client = getDesktopClient();
+    Promise.allSettled([
+      cwd ? client.mcpServersGet({ cwd }) : Promise.resolve(null),
+      client.connectorPoliciesGet()
+    ])
+      .then(([mcpRes, policyRes]) => {
+        if (cancelled) return;
+        if (mcpRes.status === "fulfilled") {
+          setMcpConfig(mcpRes.value);
+        }
+        if (policyRes.status === "fulfilled" && policyRes.value) {
+          setConnectorPolicies(policyRes.value);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingConnectors(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, connectorsSubmenuOpen, cwd]);
+
+  const submitFolderPath = (rawPath: string) => {
+    if (!rawPath.trim()) return;
+    onAddFolderPath(rawPath);
+    setFolderPathDraft("");
+    setFolderInputOpen(false);
+    onClose();
+  };
+
+  const handleAddFolderAction = async () => {
+    try {
+      const picked = await getDesktopClient().pickDirectory();
+      if (picked) {
+        submitFolderPath(picked);
+        return;
+      }
+    } catch {
+      // 忽略选择器错误并回退为内联路径输入
+    }
+    clearConnectorsTimers();
+    setConnectorsSubmenuOpen(false);
+    setFolderInputOpen(true);
+    setFolderPathDraft((prev) => prev || cwd || "");
+  };
+
+  const toggleMcpServer = async (serverName: string) => {
+    if (!mcpConfig || savingConnectorKey) return;
+    const nextServers = mcpConfig.servers.map((srv) =>
+      srv.name === serverName ? { ...srv, enabled: !srv.enabled } : srv
+    );
+    const prevConfig = mcpConfig;
+    setMcpConfig({ ...mcpConfig, servers: nextServers });
+    setSavingConnectorKey(`mcp:${serverName}`);
+    try {
+      const saved = await getDesktopClient().mcpServersSave({ cwd, servers: nextServers });
+      setMcpConfig(saved);
+    } catch {
+      setMcpConfig(prevConfig);
+    } finally {
+      setSavingConnectorKey(null);
+    }
+  };
+
+  const toggleBuiltinConnector = async (connectorId: string) => {
+    if (savingConnectorKey) return;
+    const current = connectorPolicies[connectorId];
+    const currentlyBlocked = current === "block";
+    const nextPolicies: ConnectorPolicyMap = { ...connectorPolicies };
+    if (connectorId.startsWith("builtin:")) {
+      if (currentlyBlocked) {
+        delete nextPolicies[connectorId];
+      } else {
+        nextPolicies[connectorId] = "block" satisfies ToolPolicyDecision;
+      }
+    } else {
+      nextPolicies[connectorId] = currentlyBlocked ? "allow" : "block";
+    }
+    const prev = connectorPolicies;
+    setConnectorPolicies(nextPolicies);
+    setSavingConnectorKey(connectorId);
+    try {
+      const saved = await getDesktopClient().connectorPoliciesSet({ policies: nextPolicies });
+      setConnectorPolicies(saved ?? nextPolicies);
+    } catch {
+      setConnectorPolicies(prev);
+    } finally {
+      setSavingConnectorKey(null);
+    }
+  };
+
+  return (
+    <div className="relative shrink-0">
+      <button
+        type="button"
+        data-testid="composer-plus-btn"
+        onClick={onToggle}
+        title={isZh ? "插入附件、文件夹、命令或连接器" : "Add files, folders, commands or connectors"}
+        aria-expanded={isOpen}
+        className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+          isOpen
+            ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        }`}
+      >
+        <Plus className="h-4 w-4" />
+      </button>
+
+      {isOpen && (
+        <div
+          data-testid="composer-plus-menu"
+          role="menu"
+          className="eq-modal-enter absolute bottom-full left-0 z-50 mb-2 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
+          style={{ boxShadow: "var(--shadow-popover)" }}
+        >
+          <button
+            type="button"
+            data-testid="plus-add-files"
+            onClick={() => {
+              onClose();
+              onPickFiles();
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <span className="flex items-center gap-2.5">
+              <Paperclip className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+              <span>{isZh ? "添加文件或图片" : "Add files or photos"}</span>
+            </span>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              {formatShortcutForDisplay("Mod+U")}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="plus-add-folder"
+            onClick={() => void handleAddFolderAction()}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <Folder className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+            <span>{isZh ? "添加文件夹" : "Add folder"}</span>
+          </button>
+
+          {folderInputOpen && (
+            <div
+              data-testid="plus-folder-input-panel"
+              className="my-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] p-2"
+            >
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitFolderPath(folderPathDraft);
+                }}
+                className="flex items-center gap-1"
+              >
+                <input
+                  autoFocus
+                  value={folderPathDraft}
+                  onChange={(e) => setFolderPathDraft(e.target.value)}
+                  placeholder={isZh ? "输入目录路径..." : "Folder path..."}
+                  className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                />
+                <button
+                  type="submit"
+                  disabled={!folderPathDraft.trim()}
+                  className="h-7 shrink-0 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                >
+                  {isZh ? "添加" : "Add"}
+                </button>
+              </form>
+              {recentWorkspaces.length > 0 && (
+                <div className="mt-1.5 max-h-24 space-y-0.5 overflow-y-auto">
+                  {recentWorkspaces.slice(0, 4).map((ws) => (
+                    <button
+                      key={ws}
+                      type="button"
+                      onClick={() => submitFolderPath(ws)}
+                      className="flex w-full items-center gap-1.5 truncate rounded-md px-1.5 py-1 text-left font-mono text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <FolderOpen className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                      <span className="truncate">{ws}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            data-testid="plus-slash-commands"
+            onClick={onTriggerSlash}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <span
+              aria-hidden="true"
+              className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[4px] border border-[var(--text-secondary)] font-mono text-[10px] leading-none text-[var(--text-secondary)]"
+            >
+              /
+            </span>
+            <span>{isZh ? "斜杠命令" : "Slash commands"}</span>
+          </button>
+
+          <div
+            className="relative"
+            onMouseEnter={handleConnectorsMouseEnter}
+            onMouseLeave={handleConnectorsMouseLeave}
+          >
+            <button
+              type="button"
+              data-testid="plus-connectors"
+              onClick={() => {
+                clearConnectorsTimers();
+                setConnectorsSubmenuOpen((v) => !v);
+              }}
+              aria-expanded={connectorsSubmenuOpen}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors ${
+                connectorsSubmenuOpen ? "bg-[var(--bg-hover)]" : "hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Blocks className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                <span>{isZh ? "连接器" : "Connectors"}</span>
+              </span>
+              <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            </button>
+
+            {connectorsSubmenuOpen && (
+              <div className="pt-1 @[540px]:absolute @[540px]:bottom-0 @[540px]:left-full @[540px]:z-50 @[540px]:pl-2 @[540px]:pt-0">
+                <div
+                  data-testid="composer-connectors-submenu"
+                  className="eq-modal-enter rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] @[540px]:w-64"
+                  style={{ boxShadow: "var(--shadow-popover)" }}
+                >
+                  <div className="max-h-72 space-y-1 overflow-y-auto">
+                    <div className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      MCP Servers
+                    </div>
+                    {loadingConnectors && !mcpConfig ? (
+                      <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
+                        {isZh ? "加载中..." : "Loading..."}
+                      </div>
+                    ) : !mcpConfig || mcpConfig.servers.length === 0 ? (
+                      <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
+                        {isZh ? "暂无外部 MCP 服务" : "No MCP servers configured"}
+                      </div>
+                    ) : (
+                      mcpConfig.servers.map((srv) => (
+                        <button
+                          key={srv.name}
+                          type="button"
+                          disabled={savingConnectorKey === `mcp:${srv.name}`}
+                          onClick={() => void toggleMcpServer(srv.name)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                srv.enabled ? "bg-[var(--status-ok)]" : "bg-[var(--text-muted)]"
+                              }`}
+                            />
+                            <span className="truncate font-medium text-[var(--text-primary)]">
+                              {srv.name}
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                            {srv.enabled ? "ON" : "OFF"}
+                          </span>
+                        </button>
+                      ))
+                    )}
+
+                    <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+                    <div className="px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      {isZh ? "内置能力" : "Built-in tools"}
+                    </div>
+                    {BUILTIN_CONNECTOR_ITEMS.map((item) => {
+                      const enabled = connectorPolicies[item.id] !== "block";
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          disabled={savingConnectorKey === item.id}
+                          onClick={() => void toggleBuiltinConnector(item.id)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                enabled ? "bg-[var(--status-ok)]" : "bg-[var(--text-muted)]"
+                              }`}
+                            />
+                            <span className="truncate text-[var(--text-primary)]">
+                              {isZh ? item.labelZh : item.labelEn}
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                            {enabled ? "ON" : "OFF"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      openSettingsAt("connectors");
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <span>{isZh ? "管理连接器…" : "Manage connectors…"}</span>
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="plus-add-plugins"
+            onClick={() => {
+              onClose();
+              openSettingsAt("plugins");
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <Plug className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+            <span>{isZh ? "添加插件" : "Add plugins"}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

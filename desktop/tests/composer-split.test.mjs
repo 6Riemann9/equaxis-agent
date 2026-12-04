@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const componentsDir = path.join(desktopRoot, "src", "renderer", "components");
+const composerDir = path.join(componentsDir, "composer");
+const composerBoxPath = path.join(componentsDir, "ComposerBox.tsx");
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const cacheDir = fs.mkdtempSync(path.join(cacheBaseDir, `equaxis-composer-split-${process.pid}-`));
+
+const EXPECTED_SUBCOMPONENTS = [
+  "ComposerAttachments.tsx",
+  "ComposerContextMenu.tsx",
+  "ComposerEnvControls.tsx",
+  "ComposerFileSearchMenu.tsx",
+  "ComposerModelControls.tsx",
+  "ComposerPermissionMenu.tsx",
+  "ComposerPlusMenu.tsx",
+  "ComposerSlashMenu.tsx",
+  "ComposerVoiceControls.tsx"
+];
+
+function countLines(text) {
+  if (!text) return 0;
+  let newlines = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) newlines += 1;
+  }
+  return text.endsWith("\n") ? newlines : newlines + 1;
+}
+
+let compiledPromise = null;
+async function loadCompiledComposerModules() {
+  if (!compiledPromise) {
+    compiledPromise = (async () => {
+      const entryPoints = {
+        ComposerBox: composerBoxPath,
+        ChatModeView: path.join(componentsDir, "ChatModeView.tsx"),
+        ChatThreadPane: path.join(componentsDir, "ChatThreadPane.tsx"),
+        ...Object.fromEntries(
+          EXPECTED_SUBCOMPONENTS.map((file) => [
+            file.replace(/\.tsx$/, ""),
+            path.join(composerDir, file)
+          ])
+        )
+      };
+
+      const result = await build({
+        entryPoints,
+        outdir: cacheDir,
+        outExtension: { ".js": ".mjs" },
+        bundle: true,
+        splitting: true,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        external: [
+          "react",
+          "react/*",
+          "react-dom",
+          "react-dom/*",
+          "lucide-react",
+          "zustand",
+          "zustand/*",
+          "react-markdown",
+          "remark-gfm",
+          "shiki",
+          "@tanstack/react-virtual"
+        ],
+        logLevel: "silent"
+      });
+      assert.equal(result.errors.length, 0, "esbuild 编译应零错误");
+      assert.equal(result.warnings.length, 0, "esbuild 编译应零告警");
+
+      const [
+        composerBoxMod,
+        attachmentsMod,
+        slashMod,
+        permMod,
+        contextMod
+      ] = await Promise.all([
+        import(pathToFileURL(path.join(cacheDir, "ComposerBox.mjs")).href),
+        import(pathToFileURL(path.join(cacheDir, "ComposerAttachments.mjs")).href),
+        import(pathToFileURL(path.join(cacheDir, "ComposerSlashMenu.mjs")).href),
+        import(pathToFileURL(path.join(cacheDir, "ComposerPermissionMenu.mjs")).href),
+        import(pathToFileURL(path.join(cacheDir, "ComposerContextMenu.mjs")).href)
+      ]);
+
+      return { composerBoxMod, attachmentsMod, slashMod, permMod, contextMod };
+    })();
+  }
+  return await compiledPromise;
+}
+
+after(() => {
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  } catch {
+    // 清理临时目录失败时忽略
+  }
+});
+
+test("ComposerBox.tsx 与 composer/*.tsx 子组件全部保持在 800 行以内", () => {
+  assert.equal(fs.existsSync(composerBoxPath), true, "ComposerBox.tsx 必须存在");
+  assert.equal(fs.existsSync(composerDir), true, "composer/ 子组件目录必须存在");
+
+  const composerLines = countLines(fs.readFileSync(composerBoxPath, "utf8"));
+  assert.ok(
+    composerLines > 0 && composerLines <= 800,
+    `ComposerBox.tsx 行数 (${composerLines}) 必须 <= 800`
+  );
+
+  const actualFiles = fs
+    .readdirSync(composerDir)
+    .filter((name) => name.endsWith(".tsx") || name.endsWith(".ts"))
+    .sort();
+
+  for (const expected of EXPECTED_SUBCOMPONENTS) {
+    assert.ok(actualFiles.includes(expected), `缺少拆分后的子组件 ${expected}`);
+  }
+
+  const tsxFiles = actualFiles.filter((name) => name.endsWith(".tsx"));
+  assert.ok(tsxFiles.length >= EXPECTED_SUBCOMPONENTS.length);
+
+  for (const fileName of actualFiles) {
+    const fullPath = path.join(composerDir, fileName);
+    const lines = countLines(fs.readFileSync(fullPath, "utf8"));
+    assert.ok(
+      lines > 0 && lines <= 800,
+      `composer/${fileName} 行数 (${lines}) 必须 <= 800`
+    );
+  }
+});
+
+test("ComposerBox.tsx 保持 ComposerBoxProps、ComposerBox 与 MessageAttachmentsList 公开导出兼容", async () => {
+  const composerSrc = fs.readFileSync(composerBoxPath, "utf8");
+  assert.match(composerSrc, /export interface ComposerBoxProps\b/);
+  assert.match(composerSrc, /export const ComposerBox\b/);
+  assert.match(composerSrc, /export\s*\{\s*MessageAttachmentsList\s*\}/);
+
+  // 下游消费端无需调整导入路径即可继续引用 ComposerBox 与 MessageAttachmentsList
+  for (const consumerName of ["ChatModeView.tsx", "ChatThreadPane.tsx"]) {
+    const consumerSrc = fs.readFileSync(path.join(componentsDir, consumerName), "utf8");
+    assert.match(
+      consumerSrc,
+      /import\s*\{\s*ComposerBox,\s*MessageAttachmentsList\s*\}\s*from\s*"\.\/ComposerBox"/
+    );
+  }
+
+  const { composerBoxMod, attachmentsMod } = await loadCompiledComposerModules();
+  assert.equal(typeof composerBoxMod.ComposerBox, "function");
+  assert.equal(typeof composerBoxMod.MessageAttachmentsList, "function");
+  assert.equal(composerBoxMod.MessageAttachmentsList, attachmentsMod.MessageAttachmentsList);
+});
+
+test("拆分后的 ComposerBox、MessageAttachmentsList 与子组件辅助函数可正常渲染并输出预期行为", async () => {
+  const { composerBoxMod, attachmentsMod, slashMod, permMod, contextMod } =
+    await loadCompiledComposerModules();
+
+  const codeModeHtml = renderToStaticMarkup(React.createElement(composerBoxMod.ComposerBox, {}));
+  for (const testId of [
+    "composer-root",
+    "composer-card",
+    "composer-plus-btn",
+    "composer-textarea",
+    "composer-send-btn",
+    "composer-model-btn",
+    "composer-perm-btn",
+    "composer-context-ring"
+  ]) {
+    assert.ok(
+      codeModeHtml.includes(`data-testid="${testId}"`),
+      `ComposerBox 渲染缺少 data-testid="${testId}"`
+    );
+  }
+
+  const chatModeHtml = renderToStaticMarkup(
+    React.createElement(composerBoxMod.ComposerBox, {
+      mode: "chat",
+      showEnvBar: false,
+      placeholder: "Ask anything..."
+    })
+  );
+  assert.ok(chatModeHtml.includes('placeholder="Ask anything..."'));
+  assert.equal(chatModeHtml.includes("Non-Git"), false);
+
+  const attachmentsHtml = renderToStaticMarkup(
+    React.createElement(composerBoxMod.MessageAttachmentsList, {
+      attachments: [
+        {
+          kind: "image",
+          name: "shot.png",
+          mimeType: "image/png",
+          previewUrl: "data:image/png;base64,AQID"
+        },
+        {
+          kind: "folder",
+          name: "docs",
+          path: "/repo/docs"
+        },
+        {
+          kind: "file",
+          name: "recording.wav",
+          mimeType: "audio/wav",
+          size: 4096,
+          path: "/tmp/recording.wav",
+          referenceOnly: true
+        }
+      ]
+    })
+  );
+  assert.ok(attachmentsHtml.includes("shot.png"));
+  assert.ok(attachmentsHtml.includes("docs"));
+  assert.ok(attachmentsHtml.includes("recording.wav"));
+  assert.ok(attachmentsHtml.includes("4.0 KB"));
+
+  assert.equal(attachmentsMod.extractFolderDisplayName("D:\\workspace\\equaxis-agent\\"), "equaxis-agent");
+
+  const builtins = slashMod.getBuiltinSlashCommands(true);
+  assert.deepEqual(
+    builtins.map((c) => c.name),
+    ["code-review", "ultrareview", "compact", "plan"]
+  );
+  const merged = slashMod.mergeSlashCommands(builtins, [
+    { name: "compact", description: "duplicate ignored", source: "custom" },
+    { name: "deploy", description: "Deploy app", source: "skill" }
+  ]);
+  assert.equal(merged.length, 5);
+  assert.equal(slashMod.filterSlashCommands(merged, "dep")[0]?.name, "deploy");
+
+  assert.equal(permMod.getPermissionLabel("plan", "en"), "Plan mode");
+  assert.equal(permMod.getPermissionLabel("default", "zh"), "询问权限");
+
+  const ringWarn = contextMod.getContextRingMetrics({
+    usedTokens: 80_000,
+    contextWindow: 100_000,
+    percent: 80,
+    messageTokens: 70_000,
+    systemTokens: 5_000,
+    draftTokens: 5_000
+  });
+  assert.equal(ringWarn.ringColor, "var(--status-warn)");
+  assert.equal(ringWarn.visibleArcPercent, 80);
+});

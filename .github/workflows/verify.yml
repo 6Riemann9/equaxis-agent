@@ -115,6 +115,10 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run check
 
+      - name: Check source file line budgets (non-blocking warning)
+        if: runner.os == 'Linux'
+        run: node scripts/check-file-size.mjs
+
       - name: Root Node test suite
         run: npm test
 
