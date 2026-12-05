@@ -3,52 +3,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as electronNs from "electron";
 import {
-  app,
-  BrowserWindow,
-  dialog,
-  globalShortcut,
-  ipcMain,
-  Menu,
-  nativeTheme,
-  Notification,
-  powerSaveBlocker,
-  protocol,
-  session,
-  shell,
-  Tray
+  app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeTheme,
+  Notification, powerSaveBlocker, protocol, session, shell, Tray
 } from "electron";
 import type {
   BackgroundApprovalItem,
   BackgroundTasksSnapshot,
   BrandThemeId,
+  DesktopAppAction,
   DesktopSettings
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
 import {
-  createAppIcon,
-  createTrayIcon,
-  resolveAppIconFilePath,
-  resolveNotificationIconPath
+  createAppIcon, createTrayIcon, resolveAppIconFilePath, resolveNotificationIconPath
 } from "./app-icons.js";
-import {
-  registerWindowsAppUserModelMetadata,
-  resolveWindowsRelaunchCommand
-} from "./windows-aumid.js";
+import { registerWindowsAppUserModelMetadata, resolveWindowsRelaunchCommand } from "./windows-aumid.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
 import {
-  buildTrayMenuTemplate,
-  buildTrayTooltip,
-  createTrayRefreshController
+  buildTrayMenuTemplate, buildTrayTooltip, createDesktopTrayMenuHandlers, createTrayRefreshController
 } from "./tray-controller.js";
 import {
-  attachWindowBoundsController,
-  clampWindowBoundsToWorkArea,
-  loadWindowBoundsState,
-  resolveWindowBoundsFilePath,
-  resolveWorkAreaForBounds,
-  type ScreenLike
+  attachWindowBoundsController, clampWindowBoundsToWorkArea, loadWindowBoundsState,
+  resolveWindowBoundsFilePath, resolveWorkAreaForBounds, type ScreenLike
 } from "./window-bounds.js";
 
 const APP_SCHEME = "equaxis";
@@ -692,32 +670,45 @@ export async function bootstrapElectronApp(): Promise<void> {
     return cachedNotificationIconPath;
   };
 
+  const dispatchAppAction = async (action: DesktopAppAction): Promise<void> => {
+    await showOrCreateWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const wc = mainWindow.webContents as {
+      isLoadingMainFrame?: () => boolean;
+      once?: (ev: string, fn: () => void) => void;
+    };
+    if (wc?.isLoadingMainFrame?.() && typeof wc.once === "function") {
+      wc.once("did-finish-load", () => emitToRenderer("equaxis:event:app.action", action));
+    } else {
+      emitToRenderer("equaxis:event:app.action", action);
+    }
+  };
+
   const renderTray = (snapshot: BackgroundTasksSnapshot | null): void => {
     lastTraySnapshot = snapshot;
     if (!tray || !trayEnabled) return;
     try {
       tray.setToolTip(buildTrayTooltip(snapshot));
-      tray.setContextMenu(
-        Menu.buildFromTemplate(
-          buildTrayMenuTemplate(snapshot, {
-            onShowWindow: () => {
-              void showOrCreateWindow();
-            },
-            onHideWindow: () => {
-              mainWindow?.hide();
-            },
-            onQuit: () => {
-              quitLifecycle.onTrayQuit();
-            },
-            onApprove: (item) => {
-              void handleTrayApprovalDecision(item, "approve");
-            },
-            onDeny: (item) => {
-              void handleTrayApprovalDecision(item, "deny");
-            }
-          })
-        )
-      );
+      const appVersion = typeof (app as { getVersion?: () => string }).getVersion === "function"
+        ? (app as { getVersion: () => string }).getVersion() : "1.0.0";
+      const handlers = createDesktopTrayMenuHandlers({
+        showWindow: () => showOrCreateWindow(),
+        hideWindow: () => { mainWindow?.hide(); },
+        quit: () => quitLifecycle.onTrayQuit(),
+        dispatchAppAction,
+        approve: (item) => { void handleTrayApprovalDecision(item, "approve"); },
+        deny: (item) => { void handleTrayApprovalDecision(item, "deny"); },
+        refreshTasks: () => { void trayRefreshController.refreshNow(); },
+        getSettings: () => currentSettings,
+        updateSettings: (patch) => runtime.settingsUpdate({ patch })
+      });
+      const tpl = buildTrayMenuTemplate(snapshot, handlers, {
+        appVersion,
+        keepComputerAwake: Boolean(currentSettings.system.keepComputerAwake),
+        runOnStartup: Boolean(currentSettings.system.runOnStartup),
+        closeToTray: currentSettings.system.closeBehavior === "tray"
+      });
+      tray.setContextMenu(Menu.buildFromTemplate(tpl));
     } catch (err) {
       console.warn(`[Equaxis Main] tray menu update failed: ${sanitizeProcessErrorText(err, 280)}`);
     }

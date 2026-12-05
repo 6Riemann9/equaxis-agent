@@ -70,8 +70,22 @@ export function getSlot(id) {
 function providerModels(entry) {
   const models = entry?.models;
   if (!Array.isArray(models)) return [];
+  const defaultApi = typeof entry?.api === "string" && entry.api.trim() ? entry.api.trim() : undefined;
   return models
-    .map((model) => ({ id: String(model?.id ?? ""), name: typeof model?.name === "string" ? model.name : null }))
+    .map((model) => {
+      const api = typeof model?.api === "string" && model.api.trim() ? model.api.trim() : defaultApi;
+      const tlm =
+        model?.thinkingLevelMap && typeof model.thinkingLevelMap === "object" && !Array.isArray(model.thinkingLevelMap)
+          ? model.thinkingLevelMap
+          : undefined;
+      return {
+        id: String(model?.id ?? ""),
+        name: typeof model?.name === "string" ? model.name : null,
+        ...(typeof model?.reasoning === "boolean" ? { reasoning: model.reasoning } : {}),
+        ...(tlm ? { thinkingLevelMap: tlm } : {}),
+        ...(api ? { api } : {})
+      };
+    })
     .filter((model) => model.id);
 }
 
@@ -122,7 +136,7 @@ export function loadBuiltinCatalog() {
       continue;
     }
     const models = new Map();
-    for (const apiEntry of Object.values(parsed ?? {})) {
+    for (const [apiKey, apiEntry] of Object.entries(parsed ?? {})) {
       if (typeof apiEntry !== "object" || apiEntry === null) continue;
       for (const [key, value] of Object.entries(apiEntry)) {
         if (
@@ -132,7 +146,17 @@ export function loadBuiltinCatalog() {
           value.id &&
           (value.id === key || key.endsWith(`:${value.id}`))
         ) {
-          models.set(value.id, { name: typeof value.name === "string" ? value.name : null });
+          const api = typeof value.api === "string" && value.api.trim() ? value.api.trim() : apiKey;
+          const tlm =
+            value.thinkingLevelMap && typeof value.thinkingLevelMap === "object" && !Array.isArray(value.thinkingLevelMap)
+              ? value.thinkingLevelMap
+              : undefined;
+          models.set(value.id, {
+            name: typeof value.name === "string" ? value.name : null,
+            ...(typeof value.reasoning === "boolean" ? { reasoning: value.reasoning } : {}),
+            ...(tlm ? { thinkingLevelMap: tlm } : {}),
+            ...(api ? { api } : {})
+          });
         }
       }
     }

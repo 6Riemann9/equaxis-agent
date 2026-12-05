@@ -213,3 +213,20 @@ test("computeRailWidth prevents dual-rail overlap and resolveMiniDragTarget maps
     { side: "right", index: 1 }
   );
 });
+
+test("AppPreviewPane 控制栏支持容器响应式折行且防止地址栏在窄面板溢出叠字", () => {
+  const previewSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "AppPreviewPane.tsx"),
+    "utf8"
+  );
+  assert.match(previewSrc, /className="@container flex h-full flex-col overflow-hidden/);
+  assert.match(previewSrc, /className="flex shrink-0 flex-wrap items-center/);
+  assert.match(previewSrc, /basis-full[^"]*overflow-hidden[^"]*data-testid|order-3 flex h-7 w-full min-w-0 basis-full items-center gap-1\.5 overflow-hidden/);
+  for (const testId of [
+    "preview-address-input",
+    "preview-agent-inspect-btn",
+    "preview-browser-btn"
+  ]) {
+    assert.ok(previewSrc.includes(`data-testid="${testId}"`), `缺少 data-testid="${testId}"`);
+  }
+});
