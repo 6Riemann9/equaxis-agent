@@ -377,6 +377,7 @@ export interface GovernanceSlice {
   addProject: (path?: string, name?: string) => Promise<RegisteredProjectItem | null>;
   updateProject: (projectPath: string, patch: { name?: string; pinned?: boolean }) => Promise<void>;
   removeProject: (projectPath: string) => Promise<void>;
+  pruneMissingProjects: () => Promise<void>;
   refreshGovernance: (targetCwd?: string) => Promise<void>;
   resolveApproval: (id: string, decision: "approve" | "deny") => Promise<void>;
   refreshCompanion: (targetCwd?: string) => Promise<void>;

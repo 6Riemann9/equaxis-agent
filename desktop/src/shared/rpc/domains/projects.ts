@@ -40,7 +40,11 @@ export interface ProjectsRpcSchema {
     result: RegisteredProjectItem[];
   };
   projectsRemove: {
-    params: { projectPath: string };
+    params: {
+      projectPath?: string;
+      projectPaths?: string[];
+      pruneMissing?: boolean;
+    };
     result: RegisteredProjectItem[];
   };
   projectConfigGet: {

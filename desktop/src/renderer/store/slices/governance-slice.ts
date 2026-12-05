@@ -299,14 +299,39 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   },
 
   removeProject: async (projectPath) => {
+    const prevProjects = get().registeredProjects;
+    const removedIndex = prevProjects.findIndex((p) => p.path === projectPath);
     const registeredProjects = await getDesktopClient().projectsRemove({ projectPath });
-    set((state) => ({
-      registeredProjects,
-      settingsSelectedProject:
-        state.settingsSelectedProject === projectPath
-          ? registeredProjects[0]?.path ?? null
-          : state.settingsSelectedProject
-    }));
+    set((state) => {
+      const stillSelected =
+        state.settingsSelectedProject &&
+        registeredProjects.some((p) => p.path === state.settingsSelectedProject);
+      const fallbackIdx =
+        removedIndex >= 0
+          ? Math.min(removedIndex, Math.max(0, registeredProjects.length - 1))
+          : 0;
+      return {
+        registeredProjects,
+        settingsSelectedProject: stillSelected
+          ? state.settingsSelectedProject
+          : registeredProjects[fallbackIdx]?.path ?? null
+      };
+    });
+  },
+
+  pruneMissingProjects: async () => {
+    const registeredProjects = await getDesktopClient().projectsRemove({ pruneMissing: true });
+    set((state) => {
+      const stillSelected =
+        state.settingsSelectedProject &&
+        registeredProjects.some((p) => p.path === state.settingsSelectedProject);
+      return {
+        registeredProjects,
+        settingsSelectedProject: stillSelected
+          ? state.settingsSelectedProject
+          : registeredProjects[0]?.path ?? null
+      };
+    });
   },
 
   refreshGovernance: async (targetCwd) => {

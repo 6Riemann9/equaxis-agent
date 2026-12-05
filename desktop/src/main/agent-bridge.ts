@@ -691,7 +691,8 @@ export class AgentBridge {
   private async resolveBranchSafe(cwd: string): Promise<string | undefined> {
     try {
       const status = await this.nativeClient.gitStatus({ cwd });
-      if (status.isRepo && status.branch) return status.branch;
+      if (!status.isRepo) return undefined;
+      if (status.branch) return status.branch;
     } catch {
       // native 引擎未就绪时回退 git CLI
     }
@@ -708,9 +709,15 @@ export class AgentBridge {
     }
   }
 
-  async sessionsList(params?: { cwd?: string }): Promise<DesktopSessionInfo[]> {
+  async sessionsList(params?: {
+    cwd?: string;
+    includeBranch?: boolean;
+    includeHub?: boolean;
+  }): Promise<DesktopSessionInfo[]> {
     const { SessionManager } = await this.loadPiModule();
     const targetCwd = params?.cwd ? path.resolve(params.cwd) : undefined;
+    const includeBranch = params?.includeBranch !== false;
+    const includeHub = params?.includeHub !== false;
 
     let persisted: PiSessionInfoRaw[] = [];
     try {
@@ -723,7 +730,7 @@ export class AgentBridge {
 
     const hubRunningIds = new Set<string>();
     const hubConfig = this.resolveManagedHubConfig();
-    if (hubConfig.enabled || this.hubClientInstance) {
+    if (includeHub && (hubConfig.enabled || this.hubClientInstance)) {
       try {
         const client = this.getOrCreateHubClient();
         if (this.hubClientInstance || (await client.isRunning())) {
@@ -787,6 +794,10 @@ export class AgentBridge {
     }
 
     const list = [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if (!includeBranch) {
+      return list;
+    }
+
     const uniqueCwds = [...new Set(list.map((s) => s.cwd).filter(Boolean))];
     const branchCache = new Map<string, string | undefined>();
     await Promise.all(

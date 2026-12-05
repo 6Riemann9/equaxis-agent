@@ -391,3 +391,54 @@ test("unassigned sessions, orphan aggregation, JSONL reassign, export, delete, a
     }
   }
 });
+
+test("projectsRemove({ pruneMissing: true }) 一次性清除全部缺失目录且 DesktopRuntime 自动隔离状态根目录", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const rt = fx.createRuntime();
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  const missingDir1 = path.join(fx.root, "will-delete-1");
+  const missingDir2 = path.join(fx.root, "will-delete-2");
+  fs.mkdirSync(missingDir1, { recursive: true });
+  fs.mkdirSync(missingDir2, { recursive: true });
+
+  await rt.projectsAdd({ path: fx.projectA, name: "Keep A" });
+  await rt.projectsAdd({ path: missingDir1, name: "Missing 1" });
+  await rt.projectsAdd({ path: missingDir2, name: "Missing 2" });
+
+  // 模拟磁盘目录已被删除
+  fs.rmSync(missingDir1, { recursive: true, force: true });
+  fs.rmSync(missingDir2, { recursive: true, force: true });
+
+  const afterPrune = await rt.projectsRemove({ pruneMissing: true });
+  assert.equal(afterPrune.some((p) => path.resolve(p.path) === path.resolve(fx.projectA)), true);
+  assert.equal(afterPrune.some((p) => p.name === "Missing 1"), false);
+  assert.equal(afterPrune.some((p) => p.name === "Missing 2"), false);
+
+  // 验证仅传 connectorPoliciesFile 时，DesktopRuntime 会自动把 projectsFile 隔离在同目录
+  const isolatedRoot = path.join(fx.root, "isolated-connector-only");
+  const isolatedWorkspace = path.join(isolatedRoot, "workspace");
+  const policiesFile = path.join(isolatedRoot, "desktop-connector-policies.json");
+  fs.mkdirSync(isolatedWorkspace, { recursive: true });
+
+  const rtIsolated = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: isolatedWorkspace,
+    connectorPoliciesFile: policiesFile,
+    piAgentHomeDir: fx.homeDir,
+    autoStartScheduleRunner: false
+  });
+  t.after(async () => {
+    await rtIsolated.dispose();
+  });
+
+  const expectedProjectsFile = path.join(isolatedRoot, "desktop-projects.json");
+  assert.equal(fs.existsSync(expectedProjectsFile), true);
+  const isolatedProjects = await rtIsolated.projectsList();
+  assert.equal(
+    isolatedProjects.some((p) => path.resolve(p.path) === path.resolve(isolatedWorkspace)),
+    true
+  );
+});

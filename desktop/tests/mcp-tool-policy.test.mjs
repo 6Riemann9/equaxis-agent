@@ -138,15 +138,32 @@ test("DesktopRuntime connectorPoliciesGet/Set 支持按 Server 与工具级细�
   fs.mkdirSync(workspaceDir, { recursive: true });
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
 
+  const projectsFile = path.join(tempDir, "desktop-projects.json");
+  const uiStateFile = path.join(tempDir, "desktop-ui-state.json");
+  const defaultProjectsFile = path.join(os.homedir(), ".equaxis", "desktop-projects.json");
+
   const runtime = new DesktopRuntime({
     desktopRoot,
     repoRoot,
     defaultCwd: workspaceDir,
-    connectorPoliciesFile: policiesFile
+    connectorPoliciesFile: policiesFile,
+    projectsFile,
+    uiStateFile
   });
   t.after(async () => {
     await runtime.dispose();
   });
+
+  // 确认隔离测试仅写入 tempDir 内的 projectsFile，绝不向宿主默认注册表写入测试目录
+  assert.equal(fs.existsSync(projectsFile), true);
+  if (fs.existsSync(defaultProjectsFile)) {
+    const hostDoc = JSON.parse(fs.readFileSync(defaultProjectsFile, "utf8"));
+    const hostProjects = Array.isArray(hostDoc?.projects) ? hostDoc.projects : [];
+    assert.equal(
+      hostProjects.some((p) => path.resolve(String(p.path ?? "")) === path.resolve(workspaceDir)),
+      false
+    );
+  }
 
   assert.deepEqual(await runtime.connectorPoliciesGet(), {});
 
