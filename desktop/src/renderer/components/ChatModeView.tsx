@@ -1,90 +1,18 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   ArrowDown
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView } from "@shared/protocol";
-import { resolveChatFileTarget } from "../lib/chat-file-links";
-import { getDesktopClient } from "../lib/client";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
-import { ChatFileLinkPill } from "./ChatFileLinkPill";
-import { CodeBlock } from "./CodeBlock";
+import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon } from "./NerdIcons";
 import { UserAvatar } from "./UserAvatar";
-
-const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => {
-  const cwd = useDesktopStore((s) => s.cwd);
-  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
-  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
-
-  return (
-    <div className="equaxis-markdown">
-      <Markdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code(props) {
-            const { className, children, ...rest } = props;
-            const raw = String(children ?? "").replace(/\n$/, "");
-            const match = /language-([^\s]+)/.exec(className || "");
-            const isBlock = Boolean(match) || raw.includes("\n");
-            if (!isBlock) {
-              const fileTarget = resolveChatFileTarget(raw, cwd);
-              if (fileTarget) {
-                return <ChatFileLinkPill target={fileTarget} label={children} />;
-              }
-              return (
-                <code
-                  {...rest}
-                  className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--accent-primary)]"
-                >
-                  {children}
-                </code>
-              );
-            }
-            return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
-          },
-          a(props) {
-            const { href = "", children, ...rest } = props;
-            const fileTarget = resolveChatFileTarget(href, cwd);
-            return (
-              <a
-                {...rest}
-                href={href}
-                onClick={(e) => {
-                  if (fileTarget) {
-                    e.preventDefault();
-                    if (fileTarget.isHtml) {
-                      void openPreviewTarget(fileTarget.relPath).catch(() => undefined);
-                    } else {
-                      void openFileEditor(fileTarget.relPath);
-                    }
-                  } else if (/^https?:\/\//i.test(href)) {
-                    e.preventDefault();
-                    void getDesktopClient().openExternal?.(href);
-                  }
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-          pre({ children }) {
-            return <>{children}</>;
-          }
-        }}
-      >
-        {text}
-      </Markdown>
-    </div>
-  );
-};
 
 const ThinkingFold: React.FC<{
   thinking: string;
@@ -237,7 +165,7 @@ const ChatMessageItem: React.FC<{
   widthClass: string;
   defaultView: DefaultTranscriptView;
   userAvatar: string;
-}> = ({ message, isZh, widthClass, defaultView, userAvatar }) => {
+}> = React.memo(({ message, isZh, widthClass, defaultView, userAvatar }) => {
   if (message.role === "system") {
     return (
       <div className={`mx-auto w-full ${widthClass}`}>
@@ -296,7 +224,7 @@ const ChatMessageItem: React.FC<{
           )}
 
           {message.text ? (
-            <ChatMarkdown text={message.text} />
+            <ChatMarkdownContent text={message.text} />
           ) : (
             message.streaming && (
               <div className="py-1 text-[13px] text-[var(--text-muted)]">
@@ -308,7 +236,7 @@ const ChatMessageItem: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 export const ChatModeView: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
@@ -324,6 +252,7 @@ export const ChatModeView: React.FC = () => {
 
   const isZh = locale === "zh";
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const outerStickRef = useRef(true);
   const outerProgrammaticRef = useRef(false);
@@ -337,7 +266,10 @@ export const ChatModeView: React.FC = () => {
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => scrollRef.current,
+    getItemKey: (index) => messages[index]?.id ?? index,
     estimateSize: () => 148,
+    paddingStart: 32,
+    paddingEnd: 32,
     overscan: 6
   });
 
@@ -345,11 +277,12 @@ export const ChatModeView: React.FC = () => {
     outerStickRef.current = true;
     outerProgrammaticRef.current = false;
     setShowScrollBottom(false);
+    setScrollBottomTick((n) => n + 1);
   }, [activeSessionId]);
 
   // 跟随流式输出滚动到底部
   useEffect(() => {
-    if (!outerStickRef.current || showScrollBottom || messages.length === 0) return;
+    if (!outerStickRef.current || messages.length === 0) return;
     const raf = window.requestAnimationFrame(() => {
       const el = scrollRef.current;
       if (!el || !outerStickRef.current) return;
@@ -367,7 +300,7 @@ export const ChatModeView: React.FC = () => {
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [messages, showScrollBottom, virtualizer]);
+  }, [messages, scrollBottomTick, virtualizer]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -407,6 +340,7 @@ export const ChatModeView: React.FC = () => {
       virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
     }
     setShowScrollBottom(false);
+    setScrollBottomTick((n) => n + 1);
   };
 
   const composerNode = (
@@ -418,6 +352,7 @@ export const ChatModeView: React.FC = () => {
         outerStickRef.current = true;
         outerProgrammaticRef.current = true;
         setShowScrollBottom(false);
+        setScrollBottomTick((n) => n + 1);
       }}
     />
   );
@@ -453,7 +388,7 @@ export const ChatModeView: React.FC = () => {
           virtualizer.cancelScroll();
           outerProgrammaticRef.current = false;
         }}
-        className="flex-1 overflow-y-auto px-6 py-8 [overflow-anchor:none]"
+        className="flex-1 overflow-y-auto px-6 [overflow-anchor:none]"
       >
         <div
           style={{

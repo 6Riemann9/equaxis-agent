@@ -4,6 +4,7 @@ import {
   type BackgroundTasksSnapshot,
   type ChatMessage,
   type InlineReviewComment,
+  type PermissionMode,
   type SideChatMessage,
   type ToolExecutionCard
 } from "@shared/protocol";
@@ -11,6 +12,11 @@ import { shouldAutoPreviewWrittenHtml } from "../../lib/chat-file-links";
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
 import { resolveEffectiveProjectDefault, resolveSyncedActiveModel } from "../../lib/model-identity";
+import {
+  resolveEffectiveDefaultPermissionMode,
+  resolveSessionTargetPermissionMode
+} from "../../lib/permission-defaults";
+import { clearSessionQueueFromMap } from "../../lib/prompt-queue";
 import { playNotificationSound } from "../../lib/sound";
 import { collectPanes, insertPane } from "../../lib/split-layout";
 import {
@@ -26,6 +32,7 @@ import {
   commitSessionCacheUpdate,
   type BufferedDeltaOp
 } from "./session-cache-helpers";
+import { createPromptQueueActions } from "./session-queue-actions";
 import {
   makeLocalId,
   normalizeClientPath,
@@ -131,6 +138,10 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
   let backgroundDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   const lastEventAtBySession = new Map<string, number>();
   const approvalSessionById = new Map<string, string>();
+  const explicitSessionPermissionModes = new Map<string, PermissionMode>();
+  const manuallyAbortedSessions = new Set<string>();
+  const flushingQueueSessions = new Set<string>();
+  const promptQueueActions = createPromptQueueActions(set, get, manuallyAbortedSessions, flushingQueueSessions, approvalSessionById);
   let streamingWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let streamingWatchdogInFlight = false;
 
@@ -414,18 +425,24 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     }
 
     const nextDefault = resolveEffectiveProjectDefault(projCfg);
+    const nextPermDefault: PermissionMode | null = projCfg?.defaultPermissionMode || null;
     set({
       projectDefaultModel: nextDefault,
+      projectDefaultPermissionMode: nextPermDefault,
       ...(nextDefault && overrideActiveModel ? { activeModel: nextDefault } : {})
     });
 
+    const curState = get();
+    const targetPermMode = resolveEffectiveDefaultPermissionMode({
+      projectDefaultPermissionMode: nextPermDefault,
+      globalDefaultPermissionMode: curState.settings?.code?.defaultPermissionMode,
+      sandboxed: Boolean(curState.bootstrap?.sandboxed),
+      allowBypassInSandbox: curState.settings?.code?.allowBypassInSandbox
+    });
     let appliedPermissionMode = false;
-    if (projCfg?.defaultPermissionMode) {
-      const sandboxed = Boolean(get().bootstrap?.sandboxed);
-      if (projCfg.defaultPermissionMode !== "bypass" || sandboxed) {
-        await get().setPermissionMode(projCfg.defaultPermissionMode);
-        appliedPermissionMode = true;
-      }
+    if (projCfg?.defaultPermissionMode || targetPermMode !== curState.permissionMode) {
+      await curState.setPermissionMode(targetPermMode, { markExplicit: false });
+      appliedPermissionMode = true;
       if (isStale()) {
         return { aborted: true, appliedPermissionMode };
       }
@@ -512,6 +529,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     messagesBySession: {},
     sessionAccessOrder: [],
     streamingSessionIds: [],
+    queuedPromptsBySession: {},
     backgroundTasks: null,
 
     activeModel: null,
@@ -722,6 +740,19 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       set((state) => {
         const meta = state.sessionMeta[session.id];
         const nextSplit = state.splitSessionId === session.id ? null : state.splitSessionId;
+        const effectiveDefault = resolveEffectiveDefaultPermissionMode({
+          projectDefaultPermissionMode: shouldSwitchWorkspace ? null : state.projectDefaultPermissionMode,
+          globalDefaultPermissionMode: state.settings?.code?.defaultPermissionMode,
+          sandboxed: Boolean(state.bootstrap?.sandboxed),
+          allowBypassInSandbox: state.settings?.code?.allowBypassInSandbox
+        });
+        const liveSessionMode = state.sessions.find((s) => s.id === session.id)?.permissionMode;
+        const optimisticPermissionMode = resolveSessionTargetPermissionMode({
+          sessionId: session.id,
+          sessionPermissionMode: liveSessionMode ?? session.permissionMode,
+          explicitSessionModes: explicitSessionPermissionModes,
+          effectiveDefault
+        });
         const cache = commitSessionCacheUpdate({
           state,
           sessionId: session.id,
@@ -736,7 +767,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           activeSessionCwd: session.cwd || state.cwd,
           splitSessionId: nextSplit,
           sidebarView: "sessions",
-          permissionMode: session.permissionMode ?? state.permissionMode,
+          permissionMode: optimisticPermissionMode,
           executionEnv: meta?.env ?? state.executionEnv,
           selectedSshHost: meta?.sshHost ?? state.selectedSshHost,
           messagesBySession: cache.messagesBySession,
@@ -788,9 +819,22 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       }
 
       try {
+        const curState = get();
+        const latestDefault = resolveEffectiveDefaultPermissionMode({
+          projectDefaultPermissionMode: curState.projectDefaultPermissionMode,
+          globalDefaultPermissionMode: curState.settings?.code?.defaultPermissionMode,
+          sandboxed: Boolean(curState.bootstrap?.sandboxed),
+          allowBypassInSandbox: curState.settings?.code?.allowBypassInSandbox
+        });
+        const liveSessionMode = curState.sessions.find((s) => s.id === session.id)?.permissionMode;
         const readPermissionMode = appliedWorkspacePermissionMode
-          ? get().permissionMode
-          : session.permissionMode;
+          ? curState.permissionMode
+          : resolveSessionTargetPermissionMode({
+              sessionId: session.id,
+              sessionPermissionMode: liveSessionMode ?? session.permissionMode,
+              explicitSessionModes: explicitSessionPermissionModes,
+              effectiveDefault: latestDefault
+            });
         const detail = await api.sessionsRead({
           sessionPath: session.path,
           permissionMode: readPermissionMode
@@ -1030,6 +1074,9 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     deleteSession: async (sessionId) => {
       clearSessionPendingDeltas(sessionId);
       lastEventAtBySession.delete(sessionId);
+      explicitSessionPermissionModes.delete(sessionId);
+      manuallyAbortedSessions.delete(sessionId);
+      flushingQueueSessions.delete(sessionId);
       const res = await getDesktopClient().sessionsDelete({ sessionIds: [sessionId] });
       if (!res.deletedIds.includes(sessionId)) {
         const reason = res.errors[0]?.error || "Failed to delete session";
@@ -1045,6 +1092,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           sessions: state.sessions.filter((s) => s.id !== sessionId),
           sessionMeta: nextMeta,
           messagesBySession: nextMessages,
+          queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
           sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
           streamingSessionIds: removeStreamingId(state.streamingSessionIds, sessionId),
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
@@ -1099,7 +1147,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       return detail.session;
     },
 
-    setPermissionMode: async (mode) => {
+    setPermissionMode: async (mode, opts) => {
       const { bootstrap, cwd, activeSessionId, locale } = get();
       const sandboxed = Boolean(bootstrap?.sandboxed);
       if (mode === "bypass" && !sandboxed) {
@@ -1117,6 +1165,10 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         if (!check.ok) {
           set({ permissionNotice: check.reason || translate(locale, "sandboxOnlyBypass") });
           return;
+        }
+        if (activeSessionId) {
+          if (opts?.markExplicit !== false) explicitSessionPermissionModes.set(activeSessionId, check.mode);
+          else explicitSessionPermissionModes.delete(activeSessionId);
         }
         set((state) => ({
           permissionMode: check.mode,
@@ -1176,6 +1228,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           : never;
         promptPrefix?: string;
         streamingBehavior?: "steer" | "followUp";
+        targetSessionId?: string;
       }
     ): Promise<boolean> => {
       flushPendingDeltas();
@@ -1191,8 +1244,10 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       if (!trimmed && commentsToSend.length === 0 && !hasAttachments) return false;
 
       const api = getDesktopClient();
-      let sessionId = get().activeSessionId;
-      let sessionPath = get().activeSessionPath;
+      let sessionId = opts?.targetSessionId ?? get().activeSessionId;
+      let sessionPath = opts?.targetSessionId
+        ? (get().sessions.find((s) => s.id === opts.targetSessionId)?.path ?? null)
+        : get().activeSessionPath;
 
       if (!sessionId) {
         try {
@@ -1205,6 +1260,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           return false;
         }
       }
+      manuallyAbortedSessions.delete(sessionId);
 
       const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
       const wasRunning = Boolean(
@@ -1369,6 +1425,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       flushPendingDeltas();
       const sessionId = get().activeSessionId;
       if (!sessionId) return;
+      manuallyAbortedSessions.add(sessionId);
       try {
         await getDesktopClient().agentAbort({ sessionId });
       } catch (err) {
@@ -1399,6 +1456,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         syncStreamingWatchdog();
       }
     },
+
+    ...promptQueueActions,
 
     compactSession: (async (): Promise<boolean> => {
       const { activeSessionId, locale } = get();
@@ -1537,6 +1596,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         return;
       }
 
+      const stateBefore = get();
+      const wasRunningBefore = Boolean(
+        stateBefore.sessions.find((s) => s.id === sessionId)?.isRunning ||
+        stateBefore.streamingSessionIds.includes(sessionId)
+      );
+      if (event.type === "status" && event.isRunning) {
+        manuallyAbortedSessions.delete(sessionId);
+      }
       set((state) => {
         const prevMessages = state.messagesBySession[sessionId] ?? [];
         let nextMessages = prevMessages;
@@ -1735,6 +1802,15 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         };
       });
       syncStreamingWatchdog();
+      if (
+        ((event.type === "status" && !event.isRunning && wasRunningBefore) || event.type === "agent_end") &&
+        !manuallyAbortedSessions.has(sessionId) &&
+        (get().queuedPromptsBySession[sessionId]?.length ?? 0) > 0
+      ) {
+        queueMicrotask(() => {
+          void get().flushNextQueuedPrompt(sessionId);
+        });
+      }
 
       const currentSettings = get().settings;
       const isUnfocused =

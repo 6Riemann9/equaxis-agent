@@ -38,12 +38,14 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   assert.equal(initial.appearance.accentColor, "teal");
   assert.equal(initial.code.allowBypassInSandbox, false);
   assert.equal(initial.code.codeFontSize, 13);
+  assert.equal(initial.code.midTurnSendMode, "queue");
+  assert.equal(initial.code.defaultPermissionMode, "default");
 
   const updated = updateDesktopSettings(
     {
       profile: { displayName: "  Ada  ", avatar: "AE", workRole: "architecture" },
       appearance: { theme: "system", brandTheme: "celadon", accentColor: "cobalt", motion: "reduced" },
-      code: { codeFontSize: 99, darkCodeTheme: "tokyo-night", allowBypassInSandbox: true },
+      code: { codeFontSize: 99, darkCodeTheme: "tokyo-night", allowBypassInSandbox: true, midTurnSendMode: "steer", defaultPermissionMode: "auto" },
       system: { quickEntryShortcut: "Ctrl+Shift+E", systemTray: false }
     },
     settingsFile
@@ -58,19 +60,24 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   assert.equal(updated.code.codeFontSize, 18); // 越界自动钳位到 18
   assert.equal(updated.code.darkCodeTheme, "tokyo-night");
   assert.equal(updated.code.allowBypassInSandbox, true);
+  assert.equal(updated.code.midTurnSendMode, "steer");
+  assert.equal(updated.code.defaultPermissionMode, "auto");
   assert.equal(updated.system.quickEntryShortcut, "Ctrl+Shift+E");
   assert.equal(updated.system.systemTray, false);
 
   // 非法值写回时保持原值不被污染
   const afterBad = updateDesktopSettings(
     {
-      appearance: { theme: "bogus", brandTheme: "neon", accentColor: "neon-pink" }
+      appearance: { theme: "bogus", brandTheme: "neon", accentColor: "neon-pink" },
+      code: { midTurnSendMode: "bogus", defaultPermissionMode: "bogus" }
     },
     settingsFile
   );
   assert.equal(afterBad.appearance.theme, "system");
   assert.equal(afterBad.appearance.brandTheme, "celadon");
   assert.equal(afterBad.appearance.accentColor, "cobalt");
+  assert.equal(afterBad.code.midTurnSendMode, "steer");
+  assert.equal(afterBad.code.defaultPermissionMode, "auto");
 });
 
 test("getPrivacyOverview strips credentials from endpoint URL and never exposes API keys", async (t) => {

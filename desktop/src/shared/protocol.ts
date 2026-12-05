@@ -880,6 +880,7 @@ export type CodeThemeDark =
   | "catppuccin-mocha";
 export type TranscriptWidthOption = "narrow" | "wide" | "full";
 export type DefaultTranscriptView = "normal" | "thinking" | "verbose";
+export type MidTurnSendMode = "queue" | "steer";
 export type InactiveArchivePolicy = "never" | "7d" | "14d" | "30d";
 export type WorktreeLocationOption = "inside-project" | "global-equaxis";
 export type OutputStyleOption = "default" | "concise" | "detailed" | "technical";
@@ -915,6 +916,8 @@ export interface DesktopCodeSettings {
   codeFontSize: number;
   transcriptWidth: TranscriptWidthOption;
   defaultTranscriptView: DefaultTranscriptView;
+  midTurnSendMode: MidTurnSendMode;
+  defaultPermissionMode: PermissionMode;
   allowBypassInSandbox: boolean;
   parallelWorkflows: boolean;
   notifyAttention: boolean;
