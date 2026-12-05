@@ -23,7 +23,13 @@ import type {
   DesktopSettings
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
-import { createAppIcon, createTrayIcon, resolveAppIconFilePath } from "./app-icons.js";
+import {
+  createAppIcon,
+  createTrayIcon,
+  resolveAppIconFilePath,
+  resolveNotificationIconPath
+} from "./app-icons.js";
+import { registerWindowsAppUserModelMetadata } from "./windows-aumid.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
@@ -338,6 +344,21 @@ async function bootstrapElectronApp(): Promise<void> {
   let isQuitting = false;
   let electronReady = false;
   let lastTraySnapshot: BackgroundTasksSnapshot | null = null;
+  let cachedNotificationIconPath: string | null = null;
+
+  const resolveCachedNotificationIconPath = (): string | null => {
+    if (cachedNotificationIconPath && fs.existsSync(cachedNotificationIconPath)) {
+      return cachedNotificationIconPath;
+    }
+    let userDataDir: string | undefined;
+    try {
+      userDataDir = app.getPath("userData");
+    } catch {
+      userDataDir = undefined;
+    }
+    cachedNotificationIconPath = resolveNotificationIconPath(currentDir, userDataDir);
+    return cachedNotificationIconPath;
+  };
 
   const renderTray = (snapshot: BackgroundTasksSnapshot | null): void => {
     lastTraySnapshot = snapshot;
@@ -516,7 +537,15 @@ async function bootstrapElectronApp(): Promise<void> {
       Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
     showNativeNotification: ({ title, body }) => {
       if (!Notification.isSupported()) return false;
-      const n = new Notification({ title, body, silent: true });
+      const iconPath = resolveCachedNotificationIconPath();
+      const fallbackIcon = !iconPath ? createAppIcon(currentDir) : null;
+      const icon = iconPath ?? (fallbackIcon && !fallbackIcon.isEmpty() ? fallbackIcon : undefined);
+      const n = new Notification({
+        title,
+        body,
+        ...(icon ? { icon } : {}),
+        silent: true
+      });
       n.on("click", () => {
         void showOrCreateWindow();
       });
@@ -716,6 +745,13 @@ async function bootstrapElectronApp(): Promise<void> {
 
   await app.whenReady();
   electronReady = true;
+  if (process.platform === "win32" && !isE2e) {
+    void registerWindowsAppUserModelMetadata({
+      appUserModelId: winAppUserModelId,
+      displayName: "Equaxis Desktop",
+      iconPath: resolveCachedNotificationIconPath()
+    });
+  }
   if (process.platform === "darwin" && app.dock) {
     const dockIcon = createAppIcon(currentDir);
     if (!dockIcon.isEmpty()) {

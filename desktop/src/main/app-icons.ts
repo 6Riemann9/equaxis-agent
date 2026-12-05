@@ -49,6 +49,45 @@ export function resolveAppIconFilePath(mainDir: string): string | null {
   }
 }
 
+/**
+ * 解析物理磁盘上的高分辨率 PNG 通知图标路径，供系统 Toast 通知与 AUMID 元数据使用。
+ * ASAR 包内虚拟路径无法被系统通知服务直接读取，此时幂等提取至 fallbackExtractDir。
+ */
+export function resolveNotificationIconPath(
+  mainDir: string,
+  fallbackExtractDir?: string
+): string | null {
+  try {
+    const pngPath = resolveDesktopIconPath("icon-256.png", mainDir);
+    if (fs.existsSync(pngPath) && !pngPath.toLowerCase().includes(".asar")) {
+      return pngPath;
+    }
+    if (!fallbackExtractDir) {
+      return null;
+    }
+    const buf = readIconBufferSafe("icon-256.png", mainDir);
+    if (!buf) {
+      return null;
+    }
+    const extractedPath = path.join(fallbackExtractDir, "equaxis-notification-icon.png");
+    let needsWrite = true;
+    try {
+      if (fs.existsSync(extractedPath) && fs.statSync(extractedPath).size === buf.length) {
+        needsWrite = false;
+      }
+    } catch {
+      needsWrite = true;
+    }
+    if (needsWrite) {
+      fs.mkdirSync(fallbackExtractDir, { recursive: true });
+      fs.writeFileSync(extractedPath, buf);
+    }
+    return extractedPath;
+  } catch {
+    return null;
+  }
+}
+
 function loadNativeIcoIfUnpacked(mainDir: string): NativeImage | null {
   const icoPath = resolveAppIconFilePath(mainDir);
   if (!icoPath) {

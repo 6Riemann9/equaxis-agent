@@ -1,0 +1,93 @@
+import { execFile } from "node:child_process";
+
+/** 允许注册的 Windows AppUserModelId 字符白名单，防止注册表路径与命令参数注入 */
+export const AUMID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export type RegExecFileFn = (
+  file: string,
+  args: string[],
+  options: { windowsHide: boolean; timeout: number }
+) => Promise<unknown>;
+
+function defaultRegExecFile(
+  file: string,
+  args: string[],
+  options: { windowsHide: boolean; timeout: number }
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, options, (error, stdout, stderr) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+}
+
+/**
+ * 构造向当前用户注册表 `HKCU\Software\Classes\AppUserModelId\<AUMID>` 写入
+ * 显示名称与通知图标所需的 `reg.exe` 参数列表（无 shell 解析）。
+ */
+export function buildWindowsAumidRegistryCommands(params: {
+  appUserModelId: string;
+  displayName: string;
+  iconPath?: string | null;
+}): string[][] {
+  const appUserModelId = typeof params?.appUserModelId === "string" ? params.appUserModelId : "";
+  if (!AUMID_RE.test(appUserModelId)) {
+    throw new Error(`Invalid Windows AppUserModelId: "${appUserModelId}"`);
+  }
+
+  const displayName = typeof params?.displayName === "string" ? params.displayName.trim() : "";
+  if (!displayName) {
+    throw new Error("Windows AppUserModelId displayName must not be empty");
+  }
+
+  const keyPath = `HKCU\\Software\\Classes\\AppUserModelId\\${appUserModelId}`;
+  const commands: string[][] = [
+    ["add", keyPath, "/v", "DisplayName", "/t", "REG_SZ", "/d", displayName, "/f"]
+  ];
+
+  const iconPath = typeof params?.iconPath === "string" ? params.iconPath.trim() : "";
+  if (iconPath) {
+    commands.push(
+      ["add", keyPath, "/v", "IconUri", "/t", "REG_SZ", "/d", iconPath, "/f"],
+      ["add", keyPath, "/v", "IconBackgroundColor", "/t", "REG_SZ", "/d", "0", "/f"]
+    );
+  }
+
+  return commands;
+}
+
+/**
+ * 在 Windows 当前用户注册表下幂等注册 AUMID 的显示名称与图标，
+ * 让系统通知弹窗及操作中心正常显示应用名称与品牌图标（无需管理员权限）。
+ */
+export async function registerWindowsAppUserModelMetadata(params: {
+  appUserModelId: string;
+  displayName: string;
+  iconPath?: string | null;
+  execFileImpl?: RegExecFileFn;
+}): Promise<boolean> {
+  if (!params.execFileImpl && process.platform !== "win32") {
+    return false;
+  }
+
+  let commands: string[][];
+  try {
+    commands = buildWindowsAumidRegistryCommands(params);
+  } catch {
+    return false;
+  }
+
+  const runner = params.execFileImpl ?? defaultRegExecFile;
+  try {
+    for (const args of commands) {
+      await runner("reg.exe", args, { windowsHide: true, timeout: 4000 });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
