@@ -9,6 +9,7 @@ import { PTY_RPC_METHODS, type PtyRpcSchema } from "./domains/pty.js";
 import { SESSION_RPC_METHODS, type SessionRpcSchema } from "./domains/session.js";
 import { SETTINGS_RPC_METHODS, type SettingsRpcSchema } from "./domains/settings.js";
 import { SYSTEM_RPC_METHODS, type SystemRpcSchema } from "./domains/system.js";
+import { TASKS_RPC_METHODS, type TasksRpcSchema } from "./domains/tasks.js";
 
 /**
  * 按领域划分的 Desktop RPC 方法注册表（单一事实来源 / Single Source of Truth）。
@@ -26,7 +27,8 @@ export const DESKTOP_RPC_DOMAINS = {
   settings: SETTINGS_RPC_METHODS,
   models: MODELS_RPC_METHODS,
   projects: PROJECTS_RPC_METHODS,
-  browser: BROWSER_RPC_METHODS
+  browser: BROWSER_RPC_METHODS,
+  tasks: TASKS_RPC_METHODS
 } as const;
 
 /** Desktop RPC 领域名称联合类型 */
@@ -44,7 +46,8 @@ export const DESKTOP_RPC_METHODS = [
   ...DESKTOP_RPC_DOMAINS.settings,
   ...DESKTOP_RPC_DOMAINS.models,
   ...DESKTOP_RPC_DOMAINS.projects,
-  ...DESKTOP_RPC_DOMAINS.browser
+  ...DESKTOP_RPC_DOMAINS.browser,
+  ...DESKTOP_RPC_DOMAINS.tasks
 ] as const;
 
 /** 单个 RPC 方法契约的标准形态 */
@@ -65,7 +68,8 @@ export interface DesktopRpcSchema
     SettingsRpcSchema,
     ModelsRpcSchema,
     ProjectsRpcSchema,
-    BrowserRpcSchema {}
+    BrowserRpcSchema,
+    TasksRpcSchema {}
 
 /** 受支持的所有 Desktop RPC 方法名称联合类型 */
 export type DesktopRpcMethod = keyof DesktopRpcSchema;
@@ -119,6 +123,7 @@ type _AssertSettingsContract = AssertTrue<ExactMethodSet<typeof SETTINGS_RPC_MET
 type _AssertModelsContract = AssertTrue<ExactMethodSet<typeof MODELS_RPC_METHODS, ModelsRpcSchema>>;
 type _AssertProjectsContract = AssertTrue<ExactMethodSet<typeof PROJECTS_RPC_METHODS, ProjectsRpcSchema>>;
 type _AssertBrowserContract = AssertTrue<ExactMethodSet<typeof BROWSER_RPC_METHODS, BrowserRpcSchema>>;
+type _AssertTasksContract = AssertTrue<ExactMethodSet<typeof TASKS_RPC_METHODS, TasksRpcSchema>>;
 type _AssertGlobalContract = AssertTrue<ExactMethodSet<typeof DESKTOP_RPC_METHODS, DesktopRpcSchema>>;
 type _AssertUniqueMethods = AssertTrue<
   HasDuplicateMethods<typeof DESKTOP_RPC_METHODS> extends false ? true : false

@@ -23,7 +23,8 @@ const EXPECTED_DOMAINS = [
   "settings",
   "models",
   "projects",
-  "browser"
+  "browser",
+  "tasks"
 ];
 
 const ELECTRON_LOCAL_CHANNELS = [

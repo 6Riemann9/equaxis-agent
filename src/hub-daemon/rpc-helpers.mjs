@@ -1,3 +1,5 @@
+import { decodeWorkspaceEvent } from "#protocol/workspace-events";
+
 export function summarizeToolArgs(args) {
   if (!args || typeof args !== "object") return "";
   if (typeof args.path === "string") return args.path;
@@ -96,4 +98,50 @@ export function pickSelectOptionForDecision(options, decision) {
     list.find((o) => /^(deny|reject|block|cancel|no)/i.test(o.trim())) ??
     list.find((o) => !/^(approve|allow|yes|retry|once)/i.test(o.trim()));
   return denyOpt ? { value: denyOpt } : { cancelled: true };
+}
+
+/**
+ * 若调用方未在 `--` 之前显式指定 `--tools`/`-t`/`--no-tools` 等标志，
+ * 默认补齐 `--tools +grep,+find,+ls` 以激活 Pi 原生代码检索铁三角。
+ */
+export function ensureDefaultSearchToolsFlag(args) {
+  let hasToolsFlag = false;
+  for (const flag of args) {
+    if (flag === "--") break;
+    if (
+      flag === "--tools" ||
+      flag.startsWith("--tools=") ||
+      flag === "-t" ||
+      flag === "--no-tools" ||
+      flag === "-nt" ||
+      flag === "--no-builtin-tools" ||
+      flag === "-nbt"
+    ) {
+      hasToolsFlag = true;
+      break;
+    }
+  }
+  if (hasToolsFlag) return args;
+  const dashIdx = args.indexOf("--");
+  if (dashIdx !== -1) {
+    args.splice(dashIdx, 0, "--tools", "+grep,+find,+ls");
+  } else {
+    args.push("--tools", "+grep,+find,+ls");
+  }
+  return args;
+}
+
+/**
+ * 解析 `extension_ui_request(method="setStatus")` 中的 `equaxis.event`：
+ * 区分审批元数据与工作区 todo/swarm/checkpoint 结构化事件。
+ */
+export function parseEquaxisStatusPayload(statusKey, statusText) {
+  if (statusKey !== "equaxis.event") return { kind: "ignored" };
+  const structured = parseStructuredStatusApproval(statusText);
+  if (structured) return { kind: "approval", structured };
+  const wsEvent = decodeWorkspaceEvent(statusKey, statusText);
+  if (wsEvent?.kind === "todo.snapshot" && wsEvent.graph) {
+    return { kind: "todo_updated", graph: wsEvent.graph };
+  }
+  return { kind: "ignored" };
 }

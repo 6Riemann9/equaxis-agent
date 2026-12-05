@@ -18,6 +18,7 @@ import {
   type ResolvedRuntimePaths
 } from "./desktop-runtime/runtime-factories.js";
 import * as settingsOps from "./desktop-runtime/settings-ops.js";
+import * as tasksOps from "./desktop-runtime/tasks-ops.js";
 import type { DesktopRuntimeOptions, EquaxisAutoUpdaterOptions } from "./desktop-runtime/types.js";
 import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-runtime/updater-controller.js";
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
@@ -685,6 +686,27 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async browserClearProfile(): Promise<{ cleared: boolean; profileDir: string }> {
     return await this.browserManager.clearProfile();
+  }
+
+  async tasksGet(params: P.TaskGraphSnapshotResult extends never ? never : Parameters<DesktopRpcApi["tasksGet"]>[0]): Promise<P.TaskGraphSnapshotResult> {
+    return await tasksOps.tasksGetOperation(
+      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
+      params
+    );
+  }
+
+  async tasksUpdate(params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]): Promise<P.TaskGraphSnapshotResult> {
+    return await tasksOps.tasksUpdateOperation(
+      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
+      params
+    );
+  }
+
+  async tasksClear(params: Parameters<DesktopRpcApi["tasksClear"]>[0]): Promise<P.TaskGraphSnapshotResult> {
+    return await tasksOps.tasksClearOperation(
+      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
+      params
+    );
   }
 
   async dispose(): Promise<void> {

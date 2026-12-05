@@ -117,6 +117,9 @@ export function createDesktopRpcHandlers(
     browserStop: () => runtime.browserStop(),
     browserNavigate: (params) => runtime.browserNavigate(params),
     browserScreenshot: (params) => runtime.browserScreenshot(params),
-    browserClearProfile: () => runtime.browserClearProfile()
+    browserClearProfile: () => runtime.browserClearProfile(),
+    tasksGet: (params) => runtime.tasksGet(params),
+    tasksUpdate: (params) => runtime.tasksUpdate(params),
+    tasksClear: (params) => runtime.tasksClear(params)
   };
 }

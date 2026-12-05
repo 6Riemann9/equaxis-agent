@@ -9,9 +9,10 @@ import {
   pauseAsyncMs
 } from "./security-utils.mjs";
 import {
+  ensureDefaultSearchToolsFlag,
   formatToolOutput,
   parseApprovalMetaFallback,
-  parseStructuredStatusApproval,
+  parseEquaxisStatusPayload,
   pickSelectOptionForDecision,
   summarizeToolArgs
 } from "./rpc-helpers.mjs";
@@ -176,10 +177,12 @@ export function createDefaultPiRpcSessionBackend({
     const method = String(raw.method ?? "");
 
     if (method === "setStatus" && raw.statusKey === "equaxis.event") {
-      const structured = parseStructuredStatusApproval(raw.statusText);
-      if (structured) {
-        stagedStructuredApprovals.push(structured);
+      const parsed = parseEquaxisStatusPayload(raw.statusKey, raw.statusText);
+      if (parsed.kind === "approval") {
+        stagedStructuredApprovals.push(parsed.structured);
         if (stagedStructuredApprovals.length > 32) stagedStructuredApprovals.shift();
+      } else if (parsed.kind === "todo_updated") {
+        emit({ sessionId, type: "todo_updated", graph: parsed.graph });
       }
       return;
     }
@@ -526,6 +529,7 @@ export function createDefaultPiRpcSessionBackend({
       if (Array.isArray(startOpts.args) && startOpts.args.length > 0) {
         args.push(...startOpts.args.map(String));
       }
+      ensureDefaultSearchToolsFlag(args);
       if (startOpts.model?.provider && startOpts.model?.modelId && !args.includes("--provider")) {
         args.push("--provider", String(startOpts.model.provider), "--model", String(startOpts.model.modelId));
       }
