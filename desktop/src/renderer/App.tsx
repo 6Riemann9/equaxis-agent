@@ -3,6 +3,7 @@ import { AlertCircle, AlertTriangle, RefreshCw, X } from "lucide-react";
 import { ChatModeView } from "./components/ChatModeView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
+import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
 import { orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
 import { TopNavBar } from "./components/TopNavBar";
@@ -87,6 +88,46 @@ export const App: React.FC = () => {
   useEffect(() => {
     void initDesktop();
   }, [initDesktop]);
+
+  // 响应系统托盘等主进程下发的跨端导航/操作指令
+  useEffect(() => {
+    const api = getDesktopClient();
+    if (typeof api.onAppAction !== "function") return;
+    return api.onAppAction((action) => {
+      const state = useDesktopStore.getState();
+      if (action.type === "new_session") {
+        state.setSidebarView("sessions");
+        void state.createSession();
+      } else if (action.type === "open_command_palette") {
+        state.setCommandPaletteOpen(true);
+      } else if (action.type === "open_settings") {
+        state.openSettingsAt(action.tab || "general");
+      } else if (action.type === "switch_route") {
+        if (action.route === "chat" || action.route === "code") {
+          state.setSidebarView("sessions");
+          state.setTopMode(action.route);
+        } else {
+          state.setSidebarView(action.route);
+        }
+      } else if (action.type === "select_session") {
+        state.setSidebarView("sessions");
+        const directHit = state.sessions.find((s) => s.id === action.sessionId);
+        if (directHit) {
+          void state.selectSession(directHit);
+        } else {
+          void state.refreshSessions().then(() => {
+            const refreshedHit = useDesktopStore
+              .getState()
+              .sessions.find((s) => s.id === action.sessionId);
+            if (refreshedHit) void useDesktopStore.getState().selectSession(refreshedHit);
+          });
+        }
+      } else if (action.type === "check_updates") {
+        state.openSettingsAt("system");
+        void state.checkUpdates();
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (!serverLayoutPresets) return;

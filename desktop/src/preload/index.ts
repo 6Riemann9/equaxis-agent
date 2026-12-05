@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 import type {
   AgentStreamEvent,
+  DesktopAppAction,
   EquaxisDesktopApi,
   PreviewServerState,
   PtyDataEvent,
@@ -43,6 +44,8 @@ const api: EquaxisDesktopApi = {
   onAgentEvent: (listener) => subscribeEvent<AgentStreamEvent>("equaxis:event:agent.event", listener),
   onPreviewEvent: (listener) =>
     subscribeEvent<PreviewServerState>("equaxis:event:preview.event", listener),
+  onAppAction: (listener) =>
+    subscribeEvent<DesktopAppAction>("equaxis:event:app.action", listener),
 
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
   openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),

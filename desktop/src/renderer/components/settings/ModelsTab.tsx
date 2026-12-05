@@ -596,13 +596,9 @@ export const ModelsTab: React.FC = () => {
               <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 {slot.configured && slot.provider ? (
                   <ProviderIcon
-                    providerId={slot.provider}
-                    name={slotProv?.name}
-                    api={slotProv?.api}
-                    baseUrl={slotProv?.baseUrl}
-                    size="sm"
-                    showBadgeFrame
-                    className="mt-0.5"
+                    providerId={slot.provider} modelId={slot.model ?? undefined}
+                    name={slotProv?.name} api={slotProv?.api} baseUrl={slotProv?.baseUrl}
+                    size="sm" showBadgeFrame className="mt-0.5"
                   />
                 ) : (
                   <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">
@@ -708,12 +704,9 @@ export const ModelsTab: React.FC = () => {
             icon={
               settings.code.fallbackProvider ? (
                 <ProviderIcon
-                  providerId={settings.code.fallbackProvider}
-                  name={providerMap.get(settings.code.fallbackProvider)?.name}
-                  api={providerMap.get(settings.code.fallbackProvider)?.api}
-                  baseUrl={providerMap.get(settings.code.fallbackProvider)?.baseUrl}
-                  size="sm"
-                  showBadgeFrame
+                  providerId={settings.code.fallbackProvider} modelId={settings.code.fallbackModel}
+                  name={providerMap.get(settings.code.fallbackProvider)?.name} api={providerMap.get(settings.code.fallbackProvider)?.api}
+                  baseUrl={providerMap.get(settings.code.fallbackProvider)?.baseUrl} size="sm" showBadgeFrame
                 />
               ) : (
                 <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">

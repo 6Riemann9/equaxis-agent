@@ -6,8 +6,9 @@
  */
 
 import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/registry.js";
+import type { ThinkingLevel } from "./thinking-levels.js";
 
-export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema };
+export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema, ThinkingLevel };
 
 export type PermissionMode =
   | "default"
@@ -496,6 +497,8 @@ export interface ModelDescriptor {
   name: string;
   contextWindow?: number;
   reasoning?: boolean;
+  thinkingLevels?: ThinkingLevel[];
+  api?: string;
 }
 
 export interface SlashCommandItem {
@@ -1470,6 +1473,12 @@ export interface ModelConnectionTestResult {
   discoveredModels: string[];
 }
 
+export type DesktopAppAction =
+  | { type: "new_session" | "open_command_palette" | "check_updates" }
+  | { type: "open_settings"; tab?: string }
+  | { type: "switch_route"; route: "chat" | "code" | "cowork" | "scheduled" | "customize" }
+  | { type: "select_session"; sessionId: string; cwd?: string };
+
 /**
  * 桌面端统一 API 契约（Electron Preload 与 HTTP/WS Bridge 共用）。
  * RPC 方法签名由 `DesktopRpcApi` 从单源注册表自动派生，
@@ -1483,6 +1492,7 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   onPtyExit(listener: (event: PtyExitEvent) => void): () => void;
   onAgentEvent(listener: (event: AgentStreamEvent) => void): () => void;
   onPreviewEvent(listener: (state: PreviewServerState) => void): () => void;
+  onAppAction?(listener: (action: DesktopAppAction) => void): () => void;
 
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
   openExternal?(url: string): Promise<void>;

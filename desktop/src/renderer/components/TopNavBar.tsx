@@ -28,7 +28,7 @@ import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { EquaxisMark } from "./EquaxisMark";
+import { BrandAppMenu } from "./BrandAppMenu";
 import { NerdChevronIcon, NerdFolderIcon, NerdGitPrIcon } from "./NerdIcons";
 import { ProjectCreateModal } from "./ProjectCreateModal";
 
@@ -384,12 +384,7 @@ export const TopNavBar: React.FC = () => {
     >
       {/* Left: Brand mark + Sidebar toggle + Back/Forward navigation + Project quick switcher */}
       <div className="app-no-drag flex min-w-0 items-center gap-1">
-        <div
-          className="mr-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-primary)]"
-          title="Equaxis Desktop"
-        >
-          <EquaxisMark className="h-[18px] w-[18px]" />
-        </div>
+        <BrandAppMenu />
 
         <button
           type="button"

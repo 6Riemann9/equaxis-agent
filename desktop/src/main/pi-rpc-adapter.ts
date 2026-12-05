@@ -14,6 +14,7 @@ import type {
   SlashCommandItem,
   ToolExecutionCard
 } from "../shared/protocol.js";
+import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
 import {
   formatCredentialHint,
   formatToolOutput,
@@ -29,7 +30,7 @@ import {
 } from "./agent-backend.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 import { buildPiRpcCliArgs } from "./pi-cli-args.js";
-import { ManagedPiRpcClient } from "./pi-rpc-transport.js";
+import { ManagedPiRpcClient, type ManagedPiRpcModelInfo } from "./pi-rpc-transport.js";
 
 export interface PiRpcClientInstance {
   process?: {
@@ -67,15 +68,7 @@ export interface PiRpcClientInstance {
     sessionId?: string;
     sessionName?: string;
   }>;
-  getAvailableModels(): Promise<
-    Array<{
-      provider: string;
-      id: string;
-      name?: string;
-      contextWindow?: number;
-      reasoning?: boolean;
-    }>
-  >;
+  getAvailableModels(): Promise<ManagedPiRpcModelInfo[]>;
   getCommands(): Promise<Array<{ name: string; description?: string; source?: string }>>;
 }
 
@@ -1161,7 +1154,9 @@ export class PiRpcAdapter implements AgentBackend {
       id: String(m.id),
       name: String(m.name ?? m.id),
       contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : undefined,
-      reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined
+      reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined,
+      ...(typeof m.api === "string" && m.api.trim() ? { api: m.api.trim() } : {}),
+      ...(typeof m.reasoning === "boolean" || m.thinkingLevelMap ? { thinkingLevels: resolveSupportedThinkingLevels(m) } : {})
     }));
   }
 
