@@ -84,6 +84,9 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
       repoRoot,
       defaultCwd: repoRoot,
       uiStateFile: path.join(stateDir, "ui-state.json"),
+      settingsFile: path.join(stateDir, "desktop-settings.json"),
+      projectsFile: path.join(stateDir, "projects.json"),
+      scratchSessionsDir: path.join(stateDir, "scratch-sessions"),
       autoStartScheduleRunner: false
     }),
     ownsRuntime: true
@@ -351,6 +354,9 @@ rl.on("line", (line) => {
     uiStateFile,
     schedulesFile,
     connectorPoliciesFile: policiesFile,
+    settingsFile: path.join(tempDir, "desktop-settings.json"),
+    projectsFile: path.join(tempDir, "projects.json"),
+    scratchSessionsDir: path.join(tempDir, "scratch-sessions"),
     agentCliPath: mockCliPath,
     autoStartScheduleRunner: false,
     scheduleRunnerExecutor: async () => {

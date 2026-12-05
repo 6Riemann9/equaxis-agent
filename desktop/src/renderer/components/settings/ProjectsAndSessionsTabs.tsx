@@ -226,7 +226,7 @@ export const ProjectDetailTab: React.FC = () => {
     setError(null);
     setAddingProject(true);
     try {
-      const created = await addProject(target);
+      const created = await addProject(target, undefined, { createIfMissing: true });
       if (created) {
         setSelectedPath(created.path);
       }
@@ -410,7 +410,11 @@ export const ProjectDetailTab: React.FC = () => {
             <input
               value={manualPathInput}
               onChange={(e) => setManualPathInput(e.target.value)}
-              placeholder={isZh ? "输入本地项目绝对路径..." : "Enter absolute project directory path..."}
+              placeholder={
+                isZh
+                  ? "输入项目路径（不存在将自动创建目录）"
+                  : "Enter project path (created automatically if missing)"
+              }
               className="h-8 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <button

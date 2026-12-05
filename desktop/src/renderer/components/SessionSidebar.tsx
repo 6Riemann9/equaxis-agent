@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlertCircle,
   Archive,
   ArchiveRestore,
   ArrowLeftRight,
@@ -10,6 +11,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  FolderPlus,
   ListFilter,
   Lock,
   Monitor,
@@ -68,6 +70,7 @@ import {
   NerdCoworkMeshIcon,
   NerdTerminalIcon
 } from "./NerdIcons";
+import { ProjectCreateModal } from "./ProjectCreateModal";
 import { WorktreeExitModal } from "./WorktreeExitModal";
 
 type ViewSubmenu = "group" | "sort" | "show" | null;
@@ -146,6 +149,9 @@ export const SessionSidebar: React.FC = () => {
   const [bgExpanded, setBgExpanded] = useState(true);
   const [bgNowMs, setBgNowMs] = useState(() => Date.now());
   const [resolvingBgApprovalId, setResolvingBgApprovalId] = useState<string | null>(null);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [exitingSessionIds, setExitingSessionIds] = useState<string[]>([]);
+  const [actionError, setActionError] = useState<string | null>(null);
   const exitingSessionsRef = useRef<Set<string>>(new Set());
 
   const modeBarRef = useRef<HTMLDivElement>(null);
@@ -709,6 +715,8 @@ export const SessionSidebar: React.FC = () => {
   ) => {
     if (exitingSessionsRef.current.has(session.id)) return;
     exitingSessionsRef.current.add(session.id);
+    setActionError(null);
+    setExitingSessionIds((prev) => (prev.includes(session.id) ? prev : [...prev, session.id]));
     try {
       if (!session.cwd) {
         await executeSessionExitAction(action, session.id);
@@ -754,8 +762,11 @@ export const SessionSidebar: React.FC = () => {
         worktree: matchedWorktree,
         worktrees
       });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       exitingSessionsRef.current.delete(session.id);
+      setExitingSessionIds((prev) => prev.filter((id) => id !== session.id));
     }
   };
 
@@ -816,26 +827,39 @@ export const SessionSidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* Top Action Block: New session, Cowork, Scheduled, Customize */}
+      {/* Top Action Block: New session + New/Open project, Cowork, Scheduled, Customize */}
       <div className="space-y-1 border-b border-[var(--border-subtle)] p-2.5">
-        <button
-          type="button"
-          onClick={() => void handleNewSession()}
-          disabled={creating}
-          className="flex h-8 w-full items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60"
-        >
-          <span className="flex items-center gap-2">
-            <span className="flex h-4.5 w-4.5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]">
-              <Plus className="h-3 w-3 stroke-[2.25]" />
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleNewSession()}
+            disabled={creating}
+            className="flex h-8 min-w-0 flex-1 items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60"
+          >
+            <span className="flex items-center gap-2 truncate">
+              <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+                <Plus className="h-3 w-3 stroke-[2.25]" />
+              </span>
+              <span className="truncate">{translate(locale, "newSession")}</span>
             </span>
-            <span>{translate(locale, "newSession")}</span>
-          </span>
-          {formatShortcutForDisplay(shortcuts.newSession) && (
-            <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-              {formatShortcutForDisplay(shortcuts.newSession)}
-            </kbd>
-          )}
-        </button>
+            {formatShortcutForDisplay(shortcuts.newSession) && (
+              <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
+                {formatShortcutForDisplay(shortcuts.newSession)}
+              </kbd>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-new-project-btn"
+            title={isZh ? "新建或打开项目" : "New or open project"}
+            aria-label={isZh ? "新建或打开项目" : "New or open project"}
+            onClick={() => setProjectModalOpen(true)}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+          </button>
+        </div>
 
         <div className="space-y-0.5 pt-1">
           <button
@@ -1111,6 +1135,23 @@ export const SessionSidebar: React.FC = () => {
 
       {/* Compact Single-Line Grouped Session List with Zero-Padding 水银悬停舞台 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        {actionError && (
+          <div
+            data-testid="sidebar-action-error"
+            className="mb-2 flex items-start gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500"
+          >
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-all">{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              aria-label={isZh ? "关闭提示" : "Dismiss"}
+              className="shrink-0 rounded p-0.5 hover:bg-red-500/15"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
         <div
           ref={mercuryStageRef}
           onPointerLeave={hideMercuryPlate}
@@ -1200,6 +1241,7 @@ export const SessionSidebar: React.FC = () => {
                       group.items.map((session) => {
                         const meta = sessionMeta[session.id];
                         const isPinned = Boolean(meta?.pinned);
+                        const isExiting = exitingSessionIds.includes(session.id);
                         const isActive =
                           sidebarView === "sessions" && session.id === activeSessionId;
                         const isSplit = session.id === splitSessionId;
@@ -1242,6 +1284,8 @@ export const SessionSidebar: React.FC = () => {
                               }
                             }}
                             className={`group relative z-10 flex h-8 cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
+                              isExiting ? "pointer-events-none opacity-55" : ""
+                            } ${
                               isActive
                                 ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
                                 : isSplit
@@ -1280,6 +1324,11 @@ export const SessionSidebar: React.FC = () => {
 
                           {!isEditing && (
                             <div className="flex shrink-0 items-center gap-0.5">
+                              {isExiting && (
+                                <span className="mr-1 rounded bg-red-500/12 px-1 py-0.5 text-[10px] font-medium text-red-400">
+                                  {isZh ? "删除中…" : "Deleting…"}
+                                </span>
+                              )}
                               {isSplit && (
                                 <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />
                               )}
@@ -1942,6 +1991,13 @@ export const SessionSidebar: React.FC = () => {
             : undefined
         }
         onClose={() => setWorktreeExitPrompt(null)}
+      />
+
+      <ProjectCreateModal
+        open={projectModalOpen}
+        initialMode="create"
+        switchOnSuccess
+        onClose={() => setProjectModalOpen(false)}
       />
     </aside>
   );

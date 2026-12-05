@@ -1,0 +1,478 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import { AlertCircle, Check, FolderOpen, FolderPlus, Loader2, X } from "lucide-react";
+import { getDesktopClient } from "../lib/client";
+import { useDesktopStore } from "../store/useDesktopStore";
+
+const INVALID_FOLDER_CHARS_RE = /[:*?"<>|\u0000-\u001f]/;
+
+/**
+ * 基于当前工作区路径推导新项目的默认上级目录（例如 `D:\test\equaxis-agent` → `D:\test`）。
+ */
+export function deriveDefaultParentDir(cwd: string): string {
+  const raw = typeof cwd === "string" ? cwd.trim() : "";
+  if (!raw) return "";
+
+  const isWin = /^[A-Za-z]:/.test(raw) || raw.includes("\\");
+  const rootMatch = raw.match(/^[A-Za-z]:[\\/]?$/);
+  if (rootMatch) {
+    return `${raw.slice(0, 2)}\\`;
+  }
+
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  if (!trimmed) {
+    return isWin ? "" : "/";
+  }
+
+  const lastSlash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (lastSlash < 0) {
+    return "";
+  }
+  if (lastSlash === 0) {
+    return "/";
+  }
+  if (lastSlash === 2 && /^[A-Za-z]:/.test(trimmed)) {
+    return `${trimmed.slice(0, 2)}\\`;
+  }
+  return trimmed.slice(0, lastSlash);
+}
+
+/**
+ * 校验并清洗用户输入的空白项目文件夹名称，拦截路径分隔符、相对跳转与非法文件系统字符。
+ */
+export function sanitizeNewFolderName(
+  raw: string
+): { ok: true; name: string } | { ok: false; error: string } {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (!name) {
+    return { ok: false, error: "项目文件夹名称不能为空" };
+  }
+  if (name === "." || name === "..") {
+    return { ok: false, error: "项目名称不能为 . 或 .." };
+  }
+  if (name.includes("/") || name.includes("\\")) {
+    return { ok: false, error: "项目名称不能包含路径分隔符（/ 或 \\）" };
+  }
+  if (INVALID_FOLDER_CHARS_RE.test(name)) {
+    return { ok: false, error: "项目名称包含非法字符（: * ? \" < > |）" };
+  }
+  if (name.endsWith(".")) {
+    return { ok: false, error: "项目名称不能以点号结尾" };
+  }
+  return { ok: true, name };
+}
+
+/**
+ * 安全拼接上级目录与子文件夹名，自动适配 Windows 反斜杠与 POSIX 正斜杠。
+ */
+export function joinProjectPath(parentDir: string, folderName: string): string {
+  const parent = typeof parentDir === "string" ? parentDir.trim() : "";
+  const child = typeof folderName === "string" ? folderName.trim() : "";
+  if (!parent) return child;
+  if (!child) return parent;
+
+  const useBackslash = parent.includes("\\") || /^[A-Za-z]:/.test(parent);
+  const sep = useBackslash ? "\\" : "/";
+  const isWinRoot = /^[A-Za-z]:[\\/]*$/.test(parent);
+  if (isWinRoot) {
+    return `${parent.slice(0, 2)}\\${child}`;
+  }
+  if (parent === "/") {
+    return `/${child}`;
+  }
+  const cleanParent = parent.replace(/[\\/]+$/, "");
+  return `${cleanParent}${sep}${child}`;
+}
+
+export interface ProjectCreateModalProps {
+  open: boolean;
+  initialMode?: "create" | "open";
+  switchOnSuccess?: boolean;
+  onClose: () => void;
+}
+
+/**
+ * 统一「新建空白项目 / 打开已有项目」弹窗：支持自动建目录、选择本地目录及快捷切换已注册项目。
+ */
+export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
+  open,
+  initialMode = "create",
+  switchOnSuccess = true,
+  onClose
+}) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
+  const registeredProjects = useDesktopStore((s) => s.registeredProjects);
+  const addProject = useDesktopStore((s) => s.addProject);
+  const switchWorkspace = useDesktopStore((s) => s.switchWorkspace);
+  const isZh = locale === "zh";
+
+  const [mode, setMode] = useState<"create" | "open">(initialMode);
+  const [folderName, setFolderName] = useState("");
+  const [parentDir, setParentDir] = useState("");
+  const [manualOpenPath, setManualOpenPath] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setMode(initialMode);
+    setFolderName("");
+    setParentDir(deriveDefaultParentDir(cwd));
+    setManualOpenPath("");
+    setError(null);
+    setSubmitting(false);
+  }, [open, initialMode, cwd]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, submitting, onClose]);
+
+  const existingProjects = useMemo(
+    () => registeredProjects.filter((p) => p.exists),
+    [registeredProjects]
+  );
+
+  const previewTargetPath = useMemo(() => {
+    const cleanName = folderName.trim();
+    const cleanParent = parentDir.trim();
+    if (!cleanParent || !cleanName) return cleanParent || cleanName;
+    return joinProjectPath(cleanParent, cleanName);
+  }, [parentDir, folderName]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  const handleBrowseParent = async () => {
+    setError(null);
+    try {
+      const picked = await getDesktopClient().pickDirectory();
+      if (picked) {
+        setParentDir(picked);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    const cleanParent = parentDir.trim();
+    if (!cleanParent) {
+      setError(isZh ? "请选择或输入存放目录" : "Please specify a parent directory");
+      return;
+    }
+    const nameCheck = sanitizeNewFolderName(folderName);
+    if (!nameCheck.ok) {
+      setError(nameCheck.error);
+      return;
+    }
+    const targetFullPath = joinProjectPath(cleanParent, nameCheck.name);
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      await addProject(targetFullPath, nameCheck.name, {
+        createIfMissing: true,
+        switchToProject: switchOnSuccess
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleBrowseExisting = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const added = await addProject(undefined, undefined, {
+        switchToProject: switchOnSuccess
+      });
+      if (added) {
+        onClose();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleOpenManualPath = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = manualOpenPath.trim();
+    if (!target || submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await addProject(target, undefined, {
+        createIfMissing: false,
+        switchToProject: switchOnSuccess
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleQuickSwitchProject = async (projectPath: string) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await switchWorkspace(projectPath);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return createPortal(
+    <div
+      data-testid="project-create-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !submitting) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={isZh ? "新建或打开项目" : "New or Open Project"}
+        className="eq-modal-enter w-full max-w-[490px] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+        style={{ boxShadow: "var(--shadow-popover)" }}
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+              <FolderPlus className="h-3.5 w-3.5" />
+            </span>
+            <h3 className="text-[14px] font-semibold">
+              {isZh ? "新建或打开项目" : "New or Open Project"}
+            </h3>
+          </div>
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={onClose}
+            aria-label={isZh ? "关闭" : "Close"}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/50 px-5 py-2.5">
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1">
+            <button
+              type="button"
+              data-testid="project-modal-tab-create"
+              onClick={() => {
+                setMode("create");
+                setError(null);
+              }}
+              className={`h-7 rounded-lg text-[12px] font-medium transition-colors ${
+                mode === "create"
+                  ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {isZh ? "新建空白项目" : "New Blank Project"}
+            </button>
+            <button
+              type="button"
+              data-testid="project-modal-tab-open"
+              onClick={() => {
+                setMode("open");
+                setError(null);
+              }}
+              className={`h-7 rounded-lg text-[12px] font-medium transition-colors ${
+                mode === "open"
+                  ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {isZh ? "打开已有项目" : "Open Existing"}
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-4 p-5">
+          {mode === "create" ? (
+            <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-3.5">
+              <div>
+                <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {isZh ? "项目文件夹名称" : "Project folder name"}
+                </label>
+                <input
+                  data-testid="project-create-name-input"
+                  autoFocus
+                  value={folderName}
+                  onChange={(e) => setFolderName(e.target.value)}
+                  placeholder={isZh ? "例如：my-next-app" : "e.g. my-next-app"}
+                  className="h-9 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {isZh ? "存放目录" : "Location"}
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    data-testid="project-create-parent-input"
+                    value={parentDir}
+                    onChange={(e) => setParentDir(e.target.value)}
+                    placeholder={isZh ? "例如：D:\\test" : "e.g. /workspace"}
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleBrowseParent()}
+                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    <span>{isZh ? "浏览…" : "Browse…"}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 py-2">
+                <div className="text-[10.5px] font-medium text-[var(--text-muted)]">
+                  {isZh ? "将创建并切换到目标目录" : "Target project path"}
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--text-primary)]">
+                  {previewTargetPath || (isZh ? "等待输入目录与项目名…" : "Waiting for path & name…")}
+                </div>
+              </div>
+
+              {error && (
+                <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-500">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="flex-1 break-all">{error}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={onClose}
+                  className="h-8 rounded-lg border border-[var(--border-subtle)] px-3.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  {isZh ? "取消" : "Cancel"}
+                </button>
+                <button
+                  type="submit"
+                  data-testid="project-create-submit-btn"
+                  disabled={submitting || !folderName.trim() || !parentDir.trim()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 text-[12px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-45"
+                >
+                  {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{isZh ? "创建并打开项目" : "Create & Open"}</span>
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="space-y-3.5">
+              <button
+                type="button"
+                data-testid="project-open-browse-btn"
+                disabled={submitting}
+                onClick={() => void handleBrowseExisting()}
+                className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)]/30 disabled:opacity-50"
+              >
+                {submitting ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" />
+                ) : (
+                  <FolderOpen className="h-4 w-4 text-[var(--accent-primary)]" />
+                )}
+                <span>{isZh ? "浏览本地文件夹…" : "Browse Local Folder…"}</span>
+              </button>
+
+              <form onSubmit={(e) => void handleOpenManualPath(e)} className="flex items-center gap-2">
+                <input
+                  value={manualOpenPath}
+                  onChange={(e) => setManualOpenPath(e.target.value)}
+                  placeholder={isZh ? "或输入已有项目目录路径…" : "Or enter existing folder path…"}
+                  className="h-8.5 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                />
+                <button
+                  type="submit"
+                  disabled={submitting || !manualOpenPath.trim()}
+                  className="h-8.5 shrink-0 rounded-lg bg-[var(--accent-primary)] px-3.5 text-[12px] font-semibold text-[var(--accent-ink)] disabled:opacity-45"
+                >
+                  {isZh ? "打开" : "Open"}
+                </button>
+              </form>
+
+              {error && (
+                <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-500">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="flex-1 break-all">{error}</span>
+                </div>
+              )}
+
+              {existingProjects.length > 0 && (
+                <div>
+                  <div className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                    {isZh ? "已注册项目快捷切换" : "Registered Projects"}
+                  </div>
+                  <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/45 p-1.5">
+                    {existingProjects.map((proj) => {
+                      const isCurrent = proj.path.toLowerCase() === cwd.toLowerCase();
+                      return (
+                        <button
+                          key={proj.id}
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => void handleQuickSwitchProject(proj.path)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                            isCurrent
+                              ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                              {proj.name}
+                            </div>
+                            <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                              {proj.path}
+                            </div>
+                          </div>
+                          {isCurrent && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+};

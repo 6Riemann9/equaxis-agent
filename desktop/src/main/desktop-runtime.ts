@@ -1577,6 +1577,7 @@ export class DesktopRuntime {
   async projectsAdd(params?: {
     path?: string;
     name?: string;
+    createIfMissing?: boolean;
   }): Promise<{
     project: RegisteredProjectItem | null;
     projects: RegisteredProjectItem[];
@@ -1594,9 +1595,28 @@ export class DesktopRuntime {
       targetPath = picked;
     }
 
+    if (targetPath.includes("\0")) {
+      throw new Error("Invalid project path containing NUL character");
+    }
+
     const resolved = path.resolve(targetPath);
     if (this.isScratchWorkspace(resolved)) {
       throw new Error("Scratch sessions directory cannot be registered as a project");
+    }
+    if (isRootFilesystemPath(resolved)) {
+      throw new Error("Filesystem root directory cannot be registered as a project");
+    }
+
+    if (fs.existsSync(resolved)) {
+      if (!fs.statSync(resolved).isDirectory()) {
+        throw new Error(`Target path already exists as a file: ${resolved}`);
+      }
+    } else if (params?.createIfMissing === true) {
+      const rootDir = path.parse(resolved).root;
+      if (rootDir && !fs.existsSync(rootDir)) {
+        throw new Error(`Target drive or root does not exist: ${rootDir}`);
+      }
+      fs.mkdirSync(resolved, { recursive: true });
     }
 
     const { record } = upsertProjectInRegistry({
@@ -1682,7 +1702,10 @@ export class DesktopRuntime {
     query?: string;
     filter?: "all" | "unassigned" | "archived";
   }): Promise<GlobalSessionEntry[]> {
-    const sessions = await this.agentBridge.sessionsList(undefined);
+    const sessions = await this.agentBridge.sessionsList({
+      includeBranch: false,
+      includeHub: false
+    });
     const registeredProjects = readProjectRegistry(this.projectsFile);
     const sessionMeta = listSessionMeta(this.uiStateFile);
     let entries = buildGlobalSessionEntries({
@@ -1726,7 +1749,10 @@ export class DesktopRuntime {
       throw new Error("At least one sessionId is required");
     }
 
-    const allSessions = await this.agentBridge.sessionsList(undefined);
+    const allSessions = await this.agentBridge.sessionsList({
+      includeBranch: false,
+      includeHub: false
+    });
     const byId = new Map(allSessions.map((item) => [item.id, item]));
     const deletedIds: string[] = [];
     const errors: Array<{ sessionId: string; error: string }> = [];
@@ -1774,7 +1800,10 @@ export class DesktopRuntime {
       throw new Error("Cannot reassign session back to scratch folder as a target project");
     }
 
-    const allSessions = await this.agentBridge.sessionsList(undefined);
+    const allSessions = await this.agentBridge.sessionsList({
+      includeBranch: false,
+      includeHub: false
+    });
     const existing = allSessions.find((item) => item.id === sessionId);
     if (!existing) {
       throw new Error(`Session not found: ${sessionId}`);
@@ -1830,7 +1859,10 @@ export class DesktopRuntime {
       throw new Error("sessionId is required");
     }
     const format = params.format === "json" ? "json" : "markdown";
-    const allSessions = await this.agentBridge.sessionsList(undefined);
+    const allSessions = await this.agentBridge.sessionsList({
+      includeBranch: false,
+      includeHub: false
+    });
     const found = allSessions.find((item) => item.id === sessionId);
     if (!found) {
       throw new Error(`Session not found: ${sessionId}`);

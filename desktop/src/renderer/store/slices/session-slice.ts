@@ -714,6 +714,9 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
           activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
           activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
+          activeModel: isRemovingActive
+            ? state.projectDefaultModel ?? state.activeModel
+            : state.activeModel,
           splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId
         };
       });

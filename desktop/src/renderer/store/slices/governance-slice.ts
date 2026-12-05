@@ -293,15 +293,19 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     });
   },
 
-  addProject: async (projectPath, name) => {
+  addProject: async (projectPath, name, opts) => {
     const res = await getDesktopClient().projectsAdd({
       ...(projectPath ? { path: projectPath } : {}),
-      ...(name ? { name } : {})
+      ...(name ? { name } : {}),
+      ...(opts?.createIfMissing ? { createIfMissing: true } : {})
     });
     set((state) => ({
       registeredProjects: res.projects,
       settingsSelectedProject: res.project?.path ?? state.settingsSelectedProject
     }));
+    if (opts?.switchToProject && res.project?.path) {
+      await get().switchWorkspace(res.project.path);
+    }
     return res.project;
   },
 

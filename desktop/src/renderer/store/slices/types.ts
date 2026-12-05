@@ -379,7 +379,11 @@ export interface GovernanceSlice {
     opts?: { applyToActive?: boolean }
   ) => Promise<void>;
   refreshProjects: () => Promise<void>;
-  addProject: (path?: string, name?: string) => Promise<RegisteredProjectItem | null>;
+  addProject: (
+    path?: string,
+    name?: string,
+    opts?: { createIfMissing?: boolean; switchToProject?: boolean }
+  ) => Promise<RegisteredProjectItem | null>;
   updateProject: (projectPath: string, patch: { name?: string; pinned?: boolean }) => Promise<void>;
   removeProject: (projectPath: string) => Promise<void>;
   pruneMissingProjects: () => Promise<void>;

@@ -514,20 +514,11 @@ export const SettingsModal: React.FC = () => {
                   <button
                     type="button"
                     data-testid="settings-add-project-btn"
-                    title={isZh ? "添加项目目录" : "Add project folder"}
+                    title={isZh ? "新建或添加项目" : "Create or add project"}
                     disabled={addingProject}
-                    onClick={async () => {
+                    onClick={() => {
                       setQuickAddError(null);
-                      setAddingProject(true);
-                      try {
-                        await addProject();
-                        setSettingsActiveTab("projects");
-                        setQuickAddOpen(false);
-                      } catch {
-                        setQuickAddOpen((v) => !v);
-                      } finally {
-                        setAddingProject(false);
-                      }
+                      setQuickAddOpen((v) => !v);
                     }}
                     className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
@@ -536,49 +527,80 @@ export const SettingsModal: React.FC = () => {
                 </div>
 
                 {quickAddOpen && (
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      const val = quickAddPath.trim();
-                      if (!val) return;
-                      setQuickAddError(null);
-                      setAddingProject(true);
-                      try {
-                        const created = await addProject(val);
-                        if (created) {
-                          setSettingsSelectedProject(created.path);
-                          setSettingsActiveTab("projects");
+                  <div className="space-y-1.5 px-1.5 pb-2">
+                    <button
+                      type="button"
+                      disabled={addingProject}
+                      onClick={async () => {
+                        setQuickAddError(null);
+                        setAddingProject(true);
+                        try {
+                          const picked = await addProject();
+                          if (picked) {
+                            setSettingsSelectedProject(picked.path);
+                            setSettingsActiveTab("projects");
+                            setQuickAddOpen(false);
+                          }
+                        } catch (err) {
+                          setQuickAddError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setAddingProject(false);
                         }
-                        setQuickAddPath("");
-                        setQuickAddOpen(false);
-                      } catch (err) {
-                        setQuickAddError(err instanceof Error ? err.message : String(err));
-                      } finally {
-                        setAddingProject(false);
-                      }
-                    }}
-                    className="space-y-1 px-1.5 pb-1.5"
-                  >
-                    <div className="flex items-center gap-1">
-                      <input
-                        data-testid="settings-add-project-input"
-                        value={quickAddPath}
-                        onChange={(e) => setQuickAddPath(e.target.value)}
-                        placeholder={isZh ? "输入项目路径..." : "Project path..."}
-                        className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                      />
-                      <button
-                        type="submit"
-                        disabled={addingProject || !quickAddPath.trim()}
-                        className="h-7 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] disabled:opacity-45"
-                      >
-                        {isZh ? "添加" : "Add"}
-                      </button>
-                    </div>
-                    {quickAddError && (
-                      <div className="text-[10.5px] text-red-500">{quickAddError}</div>
-                    )}
-                  </form>
+                      }}
+                      className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                    >
+                      <NerdFolderIcon className="h-3 w-3 text-[var(--accent-primary)]" />
+                      <span>{isZh ? "浏览已有文件夹…" : "Browse existing folder…"}</span>
+                    </button>
+
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const val = quickAddPath.trim();
+                        if (!val) return;
+                        setQuickAddError(null);
+                        setAddingProject(true);
+                        try {
+                          const created = await addProject(val, undefined, {
+                            createIfMissing: true
+                          });
+                          if (created) {
+                            setSettingsSelectedProject(created.path);
+                            setSettingsActiveTab("projects");
+                          }
+                          setQuickAddPath("");
+                          setQuickAddOpen(false);
+                        } catch (err) {
+                          setQuickAddError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setAddingProject(false);
+                        }
+                      }}
+                      className="space-y-1"
+                    >
+                      <div className="flex items-center gap-1">
+                        <input
+                          data-testid="settings-add-project-input"
+                          value={quickAddPath}
+                          onChange={(e) => setQuickAddPath(e.target.value)}
+                          placeholder={
+                            isZh ? "输入路径（不存在自动新建）" : "Path (created if missing)"
+                          }
+                          className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={addingProject || !quickAddPath.trim()}
+                          className="h-7 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] disabled:opacity-45"
+                        >
+                          {isZh ? "确定" : "Add"}
+                        </button>
+                      </div>
+                      {quickAddError && (
+                        <div className="break-all text-[10.5px] text-red-500">{quickAddError}</div>
+                      )}
+                    </form>
+                  </div>
                 )}
 
                 {registeredProjects.length === 0 ? (

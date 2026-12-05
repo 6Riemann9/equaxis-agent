@@ -327,6 +327,7 @@ test("HubDaemonClient enforces zero importRepoModule, loopback host, state.json+
   const realAutoClient = new HubDaemonClient({
     repoRoot,
     stateDir: realAutoDir,
+    port: 0,
     autoStart: true
   });
   t.after(async () => {

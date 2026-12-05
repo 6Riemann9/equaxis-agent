@@ -442,3 +442,103 @@ test("projectsRemove({ pruneMissing: true }) 一次性清除全部缺失目录�
     true
   );
 });
+
+test("projectsAdd({ createIfMissing: true }) 支持真正新建空白项目目录并拦截同名文件与根目录", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const rt = fx.createRuntime();
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  const missingDir = path.join(fx.root, "brand-new-app");
+  await assert.rejects(() => rt.invokeRpc("projectsAdd", { path: missingDir }), /does not exist/i);
+  assert.equal(fs.existsSync(missingDir), false);
+
+  const created = await rt.invokeRpc("projectsAdd", {
+    path: missingDir,
+    name: "brand-new-app",
+    createIfMissing: true
+  });
+  assert.equal(fs.existsSync(missingDir), true);
+  assert.equal(fs.statSync(missingDir).isDirectory(), true);
+  assert.equal(path.resolve(created.project?.path ?? ""), path.resolve(missingDir));
+  assert.equal(
+    created.projects.some((p) => path.resolve(p.path) === path.resolve(missingDir)),
+    true
+  );
+
+  // 已授权的新项目应可直接读取其目录配置与列出文件树
+  const cfg = await rt.invokeRpc("projectConfigGet", { projectPath: missingDir });
+  assert.equal(path.resolve(cfg.projectPath), path.resolve(missingDir));
+
+  // 同名普通文件存在时必须拒绝
+  const plainFile = path.join(fx.root, "existing-file.txt");
+  fs.writeFileSync(plainFile, "hello", "utf8");
+  await assert.rejects(
+    () => rt.invokeRpc("projectsAdd", { path: plainFile, createIfMissing: true }),
+    /exists as a file/i
+  );
+});
+
+test("sessionsDelete 与 sessionsListAll / sessionsReassign / sessionsExport 高速运行并真正删除文件", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const rt = fx.createRuntime();
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  const encodedDirA = getPiEncodedSessionDir(fx.projectA, fx.homeDir);
+  fs.mkdirSync(encodedDirA, { recursive: true });
+  const sessionId = "sess-delete-e2e-001";
+  const sessionFile = path.join(encodedDirA, `2026-12-05T07-00-00Z_${sessionId}.jsonl`);
+  fs.writeFileSync(
+    sessionFile,
+    `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: sessionId,
+      timestamp: "2026-12-05T07:00:00.000Z",
+      cwd: fx.projectA
+    })}\n${JSON.stringify({
+      type: "message",
+      id: "m1",
+      parentId: null,
+      timestamp: "2026-12-05T07:00:01.000Z",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "test delete and export" }],
+        timestamp: 1796454001000
+      }
+    })}\n`,
+    "utf8"
+  );
+
+  await rt.invokeRpc("projectsAdd", { path: fx.projectB, name: "Beta" });
+
+  const listAll = await rt.invokeRpc("sessionsListAll", {});
+  assert.equal(listAll.some((s) => s.id === sessionId), true);
+
+  const exported = await rt.invokeRpc("sessionsExport", {
+    sessionId,
+    format: "markdown"
+  });
+  assert.ok(exported.content.includes("test delete and export"));
+
+  const reassigned = await rt.invokeRpc("sessionsReassign", {
+    sessionId,
+    targetCwd: fx.projectB
+  });
+  assert.equal(reassigned.ok, true);
+  assert.equal(path.resolve(reassigned.session.cwd), path.resolve(fx.projectB));
+  const movedFile = reassigned.session.path;
+  assert.equal(fs.existsSync(movedFile), true);
+  assert.equal(fs.existsSync(sessionFile), false);
+
+  const deleted = await rt.invokeRpc("sessionsDelete", { sessionIds: [sessionId] });
+  assert.equal(deleted.ok, true);
+  assert.deepEqual(deleted.deletedIds, [sessionId]);
+  assert.equal(fs.existsSync(movedFile), false);
+
+  const afterList = await rt.invokeRpc("sessionsListAll", {});
+  assert.equal(afterList.some((s) => s.id === sessionId), false);
+});
