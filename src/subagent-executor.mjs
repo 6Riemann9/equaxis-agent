@@ -6,7 +6,8 @@ import { createSandboxSpec } from "#protocol/sandbox-spec";
 import { executeInSandbox } from "#sandbox/executor";
 import { buildSanitizedEnv } from "#sandbox/os-backends";
 import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
-import { prepareWorktreeSandbox, removeWorktree } from "#sandbox/worktree";
+import { diffWorktree, inspectWorktreeDirty, prepareWorktreeSandbox, removeWorktree } from "#sandbox/worktree";
+import { loadModelCatalog, teammateModelArgs } from "./model-slots.mjs";
 
 function resolveSubagentTraceContext(baseEnv, optionsTrace, taskTrace) {
   const fromEnv = extractTraceEnv(baseEnv);
@@ -99,6 +100,63 @@ const PI_TOOL_ALIAS = {
   edit: "edit"
 };
 
+  const resolveModelArgs = (task) => {
+    const hasModelFlag = baseArgs.includes("--model") || baseArgs.includes("-m");
+    if (hasModelFlag) return [];
+    const hasProviderFlag = baseArgs.includes("--provider") || baseArgs.includes("-p");
+    const rawProvider = typeof task?.provider === "string" ? task.provider.trim() : "";
+    const rawModel = typeof task?.model === "string" ? task.model.trim() : "";
+    if (!rawModel || rawModel === "default") return [];
+    if (rawProvider) {
+      return [...(hasProviderFlag ? [] : ["--provider", rawProvider]), "--model", rawModel];
+    }
+    const catalog = options.modelCatalog ?? loadModelCatalog(options.homeDir);
+    const slash = rawModel.indexOf("/");
+    if (slash > 0 && slash < rawModel.length - 1) {
+      if (catalog.size > 0 && options.validateModel !== false) {
+        return teammateModelArgs(rawModel, catalog).args;
+      }
+      return [
+        ...(hasProviderFlag ? [] : ["--provider", rawModel.slice(0, slash)]),
+        "--model",
+        rawModel.slice(slash + 1)
+      ];
+    }
+    if (catalog.size > 0) {
+      return teammateModelArgs(rawModel, catalog).args;
+    }
+    return ["--model", rawModel];
+  };
+
+  const inspectAndFinalizeWorktree = async ({ worktreeCwd, worktreeId, worktreeBranch }) => {
+    if (!worktreeCwd) return null;
+    const dirtyInfo = await inspectWorktreeDirty(worktreeCwd, { execImpl: options.gitImpl });
+    let diffInfo = null;
+    try {
+      diffInfo = await diffWorktree(projectRoot, worktreeCwd, { execImpl: options.gitImpl });
+    } catch {
+      // catch-ok: diffWorktree 在非完整 git mock 或浅克隆场景失败时回退 dirtyInfo，防止误删未提交改动
+    }
+    const shouldKeep = Boolean(
+      dirtyInfo?.dirty ||
+      diffInfo?.dirty ||
+      (diffInfo?.aheadCommits ?? 0) > 0 ||
+      diffInfo?.hasChanges
+    );
+    if (!shouldKeep) {
+      await removeWorktree(projectRoot, worktreeId, { execImpl: options.gitImpl, branch: worktreeBranch });
+    }
+    return {
+      id: worktreeId,
+      branch: diffInfo?.branch ?? worktreeBranch,
+      worktreePath: worktreeCwd,
+      retained: shouldKeep,
+      dirty: Boolean(dirtyInfo?.dirty ?? diffInfo?.dirty),
+      aheadCommits: diffInfo?.aheadCommits ?? 0,
+      diffSummary: diffInfo?.summary ?? (shouldKeep ? "Uncommitted changes retained" : "No changes")
+    };
+  };
+
   return async function piJsonExecutor(task, { signal } = {}) {
     if (!task?.prompt) throw new Error("subagent prompt is required");
     // 默认启用 --no-extensions（可叠加受控白名单扩展），防止子进程隐式继承全部项目扩展
@@ -112,18 +170,29 @@ const PI_TOOL_ALIAS = {
       ? [...new Set(task.allowedTools.map((t) => PI_TOOL_ALIAS[String(t).toLowerCase()] ?? "").filter(Boolean))]
       : [];
     const toolArgs = mappedTools.length > 0 ? ["--tools", mappedTools.join(",")] : [];
-    const args = [piEntry, ...extArgs, ...toolArgs, ...baseArgs, "--mode", "json", task.prompt];
-    // Optional worktree sandbox: run the subagent in a detached git worktree
-    // when isolation.worktree is enabled. Falls back to the normal cwd when
-    // the project is not a git repository or git fails.
+    const modelArgs = resolveModelArgs(task);
+    const args = [piEntry, ...extArgs, ...toolArgs, ...modelArgs, ...baseArgs, "--mode", "json", task.prompt];
+    // 可选 Worktree 沙箱隔离：若显式指定 workspace="worktree" 或 isolation.worktree=true（且未强制 inherit），
+    // 为子代理创建命名分支 worktree，且仅在干净无变更时自动清理。
+    const wantWorktree = task.workspace === "worktree" || (task.workspace !== "inherit" && isolation.worktree === true);
+    const safeWtId = String(task.id ?? "subagent").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "subagent";
+    const attemptSuffix = Number(task.attempt) > 1 ? `-a${task.attempt}` : "";
+    const worktreeId = `${safeWtId}${attemptSuffix}`;
+    const worktreeBranch = `subagent/${worktreeId.replace(/[^A-Za-z0-9._-]/g, "-")}`;
     let worktreeCwd = null;
-    if (isolation.worktree === true) {
-      worktreeCwd = await prepareWorktreeSandbox(projectRoot, task.id, { execImpl: options.gitImpl });
+    if (wantWorktree) {
+      worktreeCwd = await prepareWorktreeSandbox(projectRoot, worktreeId, {
+        execImpl: options.gitImpl,
+        branch: worktreeBranch,
+        includeSync: isolation.includeSync !== false
+      });
     }
     const runCwd = worktreeCwd ?? cwd;
     // Track kill promise so we can await it before removing the worktree.
     // Without this, removeWorktree can race against a dying process tree.
     let killPromise = null;
+    let outcome = null;
+    let runError = null;
     try {
       const traceContext = resolveSubagentTraceContext(baseEnv, options.traceContext, task.traceContext);
       const requestedTier = typeof isolation?.tier === "string" && isolation.tier !== "host" && isolation.tier !== "worktree"
@@ -168,17 +237,18 @@ const PI_TOOL_ALIAS = {
         });
         if (signal?.aborted || sbxOutcome.aborted) throw new Error("cancelled");
         if (sbxOutcome.exitCode === 0) {
-          return { ok: true, id: task.id, label: task.label, output: sbxOutcome.stdout.trim(), stderr: sbxOutcome.stderr.trim() };
+          outcome = { ok: true, id: task.id, label: task.label, output: sbxOutcome.stdout.trim(), stderr: sbxOutcome.stderr.trim() };
+        } else {
+          const artifact = spillFailure(task, { code: sbxOutcome.exitCode, stdout: sbxOutcome.stdout, stderr: sbxOutcome.stderr });
+          const tail = sbxOutcome.stderr.trim().slice(-400);
+          const detail = artifact ? ` (full output: ${artifact})` : "";
+          const error = new Error(`pi json subprocess exited ${sbxOutcome.exitCode}: ${tail}${detail}`);
+          error.code = "SUBAGENT_EXIT";
+          throw error;
         }
-        const artifact = spillFailure(task, { code: sbxOutcome.exitCode, stdout: sbxOutcome.stdout, stderr: sbxOutcome.stderr });
-        const tail = sbxOutcome.stderr.trim().slice(-400);
-        const detail = artifact ? ` (full output: ${artifact})` : "";
-        const error = new Error(`pi json subprocess exited ${sbxOutcome.exitCode}: ${tail}${detail}`);
-        error.code = "SUBAGENT_EXIT";
-        throw error;
-      }
+      } else {
 
-      return await new Promise((resolve, reject) => {
+      outcome = await new Promise((resolve, reject) => {
         const spawnOptions = isolation.enabled === false
           ? { cwd: runCwd, env: injectTraceEnv({ ...baseEnv }, traceContext) }
           : prepareSubagentIsolation({
@@ -253,11 +323,37 @@ const PI_TOOL_ALIAS = {
         }
       }
       });
+      }
+    } catch (err) {
+      runError = err;
     } finally {
-      // Await the kill promise before removing the worktree so the process
-      // tree is fully terminated and files are not locked (Windows).
+      // 先等待进程树彻底退出，避免后续检测/清理 worktree 时发生文件句柄锁竞争（Windows）
       if (killPromise) await killPromise;
-      if (worktreeCwd) await removeWorktree(projectRoot, task.id, { execImpl: options.gitImpl });
     }
+
+    const worktreeReport = await inspectAndFinalizeWorktree({ worktreeCwd, worktreeId, worktreeBranch });
+    if (runError) {
+      if (worktreeReport) {
+        Object.assign(runError, {
+          branch: worktreeReport.branch,
+          worktreePath: worktreeReport.worktreePath,
+          dirty: worktreeReport.dirty,
+          diffSummary: worktreeReport.diffSummary,
+          worktree: worktreeReport
+        });
+      }
+      throw runError;
+    }
+    if (worktreeReport) {
+      return {
+        ...outcome,
+        branch: worktreeReport.branch,
+        worktreePath: worktreeReport.worktreePath,
+        dirty: worktreeReport.dirty,
+        diffSummary: worktreeReport.diffSummary,
+        worktree: worktreeReport
+      };
+    }
+    return outcome;
   };
 }

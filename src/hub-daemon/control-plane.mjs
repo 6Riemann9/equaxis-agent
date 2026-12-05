@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { createManagedEventBuffer } from "./event-buffer.mjs";
 import {
   buildHubUrl,
@@ -11,6 +12,7 @@ import {
   sendJsonResponse
 } from "./http-utils.mjs";
 import { createManagedSessionRegistry } from "./managed-sessions.mjs";
+import { ALL_SWARM_ROUTES, SWARM_GET_ROUTES, SWARM_POST_ROUTES, createSwarmRoutes } from "./swarm-routes.mjs";
 import {
   MAX_CONTROL_BODY_BYTES,
   MAX_PROMPT_BODY_BYTES,
@@ -41,7 +43,8 @@ const KNOWN_ROUTES = new Set([
   "/sessions/events",
   "/events",
   "/approvals",
-  "/approvals/resolve"
+  "/approvals/resolve",
+  ...ALL_SWARM_ROUTES
 ]);
 
 /**
@@ -106,6 +109,7 @@ export async function startHubControlPlane(
   let stopPromise = null;
 
   const eventBuffer = createManagedEventBuffer(maxEventBufferSize, () => token);
+  let swarmRoutes = null;
   const sessions = createManagedSessionRegistry({
     platform,
     cliPathOverride,
@@ -115,7 +119,14 @@ export async function startHubControlPlane(
     eventBuffer,
     runtimeState,
     storage,
-    token
+    token,
+    onSessionEvent: (ev) => swarmRoutes?.onSessionEvent(ev),
+    onSessionExit: (sessionId, info) => swarmRoutes?.onSessionExit(sessionId, info)
+  });
+  swarmRoutes = createSwarmRoutes({
+    sessions,
+    eventBuffer,
+    stateDir: path.dirname(files.pidFile)
   });
 
   const persistState = () => {
@@ -264,6 +275,7 @@ export async function startHubControlPlane(
     if (stopPromise) return stopPromise;
     stopPromise = (async () => {
       stopping = true;
+      await swarmRoutes.dispose();
       await sessions.stopAllManagedSessions();
       runtimeState.status = "stopped";
       runtimeState.pid = null;
@@ -468,6 +480,15 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (SWARM_GET_ROUTES.has(pathname)) {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        sendJsonResponse(res, 200, await swarmRoutes.handleGet(pathname, parsedUrl));
+        return;
+      }
+
       if (method !== "POST") {
         sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
         return;
@@ -490,9 +511,14 @@ export async function startHubControlPlane(
         return;
       }
 
+      const needsLargeBody =
+        pathname === "/sessions/prompt" ||
+        pathname === "/swarms/add" ||
+        pathname === "/swarms/post" ||
+        pathname === "/swarms/title";
       const body = await readJsonBody(
         req,
-        pathname === "/sessions/prompt" ? MAX_PROMPT_BODY_BYTES : MAX_CONTROL_BODY_BYTES
+        needsLargeBody ? MAX_PROMPT_BODY_BYTES : MAX_CONTROL_BODY_BYTES
       );
 
       if (pathname === "/attach") {
@@ -553,6 +579,17 @@ export async function startHubControlPlane(
 
       if (pathname === "/approvals/resolve") {
         sendJsonResponse(res, 200, await sessions.resolveManagedApproval(body));
+        return;
+      }
+
+      if (SWARM_POST_ROUTES.has(pathname)) {
+        const ac = pathname === "/swarms/wait" ? new AbortController() : null;
+        if (ac) {
+          res.once("close", () => {
+            if (!res.writableEnded) ac.abort();
+          });
+        }
+        sendJsonResponse(res, 200, await swarmRoutes.handlePost(pathname, body, { signal: ac?.signal }));
         return;
       }
 
@@ -650,6 +687,7 @@ export async function startHubControlPlane(
     getEventsSince: (opts) => eventBuffer.query(opts),
     listManagedApprovals: sessions.listManagedApprovals,
     resolveManagedApproval: sessions.resolveManagedApproval,
+    swarm: swarmRoutes.dispatch,
     getPort: () => boundPort
   });
 

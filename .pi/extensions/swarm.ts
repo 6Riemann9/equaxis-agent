@@ -1,0 +1,341 @@
+import path from "node:path";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { WORKSPACE_EVENT_STATUS_KEY, encodeWorkspaceEvent } from "#protocol/workspace-events";
+import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+import { disposeLazyServices } from "../../src/lazy-lifecycle.mjs";
+import { createSwarmClient } from "../../src/swarm/swarm-client.mjs";
+
+const SWARM_OWNER = "equaxis-swarm-extension";
+
+interface SwarmWorkerView {
+  name: string;
+  state: "working" | "waiting" | "stopped" | "killed";
+  modelLabel?: string | null;
+  model?: { provider?: string; modelId?: string } | null;
+  workspaceMode?: string | null;
+  taskSummary?: string | null;
+  updatedAt?: string | null;
+}
+
+interface SwarmOverviewView {
+  swarmId: string;
+  title?: string | null;
+  costBrakeTriggered?: boolean;
+  workers?: SwarmWorkerView[];
+}
+
+function buildSwarmUpdatePayload(overview: SwarmOverviewView) {
+  const workers = Array.isArray(overview.workers)
+    ? overview.workers.map((w) => ({
+        name: w.name,
+        state: w.state,
+        ...(w.modelLabel ? { model: w.modelLabel } : w.model?.modelId ? { model: w.model.modelId } : {}),
+        ...(w.workspaceMode ? { workspace: w.workspaceMode } : {}),
+        ...(w.taskSummary ? { taskSummary: w.taskSummary.slice(0, 256) } : {}),
+        ...(w.updatedAt ? { updatedAt: w.updatedAt } : {})
+      }))
+    : [];
+  return {
+    kind: "swarm.update" as const,
+    swarmId: overview.swarmId || "default",
+    ...(overview.title ? { title: overview.title } : {}),
+    ...(overview.costBrakeTriggered ? { status: "paused" } : {}),
+    workers
+  };
+}
+
+function textResult<T>(payload: unknown, details: T): AgentToolResult<T> {
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  return { content: [{ type: "text", text }], details };
+}
+
+/**
+ * Equaxis 原生 Swarm 扩展：
+ * - 提供 `swarm`、`post_message`、`read_board`、`swarm_wait` 四个协作原语；
+ * - 通过 `createSwarmClient` 复用外部 Hub 或按需惰性拉起 CLI 进程内 Hub 控制面；
+ * - 每次状态或公告板变更通过 `equaxis.event:v1:` 广播 `swarm.update` 与 `swarm.board_message`。
+ */
+export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
+  const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "swarm", pi });
+  const envSwarmId = process.env.EQUAXIS_SWARM_ID?.trim() || "default";
+  const envAgent = process.env.EQUAXIS_SWARM_AGENT?.trim() || "coordinator";
+
+  let client: ReturnType<typeof createSwarmClient> | null = null;
+  let clientRoot = "";
+
+  function ensureClient(ctx?: Pick<ExtensionContext, "cwd">) {
+    const cwd = ctx?.cwd ? path.resolve(ctx.cwd) : services.paths.workspace;
+    if (cwd !== services.cwd) services.configure(cwd);
+    if (client && clientRoot !== cwd) {
+      void client.dispose().catch(() => null);
+      client = null;
+    }
+    if (!client) {
+      client = createSwarmClient({ projectRoot: cwd, owner: SWARM_OWNER });
+      clientRoot = cwd;
+    }
+    return client;
+  }
+
+  function emitStatusEvent(ctx: ExtensionContext | undefined, eventPayload: Record<string, unknown>): void {
+    if (services.config.runtime?.services?.status === false || !ctx?.ui?.setStatus) return;
+    ctx.ui.setStatus(WORKSPACE_EVENT_STATUS_KEY, encodeWorkspaceEvent(eventPayload));
+  }
+
+  function broadcastOverview(ctx: ExtensionContext | undefined, overview: SwarmOverviewView | undefined): void {
+    if (!overview) return;
+    emitStatusEvent(ctx, buildSwarmUpdatePayload(overview));
+  }
+
+  function broadcastBoardMessage(
+    ctx: ExtensionContext | undefined,
+    swarmId: string,
+    msg: { seq: number; agent: string; text: string; mentions?: string[]; kind?: string } | undefined
+  ): void {
+    if (!msg) return;
+    emitStatusEvent(ctx, {
+      kind: "swarm.board_message",
+      swarmId,
+      seq: msg.seq,
+      agent: msg.agent,
+      text: msg.text,
+      ...(Array.isArray(msg.mentions) ? { mentions: msg.mentions } : {}),
+      ...(msg.kind ? { msgKind: msg.kind } : {})
+    });
+  }
+
+  async function applyLocalModelIfMatching(ctx: ExtensionContext, modelSpec?: { provider?: string; modelId?: string }) {
+    if (!modelSpec?.provider || !modelSpec?.modelId || !ctx.modelRegistry?.find) return;
+    const target = ctx.modelRegistry.find(modelSpec.provider, modelSpec.modelId);
+    if (target) await pi.setModel(target);
+  }
+
+  pi.registerTool({
+    name: "swarm",
+    label: "Swarm Control",
+    description:
+      "Coordinate multi-agent swarm workers sharing a message board: status, models, add (single/pool/tasks/fork/worktree), model (in-place hot switch), kill (guarded against unmerged worktree), title, diff, and conflict-prechecked merge.",
+    promptSnippet: "Manage Equaxis swarm workers, models, and worktrees",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("status"),
+        Type.Literal("models"),
+        Type.Literal("add"),
+        Type.Literal("model"),
+        Type.Literal("kill"),
+        Type.Literal("title"),
+        Type.Literal("diff"),
+        Type.Literal("merge")
+      ]),
+      swarmId: Type.Optional(Type.String({ description: "Swarm namespace id (defaults to active swarm)" })),
+      name: Type.Optional(Type.String({ description: "Worker name or pool base name" })),
+      brief: Type.Optional(Type.String({ description: "Public assignment brief posted on the board" })),
+      n: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, description: "Spawn n homogeneous copies <name>-1..n" })),
+      tasks: Type.Optional(Type.Array(Type.String(), { description: "Per-worker sliced sub-tasks <name>-1..k" })),
+      workspace: Type.Optional(Type.Union([Type.Literal("inherit"), Type.Literal("worktree")])),
+      fork: Type.Optional(Type.String({ description: "Fork conversation history from 'coordinator' or an existing member" })),
+      model: Type.Optional(Type.String({ description: "Model selector (<provider>/<modelId> or alias)" })),
+      reason: Type.Optional(Type.String({ description: "Reason for model switch" })),
+      title: Type.Optional(Type.String({ description: "Swarm title (coordinator only)" })),
+      plan: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Optional plan metadata object" })),
+      force: Type.Optional(Type.Boolean({ description: "Force kill even if worktree has uncommitted/unmerged changes" })),
+      maxCostUsd: Type.Optional(Type.Number({ minimum: 0.01, description: "Optional swarm USD budget brake" })),
+      targetBranch: Type.Optional(Type.String({ description: "Target git branch for merge" })),
+      mode: Type.Optional(Type.Union([Type.Literal("merge"), Type.Literal("rebase"), Type.Literal("squash")])),
+      dryRun: Type.Optional(Type.Boolean({ description: "Precheck merge conflicts without mutating target branch" })),
+      autoCommit: Type.Optional(Type.Boolean({ description: "Stage and commit worktree changes on worker branch before merge" })),
+      commitMessage: Type.Optional(Type.String({ description: "Commit message used when autoCommit is enabled" }))
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const swarmClient = ensureClient(ctx);
+      const swarmId = params.swarmId?.trim() || envSwarmId;
+      let result: Record<string, unknown>;
+
+      switch (params.action) {
+        case "status": {
+          result = await swarmClient.overview(swarmId);
+          broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          break;
+        }
+        case "models": {
+          result = await swarmClient.models();
+          break;
+        }
+        case "add": {
+          const callerSessionId = ctx.sessionManager?.getSessionId?.() ?? undefined;
+          const callerSessionFile = ctx.sessionManager?.getSessionFile?.() ?? undefined;
+          const callerModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+          result = await swarmClient.add({
+            swarmId,
+            callerAgent: envAgent,
+            callerSessionId,
+            callerSessionFile,
+            callerModel,
+            sourceSessionFile: params.fork === "coordinator" ? callerSessionFile : undefined,
+            name: params.name,
+            brief: params.brief,
+            n: params.n,
+            tasks: params.tasks,
+            workspace: params.workspace,
+            fork: params.fork,
+            model: params.model,
+            title: params.title,
+            maxCostUsd: params.maxCostUsd
+          });
+          broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          break;
+        }
+        case "model": {
+          const targetName = params.name?.trim() || envAgent;
+          result = await swarmClient.switchModel({
+            swarmId,
+            callerAgent: envAgent,
+            name: targetName,
+            model: params.model,
+            reason: params.reason
+          });
+          if (targetName === envAgent) {
+            await applyLocalModelIfMatching(ctx, result.model as { provider?: string; modelId?: string });
+          }
+          broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          break;
+        }
+        case "kill": {
+          result = await swarmClient.kill({
+            swarmId,
+            callerAgent: envAgent,
+            name: params.name,
+            force: params.force
+          });
+          broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          break;
+        }
+        case "title": {
+          result = await swarmClient.setTitle({
+            swarmId,
+            callerAgent: envAgent,
+            title: params.title,
+            plan: params.plan
+          });
+          broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          break;
+        }
+        case "diff": {
+          result = await swarmClient.worktreeDiff({ swarmId, name: params.name });
+          break;
+        }
+        case "merge": {
+          result = await swarmClient.worktreeMerge({
+            swarmId,
+            name: params.name,
+            targetBranch: params.targetBranch,
+            mode: params.mode,
+            dryRun: params.dryRun,
+            autoCommit: params.autoCommit,
+            commitMessage: params.commitMessage
+          });
+          if (result.merged) broadcastOverview(ctx, (await swarmClient.overview(swarmId)).overview as SwarmOverviewView);
+          break;
+        }
+      }
+
+      services.trace.record(ctx, `swarm_${params.action}`, { swarmId, agent: envAgent });
+      return textResult(result, result);
+    }
+  });
+
+  pi.registerTool({
+    name: "post_message",
+    label: "Post Board Message",
+    description: "Post a message onto the shared swarm board. Mention peers with @name or @all to wake them like a doorbell.",
+    promptSnippet: "Post a message to the swarm board",
+    parameters: Type.Object({
+      text: Type.String({ minLength: 1, description: "Message content (use @name or @all to wake sleeping agents)" }),
+      swarmId: Type.Optional(Type.String({ description: "Swarm namespace id" }))
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const swarmClient = ensureClient(ctx);
+      const swarmId = params.swarmId?.trim() || envSwarmId;
+      const res = await swarmClient.post({ swarmId, agent: envAgent, text: params.text });
+      broadcastBoardMessage(ctx, swarmId, res.message);
+      if (Array.isArray(res.wokeAgents) && res.wokeAgents.length > 0) {
+        const ov = await swarmClient.overview(swarmId);
+        broadcastOverview(ctx, ov.overview as SwarmOverviewView | undefined);
+      }
+      services.trace.record(ctx, "swarm_post_message", { swarmId, agent: envAgent, seq: res.message?.seq });
+      return textResult(res, res);
+    }
+  });
+
+  pi.registerTool({
+    name: "read_board",
+    label: "Read Board",
+    description: "Read swarm message board entries oldest first (supports since cursor or explicit seqs).",
+    promptSnippet: "Read the swarm message board",
+    parameters: Type.Object({
+      swarmId: Type.Optional(Type.String({ description: "Swarm namespace id" })),
+      since: Type.Optional(Type.Integer({ minimum: 0, description: "Return entries with seq > since" })),
+      seqs: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), { description: "Specific sequence numbers to fetch" })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max entries to return" }))
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const swarmClient = ensureClient(ctx);
+      const swarmId = params.swarmId?.trim() || envSwarmId;
+      const res = await swarmClient.readBoard({ swarmId, since: params.since, seqs: params.seqs, limit: params.limit });
+      return textResult(res, res);
+    }
+  });
+
+  pi.registerTool({
+    name: "swarm_wait",
+    label: "Swarm Wait",
+    description: "Park cleanly until a board message arrives after `since` (zero-token wait). Set mentions_only=false to listen to all posts.",
+    promptSnippet: "Wait for swarm board notifications",
+    parameters: Type.Object({
+      since: Type.Integer({ minimum: 0, description: "Highest board seq seen so far (messages with seq > since wake you)" }),
+      mentions_only: Type.Optional(Type.Boolean({ description: "Wake only for @name / @all mentions (default true)" })),
+      block: Type.Optional(Type.Boolean({ description: "Wait synchronously until a matching message arrives or timeout (default true)" })),
+      timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 300000, description: "Wait timeout in ms" })),
+      swarmId: Type.Optional(Type.String({ description: "Swarm namespace id" }))
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const swarmClient = ensureClient(ctx);
+      const swarmId = params.swarmId?.trim() || envSwarmId;
+      const res = await swarmClient.wait({
+        swarmId,
+        agent: envAgent,
+        since: params.since,
+        mentionsOnly: params.mentions_only ?? true,
+        block: params.block ?? true,
+        timeoutMs: params.timeoutMs
+      });
+      if (ctx?.ui) {
+        const ov = await swarmClient.overview(swarmId).catch(() => null);
+        if (ov?.overview) broadcastOverview(ctx, ov.overview as SwarmOverviewView);
+      }
+      return textResult(res, res);
+    }
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    if (!process.env.EQUAXIS_SWARM_AGENT) return;
+    const costTotal = Number((event.message as { usage?: { cost?: { total?: unknown } } })?.usage?.cost?.total ?? 0);
+    if (!Number.isFinite(costTotal) || costTotal <= 0) return;
+    if (!client?.ready && !process.env.EQUAXIS_HUB_STATE_DIR) return;
+    try {
+      await ensureClient(ctx).recordUsage({ swarmId: envSwarmId, agent: envAgent, costUsd: costTotal });
+    } catch {
+      // catch-ok: Swarm 成本上报失败不得中断 Pi 正常回合结算
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    if (client) {
+      await client.dispose().catch(() => null);
+      client = null;
+      clientRoot = "";
+    }
+    await disposeLazyServices(SWARM_OWNER).catch(() => null);
+  });
+}
