@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -333,16 +334,40 @@ export const ChatModeView: React.FC = () => {
     [activeSessionId, messagesBySession]
   );
 
+  const virtualizer = useVirtualizer({
+    count: messages.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 148,
+    overscan: 6
+  });
+
+  useEffect(() => {
+    outerStickRef.current = true;
+    outerProgrammaticRef.current = false;
+    setShowScrollBottom(false);
+  }, [activeSessionId]);
+
   // 跟随流式输出滚动到底部
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !outerStickRef.current || showScrollBottom) return;
-    if (computeDistanceFromBottom(el) > 2) {
-      outerProgrammaticRef.current = true;
-      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      outerLastScrollTopRef.current = el.scrollTop;
-    }
-  }, [messages, showScrollBottom]);
+    if (!outerStickRef.current || showScrollBottom || messages.length === 0) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (!el || !outerStickRef.current) return;
+      const vItems = virtualizer.getVirtualItems();
+      const lastRendered = vItems.some((item) => item.index === messages.length - 1);
+      if (lastRendered) {
+        if (computeDistanceFromBottom(el) > 2) {
+          outerProgrammaticRef.current = true;
+          el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          outerLastScrollTopRef.current = el.scrollTop;
+        }
+      } else {
+        outerProgrammaticRef.current = true;
+        virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [messages, showScrollBottom, virtualizer]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -366,6 +391,7 @@ export const ChatModeView: React.FC = () => {
 
   const handleOuterWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
+      virtualizer.cancelScroll();
       outerProgrammaticRef.current = false;
       if (outerStickRef.current) {
         outerStickRef.current = false;
@@ -375,11 +401,11 @@ export const ChatModeView: React.FC = () => {
   };
 
   const scrollToBottom = () => {
-    const el = scrollRef.current;
-    if (!el) return;
     outerStickRef.current = true;
     outerProgrammaticRef.current = true;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    if (messages.length > 0) {
+      virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+    }
     setShowScrollBottom(false);
   };
 
@@ -420,23 +446,49 @@ export const ChatModeView: React.FC = () => {
     <div className="relative flex h-full w-full flex-col bg-[var(--bg-canvas)]">
       <div
         ref={scrollRef}
+        data-testid="chat-mode-scroll"
         onScroll={handleScroll}
         onWheel={handleOuterWheel}
         onPointerDown={() => {
+          virtualizer.cancelScroll();
           outerProgrammaticRef.current = false;
         }}
-        className="flex-1 space-y-7 overflow-y-auto px-6 py-8 [overflow-anchor:none]"
+        className="flex-1 overflow-y-auto px-6 py-8 [overflow-anchor:none]"
       >
-        {messages.map((msg) => (
-          <ChatMessageItem
-            key={msg.id}
-            message={msg}
-            isZh={isZh}
-            widthClass={widthClass}
-            defaultView={defaultTranscriptView}
-            userAvatar={userAvatar}
-          />
-        ))}
+        <div
+          style={{
+            height: `${virtualizer.getTotalSize()}px`,
+            width: "100%",
+            position: "relative"
+          }}
+        >
+          {virtualizer.getVirtualItems().map((vRow) => {
+            const msg = messages[vRow.index];
+            return (
+              <div
+                key={msg.id}
+                data-index={vRow.index}
+                ref={virtualizer.measureElement}
+                className={vRow.index < messages.length - 1 ? "pb-7" : undefined}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${vRow.start}px)`
+                }}
+              >
+                <ChatMessageItem
+                  message={msg}
+                  isZh={isZh}
+                  widthClass={widthClass}
+                  defaultView={defaultTranscriptView}
+                  userAvatar={userAvatar}
+                />
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {showScrollBottom && (

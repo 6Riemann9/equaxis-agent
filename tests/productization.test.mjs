@@ -157,11 +157,51 @@ test("dry-run update reports planned work without spawning npm", (t) => {
     dryRun: true
   });
   assert.equal(report.ok, true);
+  assert.equal(report.beforeVersion, "0.2.0");
+  assert.equal(report.afterVersion, "0.2.0");
+  assert.equal(report.versionChanged, false);
   // The intent is that a dry run installs nothing: assert no npm invocation
   // happened. Read-only protocol adapter probes may still run so the plan can
   // report whether the adapters are actually present.
   assert.equal(calls.filter((item) => String(item[0]).includes("npm")).length, 0, JSON.stringify(calls));
   assert.ok(report.steps.some((item) => item.detail === "skipped by --dry-run"));
+});
+
+test("update command runs git pull / desktop sync when .git and desktop/package.json exist and tracks version diff", (t) => {
+  const root = workspace(t);
+  fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(root, "desktop"), { recursive: true });
+  fs.writeFileSync(path.join(root, "desktop", "package.json"), JSON.stringify({ name: "equaxis-desktop", version: "0.2.0" }));
+
+  const calls = [];
+  const report = runProductizationCommand("update", {
+    projectRoot: root,
+    cwd: root,
+    env: { OPENAI_API_KEY: "test-key" },
+    nodeVersion: "22.19.0",
+    npmCommand: "npm",
+    spawnSyncImpl: (command, args) => {
+      calls.push([command, args]);
+      if (command === "git" && args[0] === "pull") {
+        const pkgPath = path.join(root, "package.json");
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        pkg.version = "0.3.0";
+        fs.writeFileSync(pkgPath, JSON.stringify(pkg));
+      }
+      return { status: 0, stdout: "ok\n", stderr: "" };
+    }
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.beforeVersion, "0.2.0");
+  assert.equal(report.afterVersion, "0.3.0");
+  assert.equal(report.versionChanged, true);
+  assert.deepEqual(calls.slice(0, 4), [
+    ["git", ["pull", "--ff-only"]],
+    ["npm", ["install"]],
+    ["npm", ["--prefix", "desktop", "install", "--no-audit", "--no-fund"]],
+    ["npm", ["run", "desktop:build"]]
+  ]);
+  assert.match(formatProductizationReport(report), /0\.2\.0 -> 0\.3\.0/);
 });
 
 test("assertPackFiles requires .pi runtime files and rejects leaked runtime artifacts", () => {

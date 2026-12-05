@@ -369,9 +369,9 @@ export interface SessionSlice {
       displayAttachments?: ChatMessageAttachment[];
       promptPrefix?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   abortAgent: () => Promise<void>;
-  compactSession: () => Promise<void>;
+  compactSession: () => Promise<boolean | void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
   setThinkingLevel: (level: string) => Promise<void>;
   handleAgentEvent: (event: AgentStreamEvent) => void;
@@ -455,7 +455,12 @@ export interface GovernanceSlice {
 export interface AppBootstrapSlice {
   bootstrapping: boolean;
   bootstrap: BootstrapPayload | null;
+  bootstrapError: string | null;
+  globalErrorBanner: string | null;
   initDesktop: () => Promise<void>;
+  retryBootstrap: () => Promise<void>;
+  reportGlobalError: (msg: string) => void;
+  dismissGlobalError: () => void;
 }
 
 export type DesktopStoreState = LayoutSlice &

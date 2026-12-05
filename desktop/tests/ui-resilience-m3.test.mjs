@@ -1,0 +1,986 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const cacheDir = fs.mkdtempSync(
+  path.join(cacheBaseDir, `equaxis-ui-resilience-m3-${process.pid}-`)
+);
+
+after(() => {
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // 清理临时缓存目录失败时静默忽略
+  }
+});
+
+let libBundlePromise = null;
+async function loadLibModules() {
+  if (!libBundlePromise) {
+    libBundlePromise = (async () => {
+      const outDir = path.join(cacheDir, "libs");
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = await build({
+        entryPoints: {
+          ime: path.join(desktopRoot, "src", "renderer", "lib", "useImeSafeEnter.ts"),
+          diffLimits: path.join(desktopRoot, "src", "renderer", "lib", "diff-limits.ts")
+        },
+        outdir: outDir,
+        outExtension: { ".js": ".mjs" },
+        bundle: true,
+        splitting: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        external: ["react", "react/*"],
+        logLevel: "silent"
+      });
+      assert.equal(res.errors.length, 0);
+      const [ime, diffLimits] = await Promise.all([
+        import(pathToFileURL(path.join(outDir, "ime.mjs")).href),
+        import(pathToFileURL(path.join(outDir, "diffLimits.mjs")).href)
+      ]);
+      return { ime, diffLimits };
+    })();
+  }
+  return await libBundlePromise;
+}
+
+let uiBundlePromise = null;
+async function loadUiBundle() {
+  if (!uiBundlePromise) {
+    uiBundlePromise = (async () => {
+      const outfile = path.join(cacheDir, "ui-bundle.mjs");
+      const zustandWrapperPlugin = {
+        name: "zustand-ssr-live-state",
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^zustand$/ }, (args) => {
+            if (args.namespace === "zustand-wrapper") {
+              return { path: "zustand", external: true };
+            }
+            return { path: "zustand", namespace: "zustand-wrapper" };
+          });
+          buildApi.onLoad({ filter: /.*/, namespace: "zustand-wrapper" }, () => ({
+            contents: `
+              import { create as realCreate } from "zustand";
+              export * from "zustand";
+              export const create = (fn) => {
+                if (typeof fn !== "function") {
+                  return (inner) => create(inner);
+                }
+                return realCreate((set, get, api) => {
+                  api.getInitialState = () => api.getState();
+                  return fn(set, get, api);
+                });
+              };
+            `,
+            loader: "js"
+          }));
+        }
+      };
+
+      const xtermStubPlugin = {
+        name: "xterm-ssr-stub",
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^@xterm\// }, (args) => ({
+            path: args.path,
+            namespace: "xterm-ssr-stub"
+          }));
+          buildApi.onLoad({ filter: /.*/, namespace: "xterm-ssr-stub" }, () => ({
+            contents: "export class Terminal {} export class FitAddon {} export class WebglAddon {}",
+            loader: "js"
+          }));
+        }
+      };
+
+      const res = await build({
+        stdin: {
+          contents: [
+            'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
+            'export { ComposerBox, executeComposerSubmit } from "./src/renderer/components/ComposerBox.tsx";',
+            'export { ChangesPane } from "./src/renderer/components/ChangesPane.tsx";',
+            'export { ChatModeView } from "./src/renderer/components/ChatModeView.tsx";',
+            'export { SessionSidebar } from "./src/renderer/components/SessionSidebar.tsx";',
+            'export { MiniPaneRail } from "./src/renderer/components/MiniPaneRail.tsx";',
+            'export { TerminalPane } from "./src/renderer/components/TerminalPane.tsx";',
+            'export { App } from "./src/renderer/App.tsx";',
+            'export { installGlobalRendererErrorHandlers, formatRendererGlobalError } from "./src/renderer/main.tsx";'
+          ].join("\n"),
+          resolveDir: desktopRoot,
+          loader: "ts"
+        },
+        outfile,
+        bundle: true,
+        splitting: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        external: [
+          "react",
+          "react/*",
+          "react-dom",
+          "react-dom/*",
+          "lucide-react",
+          "zustand",
+          "zustand/*",
+          "react-markdown",
+          "remark-gfm",
+          "shiki",
+          "@tanstack/react-virtual"
+        ],
+        loader: { ".css": "empty" },
+        plugins: [zustandWrapperPlugin, xtermStubPlugin],
+        logLevel: "silent"
+      });
+      assert.equal(res.errors.length, 0, "UI 模块编译应零报错");
+      return await import(pathToFileURL(outfile).href);
+    })();
+  }
+  return await uiBundlePromise;
+}
+
+let mainBundlePromise = null;
+async function loadMainIndexModule() {
+  if (!mainBundlePromise) {
+    mainBundlePromise = (async () => {
+      const outDir = path.join(cacheDir, "main");
+      fs.mkdirSync(outDir, { recursive: true });
+      const electronStubPlugin = {
+        name: "mock-electron-m3",
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^electron$/ }, () => ({
+            path: "electron",
+            namespace: "mock-electron-m3"
+          }));
+          pluginBuild.onLoad({ filter: /.*/, namespace: "mock-electron-m3" }, () => ({
+            contents: `
+              const noop = () => {};
+              const noopObj = new Proxy({}, { get: () => noop });
+              export const app = noopObj;
+              export const BrowserWindow = function() {};
+              export const dialog = noopObj;
+              export const globalShortcut = noopObj;
+              export const ipcMain = noopObj;
+              export const Menu = noopObj;
+              export const nativeImage = noopObj;
+              export const nativeTheme = noopObj;
+              export const Notification = function() {};
+              export const powerSaveBlocker = noopObj;
+              export const protocol = noopObj;
+              export const screen = noopObj;
+              export const session = noopObj;
+              export const shell = noopObj;
+              export const Tray = function() {};
+            `,
+            loader: "js"
+          }));
+        }
+      };
+
+      const res = await build({
+        entryPoints: [path.join(desktopRoot, "src", "main", "index.ts")],
+        outdir: outDir,
+        outExtension: { ".js": ".mjs" },
+        bundle: true,
+        splitting: false,
+        platform: "node",
+        format: "esm",
+        target: "node22",
+        external: ["ws", "@earendil-works/*", "fsevents"],
+        plugins: [electronStubPlugin],
+        logLevel: "silent"
+      });
+      assert.equal(res.errors.length, 0);
+
+      const prevSkip = process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT;
+      process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT = "1";
+      try {
+        return await import(pathToFileURL(path.join(outDir, "index.mjs")).href);
+      } finally {
+        if (prevSkip === undefined) delete process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT;
+        else process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT = prevSkip;
+      }
+    })();
+  }
+  return await mainBundlePromise;
+}
+
+function makeDiffHunk(lineCount, header = "@@ -1,1 +1,1 @@") {
+  return {
+    header,
+    oldStart: 1,
+    oldLines: lineCount,
+    newStart: 1,
+    newLines: lineCount,
+    lines: Array.from({ length: lineCount }, (_, idx) => ({
+      type: idx % 3 === 0 ? "add" : idx % 3 === 1 ? "del" : "context",
+      oldLine: idx + 1,
+      newLine: idx + 1,
+      content: `line-${idx + 1}`
+    }))
+  };
+}
+
+// =====================================================================
+// D5: IME 安全回车与 Esc-Blur 防护
+// =====================================================================
+test("D5: isImeComposingKeyEvent 准确识别 isComposing / keyCode 229 / Process，普通按键放行", async () => {
+  const { ime } = await loadLibModules();
+  const { isImeComposingKeyEvent } = ime;
+
+  assert.equal(isImeComposingKeyEvent(null), false);
+  assert.equal(isImeComposingKeyEvent({ key: "Enter" }), false);
+  assert.equal(isImeComposingKeyEvent({ key: "Escape", keyCode: 27 }), false);
+
+  assert.equal(isImeComposingKeyEvent({ key: "Enter", isComposing: true }), true);
+  assert.equal(
+    isImeComposingKeyEvent({ key: "Enter", nativeEvent: { isComposing: true } }),
+    true
+  );
+  assert.equal(isImeComposingKeyEvent({ key: "Enter", keyCode: 229 }), true);
+  assert.equal(
+    isImeComposingKeyEvent({ key: "a", nativeEvent: { keyCode: 229 } }),
+    true
+  );
+  assert.equal(isImeComposingKeyEvent({ key: "Process" }), true);
+});
+
+test("D5: createImeSafeEnterHandlers 与 createEscapeBlurGuard 阻止 IME 提交、支持 Shift+Enter、阻止 Esc 后 blur 误提交", async () => {
+  const { ime } = await loadLibModules();
+  const { createEscapeBlurGuard, createImeSafeEnterHandlers } = ime;
+
+  const events = [];
+  let preventCount = 0;
+  let stopCount = 0;
+  const guard = createEscapeBlurGuard();
+  const handlers = createImeSafeEnterHandlers(
+    () => ({
+      allowShiftEnter: true,
+      stopPropagation: true,
+      onEnter: () => events.push("enter"),
+      onEscape: () => events.push("escape"),
+      onBlur: () => events.push("blur")
+    }),
+    guard
+  );
+
+  // 1. IME 选词回车（keyCode=229 / Process / isComposing）严禁触发提交或 preventDefault
+  for (const imeEvt of [
+    { key: "Enter", isComposing: true },
+    { key: "Enter", nativeEvent: { isComposing: true } },
+    { key: "Enter", keyCode: 229 },
+    { key: "Process" }
+  ]) {
+    handlers.handleKeyDown({
+      ...imeEvt,
+      preventDefault: () => {
+        preventCount += 1;
+      },
+      stopPropagation: () => {
+        stopCount += 1;
+      }
+    });
+  }
+  assert.deepEqual(events, []);
+  assert.equal(preventCount, 0);
+  assert.equal(stopCount, 4);
+
+  // 2. Shift+Enter 在 allowShiftEnter=true 时允许换行而不提交
+  handlers.handleKeyDown({
+    key: "Enter",
+    shiftKey: true,
+    preventDefault: () => {
+      preventCount += 1;
+    }
+  });
+  assert.deepEqual(events, []);
+  assert.equal(preventCount, 0);
+
+  // 3. 普通 Enter 提交
+  handlers.handleKeyDown({
+    key: "Enter",
+    shiftKey: false,
+    preventDefault: () => {
+      preventCount += 1;
+    }
+  });
+  assert.deepEqual(events, ["enter"]);
+  assert.equal(preventCount, 1);
+
+  // 4. 按下 Escape 取消后紧邻的 blur 必须被吞掉，不可再触发 blur 提交；再下一次正常 blur 才放行
+  handlers.handleKeyDown({
+    key: "Escape",
+    preventDefault: () => {
+      preventCount += 1;
+    }
+  });
+  assert.equal(guard.isEscapeCancelled(), true);
+  assert.equal(handlers.isEscapeCancelled(), true);
+  handlers.handleBlur({});
+  assert.equal(guard.isEscapeCancelled(), false);
+  assert.deepEqual(events, ["enter", "escape"]);
+
+  handlers.handleBlur({});
+  assert.deepEqual(events, ["enter", "escape", "blur"]);
+});
+
+test("D5: 源码接入与组件 SSR 核验（SessionSidebar / MiniPaneRail / TerminalPane / ComposerBox 均使用 useImeSafeEnter 且保留 M2 特性）", async () => {
+  for (const rel of [
+    "SessionSidebar.tsx",
+    "MiniPaneRail.tsx",
+    "TerminalPane.tsx",
+    "ComposerBox.tsx"
+  ]) {
+    const src = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", rel), "utf8");
+    assert.match(src, /useImeSafeEnter/, `${rel} 必须接入 useImeSafeEnter`);
+  }
+  const terminalSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "TerminalPane.tsx"),
+    "utf8"
+  );
+  assert.match(terminalSrc, /windowsPty:\s*\{\s*backend:\s*"conpty"\s*\}/);
+  assert.match(terminalSrc, /TERMINAL_SHELL_OPTIONS/);
+
+  const { useDesktopStore, ComposerBox, MiniPaneRail, TerminalPane } = await loadUiBundle();
+  useDesktopStore.setState({
+    locale: "zh",
+    minimizedPanes: ["sidechat"],
+    openPanes: ["chat"],
+    sideChatMessages: [],
+    terminalTabs: []
+  });
+  const composerHtml = renderToStaticMarkup(React.createElement(ComposerBox));
+  assert.ok(composerHtml.includes('data-testid="composer-textarea"'));
+  const miniRailHtml = renderToStaticMarkup(React.createElement(MiniPaneRail));
+  assert.ok(miniRailHtml.includes('data-testid="mini-pane-card-sidechat"'));
+  const termHtml = renderToStaticMarkup(React.createElement(TerminalPane, { compact: true }));
+  assert.ok(termHtml.length > 0);
+});
+
+// =====================================================================
+// D4: ComposerBox 草稿保留与 /compact 前置校验
+// =====================================================================
+test("D4: executeComposerSubmit 在 sendPrompt 抛错或返回 false 时完整保留草稿与附件并报错；成功才清空", async () => {
+  const { executeComposerSubmit } = await loadUiBundle();
+
+  const attachment = {
+    id: "att-1",
+    kind: "file",
+    name: "notes.txt",
+    mimeType: "text/plain",
+    size: 5,
+    content: "hello"
+  };
+
+  // Case 1: sendPrompt 返回 false
+  let draft = "keep my important prompt";
+  let attachments = [attachment];
+  let submitError = null;
+  let submittedCount = 0;
+
+  const okFalse = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: "s-1",
+    activeMessagesCount: 1,
+    composerDraft: draft,
+    attachments,
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: (u) => {
+      attachments = typeof u === "function" ? u(attachments) : u;
+    },
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => false,
+    compactSession: async () => true,
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submittedCount += 1;
+    }
+  });
+  assert.equal(okFalse, false);
+  assert.equal(draft, "keep my important prompt");
+  assert.equal(attachments.length, 1);
+  assert.ok(submitError && submitError.length > 0);
+  assert.equal(submittedCount, 0);
+
+  // Case 2: sendPrompt 抛错
+  draft = "draft when rejected";
+  attachments = [attachment];
+  submitError = null;
+  const okThrow = await executeComposerSubmit({
+    mode: "chat",
+    isZh: false,
+    activeSessionId: "s-1",
+    activeMessagesCount: 2,
+    composerDraft: draft,
+    attachments,
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: (u) => {
+      attachments = typeof u === "function" ? u(attachments) : u;
+    },
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => {
+      throw new Error("RPC timeout");
+    },
+    compactSession: async () => true,
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submittedCount += 1;
+    }
+  });
+  assert.equal(okThrow, false);
+  assert.equal(draft, "draft when rejected");
+  assert.equal(attachments.length, 1);
+  assert.equal(submitError, "RPC timeout");
+  assert.equal(submittedCount, 0);
+
+  // Case 3: sendPrompt 成功 -> 清空草稿附件并调用 onSubmitted
+  const okTrue = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: "s-1",
+    activeMessagesCount: 2,
+    composerDraft: draft,
+    attachments,
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: (u) => {
+      attachments = typeof u === "function" ? u(attachments) : u;
+    },
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => true,
+    compactSession: async () => true,
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submittedCount += 1;
+    }
+  });
+  assert.equal(okTrue, true);
+  assert.equal(draft, "");
+  assert.deepEqual(attachments, []);
+  assert.equal(submitError, null);
+  assert.equal(submittedCount, 1);
+});
+
+test("D4: /compact 前置校验无活跃会话或空会话不发请求并保留草稿；compactSession 失败也保留草稿", async () => {
+  const { executeComposerSubmit } = await loadUiBundle();
+
+  let compactCalls = 0;
+  let draft = "/compact";
+  let submitError = null;
+  let submitted = 0;
+
+  // 1. 无活跃会话
+  const noSessionRes = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: null,
+    activeMessagesCount: 0,
+    composerDraft: draft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => true,
+    compactSession: async () => {
+      compactCalls += 1;
+      return true;
+    },
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submitted += 1;
+    }
+  });
+  assert.equal(noSessionRes, false);
+  assert.equal(compactCalls, 0);
+  assert.equal(draft, "/compact");
+  assert.match(submitError, /活跃会话/);
+
+  // 2. 有会话但消息为空
+  submitError = null;
+  const emptyMsgRes = await executeComposerSubmit({
+    mode: "code",
+    isZh: false,
+    activeSessionId: "s-empty",
+    activeMessagesCount: 0,
+    composerDraft: draft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => true,
+    compactSession: async () => {
+      compactCalls += 1;
+      return true;
+    },
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submitted += 1;
+    }
+  });
+  assert.equal(emptyMsgRes, false);
+  assert.equal(compactCalls, 0);
+  assert.equal(draft, "/compact");
+  assert.match(submitError, /no messages/i);
+
+  // 3. compactSession 失败（抛错 / 返回 false）保留 /compact
+  const failCompactRes = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: "s-1",
+    activeMessagesCount: 3,
+    composerDraft: draft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => true,
+    compactSession: async () => {
+      compactCalls += 1;
+      return false;
+    },
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submitted += 1;
+    }
+  });
+  assert.equal(failCompactRes, false);
+  assert.equal(compactCalls, 1);
+  assert.equal(draft, "/compact");
+  assert.equal(submitted, 0);
+
+  // 4. compactSession 成功清空 /compact 并触发 onSubmitted
+  const okCompactRes = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: "s-1",
+    activeMessagesCount: 3,
+    composerDraft: draft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => true,
+    compactSession: async () => {
+      compactCalls += 1;
+      return true;
+    },
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submitted += 1;
+    }
+  });
+  assert.equal(okCompactRes, true);
+  assert.equal(compactCalls, 2);
+  assert.equal(draft, "");
+  assert.equal(submitted, 1);
+});
+
+// =====================================================================
+// D7: 大 Diff 自动折叠 + 行数截断 + ChatModeView 虚拟化
+// =====================================================================
+test("D7: diff-limits 常量、超过 400 行自动折叠判定与 buildLimitedDiffHunks 500 行截断", async () => {
+  const { diffLimits } = await loadLibModules();
+  const {
+    LARGE_DIFF_AUTO_COLLAPSE_LINES,
+    DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT,
+    countDiffFileLines,
+    shouldAutoCollapseDiffFile,
+    buildLimitedDiffHunks
+  } = diffLimits;
+
+  assert.equal(LARGE_DIFF_AUTO_COLLAPSE_LINES, 400);
+  assert.equal(DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT, 500);
+
+  const file400 = {
+    path: "exact400.ts",
+    status: "modified",
+    added: 200,
+    removed: 200,
+    binary: false,
+    hunks: [makeDiffHunk(400)]
+  };
+  const file401 = {
+    path: "over400.ts",
+    status: "modified",
+    added: 401,
+    removed: 0,
+    binary: false,
+    hunks: [makeDiffHunk(401)]
+  };
+  const binaryLarge = {
+    path: "blob.bin",
+    status: "modified",
+    added: 500,
+    removed: 0,
+    binary: true,
+    hunks: []
+  };
+
+  assert.equal(countDiffFileLines(file400), 400);
+  assert.equal(shouldAutoCollapseDiffFile(file400), false);
+  assert.equal(countDiffFileLines(file401), 401);
+  assert.equal(shouldAutoCollapseDiffFile(file401), true);
+  assert.equal(shouldAutoCollapseDiffFile(binaryLarge), false);
+
+  // 多 hunk 截断：300 + 350 = 650 行，上限 500 -> 第 1 个完整 300，第 2 个截断至 200，保留扩展字段 rawHunkIndex
+  const hunks = [
+    { ...makeDiffHunk(300, "@@ -1,300 +1,300 @@"), rawHunkIndex: 0 },
+    { ...makeDiffHunk(350, "@@ -400,350 +400,350 @@"), rawHunkIndex: 1 }
+  ];
+  const limited = buildLimitedDiffHunks(hunks, DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT);
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.renderedLines, 500);
+  assert.equal(limited.totalLines, 650);
+  assert.equal(limited.hunks.length, 2);
+  assert.equal(limited.hunks[0].lines.length, 300);
+  assert.equal(limited.hunks[1].lines.length, 200);
+  assert.equal(limited.hunks[1].rawHunkIndex, 1);
+
+  const unlimited = buildLimitedDiffHunks([makeDiffHunk(500)], 500);
+  assert.equal(unlimited.truncated, false);
+  assert.equal(unlimited.renderedLines, 500);
+  assert.equal(unlimited.totalLines, 500);
+});
+
+test("D7: ChangesPane 对超过 400 行的 Diff 文件默认折叠，小文件正常展开；ChatModeView 接入 useVirtualizer 并正常 SSR 渲染", async () => {
+  const { useDesktopStore, ChangesPane, ChatModeView } = await loadUiBundle();
+
+  useDesktopStore.setState({
+    locale: "zh",
+    gitStatus: {
+      isRepo: true,
+      branch: "main",
+      ahead: 0,
+      behind: 0,
+      added: 452,
+      removed: 0,
+      dirty: true,
+      files: [],
+      elapsedMs: 1
+    },
+    gitDiff: {
+      cwd: "D:\\repo",
+      added: 452,
+      removed: 0,
+      elapsedMs: 2,
+      files: [
+        {
+          path: "src/small.ts",
+          status: "modified",
+          added: 2,
+          removed: 0,
+          binary: false,
+          hunks: [
+            {
+              header: "@@ -1,2 +1,2 @@",
+              oldStart: 1,
+              oldLines: 2,
+              newStart: 1,
+              newLines: 2,
+              lines: [
+                { type: "add", oldLine: null, newLine: 1, content: "SMALL_DIFF_SENTINEL" }
+              ]
+            }
+          ]
+        },
+        {
+          path: "src/huge.ts",
+          status: "modified",
+          added: 450,
+          removed: 0,
+          binary: false,
+          hunks: [makeDiffHunk(450)]
+        }
+      ]
+    },
+    reviewComments: []
+  });
+
+  const changesHtml = renderToStaticMarkup(React.createElement(ChangesPane));
+  assert.ok(changesHtml.includes("SMALL_DIFF_SENTINEL"), "小文件 Diff 应默认展开渲染内容");
+  assert.ok(
+    changesHtml.includes('data-testid="diff-auto-collapsed-badge-src/huge.ts"'),
+    "超过 400 行的大文件应默认折叠并展示折叠提示徽标"
+  );
+  assert.equal(
+    changesHtml.includes("line-449"),
+    false,
+    "默认折叠的大文件不得把内部 diff 行直接渲染到 DOM"
+  );
+
+  // 验证 ChangesPane 包含截断上限与「已截断显示 ... / ... 行 · 显示全部」按钮文案
+  const changesSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "ChangesPane.tsx"),
+    "utf8"
+  );
+  assert.match(changesSrc, /buildLimitedDiffHunks/);
+  assert.match(changesSrc, /DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT/);
+  assert.match(changesSrc, /已截断显示 \$\{limitedResult\.renderedLines\} \/ \$\{limitedResult\.totalLines\} 行 · 显示全部/);
+
+  // 验证 ChatModeView 已接入 useVirtualizer 与 measureElement，且空态/消息态 SSR 均不报错
+  const chatModeSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "ChatModeView.tsx"),
+    "utf8"
+  );
+  assert.match(chatModeSrc, /useVirtualizer/);
+  assert.match(chatModeSrc, /measureElement/);
+  assert.equal(/messages\.map\(/.test(chatModeSrc), false, "ChatModeView 不应再直接 messages.map 全量渲染");
+
+  useDesktopStore.setState({
+    activeSessionId: "s-chat-1",
+    sessions: [
+      {
+        id: "s-chat-1",
+        path: "s-chat-1.jsonl",
+        cwd: "D:\\repo",
+        name: "Chat",
+        createdAt: "2026-12-05T10:00:00.000Z",
+        updatedAt: "2026-12-05T10:00:00.000Z",
+        messageCount: 1,
+        firstMessage: "hi",
+        isRunning: false,
+        permissionMode: "default"
+      }
+    ],
+    messagesBySession: {
+      "s-chat-1": [
+        { id: "m1", role: "user", text: "hi", timestamp: 1 }
+      ]
+    }
+  });
+  const chatHtml = renderToStaticMarkup(React.createElement(ChatModeView));
+  assert.ok(chatHtml.includes('data-testid="chat-mode-scroll"'));
+});
+
+// =====================================================================
+// D8: 主进程 & 渲染层全局异常兜底 + Bootstrap 重试与横幅展示
+// =====================================================================
+test("D8: installGlobalProcessErrorHandlers 幂等注册、脱敏输出 stderr 并通知渲染层，dispose 后完整清理", async () => {
+  const { installGlobalProcessErrorHandlers, sanitizeProcessErrorText } =
+    await loadMainIndexModule();
+
+  const redacted = sanitizeProcessErrorText(
+    "Fetch failed Bearer abc.def.ghi apiKey=sk-1234567890abcdef token=mysecret123 https://user:pass@example.com/api"
+  );
+  assert.equal(redacted.includes("abc.def.ghi"), false);
+  assert.equal(redacted.includes("sk-1234567890abcdef"), false);
+  assert.equal(redacted.includes("mysecret123"), false);
+  assert.equal(redacted.includes("user:pass"), false);
+  assert.ok(redacted.includes("[REDACTED]"));
+
+  const mockProc = new EventEmitter();
+  const stderrLines = [];
+  const notifications = [];
+
+  const h1 = installGlobalProcessErrorHandlers({
+    proc: mockProc,
+    writeStderr: (line) => stderrLines.push(line),
+    notifyRenderer: (ev) => notifications.push(ev)
+  });
+  assert.equal(h1.installed, true);
+  assert.equal(h1.alreadyInstalled, false);
+
+  // 重复安装必须幂等，不重复挂载监听器
+  const h2 = installGlobalProcessErrorHandlers({
+    proc: mockProc,
+    writeStderr: (line) => stderrLines.push(line),
+    notifyRenderer: (ev) => notifications.push(ev)
+  });
+  assert.equal(h2.alreadyInstalled, true);
+  assert.equal(mockProc.listenerCount("unhandledRejection"), 1);
+  assert.equal(mockProc.listenerCount("uncaughtException"), 1);
+
+  mockProc.emit("unhandledRejection", new Error("Failed with Bearer secretTokenValue999"));
+  mockProc.emit("uncaughtException", new Error("Boom with sk-secretKey987654321"));
+
+  assert.equal(stderrLines.length, 2);
+  assert.equal(notifications.length, 2);
+  assert.equal(notifications[0].kind, "unhandledRejection");
+  assert.equal(notifications[0].message.includes("secretTokenValue999"), false);
+  assert.ok(notifications[0].message.includes("[REDACTED]"));
+  assert.equal(notifications[1].kind, "uncaughtException");
+  assert.equal(notifications[1].message.includes("sk-secretKey987654321"), false);
+
+  h1.dispose();
+  assert.equal(mockProc.listenerCount("unhandledRejection"), 0);
+  assert.equal(mockProc.listenerCount("uncaughtException"), 0);
+});
+
+test("D8: Store initDesktop 失败重置 initializedOnce 并记录 bootstrapError；retryBootstrap 恢复成功且不重复绑定监听；App 展示横幅", async () => {
+  const { useDesktopStore, App, installGlobalRendererErrorHandlers } = await loadUiBundle();
+
+  let bootstrapAttempts = 0;
+  let onAgentEventCount = 0;
+  let onPreviewEventCount = 0;
+  let agentListener = null;
+
+  const mockApi = {
+    isElectron: false,
+    platform: "win32",
+    onAgentEvent: (fn) => {
+      onAgentEventCount += 1;
+      agentListener = fn;
+      return () => {};
+    },
+    onPreviewEvent: () => {
+      onPreviewEventCount += 1;
+      return () => {};
+    },
+    getBootstrap: async () => {
+      bootstrapAttempts += 1;
+      if (bootstrapAttempts === 1) {
+        throw new Error("Bridge server unreachable");
+      }
+      return {
+        defaultCwd: "",
+        recentWorkspaces: [],
+        sandboxed: false
+      };
+    },
+    modelsList: async () => [],
+    sessionMetaList: async () => ({}),
+    sshHostsList: async () => [],
+    settingsGet: async () => null,
+    projectsList: async () => []
+  };
+
+  const prevWindow = globalThis.window;
+  const mockWindow = new EventEmitter();
+  mockWindow.innerWidth = 1280;
+  mockWindow.equaxis = mockApi;
+  mockWindow.addEventListener = (type, fn) => mockWindow.on(type, fn);
+  mockWindow.removeEventListener = (type, fn) => mockWindow.off(type, fn);
+  mockWindow.matchMedia = () => ({ addEventListener: () => {} });
+  globalThis.window = mockWindow;
+
+  try {
+    // 1. 首次 initDesktop 失败 -> bootstrapping=false, bootstrapError 可读, 允许重试
+    await useDesktopStore.getState().initDesktop();
+    let state = useDesktopStore.getState();
+    assert.equal(state.bootstrapping, false);
+    assert.equal(state.bootstrapError, "Bridge server unreachable");
+
+    // 验证 App 渲染 bootstrapError 与「重试初始化」按钮
+    const errHtml = renderToStaticMarkup(React.createElement(App));
+    assert.ok(errHtml.includes('data-testid="bootstrap-error-banner"'));
+    assert.ok(errHtml.includes("Bridge server unreachable"));
+    assert.ok(errHtml.includes('data-testid="retry-bootstrap-btn"'));
+    assert.ok(errHtml.includes("重试初始化") || errHtml.includes("Retry Initialization"));
+
+    // 2. 调用 retryBootstrap 恢复成功，清空 bootstrapError，且事件监听器仅绑定一次
+    await useDesktopStore.getState().retryBootstrap();
+    state = useDesktopStore.getState();
+    assert.equal(bootstrapAttempts, 2);
+    assert.equal(state.bootstrapping, false);
+    assert.equal(state.bootstrapError, null);
+    assert.ok(state.bootstrap);
+    assert.equal(onAgentEventCount, 1);
+    assert.equal(onPreviewEventCount, 1);
+    assert.equal(mockWindow.listenerCount("equaxis:ws-reconnected"), 1);
+
+    // 3. 测试全局错误横幅：通过 main.tsx 的全局 window 监听器 + 主进程 system_notice
+    const rendererErrHandle = installGlobalRendererErrorHandlers({
+      win: mockWindow,
+      reportError: (msg) => useDesktopStore.getState().reportGlobalError(msg)
+    });
+    assert.equal(rendererErrHandle.installed, true);
+    assert.equal(
+      installGlobalRendererErrorHandlers({ win: mockWindow }).alreadyInstalled,
+      true
+    );
+
+    mockWindow.emit("unhandledrejection", { reason: new Error("Async UI Boom") });
+    assert.equal(useDesktopStore.getState().globalErrorBanner, "Async UI Boom");
+
+    const bannerHtml = renderToStaticMarkup(React.createElement(App));
+    assert.ok(bannerHtml.includes('data-testid="global-error-banner"'));
+    assert.ok(bannerHtml.includes("Async UI Boom"));
+    assert.ok(bannerHtml.includes('data-testid="dismiss-global-error-btn"'));
+
+    useDesktopStore.getState().dismissGlobalError();
+    assert.equal(useDesktopStore.getState().globalErrorBanner, null);
+
+    // 主进程兜底转发的 system_notice 也写入 globalErrorBanner
+    agentListener?.({
+      sessionId: "__desktop_main__",
+      type: "system_notice",
+      level: "error",
+      message: "[unhandledRejection] Main boom"
+    });
+    assert.equal(useDesktopStore.getState().globalErrorBanner, "[unhandledRejection] Main boom");
+
+    // 忽略 ResizeObserver 浏览器噪声
+    useDesktopStore.getState().dismissGlobalError();
+    mockWindow.emit("error", { message: "ResizeObserver loop limit exceeded" });
+    assert.equal(useDesktopStore.getState().globalErrorBanner, null);
+
+    mockWindow.emit("error", { error: new Error("Sync Window Error") });
+    assert.equal(useDesktopStore.getState().globalErrorBanner, "Sync Window Error");
+
+    rendererErrHandle.dispose();
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});

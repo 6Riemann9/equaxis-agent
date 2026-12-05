@@ -58,7 +58,7 @@ git clone https://github.com/6Riemann9/equaxis-agent.git
 cd equaxis-agent
 npm run setup          # Node 工具链检查 + 依赖安装 + 配置校验 + Doctor
 $env:OPENAI_API_KEY = "<your-key>"
-npm run equaxis -- --approve   # 仅首次
+npm run equaxis -- --approve   # 仅对本次运行生效（自动放行高风险操作）
 ```
 
 **构建并启动桌面端（含 Rust 原生核心）**：

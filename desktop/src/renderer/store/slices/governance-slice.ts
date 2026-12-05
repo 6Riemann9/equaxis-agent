@@ -178,10 +178,12 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   companionOverview: null,
   scheduledTasks: [],
 
-  checkUpdates: async () => {
+  checkUpdates: async (channel?: "stable" | "beta") => {
     set({ checkingUpdates: true });
     try {
-      const result = await getDesktopClient().systemCheckUpdates();
+      const result = await getDesktopClient().systemCheckUpdates(
+        channel ? { channel } : undefined
+      );
       set({ updateStatus: result, checkingUpdates: false });
       return result;
     } catch (err) {
@@ -189,6 +191,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
         ok: false,
         currentVersion: "0.0.0",
         hasUpdate: false,
+        ...(channel ? { channel } : {}),
         checkedAt: new Date().toISOString(),
         error: err instanceof Error ? err.message : String(err)
       };

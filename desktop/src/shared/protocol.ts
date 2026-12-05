@@ -1595,6 +1595,27 @@ export interface UpdateCheckResult {
   releaseNotes?: string;
   checkedAt: string;
   error?: string;
+  channel?: "stable" | "beta";
+  artifactUrl?: string;
+  artifactName?: string;
+  blockmapAvailable?: boolean;
+  expectedSha512Base64?: string;
+  expectedSha256Hex?: string;
+  releaseDate?: string;
+}
+
+export interface UpdateDownloadResult {
+  ok: boolean;
+  version: string;
+  channel: "stable" | "beta";
+  filePath: string;
+  byteLength: number;
+  sha256Hex: string;
+  sha512Base64: string;
+  differentialUsed: boolean;
+  reusedBytes: number;
+  downloadedBytes: number;
+  error?: string;
 }
 
 export interface DetectedBrowserEntry {

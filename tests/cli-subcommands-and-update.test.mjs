@@ -1,0 +1,536 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  KNOWN_SUBCOMMANDS,
+  checkProviderCredentials,
+  detectCliProviderCredentials,
+  inspectCliSubcommandArgv,
+  levenshteinDistance,
+  resolveCliPiAgentDir,
+  suggestSimilarSubcommand,
+  translateEquaxisPromptArgs
+} from "../src/cli-subcommands.mjs";
+import { runProductizationCommand } from "../src/productization.mjs";
+import { runSetup } from "../scripts/setup.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const cliPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+
+function makeTempDir(t, prefix = "equaxis-m4-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  return dir;
+}
+
+function makeProductWorkspace(t, { withGit = false, withDesktop = false, version = "0.9.0" } = {}) {
+  const root = makeTempDir(t, "equaxis-upd-");
+  fs.mkdirSync(path.join(root, ".pi", "extensions"), { recursive: true });
+  for (const name of ["provider.ts", "reliability-harness.ts", "memory.ts", "skills.ts", "subagent-engine.ts", "web-crawler.ts", "tool-catalog.ts", "tool-scheduler.ts", "protocol-tools.ts", "ast-tools.ts"]) {
+    fs.writeFileSync(path.join(root, ".pi", "extensions", name), "export default () => {};\n");
+  }
+  fs.mkdirSync(path.join(root, "node_modules", "@earendil-works", "pi-coding-agent", "dist"), { recursive: true });
+  fs.writeFileSync(path.join(root, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js"), "#!/usr/bin/env node\n");
+  fs.writeFileSync(path.join(root, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"), JSON.stringify({ version: "1.3.0" }));
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({
+    name: "equaxis-agent",
+    version,
+    private: true,
+    type: "module",
+    engines: { node: ">=22.19.0" },
+    dependencies: { "@earendil-works/pi-coding-agent": "1.3.0" }
+  }, null, 2));
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    runtime: { profile: "standard" }
+  }, null, 2));
+  fs.writeFileSync(path.join(root, ".pi", "extensions", "contracts.json"), JSON.stringify({
+    schemaVersion: 1,
+    manifestVersion: 1,
+    piRange: ">=1.3.0 <2.0.0",
+    extensions: [
+      { id: "provider", entry: "provider.ts", contractVersion: 1, piRange: ">=1.3.0 <2.0.0", failureMode: "fatal", requires: [], provides: ["provider:test"] },
+      { id: "reliability", entry: "reliability-harness.ts", contractVersion: 1, piRange: ">=1.3.0 <2.0.0", failureMode: "fatal", requires: [], provides: ["core:policy"] }
+    ]
+  }, null, 2));
+  if (withGit) {
+    fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+  }
+  if (withDesktop) {
+    fs.mkdirSync(path.join(root, "desktop"), { recursive: true });
+    fs.writeFileSync(path.join(root, "desktop", "package.json"), JSON.stringify({ name: "equaxis-desktop", version }, null, 2));
+  }
+  return root;
+}
+
+function cleanProviderEnv(baseEnv = {}) {
+  const cleaned = { ...process.env, ...baseEnv };
+  for (const key of Object.keys(cleaned)) {
+    if (/_API_KEY$|_AUTH_TOKEN$|_OAUTH_TOKEN$|COPILOT_GITHUB_TOKEN|HF_TOKEN|AWS_BEARER_TOKEN_BEDROCK|AWS_PROFILE/i.test(key)) {
+      delete cleaned[key];
+    }
+  }
+  delete cleaned.PI_CODING_AGENT_DIR;
+  return cleaned;
+}
+
+// ---------------------------------------------------------------------------
+// I5: CLI subcommand detection, edit distance & did-you-mean protection
+// ---------------------------------------------------------------------------
+
+test("KNOWN_SUBCOMMANDS, levenshteinDistance, suggestSimilarSubcommand, inspectCliSubcommandArgv 精确识别子命令与拼写建议", () => {
+  assert.deepEqual(KNOWN_SUBCOMMANDS, [
+    "doctor",
+    "setup",
+    "model",
+    "teleport",
+    "protocols",
+    "config",
+    "resources",
+    "runtime",
+    "diagnostics",
+    "versions"
+  ]);
+
+  assert.equal(levenshteinDistance("doctor", "doctor"), 0);
+  assert.equal(levenshteinDistance("doctr", "doctor"), 1);
+  assert.equal(levenshteinDistance("modle", "model"), 2);
+  assert.equal(levenshteinDistance("kitten", "sitting"), 3);
+
+  const typos = [
+    ["doctr", "doctor"],
+    ["docter", "doctor"],
+    ["modle", "model"],
+    ["setp", "setup"],
+    ["teleprot", "teleport"],
+    ["diagnotics", "diagnostics"]
+  ];
+  for (const [typo, expected] of typos) {
+    assert.equal(suggestSimilarSubcommand(typo), expected, `typo ${typo} -> ${expected}`);
+    const inspected = inspectCliSubcommandArgv([typo]);
+    assert.equal(inspected.kind, "did_you_mean");
+    assert.equal(inspected.didYouMean, expected);
+    assert.match(inspected.hint, /--prompt/);
+    assert.match(inspected.hint, new RegExp(expected));
+  }
+
+  for (const cmd of ["doctor", "setup", "diagnostics", "model"]) {
+    assert.equal(suggestSimilarSubcommand(cmd), null);
+    const inspected = inspectCliSubcommandArgv([cmd, "--json"]);
+    assert.equal(inspected.kind, "subcommand");
+    assert.equal(inspected.subcommand, cmd);
+    assert.equal(inspected.didYouMean, null);
+  }
+
+  // Flag 参数、含空白多词 prompt、超长 token、普通单句均不得误拦
+  const passthroughCases = [
+    [],
+    ["--help"],
+    ["-h"],
+    ["-p", "doctr"],
+    ["--prompt", "doctr"],
+    ["--prompt=doctr"],
+    ["--doctor"],
+    ["doctor check"],
+    ["explain how auth works"],
+    ["写一个排序算法"],
+    ["hello"],
+    ["aaaaaaaaaaaaaaaaaaaaa"]
+  ];
+  for (const argv of passthroughCases) {
+    const res = inspectCliSubcommandArgv(argv);
+    assert.equal(res.kind, "passthrough", `expected passthrough for ${JSON.stringify(argv)}`);
+    assert.equal(res.didYouMean, null);
+  }
+
+  assert.deepEqual(translateEquaxisPromptArgs(["--no-banner", "--prompt", "doctr"]), ["--", "doctr"]);
+  assert.deepEqual(translateEquaxisPromptArgs(["-p", "--prompt=modle"]), ["-p", "--", "modle"]);
+  assert.throws(() => translateEquaxisPromptArgs(["--prompt"]), /--prompt requires/);
+});
+
+test("scripts/equaxis.mjs 直接支持无 -- 的 doctor/diagnostics 子命令，并在拼写错误时退出码 2", () => {
+  const doctorOut = execFileSync(process.execPath, [cliPath, "doctor", "--json"], {
+    cwd: repoRoot,
+    env: { ...process.env, NO_COLOR: "1" },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  const doctorJson = JSON.parse(doctorOut);
+  assert.equal(doctorJson.ok, true);
+  assert.ok(Array.isArray(doctorJson.checks) && doctorJson.checks.length > 0);
+
+  const diagOut = execFileSync(process.execPath, [cliPath, "diagnostics", "--json"], {
+    cwd: repoRoot,
+    env: { ...process.env, NO_COLOR: "1" },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  const diagJson = JSON.parse(diagOut);
+  assert.equal(diagJson.doctor?.ok, true);
+
+  for (const [typo, expected] of [["doctr", "doctor"], ["modle", "model"], ["setp", "setup"], ["diagnotics", "diagnostics"]]) {
+    const res = spawnSync(process.execPath, [cliPath, typo], {
+      cwd: repoRoot,
+      env: { ...process.env, NO_COLOR: "1" },
+      encoding: "utf8",
+      windowsHide: true
+    });
+    assert.equal(res.status, 2, `expected exit code 2 for typo ${typo}, got ${res.status}`);
+    assert.match(res.stderr, new RegExp(`did you mean "${expected}"`));
+    assert.match(res.stderr, /--prompt/);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// I4: PI_CODING_AGENT_DIR alignment & general credential detection
+// ---------------------------------------------------------------------------
+
+test("I4: resolveCliPiAgentDir 与 detectCliProviderCredentials 统一处理 auth.json、PI_CODING_AGENT_DIR、.pi/auth.json 与环境变量", (t) => {
+  const sandbox = makeTempDir(t, "equaxis-creds-");
+  const home = path.join(sandbox, "home");
+  const workspace = path.join(sandbox, "workspace");
+  const customAgentDir = path.join(sandbox, "custom-agent");
+  fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(path.join(workspace, ".pi"), { recursive: true });
+  fs.mkdirSync(customAgentDir, { recursive: true });
+
+  const baseEnv = cleanProviderEnv({ HOME: home, USERPROFILE: home });
+  assert.equal(
+    path.resolve(resolveCliPiAgentDir(baseEnv)),
+    path.resolve(path.join(home, ".pi", "agent"))
+  );
+  assert.equal(
+    path.resolve(resolveCliPiAgentDir({ ...baseEnv, PI_CODING_AGENT_DIR: customAgentDir })),
+    path.resolve(customAgentDir)
+  );
+
+  // 1. 无任何凭据时应诚实返回 ok=false
+  assert.equal(
+    detectCliProviderCredentials({ cwd: workspace, projectRoot: workspace, env: baseEnv, homeDir: home }).ok,
+    false
+  );
+
+  // 2. 通过 /login 写入用户级 ~/.pi/agent/auth.json（OAuth 凭据，无环境变量）不再误报
+  const homeAuthPath = path.join(home, ".pi", "agent", "auth.json");
+  fs.writeFileSync(
+    homeAuthPath,
+    JSON.stringify({ anthropic: { type: "oauth", access: "oat01-token", refresh: "r1" } }),
+    "utf8"
+  );
+  const oauthRes = detectCliProviderCredentials({ cwd: workspace, projectRoot: workspace, env: baseEnv, homeDir: home });
+  assert.equal(oauthRes.ok, true);
+  assert.equal(oauthRes.source, "auth.json");
+
+  // 3. defaultMain?.provider 优先校验 hasCredentials(provider)
+  const missingMain = detectCliProviderCredentials({
+    defaultMain: { provider: "deepseek", model: "deepseek-v4-flash" },
+    cwd: workspace,
+    projectRoot: workspace,
+    env: baseEnv,
+    homeDir: home
+  });
+  assert.equal(missingMain.ok, false);
+  const customProbe = detectCliProviderCredentials({
+    defaultMain: { provider: "deepseek", model: "deepseek-v4-flash" },
+    cwd: workspace,
+    projectRoot: workspace,
+    env: baseEnv,
+    homeDir: home,
+    hasCredentialsImpl: (provider) => (provider === "deepseek" ? { ok: true, source: "auth.json" } : { ok: false, source: null })
+  });
+  assert.equal(customProbe.ok, true);
+
+  // 4. 空 auth 条目不得误判有凭据；PI_CODING_AGENT_DIR/auth.json 与项目 .pi/auth.json 与扩展环境变量均应识别
+  fs.writeFileSync(homeAuthPath, JSON.stringify({ anthropic: { type: "api_key", key: "" } }), "utf8");
+  assert.equal(
+    detectCliProviderCredentials({ cwd: workspace, projectRoot: workspace, env: baseEnv, homeDir: home }).ok,
+    false
+  );
+
+  fs.writeFileSync(
+    path.join(customAgentDir, "auth.json"),
+    JSON.stringify({ "github-copilot": { type: "oauth", access: "ghu_abc" } }),
+    "utf8"
+  );
+  assert.equal(
+    checkProviderCredentials("github-copilot", {
+      homeDir: home,
+      agentDir: customAgentDir,
+      env: { ...baseEnv, PI_CODING_AGENT_DIR: customAgentDir }
+    }).ok,
+    true
+  );
+
+  fs.writeFileSync(
+    path.join(workspace, ".pi", "auth.json"),
+    JSON.stringify({ deepseek: { type: "api_key", key: "sk-proj-local" } }),
+    "utf8"
+  );
+  assert.equal(
+    detectCliProviderCredentials({ cwd: workspace, projectRoot: workspace, env: baseEnv, homeDir: home }).ok,
+    true
+  );
+  fs.rmSync(path.join(workspace, ".pi", "auth.json"), { force: true });
+
+  assert.equal(
+    detectCliProviderCredentials({
+      cwd: workspace,
+      projectRoot: workspace,
+      env: { ...baseEnv, OPENROUTER_API_KEY: "sk-or-test" },
+      homeDir: home
+    }).ok,
+    true
+  );
+});
+
+test("I4: scripts/equaxis.mjs 启动 RPC 时对已登录 auth.json 用户不输出 no provider key found 误报，且默认对齐用户级代理目录", async (t) => {
+  const sandbox = makeTempDir(t, "equaxis-rpc-creds-");
+  const home = path.join(sandbox, "home");
+  const workspace = path.join(sandbox, "workspace");
+  fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(path.join(workspace, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(workspace, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+  fs.writeFileSync(
+    path.join(home, ".pi", "agent", "auth.json"),
+    JSON.stringify({ anthropic: { type: "oauth", access: "oat-logged-in", refresh: "r-logged-in" } }),
+    "utf8"
+  );
+
+  const env = cleanProviderEnv({
+    HOME: home,
+    USERPROFILE: home,
+    EQUAXIS_HOME: home,
+    NO_COLOR: "1"
+  });
+
+  // 未设定 PI_CODING_AGENT_DIR 时，equaxis model main 默认写入 <home>/.pi/agent/settings.json（与 Desktop 对齐）
+  const setOut = execFileSync(
+    process.execPath,
+    [cliPath, "model", "main", "anthropic", "claude-sonnet-4-5", "--json"],
+    { cwd: workspace, env, encoding: "utf8", windowsHide: true }
+  );
+  const setRes = JSON.parse(setOut);
+  assert.equal(
+    path.resolve(setRes.file),
+    path.resolve(path.join(home, ".pi", "agent", "settings.json"))
+  );
+
+  // 启动 real RPC 子进程（不传 --offline），验证已登录用户不会看到 "no provider key found"
+  const child = spawn(
+    process.execPath,
+    [cliPath, "--mode", "rpc", "--profile", "minimal", "--no-session"],
+    {
+      cwd: workspace,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true
+    }
+  );
+  const stdoutLines = [];
+  const stderrChunks = [];
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => stderrChunks.push(chunk));
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (line.trim()) stdoutLines.push(line);
+  });
+
+  child.stdin.write(`${JSON.stringify({ id: "cred-check-1", type: "get_state" })}\n`);
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && !stdoutLines.some((l) => l.includes('"id":"cred-check-1"')) && child.exitCode === null) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  child.stdin.end();
+  await new Promise((resolve) => child.once("close", resolve));
+  rl.close();
+
+  const stderrText = stderrChunks.join("");
+  assert.equal(stderrText.includes("no provider key found"), false, `unexpected stderr warning: ${stderrText}`);
+});
+
+// ---------------------------------------------------------------------------
+// I6: update:equaxis real git pull / npm update / desktop build & version diff
+// ---------------------------------------------------------------------------
+
+test("I6: update 在 git 仓库执行 git pull --ff-only + npm install + desktop 同步并返回版本变更字段", (t) => {
+  const root = makeProductWorkspace(t, { withGit: true, withDesktop: true, version: "0.9.0" });
+  const calls = [];
+  const report = runProductizationCommand("update", {
+    projectRoot: root,
+    cwd: root,
+    env: { OPENAI_API_KEY: "test-key" },
+    nodeVersion: "22.19.0",
+    platform: "win32",
+    nodeCommand: process.execPath,
+    spawnSyncImpl: (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      if (args.includes("pull") && args.includes("--ff-only")) {
+        const pkgPath = path.join(root, "package.json");
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        pkg.version = "1.5.0";
+        fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2), "utf8");
+      }
+      return { status: 0, stdout: "ok\n", stderr: "" };
+    }
+  });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.beforeVersion, "0.9.0");
+  assert.equal(report.afterVersion, "1.5.0");
+  assert.equal(report.versionChanged, true);
+
+  assert.equal(calls[0].cmd, "git");
+  assert.deepEqual(calls[0].args, ["pull", "--ff-only"]);
+  assert.equal(calls[0].opts.windowsHide, true);
+  // Windows 下 npm 不得裸传 npm.cmd 给 shell: false
+  assert.ok(calls.slice(1, 4).every((c) => c.cmd !== "npm.cmd" && c.opts.windowsHide === true));
+  assert.ok(calls.some((c) => c.args.includes("install") && !c.args.includes("--prefix")));
+  assert.ok(calls.some((c) => c.args.includes("--prefix") && c.args.includes("desktop") && c.args.includes("install")));
+  assert.ok(calls.some((c) => c.args.includes("run") && c.args.includes("desktop:build")));
+});
+
+test("I6: update 在非 git 仓库执行 npm update，并在 git pull 失败时阻断后续构建", (t) => {
+  const nonGitRoot = makeProductWorkspace(t, { withGit: false, withDesktop: false, version: "1.0.0" });
+  const nonGitCalls = [];
+  const nonGitReport = runProductizationCommand("update", {
+    projectRoot: nonGitRoot,
+    cwd: nonGitRoot,
+    env: { OPENAI_API_KEY: "test-key" },
+    nodeVersion: "22.19.0",
+    npmCommand: "npm",
+    spawnSyncImpl: (cmd, args) => {
+      nonGitCalls.push([cmd, args]);
+      return { status: 0, stdout: "ok\n", stderr: "" };
+    }
+  });
+  assert.equal(nonGitReport.ok, true);
+  assert.equal(nonGitReport.beforeVersion, "1.0.0");
+  assert.equal(nonGitReport.afterVersion, "1.0.0");
+  assert.equal(nonGitReport.versionChanged, false);
+  assert.deepEqual(nonGitCalls.slice(0, 2), [["npm", ["update"]], ["npm", ["install"]]]);
+
+  const gitRoot = makeProductWorkspace(t, { withGit: true, withDesktop: true, version: "1.0.0" });
+  const failCalls = [];
+  const failReport = runProductizationCommand("update", {
+    projectRoot: gitRoot,
+    cwd: gitRoot,
+    env: { OPENAI_API_KEY: "test-key" },
+    nodeVersion: "22.19.0",
+    npmCommand: "npm",
+    spawnSyncImpl: (cmd, args) => {
+      failCalls.push([cmd, args]);
+      if (cmd === "git") return { status: 1, stdout: "", stderr: "fatal: not possible to fast-forward" };
+      return { status: 0, stdout: "ok\n", stderr: "" };
+    }
+  });
+  assert.equal(failReport.ok, false);
+  assert.equal(failCalls.filter((c) => c[0] === "npm").length, 0);
+  assert.equal(failReport.steps.find((s) => s.name === "git pull")?.status, false);
+});
+
+// ---------------------------------------------------------------------------
+// I10: setup.mjs desktop deps + doctor failure report + README/CHANGELOG/PROVIDER docs
+// ---------------------------------------------------------------------------
+
+test("I10: scripts/setup.mjs 补装缺失的 desktop 依赖、已齐全时跳过、且失败时仍打印完整 Doctor 报告", (t) => {
+  const root = makeProductWorkspace(t, { withDesktop: true });
+  const calls = [];
+  const lines = [];
+
+  // 1. desktop/node_modules 缺失 react/esbuild 时自动补装
+  const resMissing = runSetup({
+    projectRoot: root,
+    json: false,
+    env: { ...process.env, OPENAI_API_KEY: "test-key" },
+    platform: "win32",
+    nodeVersion: "22.19.0",
+    spawnSyncImpl: (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { status: 0, stdout: "installed", stderr: "" };
+    },
+    stdout: (line) => lines.push(line)
+  });
+  assert.equal(resMissing.ok, true);
+  const desktopInstallCall = calls.find((c) => path.resolve(c.opts.cwd ?? "") === path.resolve(path.join(root, "desktop")));
+  assert.ok(desktopInstallCall, "expected npm install in desktop dir");
+  assert.equal(desktopInstallCall.opts.shell, false);
+  assert.equal(desktopInstallCall.opts.windowsHide, true);
+  assert.ok(desktopInstallCall.args.includes("install"));
+  assert.ok(desktopInstallCall.args.includes("--no-audit"));
+  assert.ok(desktopInstallCall.args.includes("--no-fund"));
+
+  // 2. desktop/node_modules/react 与 esbuild 齐全时跳过且不触碰 electron
+  fs.mkdirSync(path.join(root, "desktop", "node_modules", "react"), { recursive: true });
+  fs.mkdirSync(path.join(root, "desktop", "node_modules", "esbuild"), { recursive: true });
+  fs.writeFileSync(path.join(root, "desktop", "node_modules", "react", "package.json"), "{}");
+  fs.writeFileSync(path.join(root, "desktop", "node_modules", "esbuild", "package.json"), "{}");
+  const skipCalls = [];
+  const resPresent = runSetup({
+    projectRoot: root,
+    json: true,
+    env: { ...process.env, OPENAI_API_KEY: "test-key" },
+    platform: "win32",
+    nodeVersion: "22.19.0",
+    spawnSyncImpl: (cmd, args, opts) => {
+      skipCalls.push({ cmd, args, opts });
+      return { status: 0, stdout: "", stderr: "" };
+    },
+    stdout: () => {}
+  });
+  assert.equal(resPresent.ok, true);
+  assert.equal(
+    skipCalls.some((c) => path.resolve(c.opts.cwd ?? "") === path.resolve(path.join(root, "desktop"))),
+    false,
+    "must not run npm install in desktop when react & esbuild are already present"
+  );
+  assert.equal(
+    resPresent.steps.find((s) => s.name === "Desktop dependencies")?.ok,
+    true
+  );
+
+  // 3. Doctor 失败时（非 --json）仍须打印完整 formatDoctorReport
+  fs.rmSync(path.join(root, ".pi", "extensions", "provider.ts"), { force: true });
+  const failLines = [];
+  const resFail = runSetup({
+    projectRoot: root,
+    json: false,
+    env: { ...process.env, OPENAI_API_KEY: "test-key" },
+    nodeVersion: "18.0.0",
+    spawnSyncImpl: () => ({ status: 0, stdout: "", stderr: "" }),
+    stdout: (line) => failLines.push(line)
+  });
+  assert.equal(resFail.ok, false);
+  const fullOutput = failLines.join("\n");
+  assert.match(fullOutput, /Equaxis doctor/);
+  assert.match(fullOutput, /FAIL\s+Node\.js/);
+  assert.match(fullOutput, /FAIL\s+Extension contracts/);
+  assert.match(fullOutput, /NOT READY/);
+});
+
+test("I4/I10: README、docs/PROVIDER.md 与 CHANGELOG.md 语义准确且无冗余 Unreleased 小节", () => {
+  const readmeEn = fs.readFileSync(path.join(repoRoot, "README.md"), "utf8");
+  const readmeZh = fs.readFileSync(path.join(repoRoot, "README.zh-CN.md"), "utf8");
+  const providerDoc = fs.readFileSync(path.join(repoRoot, "docs", "PROVIDER.md"), "utf8");
+  const changelog = fs.readFileSync(path.join(repoRoot, "CHANGELOG.md"), "utf8");
+
+  assert.equal(readmeEn.includes("# first run only"), false);
+  assert.match(readmeEn, /--approve\s+# approve high-risk actions for this run/);
+  assert.equal(readmeZh.includes("# 仅首次"), false);
+  assert.match(readmeZh, /--approve\s+# 仅对本次运行生效/);
+
+  assert.match(providerDoc, /~\/\.pi\/agent\/settings\.json/);
+  assert.match(providerDoc, /PI_CODING_AGENT_DIR/);
+  assert.match(providerDoc, /~\/\.pi\/agent\/auth\.json/);
+  assert.match(providerDoc, /\.pi\/auth\.json/);
+
+  assert.match(changelog, /^## \[1\.5\.0\]/m);
+  assert.match(changelog, /^## \[1\.0\.0\]/m);
+  assert.match(changelog, /^## \[0\.6\.0\]/m);
+  assert.match(changelog, /^## \[0\.5\.0\]/m);
+  assert.equal(/^## \[Unreleased\]/m.test(changelog), false, "CHANGELOG.md must not retain redundant ## [Unreleased] headings");
+});

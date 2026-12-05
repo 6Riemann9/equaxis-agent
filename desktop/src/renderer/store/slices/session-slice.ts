@@ -32,6 +32,76 @@ import {
 
 const STREAM_THROTTLE_MS = 24;
 const GIT_REFRESH_DEBOUNCE_MS = 280;
+export const STREAMING_WATCHDOG_INTERVAL_MS = 20_000;
+export const STREAMING_WATCHDOG_TIMEOUT_MS = 30_000;
+
+export type WatchdogApprovalLike =
+  | string
+  | {
+      id?: string;
+      sessionId?: string;
+      status?: string;
+    };
+
+/**
+ * 筛选处于 `streamingSessionIds` 中、超过 `timeoutMs` 无任何流式事件且当前无待审批卡片的会话 ID。
+ */
+export function findStaleStreamingSessionIds(
+  streamingIds: readonly string[],
+  lastEventAtBySession: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  pendingApprovals:
+    | ReadonlyArray<WatchdogApprovalLike>
+    | ReadonlySet<string>
+    | ReadonlyMap<string, unknown> = [],
+  now: number = Date.now(),
+  timeoutMs: number = STREAMING_WATCHDOG_TIMEOUT_MS
+): string[] {
+  if (!Array.isArray(streamingIds) || streamingIds.length === 0) return [];
+
+  const sessionsWithApprovals = new Set<string>();
+  if (pendingApprovals instanceof Set) {
+    for (const sid of pendingApprovals) {
+      if (typeof sid === "string" && sid) sessionsWithApprovals.add(sid);
+    }
+  } else if (pendingApprovals instanceof Map) {
+    for (const [sid, active] of pendingApprovals.entries()) {
+      if (typeof sid === "string" && sid && active) sessionsWithApprovals.add(sid);
+    }
+  } else if (Array.isArray(pendingApprovals)) {
+    for (const item of pendingApprovals) {
+      if (typeof item === "string") {
+        if (item) sessionsWithApprovals.add(item);
+      } else if (item && typeof item === "object") {
+        if (item.status && item.status !== "pending") continue;
+        if (typeof item.sessionId === "string" && item.sessionId) {
+          sessionsWithApprovals.add(item.sessionId);
+        }
+      }
+    }
+  }
+
+  const readLastEventAt = (sessionId: string): number | undefined => {
+    if (lastEventAtBySession instanceof Map) {
+      return lastEventAtBySession.get(sessionId);
+    }
+    if (lastEventAtBySession && typeof lastEventAtBySession === "object") {
+      const value = (lastEventAtBySession as Record<string, number>)[sessionId];
+      return typeof value === "number" ? value : undefined;
+    }
+    return undefined;
+  };
+
+  const stale: string[] = [];
+  for (const sessionId of streamingIds) {
+    if (!sessionId || sessionsWithApprovals.has(sessionId)) continue;
+    const lastAt = readLastEventAt(sessionId);
+    if (lastAt === undefined || !Number.isFinite(lastAt)) continue;
+    if (now - lastAt >= timeoutMs) {
+      stale.push(sessionId);
+    }
+  }
+  return stale;
+}
 
 interface BufferedDeltaOp {
   sessionId: string;
@@ -160,6 +230,157 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
   let pendingAgentEndRefresh = false;
   let backgroundSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let backgroundDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const lastEventAtBySession = new Map<string, number>();
+  const approvalSessionById = new Map<string, string>();
+  let streamingWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  let streamingWatchdogInFlight = false;
+
+  const clearStreamingWatchdog = () => {
+    if (streamingWatchdogTimer !== null) {
+      clearTimeout(streamingWatchdogTimer);
+      streamingWatchdogTimer = null;
+    }
+  };
+
+  const scheduleStreamingWatchdog = () => {
+    if (streamingWatchdogTimer !== null) return;
+    if (get().streamingSessionIds.length === 0) return;
+    const timer = setTimeout(() => {
+      streamingWatchdogTimer = null;
+      void runStreamingWatchdogCheck();
+    }, STREAMING_WATCHDOG_INTERVAL_MS);
+    if (timer && typeof (timer as unknown as { unref?: () => void }).unref === "function") {
+      (timer as unknown as { unref: () => void }).unref();
+    }
+    streamingWatchdogTimer = timer;
+  };
+
+  const syncStreamingWatchdog = () => {
+    const streamingIds = get().streamingSessionIds;
+    if (streamingIds.length === 0) {
+      clearStreamingWatchdog();
+      lastEventAtBySession.clear();
+      return;
+    }
+    const now = Date.now();
+    for (const sid of streamingIds) {
+      if (!lastEventAtBySession.has(sid)) {
+        lastEventAtBySession.set(sid, now);
+      }
+    }
+    for (const sid of [...lastEventAtBySession.keys()]) {
+      if (!streamingIds.includes(sid)) {
+        lastEventAtBySession.delete(sid);
+      }
+    }
+    scheduleStreamingWatchdog();
+  };
+
+  const runStreamingWatchdogCheck = async () => {
+    const state = get();
+    if (state.streamingSessionIds.length === 0) {
+      clearStreamingWatchdog();
+      lastEventAtBySession.clear();
+      return;
+    }
+    if (streamingWatchdogInFlight) {
+      scheduleStreamingWatchdog();
+      return;
+    }
+
+    const checkStartedAt = Date.now();
+    const effectiveApprovals: WatchdogApprovalLike[] = [
+      ...(state.backgroundTasks?.pendingApprovals ?? []),
+      ...state.approvals.map((a) => ({
+        id: a.id,
+        status: a.status,
+        sessionId:
+          (a as { sessionId?: string }).sessionId ??
+          approvalSessionById.get(a.id) ??
+          state.activeSessionId ??
+          undefined
+      }))
+    ];
+
+    const staleIds = findStaleStreamingSessionIds(
+      state.streamingSessionIds,
+      lastEventAtBySession,
+      effectiveApprovals,
+      checkStartedAt,
+      STREAMING_WATCHDOG_TIMEOUT_MS
+    );
+
+    if (staleIds.length === 0) {
+      syncStreamingWatchdog();
+      return;
+    }
+
+    const api = getDesktopClient();
+    if (typeof api.sessionsList !== "function") {
+      syncStreamingWatchdog();
+      return;
+    }
+
+    streamingWatchdogInFlight = true;
+    try {
+      const serverSessions = await api.sessionsList();
+      if (Array.isArray(serverSessions)) {
+        const serverRunningById = new Map<string, boolean>();
+        for (const s of serverSessions) {
+          serverRunningById.set(s.id, Boolean(s.isRunning));
+        }
+
+        const toStopIds: string[] = [];
+        for (const sid of staleIds) {
+          const latestEventAt = lastEventAtBySession.get(sid);
+          if (latestEventAt !== undefined && latestEventAt > checkStartedAt) {
+            continue;
+          }
+          if (serverRunningById.get(sid) === true) {
+            lastEventAtBySession.set(sid, Date.now());
+          } else {
+            toStopIds.push(sid);
+            lastEventAtBySession.delete(sid);
+            clearSessionPendingDeltas(sid);
+          }
+        }
+
+        if (toStopIds.length > 0) {
+          const toStopSet = new Set(toStopIds);
+          set((cur) => {
+            const nextStreamingIds = cur.streamingSessionIds.filter((id) => !toStopSet.has(id));
+            const nextSessions = cur.sessions.map((s) =>
+              toStopSet.has(s.id) ? { ...s, isRunning: false } : s
+            );
+            let nextMessagesBySession = cur.messagesBySession;
+            for (const sid of toStopIds) {
+              const msgs = nextMessagesBySession[sid];
+              if (msgs && msgs.some((m) => m.streaming)) {
+                if (nextMessagesBySession === cur.messagesBySession) {
+                  nextMessagesBySession = { ...cur.messagesBySession };
+                }
+                nextMessagesBySession[sid] = msgs.map((m) =>
+                  m.streaming ? { ...m, streaming: false } : m
+                );
+              }
+            }
+            return {
+              sessions: nextSessions,
+              streamingSessionIds: nextStreamingIds,
+              ...(nextMessagesBySession !== cur.messagesBySession
+                ? { messagesBySession: nextMessagesBySession }
+                : {})
+            };
+          });
+        }
+      }
+    } catch {
+      // 校验请求异常时等待下一轮扫描重试
+    } finally {
+      streamingWatchdogInFlight = false;
+      syncStreamingWatchdog();
+    }
+  };
 
   const clearBackgroundSyncTimer = () => {
     if (backgroundSyncTimer !== null) {
@@ -345,6 +566,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
   const enqueueDeltaEvent = (
     event: Extract<AgentStreamEvent, { type: "text_delta" | "thinking_delta" | "tool_update" }>
   ) => {
+    lastEventAtBySession.set(event.sessionId, Date.now());
+    scheduleStreamingWatchdog();
     if (event.type === "tool_update" && !event.output) return;
 
     const key = `${event.sessionId}\0${event.messageId}`;
@@ -904,6 +1127,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
 
     deleteSession: async (sessionId) => {
       clearSessionPendingDeltas(sessionId);
+      lastEventAtBySession.delete(sessionId);
       const res = await getDesktopClient().sessionsDelete({ sessionIds: [sessionId] });
       if (!res.deletedIds.includes(sessionId)) {
         const reason = res.errors[0]?.error || "Failed to delete session";
@@ -930,6 +1154,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId
         };
       });
+      syncStreamingWatchdog();
       void get().refreshProjects();
     },
 
@@ -1033,7 +1258,23 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       });
     },
 
-    sendPrompt: async (text, overrideComments, opts) => {
+    sendPrompt: (async (
+      text: string,
+      overrideComments?: InlineReviewComment[],
+      opts?: {
+        images?: Parameters<SessionSlice["sendPrompt"]>[2] extends infer O
+          ? O extends { images?: infer I }
+            ? I
+            : never
+          : never;
+        displayAttachments?: Parameters<SessionSlice["sendPrompt"]>[2] extends infer O
+          ? O extends { displayAttachments?: infer D }
+            ? D
+            : never
+          : never;
+        promptPrefix?: string;
+      }
+    ): Promise<boolean> => {
       flushPendingDeltas();
       const trimmed = text.trim();
       const commentsToSend = overrideComments ?? get().reviewComments;
@@ -1044,17 +1285,22 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       const hasAttachments = Boolean(
         promptImages?.length || displayAttachments?.length || opts?.promptPrefix
       );
-      if (!trimmed && commentsToSend.length === 0 && !hasAttachments) return;
+      if (!trimmed && commentsToSend.length === 0 && !hasAttachments) return false;
 
       const api = getDesktopClient();
       let sessionId = get().activeSessionId;
       let sessionPath = get().activeSessionPath;
 
       if (!sessionId) {
-        const created = await get().createSession();
-        if (!created) return;
-        sessionId = created.id;
-        sessionPath = created.path;
+        try {
+          const created = await get().createSession();
+          if (!created) return false;
+          sessionId = created.id;
+          sessionPath = created.path;
+        } catch (err) {
+          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+          return false;
+        }
       }
 
       const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
@@ -1078,6 +1324,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         timestamp: Date.now()
       };
 
+      lastEventAtBySession.set(sessionId, Date.now());
       set((state) => {
         const nextSessions = state.sessions.map((s) =>
           s.id === sessionId
@@ -1108,6 +1355,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           reviewComments: overrideComments ? state.reviewComments : []
         };
       });
+      syncStreamingWatchdog();
 
       try {
         const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
@@ -1135,12 +1383,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         });
 
         if (!result.accepted) {
+          const reasonText = result.disposition || "Request was rejected by policy.";
           const noticeMsg: ChatMessage = {
             id: makeLocalId("sys"),
             role: "system",
-            text: result.disposition || "Request was rejected by policy.",
+            text: reasonText,
             timestamp: Date.now()
           };
+          lastEventAtBySession.delete(sessionId!);
           set((state) => {
             const nextSessions = state.sessions.map((s) =>
               s.id === sessionId ? { ...s, isRunning: false } : s
@@ -1159,17 +1409,23 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
               messagesBySession: cache.messagesBySession,
               sessionAccessOrder: cache.sessionAccessOrder,
               streamingSessionIds: nextStreamingIds,
-              sessions: nextSessions
+              sessions: nextSessions,
+              permissionNotice: reasonText
             };
           });
+          syncStreamingWatchdog();
+          return false;
         }
+        return true;
       } catch (err) {
+        const reasonText = err instanceof Error ? err.message : String(err);
         const errMsg: ChatMessage = {
           id: makeLocalId("err"),
           role: "system",
-          text: err instanceof Error ? err.message : String(err),
+          text: reasonText,
           timestamp: Date.now()
         };
+        lastEventAtBySession.delete(sessionId!);
         set((state) => {
           const nextSessions = state.sessions.map((s) =>
             s.id === sessionId ? { ...s, isRunning: false } : s
@@ -1188,65 +1444,101 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             streamingSessionIds: nextStreamingIds,
-            sessions: nextSessions
+            sessions: nextSessions,
+            permissionNotice: reasonText
           };
         });
+        syncStreamingWatchdog();
+        return false;
       }
-    },
+    }) as unknown as SessionSlice["sendPrompt"],
 
     abortAgent: async () => {
       flushPendingDeltas();
       const sessionId = get().activeSessionId;
       if (!sessionId) return;
-      await getDesktopClient().agentAbort({ sessionId });
-      set((state) => {
-        const nextSessions = state.sessions.map((s) =>
-          s.id === sessionId ? { ...s, isRunning: false } : s
-        );
-        const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId);
-        const cache = commitSessionCacheUpdate({
-          state,
-          sessionId,
-          touch: true,
-          prune: true,
-          streamingSessionIds: nextStreamingIds,
-          sessions: nextSessions
+      try {
+        await getDesktopClient().agentAbort({ sessionId });
+      } catch (err) {
+        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+      } finally {
+        clearSessionPendingDeltas(sessionId);
+        lastEventAtBySession.delete(sessionId);
+        set((state) => {
+          const nextSessions = state.sessions.map((s) =>
+            s.id === sessionId ? { ...s, isRunning: false } : s
+          );
+          const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId);
+          const cache = commitSessionCacheUpdate({
+            state,
+            sessionId,
+            touch: true,
+            prune: true,
+            streamingSessionIds: nextStreamingIds,
+            sessions: nextSessions
+          });
+          return {
+            sessions: nextSessions,
+            streamingSessionIds: nextStreamingIds,
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder
+          };
         });
-        return {
-          sessions: nextSessions,
-          streamingSessionIds: nextStreamingIds,
-          messagesBySession: cache.messagesBySession,
-          sessionAccessOrder: cache.sessionAccessOrder
-        };
-      });
+        syncStreamingWatchdog();
+      }
     },
 
-    compactSession: async () => {
-      const sessionId = get().activeSessionId;
-      if (!sessionId) return;
-      await getDesktopClient().agentCompact({ sessionId });
-    },
+    compactSession: (async (): Promise<boolean> => {
+      const { activeSessionId, locale } = get();
+      if (!activeSessionId) {
+        set({
+          permissionNotice:
+            locale === "zh"
+              ? "当前没有活跃会话，无法执行上下文压缩（/compact）。"
+              : "No active session to compact."
+        });
+        return false;
+      }
+      try {
+        await getDesktopClient().agentCompact({ sessionId: activeSessionId });
+        return true;
+      } catch (err) {
+        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+        return false;
+      }
+    }) as unknown as SessionSlice["compactSession"],
 
     setModel: async (provider, modelId) => {
+      const prevModel = get().activeModel;
       set({ activeModel: { provider, id: modelId } });
       const sessionId = get().activeSessionId;
       if (sessionId) {
         try {
           await getDesktopClient().agentSetModel({ sessionId, provider, modelId });
         } catch (err) {
-          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+          const reason = err instanceof Error ? err.message : String(err);
+          const fallbackLabel = prevModel ? `${prevModel.provider}/${prevModel.id}` : "previous model";
+          set({
+            activeModel: prevModel,
+            permissionNotice: `Failed to switch model to ${provider}/${modelId}: ${reason} (reverted to ${fallbackLabel})`
+          });
         }
       }
     },
 
     setThinkingLevel: async (level) => {
+      const prevThinkingLevel = get().thinkingLevel;
       set({ thinkingLevel: level });
       const sessionId = get().activeSessionId;
       if (sessionId) {
         try {
           await getDesktopClient().agentSetThinkingLevel({ sessionId, level });
         } catch (err) {
-          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+          const reason = err instanceof Error ? err.message : String(err);
+          set({
+            thinkingLevel: prevThinkingLevel,
+            permissionNotice: `Failed to set thinking level to ${level}: ${reason} (reverted to ${prevThinkingLevel})`
+          });
         }
       }
     },
@@ -1300,6 +1592,20 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       // 遇到结构化事件或状态收尾前先同步冲刷缓冲增量，严格保证事件时序
       flushPendingDeltas();
       const { sessionId } = event;
+      if (
+        (event.type === "status" && !event.isRunning) ||
+        event.type === "error" ||
+        event.type === "agent_end"
+      ) {
+        lastEventAtBySession.delete(sessionId);
+      } else {
+        lastEventAtBySession.set(sessionId, Date.now());
+      }
+      if (event.type === "approval_requested") {
+        approvalSessionById.set(event.approval.id, sessionId);
+      } else if (event.type === "approval_resolved") {
+        approvalSessionById.delete(event.id);
+      }
 
       set((state) => {
         const prevMessages = state.messagesBySession[sessionId] ?? [];
@@ -1499,6 +1805,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {})
         };
       });
+      syncStreamingWatchdog();
 
       const currentSettings = get().settings;
       const isUnfocused =

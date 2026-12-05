@@ -243,7 +243,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
   useEffect(() => {
     if (!rpcNotice) return;
-    const timer = setTimeout(() => setRpcNotice(null), 2400);
+    const timer = setTimeout(() => setRpcNotice(null), 4500);
     return () => clearTimeout(timer);
   }, [rpcNotice]);
 
@@ -264,8 +264,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
           setRpcConfigPath(saved.globalConfigPath);
           setRpcNotice(
             isZh
-              ? `已保存 ${saved.hooks.length} 条 Hook 规则至 ${saved.globalConfigPath}`
-              : `Saved ${saved.hooks.length} hook rule(s) to ${saved.globalConfigPath}`
+              ? `已保存 ${saved.hooks.length} 条 Hook 规则至 ${saved.globalConfigPath}。配置已保存，运行中会话将在下一条消息自动应用新配置`
+              : `Saved ${saved.hooks.length} hook rule(s) to ${saved.globalConfigPath}. Saved. Active sessions will apply the new config on the next message.`
           );
         })
         .catch((err) => {
@@ -408,8 +408,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
     commitHooks(parsed.hooks);
     setImportNotice(
       isZh
-        ? `成功导入并应用 ${parsed.hooks.length} 条 Hook 规则。`
-        : `Imported and applied ${parsed.hooks.length} hook rule(s).`
+        ? `成功导入并应用 ${parsed.hooks.length} 条 Hook 规则。配置已保存，运行中会话将在下一条消息自动应用新配置`
+        : `Imported and applied ${parsed.hooks.length} hook rule(s). Saved. Active sessions will apply the new config on the next message.`
     );
   };
 

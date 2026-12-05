@@ -51,52 +51,182 @@ function formatMalformedStdoutPreview(
   return `${normalized.slice(0, maxChars)}...`;
 }
 
+export type NativeBinaryProfile = "override" | "release" | "debug" | "packaged";
+
+export interface ResolveNativeBinaryOptions {
+  resourcesPath?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  existsSyncImpl?: typeof fs.existsSync;
+  statSyncImpl?: typeof fs.statSync;
+}
+
+interface NativeBinaryCandidateEntry {
+  path: string;
+  profile: Exclude<NativeBinaryProfile, "override">;
+  mtimeMs: number;
+  order: number;
+}
+
+function nativeProfilePriority(profile: Exclude<NativeBinaryProfile, "override">): number {
+  if (profile === "release") return 0;
+  if (profile === "debug") return 1;
+  return 2;
+}
+
 /**
  * 查找 equaxis-native(.exe) 可执行文件路径：
- * 优先 release 构建，回退 debug 构建，并兼容打包后的 resources/native。
+ * 1. explicitPath / EQUAXIS_NATIVE_BIN 最高优先级；
+ * 2. 多个候选产物（release / debug / resources/native）存在时，按 mtimeMs 降序选取最新编译版本；
+ * 3. mtime 相等时优先 release，其次 debug，最后 packaged resources/native。
  */
 export function resolveNativeBinaryPath(
   desktopRoot: string = resolveDesktopRoot(),
   explicitPath?: string,
-  repoRoot: string = resolveRepoRoot()
-): { path: string | null; candidates: string[]; explicitMissing?: string } {
-  const exeName = process.platform === "win32" ? "equaxis-native.exe" : "equaxis-native";
-  const override = explicitPath?.trim() || process.env.EQUAXIS_NATIVE_BIN?.trim();
+  repoRoot: string = resolveRepoRoot(),
+  options: ResolveNativeBinaryOptions = {}
+): {
+  path: string | null;
+  profile?: NativeBinaryProfile;
+  mtimeMs?: number;
+  candidates: string[];
+  explicitMissing?: string;
+} {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const existsSyncImpl = options.existsSyncImpl ?? fs.existsSync;
+  const statSyncImpl = options.statSyncImpl ?? fs.statSync;
+  const exeName = platform === "win32" ? "equaxis-native.exe" : "equaxis-native";
+  const override = explicitPath?.trim() || env.EQUAXIS_NATIVE_BIN?.trim();
   if (override) {
     const resolved = path.resolve(override);
-    if (fs.existsSync(resolved)) {
-      return { path: resolved, candidates: [resolved] };
+    if (existsSyncImpl(resolved)) {
+      let mtimeMs: number | undefined;
+      try {
+        const st = statSyncImpl(resolved);
+        if (st && typeof st.isFile === "function" && !st.isFile()) {
+          return { path: null, candidates: [resolved], explicitMissing: resolved };
+        }
+        if (st && Number.isFinite(st.mtimeMs)) {
+          mtimeMs = st.mtimeMs;
+        }
+      } catch {
+        if (existsSyncImpl === fs.existsSync && statSyncImpl === fs.statSync) {
+          return { path: null, candidates: [resolved], explicitMissing: resolved };
+        }
+      }
+      return {
+        path: resolved,
+        profile: "override",
+        ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+        candidates: [resolved]
+      };
     }
     return { path: null, candidates: [resolved], explicitMissing: resolved };
   }
 
-  const candidates = [
-    path.join(repoRoot, "crates", "equaxis-native", "target", "release", exeName),
-    path.join(repoRoot, "crates", "equaxis-native", "target", "debug", exeName),
-    path.join(path.dirname(desktopRoot), "crates", "equaxis-native", "target", "release", exeName),
-    path.join(path.dirname(desktopRoot), "crates", "equaxis-native", "target", "debug", exeName),
-    path.join(desktopRoot, "native", "target", "release", exeName),
-    path.join(desktopRoot, "native", "target", "debug", exeName)
+  const rawCandidates: Array<{ path: string; profile: Exclude<NativeBinaryProfile, "override"> }> = [
+    {
+      profile: "release",
+      path: path.join(repoRoot, "crates", "equaxis-native", "target", "release", exeName)
+    },
+    {
+      profile: "debug",
+      path: path.join(repoRoot, "crates", "equaxis-native", "target", "debug", exeName)
+    },
+    {
+      profile: "release",
+      path: path.join(
+        path.dirname(desktopRoot),
+        "crates",
+        "equaxis-native",
+        "target",
+        "release",
+        exeName
+      )
+    },
+    {
+      profile: "debug",
+      path: path.join(
+        path.dirname(desktopRoot),
+        "crates",
+        "equaxis-native",
+        "target",
+        "debug",
+        exeName
+      )
+    },
+    {
+      profile: "release",
+      path: path.join(desktopRoot, "native", "target", "release", exeName)
+    },
+    {
+      profile: "debug",
+      path: path.join(desktopRoot, "native", "target", "debug", exeName)
+    }
   ];
 
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const resourcesPath =
+    options.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resourcesPath) {
-    candidates.push(path.join(resourcesPath, "native", exeName));
+    rawCandidates.push({
+      profile: "packaged",
+      path: path.join(resourcesPath, "native", exeName)
+    });
   }
 
   const seen = new Set<string>();
   const uniqueCandidates: string[] = [];
-  for (const candidate of candidates) {
-    const resolved = path.resolve(candidate);
+  const uniqueEntries: Array<{ path: string; profile: Exclude<NativeBinaryProfile, "override"> }> =
+    [];
+  for (const candidate of rawCandidates) {
+    const resolved = path.resolve(candidate.path);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
     uniqueCandidates.push(resolved);
+    uniqueEntries.push({ path: resolved, profile: candidate.profile });
   }
 
-  for (const candidate of uniqueCandidates) {
-    if (fs.existsSync(candidate)) {
-      return { path: candidate, candidates: uniqueCandidates };
+  const existing: NativeBinaryCandidateEntry[] = [];
+  for (let idx = 0; idx < uniqueEntries.length; idx += 1) {
+    const entry = uniqueEntries[idx];
+    if (!existsSyncImpl(entry.path)) continue;
+    let mtimeMs = 0;
+    try {
+      const st = statSyncImpl(entry.path);
+      if (st && typeof st.isFile === "function" && !st.isFile()) {
+        continue;
+      }
+      if (st && Number.isFinite(st.mtimeMs)) {
+        mtimeMs = st.mtimeMs;
+      }
+    } catch {
+      if (existsSyncImpl === fs.existsSync && statSyncImpl === fs.statSync) {
+        continue;
+      }
     }
+    existing.push({
+      path: entry.path,
+      profile: entry.profile,
+      mtimeMs,
+      order: idx
+    });
+  }
+
+  if (existing.length > 0) {
+    existing.sort((a, b) => {
+      if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      const prioDiff = nativeProfilePriority(a.profile) - nativeProfilePriority(b.profile);
+      if (prioDiff !== 0) return prioDiff;
+      return a.order - b.order;
+    });
+    const best = existing[0];
+    return {
+      path: best.path,
+      profile: best.profile,
+      mtimeMs: best.mtimeMs,
+      candidates: uniqueCandidates
+    };
   }
 
   return { path: null, candidates: uniqueCandidates };

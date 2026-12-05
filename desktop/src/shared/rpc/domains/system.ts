@@ -7,7 +7,8 @@ import type {
   NotificationDispatchInput,
   NotificationDispatchResult,
   SshHostEntry,
-  UpdateCheckResult
+  UpdateCheckResult,
+  UpdateDownloadResult
 } from "../../protocol.js";
 
 /** 系统启动、工作区切换、SSH 主机、后台任务、增量游标、通知与更新检查领域 RPC 方法列表 */
@@ -19,6 +20,7 @@ export const SYSTEM_RPC_METHODS = [
   "notificationsDispatch",
   "notificationsTest",
   "systemCheckUpdates",
+  "systemDownloadUpdate",
   "backgroundTasksSnapshot",
   "backgroundApprovalResolve",
   "agentEventsDelta"
@@ -53,8 +55,18 @@ export interface SystemRpcSchema {
     result: NotificationDispatchResult;
   };
   systemCheckUpdates: {
-    params: void;
+    params?: {
+      channel?: "stable" | "beta";
+    };
     result: UpdateCheckResult;
+  };
+  systemDownloadUpdate: {
+    params?: {
+      channel?: "stable" | "beta";
+      requireSha256?: boolean;
+      baseFilePath?: string;
+    };
+    result: UpdateDownloadResult;
   };
   backgroundTasksSnapshot: {
     params?: {

@@ -21,12 +21,12 @@
     "start": "electron dist/main/index.mjs",
     "stage:package": "node scripts/stage-package.mjs",
     "verify:signing": "node scripts/verify-release-signing.mjs",
-    "dist:dir": "node scripts/stage-package.mjs && electron-builder --dir --publish never",
-    "dist:win": "node scripts/stage-package.mjs && electron-builder --win --publish never",
-    "dist:win:x64": "node scripts/stage-package.mjs --target-arch x64 && node scripts/package-arch.mjs --platform win --arch x64",
-    "dist:win:arm64": "node scripts/stage-package.mjs --target-arch arm64 && node scripts/package-arch.mjs --platform win --arch arm64",
-    "dist:mac": "node scripts/stage-package.mjs && electron-builder --mac --publish never",
-    "dist:linux": "node scripts/stage-package.mjs && electron-builder --linux --publish never"
+    "dist:dir": "npm run build && node scripts/stage-package.mjs && electron-builder --dir --publish never",
+    "dist:win": "npm run build && npm run dist:win:x64 && npm run dist:win:arm64",
+    "dist:win:x64": "npm run build && node scripts/stage-package.mjs --target-arch x64 && node scripts/package-arch.mjs --platform win --arch x64",
+    "dist:win:arm64": "npm run build && node scripts/stage-package.mjs --target-arch arm64 && node scripts/package-arch.mjs --platform win --arch arm64",
+    "dist:mac": "npm run build && node scripts/stage-package.mjs && electron-builder --mac --publish never",
+    "dist:linux": "npm run build && node scripts/stage-package.mjs && electron-builder --linux --publish never"
   },
   "repository": {
     "type": "git",
@@ -166,7 +166,7 @@
     "@types/react-dom": "^19.1.0",
     "@types/ws": "^8.18.0",
     "@vitejs/plugin-react": "^4.4.0",
-    "electron": "^35.0.0",
+    "electron": "^37.6.0",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "lxgw-wenkai-screen-webfont": "^1.7.0",

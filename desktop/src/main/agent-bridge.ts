@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -61,6 +62,11 @@ import {
   type PiRpcClientInstance
 } from "./pi-rpc-adapter.js";
 import { readProjectRuntimeOverrides } from "./projects-service.js";
+import {
+  defaultHooksConfigPath,
+  defaultMcpServersPath,
+  defaultUserSkillsDir
+} from "./settings/shared.js";
 
 export {
   formatToolOutput,
@@ -168,6 +174,9 @@ interface ManagedSessionRuntime {
   projectEnvSignature: string;
   proxySignature: string;
   browserConfigSignature: string;
+  runtimeConfigSignature: string;
+  pendingRestart?: boolean;
+  inFlightPrompts: number;
   currentModelLabel?: string;
   thinkingLevel?: string;
 }
@@ -293,6 +302,138 @@ function buildBrowserConfigSnapshot(
     proxy
   });
   return { signature: json, json };
+}
+
+function appendConfigFileToHash(
+  hash: crypto.Hash,
+  label: string,
+  filePath: string | undefined
+): void {
+  hash.update(`FILE:${label}\0`);
+  if (!filePath || !filePath.trim()) {
+    hash.update("UNSET\0");
+    return;
+  }
+  const resolved = path.resolve(filePath);
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      hash.update(`NOT_FILE:${resolved}\0`);
+      return;
+    }
+    const content = fs.readFileSync(resolved);
+    hash.update(`PRESENT:${stat.size}\0`);
+    hash.update(content);
+    hash.update("\0");
+  } catch {
+    hash.update(`MISSING:${resolved}\0`);
+  }
+}
+
+function appendSkillsDirToHash(
+  hash: crypto.Hash,
+  label: string,
+  dirPath: string | undefined
+): void {
+  hash.update(`SKILLS_DIR:${label}\0`);
+  if (!dirPath || !dirPath.trim()) {
+    hash.update("UNSET\0");
+    return;
+  }
+  const resolvedRoot = path.resolve(dirPath);
+  try {
+    const rootStat = fs.statSync(resolvedRoot);
+    if (!rootStat.isDirectory()) {
+      hash.update(`NOT_DIR:${resolvedRoot}\0`);
+      return;
+    }
+  } catch {
+    hash.update(`DIR_MISSING:${resolvedRoot}\0`);
+    return;
+  }
+
+  const collected: Array<{ relPath: string; kind: string; mtimeMs: number; size: number }> = [];
+  const walk = (current: string, depth: number): void => {
+    if (depth > 6) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(current, entry.name);
+      const relPath = path.relative(resolvedRoot, full).replace(/\\/g, "/");
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          collected.push({ relPath, kind: "dir", mtimeMs: st.mtimeMs, size: 0 });
+          walk(full, depth + 1);
+        } else if (st.isFile()) {
+          collected.push({ relPath, kind: "file", mtimeMs: st.mtimeMs, size: st.size });
+        }
+      } catch {
+        // 忽略竞态删除或不可读条目
+      }
+    }
+  };
+  walk(resolvedRoot, 0);
+
+  if (collected.length === 0) {
+    hash.update("DIR_EMPTY\0");
+    return;
+  }
+  collected.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+  for (const item of collected) {
+    hash.update(`${item.kind}:${item.relPath}:${item.mtimeMs}:${item.size}\0`);
+  }
+}
+
+/**
+ * 计算工作区与全局运行时配置（MCP / Equaxis / Hooks / Skills）的确定性 SHA-256 签名，
+ * 供 AgentBridge 在配置变更时感知并触发安全的按需热重启。
+ */
+export function computeRuntimeConfigSignature(params: {
+  cwd: string;
+  mcpServersFile?: string;
+  hooksGlobalFile?: string;
+  userSkillsDir?: string;
+}): string {
+  const resolvedCwd = params.cwd ? path.resolve(params.cwd) : "";
+  const hash = crypto.createHash("sha256");
+
+  appendConfigFileToHash(hash, "global_mcp", params.mcpServersFile);
+  appendConfigFileToHash(
+    hash,
+    "project_mcp_root",
+    resolvedCwd ? path.join(resolvedCwd, ".mcp.json") : undefined
+  );
+  appendConfigFileToHash(
+    hash,
+    "project_mcp_pi",
+    resolvedCwd ? path.join(resolvedCwd, ".pi", "mcp.json") : undefined
+  );
+  appendConfigFileToHash(
+    hash,
+    "project_equaxis",
+    resolvedCwd ? path.join(resolvedCwd, ".pi", "equaxis.json") : undefined
+  );
+  appendConfigFileToHash(hash, "global_hooks", params.hooksGlobalFile);
+  appendConfigFileToHash(
+    hash,
+    "project_hooks",
+    resolvedCwd ? path.join(resolvedCwd, ".pi", "hooks.json") : undefined
+  );
+  appendSkillsDirToHash(hash, "user_skills", params.userSkillsDir);
+  appendSkillsDirToHash(
+    hash,
+    "project_skills",
+    resolvedCwd ? path.join(resolvedCwd, ".pi", "skills") : undefined
+  );
+
+  return hash.digest("hex");
 }
 
 interface InMemorySessionRecord {
@@ -449,6 +590,9 @@ export interface AgentBridgeOptions {
   services: EquaxisServices;
   connectorPoliciesFile?: string;
   settingsFile?: string;
+  mcpServersFile?: string;
+  hooksGlobalFile?: string;
+  userSkillsDir?: string;
   piAgentHomeDir?: string;
   cliPath?: string;
   defaultBackendKind?: AgentBackendKind | string;
@@ -473,6 +617,7 @@ export class AgentBridge {
   private readonly services: EquaxisServices;
   private readonly runtimes = new Map<string, ManagedSessionRuntime>();
   private readonly startingRuntimes = new Map<string, Promise<ManagedSessionRuntime>>();
+  private readonly stoppingRuntimes = new Map<string, Promise<void>>();
   private readonly inMemorySessions = new Map<string, InMemorySessionRecord>();
   private readonly authorizedSessionPaths = new Set<string>();
   private readonly sessionModes = new Map<string, PermissionMode>();
@@ -483,6 +628,9 @@ export class AgentBridge {
   private readonly sessionBackendKinds = new Map<string, string>();
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
+  private readonly mcpServersFile: string;
+  private readonly hooksGlobalFile: string;
+  private readonly userSkillsDir: string;
   private readonly piAgentHomeDir?: string;
   private readonly cliPathOverride?: string;
   private readonly defaultBackendKind: string;
@@ -509,6 +657,13 @@ export class AgentBridge {
     this.services = options.services;
     this.connectorPoliciesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
     this.settingsFile = options.settingsFile ?? defaultSettingsPath();
+    this.mcpServersFile = options.mcpServersFile ?? defaultMcpServersPath();
+    this.hooksGlobalFile =
+      options.hooksGlobalFile ??
+      (options.settingsFile
+        ? path.join(path.dirname(path.resolve(options.settingsFile)), "hooks.json")
+        : defaultHooksConfigPath());
+    this.userSkillsDir = options.userSkillsDir ?? defaultUserSkillsDir();
     this.piAgentHomeDir = options.piAgentHomeDir;
     this.cliPathOverride = options.cliPath;
     this.defaultBackendKindExplicit = options.defaultBackendKind !== undefined;
@@ -1131,20 +1286,26 @@ export class AgentBridge {
     proxyConfig: ProxyRuntimeConfig;
     browserConfigSignature: string;
     browserConfigJson: string;
+    runtimeConfigSignature: string;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
-    const matchesConfig = (rt: ManagedSessionRuntime) =>
+    const matchesImmediateConfig = (rt: ManagedSessionRuntime) =>
       rt.backend.isAlive() &&
       rt.backendKind === params.backendKind &&
       rt.executionEnv === params.executionEnv &&
       (rt.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
       rt.connectorPolicySignature === params.connectorPolicySignature &&
-      rt.projectEnvSignature === params.projectEnvSignature &&
       rt.proxySignature === params.proxySignature &&
       rt.browserConfigSignature === params.browserConfigSignature &&
       rt.permissionMode === params.permissionMode &&
       rt.permissionModeSynced;
+
+    const matchesConfig = (rt: ManagedSessionRuntime) =>
+      matchesImmediateConfig(rt) &&
+      !rt.pendingRestart &&
+      rt.projectEnvSignature === params.projectEnvSignature &&
+      rt.runtimeConfigSignature === params.runtimeConfigSignature;
 
     while (this.startingRuntimes.has(params.sessionId)) {
       const inFlight = await this.startingRuntimes.get(params.sessionId)!;
@@ -1152,11 +1313,37 @@ export class AgentBridge {
         inFlight.permissionMode = params.permissionMode;
         return inFlight;
       }
+      if (matchesImmediateConfig(inFlight) && inFlight.isRunning) {
+        if (!inFlight.pendingRestart) {
+          inFlight.pendingRestart = true;
+          this.emit({
+            sessionId: params.sessionId,
+            type: "system_notice",
+            level: "info",
+            message:
+              "Configuration changed while turn is running; runtime will restart after the current turn completes."
+          });
+        }
+        return inFlight;
+      }
     }
 
     const existing = this.runtimes.get(params.sessionId);
     if (existing && matchesConfig(existing)) {
       existing.permissionMode = params.permissionMode;
+      return existing;
+    }
+    if (existing && matchesImmediateConfig(existing) && existing.isRunning) {
+      if (!existing.pendingRestart) {
+        existing.pendingRestart = true;
+        this.emit({
+          sessionId: params.sessionId,
+          type: "system_notice",
+          level: "info",
+          message:
+            "Configuration changed while turn is running; runtime will restart after the current turn completes."
+        });
+      }
       return existing;
     }
 
@@ -1175,9 +1362,37 @@ export class AgentBridge {
     runtime: ManagedSessionRuntime,
     terminateRemote: boolean = true
   ): Promise<void> {
+    const wasRunning = runtime.isRunning;
     runtime.unsubscribeEvents();
     runtime.unsubscribeExit();
-    await runtime.backend.stop({ terminateRemote });
+    runtime.isRunning = false;
+    runtime.runStartedAtMs = null;
+    try {
+      await runtime.backend.stop({ terminateRemote });
+    } finally {
+      if (wasRunning) {
+        this.emit({ sessionId: runtime.sessionId, type: "status", isRunning: false });
+      }
+    }
+  }
+
+  private schedulePendingRestartTeardown(runtime: ManagedSessionRuntime): void {
+    if (runtime.inFlightPrompts > 0 || runtime.isRunning) return;
+    if (this.runtimes.get(runtime.sessionId) !== runtime) return;
+    this.runtimes.delete(runtime.sessionId);
+    const prevStop = this.stoppingRuntimes.get(runtime.sessionId);
+    const stopPromise = (async () => {
+      if (prevStop) {
+        await prevStop.catch(() => {});
+      }
+      await this.stopRuntimeEntry(runtime, true).catch(() => {});
+    })();
+    this.stoppingRuntimes.set(runtime.sessionId, stopPromise);
+    void stopPromise.finally(() => {
+      if (this.stoppingRuntimes.get(runtime.sessionId) === stopPromise) {
+        this.stoppingRuntimes.delete(runtime.sessionId);
+      }
+    });
   }
 
   private async createRuntimeInternal(params: {
@@ -1196,9 +1411,15 @@ export class AgentBridge {
     proxyConfig: ProxyRuntimeConfig;
     browserConfigSignature: string;
     browserConfigJson: string;
+    runtimeConfigSignature: string;
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
   }): Promise<ManagedSessionRuntime> {
+    const pendingStop = this.stoppingRuntimes.get(params.sessionId);
+    if (pendingStop) {
+      await pendingStop.catch(() => {});
+    }
+
     const existing = this.runtimes.get(params.sessionId);
     if (existing) {
       this.runtimes.delete(params.sessionId);
@@ -1277,6 +1498,9 @@ export class AgentBridge {
       projectEnvSignature: params.projectEnvSignature,
       proxySignature: params.proxySignature,
       browserConfigSignature: params.browserConfigSignature,
+      runtimeConfigSignature: params.runtimeConfigSignature,
+      pendingRestart: false,
+      inFlightPrompts: 0,
       currentModelLabel:
         targetModel?.provider && targetModel?.modelId
           ? `${targetModel.provider}/${targetModel.modelId}`
@@ -1319,6 +1543,9 @@ export class AgentBridge {
         runtime.currentModelLabel = ev.modelLabel;
       }
       this.emit(ev);
+      if (ev.type === "status" && !ev.isRunning && runtime.pendingRestart) {
+        this.schedulePendingRestartTeardown(runtime);
+      }
     });
 
     runtime.unsubscribeExit =
@@ -1403,12 +1630,19 @@ export class AgentBridge {
     const desktopSettings = readDesktopSettings(this.settingsFile);
     const proxySnapshot = buildProxyRuntimeSnapshot(desktopSettings);
     const browserSnapshot = buildBrowserConfigSnapshot(desktopSettings, proxySnapshot.config);
+    const runtimeConfigSignature = computeRuntimeConfigSignature({
+      cwd,
+      mcpServersFile: this.mcpServersFile,
+      hooksGlobalFile: this.hooksGlobalFile,
+      userSkillsDir: this.userSkillsDir
+    });
     return {
       policySnapshot,
       projectOverrides,
       desktopSettings,
       proxySnapshot,
-      browserSnapshot
+      browserSnapshot,
+      runtimeConfigSignature
     };
   }
 
@@ -1454,6 +1688,8 @@ export class AgentBridge {
       this.sessionSshHosts.set(params.sessionId, sshHost);
     }
 
+    const prevSessionModel = this.sessionModels.get(params.sessionId);
+    const prevSessionThinking = this.sessionThinkingLevels.get(params.sessionId);
     if (params.model?.provider && params.model?.modelId) {
       this.sessionModels.set(params.sessionId, params.model);
     }
@@ -1461,8 +1697,14 @@ export class AgentBridge {
       this.sessionThinkingLevels.set(params.sessionId, params.thinkingLevel);
     }
 
-    const { policySnapshot, projectOverrides, desktopSettings, proxySnapshot, browserSnapshot } =
-      this.buildRuntimeSnapshotForCwd(params.cwd);
+    const {
+      policySnapshot,
+      projectOverrides,
+      desktopSettings,
+      proxySnapshot,
+      browserSnapshot,
+      runtimeConfigSignature
+    } = this.buildRuntimeSnapshotForCwd(params.cwd);
     const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
     const prevRuntime = this.runtimes.get(params.sessionId) ?? null;
     const runtime = await this.ensureRuntime({
@@ -1481,6 +1723,7 @@ export class AgentBridge {
       proxyConfig: proxySnapshot.config,
       browserConfigSignature: browserSnapshot.signature,
       browserConfigJson: browserSnapshot.json,
+      runtimeConfigSignature,
       model: params.model,
       thinkingLevel: params.thinkingLevel
     });
@@ -1492,8 +1735,20 @@ export class AgentBridge {
         try {
           await runtime.backend.setModel(params.model.provider, params.model.modelId);
           runtime.currentModelLabel = targetLabel;
-        } catch {
-          // ignore if runtime rejects switch mid-stream
+        } catch (err) {
+          if (prevSessionModel) {
+            this.sessionModels.set(params.sessionId, prevSessionModel);
+          } else {
+            this.sessionModels.delete(params.sessionId);
+          }
+          const reason = err instanceof Error ? err.message : String(err);
+          const retained = runtime.currentModelLabel ?? "current model";
+          this.emit({
+            sessionId: params.sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `Failed to switch model to "${targetLabel}" (${reason}); keeping ${retained}.`
+          });
         }
       }
     }
@@ -1506,8 +1761,20 @@ export class AgentBridge {
       try {
         await runtime.backend.setThinkingLevel(params.thinkingLevel);
         runtime.thinkingLevel = params.thinkingLevel;
-      } catch {
-        // ignore unsupported thinking level
+      } catch (err) {
+        if (prevSessionThinking !== undefined) {
+          this.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
+        } else {
+          this.sessionThinkingLevels.delete(params.sessionId);
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        const retained = runtime.thinkingLevel ?? "current thinking level";
+        this.emit({
+          sessionId: params.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Failed to set thinking level to "${params.thinkingLevel}" (${reason}); keeping ${retained}.`
+        });
       }
     }
 
@@ -1556,15 +1823,23 @@ export class AgentBridge {
 
     const streamingBehavior = runtime.isRunning ? "steer" : undefined;
     const rpcImages = sanitizePromptImages(params.images);
-    const result = await runtime.backend.prompt({
-      message: outgoing,
-      images: rpcImages.length > 0 ? rpcImages : undefined,
-      streamingBehavior
-    });
-    return {
-      accepted: true,
-      disposition: result.disposition ?? "started"
-    };
+    runtime.inFlightPrompts += 1;
+    try {
+      const result = await runtime.backend.prompt({
+        message: outgoing,
+        images: rpcImages.length > 0 ? rpcImages : undefined,
+        streamingBehavior
+      });
+      return {
+        accepted: true,
+        disposition: result.disposition ?? "started"
+      };
+    } finally {
+      runtime.inFlightPrompts = Math.max(0, runtime.inFlightPrompts - 1);
+      if (runtime.pendingRestart && !runtime.isRunning && runtime.inFlightPrompts === 0) {
+        this.schedulePendingRestartTeardown(runtime);
+      }
+    }
   }
 
   /**
@@ -1589,8 +1864,13 @@ export class AgentBridge {
     const permissionMode =
       params.permissionMode ?? this.getSessionPermissionMode(params.sessionId);
 
-    const { policySnapshot, projectOverrides, proxySnapshot, browserSnapshot } =
-      this.buildRuntimeSnapshotForCwd(params.cwd);
+    const {
+      policySnapshot,
+      projectOverrides,
+      proxySnapshot,
+      browserSnapshot,
+      runtimeConfigSignature
+    } = this.buildRuntimeSnapshotForCwd(params.cwd);
 
     await this.ensureRuntime({
       sessionId: params.sessionId,
@@ -1607,7 +1887,8 @@ export class AgentBridge {
       proxySignature: proxySnapshot.signature,
       proxyConfig: proxySnapshot.config,
       browserConfigSignature: browserSnapshot.signature,
-      browserConfigJson: browserSnapshot.json
+      browserConfigJson: browserSnapshot.json,
+      runtimeConfigSignature
     });
   }
 
@@ -1645,22 +1926,44 @@ export class AgentBridge {
     provider: string;
     modelId: string;
   }): Promise<void> {
+    const prevModel = this.sessionModels.get(params.sessionId);
+    const runtime = this.runtimes.get(params.sessionId);
+    if (runtime?.backend.setModel) {
+      try {
+        await runtime.backend.setModel(params.provider, params.modelId);
+        runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
+      } catch (err) {
+        if (prevModel) {
+          this.sessionModels.set(params.sessionId, prevModel);
+        } else {
+          this.sessionModels.delete(params.sessionId);
+        }
+        throw err;
+      }
+    }
     this.sessionModels.set(params.sessionId, {
       provider: params.provider,
       modelId: params.modelId
     });
-    const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime || !runtime.backend.setModel) return;
-    await runtime.backend.setModel(params.provider, params.modelId);
-    runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
   }
 
   async agentSetThinkingLevel(params: { sessionId: string; level: string }): Promise<void> {
-    this.sessionThinkingLevels.set(params.sessionId, params.level);
+    const prevLevel = this.sessionThinkingLevels.get(params.sessionId);
     const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime || !runtime.backend.setThinkingLevel) return;
-    await runtime.backend.setThinkingLevel(params.level);
-    runtime.thinkingLevel = params.level;
+    if (runtime?.backend.setThinkingLevel) {
+      try {
+        await runtime.backend.setThinkingLevel(params.level);
+        runtime.thinkingLevel = params.level;
+      } catch (err) {
+        if (prevLevel !== undefined) {
+          this.sessionThinkingLevels.set(params.sessionId, prevLevel);
+        } else {
+          this.sessionThinkingLevels.delete(params.sessionId);
+        }
+        throw err;
+      }
+    }
+    this.sessionThinkingLevels.set(params.sessionId, params.level);
   }
 
   async modelsList(opts?: { cwd?: string }): Promise<ModelDescriptor[]> {
@@ -1874,6 +2177,12 @@ export class AgentBridge {
     if (runtime) {
       this.runtimes.delete(sessionId);
       await this.stopRuntimeEntry(runtime, true);
+      return;
+    }
+
+    const pendingStop = this.stoppingRuntimes.get(sessionId);
+    if (pendingStop) {
+      await pendingStop.catch(() => {});
       return;
     }
 
@@ -2122,6 +2431,8 @@ export class AgentBridge {
 
     const startingEntries = [...this.startingRuntimes.values()];
     this.startingRuntimes.clear();
+    const stoppingEntries = [...this.stoppingRuntimes.values()];
+    this.stoppingRuntimes.clear();
     const entries = [...this.runtimes.values()];
     this.runtimes.clear();
 
@@ -2142,6 +2453,7 @@ export class AgentBridge {
     };
 
     await Promise.all([
+      ...stoppingEntries.map((p) => p.catch(() => {})),
       ...entries.map((runtime) => cleanupRuntime(runtime)),
       ...startingEntries.map(async (promise) => {
         try {

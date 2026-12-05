@@ -245,6 +245,31 @@ function fallbackRedactText(raw: unknown, maxLen: number, singleLine = false): s
   return `${cut}…`;
 }
 
+function formatUnexpectedExitErrorMessage(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  rawStderr: string
+): string {
+  const exitParts: string[] = [];
+  if (code !== null) exitParts.push(`exit code ${code}`);
+  if (signal) exitParts.push(`signal ${signal}`);
+  const exitSummary = exitParts.length > 0 ? exitParts.join(", ") : "unknown status";
+
+  const lines = String(rawStderr ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  const tailLines = lines.slice(-15);
+  const tailJoined = tailLines.join("\n");
+  const redactedTail = tailJoined ? fallbackRedactText(tailJoined.slice(-8192), 4096, false) : "";
+
+  if (!redactedTail) {
+    return `Agent process exited unexpectedly (${exitSummary}).`;
+  }
+  return `Agent process exited unexpectedly (${exitSummary}).\nStderr (last ${tailLines.length} line${tailLines.length === 1 ? "" : "s"}):\n${redactedTail}`;
+}
+
 // 打包态脱离根仓时的离线安全兜底实现（语义与 packages/protocol/approval-events.mjs 保持一致）
 const FALLBACK_APPROVAL_PROTOCOL: ApprovalEventsProtocolModule = {
   APPROVAL_PROTOCOL_VERSION: 1,
@@ -755,6 +780,8 @@ export class PiRpcAdapter implements AgentBackend {
   private lastAssistantMessageId: string | null = null;
   private currentModelLabel?: string;
   private thinkingLevel?: string;
+  private agentStartCounter = 0;
+  private settledCounter = 0;
   private readonly activeTools = new Map<string, ToolExecutionCard>();
   private readonly toolMessageByCallId = new Map<string, string>();
   private readonly pendingApprovalDialogs = new Map<string, PendingApprovalDialogEntry>();
@@ -898,6 +925,20 @@ export class PiRpcAdapter implements AgentBackend {
     const proc = rpc.process;
     proc?.once?.("exit", (code: number | null, signal: NodeJS.Signals | null) => {
       if (this.rpc !== rpc) return;
+      const normalizedCode = typeof code === "number" ? code : null;
+      const normalizedSignal = typeof signal === "string" && signal ? signal : null;
+      const rawStderr = typeof rpc.getStderr === "function" ? rpc.getStderr() : "";
+      const unexpectedCrash =
+        !this.stopping && (normalizedCode !== 0 || normalizedSignal !== null);
+
+      if (unexpectedCrash) {
+        this.emit({
+          sessionId: this.sessionId,
+          type: "error",
+          message: formatUnexpectedExitErrorMessage(normalizedCode, normalizedSignal, rawStderr)
+        });
+      }
+
       this.clearPendingApprovals("agent process exited");
       this.clearStagedStructuredEvents();
       this.permissionModeSynced = false;
@@ -911,17 +952,25 @@ export class PiRpcAdapter implements AgentBackend {
         this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
       }
       this.emitExit({
-        code: typeof code === "number" ? code : null,
-        signal: signal ?? null
+        code: normalizedCode,
+        signal: normalizedSignal
       });
     });
 
     if (options.model?.provider && options.model?.modelId) {
+      const targetModel = `${options.model.provider}/${options.model.modelId}`;
       try {
         await rpc.setModel(options.model.provider, options.model.modelId);
-        this.currentModelLabel = `${options.model.provider}/${options.model.modelId}`;
-      } catch {
-        // 首次设置模型失败时不阻塞会话启动，由后续提示处理
+        this.currentModelLabel = targetModel;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const retained = this.currentModelLabel ?? "current default model";
+        this.emit({
+          sessionId: this.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Failed to apply model "${targetModel}" on start (${reason}); keeping ${retained}.`
+        });
       }
     }
 
@@ -929,8 +978,15 @@ export class PiRpcAdapter implements AgentBackend {
       try {
         await rpc.setThinkingLevel(options.thinkingLevel);
         this.thinkingLevel = options.thinkingLevel;
-      } catch {
-        // 忽略当前模型不支持的思考等级
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const retained = this.thinkingLevel ?? "current default level";
+        this.emit({
+          sessionId: this.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Failed to apply thinking level "${options.thinkingLevel}" on start (${reason}); keeping ${retained}.`
+        });
       }
     }
   }
@@ -960,6 +1016,8 @@ export class PiRpcAdapter implements AgentBackend {
       throw new Error("Pi RPC backend is not started");
     }
 
+    const startSeqBefore = this.agentStartCounter;
+    const settledSeqBefore = this.settledCounter;
     try {
       const disposition = await this.rpc.prompt(
         params.message,
@@ -967,8 +1025,18 @@ export class PiRpcAdapter implements AgentBackend {
         params.streamingBehavior
       );
       if (disposition === "started") {
-        this.isRunning = true;
-        this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
+        const alreadySettled = this.settledCounter > settledSeqBefore;
+        const alreadyStarted = this.agentStartCounter > startSeqBefore;
+        if (alreadySettled) {
+          if (!alreadyStarted) {
+            this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
+          }
+          this.isRunning = false;
+          this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+        } else {
+          this.isRunning = true;
+          this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
+        }
       }
       return { disposition };
     } catch (err) {
@@ -1673,6 +1741,7 @@ export class PiRpcAdapter implements AgentBackend {
     }
 
     if (type === "agent_start") {
+      this.agentStartCounter += 1;
       this.isRunning = true;
       this.emit({ sessionId, type: "status", isRunning: true });
       return;
@@ -1802,6 +1871,7 @@ export class PiRpcAdapter implements AgentBackend {
     }
 
     if (type === "agent_settled") {
+      this.settledCounter += 1;
       this.isRunning = false;
       this.activeTools.clear();
       this.toolMessageByCallId.clear();

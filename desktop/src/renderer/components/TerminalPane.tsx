@@ -10,6 +10,7 @@ import {
   getDesktopClient
 } from "../lib/client";
 import { translate } from "../lib/i18n";
+import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import {
   TERMINAL_SHELL_OPTIONS,
   classifyWindowsTerminalKey,
@@ -568,6 +569,11 @@ const TerminalCompactPreview: React.FC<{
       });
   };
 
+  const cmdIme = useImeSafeEnter<HTMLInputElement>({
+    allowShiftEnter: true,
+    onEnter: handleSendCommand
+  });
+
   const dirName = cwd ? cwd.split(/[/\\]/).filter(Boolean).pop() || cwd : "~";
 
   if (tabs.length === 0 || !activeTab) {
@@ -677,12 +683,7 @@ const TerminalCompactPreview: React.FC<{
             type="text"
             value={cmdDraft}
             onChange={(e) => setCmdDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleSendCommand();
-              }
-            }}
+            onKeyDown={cmdIme.onKeyDown}
             placeholder={isZh ? "输入命令按 Enter 执行..." : "Run command..."}
             className="min-w-0 flex-1 bg-transparent font-mono text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />

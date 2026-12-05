@@ -97,7 +97,18 @@ function runCliJson(args, { timeout = 15_000 } = {}) {
   return JSON.parse(out.trim());
 }
 
-test("default config strictly binds 127.0.0.1 and rejects non-loopback host by default", () => {
+test("default config strictly binds 127.0.0.1 and rejects non-loopback host by default", (t) => {
+  const prevHubPort = process.env.EQUAXIS_HUB_PORT;
+  const prevHubStateDir = process.env.EQUAXIS_HUB_STATE_DIR;
+  delete process.env.EQUAXIS_HUB_PORT;
+  delete process.env.EQUAXIS_HUB_STATE_DIR;
+  t.after(() => {
+    if (prevHubPort === undefined) delete process.env.EQUAXIS_HUB_PORT;
+    else process.env.EQUAXIS_HUB_PORT = prevHubPort;
+    if (prevHubStateDir === undefined) delete process.env.EQUAXIS_HUB_STATE_DIR;
+    else process.env.EQUAXIS_HUB_STATE_DIR = prevHubStateDir;
+  });
+
   const manager = createHubDaemonManager();
   assert.equal(manager.stateDir, resolveDefaultHubStateDir());
   assert.equal(manager.host, DEFAULT_HUB_HOST);

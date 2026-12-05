@@ -8,7 +8,17 @@ import { fileURLToPath } from "node:url";
 import { createDiagnosticBundle, openProjectTelemetryReadOnly } from "#observability";
 import { formatDoctorReport, runDoctor, runStartupPreflight } from "../src/runtime-doctor.mjs";
 import { loadEquaxisConfig, loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
-import { applyModelSlot, describeProviderModels, hasCredentials, listModelSlots, loadModelCatalog, resolveDefaultMainModel } from "../src/model-slots.mjs";
+import { applyModelSlot, describeProviderModels, listModelSlots, resolveDefaultMainModel } from "../src/model-slots.mjs";
+import {
+  checkProviderCredentials,
+  detectCliProviderCredentials,
+  inspectCliSubcommandArgv,
+  loadCliModelCatalog,
+  resolveCliHomeDir,
+  resolveCliPiAgentDir,
+  translateEquaxisPromptArgs
+} from "../src/cli-subcommands.mjs";
+import { runSetup } from "./setup.mjs";
 import { isRuntimeProfile, profileExtensionSelection } from "../src/runtime-profiles.mjs";
 import { formatProtocolRegressionReport, runProtocolRegression } from "../src/protocol-regression.mjs";
 import { VersionStore } from "../src/version-store.mjs";
@@ -62,6 +72,9 @@ try {
   process.exit(1);
 }
 const cliArgs = process.argv.slice(2);
+if (!String(process.env.PI_CODING_AGENT_DIR ?? "").trim()) {
+  process.env.PI_CODING_AGENT_DIR = resolveCliPiAgentDir(process.env);
+}
 
 /**
  * 解析 --profile <raw|minimal|standard|full> 与 --profile=<name> 参数，并在参数缺失或非法时 fail-closed 报错退出。
@@ -196,6 +209,17 @@ function printJson(value) {
 
 async function handleLocalCommand(args) {
   const [group, command, payload] = args;
+  if (group === "doctor") {
+    const rawReport = runDoctor({ projectRoot, runtimeRoot: computeRuntimeRoot(), cwd: process.cwd(), env: process.env, piEntry });
+    const report = applyEffectiveProfileToDoctorReport(rawReport, runtimeProfile, profileSource, unifiedConfig);
+    if (args.includes("--json")) printJson(report);
+    else console.log(formatDoctorReport(report));
+    process.exit(report.ok ? 0 : 1);
+  }
+  if (group === "setup") {
+    const setupResult = runSetup({ projectRoot: packageRoot, json: args.includes("--json"), env: process.env });
+    process.exit(setupResult.ok ? 0 : 1);
+  }
   if (group === "teleport") {
     const wantsJson = args.includes("--json");
     try {
@@ -226,10 +250,19 @@ async function handleLocalCommand(args) {
     } catch {
       // no project settings yet
     }
-    const catalog = loadModelCatalog();
+    const homeDir = resolveCliHomeDir(process.env);
+    const agentDir = resolveCliPiAgentDir(process.env);
+    const catalog = loadCliModelCatalog({ homeDir, agentDir, env: process.env });
     const asJson = args.includes("--json");
     if (command === "list" || !command) {
-      const slots = listModelSlots({ effective: configLayers.effective, piSettings, cwd: projectRoot, catalog });
+      const slots = listModelSlots({
+        effective: configLayers.effective,
+        piSettings,
+        cwd: projectRoot,
+        homeDir,
+        env: process.env,
+        catalog
+      });
       if (asJson) { printJson(slots); return true; }
       const fallbackNote = {
         true: "falls back to the main model",
@@ -246,7 +279,7 @@ async function handleLocalCommand(args) {
         console.log(`${slot.slot.padEnd(8)} ${String(slot.resolved ?? "-").padEnd(42)} ${status}`);
         console.log(`         ${slot.label}; ${fallbackNote[String(slot.fallback !== "none")]}`);
       }
-      console.log(`\ncatalog: ${catalog.size} provider(s) from ~/.pi/agent/models.json + models-store.json`);
+      console.log(`\ncatalog: ${catalog.size} provider(s) from ${agentDir} (models.json + models-store.json)`);
       return true;
     }
     if (command === "set" || command === "main") {
@@ -257,7 +290,7 @@ async function handleLocalCommand(args) {
       if (!slotId || !provider || !model) {
         throw new Error("usage: equaxis model set <slot> <provider> <model> | main <provider> <model>  (slots: main, dream, advisor)");
       }
-      const result = applyModelSlot({ slotId, provider, model, cwd: projectRoot, layers: configLayers });
+      const result = applyModelSlot({ slotId, provider, model, cwd: projectRoot, layers: configLayers, homeDir, env: process.env });
       if (asJson) { printJson(result); return true; }
       const relTarget = path.relative(projectRoot, result.file);
       const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
@@ -268,7 +301,7 @@ async function handleLocalCommand(args) {
     if (command === "unset") {
       const slotId = args[2];
       if (!slotId) throw new Error("usage: equaxis model unset <slot>");
-      const result = applyModelSlot({ slotId, clear: true, cwd: projectRoot, layers: configLayers });
+      const result = applyModelSlot({ slotId, clear: true, cwd: projectRoot, layers: configLayers, homeDir, env: process.env });
       if (asJson) { printJson(result); return true; }
       const relTarget = path.relative(projectRoot, result.file);
       const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
@@ -276,10 +309,18 @@ async function handleLocalCommand(args) {
       return true;
     }
     if (command === "catalog") {
+      const credOpts = {
+        homeDir,
+        agentDir,
+        cwd: process.cwd(),
+        projectRoot,
+        env: process.env,
+        unifiedConfig
+      };
       const providerName = args[2];
       if (!providerName) {
         const providers = [...catalog.entries()]
-          .map(([name, models]) => ({ name, count: models.size, creds: hasCredentials(name) }))
+          .map(([name, models]) => ({ name, count: models.size, creds: checkProviderCredentials(name, credOpts) }))
           .sort((a, b) => (b.creds.ok - a.creds.ok) || a.name.localeCompare(b.name));
         if (asJson) { printJson(providers); return true; }
         console.log("providers (usable first — \u2713 = local key found):\n");
@@ -293,7 +334,7 @@ async function handleLocalCommand(args) {
       if (!models) {
         throw new Error(`unknown provider "${providerName}" — try: equaxis model catalog`);
       }
-      const creds = hasCredentials(providerName);
+      const creds = checkProviderCredentials(providerName, credOpts);
       if (asJson) { printJson({ provider: providerName, creds, models }); return true; }
       console.log(`${providerName} — ${models.length} models  ${creds.ok ? "\u2713 key via " + creds.source : "no local key (env vars may still apply)"}\n`);
       for (const model of models) {
@@ -447,6 +488,12 @@ try {
   process.exit(1);
 }
 
+const subcommandCheck = inspectCliSubcommandArgv(cliArgsWithoutProfile);
+if (subcommandCheck.didYouMean) {
+  process.stderr.write(`${subcommandCheck.hint}\n`);
+  process.exit(2);
+}
+
 try {
   const handled = await handleLocalCommand(cliArgsWithoutProfile);
   if (handled !== false) process.exit(0);
@@ -515,15 +562,38 @@ const modelArgs = [];
 if (!hasOption("--provider") && defaultMain?.provider) modelArgs.push("--provider", defaultMain.provider);
 if (!hasOption("--model") && defaultMain?.model) modelArgs.push("--model", defaultMain.model);
 if (!hasOption("--thinking") && defaultMain?.thinkingLevel) modelArgs.push("--thinking", defaultMain.thinkingLevel);
-if (modelArgs.length === 0 && !hasOption("--model") && !hasOption("--provider") && !cliArgsWithoutProfile.includes("--offline") && !cliArgsWithoutProfile.includes("--list-models")) {
-  const hasKey = Boolean(process.env.OPENAI_API_KEY || process.env.DEEPSEEK_API_KEY || process.env.ANTHROPIC_API_KEY || process.env.GEMINI_API_KEY);
-  if (!hasKey) {
+if (
+  !hasOption("--model") &&
+  !hasOption("--provider") &&
+  !cliArgsWithoutProfile.includes("--offline") &&
+  !cliArgsWithoutProfile.includes("--list-models") &&
+  !cliArgsWithoutProfile.includes("--help") &&
+  !cliArgsWithoutProfile.includes("-h") &&
+  !cliArgsWithoutProfile.includes("--version") &&
+  !cliArgsWithoutProfile.includes("-v")
+) {
+  const credCheck = detectCliProviderCredentials({
+    defaultMain,
+    cwd: process.cwd(),
+    projectRoot,
+    env: process.env,
+    homeDir: resolveCliHomeDir(process.env),
+    agentDir: resolveCliPiAgentDir(process.env),
+    unifiedConfig
+  });
+  if (!credCheck.ok) {
     process.stderr.write("Equaxis: no provider key found — run /login inside the agent (or the Models picker in Equaxis Desktop) to pick a provider.\n");
   }
 }
 
-// 过滤 Equaxis 私有 CLI 标志，避免透传给底层 Pi 触发 Unknown option 报错
-const forwardedCliArgs = cliArgsWithoutProfile.filter((arg) => arg !== "--no-banner" && arg !== "--diagnostics");
+// 过滤 Equaxis 私有 CLI 标志并展开 --prompt，避免透传给底层 Pi 触发 Unknown option 报错
+let forwardedCliArgs;
+try {
+  forwardedCliArgs = translateEquaxisPromptArgs(cliArgsWithoutProfile);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
 
 const result = spawnSync(
   process.execPath,

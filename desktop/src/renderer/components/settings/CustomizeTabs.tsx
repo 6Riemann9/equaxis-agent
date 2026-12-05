@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Globe,
@@ -30,6 +31,22 @@ import { getDesktopClient } from "../../lib/client";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { SegmentedControl, ToggleSwitch } from "./SettingsPrimitives";
 
+const SavedNoticeBanner: React.FC<{ message: string | null; testId: string }> = ({
+  message,
+  testId
+}) => {
+  if (!message) return null;
+  return (
+    <div
+      data-testid={testId}
+      className="flex items-center gap-2 rounded-xl border border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] px-3.5 py-2 text-[12px] text-[var(--status-ok)]"
+    >
+      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+      <span>{message}</span>
+    </div>
+  );
+};
+
 /* -------------------------------------------------------------------------- */
 /* 10. Skills Tab                                                             */
 /* -------------------------------------------------------------------------- */
@@ -54,6 +71,11 @@ export const SkillsTab: React.FC = () => {
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const nextMessageNotice = isZh
+    ? "配置已保存，运行中会话将在下一条消息自动应用新配置"
+    : "Saved. Active sessions will apply the new config on the next message.";
 
   // Skill editor form state
   const [formName, setFormName] = useState("");
@@ -70,6 +92,12 @@ export const SkillsTab: React.FC = () => {
       .then((list) => setSkills(list))
       .catch(() => undefined);
   }, [cwd, api]);
+
+  useEffect(() => {
+    if (!savedNotice) return;
+    const timer = setTimeout(() => setSavedNotice(null), 4500);
+    return () => clearTimeout(timer);
+  }, [savedNotice]);
 
   const filteredSkills = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -122,6 +150,7 @@ export const SkillsTab: React.FC = () => {
     e.preventDefault();
     if (!cwd) return;
     setErrorMsg(null);
+    setSavedNotice(null);
     try {
       const nextList = await api.skillsUpsert({
         cwd,
@@ -138,6 +167,7 @@ export const SkillsTab: React.FC = () => {
         }
       });
       setSkills(nextList);
+      setSavedNotice(nextMessageNotice);
       setEditorOpen(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -147,9 +177,11 @@ export const SkillsTab: React.FC = () => {
   const handleDeleteSkill = async (filePath: string) => {
     if (!cwd) return;
     setErrorMsg(null);
+    setSavedNotice(null);
     try {
       const nextList = await api.skillsDelete({ cwd, filePath });
       setSkills(nextList);
+      setSavedNotice(nextMessageNotice);
       setConfirmDeletePath(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -210,6 +242,8 @@ export const SkillsTab: React.FC = () => {
           {errorMsg}
         </div>
       )}
+
+      <SavedNoticeBanner message={savedNotice} testId="skills-saved-notice" />
 
       {editorOpen && (
         <form
@@ -838,6 +872,11 @@ export const ConnectorsTab: React.FC = () => {
   const [newServerDecision, setNewServerDecision] = useState<ToolPolicyDecision>("ask");
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const nextMessageNotice = isZh
+    ? "配置已保存，运行中会话将在下一条消息自动应用新配置"
+    : "Saved. Active sessions will apply the new config on the next message.";
 
   useEffect(() => {
     void api
@@ -854,14 +893,22 @@ export const ConnectorsTab: React.FC = () => {
       .catch(() => undefined);
   }, [api, cwd]);
 
+  useEffect(() => {
+    if (!savedNotice) return;
+    const timer = setTimeout(() => setSavedNotice(null), 4500);
+    return () => clearTimeout(timer);
+  }, [savedNotice]);
+
   const persistPolicies = async (next: ConnectorPolicyMap): Promise<boolean> => {
     const prev = policies;
     setPolicies(next);
     setSaving(true);
     setErrorMsg(null);
+    setSavedNotice(null);
     try {
       const saved = await api.connectorPoliciesSet({ policies: next });
       setPolicies(saved ?? next);
+      setSavedNotice(nextMessageNotice);
       return true;
     } catch (err) {
       setPolicies(prev);
@@ -1103,6 +1150,8 @@ export const ConnectorsTab: React.FC = () => {
         </div>
       )}
 
+      <SavedNoticeBanner message={savedNotice} testId="connectors-saved-notice" />
+
       {/* Built-in tools section */}
       <section className="space-y-2.5">
         <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
@@ -1261,6 +1310,11 @@ export const PluginsTab: React.FC = () => {
   const [data, setData] = useState<ExtensionsListData | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const nextMessageNotice = isZh
+    ? "配置已保存，运行中会话将在下一条消息自动应用新配置"
+    : "Saved. Active sessions will apply the new config on the next message.";
 
   useEffect(() => {
     if (!cwd) return;
@@ -1269,6 +1323,12 @@ export const PluginsTab: React.FC = () => {
       .then((res) => setData(res))
       .catch(() => undefined);
   }, [cwd, api]);
+
+  useEffect(() => {
+    if (!savedNotice) return;
+    const timer = setTimeout(() => setSavedNotice(null), 4500);
+    return () => clearTimeout(timer);
+  }, [savedNotice]);
 
   const filteredExtensions = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1286,6 +1346,7 @@ export const PluginsTab: React.FC = () => {
     if (!cwd || savingId) return;
     setSavingId(ext.id);
     setErrorMsg(null);
+    setSavedNotice(null);
     try {
       const updated = await api.extensionsUpdate({
         cwd,
@@ -1293,6 +1354,7 @@ export const PluginsTab: React.FC = () => {
         enabled: nextEnabled
       });
       setData(updated);
+      setSavedNotice(nextMessageNotice);
       await refreshGovernance(cwd);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -1332,6 +1394,8 @@ export const PluginsTab: React.FC = () => {
           {errorMsg}
         </div>
       )}
+
+      <SavedNoticeBanner message={savedNotice} testId="plugins-saved-notice" />
 
       <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
         {filteredExtensions.map((ext) => {

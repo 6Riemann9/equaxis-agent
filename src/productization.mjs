@@ -9,10 +9,11 @@ function step(name, status, detail = "") {
 
 function runCommand(command, args, options) {
   const env = options.extraEnv ? { ...(options.env ?? {}), ...options.extraEnv } : options.env;
+  const cwd = options.cwd ?? options.projectRoot;
   // 保留 tests/productization.test.mjs 显式注入 npmCommand: "npm" + spawnSyncImpl 的入参契约
   if (options.hasCustomSpawnSync && options.explicitNpmCommand === "npm" && command === "npm") {
     const result = options.spawnSyncImpl(command, args, {
-      cwd: options.projectRoot,
+      cwd,
       env,
       encoding: "utf8",
       windowsHide: true
@@ -24,7 +25,7 @@ function runCommand(command, args, options) {
     };
   }
   const result = spawnSyncManaged(command, args, {
-    cwd: options.projectRoot,
+    cwd,
     env,
     encoding: "utf8",
     windowsHide: true,
@@ -228,15 +229,77 @@ export function runProductizationCommand(command, options = {}) {
   }
 
   if (command === "update") {
+    const beforeVersion = parsePackage(projectRoot).version ?? null;
+    const isGitRepo = fs.existsSync(path.join(projectRoot, ".git"));
+    let syncOk = true;
+
+    if (isGitRepo) {
+      if (dryRun) {
+        steps.push(step("git pull", true, "skipped by --dry-run"));
+      } else {
+        const pull = runCommand("git", ["pull", "--ff-only"], { ...execOptions, extraEnv: undefined });
+        syncOk = pull.status === 0;
+        steps.push(step("git pull", syncOk, commandDetail(pull)));
+      }
+    } else if (dryRun) {
+      steps.push(step("npm update", true, "skipped by --dry-run"));
+    } else {
+      const update = runCommand(npm.command, npmArgs(npm, ["update"]), execOptions);
+      syncOk = update.status === 0;
+      steps.push(step("npm update", syncOk, commandDetail(update)));
+    }
+
+    let installOk = syncOk;
     if (dryRun) {
       steps.push(step("npm install", true, "skipped by --dry-run"));
+    } else if (!syncOk) {
+      steps.push(step("npm install", false, "skipped because source update failed"));
     } else {
       const install = runCommand(npm.command, npmArgs(npm, ["install"]), execOptions);
-      steps.push(step("npm install", install.status === 0, commandDetail(install)));
+      installOk = install.status === 0;
+      steps.push(step("npm install", installOk, commandDetail(install)));
     }
+
+    const desktopPkgPath = path.join(projectRoot, "desktop", "package.json");
+    if (fs.existsSync(desktopPkgPath)) {
+      if (dryRun) {
+        steps.push(step("desktop install", true, "skipped by --dry-run"));
+        steps.push(step("desktop:build", true, "skipped by --dry-run"));
+      } else if (!installOk) {
+        steps.push(step("desktop install", false, "skipped because previous step failed"));
+        steps.push(step("desktop:build", false, "skipped because previous step failed"));
+      } else {
+        const desktopInstall = runCommand(
+          npm.command,
+          npmArgs(npm, ["--prefix", "desktop", "install", "--no-audit", "--no-fund"]),
+          execOptions
+        );
+        const desktopInstallOk = desktopInstall.status === 0;
+        steps.push(step("desktop install", desktopInstallOk, commandDetail(desktopInstall)));
+        if (desktopInstallOk) {
+          const desktopBuild = runCommand(npm.command, npmArgs(npm, ["run", "desktop:build"]), execOptions);
+          steps.push(step("desktop:build", desktopBuild.status === 0, commandDetail(desktopBuild)));
+        } else {
+          steps.push(step("desktop:build", false, "skipped because desktop install failed"));
+        }
+      }
+    }
+
+    const afterVersion = parsePackage(projectRoot).version ?? null;
+    const versionChanged = Boolean(beforeVersion && afterVersion && beforeVersion !== afterVersion);
     const doctor = runDoctor({ projectRoot, cwd, env, spawnSyncImpl, nodeVersion: options.nodeVersion });
     steps.push(step("doctor", doctor.ok, doctor.ok ? "READY" : "NOT READY"));
-    return { ok: steps.every((item) => item.status), command, projectRoot, cwd, steps, doctor };
+    return {
+      ok: steps.every((item) => item.status),
+      command,
+      projectRoot,
+      cwd,
+      beforeVersion,
+      afterVersion,
+      versionChanged,
+      steps,
+      doctor
+    };
   }
 
   const pkg = parsePackage(projectRoot);
@@ -274,7 +337,12 @@ export function runProductizationCommand(command, options = {}) {
 }
 
 export function formatProductizationReport(report) {
-  const lines = [`Equaxis ${report.command}`, `Runtime: ${report.projectRoot}`, `Workspace: ${report.cwd}`, ""];
+  const lines = [`Equaxis ${report.command}`, `Runtime: ${report.projectRoot}`, `Workspace: ${report.cwd}`];
+  if (report.beforeVersion) {
+    const suffix = report.versionChanged ? ` -> ${report.afterVersion}` : " (unchanged)";
+    lines.push(`Version: ${report.beforeVersion}${suffix}`);
+  }
+  lines.push("");
   for (const item of report.steps) lines.push(`${item.status ? "PASS" : "FAIL"}  ${item.name}: ${item.detail}`);
   if (report.doctor && !report.doctor.ok) {
     lines.push("", formatDoctorReport(report.doctor));

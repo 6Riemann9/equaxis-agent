@@ -4,7 +4,7 @@ Equaxis 复用 Pi 的 Provider 系统，模型来源有三类：
 
 1. **Pi 内置 Provider**（自带模型目录与价格）：`deepseek`、`openai`、`anthropic`、`google` 等。只要凭据可用，模型列表自动出现。
 2. **Extension 注册 Provider**：`.pi/extensions/provider.ts` 通过 `pi.registerProvider()` 注册（如 `openai-inprior`）。
-3. **`models.json` 自定义 Provider**：在 `.pi/models.json` 的 `providers` 里声明（代理、网关等）。
+3. **`models.json` 自定义 Provider**：优先在 `$PI_CODING_AGENT_DIR/models.json` 或 `~/.pi/agent/models.json` 的 `providers` 里声明（也支持项目级 `.pi/models.json` 覆盖，代理、网关等）。
 
 ## 功能模型槽位（`equaxis model`）
 
@@ -20,17 +20,23 @@ equaxis model unset dream                           # 清除 → 跟随会话模
 
 | 槽位 | 配置位置 | 回落 |
 |---|---|---|
-| `main` | `.pi/settings.json` `defaultProvider/defaultModel` | 无（它就是回落目标） |
+| `main` | 默认写入用户级 `~/.pi/agent/settings.json`（优先 `$PI_CODING_AGENT_DIR/settings.json`）；项目 `<cwd>/.pi/settings.json` 可显式覆盖 `defaultProvider/defaultModel` | 无（它就是回落目标） |
 | `dream` | `.pi/equaxis.json` `memory.dream.provider/model` | 不可用时自动回落会话/主模型 |
 | `advisor` | `.pi/equaxis.json` `advisor.provider/model` | 同上 |
 
-校验目录 = pi-ai 内置 provider（`node_modules/@earendil-works/pi-ai/dist/providers/data/*.json`）叠加 `~/.pi/agent/models.json` + `models-store.json`。未知 provider / 已知 provider 下不存在的模型会被拒绝并列出可用项；pi-ai 不可解析时降级为仅用户目录（未知 provider 标记 unverified 而非拒绝）。
+校验目录 = pi-ai 内置 provider（`node_modules/@earendil-works/pi-ai/dist/providers/data/*.json`）叠加 `~/.pi/agent/models.json`（或 `$PI_CODING_AGENT_DIR/models.json`）+ `models-store.json`。未知 provider / 已知 provider 下不存在的模型会被拒绝并列出可用项；pi-ai 不可解析时降级为仅用户目录（未知 provider 标记 unverified 而非拒绝）。
 
 **自动回落**：dream 运行时（`/memory-dream` 或 shutdown 触发）若配置的模型在注册表里找不到或凭据不可用（例如配了 `deepseek` 但没写 key），不会报错中断，而是回落到当前会话模型并写入 `memory_dream_model_fallback` trace。
 
-## DeepSeek（内置）
+## 凭据优先级与 DeepSeek（内置）
 
-把 Key 写入 `.pi/auth.json`（或设置环境变量 `DEEPSEEK_API_KEY`）即可：
+CLI（`/login`、`scripts/equaxis.mjs`）与 Equaxis Desktop 共享同一用户级代理目录语义：优先尊重环境变量 `PI_CODING_AGENT_DIR`，未设定时默认 `~/.pi/agent`。
+
+- **用户级 `auth.json`（CLI 与 Desktop 共享凭据）**：`~/.pi/agent/auth.json`（或 `$PI_CODING_AGENT_DIR/auth.json`）为默认首选凭据来源，`/login` OAuth 登录态与 Desktop Models 面板保存的 API Key 均写入此处。
+- **项目级覆盖 `.pi/auth.json`**：可在特定工作区 `<cwd>/.pi/auth.json` 覆盖或补充该项目的 Provider 凭据（`.pi/auth.json` 已在 `.gitignore` 中，不要提交）。
+- **环境变量 / `models.json`**：支持 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`、`OPENROUTER_API_KEY` 等环境变量及 `models.json` 内联配置。
+
+示例（写入 `~/.pi/agent/auth.json` 或项目 `.pi/auth.json`）：
 
 ```json
 {
@@ -58,10 +64,11 @@ npm run equaxis -- --approve --offline --list-models deepseek
 
 ## 启用与切换模型
 
-`.pi/settings.json` 控制默认与可用范围：
+`main` 槽位解析遵循「项目 `<cwd>/.pi/settings.json` 显式覆盖优先，用户级 `~/.pi/agent/settings.json`（优先 `$PI_CODING_AGENT_DIR/settings.json`）兜底」，且不回退读取包运行时目录 `.pi/settings.json`：
 
-- `defaultProvider` / `defaultModel`：CLI 默认模型（`scripts/equaxis.mjs` 读取这两个字段，不再硬编码）。
-- `defaultThinkingLevel`：默认思考档位（`off` / `low` / `medium` / `high` / `xhigh` / `max`）。
+- `equaxis model main <provider> <model>` 默认写入用户级 `~/.pi/agent/settings.json`（优先 `$PI_CODING_AGENT_DIR/settings.json`），避免污染项目仓库；
+- `defaultProvider` / `defaultModel`：CLI 与 Desktop 读取这两个字段作为主默认模型（未配置时不硬编码模型）；
+- `defaultThinkingLevel`：默认思考档位（`off` / `low` / `medium` / `high` / `xhigh` / `max`）；
 - `enabledModels`：模型名单白名单。**不在名单里的模型不会出现在模型列表/切换中**。新增 Provider 时必须把它的模型加进来。
 
 切换到 DeepSeek 示例：
