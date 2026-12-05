@@ -26,6 +26,7 @@ import {
   THEME_STORAGE_KEY
 } from "./slices/layout-slice";
 import { createSessionSlice } from "./slices/session-slice";
+import { createSwarmSlice } from "./slices/swarm-slice";
 import { createTodosSlice } from "./slices/todos-slice";
 import type {
   DesktopSliceCreator,
@@ -36,6 +37,7 @@ import type {
   SecondaryPaneId,
   SessionFilter,
   SessionGroupBy,
+  SwarmSlice,
   TerminalTabItem,
   ThemeMode,
   TodosSlice,
@@ -52,6 +54,7 @@ export type {
   SecondaryPaneId,
   SessionFilter,
   SessionGroupBy,
+  SwarmSlice,
   TerminalTabItem,
   ThemeMode,
   TodosSlice,
@@ -72,13 +75,14 @@ let initializedOnce = false;
 let initInFlight: Promise<void> | null = null;
 let listenersBound = false;
 
-/** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session、Governance 与 Todos */
+/** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session、Governance、Todos 与 Swarm */
 export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => ({
   ...createLayoutSlice(set, get, store),
   ...createWorkspaceSlice(set, get, store),
   ...createSessionSlice(set, get, store),
   ...createGovernanceSlice(set, get, store),
   ...createTodosSlice(set, get, store),
+  ...createSwarmSlice(set, get, store),
 
   theme: initialDomVisuals.theme,
   brandTheme: initialDomVisuals.brandTheme,

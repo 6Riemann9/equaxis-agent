@@ -16,6 +16,7 @@ import {
   ShieldAlert,
   StickyNote,
   Trash2,
+  Users,
   X
 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
@@ -25,11 +26,15 @@ import {
   normalizeProjectPathKey
 } from "../lib/layout-presets";
 import {
+  computeDropTarget,
+  getZoneLabel,
+  type PaneDragState,
+  type ResizeDragState
+} from "../lib/pane-drop-target";
+import {
   clampRatio,
   getPaneDockSide,
   type DockSide,
-  type PaneDropZone,
-  type SplitDirection,
   type SplitLayoutNode
 } from "../lib/split-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
@@ -62,6 +67,9 @@ const MiniPaneRail = React.lazy(() =>
 const SideChatPane = React.lazy(() =>
   import("./SideChatPane").then((m) => ({ default: m.SideChatPane }))
 );
+const SwarmOverviewPane = React.lazy(() =>
+  import("./SwarmOverviewPane").then((m) => ({ default: m.SwarmOverviewPane }))
+);
 const TerminalPane = React.lazy(() =>
   import("./TerminalPane").then((m) => ({ default: m.TerminalPane }))
 );
@@ -91,35 +99,6 @@ const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
     </svg>
   );
 };
-
-interface ResizeDragState {
-  kind: "tree" | "compare";
-  splitId: string;
-  direction: SplitDirection;
-  containerEl: HTMLElement;
-  currentRatio: number;
-  startClientX: number;
-  startClientY: number;
-  active: boolean;
-}
-
-interface PaneDragState {
-  sourcePane: WorkspacePaneId;
-  startX: number;
-  startY: number;
-  currentX: number;
-  currentY: number;
-  active: boolean;
-}
-
-interface DropTargetPreview {
-  targetPane: WorkspacePaneId | null;
-  zone: PaneDropZone;
-  rect: { left: number; top: number; width: number; height: number };
-}
-
-const ROOT_EDGE_THRESHOLD_PX = 28;
-const PANE_EDGE_RATIO = 0.28;
 
 function getPaneMeta(
   pane: WorkspacePaneId,
@@ -156,183 +135,17 @@ function getPaneMeta(
         title: "Context",
         icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
+    case "swarm":
+      return {
+        title: "Swarm",
+        icon: <Users className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+      };
     case "chat":
       return {
         title: "Chat",
         icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
   }
-}
-
-function getZoneLabel(zone: PaneDropZone, locale: "zh" | "en"): string {
-  const isZh = locale === "zh";
-  switch (zone) {
-    case "left":
-      return isZh ? "停靠到该区域左侧" : "Split left";
-    case "right":
-      return isZh ? "停靠到该区域右侧" : "Split right";
-    case "top":
-      return isZh ? "停靠到该区域上方" : "Split top";
-    case "bottom":
-      return isZh ? "停靠到该区域下方" : "Split bottom";
-    case "center":
-      return isZh ? "交换两个面板位置" : "Swap positions";
-    case "root-left":
-      return isZh ? "停靠到工作区最左侧" : "Dock workspace left";
-    case "root-right":
-      return isZh ? "停靠到工作区最右侧" : "Dock workspace right";
-    case "root-top":
-      return isZh ? "停靠到工作区顶部" : "Dock workspace top";
-    case "root-bottom":
-      return isZh ? "停靠到工作区底部" : "Dock workspace bottom";
-  }
-}
-
-function computeDropTarget(
-  clientX: number,
-  clientY: number,
-  sourcePane: WorkspacePaneId,
-  containerEl: HTMLElement | null,
-  paneEls: Map<WorkspacePaneId, HTMLElement>
-): DropTargetPreview | null {
-  if (!containerEl) return null;
-  const rootRect = containerEl.getBoundingClientRect();
-  if (
-    clientX < rootRect.left ||
-    clientX > rootRect.right ||
-    clientY < rootRect.top ||
-    clientY > rootRect.bottom
-  ) {
-    return null;
-  }
-
-  const distLeft = clientX - rootRect.left;
-  const distRight = rootRect.right - clientX;
-  const distTop = clientY - rootRect.top;
-  const distBottom = rootRect.bottom - clientY;
-
-  const rootEdgeCandidates: Array<{ zone: PaneDropZone; d: number }> = [
-    { zone: "root-left", d: distLeft },
-    { zone: "root-right", d: distRight },
-    { zone: "root-top", d: distTop },
-    { zone: "root-bottom", d: distBottom }
-  ];
-  rootEdgeCandidates.sort((a, b) => a.d - b.d);
-  const nearestRoot = rootEdgeCandidates[0];
-  if (nearestRoot.d <= ROOT_EDGE_THRESHOLD_PX) {
-    const w = rootRect.width;
-    const h = rootRect.height;
-    switch (nearestRoot.zone) {
-      case "root-left":
-        return {
-          targetPane: null,
-          zone: "root-left",
-          rect: { left: 0, top: 0, width: Math.round(w * 0.36), height: h }
-        };
-      case "root-right":
-        return {
-          targetPane: null,
-          zone: "root-right",
-          rect: {
-            left: Math.round(w * 0.64),
-            top: 0,
-            width: Math.round(w * 0.36),
-            height: h
-          }
-        };
-      case "root-top":
-        return {
-          targetPane: null,
-          zone: "root-top",
-          rect: { left: 0, top: 0, width: w, height: Math.round(h * 0.34) }
-        };
-      case "root-bottom":
-        return {
-          targetPane: null,
-          zone: "root-bottom",
-          rect: {
-            left: 0,
-            top: Math.round(h * 0.66),
-            width: w,
-            height: Math.round(h * 0.34)
-          }
-        };
-    }
-  }
-
-  for (const [paneId, el] of paneEls.entries()) {
-    if (paneId === sourcePane) continue;
-    const r = el.getBoundingClientRect();
-    if (
-      clientX < r.left ||
-      clientX > r.right ||
-      clientY < r.top ||
-      clientY > r.bottom ||
-      r.width <= 0 ||
-      r.height <= 0
-    ) {
-      continue;
-    }
-
-    const relX = (clientX - r.left) / r.width;
-    const relY = (clientY - r.top) / r.height;
-    const edges: Array<{ zone: "left" | "right" | "top" | "bottom"; d: number }> = [
-      { zone: "left", d: relX },
-      { zone: "right", d: 1 - relX },
-      { zone: "top", d: relY },
-      { zone: "bottom", d: 1 - relY }
-    ];
-    edges.sort((a, b) => a.d - b.d);
-    const closest = edges[0];
-    const zone: PaneDropZone = closest.d < PANE_EDGE_RATIO ? closest.zone : "center";
-
-    const baseLeft = r.left - rootRect.left;
-    const baseTop = r.top - rootRect.top;
-    switch (zone) {
-      case "left":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: { left: baseLeft, top: baseTop, width: r.width * 0.5, height: r.height }
-        };
-      case "right":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: {
-            left: baseLeft + r.width * 0.5,
-            top: baseTop,
-            width: r.width * 0.5,
-            height: r.height
-          }
-        };
-      case "top":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: { left: baseLeft, top: baseTop, width: r.width, height: r.height * 0.5 }
-        };
-      case "bottom":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: {
-            left: baseLeft,
-            top: baseTop + r.height * 0.5,
-            width: r.width,
-            height: r.height * 0.5
-          }
-        };
-      case "center":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: { left: baseLeft, top: baseTop, width: r.width, height: r.height }
-        };
-    }
-  }
-
-  return null;
 }
 
 export const CodeWorkspace: React.FC = () => {
@@ -354,6 +167,8 @@ export const CodeWorkspace: React.FC = () => {
   const customLayoutPresets = useDesktopStore((s) => s.customLayoutPresets);
   const projectLayoutBindings = useDesktopStore((s) => s.projectLayoutBindings);
   const activeLayoutPresetId = useDesktopStore((s) => s.activeLayoutPresetId);
+  const swarmsById = useDesktopStore((s) => s.swarmsById);
+  const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
 
   const togglePane = useDesktopStore((s) => s.togglePane);
   const closePane = useDesktopStore((s) => s.closePane);
@@ -659,7 +474,8 @@ export const CodeWorkspace: React.FC = () => {
       icon: <StickyNote className="h-3.5 w-3.5" />,
       shortcut: "Ctrl+;"
     },
-    { id: "inspector", label: "Context", icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> }
+    { id: "inspector", label: "Context", icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
+    { id: "swarm", label: "Swarm", icon: <Users className="h-3.5 w-3.5" /> }
   ];
 
   const renderPaneContent = (pane: WorkspacePaneId) => {
@@ -743,6 +559,8 @@ export const CodeWorkspace: React.FC = () => {
         return <SideChatPane />;
       case "inspector":
         return <ContextInspectorPane />;
+      case "swarm":
+        return <SwarmOverviewPane />;
     }
   };
 
@@ -1132,6 +950,11 @@ export const CodeWorkspace: React.FC = () => {
     [customLayoutPresets]
   );
   const activePresetObj = allPresets.find((p) => p.id === activeLayoutPresetId) ?? null;
+  const activeSwarmObj =
+    (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? Object.values(swarmsById)[0] ?? null;
+  const swarmTotalCount = activeSwarmObj?.workers.length ?? 0;
+  const swarmWorkingCount =
+    activeSwarmObj?.workers.filter((w) => w.state === "working").length ?? 0;
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -1197,6 +1020,26 @@ export const CodeWorkspace: React.FC = () => {
               <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            data-testid="workspace-swarm-toggle-btn"
+            onClick={() => togglePane("swarm")}
+            title={isZh ? "切换 Swarm 多智能体交互看板" : "Toggle Swarm Overview pane"}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all duration-150 active:scale-[0.95] ${
+              openPanes.includes("swarm")
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Users className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span className="hidden sm:inline">Swarm</span>
+            {swarmTotalCount > 0 && (
+              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-[var(--accent-primary)]">
+                {swarmWorkingCount}/{swarmTotalCount}
+              </span>
+            )}
+          </button>
 
           {/* Layout Presets Popover */}
           <div ref={presetMenuRef} className="relative flex items-center">
@@ -1525,6 +1368,7 @@ export const CodeWorkspace: React.FC = () => {
                   <button
                     key={item.id}
                     type="button"
+                    data-testid={`pane-menu-item-${item.id}`}
                     role="menuitemcheckbox"
                     aria-checked={active}
                     onClick={() => {
