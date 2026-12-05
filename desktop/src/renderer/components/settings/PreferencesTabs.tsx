@@ -390,14 +390,19 @@ export const AppearanceTab: React.FC = () => {
 
         <SettingRow
           title={isZh ? "界面字体" : "Interface font"}
+          description={
+            isZh
+              ? "默认融合 Recursive Sans 可变西文与霞鹜文楷汉字"
+              : "Pairs Recursive Sans variable Latin with LXGW WenKai Chinese"
+          }
           control={
             <SelectControl<InterfaceFontOption>
               value={settings.appearance.interfaceFont}
               onChange={(interfaceFont) => void updateSettings({ appearance: { interfaceFont } })}
               options={[
-                { value: "sans", label: "IBM Plex Sans (默认)" },
-                { value: "system", label: isZh ? "系统默认" : "System UI" },
-                { value: "serif", label: isZh ? "衬线体" : "Serif" }
+                { value: "sans", label: isZh ? "Recursive + 霞鹜文楷 (默认)" : "Recursive + WenKai (Default)" },
+                { value: "system", label: isZh ? "系统默认字体" : "System UI" },
+                { value: "serif", label: isZh ? "霞鹜文楷 · 书卷衬线" : "LXGW WenKai / Serif" }
               ]}
             />
           }
@@ -405,14 +410,19 @@ export const AppearanceTab: React.FC = () => {
 
         <SettingRow
           title={isZh ? "回复字体" : "Response font"}
+          description={
+            isZh
+              ? "长文阅读与推理过程的人文舒适行距排印"
+              : "Tuned line rhythm and humanist kerning for reading"
+          }
           control={
             <SelectControl<ResponseFontOption>
               value={settings.appearance.responseFont}
               onChange={(responseFont) => void updateSettings({ appearance: { responseFont } })}
               options={[
-                { value: "sans", label: "IBM Plex Sans (默认)" },
-                { value: "serif", label: isZh ? "衬线体" : "Serif" },
-                { value: "mono", label: "IBM Plex Mono" }
+                { value: "sans", label: isZh ? "Recursive + 霞鹜文楷 (默认)" : "Recursive + WenKai (Default)" },
+                { value: "serif", label: isZh ? "霞鹜文楷 · 静读" : "LXGW WenKai / Serif" },
+                { value: "mono", label: isZh ? "Maple Mono + 霞鹜文楷" : "Maple Mono + WenKai" }
               ]}
             />
           }
@@ -428,8 +438,8 @@ export const AppearanceTab: React.FC = () => {
               }
               options={[
                 { value: "small", label: isZh ? "紧凑 (13px)" : "Small (13px)" },
-                { value: "medium", label: isZh ? "适中 (14px)" : "Medium (14px)" },
-                { value: "large", label: isZh ? "宽松 (15.5px)" : "Large (15.5px)" }
+                { value: "medium", label: isZh ? "人文适中 (14.5px)" : "Comfort (14.5px)" },
+                { value: "large", label: isZh ? "舒展宽松 (16px)" : "Relaxed (16px)" }
               ]}
             />
           }
@@ -449,6 +459,50 @@ export const AppearanceTab: React.FC = () => {
             />
           }
         />
+      </SettingSection>
+
+      {/* 实时人文排版预览（随字体、字号与暗亮色实时联动） */}
+      <SettingSection
+        title={isZh ? "实时排版预览" : "Live Typography Specimen"}
+        description={
+          isZh
+            ? "西文采用 Recursive Sans，中文字体采用霞鹜文楷，行内与代码块采用 Maple Mono"
+            : "Latin in Recursive Sans, CJK in LXGW WenKai Screen, inline code in Maple Mono"
+        }
+      >
+        <div className="space-y-2.5 bg-[var(--bg-canvas)]/55 px-4 py-3.5">
+          <div
+            className="equaxis-markdown text-[var(--text-primary)]"
+            style={{
+              fontFamily: "var(--font-response)",
+              fontSize: "var(--font-transcript-size)"
+            }}
+          >
+            <p className="m-0">
+              {isZh ? (
+                <>
+                  好的工具应当让文字顺滑呼吸。当你连续阅读长段分析与{" "}
+                  <code className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[0.88em] text-[var(--accent-primary)]">
+                    async function renderThread()
+                  </code>{" "}
+                  源码推导时，暮墨层次与柔和字重能够减轻视觉疲劳，保留思考的安静质感。
+                </>
+              ) : (
+                <>
+                  Thoughtful typography lets complex engineering prose breathe. Reading design notes beside{" "}
+                  <code className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[0.88em] text-[var(--accent-primary)]">
+                    async function renderThread()
+                  </code>{" "}
+                  stays calm, legible, and gentle on the eyes even late at night.
+                </>
+              )}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-[11px] text-[var(--text-muted)]">
+            <span>Recursive Variable · 霞鹜文楷 · Maple Mono</span>
+            <span className="tabular-nums">{"0 != 1 => true  // ligatures"}</span>
+          </div>
+        </div>
       </SettingSection>
     </div>
   );
@@ -891,7 +945,7 @@ export const UsageTab: React.FC = () => {
                         textAnchor="end"
                         fill="var(--text-muted)"
                         fontSize="9"
-                        fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
+                        fontFamily="var(--font-code)"
                       >
                         {ratio === 0 ? "0" : formatTokenCount(maxDailyTotal * ratio)}
                       </text>
@@ -965,7 +1019,7 @@ export const UsageTab: React.FC = () => {
                 {/* Start / Mid / End Date Labels */}
                 {daily.length > 0 && (
                   <>
-                    <text x="48" y="168" fill="var(--text-muted)" fontSize="9.5" fontFamily="IBM Plex Mono, JetBrains Mono, monospace">
+                    <text x="48" y="168" fill="var(--text-muted)" fontSize="9.5" fontFamily="var(--font-code)">
                       {daily[0].date.slice(5)}
                     </text>
                     <text
@@ -974,7 +1028,7 @@ export const UsageTab: React.FC = () => {
                       textAnchor="middle"
                       fill="var(--text-muted)"
                       fontSize="9.5"
-                      fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
+                      fontFamily="var(--font-code)"
                     >
                       {daily[Math.floor(daily.length / 2)].date.slice(5)}
                     </text>
@@ -984,7 +1038,7 @@ export const UsageTab: React.FC = () => {
                       textAnchor="end"
                       fill="var(--text-muted)"
                       fontSize="9.5"
-                      fontFamily="IBM Plex Mono, JetBrains Mono, monospace"
+                      fontFamily="var(--font-code)"
                     >
                       {daily[daily.length - 1].date.slice(5)}
                     </text>
@@ -1206,7 +1260,7 @@ export const CodeTab: React.FC = () => {
                     void updateSettings({ code: { codeFont: codeFontInput.trim() } });
                   }
                 }}
-                placeholder="e.g. JetBrains Mono"
+                placeholder={isZh ? "留空默认 Maple Mono" : "Default: Maple Mono"}
                 className="h-8 w-44 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
               />
             }

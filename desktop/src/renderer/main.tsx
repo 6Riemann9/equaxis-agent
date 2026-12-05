@@ -1,5 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import "./styles/fonts.css";
 import "./styles/globals.css";
 import { App } from "./App";
 
@@ -16,7 +17,7 @@ try {
   root.classList.add(isDark ? "dark" : "light");
   root.dataset.brand = brand;
   root.style.backgroundColor =
-    brand === "obsidian" ? "#0C0D10" : brand === "atelier" ? "#F7F5EF" : "#F2F6F8";
+    brand === "obsidian" ? "#1C202C" : brand === "atelier" ? "#F7F5EF" : "#F2F6F8";
 } catch {
   // ignore
 }

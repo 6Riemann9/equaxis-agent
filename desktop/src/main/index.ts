@@ -39,7 +39,7 @@ const BRAND_WINDOW_CHROME: Record<
   BrandThemeId,
   { bg: string; topbar: string; symbol: string }
 > = {
-  obsidian: { bg: "#0C0D10", topbar: "#0F1115", symbol: "#959CB0" },
+  obsidian: { bg: "#1C202C", topbar: "#171B25", symbol: "#B1B8C7" },
   celadon: { bg: "#F2F6F8", topbar: "#E9EFF3", symbol: "#4C6073" },
   atelier: { bg: "#F7F5EF", topbar: "#EFECE4", symbol: "#645D53" }
 };
@@ -90,14 +90,14 @@ function createTrayIcon() {
   // 16x16 Equaxis 定稿 A6 品牌 SVG 托盘图标
   const svg = [
     '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 100 100" fill="none">',
-    '<rect width="100" height="100" rx="22" fill="#0C0D10"/>',
-    '<rect x="2" y="2" width="96" height="96" rx="20" fill="none" stroke="#E2E8F0" stroke-opacity="0.22" stroke-width="2.5"/>',
+    '<rect width="100" height="100" rx="22" fill="#1C202C"/>',
+    '<rect x="2" y="2" width="96" height="96" rx="20" fill="none" stroke="#7DCFB6" stroke-opacity="0.28" stroke-width="2.5"/>',
     '<g transform="translate(10 10) scale(0.8)">',
-    '<path d="M 24.8 78.05 A 2 2 0 0 1 22.8 80.05 L 16 80.05 A 2 2 0 0 1 14 78.05 L 14 39.85 A 24.2 24.2 0 0 1 62.4 39.85 L 62.4 43.25 A 1.9 1.9 0 0 1 60.5 45.15 L 56.1 45.15 A 1.9 1.9 0 0 1 54.2 43.25 L 54.2 39.85 A 14.7 14.7 0 0 0 24.8 39.85 Z" fill="#F4F6F9"/>',
-    '<path d="M 37 58.25 A 3.9 3.9 0 0 1 44.8 58.25 L 44.8 59.85 A 14.7 14.7 0 0 0 74.2 59.85 A 5.9 5.9 0 0 1 86 59.85 A 24.5 24.5 0 0 1 37 59.85 Z" fill="#94A3B8"/>',
-    '<path d="M 34.2 39.85 A 5.3 5.3 0 1 1 44.8 39.85 A 5.3 5.3 0 1 1 34.2 39.85 Z" fill="#64748B"/>',
-    '<path d="M 54.2 59.85 A 5.3 5.3 0 1 1 64.8 59.85 A 5.3 5.3 0 1 1 54.2 59.85 Z" fill="#22C55E"/>',
-    '<path d="M 67.569 15.65 L 79.6 15.65 A 5.4 5.4 0 0 1 85 21.05 L 85 39.15 A 5.4 5.4 0 0 1 74.2 39.15 L 74.2 39.85 A 34.7 34.7 0 0 0 65.369 18.65 A 2.6 2.6 0 0 1 67.569 15.65 Z" fill="#22C55E"/>',
+    '<path d="M 24.8 78.05 A 2 2 0 0 1 22.8 80.05 L 16 80.05 A 2 2 0 0 1 14 78.05 L 14 39.85 A 24.2 24.2 0 0 1 62.4 39.85 L 62.4 43.25 A 1.9 1.9 0 0 1 60.5 45.15 L 56.1 45.15 A 1.9 1.9 0 0 1 54.2 43.25 L 54.2 39.85 A 14.7 14.7 0 0 0 24.8 39.85 Z" fill="#ECE9E2"/>',
+    '<path d="M 37 58.25 A 3.9 3.9 0 0 1 44.8 58.25 L 44.8 59.85 A 14.7 14.7 0 0 0 74.2 59.85 A 5.9 5.9 0 0 1 86 59.85 A 24.5 24.5 0 0 1 37 59.85 Z" fill="#9EA8BB"/>',
+    '<path d="M 34.2 39.85 A 5.3 5.3 0 1 1 44.8 39.85 A 5.3 5.3 0 1 1 34.2 39.85 Z" fill="#707C92"/>',
+    '<path d="M 54.2 59.85 A 5.3 5.3 0 1 1 64.8 59.85 A 5.3 5.3 0 1 1 54.2 59.85 Z" fill="#5CD6A8"/>',
+    '<path d="M 67.569 15.65 L 79.6 15.65 A 5.4 5.4 0 0 1 85 21.05 L 85 39.15 A 5.4 5.4 0 0 1 74.2 39.15 L 74.2 39.85 A 34.7 34.7 0 0 0 65.369 18.65 A 2.6 2.6 0 0 1 67.569 15.65 Z" fill="#5CD6A8"/>',
     "</g>",
     "</svg>"
   ].join("");

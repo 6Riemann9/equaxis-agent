@@ -64,27 +64,27 @@ function writeTerminalPrefs(prefs: TerminalPrefs): void {
 }
 
 const OBSIDIAN_XTERM_THEME = {
-  background: "#0C0D10",
-  foreground: "#F3F5F9",
-  cursor: "#E2E8F0",
-  cursorAccent: "#0C0D10",
-  selectionBackground: "rgba(226, 232, 240, 0.22)",
-  black: "#13151B",
-  red: "#F06A6E",
-  green: "#30A46C",
-  yellow: "#F5A623",
-  blue: "#7DA8D6",
-  magenta: "#C084FC",
-  cyan: "#60A5FA",
-  white: "#F3F5F9",
-  brightBlack: "#7E8599",
-  brightRed: "#FCA5A5",
-  brightGreen: "#6EE7B7",
-  brightYellow: "#FCD34D",
-  brightBlue: "#93C5FD",
-  brightMagenta: "#D8B4FE",
-  brightCyan: "#93C5FD",
-  brightWhite: "#FFFFFF"
+  background: "#1C202C",
+  foreground: "#ECE9E2",
+  cursor: "#7DCFB6",
+  cursorAccent: "#1C202C",
+  selectionBackground: "rgba(125, 207, 182, 0.22)",
+  black: "#171B24",
+  red: "#EE8488",
+  green: "#5CD6A8",
+  yellow: "#E8B86D",
+  blue: "#8AB4E8",
+  magenta: "#C49BF8",
+  cyan: "#7DCFB6",
+  white: "#ECE9E2",
+  brightBlack: "#828A9E",
+  brightRed: "#F9B2B5",
+  brightGreen: "#86E6C3",
+  brightYellow: "#F5D08A",
+  brightBlue: "#A6C8F2",
+  brightMagenta: "#D7B8FB",
+  brightCyan: "#9CE0CC",
+  brightWhite: "#FAF8F3"
 };
 
 const CELADON_XTERM_THEME = {

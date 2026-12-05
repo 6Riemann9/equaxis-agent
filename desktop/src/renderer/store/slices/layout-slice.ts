@@ -150,25 +150,25 @@ function readInitialVerbosity(): VerbosityMode {
 }
 
 const INTERFACE_FONT_STACKS = {
-  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  sans: '"Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   system: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
-  serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif'
+  serif: '"LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "Iowan Old Style", Georgia, "Noto Serif SC", "Songti SC", serif'
 } as const;
 
 const RESPONSE_FONT_STACKS = {
-  serif: 'Georgia, "Iowan Old Style", "Noto Serif SC", "Songti SC", serif',
-  sans: '"IBM Plex Sans", "IBM Plex Sans SC", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-  mono: '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, monospace'
+  serif: '"LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "Recursive Variable", "Iowan Old Style", Georgia, "Noto Serif SC", serif',
+  sans: '"Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  mono: '"Maple Mono", "Maple Mono NF CN", "LXGW WenKai Screen", ui-monospace, monospace'
 } as const;
 
 const TRANSCRIPT_SIZE_VALUES = {
   small: "13px",
-  medium: "14px",
-  large: "15.5px"
+  medium: "14.5px",
+  large: "16px"
 } as const;
 
 const DEFAULT_CODE_FONT_STACK =
-  '"IBM Plex Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  '"Maple Mono", "Maple Mono NF CN", "LXGW WenKai Screen", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
 /** 根据自定义字体名称构造代码等宽字体栈 */
 export function buildCodeFontStack(customFont: string): string {
@@ -206,14 +206,14 @@ function applyThemeToDom(theme: ThemeMode, brandTheme: BrandThemeId) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   const bgMap: Record<BrandThemeId, string> = {
-    obsidian: "#0C0D10",
+    obsidian: "#1C202C",
     celadon: "#F2F6F8",
     atelier: "#F7F5EF"
   };
   root.classList.remove("dark", "light");
   root.classList.add(theme);
   root.dataset.brand = brandTheme;
-  root.style.backgroundColor = bgMap[brandTheme] ?? "#0C0D10";
+  root.style.backgroundColor = bgMap[brandTheme] ?? "#1C202C";
 }
 
 function applyLocaleToDom(locale: Locale) {
@@ -245,7 +245,7 @@ export function applySettingsToDom(settings: DesktopSettings): {
     root.style.setProperty("--font-code", buildCodeFontStack(settings.code.codeFont));
     root.style.setProperty(
       "--font-transcript-size",
-      TRANSCRIPT_SIZE_VALUES[settings.appearance.transcriptTextSize] ?? "14px"
+      TRANSCRIPT_SIZE_VALUES[settings.appearance.transcriptTextSize] ?? "14.5px"
     );
     const codePx = Math.max(11, Math.min(18, Math.round(settings.code.codeFontSize || 13)));
     root.style.setProperty("--font-code-size", `${codePx}px`);
