@@ -111,7 +111,15 @@ export function createManagedSessionRegistry({
     } else if (ev.type === "agent_end") {
       entry.sawAgentEndInPrompt = true;
     } else if (ev.type === "message_start" && ev.modelLabel) {
-      entry.modelLabel = String(ev.modelLabel);
+      const label = String(ev.modelLabel).trim();
+      entry.modelLabel = label;
+      const slashIdx = label.indexOf("/");
+      if (slashIdx > 0 && slashIdx < label.length - 1) {
+        entry.model = {
+          provider: label.slice(0, slashIdx),
+          modelId: label.slice(slashIdx + 1)
+        };
+      }
     } else if (ev.type === "error" && ev.message) {
       entry.error = String(ev.message);
     } else if (ev.type === "approval_requested" && ev.approval) {
@@ -310,20 +318,42 @@ export function createManagedSessionRegistry({
           existing.permissionMode = permissionMode;
         }
         if (rawParams.model?.provider && rawParams.model?.modelId) {
-          await existing.backend
-            .setModel?.(rawParams.model.provider, rawParams.model.modelId)
-            .catch(() => false);
-          existing.model = {
-            provider: String(rawParams.model.provider),
-            modelId: String(rawParams.model.modelId)
-          };
-          existing.modelLabel = `${rawParams.model.provider}/${rawParams.model.modelId}`;
+          const nextProvider = String(rawParams.model.provider).trim();
+          const nextModelId = String(rawParams.model.modelId).trim();
+          const nextModelLabel = `${nextProvider}/${nextModelId}`;
+          const isSameModel =
+            (existing.model?.provider === nextProvider &&
+              existing.model?.modelId === nextModelId) ||
+            (!existing.model && existing.modelLabel === nextModelLabel);
+          if (nextProvider && nextModelId && !isSameModel) {
+            if (typeof existing.backend?.setModel !== "function") {
+              throw createHubError(
+                "Managed session backend does not support setModel",
+                "ENOTSUP",
+                { statusCode: 501 }
+              );
+            }
+            await existing.backend.setModel(nextProvider, nextModelId);
+            existing.model = {
+              provider: nextProvider,
+              modelId: nextModelId
+            };
+            existing.modelLabel = nextModelLabel;
+          }
         }
         if (typeof rawParams.thinkingLevel === "string" && rawParams.thinkingLevel.trim()) {
-          await existing.backend
-            .setThinkingLevel?.(rawParams.thinkingLevel.trim())
-            .catch(() => false);
-          existing.thinkingLevel = rawParams.thinkingLevel.trim();
+          const nextThinkingLevel = rawParams.thinkingLevel.trim();
+          if (existing.thinkingLevel !== nextThinkingLevel) {
+            if (typeof existing.backend?.setThinkingLevel !== "function") {
+              throw createHubError(
+                "Managed session backend does not support setThinkingLevel",
+                "ENOTSUP",
+                { statusCode: 501 }
+              );
+            }
+            await existing.backend.setThinkingLevel(nextThinkingLevel);
+            existing.thinkingLevel = nextThinkingLevel;
+          }
         }
         return {
           ok: true,
@@ -598,6 +628,89 @@ export function createManagedSessionRegistry({
     };
   };
 
+  const requireManagedEntry = (rawSessionId) => {
+    const sessionId = sanitizeIdentifier(rawSessionId);
+    if (!sessionId) {
+      throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
+    }
+    const entry = managedSessions.get(sessionId);
+    if (!entry) {
+      throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", {
+        statusCode: 404
+      });
+    }
+    return { sessionId, entry };
+  };
+
+  const setManagedSessionModel = async (rawParams = {}) => {
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId);
+    const provider = typeof rawParams.provider === "string" ? rawParams.provider.trim() : "";
+    const modelId = typeof rawParams.modelId === "string" ? rawParams.modelId.trim() : "";
+    if (!provider || !modelId) {
+      throw createHubError("provider and modelId are required", "EINVAL", { statusCode: 400 });
+    }
+    if (typeof entry.backend?.setModel !== "function") {
+      throw createHubError("Managed session backend does not support setModel", "ENOTSUP", {
+        statusCode: 501
+      });
+    }
+    const data = await entry.backend.setModel(provider, modelId);
+    entry.model = { provider, modelId };
+    entry.modelLabel = `${provider}/${modelId}`;
+    return {
+      ok: true,
+      sessionId,
+      model: entry.model,
+      modelLabel: entry.modelLabel,
+      ...(data !== undefined ? { data } : {}),
+      session: summarizeManagedSession(entry)
+    };
+  };
+
+  const setManagedSessionThinkingLevel = async (rawParams = {}) => {
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId);
+    const rawLevel = rawParams.level ?? rawParams.thinkingLevel;
+    const level = typeof rawLevel === "string" ? rawLevel.trim() : "";
+    if (!level) {
+      throw createHubError("thinking level is required", "EINVAL", { statusCode: 400 });
+    }
+    if (typeof entry.backend?.setThinkingLevel !== "function") {
+      throw createHubError(
+        "Managed session backend does not support setThinkingLevel",
+        "ENOTSUP",
+        { statusCode: 501 }
+      );
+    }
+    await entry.backend.setThinkingLevel(level);
+    entry.thinkingLevel = level;
+    return {
+      ok: true,
+      sessionId,
+      thinkingLevel: level,
+      session: summarizeManagedSession(entry)
+    };
+  };
+
+  const compactManagedSession = async (rawParams = {}) => {
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId);
+    if (typeof entry.backend?.compact !== "function") {
+      throw createHubError("Managed session backend does not support compact", "ENOTSUP", {
+        statusCode: 501
+      });
+    }
+    const customInstructions =
+      typeof rawParams.customInstructions === "string" && rawParams.customInstructions.trim()
+        ? rawParams.customInstructions.trim()
+        : undefined;
+    const data = await entry.backend.compact(customInstructions);
+    return {
+      ok: true,
+      sessionId,
+      ...(data !== undefined ? { data } : {}),
+      session: summarizeManagedSession(entry)
+    };
+  };
+
   const stopManagedSession = async (rawParams = {}) => {
     const sessionId = sanitizeIdentifier(rawParams.sessionId);
     if (!sessionId) {
@@ -661,6 +774,9 @@ export function createManagedSessionRegistry({
     promptManagedSession,
     abortManagedSession,
     setManagedSessionMode,
+    setManagedSessionModel,
+    setManagedSessionThinkingLevel,
+    compactManagedSession,
     stopManagedSession,
     listManagedApprovals,
     resolveManagedApproval,

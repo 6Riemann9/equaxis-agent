@@ -34,6 +34,9 @@ const KNOWN_ROUTES = new Set([
   "/sessions/prompt",
   "/sessions/abort",
   "/sessions/mode",
+  "/sessions/model",
+  "/sessions/thinking",
+  "/sessions/compact",
   "/sessions/stop",
   "/sessions/events",
   "/events",
@@ -528,6 +531,21 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (pathname === "/sessions/model") {
+        sendJsonResponse(res, 200, await sessions.setManagedSessionModel(body));
+        return;
+      }
+
+      if (pathname === "/sessions/thinking") {
+        sendJsonResponse(res, 200, await sessions.setManagedSessionThinkingLevel(body));
+        return;
+      }
+
+      if (pathname === "/sessions/compact") {
+        sendJsonResponse(res, 200, await sessions.compactManagedSession(body));
+        return;
+      }
+
       if (pathname === "/sessions/stop") {
         sendJsonResponse(res, 200, await sessions.stopManagedSession(body));
         return;
@@ -625,6 +643,9 @@ export async function startHubControlPlane(
     promptManagedSession: sessions.promptManagedSession,
     abortManagedSession: sessions.abortManagedSession,
     setManagedSessionMode: sessions.setManagedSessionMode,
+    setManagedSessionModel: sessions.setManagedSessionModel,
+    setManagedSessionThinkingLevel: sessions.setManagedSessionThinkingLevel,
+    compactManagedSession: sessions.compactManagedSession,
     stopManagedSession: sessions.stopManagedSession,
     getEventsSince: (opts) => eventBuffer.query(opts),
     listManagedApprovals: sessions.listManagedApprovals,

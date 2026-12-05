@@ -11,6 +11,7 @@ import {
 import { shouldAutoPreviewWrittenHtml } from "../../lib/chat-file-links";
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
+import { resolveEffectiveProjectDefault, resolveSyncedActiveModel } from "../../lib/model-identity";
 import { playNotificationSound } from "../../lib/sound";
 import { collectPanes, insertPane } from "../../lib/split-layout";
 import {
@@ -524,10 +525,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       return { aborted: true, appliedPermissionMode: false };
     }
 
-    const nextDefault =
-      projCfg?.defaultProvider && projCfg?.defaultModel
-        ? { provider: projCfg.defaultProvider, id: projCfg.defaultModel }
-        : null;
+    const nextDefault = resolveEffectiveProjectDefault(projCfg);
     set({
       projectDefaultModel: nextDefault,
       ...(nextDefault && overrideActiveModel ? { activeModel: nextDefault } : {})
@@ -1626,6 +1624,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         let nextSessions = state.sessions;
         let nextApprovals = state.approvals;
         let nextStreamingIds = state.streamingSessionIds;
+        let nextActiveModel = state.activeModel;
         let shouldTouch = false;
 
         switch (event.type) {
@@ -1637,9 +1636,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
               nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
             } else {
               nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-              nextMessages = prevMessages.map((m) =>
-                m.streaming ? { ...m, streaming: false } : m
-              );
+              nextMessages = prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
               shouldTouch = true;
             }
             break;
@@ -1647,6 +1644,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           case "message_start": {
             nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
             shouldTouch = true;
+            nextActiveModel = resolveSyncedActiveModel(state.activeModel, sessionId === state.activeSessionId, event.modelLabel);
             const exists = prevMessages.some((m) => m.id === event.messageId);
             if (!exists) {
               const settled = prevMessages.map((m) =>
@@ -1792,9 +1790,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           case "agent_end": {
             shouldTouch = true;
             nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-            nextMessages = prevMessages.map((m) =>
-              m.streaming ? { ...m, streaming: false } : m
-            );
+            nextMessages = prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
             break;
           }
         }
@@ -1815,7 +1811,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           sessionAccessOrder: cache.sessionAccessOrder,
           streamingSessionIds: nextStreamingIds,
           sessions: nextSessions,
-          ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {})
+          ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {}),
+          ...(nextActiveModel !== state.activeModel ? { activeModel: nextActiveModel } : {})
         };
       });
       syncStreamingWatchdog();

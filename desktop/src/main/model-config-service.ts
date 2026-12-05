@@ -16,6 +16,9 @@ import type {
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import { readDefaultMainModel, resolveUserSettingsFilePath } from "./project-model-guard.js";
+
+export { readDefaultMainModel };
 
 const PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_CUSTOM_HEADERS = 16;
@@ -168,18 +171,6 @@ interface EquaxisConfigModule {
     project: Record<string, unknown>;
     projectPath: string;
   };
-}
-
-function resolveUserSettingsFilePath(
-  homeDir: string = os.homedir(),
-  env: NodeJS.ProcessEnv = process.env
-): string {
-  const customAgentDir =
-    typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  if (customAgentDir) {
-    return path.join(path.resolve(customAgentDir), "settings.json");
-  }
-  return path.join(path.resolve(homeDir), ".pi", "agent", "settings.json");
 }
 
 function hasExplicitMainSettings(settings: Record<string, unknown> | null | undefined): boolean {
@@ -651,31 +642,6 @@ export function readConfiguredProviderIds(
  * 读取主默认模型配置（与 `src/model-slots.mjs` 同源：优先读取项目 `.pi/settings.json`，
  * 缺失或未设置时回落 `env.PI_CODING_AGENT_DIR/settings.json` 或 `<homeDir>/.pi/agent/settings.json`）。
  */
-export function readDefaultMainModel(
-  cwd?: string,
-  homeDir: string = os.homedir(),
-  env: NodeJS.ProcessEnv = process.env
-): { provider: string; id: string } | null {
-  const candidates: string[] = [];
-  if (cwd && cwd.trim()) {
-    candidates.push(path.join(path.resolve(cwd), ".pi", "settings.json"));
-  }
-  candidates.push(resolveUserSettingsFilePath(homeDir, env));
-
-  for (const filePath of candidates) {
-    const settings = readJsonObjectSafe(filePath);
-    if (!settings) continue;
-    const provider =
-      typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
-    const id = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
-    if (provider && id) {
-      return { provider, id };
-    }
-  }
-
-  return null;
-}
-
 /**
  * 聚合内置目录、`models.json`、`auth.json`、环境变量与核心层模型槽位配置。
  */

@@ -44,58 +44,15 @@ import {
   SettingSection,
   ToggleSwitch
 } from "./SettingsPrimitives";
-
-interface ProjectDraft {
-  instructions: string;
-  modelKey: string;
-  defaultPermissionMode: PermissionMode | "";
-  runtimeProfile: RuntimeProfileId;
-  reliabilityMode: ReliabilityMode;
-  worktreeEnabled: boolean;
-  worktreeLocation: WorktreeLocationMode;
-  env: ProjectEnvEntry[];
-}
-
-function encodeModelKey(provider: string, modelId: string): string {
-  return provider && modelId ? `${provider}\u0000${modelId}` : "";
-}
-
-function decodeModelKey(key: string): { provider: string; model: string } {
-  if (!key) return { provider: "", model: "" };
-  const sep = key.indexOf("\u0000");
-  if (sep === -1) return { provider: "", model: "" };
-  return { provider: key.slice(0, sep), model: key.slice(sep + 1) };
-}
-
-function normalizeWorkspacePathKey(p: string): string {
-  return p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-}
-
-function isSameWorkspacePath(a: string, b: string): boolean {
-  const ka = normalizeWorkspacePathKey(a);
-  const kb = normalizeWorkspacePathKey(b);
-  return Boolean(ka && kb && ka === kb);
-}
-
-function configToDraft(cfg: ProjectConfigData): ProjectDraft {
-  return {
-    instructions: cfg.instructions,
-    modelKey: encodeModelKey(cfg.defaultProvider, cfg.defaultModel),
-    defaultPermissionMode: cfg.defaultPermissionMode,
-    runtimeProfile: cfg.runtimeProfile,
-    reliabilityMode: cfg.reliabilityMode,
-    worktreeEnabled: cfg.worktreeEnabled,
-    worktreeLocation: cfg.worktreeLocation,
-    env: cfg.env.map((item) => ({ ...item }))
-  };
-}
-
-function formatFileSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+import {
+  buildProjectModelOptions,
+  configToDraft,
+  decodeModelKey,
+  describeProjectModelSetting,
+  formatFileSize,
+  isSameWorkspacePath,
+  type ProjectDraft
+} from "./project-config-helpers";
 
 function formatShortTime(iso: string, isZh: boolean): string {
   if (!iso) return "";
@@ -285,11 +242,17 @@ export const ProjectDetailTab: React.FC = () => {
       await refreshProjects();
       if (isSameWorkspacePath(selectedProject.path, activeCwd)) {
         await refreshModels();
-        if (updated.defaultProvider && updated.defaultModel) {
-          await syncProjectDefaultModel(
-            { provider: updated.defaultProvider, id: updated.defaultModel },
-            { applyToActive: true }
-          );
+        const nextEffectiveDefault =
+          updated.defaultProvider && updated.defaultModel
+            ? { provider: updated.defaultProvider, id: updated.defaultModel }
+            : updated.effectiveDefaultProvider && updated.effectiveDefaultModel
+              ? {
+                  provider: updated.effectiveDefaultProvider,
+                  id: updated.effectiveDefaultModel
+                }
+              : null;
+        if (nextEffectiveDefault) {
+          await syncProjectDefaultModel(nextEffectiveDefault, { applyToActive: true });
         } else {
           await syncProjectDefaultModel(null, { applyToActive: false });
         }
@@ -354,23 +317,10 @@ export const ProjectDetailTab: React.FC = () => {
 
   const sandboxed = Boolean(bootstrap?.sandboxed);
 
-  const modelOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string }> = [
-      { value: "", label: isZh ? "跟随全局默认模型" : "Follow global default" }
-    ];
-    for (const m of config?.availableModels ?? []) {
-      const key = encodeModelKey(m.provider, m.id);
-      opts.push({ value: key, label: `${m.provider} / ${m.name || m.id}` });
-    }
-    if (draft?.modelKey && !opts.some((o) => o.value === draft.modelKey)) {
-      const { provider, model } = decodeModelKey(draft.modelKey);
-      opts.push({
-        value: draft.modelKey,
-        label: `${provider} / ${model} (${isZh ? "已配置" : "configured"})`
-      });
-    }
-    return opts;
-  }, [config?.availableModels, draft?.modelKey, isZh]);
+  const modelOptions = useMemo(
+    () => buildProjectModelOptions(config, draft?.modelKey, isZh),
+    [config, draft?.modelKey, isZh]
+  );
 
   const permissionOptions = useMemo(() => {
     const opts: Array<{ value: PermissionMode | ""; label: string }> = [
@@ -712,9 +662,7 @@ export const ProjectDetailTab: React.FC = () => {
             <SettingRow
               icon={<Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />}
               title={isZh ? "项目默认模型" : "Project Default Model"}
-              description={
-                isZh ? "写入 .pi/settings.json (defaultProvider / defaultModel)" : "Written to .pi/settings.json"
-              }
+              description={describeProjectModelSetting(config, draft.modelKey, isZh)}
               control={
                 <SelectControl
                   value={draft.modelKey}

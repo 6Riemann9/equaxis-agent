@@ -212,52 +212,81 @@ export async function agentSendOperation(
   });
   const reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
 
-  if (reusedRuntime && params.model?.provider && params.model?.modelId && runtime.backend.setModel) {
+  if (reusedRuntime && params.model?.provider && params.model?.modelId) {
     const targetLabel = `${params.model.provider}/${params.model.modelId}`;
     if (runtime.currentModelLabel !== targetLabel) {
-      try {
-        await runtime.backend.setModel(params.model.provider, params.model.modelId);
-        runtime.currentModelLabel = targetLabel;
-      } catch (err) {
+      if (!runtime.backend.setModel) {
         if (prevSessionModel) {
           ctx.sessionModels.set(params.sessionId, prevSessionModel);
         } else {
           ctx.sessionModels.delete(params.sessionId);
         }
-        const reason = err instanceof Error ? err.message : String(err);
         const retained = runtime.currentModelLabel ?? "current model";
         ctx.emit({
           sessionId: params.sessionId,
           type: "system_notice",
           level: "warn",
-          message: `Failed to switch model to "${targetLabel}" (${reason}); keeping ${retained}.`
+          message: `Backend (${runtime.backend.kind}) does not support live model switch to "${targetLabel}"; keeping ${retained}.`
         });
+      } else {
+        try {
+          await runtime.backend.setModel(params.model.provider, params.model.modelId);
+          runtime.currentModelLabel = targetLabel;
+        } catch (err) {
+          if (prevSessionModel) {
+            ctx.sessionModels.set(params.sessionId, prevSessionModel);
+          } else {
+            ctx.sessionModels.delete(params.sessionId);
+          }
+          const reason = err instanceof Error ? err.message : String(err);
+          const retained = runtime.currentModelLabel ?? "current model";
+          ctx.emit({
+            sessionId: params.sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `Failed to switch model to "${targetLabel}" (${reason}); keeping ${retained}.`
+          });
+        }
       }
     }
   }
   if (
     reusedRuntime &&
     params.thinkingLevel &&
-    runtime.thinkingLevel !== params.thinkingLevel &&
-    runtime.backend.setThinkingLevel
+    runtime.thinkingLevel !== params.thinkingLevel
   ) {
-    try {
-      await runtime.backend.setThinkingLevel(params.thinkingLevel);
-      runtime.thinkingLevel = params.thinkingLevel;
-    } catch (err) {
+    if (!runtime.backend.setThinkingLevel) {
       if (prevSessionThinking !== undefined) {
         ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
       } else {
         ctx.sessionThinkingLevels.delete(params.sessionId);
       }
-      const reason = err instanceof Error ? err.message : String(err);
       const retained = runtime.thinkingLevel ?? "current thinking level";
       ctx.emit({
         sessionId: params.sessionId,
         type: "system_notice",
         level: "warn",
-        message: `Failed to set thinking level to "${params.thinkingLevel}" (${reason}); keeping ${retained}.`
+        message: `Backend (${runtime.backend.kind}) does not support live thinking level switch to "${params.thinkingLevel}"; keeping ${retained}.`
       });
+    } else {
+      try {
+        await runtime.backend.setThinkingLevel(params.thinkingLevel);
+        runtime.thinkingLevel = params.thinkingLevel;
+      } catch (err) {
+        if (prevSessionThinking !== undefined) {
+          ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
+        } else {
+          ctx.sessionThinkingLevels.delete(params.sessionId);
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        const retained = runtime.thinkingLevel ?? "current thinking level";
+        ctx.emit({
+          sessionId: params.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Failed to set thinking level to "${params.thinkingLevel}" (${reason}); keeping ${retained}.`
+        });
+      }
     }
   }
 

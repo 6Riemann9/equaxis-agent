@@ -1,5 +1,6 @@
 import type { GitWorktreeInfo } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { resolveEffectiveProjectDefault } from "../../lib/model-identity";
 import { normalizeMcpAppResource, type McpAppResourceInput } from "../../lib/mcp-apps";
 import {
   collectPanes,
@@ -88,10 +89,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     ]);
     if (storeEpochs.workspace !== epoch) return;
 
-    const nextDefault =
-      projCfg?.defaultProvider && projCfg?.defaultModel
-        ? { provider: projCfg.defaultProvider, id: projCfg.defaultModel }
-        : null;
+    const nextDefault = resolveEffectiveProjectDefault(projCfg);
     set({
       projectDefaultModel: nextDefault,
       ...(nextDefault ? { activeModel: nextDefault } : {})

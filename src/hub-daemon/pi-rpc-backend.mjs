@@ -526,6 +526,16 @@ export function createDefaultPiRpcSessionBackend({
       if (Array.isArray(startOpts.args) && startOpts.args.length > 0) {
         args.push(...startOpts.args.map(String));
       }
+      if (startOpts.model?.provider && startOpts.model?.modelId && !args.includes("--provider")) {
+        args.push("--provider", String(startOpts.model.provider), "--model", String(startOpts.model.modelId));
+      }
+      if (
+        typeof startOpts.thinkingLevel === "string" &&
+        startOpts.thinkingLevel.trim() &&
+        !args.includes("--thinking")
+      ) {
+        args.push("--thinking", startOpts.thinkingLevel.trim());
+      }
 
       const childEnv = {
         ...process.env,
@@ -604,20 +614,28 @@ export function createDefaultPiRpcSessionBackend({
         try {
           await api.setModel(startOpts.model.provider, startOpts.model.modelId);
         } catch (err) {
-          console.warn(
-            "[hub-daemon] initial setModel skipped:",
-            err instanceof Error ? err.message : String(err)
-          );
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn("[hub-daemon] initial setModel skipped:", reason);
+          emit({
+            sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `初始化模型 ${startOpts.model.provider}/${startOpts.model.modelId} 失败: ${reason}`
+          });
         }
       }
       if (startOpts.thinkingLevel) {
         try {
           await api.setThinkingLevel(startOpts.thinkingLevel);
         } catch (err) {
-          console.warn(
-            "[hub-daemon] initial setThinkingLevel skipped:",
-            err instanceof Error ? err.message : String(err)
-          );
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn("[hub-daemon] initial setThinkingLevel skipped:", reason);
+          emit({
+            sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `初始化思考等级 ${startOpts.thinkingLevel} 失败: ${reason}`
+          });
         }
       }
     },
@@ -691,6 +709,16 @@ export function createDefaultPiRpcSessionBackend({
       const resp = await sendRpc({ type: "set_thinking_level", level });
       if (!resp.success) throw new Error(resp.error || "set_thinking_level failed");
       thinkingLevel = level;
+    },
+    async compact(customInstructions) {
+      const resp = await sendRpc({
+        type: "compact",
+        ...(typeof customInstructions === "string" && customInstructions.trim()
+          ? { customInstructions: customInstructions.trim() }
+          : {})
+      });
+      if (!resp.success) throw new Error(resp.error || "compact failed");
+      return resp.data;
     },
     async getState() {
       if (!api.isAlive()) {

@@ -6,6 +6,7 @@ import type {
   SshHostEntry
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import { resolveEffectiveProjectDefault } from "../lib/model-identity";
 import {
   pruneSessionCaches,
   touchSessionAccess,
@@ -195,10 +196,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         const projCfg = initialCwd
           ? await api.projectConfigGet({ projectPath: initialCwd }).catch(() => null)
           : null;
-        const projectDefaultModel =
-          projCfg?.defaultProvider && projCfg?.defaultModel
-            ? { provider: projCfg.defaultProvider, id: projCfg.defaultModel }
-            : null;
+        const projectDefaultModel = resolveEffectiveProjectDefault(projCfg);
         const defaultModel =
           projectDefaultModel ??
           (models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null);

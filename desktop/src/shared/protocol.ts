@@ -1522,6 +1522,9 @@ export interface ProjectConfigData {
   instructions: string;
   defaultProvider: string;
   defaultModel: string;
+  effectiveDefaultProvider?: string;
+  effectiveDefaultModel?: string;
+  effectiveDefaultSource?: "project" | "global" | "none";
   defaultPermissionMode: PermissionMode | "";
   runtimeProfile: RuntimeProfileId;
   reliabilityMode: ReliabilityMode;
@@ -1661,19 +1664,4 @@ export interface BrowserConnectionTestResult {
   error?: string;
 }
 
-export interface BrowserNavigateResult {
-  ok: boolean;
-  url: string;
-  title: string;
-}
-
-export interface BrowserScreenshotResult {
-  ok: boolean;
-  mimeType: "image/png";
-  dataBase64: string;
-  dataUrl: string;
-  url: string;
-  title: string;
-  capturedAt: string;
-  savedPath?: string;
-}
+export type { BrowserNavigateResult, BrowserScreenshotResult } from "./browser-protocol.js";

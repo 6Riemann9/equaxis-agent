@@ -21,6 +21,11 @@ import type {
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import {
+  assertResolvableProjectProvider,
+  readDefaultMainModel,
+  readJsonObjectSafe
+} from "./project-model-guard.js";
+import {
   SessionIndexStore,
   normalizeIndexPathKey,
   resolveCachedGitBranch,
@@ -74,11 +79,6 @@ interface EquaxisConfigModule {
   mergeConfig: (base: Record<string, any>, override: Record<string, any>) => Record<string, any>;
   migrateEquaxisConfig: (raw: Record<string, any>) => Record<string, any>;
   validateEquaxisConfig: (config: unknown, configPath?: string) => void;
-}
-
-interface ModelSlotsCatalogModule {
-  loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null }>>;
-  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, { name?: string | null }>>;
 }
 
 const MAX_REGISTERED_PROJECTS = 40;
@@ -289,32 +289,6 @@ export function sanitizeProjectEnvEntries(
     map[key] = value;
   }
   return { entries, map };
-}
-
-function readJsonObjectSafe(
-  filePath: string
-): { exists: boolean; data: Record<string, any>; error?: string } {
-  if (!fs.existsSync(filePath)) {
-    return { exists: false, data: {} };
-  }
-  try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {
-        exists: true,
-        data: {},
-        error: `${path.basename(filePath)} must be a JSON object`
-      };
-    }
-    return { exists: true, data: parsed as Record<string, any> };
-  } catch (err) {
-    return {
-      exists: true,
-      data: {},
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
 }
 
 function sortProjects(items: StoredProjectRecord[]): StoredProjectRecord[] {
@@ -666,6 +640,19 @@ export async function getProjectConfig(params: {
     typeof files.piSettingsFile.data.defaultModel === "string"
       ? files.piSettingsFile.data.defaultModel.trim()
       : "";
+  const hasExplicitProjectModel = Boolean(defaultProvider && defaultModel);
+  const inheritedDefault = hasExplicitProjectModel ? null : readDefaultMainModel(files.resolved);
+  const effectiveDefaultProvider = hasExplicitProjectModel
+    ? defaultProvider
+    : inheritedDefault?.provider ?? "";
+  const effectiveDefaultModel = hasExplicitProjectModel
+    ? defaultModel
+    : inheritedDefault?.id ?? "";
+  const effectiveDefaultSource: "project" | "global" | "none" = hasExplicitProjectModel
+    ? "project"
+    : effectiveDefaultProvider && effectiveDefaultModel
+      ? "global"
+      : "none";
 
   return {
     projectPath: files.resolved,
@@ -677,6 +664,9 @@ export async function getProjectConfig(params: {
     instructions,
     defaultProvider,
     defaultModel,
+    effectiveDefaultProvider,
+    effectiveDefaultModel,
+    effectiveDefaultSource,
     defaultPermissionMode,
     runtimeProfile,
     reliabilityMode,
@@ -695,75 +685,6 @@ function isPlainEmptyObject(value: unknown): boolean {
     !Array.isArray(value) &&
     Object.keys(value as Record<string, unknown>).length === 0
   );
-}
-
-/**
- * 读取 PI_CODING_AGENT_DIR 目录下自定义服务商 ID 集合，供隔离环境校验项目覆盖模型时使用。
- */
-function readEnvAgentDirProviderIds(): Set<string> {
-  const providers = new Set<string>();
-  const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (!customAgentDir) return providers;
-  for (const fileName of ["models.json", "models-store.json"]) {
-    const parsed = readJsonObjectSafe(path.join(path.resolve(customAgentDir), fileName));
-    if (!parsed.exists || parsed.error) continue;
-    const rawProviders =
-      parsed.data.providers &&
-      typeof parsed.data.providers === "object" &&
-      !Array.isArray(parsed.data.providers)
-        ? parsed.data.providers
-        : parsed.data;
-    if (rawProviders && typeof rawProviders === "object" && !Array.isArray(rawProviders)) {
-      for (const key of Object.keys(rawProviders)) {
-        if (key.trim()) providers.add(key.trim());
-      }
-    }
-  }
-  return providers;
-}
-
-/**
- * 校验写入项目 `.pi/settings.json` 的显式服务商在当前可用模型列表或模型目录中可解析，
- * 避免写入无法被 CLI 解析的悬空服务商导致启动报 `Unknown provider`。
- */
-async function assertResolvableProjectProvider(params: {
-  provider: string;
-  availableModels: ModelDescriptor[];
-  repoRoot: string;
-}): Promise<void> {
-  const availableList = Array.isArray(params.availableModels) ? params.availableModels : [];
-  if (availableList.some((item) => item.provider === params.provider)) {
-    return;
-  }
-
-  let inCatalog = false;
-  let hasCatalog = false;
-  try {
-    const slotsMod = await importRepoModule<ModelSlotsCatalogModule>(
-      "src/model-slots.mjs",
-      params.repoRoot
-    );
-    const builtinCatalog = slotsMod.loadBuiltinCatalog();
-    const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
-    if (customAgentDir) {
-      const envProviders = readEnvAgentDirProviderIds();
-      hasCatalog = builtinCatalog.size > 0 || envProviders.size > 0;
-      inCatalog = builtinCatalog.has(params.provider) || envProviders.has(params.provider);
-    } else {
-      const fullCatalog = slotsMod.loadModelCatalog();
-      hasCatalog = builtinCatalog.size > 0 || fullCatalog.size > 0;
-      inCatalog = builtinCatalog.has(params.provider) || fullCatalog.has(params.provider);
-    }
-  } catch {
-    // 核心目录加载失败时退回仅按 availableModels 校验
-  }
-
-  if (inCatalog) return;
-  if (availableList.length > 0 || hasCatalog) {
-    throw new Error(
-      `Unknown or unresolvable provider "${params.provider}" cannot be written to project .pi/settings.json; configure this provider in ~/.pi/agent/models.json or select an available model`
-    );
-  }
 }
 
 /**

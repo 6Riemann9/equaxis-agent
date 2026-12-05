@@ -559,17 +559,25 @@ export class AgentBridge {
   }): Promise<void> {
     const prevModel = this.sessionModels.get(params.sessionId);
     const runtime = this.runtimes.get(params.sessionId);
-    if (runtime?.backend.setModel) {
-      try {
-        await runtime.backend.setModel(params.provider, params.modelId);
-        runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
-      } catch (err) {
-        if (prevModel) {
-          this.sessionModels.set(params.sessionId, prevModel);
-        } else {
-          this.sessionModels.delete(params.sessionId);
+    if (runtime) {
+      if (!runtime.backend.setModel) {
+        if (runtime.backend.isAlive()) {
+          throw new Error(
+            `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换模型，请新建会话以应用新模型`
+          );
         }
-        throw err;
+      } else {
+        try {
+          await runtime.backend.setModel(params.provider, params.modelId);
+          runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
+        } catch (err) {
+          if (prevModel) {
+            this.sessionModels.set(params.sessionId, prevModel);
+          } else {
+            this.sessionModels.delete(params.sessionId);
+          }
+          throw err;
+        }
       }
     }
     this.sessionModels.set(params.sessionId, {
@@ -581,17 +589,25 @@ export class AgentBridge {
   async agentSetThinkingLevel(params: { sessionId: string; level: string }): Promise<void> {
     const prevLevel = this.sessionThinkingLevels.get(params.sessionId);
     const runtime = this.runtimes.get(params.sessionId);
-    if (runtime?.backend.setThinkingLevel) {
-      try {
-        await runtime.backend.setThinkingLevel(params.level);
-        runtime.thinkingLevel = params.level;
-      } catch (err) {
-        if (prevLevel !== undefined) {
-          this.sessionThinkingLevels.set(params.sessionId, prevLevel);
-        } else {
-          this.sessionThinkingLevels.delete(params.sessionId);
+    if (runtime) {
+      if (!runtime.backend.setThinkingLevel) {
+        if (runtime.backend.isAlive()) {
+          throw new Error(
+            `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换思考深度，请新建会话以应用新设置`
+          );
         }
-        throw err;
+      } else {
+        try {
+          await runtime.backend.setThinkingLevel(params.level);
+          runtime.thinkingLevel = params.level;
+        } catch (err) {
+          if (prevLevel !== undefined) {
+            this.sessionThinkingLevels.set(params.sessionId, prevLevel);
+          } else {
+            this.sessionThinkingLevels.delete(params.sessionId);
+          }
+          throw err;
+        }
       }
     }
     this.sessionThinkingLevels.set(params.sessionId, params.level);

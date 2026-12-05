@@ -28,6 +28,7 @@ import {
   type AgentBackendState
 } from "./agent-backend.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
+import { buildPiRpcCliArgs } from "./pi-cli-args.js";
 import { ManagedPiRpcClient } from "./pi-rpc-transport.js";
 
 export interface PiRpcClientInstance {
@@ -905,16 +906,7 @@ export class PiRpcAdapter implements AgentBackend {
     ]);
     const cliPath = this.cliPathOverride ?? path.join(this.repoRoot, "scripts", "equaxis.mjs");
     const resolvedCwd = path.resolve(options.cwd);
-    const args: string[] = ["--no-banner"];
-
-    if (options.sessionFile && fs.existsSync(options.sessionFile)) {
-      args.push("--session", options.sessionFile);
-    } else if (/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(options.sessionId)) {
-      args.push("--session-id", options.sessionId);
-    }
-    if (Array.isArray(options.args) && options.args.length > 0) {
-      args.push(...options.args);
-    }
+    const args = buildPiRpcCliArgs(options);
 
     const rpc = new RpcClient({
       cliPath,
