@@ -550,12 +550,14 @@ export function createManagedSessionRegistry({
     if (!entry.isRunning) {
       entry.runStartedAtMs = Date.now();
     }
+    const streamingBehavior =
+      rawParams.streamingBehavior || (entry.isRunning ? "steer" : undefined);
     const promptResult = await entry.backend.prompt({
       message: rawParams.message,
       ...(Array.isArray(rawParams.images) && rawParams.images.length > 0
         ? { images: rawParams.images }
         : {}),
-      ...(rawParams.streamingBehavior ? { streamingBehavior: rawParams.streamingBehavior } : {})
+      ...(streamingBehavior ? { streamingBehavior } : {})
     });
     const disposition =
       typeof promptResult === "string"

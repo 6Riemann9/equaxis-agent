@@ -1,16 +1,17 @@
 import React from "react";
 import {
   AlertTriangle,
-  Bot,
   GitBranch,
   GitCompareArrows,
   Loader2,
+  MessagesSquare,
   PowerOff,
   Skull
 } from "lucide-react";
 import type { ModelDescriptor, SwarmWorkerCard, SwarmWorkerState } from "@shared/protocol";
 import type { Locale } from "../../lib/i18n";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
+import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
 export interface SwarmRosterListProps {
   workers: SwarmWorkerCard[];
@@ -24,6 +25,8 @@ export interface SwarmRosterListProps {
   onInspectDiff: (workerName: string) => void;
   onKillWorker: (workerName: string, force?: boolean) => void;
   onMentionWorker?: (workerName: string) => void;
+  onOpenWorkerSession?: (worker: SwarmWorkerCard) => void;
+  hasWorkerSession?: (worker: SwarmWorkerCard) => boolean;
 }
 
 const WORKER_STATE_META: Record<
@@ -68,24 +71,56 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
   onSwitchModel,
   onInspectDiff,
   onKillWorker,
-  onMentionWorker
+  onMentionWorker,
+  onOpenWorkerSession,
+  hasWorkerSession
 }) => {
   const isZh = locale === "zh";
+  const activeCount = workers.filter((w) => w.state === "working" || w.state === "waiting").length;
+
+  const coordinatorBanner = (
+    <div
+      data-testid="swarm-coordinator-card"
+      className="flex items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-2"
+    >
+      <PixelBeeAvatar name="coordinator" state="active" size={30} framed />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+            {isZh ? "协调者" : "Coordinator"}
+          </span>
+          <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[9.5px] text-[var(--accent-primary)]">
+            @coordinator
+          </span>
+        </div>
+        <p className="truncate text-[11px] text-[var(--text-muted)]">
+          {workers.length === 0
+            ? isZh
+              ? "等待拆解任务并派发彩色像素小蜜蜂 Worker"
+              : "Ready to coordinate multi-agent pixel bee workers"
+            : isZh
+              ? `统筹 ${workers.length} 只小蜜蜂成员 · ${activeCount} 只活跃协防`
+              : `Coordinating ${workers.length} bee workers · ${activeCount} active`}
+        </p>
+      </div>
+    </div>
+  );
 
   if (workers.length === 0) {
     return (
-      <div
-        data-testid="swarm-roster-list"
-        className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 p-6 text-center text-[12px] text-[var(--text-muted)]"
-      >
-        <Bot className="mb-2 h-5 w-5 opacity-70" />
-        <span>{isZh ? "当前尚未拉起任何命名 Worker" : "No named workers spawned yet"}</span>
+      <div data-testid="swarm-roster-list" className="space-y-2">
+        {coordinatorBanner}
+        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 p-6 text-center text-[12px] text-[var(--text-muted)]">
+          <PixelBeeAvatar name="scout-1" state="waiting" size={32} framed className="mb-2" />
+          <span>{isZh ? "当前尚未拉起任何命名 Worker" : "No named workers spawned yet"}</span>
+        </div>
       </div>
     );
   }
 
   return (
     <div data-testid="swarm-roster-list" className="space-y-2">
+      {coordinatorBanner}
       {workers.map((worker) => {
         const meta = WORKER_STATE_META[worker.state] ?? WORKER_STATE_META.waiting;
         const isKilled = worker.state === "killed";
@@ -121,30 +156,33 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                   : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 hover:border-[var(--border-strong)]"
             }`}
           >
-            {/* 头部：Worker 名称 + 父子归属 + 四态胶囊 */}
+            {/* 头部：像素小蜜蜂头像 + Worker 名称 + 父子归属 + 四态胶囊 */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onMentionWorker?.(worker.name)}
-                  title={isZh ? `点击在消息板 @${worker.name}` : `Mention @${worker.name}`}
-                  className={`truncate font-mono text-[12px] font-semibold hover:text-[var(--accent-primary)] ${
-                    isKilled ? "text-[var(--text-muted)] line-through" : "text-[var(--text-primary)]"
-                  }`}
-                >
-                  @{worker.name}
-                </button>
-                {worker.parent && (
-                  <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                    ↳ {worker.parent}
-                    {typeof worker.depth === "number" ? ` · d${worker.depth}` : ""}
-                  </span>
-                )}
-                {worker.workspaceMode && (
-                  <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-secondary)]">
-                    {worker.workspaceMode}
-                  </span>
-                )}
+              <div className="flex min-w-0 items-center gap-2">
+                <PixelBeeAvatar name={worker.name} state={worker.state} size={24} framed />
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onMentionWorker?.(worker.name)}
+                    title={isZh ? `点击在消息板 @${worker.name}` : `Mention @${worker.name}`}
+                    className={`truncate font-mono text-[12px] font-semibold hover:text-[var(--accent-primary)] ${
+                      isKilled ? "text-[var(--text-muted)] line-through" : "text-[var(--text-primary)]"
+                    }`}
+                  >
+                    @{worker.name}
+                  </button>
+                  {worker.parent && (
+                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                      ↳ {worker.parent}
+                      {typeof worker.depth === "number" ? ` · d${worker.depth}` : ""}
+                    </span>
+                  )}
+                  {worker.workspaceMode && (
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-secondary)]">
+                      {worker.workspaceMode}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <span
@@ -250,6 +288,19 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                {onOpenWorkerSession && (hasWorkerSession ? hasWorkerSession(worker) : Boolean(worker.sessionId)) && (
+                  <button
+                    type="button"
+                    data-testid={`swarm-open-session-${worker.name}`}
+                    onClick={() => onOpenWorkerSession(worker)}
+                    title={isZh ? `点进查看 @${worker.name} 的完整子对话` : `Open @${worker.name} session`}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+                  >
+                    <MessagesSquare className="h-3 w-3" />
+                    <span>{isZh ? "查看对话" : "Chat"}</span>
+                  </button>
+                )}
+
                 {hasDiffChanges && (
                   <button
                     type="button"

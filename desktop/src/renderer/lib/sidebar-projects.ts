@@ -3,6 +3,7 @@ import type {
   RegisteredProjectItem,
   SessionMetaOverride
 } from "@shared/protocol";
+import { isSwarmWorkerSession } from "./swarm-sessions";
 
 /** 侧边栏项目折叠状态持久化存储键 */
 export const SIDEBAR_COLLAPSED_STORAGE_KEY = "equaxis.sidebar.collapsedGroups.v1";
@@ -34,8 +35,12 @@ export interface SidebarProjectGroup {
   totalCount: number;
   /** 组内正在运行中的会话数量 */
   runningCount: number;
-  /** 组内会话列表 */
+  /** 组内普通会话列表 */
   items: DesktopSessionInfo[];
+  /** 收纳隐藏于折叠入口内的 Swarm Worker 子会话列表 */
+  swarmItems?: DesktopSessionInfo[];
+  /** 正在运行中的 Swarm Worker 子会话数 */
+  swarmRunningCount?: number;
   /** 来源为注册表项目时附带的完整项目元数据 */
   registeredProject?: RegisteredProjectItem;
 }
@@ -178,9 +183,11 @@ export function buildSidebarProjectGroups(
   const q = typeof searchQuery === "string" ? searchQuery.trim().toLowerCase() : "";
 
   if (sessionGroupBy === "recent") {
-    const items = q
+    const matched = q
       ? sessions.filter((s) => sessionMatchesQuery(s, q, sessionMeta))
       : [...sessions];
+    const items = matched.filter((s) => !isSwarmWorkerSession(s));
+    const swarmItems = matched.filter((s) => isSwarmWorkerSession(s));
     return [
       {
         key: "__all__",
@@ -193,7 +200,13 @@ export function buildSidebarProjectGroups(
         lastOpenedAt: Date.now(),
         totalCount: items.length,
         runningCount: items.filter((s) => s.isRunning).length,
-        items
+        items,
+        ...(swarmItems.length > 0
+          ? {
+              swarmItems,
+              swarmRunningCount: swarmItems.filter((s) => s.isRunning).length
+            }
+          : {})
       }
     ];
   }
@@ -232,6 +245,8 @@ export function buildSidebarProjectGroups(
       totalCount: 0,
       runningCount: 0,
       items: [],
+      swarmItems: [],
+      swarmRunningCount: 0,
       registeredProject: project
     });
   }
@@ -259,7 +274,9 @@ export function buildSidebarProjectGroups(
         lastOpenedAt: Date.now(),
         totalCount: 0,
         runningCount: 0,
-        items: []
+        items: [],
+        swarmItems: [],
+        swarmRunningCount: 0
       });
     }
   }
@@ -269,12 +286,23 @@ export function buildSidebarProjectGroups(
     (a, b) => b.length - a.length
   );
   const unassignedItems: DesktopSessionInfo[] = [];
+  const unassignedSwarmItems: DesktopSessionInfo[] = [];
 
   for (const session of sessions) {
+    const isSwarmChild = isSwarmWorkerSession(session);
+    const pushIntoGroup = (targetGroup: SidebarProjectGroup) => {
+      if (isSwarmChild) {
+        if (!targetGroup.swarmItems) targetGroup.swarmItems = [];
+        targetGroup.swarmItems.push(session);
+      } else {
+        targetGroup.items.push(session);
+      }
+    };
+
     const sessionNorm = normalizeProjectPathKey(session.cwd);
     const exactGroup = sessionNorm ? groupByNormPath.get(sessionNorm) : undefined;
     if (exactGroup) {
-      exactGroup.items.push(session);
+      pushIntoGroup(exactGroup);
       continue;
     }
 
@@ -282,38 +310,57 @@ export function buildSidebarProjectGroups(
     if (prefixKey) {
       const parentGroup = groupByNormPath.get(prefixKey);
       if (parentGroup) {
-        parentGroup.items.push(session);
+        pushIntoGroup(parentGroup);
         continue;
       }
     }
 
-    unassignedItems.push(session);
+    if (isSwarmChild) {
+      unassignedSwarmItems.push(session);
+    } else {
+      unassignedItems.push(session);
+    }
   }
 
   // 4. 应用搜索过滤与统计计数更新
   const visibleProjectGroups: SidebarProjectGroup[] = [];
   for (const group of groupByNormPath.values()) {
+    const rawSwarmItems = group.swarmItems ?? [];
     if (q) {
       const groupMatched =
         group.label.toLowerCase().includes(q) ||
         group.path.toLowerCase().includes(q) ||
         normalizeProjectPathKey(group.path).includes(q);
       const matchedItems = group.items.filter((s) => sessionMatchesQuery(s, q, sessionMeta));
-      if (!groupMatched && matchedItems.length === 0) {
+      const matchedSwarm = rawSwarmItems.filter((s) => sessionMatchesQuery(s, q, sessionMeta));
+      if (!groupMatched && matchedItems.length === 0 && matchedSwarm.length === 0) {
         continue;
       }
       const nextItems = groupMatched ? group.items : matchedItems;
+      const nextSwarm = groupMatched ? rawSwarmItems : matchedSwarm;
       visibleProjectGroups.push({
         ...group,
         items: nextItems,
         totalCount: nextItems.length,
-        runningCount: nextItems.filter((s) => s.isRunning).length
+        runningCount: nextItems.filter((s) => s.isRunning).length,
+        ...(nextSwarm.length > 0
+          ? {
+              swarmItems: nextSwarm,
+              swarmRunningCount: nextSwarm.filter((s) => s.isRunning).length
+            }
+          : { swarmItems: undefined, swarmRunningCount: 0 })
       });
     } else {
       visibleProjectGroups.push({
         ...group,
         totalCount: group.items.length,
-        runningCount: group.items.filter((s) => s.isRunning).length
+        runningCount: group.items.filter((s) => s.isRunning).length,
+        ...(rawSwarmItems.length > 0
+          ? {
+              swarmItems: rawSwarmItems,
+              swarmRunningCount: rawSwarmItems.filter((s) => s.isRunning).length
+            }
+          : { swarmItems: undefined, swarmRunningCount: 0 })
       });
     }
   }
@@ -331,8 +378,11 @@ export function buildSidebarProjectGroups(
   const finalUnassignedItems = q
     ? unassignedItems.filter((s) => sessionMatchesQuery(s, q, sessionMeta))
     : unassignedItems;
+  const finalUnassignedSwarm = q
+    ? unassignedSwarmItems.filter((s) => sessionMatchesQuery(s, q, sessionMeta))
+    : unassignedSwarmItems;
 
-  if (finalUnassignedItems.length > 0) {
+  if (finalUnassignedItems.length > 0 || finalUnassignedSwarm.length > 0) {
     visibleProjectGroups.push({
       key: "__unassigned__",
       kind: "unassigned",
@@ -344,7 +394,13 @@ export function buildSidebarProjectGroups(
       lastOpenedAt: 0,
       totalCount: finalUnassignedItems.length,
       runningCount: finalUnassignedItems.filter((s) => s.isRunning).length,
-      items: finalUnassignedItems
+      items: finalUnassignedItems,
+      ...(finalUnassignedSwarm.length > 0
+        ? {
+            swarmItems: finalUnassignedSwarm,
+            swarmRunningCount: finalUnassignedSwarm.filter((s) => s.isRunning).length
+          }
+        : {})
     });
   }
 

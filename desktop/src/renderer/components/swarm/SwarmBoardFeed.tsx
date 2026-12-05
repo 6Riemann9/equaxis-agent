@@ -3,6 +3,7 @@ import { ArrowUp, Filter, MessageSquare } from "lucide-react";
 import type { SwarmBoardMessage, SwarmWorkerCard } from "@shared/protocol";
 import type { Locale } from "../../lib/i18n";
 import { useImeSafeEnter } from "../../lib/useImeSafeEnter";
+import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
 export interface SwarmBoardFeedProps {
   messages: SwarmBoardMessage[];
@@ -129,13 +130,14 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
               type="button"
               data-testid={`swarm-board-filter-${name}`}
               onClick={() => setAgentFilter(agentFilter === name ? "__all__" : name)}
-              className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
                 agentFilter === name
                   ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-primary)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
-              @{name}
+              <PixelBeeAvatar name={name} size={13} />
+              <span>@{name}</span>
             </button>
           ))}
         </div>
@@ -170,9 +172,10 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
                     <button
                       type="button"
                       onClick={() => appendMentionChip(msg.agent)}
-                      className={`rounded border px-1.5 py-0.2 font-mono text-[10.5px] font-medium ${senderTone}`}
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.2 font-mono text-[10.5px] font-medium ${senderTone}`}
                     >
-                      @{msg.agent}
+                      <PixelBeeAvatar name={msg.agent} size={14} />
+                      <span>@{msg.agent}</span>
                     </button>
                     {msg.msgKind && (
                       <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
@@ -206,9 +209,10 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
                   key={w.name}
                   type="button"
                   onClick={() => appendMentionChip(w.name)}
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[var(--text-secondary)] hover:border-[var(--accent-primary)]/45 hover:text-[var(--accent-primary)]"
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[var(--text-secondary)] hover:border-[var(--accent-primary)]/45 hover:text-[var(--accent-primary)]"
                 >
-                  @{w.name}
+                  <PixelBeeAvatar name={w.name} state={w.state} size={13} />
+                  <span>@{w.name}</span>
                 </button>
               ))}
           </div>

@@ -376,6 +376,7 @@ export interface SessionSlice {
       images?: PromptImageAttachment[];
       displayAttachments?: ChatMessageAttachment[];
       promptPrefix?: string;
+      streamingBehavior?: "steer" | "followUp";
     }
   ) => Promise<boolean | void>;
   abortAgent: () => Promise<void>;

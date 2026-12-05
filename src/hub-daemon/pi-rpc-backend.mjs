@@ -14,6 +14,7 @@ import {
   parseApprovalMetaFallback,
   parseEquaxisStatusPayload,
   pickSelectOptionForDecision,
+  sendPromptRpcWithAutoSteer,
   summarizeToolArgs
 } from "./rpc-helpers.mjs";
 
@@ -673,19 +674,10 @@ export function createDefaultPiRpcSessionBackend({
       stopping = false;
     },
     async prompt(params) {
-      const resp = await sendRpc({
-        type: "prompt",
-        message: String(params?.message ?? ""),
-        ...(Array.isArray(params?.images) && params.images.length > 0
-          ? { images: params.images }
-          : {}),
-        ...(params?.streamingBehavior ? { streamingBehavior: params.streamingBehavior } : {})
-      });
-      if (!resp.success) {
-        throw new Error(resp.error || "Pi RPC prompt failed");
-      }
+      const { resp, streamingBehavior } = await sendPromptRpcWithAutoSteer(sendRpc, params, isRunning);
+      if (!resp.success) throw new Error(resp.error || "Pi RPC prompt failed");
       const disposition = resp.data?.disposition ?? "started";
-      if (disposition === "started" && !isRunning) {
+      if ((disposition === "started" || Boolean(streamingBehavior)) && !isRunning) {
         isRunning = true;
         emit({ sessionId, type: "status", isRunning: true });
       }
@@ -694,7 +686,7 @@ export function createDefaultPiRpcSessionBackend({
     async abort() {
       clearPendingApprovals();
       if (api.isAlive()) {
-        const resp = await sendRpc({ type: "abort" }, 5000).catch(() => null);
+        const resp = await sendRpc({ type: "abort" }, 3000).catch(() => null);
         if (resp && resp.success === false) {
           throw new Error(resp.error || "Pi RPC abort failed");
         }

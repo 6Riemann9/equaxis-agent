@@ -63,7 +63,7 @@ async function compileModules() {
 }
 
 const { teleportMod, runtimeMod } = await compileModules();
-const { TeleportService, TeleportServiceError } = teleportMod;
+const { TeleportService, TeleportServiceError, resolveTeleportCliPrefix } = teleportMod;
 const { DesktopRuntime } = runtimeMod;
 
 function makeTempDir(t, prefix = "equaxis-desktop-teleport-") {
@@ -101,7 +101,10 @@ test("TeleportService 跨端移交 seq 递增、expectedSeq 冲突拦截与僵�
   assert.equal(r1.ok, true);
   assert.equal(r1.seq, 1);
   assert.equal(r1.lock.holder, "cli");
-  assert.match(r1.command, /equaxis teleport desktop-sess-01 --to cli --expected-seq 1/);
+  assert.match(
+    r1.command,
+    /^(?:equaxis|node\s+(?:"[^"]*scripts[\\/]equaxis\.mjs"|[^\s]*scripts[\\/]equaxis\.mjs)) teleport desktop-sess-01 --to cli --expected-seq 1/
+  );
 
   const r2 = await service.teleportSession({
     sessionId: sid,
@@ -318,4 +321,130 @@ test("DesktopRuntime.invokeRpc 集成 sessionTeleport / Status / Release 与 age
   assert.equal(okRelease.released, true);
   assert.equal(okRelease.lock.locked, false);
   assert.equal(okRelease.seq, 1);
+});
+
+test("resolveTeleportCliPrefix 与 TeleportService 智能前缀探测及源码回退", async (t) => {
+  // 1. 虚拟 PATH 中存在 equaxis.cmd (Windows) 或 equaxis (POSIX) 时返回 "equaxis"
+  const winPrefixWithGlobal = resolveTeleportCliPrefix({
+    platform: "win32",
+    envPath: '"C:\\npm-bin";C:\\Windows\\System32',
+    repoRoot: "D:\\repo\\equaxis-agent",
+    existsSyncImpl: (target) => target === "C:\\npm-bin\\equaxis.cmd"
+  });
+  assert.equal(winPrefixWithGlobal, "equaxis");
+
+  const posixPrefixWithGlobal = resolveTeleportCliPrefix({
+    platform: "linux",
+    envPath: "/usr/local/bin:/usr/bin",
+    repoRoot: "/opt/equaxis-agent",
+    existsSyncImpl: (target) => target === "/usr/local/bin/equaxis"
+  });
+  assert.equal(posixPrefixWithGlobal, "equaxis");
+
+  // 2. 无全局 equaxis 但存在 scripts/equaxis.mjs 时回退为 node <scriptPath>
+  const winFallback = resolveTeleportCliPrefix({
+    platform: "win32",
+    envPath: "",
+    repoRoot: "D:\\repo\\equaxis-agent",
+    existsSyncImpl: (target) => target === "D:\\repo\\equaxis-agent\\scripts\\equaxis.mjs"
+  });
+  assert.equal(winFallback, "node D:\\repo\\equaxis-agent\\scripts\\equaxis.mjs");
+
+  // 3. 含空格的路径自动包裹双引号（Windows & POSIX）
+  const winQuotedFallback = resolveTeleportCliPrefix({
+    platform: "win32",
+    envPath: "",
+    repoRoot: "C:\\Users\\Demo User\\equaxis-agent",
+    existsSyncImpl: (target) =>
+      target === "C:\\Users\\Demo User\\equaxis-agent\\scripts\\equaxis.mjs"
+  });
+  assert.equal(
+    winQuotedFallback,
+    'node "C:\\Users\\Demo User\\equaxis-agent\\scripts\\equaxis.mjs"'
+  );
+
+  const posixQuotedFallback = resolveTeleportCliPrefix({
+    platform: "linux",
+    envPath: "",
+    repoRoot: "/tmp/equaxis workspace",
+    existsSyncImpl: (target) => target === "/tmp/equaxis workspace/scripts/equaxis.mjs"
+  });
+  assert.equal(posixQuotedFallback, 'node "/tmp/equaxis workspace/scripts/equaxis.mjs"');
+
+  // 4. 既无全局 equaxis 又找不到 scripts/equaxis.mjs 时兜底返回 "equaxis"
+  const missingBoth = resolveTeleportCliPrefix({
+    platform: "linux",
+    envPath: "",
+    repoRoot: "/tmp/nonexistent-equaxis",
+    existsSyncImpl: () => false
+  });
+  assert.equal(missingBoth, "equaxis");
+
+  // 5. TeleportService 成功分支与冲突分支均保持前缀一致性
+  const stateDirGlobal = makeTempDir(t, "equaxis-tp-global-");
+  const serviceWithGlobal = new TeleportService({
+    stateDir: stateDirGlobal,
+    platform: "linux",
+    envPath: "/usr/local/bin",
+    repoRoot: "/opt/equaxis-agent",
+    existsSyncImpl: (target) => target === "/usr/local/bin/equaxis"
+  });
+
+  const gOk = await serviceWithGlobal.teleportSession({
+    sessionId: "prefix-global-01",
+    target: "cli",
+    expectedSeq: 0
+  });
+  assert.equal(gOk.ok, true);
+  assert.match(gOk.command, /^equaxis teleport prefix-global-01 --to cli --expected-seq 1$/);
+  assert.match(gOk.commands.cli, /^equaxis teleport /);
+  assert.match(gOk.commands.pwa, /^equaxis teleport /);
+
+  const gConflict = await serviceWithGlobal.teleportSession({
+    sessionId: "prefix-global-01",
+    target: "pwa",
+    expectedSeq: 0
+  });
+  assert.equal(gConflict.ok, false);
+  assert.equal(gConflict.code, "TELEPORT_SEQ_CONFLICT");
+  assert.match(gConflict.command, /^equaxis teleport prefix-global-01 --to pwa --expected-seq 1$/);
+  assert.match(gConflict.commands.cli, /^equaxis teleport /);
+
+  const stateDirFallback = makeTempDir(t, "equaxis-tp-fallback-");
+  const spaceRepoRoot = "/tmp/equaxis workspace";
+  const expectedScript = "/tmp/equaxis workspace/scripts/equaxis.mjs";
+  const serviceFallback = new TeleportService({
+    stateDir: stateDirFallback,
+    platform: "linux",
+    envPath: "",
+    repoRoot: spaceRepoRoot,
+    existsSyncImpl: (target) => target === expectedScript
+  });
+
+  const fOk = await serviceFallback.teleportSession({
+    sessionId: "prefix-fallback-01",
+    target: "cli",
+    expectedSeq: 0
+  });
+  assert.equal(fOk.ok, true);
+  assert.equal(
+    fOk.command,
+    `node "${expectedScript}" teleport prefix-fallback-01 --to cli --expected-seq 1`
+  );
+  assert.match(fOk.commands.cli, new RegExp(`^node "${expectedScript}" teleport `));
+  assert.match(fOk.commands.pwa, new RegExp(`^node "${expectedScript}" teleport `));
+
+  const fConflict = await serviceFallback.teleportSession({
+    sessionId: "prefix-fallback-01",
+    target: "pwa",
+    expectedSeq: 0
+  });
+  assert.equal(fConflict.ok, false);
+  assert.equal(fConflict.code, "TELEPORT_SEQ_CONFLICT");
+  assert.equal(
+    fConflict.command,
+    `node "${expectedScript}" teleport prefix-fallback-01 --to pwa --expected-seq 1`
+  );
+  assert.match(fConflict.commands.cli, new RegExp(`^node "${expectedScript}" teleport `));
+  assert.match(fConflict.commands.pwa, new RegExp(`^node "${expectedScript}" teleport `));
 });

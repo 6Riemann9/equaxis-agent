@@ -512,10 +512,13 @@ test("Hub HTTP /swarms/*、SwarmClient CLI 惰性自托管与 .pi/extensions/swa
 
   const { default: swarmExt } = await import("../.pi/extensions/swarm.ts");
   const tools = new Map();
+  const commands = new Map();
   const handlers = new Map();
   const statusCalls = [];
+  const notifyCalls = [];
   swarmExt({
     registerTool(def) { tools.set(def.name, def); },
+    registerCommand(name, def) { commands.set(name, def); },
     on(ev, fn) {
       if (!handlers.has(ev)) handlers.set(ev, []);
       handlers.get(ev).push(fn);
@@ -525,11 +528,17 @@ test("Hub HTTP /swarms/*、SwarmClient CLI 惰性自托管与 .pi/extensions/swa
   for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
     assert.ok(tools.has(name), `missing tool ${name}`);
   }
+  assert.ok(commands.has("swarm"), "missing /swarm command");
   const fakeCtx = {
     cwd: projectDir,
-    ui: { setStatus: (k, v) => statusCalls.push({ k, v }) },
+    ui: {
+      setStatus: (k, v) => statusCalls.push({ k, v }),
+      notify: (msg, level) => notifyCalls.push({ msg, level })
+    },
     sessionManager: { getSessionId: () => "coord-sess", getSessionFile: () => undefined }
   };
+  await commands.get("swarm").handler("status", fakeCtx);
+  assert.ok(notifyCalls.some((n) => n.msg.includes("Swarm")), "/swarm handler must emit status summary");
   await tools.get("swarm").execute("tc1", { action: "status" }, undefined, undefined, fakeCtx);
   await tools.get("post_message").execute("tc2", { text: "@builder update" }, undefined, undefined, fakeCtx);
   const decoded = statusCalls.map((s) => decodeWorkspaceEvent(s.v));

@@ -40,7 +40,8 @@ import {
   ComposerSlashMenu,
   filterSlashCommands,
   getBuiltinSlashCommands,
-  mergeSlashCommands
+  mergeSlashCommands,
+  parseSwarmSlashCommand
 } from "./composer/ComposerSlashMenu";
 import {
   ComposerVoiceButton,
@@ -64,6 +65,7 @@ type PopoverKind = "plus" | "perm" | "model" | "context" | ComposerEnvMenuKind |
 export interface ComposerSubmitDeps {
   mode: "code" | "chat";
   isZh: boolean;
+  isRunning?: boolean;
   activeSessionId: string | null;
   activeMessagesCount: number;
   composerDraft: string;
@@ -77,6 +79,7 @@ export interface ComposerSubmitDeps {
   sendPrompt: SessionSlice["sendPrompt"];
   compactSession: SessionSlice["compactSession"];
   setPermissionMode: SessionSlice["setPermissionMode"];
+  openSwarmPane?: () => void;
   readPermissionNotice?: () => string | null;
   onSubmitted?: () => void;
 }
@@ -141,18 +144,32 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
     }
   }
 
+  const swarmCmd = parseSwarmSlashCommand(text, deps.isZh);
+  if (swarmCmd.matched) {
+    deps.openSwarmPane?.();
+    if (swarmCmd.openOnly) {
+      return finishSuccess(false);
+    }
+  }
+
+  const finalText = swarmCmd.matched ? swarmCmd.promptText : text;
   const promptImages = extractPromptImages(prevAttachments);
   const displayAttachments = toChatMessageAttachments(prevAttachments);
-  const promptPrefix = formatAttachmentPromptPrefix(prevAttachments);
+  const basePromptPrefix = formatAttachmentPromptPrefix(prevAttachments);
+  const promptPrefix =
+    swarmCmd.matched && swarmCmd.promptPrefix
+      ? [swarmCmd.promptPrefix, basePromptPrefix].filter(Boolean).join("\n\n")
+      : basePromptPrefix;
   const sendFallback = deps.isZh
     ? "消息发送失败，草稿与附件已保留，请检查后重试。"
     : "Failed to send prompt. Your draft and attachments have been preserved.";
 
   try {
-    const result = await deps.sendPrompt(text, deps.mode === "chat" ? [] : undefined, {
+    const result = await deps.sendPrompt(finalText, deps.mode === "chat" ? [] : undefined, {
       images: promptImages.length > 0 ? promptImages : undefined,
       displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
-      promptPrefix: promptPrefix || undefined
+      promptPrefix: promptPrefix || undefined,
+      streamingBehavior: deps.isRunning ? "steer" : undefined
     });
     if (result === false) {
       return failAndRestore(deps.readPermissionNotice?.() || sendFallback, true);
@@ -443,25 +460,12 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     setSubmitting(true);
     try {
       await executeComposerSubmit({
-        mode,
-        isZh,
-        activeSessionId,
-        activeMessagesCount: activeMessages.length,
-        composerDraft,
-        attachments,
-        reviewCommentsCount: reviewComments.length,
-        setComposerDraft,
-        setAttachments,
-        setAttachmentErrors,
-        setSubmitError,
-        closeMenus: () => {
-          setAtState((prev) => ({ ...prev, open: false }));
-          setSlashState((prev) => ({ ...prev, open: false }));
-          setOpenMenu(null);
-        },
-        sendPrompt,
-        compactSession,
-        setPermissionMode,
+        mode, isZh, isRunning, activeSessionId, activeMessagesCount: activeMessages.length,
+        composerDraft, attachments, reviewCommentsCount: reviewComments.length,
+        setComposerDraft, setAttachments, setAttachmentErrors, setSubmitError,
+        closeMenus: () => { setAtState((p) => ({ ...p, open: false })); setSlashState((p) => ({ ...p, open: false })); setOpenMenu(null); },
+        sendPrompt, compactSession, setPermissionMode,
+        openSwarmPane: () => { const st = useDesktopStore.getState(); st.setTopMode("code"); st.openPane("swarm"); void st.loadSwarmsList(st.cwd || undefined); },
         readPermissionNotice: () => useDesktopStore.getState().permissionNotice,
         onSubmitted
       });
@@ -474,7 +478,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const composerIme = useImeSafeEnter<HTMLTextAreaElement>({
     allowShiftEnter: true,
     onEnter: () => {
-      if (!isRunning && !submittingRef.current) {
+      if (!submittingRef.current) {
         void handleSubmit();
       }
     }
@@ -683,7 +687,14 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               onFocus={() => setOpenMenu(null)}
               onKeyDown={handleComposerKeyDown}
               onPaste={handlePaste}
-              placeholder={placeholder ?? translate(locale, "composerPlaceholder")}
+              placeholder={
+                placeholder ??
+                (isRunning
+                  ? isZh
+                    ? "Agent 回答中，输入消息按 Enter 随时插话引导…"
+                    : "Agent is replying — press Enter to steer…"
+                  : translate(locale, "composerPlaceholder"))
+              }
               className="max-h-[200px] min-h-[32px] flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-[22px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
             />
 
@@ -697,16 +708,31 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
             )}
 
             {isRunning ? (
-              <button
-                type="button"
-                data-testid="composer-stop-btn"
-                onClick={() => void abortAgent()}
-                title={translate(locale, "stop")}
-                aria-label={translate(locale, "stop")}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-              >
-                <Square className="h-3.5 w-3.5 fill-current" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                {canSubmit && (
+                  <button
+                    type="button"
+                    data-testid="composer-steer-btn"
+                    onClick={() => void handleSubmit()}
+                    disabled={submitting}
+                    title={isZh ? "插话发送（Enter）" : "Steer agent (Enter)"}
+                    aria-label={isZh ? "插话发送" : "Steer agent"}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <CornerDownLeft className="h-4 w-4" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="composer-stop-btn"
+                  onClick={() => void abortAgent()}
+                  title={translate(locale, "stop")}
+                  aria-label={translate(locale, "stop")}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                </button>
+              </div>
             ) : (
               <button
                 type="button"

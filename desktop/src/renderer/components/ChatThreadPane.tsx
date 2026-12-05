@@ -20,6 +20,7 @@ import {
   type McpAppResourceInput
 } from "../lib/mcp-apps";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
+import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } from "../lib/swarm-sessions";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatApprovalsBar } from "./ChatApprovalsBar";
@@ -35,8 +36,16 @@ import {
   NerdToolIcon
 } from "./NerdIcons";
 import { PlanConfirmationCard } from "./PlanConfirmationCard";
+import {
+  isSwarmToolName,
+  SwarmMessageActionBanner,
+  SwarmToolOpenPill,
+  SwarmWorkerSessionBanner
+} from "./swarm/SwarmLaunchCard";
 import { TodoProgressDock } from "./TodoProgressDock";
 import { UserAvatar } from "./UserAvatar";
+
+let lastVisitedMainSessionId: string | null = null;
 
 // 仅在工具结果出现 ui:// 资源且卡片处于展开态时按需加载 MCP App 安全沙箱视图
 const McpAppSandboxView = React.lazy(() =>
@@ -233,6 +242,7 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         </button>
 
         <div className="flex shrink-0 items-center gap-2.5">
+          {isSwarmToolName(tool.name) && <SwarmToolOpenPill tool={tool} isZh={isZh} />}
           {toolFileTarget ? (
             <button
               type="button"
@@ -698,6 +708,10 @@ const MessageRow: React.FC<{
 
       {message.text && <MarkdownContent text={message.text} />}
 
+      {message.tools?.some((t) => isSwarmToolName(t.name)) && (
+        <SwarmMessageActionBanner tools={message.tools} isZh={locale === "zh"} />
+      )}
+
       {/* Interactive Plan Confirmation Card */}
       {message.planPending && !message.streaming && (
         <PlanConfirmationCard
@@ -737,10 +751,22 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
+  const selectSession = useDesktopStore((s) => s.selectSession);
   const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
 
   const targetSessionId = sessionIdProp ?? activeSessionId;
   const targetSession = sessions.find((s) => s.id === targetSessionId) ?? null;
+  const parsedSwarmWorker = useMemo(() => parseSwarmWorkerSession(targetSession), [targetSession]);
+  if (!isSplitCompare && targetSession && !isSwarmWorkerSession(targetSession)) {
+    lastVisitedMainSessionId = targetSession.id;
+  }
+  const returnMainSession = useMemo(
+    () =>
+      parsedSwarmWorker
+        ? findReturnMainSession(sessions, targetSession, lastVisitedMainSessionId)
+        : null,
+    [parsedSwarmWorker, sessions, targetSession]
+  );
   const messages = useMemo(
     () => (targetSessionId ? messagesBySession[targetSessionId] ?? [] : []),
     [targetSessionId, messagesBySession]
@@ -858,6 +884,16 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
+      )}
+
+      {/* Swarm Worker 子会话防迷路返回条 */}
+      {!isSplitCompare && parsedSwarmWorker && (
+        <SwarmWorkerSessionBanner
+          parsed={parsedSwarmWorker}
+          returnTarget={returnMainSession}
+          isZh={locale === "zh"}
+          onReturnMain={(s) => void selectSession(s)}
+        />
       )}
 
       {/* Plan Mode Sticky Amber Guardrail Banner */}

@@ -497,6 +497,77 @@ test("D4: executeComposerSubmit 在 sendPrompt 抛错或返回 false 时完整�
   assert.equal(submittedCount, 1);
 });
 
+test("D4: 运行中支持插话发送，自动透传 streamingBehavior='steer' 且动态呈现 composer-steer-btn", async () => {
+  const { useDesktopStore, ComposerBox, executeComposerSubmit } = await loadUiBundle();
+
+  let capturedOpts = null;
+  let steerDraft = "请优先检查边界条件";
+  const okSteer = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    isRunning: true,
+    activeSessionId: "s-running-1",
+    activeMessagesCount: 2,
+    composerDraft: steerDraft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      steerDraft = v;
+    },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: () => {},
+    closeMenus: () => {},
+    sendPrompt: async (_text, _comments, opts) => {
+      capturedOpts = opts;
+      return true;
+    },
+    compactSession: async () => true,
+    setPermissionMode: async () => {}
+  });
+  assert.equal(okSteer, true);
+  assert.equal(steerDraft, "");
+  assert.equal(capturedOpts?.streamingBehavior, "steer");
+
+  const prevState = useDesktopStore.getState();
+  try {
+    const runningSession = {
+      id: "s-running-ui",
+      path: "/tmp/s-running-ui.jsonl",
+      cwd: repoRoot,
+      name: "运行中测试会话",
+      createdAt: "2026-12-06T00:00:00Z",
+      updatedAt: "2026-12-06T00:01:00Z",
+      isRunning: true
+    };
+    // 1. 运行中且草稿为空：仅显示停止按钮
+    useDesktopStore.setState({
+      locale: "zh",
+      sessions: [runningSession],
+      activeSessionId: runningSession.id,
+      composerDraft: ""
+    });
+    const emptyRunningHtml = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(emptyRunningHtml.includes('data-testid="composer-stop-btn"'));
+    assert.equal(emptyRunningHtml.includes('data-testid="composer-steer-btn"'), false);
+    assert.equal(emptyRunningHtml.includes('data-testid="composer-send-btn"'), false);
+
+    // 2. 运行中且输入非空草稿：同时显示插话发送按钮与停止按钮
+    useDesktopStore.setState({ composerDraft: "补充一点需求" });
+    const draftRunningHtml = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(draftRunningHtml.includes('data-testid="composer-steer-btn"'));
+    assert.ok(draftRunningHtml.includes('data-testid="composer-stop-btn"'));
+    assert.equal(draftRunningHtml.includes('data-testid="composer-send-btn"'), false);
+  } finally {
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      composerDraft: prevState.composerDraft
+    });
+  }
+});
+
 test("D4: /compact 前置校验无活跃会话或空会话不发请求并保留草稿；compactSession 失败也保留草稿", async () => {
   const { executeComposerSubmit } = await loadUiBundle();
 

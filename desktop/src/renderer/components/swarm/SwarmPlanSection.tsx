@@ -1,7 +1,118 @@
 import React from "react";
-import { CheckCircle2, Circle, Layers, RefreshCw, Users } from "lucide-react";
-import type { SwarmPlanDoc, SwarmPlanThreadStatus } from "@shared/protocol";
+import { CheckCircle2, Circle, DollarSign, Layers, Loader2, RefreshCw } from "lucide-react";
+import type { SwarmOverviewSnapshot, SwarmPlanDoc, SwarmPlanThreadStatus } from "@shared/protocol";
 import type { Locale } from "../../lib/i18n";
+import { EquaxisSelect } from "../ui/EquaxisSelect";
+import { PixelBeeAvatar } from "./PixelBeeAvatar";
+
+export type SwarmViewTab = "overview" | "board" | "members" | "graph";
+
+/** Swarm 看板顶部状态总览栏与四视图导航 Tab */
+export const SwarmOverviewHeader: React.FC<{
+  activeSwarm: SwarmOverviewSnapshot;
+  swarmList: SwarmOverviewSnapshot[];
+  viewTab: SwarmViewTab;
+  locale: Locale;
+  swarmLoading: boolean;
+  onSelectSwarm: (swarmId: string) => void;
+  onChangeTab: (tab: SwarmViewTab) => void;
+  onRefresh: () => void;
+}> = ({ activeSwarm, swarmList, viewTab, locale, swarmLoading, onSelectSwarm, onChangeTab, onRefresh }) => {
+  const isZh = locale === "zh";
+  const workingCount = activeSwarm.workers.filter((w) => w.state === "working").length;
+  const totalCount = activeSwarm.workers.length;
+  const boardCount = activeSwarm.board?.length ?? 0;
+  const computedCost =
+    activeSwarm.totalCostUsd ?? activeSwarm.workers.reduce((acc, w) => acc + (w.totalCostUsd ?? 0), 0);
+  const tabs: Array<{ id: SwarmViewTab; label: string; count?: number }> = [
+    { id: "overview", label: isZh ? "概览" : "Overview" },
+    { id: "board", label: isZh ? "消息板" : "Board", count: boardCount },
+    { id: "members", label: isZh ? "成员" : "Members", count: totalCount + 1 },
+    { id: "graph", label: isZh ? "关系图" : "Graph" }
+  ];
+
+  return (
+    <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 pt-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <PixelBeeAvatar name="coordinator" state={workingCount > 0 ? "active" : "waiting"} size={20} />
+          {swarmList.length > 1 ? (
+            <EquaxisSelect
+              size="sm"
+              ariaLabel={isZh ? "切换 Swarm 会话" : "Select swarm"}
+              value={activeSwarm.swarmId}
+              options={swarmList.map((item) => ({ value: item.swarmId, label: item.title || item.swarmId }))}
+              onChange={onSelectSwarm}
+              className="max-w-[220px]"
+            />
+          ) : (
+            <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+              {activeSwarm.title || activeSwarm.plan?.title || activeSwarm.swarmId}
+            </span>
+          )}
+          <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]">
+            {workingCount}/{totalCount} {isZh ? "活跃" : "working"}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="hidden items-center gap-1 text-[10.5px] font-medium text-[var(--status-ok)] sm:inline-flex">
+            <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+            {isZh ? "实时" : "Live"}
+          </span>
+          <span
+            data-testid="swarm-cost-badge"
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+              activeSwarm.costBrakeTriggered
+                ? "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+            }`}
+          >
+            <DollarSign className="h-3 w-3" />
+            <span>
+              {computedCost.toFixed(4)}
+              {typeof activeSwarm.budgetUsd === "number" ? ` / ${activeSwarm.budgetUsd.toFixed(2)}` : ""}
+            </span>
+          </span>
+          <button
+            type="button"
+            data-testid="swarm-refresh-btn"
+            disabled={swarmLoading}
+            onClick={onRefresh}
+            title={isZh ? "刷新 Swarm 总览" : "Refresh overview"}
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
+          >
+            {swarmLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </div>
+
+      <nav data-testid="swarm-view-tabs" className="flex items-center gap-4 text-[11.5px]">
+        {tabs.map((tab) => {
+          const active = viewTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              data-testid={`swarm-tab-${tab.id}`}
+              onClick={() => onChangeTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 border-b-2 pb-1.5 font-medium transition-colors ${
+                active
+                  ? "border-[var(--accent-primary)] text-[var(--text-primary)]"
+                  : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <span>{tab.label}</span>
+              {typeof tab.count === "number" && (
+                <span className="font-mono text-[10px] opacity-75">{tab.count}</span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+    </header>
+  );
+};
 
 function getThreadBadgeCls(status?: SwarmPlanThreadStatus): string {
   switch (status) {
@@ -32,16 +143,16 @@ export const SwarmEmptyState: React.FC<{
         data-testid="swarm-empty-state"
         className="max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-6"
       >
-        <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--accent-primary)]/30 bg-[var(--accent-soft)] text-[var(--accent-primary)]">
-          <Users className="h-5 w-5" />
+        <div className="mx-auto mb-3 flex items-center justify-center">
+          <PixelBeeAvatar name="coordinator" state="active" size={40} framed />
         </div>
         <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
           {isZh ? "暂无活跃 Swarm 编排任务" : "No active Swarm orchestration"}
         </h3>
         <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
           {isZh
-            ? "当 Agent 通过 swarm 工具派发命名 Worker、共享消息板或隔离 Worktree 协同作业时，此处将实时呈现角色状态、模型热切换、消息流与安全合入控制台。"
-            : "When the agent spawns named Swarm workers, shared board threads, and isolated worktrees, live state, model hot-switching, board feed, and safe merge controls will appear here."}
+            ? "可在下方输入框键入 /swarm <任务> 启动多只彩色像素小蜜蜂并行协作；运行时可查看蜂巢关系图、消息板与 Worktree 安全合入。"
+            : "Type /swarm <task> in the composer to dispatch colorful pixel bee workers with live Hive graph, shared board, and worktree controls."}
         </p>
         <button
           type="button"
@@ -67,14 +178,26 @@ export const SwarmPlanSection: React.FC<{
   const threads = plan?.threads ?? [];
   if (!plan?.objective && threads.length === 0) return null;
 
+  const completedCount = threads.filter((t) => t.status === "completed").length;
+
   return (
     <section
       data-testid="swarm-plan-section"
       className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3"
     >
-      <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
-        <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-        <span>{isZh ? "协作目标与任务分组" : "Objective & Plan Threads"}</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-semibold text-[var(--text-primary)]">
+        <span className="flex items-center gap-1.5">
+          <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+          <span>{isZh ? "协作目标与任务分组" : "Objective & Plan Threads"}</span>
+        </span>
+        {threads.length > 0 && (
+          <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>
+              {completedCount} / {threads.length} {isZh ? "项任务已完成" : "tasks completed"}
+            </span>
+          </span>
+        )}
       </div>
       {plan?.objective && (
         <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">{plan.objective}</p>

@@ -103,7 +103,7 @@ export function createSwarmClient({
     }
   });
 
-  async function callHub(method, reqPath, body = undefined, timeoutMs = 30_000) {
+  async function callHub(method, reqPath, body = undefined, timeoutMs = 30_000, signal = undefined) {
     const conn = await service.ensure();
     const res = await requestJson({
       host: conn.host,
@@ -112,7 +112,8 @@ export function createSwarmClient({
       reqPath,
       token: conn.token,
       body,
-      timeoutMs
+      timeoutMs,
+      signal
     });
     if (res.status < 200 || res.status >= 300 || !res.json?.ok) {
       const err = new Error(res.json?.error || `Hub swarm request failed (${method} ${reqPath}, HTTP ${res.status})`);
@@ -159,9 +160,11 @@ export function createSwarmClient({
     post: (params) => callHub("POST", "/swarms/post", withRoot(params), 15_000),
     readBoard: (params = {}) =>
       callHub("GET", `/swarms/board${buildQuery(params)}`),
-    wait: (params = {}) => {
-      const timeout = params.block ? Math.max(15_000, Number(params.timeoutMs ?? 60_000) + 5000) : 15_000;
-      return callHub("POST", "/swarms/wait", withRoot(params), timeout);
+    wait: (params = {}, opts = {}) => {
+      const { signal: paramSignal, ...cleanParams } = params ?? {};
+      const signal = opts?.signal ?? paramSignal;
+      const timeout = cleanParams.block ? Math.max(15_000, Number(cleanParams.timeoutMs ?? 60_000) + 5000) : 15_000;
+      return callHub("POST", "/swarms/wait", withRoot(cleanParams), timeout, signal);
     },
     switchModel: (params) => callHub("POST", "/swarms/model", withRoot(params), 20_000),
     kill: (params) => callHub("POST", "/swarms/kill", withRoot(params), 20_000),

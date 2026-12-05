@@ -228,14 +228,27 @@ test("拆分后的 ComposerBox、MessageAttachmentsList 与子组件辅助函数
   const builtins = slashMod.getBuiltinSlashCommands(true);
   assert.deepEqual(
     builtins.map((c) => c.name),
-    ["code-review", "ultrareview", "compact", "plan"]
+    ["code-review", "ultrareview", "compact", "plan", "swarm"]
   );
   const merged = slashMod.mergeSlashCommands(builtins, [
     { name: "compact", description: "duplicate ignored", source: "custom" },
     { name: "deploy", description: "Deploy app", source: "skill" }
   ]);
-  assert.equal(merged.length, 5);
+  assert.equal(merged.length, 6);
   assert.equal(slashMod.filterSlashCommands(merged, "dep")[0]?.name, "deploy");
+  assert.equal(slashMod.filterSlashCommands(merged, "swa")[0]?.name, "swarm");
+
+  assert.deepEqual(slashMod.parseSwarmSlashCommand("/swarm", true), {
+    matched: true,
+    openOnly: true,
+    promptText: ""
+  });
+  const parsedTask = slashMod.parseSwarmSlashCommand("/swarm 实现贪吃蛇并行开发", true);
+  assert.equal(parsedTask.matched, true);
+  assert.equal(parsedTask.openOnly, false);
+  assert.equal(parsedTask.promptText, "实现贪吃蛇并行开发");
+  assert.match(parsedTask.promptPrefix || "", /swarm/);
+  assert.equal(slashMod.parseSwarmSlashCommand("hello world", true).matched, false);
 
   assert.equal(permMod.getPermissionLabel("plan", "en"), "Plan mode");
   assert.equal(permMod.getPermissionLabel("default", "zh"), "询问权限");
