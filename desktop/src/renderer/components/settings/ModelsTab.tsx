@@ -23,6 +23,7 @@ import type {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { SelectControl, SettingRow, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
 
 interface ProviderDraft {
@@ -558,33 +559,34 @@ export const ModelsTab: React.FC = () => {
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
-                <select
-                  aria-label={getSlotTitle(slot.slot, isZh)}
+                <EquaxisSelect
+                  ariaLabel={getSlotTitle(slot.slot, isZh)}
                   disabled={savingSlotId === slot.slot}
                   value={currentVal}
-                  onChange={(e) => void handleSlotChange(slot.slot, e.target.value)}
-                  className="h-8 max-w-[230px] rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-50"
-                >
-                  <option value="">
-                    {slot.slot === "main"
-                      ? isZh
-                        ? "-- 选择默认模型 --"
-                        : "-- Select default --"
-                      : isZh
-                        ? "跟随主会话模型 (自动)"
-                        : "Follow session model (Auto)"}
-                  </option>
-                  {hasMissingOption && <option value={currentVal}>{currentVal}</option>}
-                  {availableOptionsByProvider.map(([providerId, opts]) => (
-                    <optgroup key={providerId} label={providerId}>
-                      {opts.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
+                  onChange={(val) => void handleSlotChange(slot.slot, val)}
+                  searchable
+                  searchPlaceholder={isZh ? "搜索模型或服务商..." : "Search model or provider..."}
+                  emptyText={isZh ? "未找到匹配模型" : "No matching model"}
+                  className="w-[232px]"
+                  options={[
+                    {
+                      value: "",
+                      label:
+                        slot.slot === "main"
+                          ? isZh
+                            ? "-- 选择默认模型 --"
+                            : "-- Select default --"
+                          : isZh
+                            ? "跟随主会话模型 (自动)"
+                            : "Follow session model (Auto)"
+                    },
+                    ...(hasMissingOption ? [{ value: currentVal, label: currentVal }] : [])
+                  ]}
+                  groups={availableOptionsByProvider.map(([providerId, opts]) => ({
+                    label: providerId,
+                    options: opts
+                  }))}
+                />
                 {slot.configured && (
                   <button
                     type="button"
@@ -622,23 +624,25 @@ export const ModelsTab: React.FC = () => {
             indented
             title={isZh ? "备用模型目标" : "Fallback model"}
             control={
-              <select
-                aria-label="Fallback model"
+              <EquaxisSelect
+                ariaLabel="Fallback model"
                 value={fallbackCombined}
-                onChange={(e) => void handleFallbackModelChange(e.target.value)}
-                className="h-8 max-w-[230px] rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-              >
-                <option value="">{isZh ? "自动从可用目录选取" : "Auto pick from catalog"}</option>
-                {availableOptionsByProvider.map(([providerId, opts]) => (
-                  <optgroup key={providerId} label={providerId}>
-                    {opts.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+                onChange={(val) => void handleFallbackModelChange(val)}
+                searchable
+                searchPlaceholder={isZh ? "搜索模型或服务商..." : "Search model or provider..."}
+                emptyText={isZh ? "未找到匹配模型" : "No matching model"}
+                className="w-[232px]"
+                options={[
+                  {
+                    value: "",
+                    label: isZh ? "自动从可用目录选取" : "Auto pick from catalog"
+                  }
+                ]}
+                groups={availableOptionsByProvider.map(([providerId, opts]) => ({
+                  label: providerId,
+                  options: opts
+                }))}
+              />
             }
           />
         )}

@@ -36,6 +36,7 @@ import {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { EquaxisSelect } from "../ui/EquaxisSelect";
 import {
   SegmentedControl,
   SelectControl,
@@ -1202,20 +1203,19 @@ export const SessionsGovernanceTab: React.FC = () => {
                     {availableTargetProjects.length > 0 && (
                       <>
                         <FolderInput className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                        <select
+                        <EquaxisSelect
+                          size="sm"
                           value={targetValue}
-                          onChange={(e) =>
-                            setReassignTargets((prev) => ({ ...prev, [entry.id]: e.target.value }))
+                          onChange={(val) =>
+                            setReassignTargets((prev) => ({ ...prev, [entry.id]: val }))
                           }
-                          aria-label={isZh ? "归属目标项目" : "Target project"}
-                          className="h-7 max-w-[180px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                        >
-                          {availableTargetProjects.map((proj) => (
-                            <option key={proj.path} value={proj.path}>
-                              {proj.name}
-                            </option>
-                          ))}
-                        </select>
+                          ariaLabel={isZh ? "归属目标项目" : "Target project"}
+                          className="w-[176px]"
+                          options={availableTargetProjects.map((proj) => ({
+                            value: proj.path,
+                            label: proj.name
+                          }))}
+                        />
                         <button
                           type="button"
                           disabled={busyId === entry.id || !targetValue || targetValue === entry.cwd}

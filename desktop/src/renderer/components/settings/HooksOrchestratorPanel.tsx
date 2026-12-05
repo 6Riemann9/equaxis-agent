@@ -469,7 +469,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
   return (
     <div className="space-y-5">
       {/* 顶部概览与模式切换 */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-4">
+      <div className="rounded-xl bg-[var(--bg-surface)]/82 p-4 ring-1 ring-[var(--border-subtle)]/75">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -477,14 +477,14 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
                 {isZh ? "Hooks 生命周期编排器" : "Hooks Lifecycle Orchestrator"}
               </h2>
-              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+              <span className="rounded-full bg-[var(--bg-input)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                 shell: false
               </span>
-              <span className="rounded-full border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--status-ok)]">
+              <span className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--status-ok)]">
                 {enabledCount}/{hooks.length} {isZh ? "启用" : "active"}
               </span>
               {blockingPreToolCount > 0 && (
-                <span className="rounded-full border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
+                <span className="rounded-full bg-[var(--status-danger-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
                   {blockingPreToolCount} {isZh ? "前置阻断守卫" : "PreToolUse gates"}
                 </span>
               )}
@@ -573,7 +573,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               data-testid="hooks-rpc-refresh-btn"
               disabled={rpcLoading || !cwd}
               onClick={() => void loadFromRpc(cwd)}
-              className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
             >
               <RefreshCw className={`h-3 w-3 ${rpcLoading ? "animate-spin" : ""}`} />
               <span>{isZh ? "重新加载" : "Reload"}</span>

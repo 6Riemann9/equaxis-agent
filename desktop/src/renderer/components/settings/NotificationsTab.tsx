@@ -542,7 +542,7 @@ export const NotificationsTab: React.FC = () => {
               value={webhookUrl}
               onChange={(e) => setWebhookUrl(e.target.value)}
               placeholder="https://example.com/hooks/equaxis"
-              className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
             />
           </div>
 
@@ -565,7 +565,7 @@ export const NotificationsTab: React.FC = () => {
               value={ntfyUrl}
               onChange={(e) => setNtfyUrl(e.target.value)}
               placeholder="https://ntfy.sh/equaxis-alerts"
-              className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
             />
           </div>
 
@@ -581,13 +581,13 @@ export const NotificationsTab: React.FC = () => {
                   onChange={(e) => setTelegramBotToken(e.target.value)}
                   placeholder="123456:ABC-..."
                   autoComplete="off"
-                  className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] pr-9 pl-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] pr-9 pl-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
                 <button
                   type="button"
                   onClick={() => setShowTelegramToken((v) => !v)}
                   title={showTelegramToken ? (isZh ? "隐藏" : "Hide") : isZh ? "显示" : "Show"}
-                  className="absolute top-1.5 right-2 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="absolute top-1 right-2 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   {showTelegramToken ? (
                     <EyeOff className="h-3.5 w-3.5" />
@@ -619,7 +619,7 @@ export const NotificationsTab: React.FC = () => {
                 value={telegramChatId}
                 onChange={(e) => setTelegramChatId(e.target.value)}
                 placeholder="-1001234567890"
-                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
             </div>
           </div>

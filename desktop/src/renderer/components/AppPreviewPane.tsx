@@ -36,6 +36,7 @@ import {
 } from "../lib/mcp-apps";
 import { pickPreviewDevScripts } from "../lib/mini-pane-layout";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { EquaxisSelect } from "./ui/EquaxisSelect";
 
 // 仅在用户或会话切换到 MCP App 沙箱模式时按需加载沙箱组件
 const McpAppSandboxView = React.lazy(() =>
@@ -1272,21 +1273,25 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                     />
                   </div>
                   <div className="flex gap-1.5">
-                    <select
-                      data-testid="mcp-app-mime-select"
+                    <EquaxisSelect
+                      size="sm"
+                      mono
+                      dataTestId="mcp-app-mime-select"
+                      ariaLabel="MCP App MIME type"
                       value={customMimeChoice}
-                      onChange={(e) => setCustomMimeChoice(e.target.value)}
-                      className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]/60"
-                    >
-                      {MCP_APP_ALLOWED_MIME_TYPES.map((mime) => (
-                        <option key={mime} value={mime}>
-                          {mime}
-                        </option>
-                      ))}
-                      <option value="__custom__">
-                        {isZh ? "自定义 MIME（校验测试）..." : "Custom MIME..."}
-                      </option>
-                    </select>
+                      onChange={setCustomMimeChoice}
+                      className="min-w-0 flex-1"
+                      options={[
+                        ...MCP_APP_ALLOWED_MIME_TYPES.map((mime) => ({
+                          value: mime,
+                          label: mime
+                        })),
+                        {
+                          value: "__custom__",
+                          label: isZh ? "自定义 MIME（校验测试）..." : "Custom MIME..."
+                        }
+                      ]}
+                    />
                   </div>
                 </div>
 

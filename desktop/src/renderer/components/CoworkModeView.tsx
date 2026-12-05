@@ -20,6 +20,7 @@ import {
 import type { ApprovalItem, ScheduledTaskItem } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { EquaxisSelect } from "./ui/EquaxisSelect";
 
 interface ResolvedLogItem {
   id: string;
@@ -601,19 +602,19 @@ export const CoworkModeView: React.FC = () => {
                   {/* 直接向队友提交 FIFO 任务 */}
                   <form
                     onSubmit={(e) => void handleSubmitCompanionTask(e)}
-                    className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-2.5"
+                    className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--bg-canvas)]/70 p-2.5 ring-1 ring-[var(--border-subtle)]/70"
                   >
-                    <select
+                    <EquaxisSelect
+                      mono
                       value={selectedTeammate}
-                      onChange={(e) => setSelectedTeammate(e.target.value)}
-                      className="h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                    >
-                      {companionOverview.teammates.map((tm) => (
-                        <option key={tm.id} value={tm.name}>
-                          @{tm.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setSelectedTeammate}
+                      ariaLabel={isZh ? "选择 Companion 队友" : "Select companion teammate"}
+                      className="min-w-[144px]"
+                      options={companionOverview.teammates.map((tm) => ({
+                        value: tm.name,
+                        label: `@${tm.name}`
+                      }))}
+                    />
                     <input
                       value={companionInstruction}
                       onChange={(e) => setCompanionInstruction(e.target.value)}

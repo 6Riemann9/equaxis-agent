@@ -447,14 +447,14 @@ export const BrowserTab: React.FC = () => {
                 value={navUrl}
                 onChange={(e) => setNavUrl(e.target.value)}
                 placeholder="https://example.com"
-                className="h-8.5 min-w-[200px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 min-w-[200px] flex-1 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
               <button
                 type="button"
                 data-testid="browser-nav-btn"
                 disabled={navLoading}
                 onClick={() => void handleNavigate()}
-                className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)]/85 bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] disabled:opacity-50"
               >
                 {navLoading ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -468,7 +468,7 @@ export const BrowserTab: React.FC = () => {
                 data-testid="browser-screenshot-btn"
                 disabled={shotLoading}
                 onClick={() => void handleScreenshot()}
-                className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/15 disabled:opacity-50"
               >
                 {shotLoading ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -552,7 +552,7 @@ export const BrowserTab: React.FC = () => {
                 value={executablePathDraft}
                 onChange={(e) => setExecutablePathDraft(e.target.value)}
                 placeholder={detected[0]?.executablePath ?? "chrome.exe / msedge.exe"}
-                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
             </div>
           </div>
@@ -670,10 +670,10 @@ export const BrowserTab: React.FC = () => {
                 value={cdpEndpointDraft}
                 onChange={(e) => setCdpEndpointDraft(e.target.value)}
                 placeholder="http://127.0.0.1:9222"
-                className="h-8.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
               />
             </div>
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
+            <div className="rounded-lg bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11.5px] text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)]/65">
               <div className="font-medium text-[var(--text-primary)]">
                 {isZh ? "以调试端口启动本机 Chrome / Edge 示例：" : "Example launch flags:"}
               </div>
@@ -779,7 +779,7 @@ export const BrowserTab: React.FC = () => {
               value={allowedDomainsDraft}
               onChange={(e) => setAllowedDomainsDraft(e.target.value)}
               placeholder={"github.com\n*.docs.dev"}
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
             />
           </div>
 
@@ -793,7 +793,7 @@ export const BrowserTab: React.FC = () => {
               value={blockedDomainsDraft}
               onChange={(e) => setBlockedDomainsDraft(e.target.value)}
               placeholder={"ads.example.com\n*.internal.corp"}
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
             />
           </div>
         </div>
