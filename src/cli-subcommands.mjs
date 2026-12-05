@@ -5,6 +5,7 @@ import { hasCredentials, loadModelCatalog } from "./model-slots.mjs";
 
 export const KNOWN_SUBCOMMANDS = Object.freeze([
   "doctor",
+  "status",
   "setup",
   "model",
   "teleport",
@@ -13,7 +14,9 @@ export const KNOWN_SUBCOMMANDS = Object.freeze([
   "resources",
   "runtime",
   "diagnostics",
-  "versions"
+  "versions",
+  "hub",
+  "help"
 ]);
 
 const MAX_SUGGEST_TOKEN_LENGTH = 20;
@@ -155,7 +158,9 @@ export function suggestSimilarSubcommand(input) {
   let bestDistance = Infinity;
   for (const candidate of KNOWN_SUBCOMMANDS) {
     const dist = levenshteinDistance(lower, candidate);
-    if (dist <= MAX_SUGGEST_EDIT_DISTANCE && dist < bestDistance) {
+    // 短子命令（如 hub / help）编辑距离上限收紧至 1，避免误伤 "hello" 等常见单词输入
+    const maxDist = candidate.length <= 4 ? 1 : MAX_SUGGEST_EDIT_DISTANCE;
+    if (dist <= maxDist && dist < bestDistance) {
       bestDistance = dist;
       bestMatch = candidate;
     }
@@ -263,7 +268,11 @@ export function translateEquaxisPromptArgs(args = []) {
       seenDashDash = true;
       continue;
     }
-    if (arg === "--no-banner" || arg === "--diagnostics") {
+    if (arg === "--no-banner" || arg === "--diagnostics" || arg === "--doctor") {
+      continue;
+    }
+    if (arg === "--pi-help") {
+      beforeDashDash.push("--help");
       continue;
     }
     if (arg === "--prompt") {
