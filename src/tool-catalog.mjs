@@ -5,7 +5,16 @@ const DEFAULT_TOOLS = [
   { name: "read", namespace: "workspace", connector: "filesystem", summary: "Read a text file inside the current workspace.", keywords: ["read", "file", "文件", "查看"] },
   { name: "write", namespace: "workspace", connector: "filesystem", summary: "Create or replace a workspace file.", keywords: ["write", "create", "file", "写入", "创建"] },
   { name: "edit", namespace: "workspace", connector: "filesystem", summary: "Apply a targeted edit to a workspace file.", keywords: ["edit", "patch", "modify", "修改", "编辑"] },
+  { name: "multi_edit", namespace: "workspace", connector: "filesystem", summary: "Atomically apply multiple non-overlapping targeted edits to workspace files.", keywords: ["multi_edit", "edit", "patch", "atomic", "批量编辑", "原子修改"] },
+  { name: "grep", namespace: "workspace", connector: "filesystem", summary: "Search workspace file contents with literal or regex patterns.", keywords: ["grep", "search", "regex", "ripgrep", "文本搜索", "代码查找"] },
+  { name: "find", namespace: "workspace", connector: "filesystem", summary: "Find workspace files matching glob patterns.", keywords: ["find", "glob", "files", "path", "文件查找"] },
+  { name: "ls", namespace: "workspace", connector: "filesystem", summary: "List files and directories inside the current workspace.", keywords: ["ls", "list", "directory", "folder", "目录列表"] },
   { name: "bash", namespace: "execution", connector: "shell", summary: "Run a shell command in the current workspace.", keywords: ["shell", "command", "terminal", "命令", "执行"] },
+  { name: "lsp_query", namespace: "code-intelligence", connector: "lsp-adapter", summary: "Query persistent LSP session for definition, references, hover, symbols, or diagnostics.", keywords: ["lsp", "lsp_query", "definition", "references", "hover", "symbols", "diagnostics", "跳转", "引用"] },
+  { name: "todo_write", namespace: "tasks", connector: "task-graph", summary: "Create or replace structured session checklist items with dependencies.", keywords: ["todo", "todo_write", "checklist", "plan", "待办", "任务清单"] },
+  { name: "task_update", namespace: "tasks", connector: "task-graph", summary: "Atomically update a task item status, dependencies, owner, or completion evidence.", keywords: ["task", "task_update", "progress", "blocked", "任务更新"] },
+  { name: "task_list", namespace: "tasks", connector: "task-graph", summary: "Query the session task graph filtered by status, owner, or readiness.", keywords: ["task", "task_list", "todos", "status", "任务列表"] },
+  { name: "swarm", namespace: "swarm", connector: "swarm-runtime", summary: "Coordinate named swarm workers, shared message board, worktrees, and model switching.", keywords: ["swarm", "worker", "multi-agent", "worktree", "协作", "多智能体"] },
   { name: "web_crawl", namespace: "web", connector: "web-crawler", summary: "Fetch public HTTP(S) pages with SSRF and redirect checks.", keywords: ["web", "http", "url", "网页", "抓取"] },
   { name: "memory", namespace: "memory", connector: "memory-mcp", summary: "View, create, replace, insert, delete, or rename durable project memory files (MEMORY.md, notes/, wiki/).", keywords: ["memory", "view", "create", "notes", "wiki", "search", "记忆", "笔记", "搜索"] },
   { name: "advisor_consult", namespace: "advisor", connector: "mcp-bridge", summary: "Prepare a redacted recommendation-only advisor request for risky decisions.", keywords: ["advisor", "review", "recommend", "risk", "建议", "审查"] },
@@ -35,8 +44,8 @@ function scoreTool(tool, queryTokens) {
 }
 
 const COMMON_TOOL_NAMES = new Set([
-  "read", "write", "edit", "bash", "grep", "glob",
-  "memory"
+  "read", "write", "edit", "multi_edit", "bash", "grep", "find", "ls", "glob",
+  "memory", "todo_write", "task_update", "task_list"
 ]);
 
 /**

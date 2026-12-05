@@ -5,6 +5,8 @@ import {
   Archive,
   ArchiveRestore,
   Check,
+  ChevronDown,
+  ChevronRight,
   Download,
   ExternalLink,
   FolderInput,
@@ -145,6 +147,7 @@ export const ProjectDetailTab: React.FC = () => {
   const [manualPathOpen, setManualPathOpen] = useState(false);
   const [manualPathInput, setManualPathInput] = useState("");
   const [addingProject, setAddingProject] = useState(false);
+  const [debugOptionsOpen, setDebugOptionsOpen] = useState(false);
 
   const loadConfig = useCallback(async (projectPath: string) => {
     setLoading(true);
@@ -698,33 +701,29 @@ export const ProjectDetailTab: React.FC = () => {
             />
           </SettingSection>
 
-          <SettingSection
-            title={isZh ? "Equaxis 运行时与隔离策略" : "Runtime, Reliability & Worktree"}
-            description={
-              isZh
-                ? "写入 .pi/equaxis.json，保存前自动经过核心 schema 校验。"
-                : "Validated by core equaxis-config schema before writing."
-            }
-          >
-            <SettingRow
-              icon={<Layers className="h-4 w-4 text-[var(--accent-primary)]" />}
-              title={isZh ? "Runtime Profile" : "Runtime Profile"}
-              description={
-                isZh ? "控制内置扩展加载档位 (runtime.profile)" : "Extension profile for this repository"
-              }
-              control={
-                <SegmentedControl<RuntimeProfileId>
-                  value={draft.runtimeProfile}
-                  options={[
-                    { value: "raw", label: "raw" },
-                    { value: "minimal", label: "minimal" },
-                    { value: "standard", label: "standard" },
-                    { value: "full", label: "full" }
-                  ]}
-                  onChange={(runtimeProfile) => setDraft({ ...draft, runtimeProfile })}
-                />
-              }
-            />
+          <SettingSection title={isZh ? "Equaxis 运行时与隔离策略" : "Runtime, Reliability & Worktree"} description={isZh ? "写入 .pi/equaxis.json，保存前自动经过核心 schema 校验。" : "Validated by core equaxis-config schema before writing."}>
+            {/* 常规视图去档位化：默认以全量智能按需启用呈现，Profile 降级切换收敛至可折叠高级调试选项 */}
+            <div className="px-4 py-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Layers className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">{isZh ? "扩展与能力加载" : "Extensions & Capabilities"}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">{isZh ? `开箱已全量智能按需启用（当前：${draft.runtimeProfile}）` : `Full smart on-demand defaults active (${draft.runtimeProfile})`}</div>
+                  </div>
+                </div>
+                <button type="button" onClick={() => setDebugOptionsOpen((v) => !v)} className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+                  {debugOptionsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  {isZh ? "高级调试选项" : "Advanced Debug Options"}
+                </button>
+              </div>
+              {debugOptionsOpen && (
+                <div className="mt-2.5 flex items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-base)] px-3 py-2">
+                  <span className="text-[11px] text-[var(--text-secondary)]">{isZh ? "Runtime Profile（调试降级档位）" : "Runtime Profile (debug override)"}</span>
+                  <SegmentedControl<RuntimeProfileId> value={draft.runtimeProfile} options={[{ value: "raw", label: "raw" }, { value: "minimal", label: "minimal" }, { value: "standard", label: "standard" }, { value: "full", label: "full" }]} onChange={(runtimeProfile) => setDraft({ ...draft, runtimeProfile })} />
+                </div>
+              )}
+            </div>
 
             <SettingRow
               icon={<Shield className="h-4 w-4 text-[var(--accent-primary)]" />}
