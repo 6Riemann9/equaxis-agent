@@ -16,6 +16,8 @@ import type {
   DesktopSessionInfo,
   DesktopSettings,
   DesktopSettingsPatch,
+  EquaxisTaskItem,
+  EquaxisTaskStatus,
   ExecutionEnv,
   FileReadResult,
   FileTreeNode,
@@ -35,10 +37,12 @@ import type {
   ScheduledTaskItem,
   SessionApprovalRuleItem,
   SessionMetaOverride,
+  SessionTaskGraph,
   SideChatMessage,
   SidebarView,
   SlashCommandItem,
   SshHostEntry,
+  TaskItemUpdatePatch,
   ThemePreference,
   TopNavMode,
   UpdateCheckResult,
@@ -451,6 +455,30 @@ export interface GovernanceSlice {
   ) => Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] } | null>;
 }
 
+/** 会话结构化任务图（Todos / Task Graph）状态与操作接口 */
+export interface UpdateSessionTaskInput {
+  sessionId: string;
+  cwd?: string;
+  objective?: string;
+  focus?: string;
+  taskId?: string;
+  patch?: TaskItemUpdatePatch;
+  items?: Array<Partial<EquaxisTaskItem> & { id: string; title: string }>;
+}
+
+/** 会话结构化任务图状态 Slice */
+export interface TodosSlice {
+  taskGraphsBySession: Record<string, SessionTaskGraph>;
+  applyTodoGraph: (sessionId: string, graph: SessionTaskGraph | null) => void;
+  loadSessionTasks: (
+    sessionId: string,
+    cwdOverride?: string,
+    opts?: { status?: EquaxisTaskStatus; owner?: string; readyOnly?: boolean }
+  ) => Promise<SessionTaskGraph | null>;
+  updateSessionTask: (input: UpdateSessionTaskInput) => Promise<SessionTaskGraph | null>;
+  clearSessionTasks: (sessionId: string, cwdOverride?: string) => Promise<boolean>;
+}
+
 /** 顶层应用启动与跨 Slice 初始化接口 */
 export interface AppBootstrapSlice {
   bootstrapping: boolean;
@@ -467,6 +495,7 @@ export type DesktopStoreState = LayoutSlice &
   WorkspaceSlice &
   SessionSlice &
   GovernanceSlice &
+  TodosSlice &
   AppBootstrapSlice;
 
 export type DesktopState = DesktopStoreState;

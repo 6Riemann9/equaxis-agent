@@ -28,6 +28,12 @@ import {
   type AgentBackendStartOptions,
   type AgentBackendState
 } from "./agent-backend.js";
+import {
+  routeEquaxisStatusEvent,
+  type ParsedStructuredApprovalPayload,
+  type StructuredApprovalEventPayload,
+  type StructuredApprovalResolvedPayload
+} from "./equaxis-event-router.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 import { buildPiRpcCliArgs } from "./pi-cli-args.js";
 import { ManagedPiRpcClient, type ManagedPiRpcModelInfo } from "./pi-rpc-transport.js";
@@ -101,43 +107,11 @@ interface PendingApprovalDialogEntry {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-export interface StructuredApprovalEventPayload {
-  version: number;
-  kind: "approval.request" | "sandbox.escalation";
-  approvalId: string;
-  toolCallId?: string;
-  toolName: string;
-  risk: "low" | "medium" | "high" | "blocked";
-  reason: string;
-  summary: string;
-  isEscalation: boolean;
-  escalationKind?: string;
-  blockedTarget?: string;
-  currentTier?: string;
-  requestedTier?: string;
-  ruleId?: string;
-  allowHint?: string;
-  timeoutMs?: number;
-  sessionSignature?: string;
-  rememberForSession: boolean;
-  createdAt: string;
-}
-
-export interface StructuredApprovalResolvedPayload {
-  version: number;
-  kind: "approval.resolved";
-  approvalId: string;
-  toolCallId?: string;
-  toolName?: string;
-  outcome: ApprovalOutcome;
-  reason: string;
-  rememberForSession?: boolean;
-  resolvedAt: string;
-}
-
-export type ParsedStructuredApprovalPayload =
-  | StructuredApprovalEventPayload
-  | StructuredApprovalResolvedPayload;
+export type {
+  ParsedStructuredApprovalPayload,
+  StructuredApprovalEventPayload,
+  StructuredApprovalResolvedPayload
+};
 
 interface ApprovalEventsProtocolModule {
   APPROVAL_PROTOCOL_VERSION: number;
@@ -1479,30 +1453,29 @@ export class PiRpcAdapter implements AgentBackend {
       const reqId = String(raw.id ?? "");
       const method = String(raw.method ?? "");
       if (method === "setStatus") {
-        const statusKey = typeof raw.statusKey === "string" ? raw.statusKey : "";
         const protocol = resolveApprovalProtocol(this.explicitRepoRoot);
-        if (statusKey === protocol.EQUAXIS_PROTOCOL_EVENT_STATUS_KEY) {
+        const routed = routeEquaxisStatusEvent({
+          statusKey: raw.statusKey,
+          statusText: raw.statusText,
+          sessionId,
+          approvalDecoder: protocol
+        });
+        if (routed.route === "clear_approvals") {
+          this.clearStagedStructuredEvents();
+        } else if (routed.route === "approval_resolved") {
+          this.handleStructuredApprovalResolved(routed.payload);
+        } else if (routed.route === "approval_staged") {
           this.pruneStagedStructuredEvents();
-          const rawText = raw.statusText;
-          if (typeof rawText !== "string" || !rawText.trim()) {
-            this.clearStagedStructuredEvents();
-            return;
+          const existingIdx = this.stagedStructuredEvents.findIndex(
+            (entry) => entry.event.approvalId === routed.payload.approvalId
+          );
+          if (existingIdx !== -1) {
+            this.stagedStructuredEvents.splice(existingIdx, 1);
           }
-          const parsed = protocol.parseStructuredApprovalStatus(statusKey, rawText);
-          if (parsed && parsed.kind === "approval.resolved") {
-            this.handleStructuredApprovalResolved(parsed);
-            return;
-          }
-          if (parsed) {
-            const existingIdx = this.stagedStructuredEvents.findIndex(
-              (entry) => entry.event.approvalId === parsed.approvalId
-            );
-            if (existingIdx !== -1) {
-              this.stagedStructuredEvents.splice(existingIdx, 1);
-            }
-            this.stagedStructuredEvents.push({ event: parsed, receivedAt: Date.now() });
-            this.pruneStagedStructuredEvents();
-          }
+          this.stagedStructuredEvents.push({ event: routed.payload, receivedAt: Date.now() });
+          this.pruneStagedStructuredEvents();
+        } else if (routed.route === "agent_event") {
+          this.emit(routed.event);
         }
         return;
       }

@@ -6,6 +6,7 @@
  */
 
 import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/registry.js";
+import type { SessionTaskGraph } from "./protocol/todos.js";
 import type { ThinkingLevel } from "./thinking-levels.js";
 
 export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema, ThinkingLevel };
@@ -531,7 +532,8 @@ export type AgentStreamEvent =
       outcome?: ApprovalOutcome;
       reason?: string;
       cursor?: number;
-    };
+    }
+  | { sessionId: string; type: "todo_updated"; graph: SessionTaskGraph; cursor?: number };
 
 export type CursoredAgentStreamEvent = AgentStreamEvent & {
   cursor: number;
@@ -744,88 +746,8 @@ export type ToolPolicyDecision = "allow" | "ask" | "block";
 
 export type ConnectorPolicyMap = Record<string, ToolPolicyDecision>;
 
-export interface CompanionTeammateSummary {
-  id: string;
-  name: string;
-  persona: string;
-  workspace: string;
-  model: string | null;
-  budgetUsd: number | null;
-  hiredBy: string | null;
-  sessionId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  stats: {
-    completed: number;
-    failed: number;
-    totalTokens: number;
-    totalCostUsd: number;
-  };
-}
-
-export interface CompanionTaskSummary {
-  id: string;
-  teammateId: string;
-  teammateName?: string;
-  instruction: string;
-  status: "pending" | "running" | "cancelling" | "done" | "failed" | "cancelled";
-  priority: number;
-  createdAt: string;
-  startedAt: string | null;
-  finishedAt: string | null;
-  result: string | null;
-  error: string | null;
-  attempts: number;
-  runSource: string;
-}
-
-export interface CompanionFeedEntry {
-  kind?: string;
-  from?: string;
-  to?: string;
-  teammate?: string;
-  message?: string;
-  text?: string;
-  at?: string;
-  timestamp?: string;
-  [key: string]: unknown;
-}
-
-export interface CompanionRoutineSummary {
-  id: string;
-  teammate: string;
-  instruction: string;
-  everyMs: number;
-  enabled: boolean;
-  lastRunAt: string | null;
-  lastTaskId: string | null;
-  createdAt: string;
-}
-
-export interface CompanionBudgetSummary {
-  teamBudgetUsd: number | null;
-  teamSpendUsd: number;
-  teamRemainingUsd: number | null;
-  teamExceeded: boolean;
-  updatedAt: string | null;
-  teammates: Array<{
-    name: string;
-    budgetUsd: number | null;
-    spendUsd: number;
-    remainingUsd: number | null;
-    exceeded: boolean;
-  }>;
-}
-
-export interface CompanionOverviewData {
-  available: boolean;
-  dir: string;
-  teammates: CompanionTeammateSummary[];
-  tasks: CompanionTaskSummary[];
-  feed: CompanionFeedEntry[];
-  routines: CompanionRoutineSummary[];
-  budget: CompanionBudgetSummary;
-}
+export * from "./protocol/companion.js";
+export * from "./protocol/todos.js";
 
 export interface FileWriteResult {
   ok: boolean;
