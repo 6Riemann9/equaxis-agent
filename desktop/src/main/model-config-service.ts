@@ -13,6 +13,7 @@ import type {
   ModelSlotId,
   ModelSlotSummary
 } from "../shared/protocol.js";
+import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
@@ -126,9 +127,11 @@ interface RawModelsJsonDoc {
   providers: Record<string, Record<string, unknown>>;
 }
 
+type CatalogModelEntry = { name?: string | null; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null>; api?: string };
+
 interface ModelSlotsModule {
-  loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null }>>;
-  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, { name?: string | null }>>;
+  loadBuiltinCatalog: () => Map<string, Map<string, CatalogModelEntry>>;
+  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, CatalogModelEntry>>;
   resolveUserPiSettingsPath?: (homeDir?: string, env?: NodeJS.ProcessEnv) => string;
   listModelSlots: (args: {
     effective: Record<string, unknown>;
@@ -416,12 +419,8 @@ function parseModelEntriesFromRaw(entry: Record<string, unknown> | undefined): M
       name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : id,
       reasoning: Boolean(m.reasoning),
       input: input.length > 0 ? input : ["text"],
-      ...(typeof m.contextWindow === "number" && m.contextWindow > 0
-        ? { contextWindow: Math.round(m.contextWindow) }
-        : {}),
-      ...(typeof m.maxTokens === "number" && m.maxTokens > 0
-        ? { maxTokens: Math.round(m.maxTokens) }
-        : {})
+      ...(typeof m.contextWindow === "number" && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
+      ...(typeof m.maxTokens === "number" && m.maxTokens > 0 ? { maxTokens: Math.round(m.maxTokens) } : {})
     });
   }
   return list;
@@ -574,6 +573,35 @@ function extractDiscoveredModels(payload: unknown): string[] {
   return [...new Set(out)];
 }
 
+function extractThinkingLevelMap(raw: unknown): Record<string, string | null> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const entries = Object.entries(raw as Record<string, unknown>).filter(([, v]) => v === null || typeof v === "string");
+  return entries.length > 0 ? (Object.fromEntries(entries) as Record<string, string | null>) : undefined;
+}
+
+function buildUserModelDescriptor(
+  provider: string,
+  raw: unknown,
+  fallbackApi?: string
+): ModelDescriptor | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  const id = typeof m.id === "string" ? m.id.trim() : "";
+  if (!id) return null;
+  const reasoning = typeof m.reasoning === "boolean" ? m.reasoning : false;
+  const thinkingLevelMap = extractThinkingLevelMap(m.thinkingLevelMap);
+  const api = typeof m.api === "string" && m.api.trim() ? m.api.trim() : fallbackApi;
+  return {
+    provider,
+    id,
+    name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : id,
+    ...(typeof m.contextWindow === "number" && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
+    reasoning,
+    thinkingLevels: resolveSupportedThinkingLevels({ reasoning, thinkingLevelMap }),
+    ...(api ? { api } : {})
+  };
+}
+
 /**
  * 读取 `~/.pi/agent/models.json` 中已定义的服务商模型列表，供 `AgentBridge.modelsList` 实时合并使用。
  */
@@ -581,14 +609,11 @@ export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDesc
   const modelsDoc = readUserModelsDoc(path.join(path.resolve(homeDir), ".pi", "agent", "models.json"));
   const descriptors: ModelDescriptor[] = [];
   for (const [provider, entry] of Object.entries(modelsDoc.providers)) {
-    for (const m of parseModelEntriesFromRaw(entry)) {
-      descriptors.push({
-        provider,
-        id: m.id,
-        name: m.name || m.id,
-        ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
-        reasoning: m.reasoning
-      });
+    const providerApi = typeof entry?.api === "string" && entry.api.trim() ? entry.api.trim() : undefined;
+    if (!Array.isArray(entry?.models)) continue;
+    for (const item of entry.models) {
+      const desc = buildUserModelDescriptor(provider, item, providerApi);
+      if (desc) descriptors.push(desc);
     }
   }
   return descriptors;
@@ -751,7 +776,9 @@ export async function getModelsConfigSnapshot(
       ...item,
       name: item.name || prev.name,
       contextWindow: item.contextWindow ?? prev.contextWindow,
-      reasoning: item.reasoning ?? prev.reasoning
+      reasoning: item.reasoning ?? prev.reasoning,
+      thinkingLevels: item.thinkingLevels ?? prev.thinkingLevels,
+      api: item.api ?? prev.api
     });
   };
 
@@ -759,21 +786,23 @@ export async function getModelsConfigSnapshot(
     const builtinModels = builtinCatalog.get(prov.id);
     if (builtinModels) {
       for (const [modelId, info] of builtinModels.entries()) {
+        const hasCap = typeof info?.reasoning === "boolean" || Boolean(info?.thinkingLevelMap);
         addDescriptor({
           provider: prov.id,
           id: modelId,
-          name: info?.name || modelId
+          name: info?.name || modelId,
+          ...(typeof info?.reasoning === "boolean" ? { reasoning: info.reasoning } : {}),
+          ...(hasCap ? { thinkingLevels: resolveSupportedThinkingLevels(info) } : {}),
+          ...(info?.api || prov.api ? { api: info?.api || prov.api } : {})
         });
       }
     }
-    for (const cm of prov.models) {
-      addDescriptor({
-        provider: prov.id,
-        id: cm.id,
-        name: cm.name || cm.id,
-        ...(cm.contextWindow ? { contextWindow: cm.contextWindow } : {}),
-        reasoning: cm.reasoning
-      });
+    const rawCustomModels = modelsDoc.providers[prov.id]?.models;
+    if (Array.isArray(rawCustomModels)) {
+      for (const item of rawCustomModels) {
+        const desc = buildUserModelDescriptor(prov.id, item, prov.api);
+        if (desc) addDescriptor(desc);
+      }
     }
   }
 

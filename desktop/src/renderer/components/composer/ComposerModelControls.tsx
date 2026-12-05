@@ -1,20 +1,27 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Check, ChevronRight, Search } from "lucide-react";
+import {
+  ALL_THINKING_LEVELS,
+  THINKING_LEVEL_META,
+  clampThinkingLevelForModel,
+  getThinkingLevelMeta,
+  resolveSupportedThinkingLevels,
+  supportsThinkingAdjustment
+} from "../../../shared/thinking-levels";
 import { translate } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
 
-export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
+export const THINKING_LEVELS = ALL_THINKING_LEVELS;
 
-export const THINKING_LABELS: Record<string, { en: string; zh: string }> = {
-  off: { en: "Off", zh: "关闭" },
-  minimal: { en: "Min", zh: "极简" },
-  low: { en: "Low", zh: "低" },
-  medium: { en: "Med", zh: "中等" },
-  high: { en: "Max", zh: "深度" }
-};
+export const THINKING_LABELS: Record<string, { en: string; zh: string }> = Object.fromEntries(
+  ALL_THINKING_LEVELS.map((lv) => [
+    lv,
+    { en: THINKING_LEVEL_META[lv].shortEn, zh: THINKING_LEVEL_META[lv].zh }
+  ])
+);
 
-/** 模型与思考深度选择弹层 */
+/** 模型与思考强度选择弹层 */
 export const ComposerModelMenu: React.FC<{
   open: boolean;
   onClose: () => void;
@@ -63,6 +70,23 @@ export const ComposerModelMenu: React.FC<{
     return list;
   }, [models, activeModel, projectDefaultModel]);
 
+  const activeModelObj = useMemo(
+    () =>
+      displayModels.find(
+        (m) => activeModel && m.provider === activeModel.provider && m.id === activeModel.id
+      ),
+    [displayModels, activeModel]
+  );
+
+  const supportedLevels = useMemo(
+    () => resolveSupportedThinkingLevels(activeModelObj),
+    [activeModelObj]
+  );
+  const canAdjustThinking = supportsThinkingAdjustment(activeModelObj);
+  const effectiveLevel = clampThinkingLevelForModel(activeModelObj, thinkingLevel);
+  const activeIndex = Math.max(0, supportedLevels.indexOf(effectiveLevel));
+  const activeMeta = getThinkingLevelMeta(effectiveLevel);
+
   const filteredModels = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) return displayModels;
@@ -76,36 +100,130 @@ export const ComposerModelMenu: React.FC<{
 
   if (!open) return null;
 
+  const maxIdx = Math.max(1, supportedLevels.length - 1);
+  const progressRatio = supportedLevels.length > 1 ? activeIndex / maxIdx : 0;
+  const fillWidth =
+    activeIndex <= 0
+      ? "0%"
+      : activeIndex >= supportedLevels.length - 1
+        ? "100%"
+        : `calc(${progressRatio} * (100% - 14px) + 7px)`;
+
   return (
     <div
       data-testid="composer-model-menu"
-      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5"
+      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5"
       style={{ boxShadow: "var(--shadow-popover)" }}
     >
-      <div className="mb-2.5">
-        <div className="mb-1.5 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {translate(locale, "thinkingDepth")}
-        </div>
-        <div className="grid grid-cols-5 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] p-1">
-          {THINKING_LEVELS.map((lv) => {
-            const active = thinkingLevel === lv;
-            const label = isZh ? THINKING_LABELS[lv].zh : THINKING_LABELS[lv].en;
-            return (
-              <button
-                key={lv}
-                type="button"
-                onClick={() => void setThinkingLevel(lv)}
-                className={`rounded-md py-1 text-[10.5px] font-medium transition-colors ${
-                  active
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
+      <div className="mb-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2.5">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold tracking-wide text-[var(--text-secondary)]">
+            {translate(locale, "thinkingDepth")}
+          </span>
+          {canAdjustThinking ? (
+            <div className="flex items-center gap-1.5">
+              <span
+                data-testid="thinking-level-badge"
+                className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--accent-primary)]"
               >
-                {label}
-              </button>
-            );
-          })}
+                {isZh ? activeMeta.zh : activeMeta.en}
+              </span>
+              <span className="text-[10px] text-[var(--text-muted)]">
+                {isZh ? `${supportedLevels.length} 档` : `${supportedLevels.length} levels`}
+              </span>
+            </div>
+          ) : (
+            <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+              {isZh ? "不支持" : "Unavailable"}
+            </span>
+          )}
         </div>
+
+        {canAdjustThinking ? (
+          <div>
+            <div className="relative flex h-5 items-center">
+              <div className="pointer-events-none absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 overflow-hidden rounded-full bg-[var(--border-strong)]">
+                <div
+                  className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-150"
+                  style={{ width: fillWidth }}
+                />
+              </div>
+              <div className="pointer-events-none absolute inset-x-[7px] top-1/2 flex -translate-y-1/2 items-center justify-between">
+                {supportedLevels.map((lv, idx) => (
+                  <span
+                    key={lv}
+                    className={`h-1 w-1 rounded-full transition-colors ${
+                      idx <= activeIndex ? "bg-[var(--bg-surface)]/80" : "bg-[var(--text-muted)]/55"
+                    }`}
+                  />
+                ))}
+              </div>
+              <input
+                type="range"
+                data-testid="thinking-level-slider"
+                aria-label={translate(locale, "thinkingDepth")}
+                aria-valuetext={isZh ? activeMeta.zh : activeMeta.en}
+                min={0}
+                max={supportedLevels.length - 1}
+                step={1}
+                value={activeIndex}
+                onChange={(e) => {
+                  const next = supportedLevels[Number(e.target.value)];
+                  if (next) void setThinkingLevel(next);
+                }}
+                className="eq-thinking-slider relative z-10 w-full"
+              />
+            </div>
+
+            <div className="relative mt-1.5 h-4">
+              {supportedLevels.map((lv, idx) => {
+                const selected = lv === effectiveLevel;
+                const tickMeta = THINKING_LEVEL_META[lv];
+                const isFirst = idx === 0;
+                const isLast = idx === supportedLevels.length - 1;
+                const posStyle: React.CSSProperties = isFirst
+                  ? { left: 0 }
+                  : isLast
+                    ? { right: 0 }
+                    : { left: `calc(7px + (100% - 14px) * ${idx / maxIdx})` };
+                return (
+                  <button
+                    key={lv}
+                    type="button"
+                    data-testid={`thinking-level-tick-${lv}`}
+                    onClick={() => void setThinkingLevel(lv)}
+                    style={posStyle}
+                    className={`absolute top-0 cursor-pointer whitespace-nowrap text-[10.5px] leading-4 transition-colors ${
+                      !isFirst && !isLast ? "-translate-x-1/2" : ""
+                    } ${
+                      selected
+                        ? "font-semibold text-[var(--accent-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {isZh ? tickMeta.shortZh : tickMeta.shortEn}
+                  </button>
+                );
+              })}
+            </div>
+
+            <p
+              data-testid="thinking-level-desc"
+              className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]"
+            >
+              {isZh ? activeMeta.descZh : activeMeta.descEn}
+            </p>
+          </div>
+        ) : (
+          <p
+            data-testid="thinking-level-unsupported"
+            className="text-[11px] leading-relaxed text-[var(--text-muted)]"
+          >
+            {isZh
+              ? "当前模型不支持思考强度调节，将直接输出回答。"
+              : "This model does not support thinking level adjustment."}
+          </p>
+        )}
       </div>
 
       <div>
@@ -124,7 +242,7 @@ export const ComposerModelMenu: React.FC<{
             />
           </div>
         )}
-        <div className="max-h-52 space-y-0.5 overflow-y-auto">
+        <div className="max-h-56 space-y-0.5 overflow-y-auto">
           {displayModels.length === 0 ? (
             <div className="px-2 py-2 text-[11.5px] text-[var(--text-muted)]">
               Default runtime model
@@ -144,6 +262,11 @@ export const ComposerModelMenu: React.FC<{
                   type="button"
                   onClick={async () => {
                     await setModel(m.provider, m.id);
+                    const nextLevels = resolveSupportedThinkingLevels(m);
+                    const clamped = clampThinkingLevelForModel(m, thinkingLevel);
+                    if (clamped !== thinkingLevel && (nextLevels.length > 1 || clamped === "off")) {
+                      await setThinkingLevel(clamped);
+                    }
                     onClose();
                   }}
                   className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
@@ -152,8 +275,15 @@ export const ComposerModelMenu: React.FC<{
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <ProviderIcon providerId={m.provider} size="sm" showBadgeFrame />
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <ProviderIcon
+                      providerId={m.provider}
+                      modelId={m.id}
+                      modelName={m.name}
+                      api={m.api}
+                      size="sm"
+                      showBadgeFrame
+                    />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate font-medium text-[var(--text-primary)]">
@@ -198,7 +328,7 @@ export const ComposerModelMenu: React.FC<{
   );
 };
 
-/** 底部栏模型与思考深度切换按钮 */
+/** 底部栏模型与思考强度切换按钮 */
 export const ComposerModelButton: React.FC<{
   onToggle: () => void;
 }> = ({ onToggle }) => {
@@ -217,8 +347,11 @@ export const ComposerModelButton: React.FC<{
     providerName && !modelShortName.toLowerCase().includes(providerName.toLowerCase())
       ? `${modelShortName} · ${providerName}`
       : modelShortName;
-  const thinkingMeta = THINKING_LABELS[thinkingLevel] ?? { en: thinkingLevel, zh: thinkingLevel };
-  const thinkingLabel = isZh ? thinkingMeta.zh : thinkingMeta.en;
+  const canAdjust = supportsThinkingAdjustment(activeModelObj);
+  const effectiveLevel = clampThinkingLevelForModel(activeModelObj, thinkingLevel);
+  const thinkingMeta = getThinkingLevelMeta(effectiveLevel);
+  const thinkingLabel = isZh ? thinkingMeta.shortZh : thinkingMeta.shortEn;
+  const hideThinkingSuffix = activeModelObj?.reasoning === false && !canAdjust;
 
   return (
     <button
@@ -227,9 +360,20 @@ export const ComposerModelButton: React.FC<{
       onClick={onToggle}
       className="inline-flex h-6 max-w-[260px] items-center gap-1.5 rounded-md px-1.5 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
     >
-      {providerName && <ProviderIcon providerId={providerName} size="xs" showBadgeFrame />}
+      {providerName && (
+        <ProviderIcon
+          providerId={providerName}
+          modelId={activeModel?.id}
+          modelName={activeModelObj?.name}
+          api={activeModelObj?.api}
+          size="xs"
+          showBadgeFrame
+        />
+      )}
       <span className="truncate font-medium text-[var(--text-primary)]">{modelLabel}</span>
-      <span className="shrink-0 text-[var(--text-muted)]">{thinkingLabel}</span>
+      {!hideThinkingSuffix && (
+        <span className="shrink-0 text-[var(--text-muted)]">{thinkingLabel}</span>
+      )}
     </button>
   );
 };

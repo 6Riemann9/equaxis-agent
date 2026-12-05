@@ -164,7 +164,8 @@ test("ComposerModelButton 与 ComposerModelMenu 正确渲染自定义及内置�
   );
   assert.ok(btnHtml.includes('data-testid="composer-model-btn"'));
   assert.ok(btnHtml.includes("auto/deepseek-v4.1-flash · magpie"));
-  assert.ok(btnHtml.includes("MA"));
+  assert.ok(btnHtml.includes('data-vendor-kind="deepseek"'));
+  assert.ok(btnHtml.includes("<svg"));
 
   const menuHtml = renderToStaticMarkup(
     React.createElement(ComposerModelMenu, { open: true, onClose: () => {} })
@@ -172,6 +173,16 @@ test("ComposerModelButton 与 ComposerModelMenu 正确渲染自定义及内置�
   assert.ok(menuHtml.includes('data-testid="composer-model-menu"'));
   assert.ok(menuHtml.includes("auto/deepseek-v4.1-flash"));
   assert.ok(menuHtml.includes("默认"));
+
+  // 未命中具体厂商的自定义模型仍兜底展示服务商首字母徽章（MA）
+  useDesktopStore.setState({
+    activeModel: { provider: "magpie", id: "custom-route-x" }
+  });
+  const gatewayBtnHtml = renderToStaticMarkup(
+    React.createElement(ComposerModelButton, { onToggle: () => {} })
+  );
+  assert.ok(gatewayBtnHtml.includes('data-vendor-kind="gateway"'));
+  assert.ok(gatewayBtnHtml.includes("MA"));
 
   // 2. 验证内置矢量图标服务商（如 deepseek）渲染厂商 SVG 图标与模型名
   useDesktopStore.setState({

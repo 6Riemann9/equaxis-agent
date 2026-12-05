@@ -40,6 +40,7 @@ const NON_RPC_API_MEMBERS = [
   "onPtyExit",
   "onAgentEvent",
   "onPreviewEvent",
+  "onAppAction",
   "windowAction",
   "openExternal",
   "openPath",

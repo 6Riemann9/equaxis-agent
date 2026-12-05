@@ -519,6 +519,7 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     onPtyExit: (listener) => bus.onPtyExit(listener),
     onAgentEvent: (listener) => bus.onAgentEvent(listener),
     onPreviewEvent: (listener) => bus.onPreviewEvent(listener),
+    onAppAction: () => () => {},
 
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");

@@ -601,3 +601,67 @@ test("DesktopRuntime.modelsList 优先保留自定义/默认模型且 sessionsCr
     id: "auto/deepseek-v4.1-flash"
   });
 });
+
+test("readUserDefinedModels 从 models.json 正确解析 thinkingLevelMap 与 api 并生成 thinkingLevels", (t) => {
+  const { homeDir } = makeFixtureDirs(t);
+  fs.writeFileSync(
+    path.join(homeDir, ".pi", "agent", "models.json"),
+    JSON.stringify({
+      providers: {
+        magpie: {
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:3425/v1",
+          models: [
+            {
+              id: "auto/glm-5.3",
+              name: "GLM-5.3",
+              reasoning: true,
+              thinkingLevelMap: {
+                off: null,
+                minimal: null,
+                low: "low",
+                medium: null,
+                high: "high",
+                xhigh: null,
+                max: "max"
+              }
+            },
+            {
+              id: "mizurisu/claude-opus-5",
+              name: "Claude Opus 5",
+              api: "anthropic-messages",
+              reasoning: true,
+              thinkingLevelMap: {
+                off: null,
+                minimal: null,
+                low: "low",
+                medium: "medium",
+                high: "high",
+                xhigh: "xhigh",
+                max: "max"
+              }
+            },
+            {
+              id: "tokenhub-deepexios/Auto",
+              name: "Auto",
+              reasoning: false
+            }
+          ]
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const models = readUserDefinedModels(homeDir);
+  const glm = models.find((m) => m.id === "auto/glm-5.3");
+  const claude = models.find((m) => m.id === "mizurisu/claude-opus-5");
+  const auto = models.find((m) => m.id === "tokenhub-deepexios/Auto");
+
+  assert.deepEqual(glm?.thinkingLevels, ["low", "high", "max"]);
+  assert.equal(glm?.api, "openai-completions");
+  assert.deepEqual(claude?.thinkingLevels, ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(claude?.api, "anthropic-messages");
+  assert.deepEqual(auto?.thinkingLevels, ["off"]);
+  assert.equal(auto?.api, "openai-completions");
+});
