@@ -358,6 +358,7 @@ export interface GovernanceSlice {
   updateStatus: UpdateCheckResult | null;
   checkingUpdates: boolean;
   models: ModelDescriptor[];
+  projectDefaultModel: { provider: string; id: string } | null;
   registeredProjects: RegisteredProjectItem[];
   harnessSnapshot: HarnessSnapshotData | null;
   memoryStats: MemoryStatsData | null;
@@ -373,6 +374,10 @@ export interface GovernanceSlice {
     opts?: { throwOnError?: boolean }
   ) => Promise<void>;
   refreshModels: () => Promise<void>;
+  syncProjectDefaultModel: (
+    model: { provider: string; id: string } | null,
+    opts?: { applyToActive?: boolean }
+  ) => Promise<void>;
   refreshProjects: () => Promise<void>;
   addProject: (path?: string, name?: string) => Promise<RegisteredProjectItem | null>;
   updateProject: (projectPath: string, patch: { name?: string; pinned?: boolean }) => Promise<void>;

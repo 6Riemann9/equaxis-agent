@@ -153,8 +153,16 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         ]);
 
       const initialCwd = bootstrap.defaultCwd || "";
+      const projCfg = initialCwd
+        ? await api.projectConfigGet({ projectPath: initialCwd }).catch(() => null)
+        : null;
+      const projectDefaultModel =
+        projCfg?.defaultProvider && projCfg?.defaultModel
+          ? { provider: projCfg.defaultProvider, id: projCfg.defaultModel }
+          : null;
       const defaultModel =
-        models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null;
+        projectDefaultModel ??
+        (models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null);
 
       if (serverSettings) {
         const resolved = applySettingsToDom(serverSettings);
@@ -194,6 +202,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         registeredProjects,
         settingsSelectedProject: registeredProjects[0]?.path ?? (initialCwd || null),
         models,
+        projectDefaultModel,
         activeModel: defaultModel,
         sessionMeta: sessionMeta ?? {},
         sshHosts: sshHosts ?? [],

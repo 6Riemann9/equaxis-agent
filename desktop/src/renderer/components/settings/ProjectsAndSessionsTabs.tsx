@@ -67,6 +67,16 @@ function decodeModelKey(key: string): { provider: string; model: string } {
   return { provider: key.slice(0, sep), model: key.slice(sep + 1) };
 }
 
+function normalizeWorkspacePathKey(p: string): string {
+  return p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function isSameWorkspacePath(a: string, b: string): boolean {
+  const ka = normalizeWorkspacePathKey(a);
+  const kb = normalizeWorkspacePathKey(b);
+  return Boolean(ka && kb && ka === kb);
+}
+
 function configToDraft(cfg: ProjectConfigData): ProjectDraft {
   return {
     instructions: cfg.instructions,
@@ -123,6 +133,8 @@ export const ProjectDetailTab: React.FC = () => {
   const selectedPath = useDesktopStore((s) => s.settingsSelectedProject);
   const setSelectedPath = useDesktopStore((s) => s.setSettingsSelectedProject);
   const refreshProjects = useDesktopStore((s) => s.refreshProjects);
+  const refreshModels = useDesktopStore((s) => s.refreshModels);
+  const syncProjectDefaultModel = useDesktopStore((s) => s.syncProjectDefaultModel);
   const addProject = useDesktopStore((s) => s.addProject);
   const updateProject = useDesktopStore((s) => s.updateProject);
   const removeProject = useDesktopStore((s) => s.removeProject);
@@ -251,6 +263,17 @@ export const ProjectDetailTab: React.FC = () => {
       setConfig(updated);
       setDraft(configToDraft(updated));
       await refreshProjects();
+      if (isSameWorkspacePath(selectedProject.path, activeCwd)) {
+        await refreshModels();
+        if (updated.defaultProvider && updated.defaultModel) {
+          await syncProjectDefaultModel(
+            { provider: updated.defaultProvider, id: updated.defaultModel },
+            { applyToActive: true }
+          );
+        } else {
+          await syncProjectDefaultModel(null, { applyToActive: false });
+        }
+      }
       setSaveNotice(isZh ? "已保存并校验项目配置 (.pi/equaxis.json)" : "Project config validated & saved");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

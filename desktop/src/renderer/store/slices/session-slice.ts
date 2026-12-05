@@ -526,7 +526,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           return {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
-            activeModel: detail.model ?? state.activeModel,
+            activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
             thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
             permissionMode: detail.session.permissionMode ?? state.permissionMode
           };
@@ -679,7 +679,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           sidebarView: "sessions",
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
-          activeModel: detail.model ?? state.activeModel,
+          activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
           thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
           cwd: detail.session.cwd || state.cwd
         };
@@ -746,7 +746,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           settingsOpen: false,
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
-          activeModel: detail.model ?? state.activeModel,
+          activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
           thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel
         };
       });

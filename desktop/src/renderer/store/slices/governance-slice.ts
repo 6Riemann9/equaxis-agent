@@ -166,6 +166,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   updateStatus: null,
   checkingUpdates: false,
   models: [],
+  projectDefaultModel: null,
   registeredProjects: [],
   harnessSnapshot: null,
   memoryStats: null,
@@ -254,10 +255,24 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
         models,
         activeModel:
           state.activeModel ??
+          state.projectDefaultModel ??
           (models[0] ? { provider: models[0].provider, id: models[0].id } : null)
       }));
     } catch {
       // 忽略刷新失败
+    }
+  },
+
+  /** 同步工作区默认模型并在指定时应用到当前活跃会话 */
+  syncProjectDefaultModel: async (model, opts) => {
+    const provider = model?.provider?.trim() ?? "";
+    const id = model?.id?.trim() ?? "";
+    const normalized = provider && id ? { provider, id } : null;
+    set({ projectDefaultModel: normalized });
+    if (opts?.applyToActive && normalized) {
+      await get().setModel(normalized.provider, normalized.id);
+    } else if (!opts?.applyToActive && normalized && !get().activeModel) {
+      set({ activeModel: normalized });
     }
   },
 

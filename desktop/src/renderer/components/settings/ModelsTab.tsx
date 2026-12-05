@@ -162,6 +162,7 @@ export const ModelsTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const refreshModels = useDesktopStore((s) => s.refreshModels);
+  const syncProjectDefaultModel = useDesktopStore((s) => s.syncProjectDefaultModel);
   const locale = settings.appearance.locale;
   const isZh = locale === "zh";
   const api = getDesktopClient();
@@ -345,7 +346,26 @@ export const ModelsTab: React.FC = () => {
       }
       setSnapshot(next);
       await refreshModels();
-      showToast(isZh ? "槽位已更新" : "Slot updated");
+      if (slotId === "main") {
+        const updatedMainSlot = next.slots.find((s) => s.slot === "main");
+        if (updatedMainSlot?.configured && updatedMainSlot.provider && updatedMainSlot.model) {
+          await syncProjectDefaultModel(
+            { provider: updatedMainSlot.provider, id: updatedMainSlot.model },
+            { applyToActive: true }
+          );
+        } else {
+          await syncProjectDefaultModel(null, { applyToActive: false });
+        }
+      }
+      showToast(
+        slotId === "main" && combinedValue
+          ? isZh
+            ? "默认模型已更新并同步到当前会话"
+            : "Default model updated & applied"
+          : isZh
+            ? "槽位已更新"
+            : "Slot updated"
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {

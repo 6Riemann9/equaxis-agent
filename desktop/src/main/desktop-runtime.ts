@@ -243,6 +243,7 @@ export class DesktopRuntime {
   readonly desktopRoot: string;
   readonly repoRoot: string;
   readonly defaultCwd: string;
+  private activeWorkspaceCwd: string;
   readonly nativeClient: NativeClient;
   readonly services: EquaxisServices;
   readonly agentBridge: AgentBridge;
@@ -286,6 +287,7 @@ export class DesktopRuntime {
         process.env.EQUAXIS_PROJECT_ROOT?.trim() ??
         this.repoRoot
     );
+    this.activeWorkspaceCwd = this.defaultCwd;
     this.pickDirectoryImpl = options.pickDirectoryImpl;
     this.uiStateFile = options.uiStateFile ?? defaultUiStatePath();
     this.sshConfigFile = options.sshConfigFile ?? defaultSshConfigPath();
@@ -353,6 +355,7 @@ export class DesktopRuntime {
       services: this.services,
       connectorPoliciesFile: this.connectorPoliciesFile,
       settingsFile: this.settingsFile,
+      ...(this.piAgentHomeDir ? { piAgentHomeDir: this.piAgentHomeDir } : {}),
       cliPath: options.agentCliPath,
       ...(options.hubClient ? { hubClient: options.hubClient } : {}),
       ...(options.eventBufferSize ? { eventBufferSize: options.eventBufferSize } : {}),
@@ -661,6 +664,7 @@ export class DesktopRuntime {
       throw new Error(`Refusing to authorize filesystem root as workspace: ${raw}`);
     }
     this.authorizeWorkspace(resolved);
+    this.activeWorkspaceCwd = resolved;
     return { ok: true, cwd: resolved };
   }
 
@@ -928,7 +932,7 @@ export class DesktopRuntime {
   }
 
   async modelsList(): Promise<ModelDescriptor[]> {
-    return await this.agentBridge.modelsList();
+    return await this.agentBridge.modelsList({ cwd: this.activeWorkspaceCwd });
   }
 
   async commandsList(params: { cwd: string }): Promise<SlashCommandItem[]> {
@@ -1652,7 +1656,7 @@ export class DesktopRuntime {
     if (!isRegistered) {
       this.assertAuthorizedWorkspace(resolved, "projectPath");
     }
-    const availableModels = await this.agentBridge.modelsList();
+    const availableModels = await this.agentBridge.modelsList({ cwd: resolved });
     return await getProjectConfig({
       projectPath: resolved,
       repoRoot: this.repoRoot,
@@ -1665,7 +1669,7 @@ export class DesktopRuntime {
     patch: ProjectConfigPatch;
   }): Promise<ProjectConfigData> {
     const projectPath = this.assertAuthorizedWorkspace(params.projectPath, "projectPath");
-    const availableModels = await this.agentBridge.modelsList();
+    const availableModels = await this.agentBridge.modelsList({ cwd: projectPath });
     return await updateProjectConfig({
       projectPath,
       patch: params.patch,

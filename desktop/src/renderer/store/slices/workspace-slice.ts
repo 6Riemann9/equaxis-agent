@@ -62,29 +62,32 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       .catch(() => undefined);
     if (storeEpochs.workspace !== epoch) return;
 
-    await Promise.all([get().refreshWorkspace(trimmed), get().refreshProjects()]);
+    const [projCfg] = await Promise.all([
+      getDesktopClient()
+        .projectConfigGet({ projectPath: trimmed })
+        .catch(() => null),
+      get().refreshModels()
+    ]);
     if (storeEpochs.workspace !== epoch) return;
 
-    try {
-      const projCfg = await getDesktopClient().projectConfigGet({ projectPath: trimmed });
+    const nextDefault =
+      projCfg?.defaultProvider && projCfg?.defaultModel
+        ? { provider: projCfg.defaultProvider, id: projCfg.defaultModel }
+        : null;
+    set({
+      projectDefaultModel: nextDefault,
+      ...(nextDefault ? { activeModel: nextDefault } : {})
+    });
+
+    if (projCfg?.defaultPermissionMode) {
+      const sandboxed = Boolean(get().bootstrap?.sandboxed);
+      if (projCfg.defaultPermissionMode !== "bypass" || sandboxed) {
+        await get().setPermissionMode(projCfg.defaultPermissionMode);
+      }
       if (storeEpochs.workspace !== epoch) return;
-      if (projCfg.defaultPermissionMode) {
-        const sandboxed = Boolean(get().bootstrap?.sandboxed);
-        if (projCfg.defaultPermissionMode !== "bypass" || sandboxed) {
-          await get().setPermissionMode(projCfg.defaultPermissionMode);
-        }
-      }
-      if (projCfg.defaultProvider && projCfg.defaultModel) {
-        const matched = get().models.find(
-          (m) => m.provider === projCfg.defaultProvider && m.id === projCfg.defaultModel
-        );
-        if (matched) {
-          set({ activeModel: { provider: matched.provider, id: matched.id } });
-        }
-      }
-    } catch {
-      // 切换工作区时忽略缺失或无效的项目级覆盖配置
     }
+
+    await Promise.all([get().refreshWorkspace(trimmed), get().refreshProjects()]);
   },
 
   pickWorkspaceDirectory: async () => {
