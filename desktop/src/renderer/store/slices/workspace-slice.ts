@@ -8,7 +8,15 @@ import {
   removePane as removeSplitLayoutPane
 } from "../../lib/split-layout";
 import { persistPaneLayout } from "./layout-slice";
-import { makeLocalId, storeEpochs, type DesktopSliceCreator, type TerminalTabItem, type WorkspaceSlice } from "./types";
+import {
+  isSameOrSubClientPath,
+  makeLocalId,
+  normalizeClientPath,
+  storeEpochs,
+  type DesktopSliceCreator,
+  type TerminalTabItem,
+  type WorkspaceSlice
+} from "./types";
 
 function stripAnsi(input: string): string {
   return input
@@ -48,10 +56,20 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     storeEpochs.governanceRefresh += 1;
     storeEpochs.sessionSelect += 1;
 
-    const prevRecent = get().recentWorkspaces.filter((p) => p !== trimmed);
+    const isProjectChanged = normalizeClientPath(trimmed) !== normalizeClientPath(get().cwd);
+    const prevRecent = get().recentWorkspaces.filter(
+      (p) => normalizeClientPath(p) !== normalizeClientPath(trimmed)
+    );
+    // 切换不同项目时清空旧项目活跃会话指针并保留全量会话列表，避免误选中他项目会话
     set({
       cwd: trimmed,
-      activeSessionCwd: trimmed,
+      ...(isProjectChanged
+        ? {
+            activeSessionId: null,
+            activeSessionPath: null,
+            activeSessionCwd: trimmed
+          }
+        : {}),
       recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8),
       previewFile: null,
       activeEditorPath: null
@@ -109,10 +127,16 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       get().refreshGit(cwd),
       get().refreshFileTree(cwd),
       api
-        .sessionsList({ cwd })
+        .sessionsList()
         .then(async (sessions) => {
-          if (storeEpochs.workspace !== epoch || get().cwd !== cwd) return;
-          set({ sessions });
+          if (
+            storeEpochs.workspace !== epoch ||
+            normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+          ) {
+            return;
+          }
+          const allSessions = Array.isArray(sessions) ? sessions : [];
+          set({ sessions: allSessions });
 
           // 根据设置自动归档超时非活跃、未运行、非置顶会话
           const archivePolicy = get().settings.code.archiveInactiveSessions;
@@ -121,7 +145,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           if (daysLimit > 0) {
             const cutoffMs = Date.now() - daysLimit * 86_400_000;
             const metaMap = get().sessionMeta;
-            const stale = sessions.filter((s) => {
+            const stale = allSessions.filter((s) => {
               if (s.isRunning) return false;
               const meta = metaMap[s.id];
               if (meta?.pinned || meta?.archived) return false;
@@ -133,24 +157,60 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             }
           }
 
+          if (
+            storeEpochs.workspace !== epoch ||
+            normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+          ) {
+            return;
+          }
+
+          // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档会话作为自动选中候选
+          const latestMetaMap = get().sessionMeta;
+          const workspaceSessions = allSessions.filter(
+            (s) => isSameOrSubClientPath(cwd, s.cwd) && !latestMetaMap[s.id]?.archived
+          );
           const currentActive = get().activeSessionId;
-          const stillExists = currentActive && sessions.some((s) => s.id === currentActive);
-          if (!stillExists && sessions.length > 0) {
-            await get().selectSession(sessions[0]);
+          const currentActiveSession = currentActive
+            ? allSessions.find((s) => s.id === currentActive)
+            : undefined;
+          const activeValidInWorkspace = Boolean(
+            currentActiveSession && isSameOrSubClientPath(cwd, currentActiveSession.cwd)
+          );
+
+          if (!activeValidInWorkspace) {
+            if (workspaceSessions.length > 0) {
+              await get().selectSession(workspaceSessions[0]);
+            } else if (currentActive !== null) {
+              set({
+                activeSessionId: null,
+                activeSessionPath: null,
+                activeSessionCwd: cwd
+              });
+            }
           }
         })
         .catch(() => undefined),
       api
         .commandsList({ cwd })
         .then((slashCommands) => {
-          if (storeEpochs.workspace !== epoch || get().cwd !== cwd) return;
+          if (
+            storeEpochs.workspace !== epoch ||
+            normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+          ) {
+            return;
+          }
           set({ slashCommands });
         })
         .catch(() => undefined),
       api
         .previewState({ cwd })
         .then((previewState) => {
-          if (storeEpochs.workspace !== epoch || get().cwd !== cwd) return;
+          if (
+            storeEpochs.workspace !== epoch ||
+            normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+          ) {
+            return;
+          }
           set({ previewState });
         })
         .catch(() => undefined),

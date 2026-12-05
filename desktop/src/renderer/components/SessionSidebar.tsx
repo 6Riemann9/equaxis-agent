@@ -1,102 +1,78 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertCircle,
-  Archive,
-  ArchiveRestore,
-  ArrowLeftRight,
-  Bot,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Copy,
-  FolderPlus,
-  ListFilter,
-  Lock,
-  Monitor,
-  MoreHorizontal,
-  Pencil,
-  Pin,
-  Plus,
-  RefreshCw,
-  Search,
-  Settings,
-  SlidersHorizontal,
-  Smartphone,
-  SplitSquareHorizontal,
-  Trash2,
-  Unlock,
-  X
+  AlertCircle, ArrowLeftRight, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock,
+  FolderPlus, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
+  SplitSquareHorizontal, X
 } from "lucide-react";
-import type {
-  BackgroundApprovalItem,
-  BackgroundSessionTaskItem,
-  DesktopSessionInfo,
-  GitWorktreeInfo,
-  TeleportLockState,
-  TeleportTarget
-} from "@shared/protocol";
+import type { BackgroundApprovalItem, BackgroundSessionTaskItem, DesktopSessionInfo, GitWorktreeInfo, RegisteredProjectItem } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
+import { orderQuickSwitchSessions, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, type SessionSortBy } from "../lib/session-order";
 import {
-  orderQuickSwitchSessions,
-  readSessionSortBy,
-  SESSION_SORT_STORAGE_KEY,
-  sortSessionList,
-  type SessionSortBy
-} from "../lib/session-order";
-import {
-  BRAND_THEME_META,
-  createSpring,
-  isReducedMotionActive,
-  useSpringIndicator,
-  type SpringController
-} from "../lib/spring";
-import {
-  findMainWorktree,
-  findSessionWorktree,
-  normalizeWorktreePath,
-  resolveMainBranch,
-  resolveWorktreeExitPlan,
-  type WorktreeExitAction
-} from "../lib/worktree-exit";
+  buildSidebarProjectGroups, normalizeProjectPathKey, readCollapsedGroups, resolveGroupVisibleItems,
+  SIDEBAR_DEFAULT_VISIBLE_SESSIONS, writeCollapsedGroups, type SidebarProjectGroup
+} from "../lib/sidebar-projects";
+import { BRAND_THEME_META, createSpring, isReducedMotionActive, useSpringIndicator, type SpringController } from "../lib/spring";
+import { findMainWorktree, findSessionWorktree, normalizeWorktreePath, resolveMainBranch, resolveWorktreeExitPlan, type WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
-import {
-  NerdChatStreamIcon,
-  NerdCodeWorkspaceIcon,
-  NerdCoworkMeshIcon,
-  NerdTerminalIcon
-} from "./NerdIcons";
+import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from "./NerdIcons";
 import { ProjectCreateModal } from "./ProjectCreateModal";
 import { WorktreeExitModal } from "./WorktreeExitModal";
+import { ProjectGroupMenu } from "./sidebar/ProjectGroupMenu";
+import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
 
-type ViewSubmenu = "group" | "sort" | "show" | null;
+type ActiveMenuState =
+  | { kind: "view"; top: number; left: number }
+  | { kind: "row"; session: DesktopSessionInfo; top: number; left: number }
+  | { kind: "teleport"; session: DesktopSessionInfo; top: number; left: number }
+  | { kind: "project"; group: SidebarProjectGroup; top: number; left: number };
 
+type InlineEditState = {
+  kind: "session" | "project";
+  key: string;
+  path: string;
+  initial: string;
+  value: string;
+};
+
+/** 从完整目录路径中提取末端文件夹名作为回退展示名称 */
 function extractProjectName(cwd: string): string {
   const parts = cwd.split(/[/\\]/).filter(Boolean);
   return parts[parts.length - 1] ?? (cwd || "workspace");
 }
 
-function clampPopoverPosition(
-  triggerRect: DOMRect,
-  menuWidth: number,
-  menuHeight: number,
-  preferRightEdge = false
-): { top: number; left: number } {
-  const margin = 8;
-  const maxLeft = Math.max(margin, window.innerWidth - menuWidth - margin);
-  const maxTop = Math.max(margin, window.innerHeight - menuHeight - margin);
-  const rawLeft = preferRightEdge ? triggerRect.right + 6 : triggerRect.left;
-  const rawTop = preferRightEdge ? triggerRect.top : triggerRect.bottom + 4;
-  return {
-    left: Math.min(maxLeft, Math.max(margin, Math.round(rawLeft))),
-    top: Math.min(maxTop, Math.max(margin, Math.round(rawTop)))
-  };
+/** 构造用于右键菜单视口边界裁剪的虚拟坐标矩形 */
+function toPointRect(x: number, y: number): DOMRect {
+  return { left: x, right: x, top: y, bottom: y, width: 0, height: 0, x, y, toJSON: () => ({}) } as DOMRect;
 }
 
+/** 在不分组视图下解析单条会话所属项目的展示徽标文本 */
+function resolveSessionProjectLabel(
+  sessionCwd: string,
+  registeredProjects: readonly RegisteredProjectItem[],
+  isZh: boolean
+): string {
+  const normSession = normalizeProjectPathKey(sessionCwd);
+  if (!normSession) return isZh ? "临时" : "Scratch";
+  let bestMatch: RegisteredProjectItem | null = null;
+  let bestLen = -1;
+  for (const proj of registeredProjects) {
+    const normProj = normalizeProjectPathKey(proj.path);
+    if (!normProj) continue;
+    const prefix = normProj.endsWith("/") ? normProj : `${normProj}/`;
+    if ((normSession === normProj || normSession.startsWith(prefix)) && normProj.length > bestLen) {
+      bestLen = normProj.length;
+      bestMatch = proj;
+    }
+  }
+  if (bestMatch) return bestMatch.name?.trim() || extractProjectName(bestMatch.path);
+  if (normSession.includes("/.equaxis/scratch-sessions")) return isZh ? "临时" : "Scratch";
+  return extractProjectName(sessionCwd);
+}
+
+/** 桌面端左侧栏：整合模式切换、后台任务、多项目会话树与操作弹层 */
 export const SessionSidebar: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const shortcuts = useDesktopStore((s) => s.settings.shortcuts);
@@ -105,6 +81,7 @@ export const SessionSidebar: React.FC = () => {
   const sidebarView = useDesktopStore((s) => s.sidebarView);
   const brandTheme = useDesktopStore((s) => s.brandTheme);
   const sessions = useDesktopStore((s) => s.sessions);
+  const registeredProjects = useDesktopStore((s) => s.registeredProjects);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const splitSessionId = useDesktopStore((s) => s.splitSessionId);
   const sessionMeta = useDesktopStore((s) => s.sessionMeta);
@@ -113,56 +90,46 @@ export const SessionSidebar: React.FC = () => {
   const scheduledTasks = useDesktopStore((s) => s.scheduledTasks);
   const approvals = useDesktopStore((s) => s.approvals);
   const backgroundTasks = useDesktopStore((s) => s.backgroundTasks);
-  const hubDaemonManaged = useDesktopStore((s) =>
-    Boolean(s.settings.system.hubDaemonManaged)
-  );
-
-  const setTopMode = useDesktopStore((s) => s.setTopMode);
-  const setSidebarView = useDesktopStore((s) => s.setSidebarView);
-  const createSession = useDesktopStore((s) => s.createSession);
-  const selectSession = useDesktopStore((s) => s.selectSession);
-  const refreshBackgroundTasks = useDesktopStore((s) => s.refreshBackgroundTasks);
-  const resolveBackgroundApproval = useDesktopStore((s) => s.resolveBackgroundApproval);
-  const setSessionFilter = useDesktopStore((s) => s.setSessionFilter);
-  const setSessionGroupBy = useDesktopStore((s) => s.setSessionGroupBy);
-  const pinSession = useDesktopStore((s) => s.pinSession);
-  const archiveSession = useDesktopStore((s) => s.archiveSession);
-  const renameSession = useDesktopStore((s) => s.renameSession);
-  const deleteSession = useDesktopStore((s) => s.deleteSession);
-  const removeWorktree = useDesktopStore((s) => s.removeWorktree);
-  const switchWorkspace = useDesktopStore((s) => s.switchWorkspace);
-  const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
+  const hubDaemonManaged = useDesktopStore((s) => Boolean(s.settings.system.hubDaemonManaged));
 
   const isZh = locale === "zh";
   const [sortBy, setSortBy] = useState<SessionSortBy>(readSessionSortBy);
-  const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
-  const [worktreeExitPrompt, setWorktreeExitPrompt] = useState<{
-    action: WorktreeExitAction;
-    session: DesktopSessionInfo;
-    worktree: GitWorktreeInfo;
-    worktrees: GitWorktreeInfo[];
-  } | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readCollapsedGroups);
+  const [expandedLongGroups, setExpandedLongGroups] = useState<Record<string, boolean>>({});
   const [showSearch, setShowSearch] = useState(false);
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [bgExpanded, setBgExpanded] = useState(true);
   const [bgNowMs, setBgNowMs] = useState(() => Date.now());
   const [resolvingBgApprovalId, setResolvingBgApprovalId] = useState<string | null>(null);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [exitingSessionIds, setExitingSessionIds] = useState<string[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [worktreeExitPrompt, setWorktreeExitPrompt] = useState<{
+    action: WorktreeExitAction; session: DesktopSessionInfo; worktree: GitWorktreeInfo; worktrees: GitWorktreeInfo[];
+  } | null>(null);
+  const [activeMenu, setActiveMenu] = useState<ActiveMenuState | null>(null);
+  const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null);
+
   const exitingSessionsRef = useRef<Set<string>>(new Set());
+  const menuBoxRef = useRef<HTMLDivElement>(null);
+  const inlineInputRef = useRef<HTMLInputElement>(null);
+  const inlineEditLockRef = useRef<string | null>(null);
+
+  const reportActionError = useCallback((err: unknown) => {
+    setActionError(err instanceof Error ? err.message : String(err));
+  }, []);
+
+  /** 统一执行异步操作并向侧边栏错误条暴露失败信息 */
+  const runAction = useCallback(async (task: () => Promise<unknown>) => {
+    setActionError(null);
+    try { await task(); } catch (err) { reportActionError(err); }
+  }, [reportActionError]);
 
   const modeBarRef = useRef<HTMLDivElement>(null);
   const modePillRef = useSpringIndicator<"chat" | "code">({
-    containerRef: modeBarRef,
-    activeKey: topMode,
-    itemSelector: (id) => `[data-nav-mode="${id}"]`,
-    axis: "x",
-    brandTheme,
-    enabled: sidebarView === "sessions",
-    layoutDeps: [locale]
+    containerRef: modeBarRef, activeKey: topMode, itemSelector: (id) => `[data-nav-mode="${id}"]`,
+    axis: "x", brandTheme, enabled: sidebarView === "sessions", layoutDeps: [locale]
   });
 
   // 水银悬停背板同源零 padding 舞台
@@ -173,42 +140,25 @@ export const SessionSidebar: React.FC = () => {
 
   if (!mercurySpringRef.current) {
     mercurySpringRef.current = createSpring((y) => {
-      const plate = mercuryPlateRef.current;
-      if (plate) {
-        plate.style.transform = `translate3d(0, ${y.toFixed(2)}px, 0)`;
-      }
+      if (mercuryPlateRef.current) mercuryPlateRef.current.style.transform = `translate3d(0, ${y.toFixed(2)}px, 0)`;
     }, BRAND_THEME_META[brandTheme]?.springs.flow);
   }
-
   useEffect(() => {
-    const meta = BRAND_THEME_META[brandTheme] ?? BRAND_THEME_META.obsidian;
-    mercurySpringRef.current?.config(meta.springs.flow);
+    mercurySpringRef.current?.config((BRAND_THEME_META[brandTheme] ?? BRAND_THEME_META.obsidian).springs.flow);
   }, [brandTheme]);
-
-  useEffect(() => {
-    return () => {
-      mercurySpringRef.current?.destroy();
-    };
-  }, []);
+  useEffect(() => () => mercurySpringRef.current?.destroy(), []);
 
   const hideMercuryPlate = () => {
     mercuryVisibleRef.current = false;
-    if (mercuryPlateRef.current) {
-      mercuryPlateRef.current.style.opacity = "0";
-    }
+    if (mercuryPlateRef.current) mercuryPlateRef.current.style.opacity = "0";
   };
 
   const trackMercuryPlate = (el: HTMLElement, isActive: boolean) => {
     const plate = mercuryPlateRef.current;
-    const stage = mercuryStageRef.current;
     if (!plate) return;
-    if (isActive || isReducedMotionActive()) {
-      hideMercuryPlate();
-      return;
-    }
-    const y = stage
-      ? el.getBoundingClientRect().top - stage.getBoundingClientRect().top
-      : el.offsetTop;
+    if (isActive || isReducedMotionActive()) { hideMercuryPlate(); return; }
+    const stage = mercuryStageRef.current;
+    const y = stage ? el.getBoundingClientRect().top - stage.getBoundingClientRect().top : el.offsetTop;
     const h = el.offsetHeight;
     if (h <= 0) return;
     plate.style.height = `${h}px`;
@@ -218,63 +168,20 @@ export const SessionSidebar: React.FC = () => {
     mercurySpringRef.current?.to(y, firstShow);
   };
 
-  const [viewMenuPos, setViewMenuPos] = useState<{ top: number; left: number } | null>(null);
-  const [viewSubmenu, setViewSubmenu] = useState<ViewSubmenu>(null);
-  const [rowMenu, setRowMenu] = useState<{
-    session: DesktopSessionInfo;
-    top: number;
-    left: number;
-  } | null>(null);
-  const [teleportMenu, setTeleportMenu] = useState<{
-    session: DesktopSessionInfo;
-    top: number;
-    left: number;
-  } | null>(null);
-  const [teleportStatus, setTeleportStatus] = useState<TeleportLockState | null>(null);
-  const [teleportLoading, setTeleportLoading] = useState(false);
-  const [teleportBusyTarget, setTeleportBusyTarget] = useState<
-    TeleportTarget | "release" | null
-  >(null);
-  const [teleportCommand, setTeleportCommand] = useState("");
-  const [teleportCopied, setTeleportCopied] = useState(false);
-  const [teleportNotice, setTeleportNotice] = useState<{
-    kind: "ok" | "error";
-    text: string;
-  } | null>(null);
-
   useEffect(() => {
-    setConfirmDeleteSessionId(null);
-  }, [rowMenu?.session.id]);
-
-  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
-  const [editingTitle, setEditingTitle] = useState("");
-
-  const viewMenuRef = useRef<HTMLDivElement>(null);
-  const rowMenuRef = useRef<HTMLDivElement>(null);
-  const teleportMenuRef = useRef<HTMLDivElement>(null);
-  const teleportEpochRef = useRef(0);
-  const teleportCopyTimerRef = useRef<number | null>(null);
-  const renameInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    void refreshBackgroundTasks();
+    const triggerRefresh = () => void useDesktopStore.getState().refreshBackgroundTasks();
+    triggerRefresh();
     if (typeof window === "undefined") return;
-    const onRefresh = () => {
-      void refreshBackgroundTasks();
-    };
-    window.addEventListener("equaxis:ws-reconnected", onRefresh);
-    window.addEventListener("focus", onRefresh);
+    window.addEventListener("equaxis:ws-reconnected", triggerRefresh);
+    window.addEventListener("focus", triggerRefresh);
     return () => {
-      window.removeEventListener("equaxis:ws-reconnected", onRefresh);
-      window.removeEventListener("focus", onRefresh);
+      window.removeEventListener("equaxis:ws-reconnected", triggerRefresh);
+      window.removeEventListener("focus", triggerRefresh);
     };
-  }, [refreshBackgroundTasks, cwd, hubDaemonManaged]);
+  }, [cwd, hubDaemonManaged]);
 
   const bgActiveSessions = useMemo(
-    () =>
-      (backgroundTasks?.sessions ?? []).filter(
-        (s) => s.isRunning || s.pendingApprovalCount > 0 || s.detached
-      ),
+    () => (backgroundTasks?.sessions ?? []).filter((s) => s.isRunning || s.pendingApprovalCount > 0 || s.detached),
     [backgroundTasks]
   );
   const bgPendingApprovals = backgroundTasks?.pendingApprovals ?? [];
@@ -285,485 +192,187 @@ export const SessionSidebar: React.FC = () => {
   useEffect(() => {
     if (!hasRunningBgSession) return;
     setBgNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      setBgNowMs(Date.now());
-    }, 1000);
+    const timer = window.setInterval(() => setBgNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [hasRunningBgSession]);
 
-  const handleLocateBackgroundSession = async (bgSess: BackgroundSessionTaskItem) => {
-    const existing = sessions.find((s) => s.id === bgSess.sessionId);
-    if (existing) {
-      await selectSession(existing);
-      return;
-    }
-    if (bgSess.cwd && bgSess.cwd !== cwd) {
-      await switchWorkspace(bgSess.cwd);
-    }
-    const afterSwitch = useDesktopStore
-      .getState()
-      .sessions.find((s) => s.id === bgSess.sessionId);
-    if (afterSwitch) {
-      await selectSession(afterSwitch);
-    }
-  };
-
-  const handleSidebarBackgroundApproval = async (
-    item: BackgroundApprovalItem,
-    decision: "approve" | "deny"
-  ) => {
-    if (resolvingBgApprovalId) return;
-    setResolvingBgApprovalId(item.id);
-    try {
-      await resolveBackgroundApproval({
-        approvalId: item.id,
-        decision,
-        ...(item.sessionId ? { sessionId: item.sessionId } : {}),
-        ...(item.cwd ? { cwd: item.cwd } : {})
-      });
-    } finally {
-      setResolvingBgApprovalId(null);
-    }
-  };
-
-  const enabledSchedulesCount = scheduledTasks.filter((t) => t.enabled).length;
-
   useEffect(() => {
-    try {
-      localStorage.setItem(SESSION_SORT_STORAGE_KEY, sortBy);
-    } catch {
-      // ignore
-    }
+    try { localStorage.setItem(SESSION_SORT_STORAGE_KEY, sortBy); } catch { /* 忽略存储异常 */ }
   }, [sortBy]);
+  useEffect(() => { writeCollapsedGroups(collapsedGroups); }, [collapsedGroups]);
 
+  // 全局点击外部与 Esc 统一收起当前弹出菜单
   useEffect(() => {
-    return () => {
-      if (teleportCopyTimerRef.current !== null) {
-        window.clearTimeout(teleportCopyTimerRef.current);
-      }
+    if (!activeMenu) return;
+    const triggerSelectorMap: Record<ActiveMenuState["kind"], string> = {
+      view: '[data-testid="session-view-menu-btn"]',
+      row: '[data-session-more-trigger="true"]',
+      teleport: '[data-session-teleport-trigger="true"]',
+      project: '[data-project-more-trigger="true"]'
     };
-  }, []);
-
-  useEffect(() => {
-    if (!viewMenuPos && !rowMenu && !teleportMenu) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const onDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (viewMenuPos && viewMenuRef.current && !viewMenuRef.current.contains(target)) {
-        if (!target?.closest('[data-testid="session-view-menu-btn"]')) {
-          setViewMenuPos(null);
-          setViewSubmenu(null);
-        }
-      }
-      if (rowMenu && rowMenuRef.current && !rowMenuRef.current.contains(target)) {
-        if (!target?.closest('[data-session-more-trigger="true"]')) {
-          setRowMenu(null);
-        }
-      }
-      if (
-        teleportMenu &&
-        teleportMenuRef.current &&
-        !teleportMenuRef.current.contains(target)
-      ) {
-        if (!target?.closest('[data-session-teleport-trigger="true"]')) {
-          setTeleportMenu(null);
-        }
+      if (menuBoxRef.current && !menuBoxRef.current.contains(target) && !target?.closest(triggerSelectorMap[activeMenu.kind])) {
+        setActiveMenu(null);
       }
     };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setViewMenuPos(null);
-        setViewSubmenu(null);
-        setRowMenu(null);
-        setTeleportMenu(null);
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [viewMenuPos, rowMenu, teleportMenu]);
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setActiveMenu(null); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [activeMenu]);
 
   useEffect(() => {
-    if (editingSessionId) {
-      window.requestAnimationFrame(() => {
-        renameInputRef.current?.focus();
-        renameInputRef.current?.select();
-      });
+    if (inlineEdit) {
+      window.requestAnimationFrame(() => { inlineInputRef.current?.focus(); inlineInputRef.current?.select(); });
     }
-  }, [editingSessionId]);
+  }, [inlineEdit?.kind, inlineEdit?.key]);
 
-  const getSessionTitle = (session: DesktopSessionInfo): string => {
-    const meta = sessionMeta[session.id];
-    return (
-      meta?.customName ||
-      session.name ||
-      session.firstMessage ||
-      session.id.slice(0, 8)
-    );
-  };
+  const getSessionTitle = (session: DesktopSessionInfo): string =>
+    sessionMeta[session.id]?.customName || session.name || session.firstMessage || session.id.slice(0, 8);
 
+  // 按归档状态过滤并排序后的基础会话列表（搜索词交给 buildSidebarProjectGroups 统一匹配项目名与会话名）
   const filteredSessions = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = sessions.filter((session) => {
-      const meta = sessionMeta[session.id];
-      const archived = Boolean(meta?.archived);
-      if (sessionFilter === "archived" ? !archived : archived) {
-        return false;
-      }
-      if (!q) return true;
-      const title = (meta?.customName || session.name || session.firstMessage || session.id).toLowerCase();
-      const project = extractProjectName(session.cwd).toLowerCase();
-      return title.includes(q) || project.includes(q);
-    });
-
+    const list = sessions.filter((s) =>
+      sessionFilter === "archived" ? Boolean(sessionMeta[s.id]?.archived) : !sessionMeta[s.id]?.archived
+    );
     return sortSessionList(list, sessionMeta, sortBy);
-  }, [query, sessionFilter, sessionMeta, sessions, sortBy]);
+  }, [sessionFilter, sessionMeta, sessions, sortBy]);
 
   const quickSlotBySessionId = useMemo(() => {
     const map = new Map<string, number>();
-    const ordered = orderQuickSwitchSessions(sessions, sessionMeta, sortBy).slice(0, 9);
-    ordered.forEach((session, index) => map.set(session.id, index + 1));
+    orderQuickSwitchSessions(sessions, sessionMeta, sortBy).slice(0, 9).forEach((s, i) => map.set(s.id, i + 1));
     return map;
   }, [sessionMeta, sessions, sortBy]);
 
-  const groupedSessions = useMemo(() => {
-    if (sessionGroupBy === "recent") {
-      return [
-        {
-          key: "__all__",
-          label: isZh ? "全部会话" : "Sessions",
-          groupCwd: cwd,
-          items: filteredSessions
-        }
-      ];
-    }
-    const groups = new Map<
-      string,
-      { key: string; label: string; groupCwd: string; items: DesktopSessionInfo[] }
-    >();
-    for (const s of filteredSessions) {
-      const proj = extractProjectName(s.cwd);
-      const existing = groups.get(proj);
-      if (existing) {
-        existing.items.push(s);
-      } else {
-        groups.set(proj, { key: proj, label: proj, groupCwd: s.cwd, items: [s] });
-      }
-    }
-    if (groups.size === 0) {
-      const fallbackLabel = extractProjectName(cwd);
-      return [
-        {
-          key: fallbackLabel,
-          label: fallbackLabel,
-          groupCwd: cwd,
-          items: []
-        }
-      ];
-    }
-    return Array.from(groups.values());
-  }, [cwd, filteredSessions, isZh, sessionGroupBy]);
+  const projectGroups = useMemo(
+    () => buildSidebarProjectGroups({
+      registeredProjects, sessions: filteredSessions, activeCwd: cwd,
+      sessionGroupBy, isZh, searchQuery: query, sessionMeta
+    }),
+    [registeredProjects, filteredSessions, cwd, sessionGroupBy, isZh, query, sessionMeta]
+  );
 
-  const handleNewSession = async (targetCwd?: string) => {
+  const projectGroupCount = useMemo(() => projectGroups.filter((g) => g.kind === "project").length, [projectGroups]);
+  const recentTotalCount = projectGroups[0]?.totalCount ?? filteredSessions.length;
+  const allCollapsed = projectGroups.length > 0 && projectGroups.every((g) => Boolean(collapsedGroups[g.key]));
+  const enabledSchedulesCount = scheduledTasks.filter((t) => t.enabled).length;
+
+  const handleLocateBackgroundSession = (bgSess: BackgroundSessionTaskItem) =>
+    runAction(async () => {
+      const store = useDesktopStore.getState();
+      const existing = sessions.find((s) => s.id === bgSess.sessionId);
+      if (existing) { await store.selectSession(existing); return; }
+      if (bgSess.cwd && normalizeProjectPathKey(bgSess.cwd) !== normalizeProjectPathKey(cwd)) await store.switchWorkspace(bgSess.cwd);
+      else await store.refreshSessions();
+      const afterSwitch = useDesktopStore.getState().sessions.find((s) => s.id === bgSess.sessionId);
+      if (afterSwitch) await useDesktopStore.getState().selectSession(afterSwitch);
+    });
+
+  const handleSidebarBackgroundApproval = async (item: BackgroundApprovalItem, decision: "approve" | "deny") => {
+    if (resolvingBgApprovalId) return;
+    setResolvingBgApprovalId(item.id);
+    try {
+      await runAction(() => useDesktopStore.getState().resolveBackgroundApproval({
+        approvalId: item.id, decision,
+        ...(item.sessionId ? { sessionId: item.sessionId } : {}), ...(item.cwd ? { cwd: item.cwd } : {})
+      }));
+    } finally { setResolvingBgApprovalId(null); }
+  };
+
+  const handleCreateSessionTask = async (task: () => Promise<unknown>) => {
     if (creating) return;
     setCreating(true);
-    try {
-      await createSession(targetCwd ? { cwd: targetCwd } : undefined);
-    } finally {
-      setCreating(false);
+    try { await runAction(task); } finally { setCreating(false); }
+  };
+  const handleNewSession = (targetCwd?: string) =>
+    handleCreateSessionTask(() => useDesktopStore.getState().createSession(targetCwd ? { cwd: targetCwd } : undefined));
+  const handleCreateUnassignedSession = () =>
+    handleCreateSessionTask(() => useDesktopStore.getState().createUnassignedSession());
+  const toggleGroupCollapsed = (groupKey: string) =>
+    setCollapsedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+
+  const handleToggleCollapseAll = () => {
+    if (allCollapsed) { setCollapsedGroups({}); return; }
+    const next: Record<string, boolean> = { ...collapsedGroups };
+    for (const group of projectGroups) next[group.key] = true;
+    setCollapsedGroups(next);
+  };
+
+  const startInlineEdit = (kind: InlineEditState["kind"], key: string, path: string, initial: string) => {
+    inlineEditLockRef.current = `${kind}:${key}`;
+    setInlineEdit({ kind, key, path, initial, value: initial });
+  };
+  const cancelInlineEdit = () => {
+    inlineEditLockRef.current = null;
+    setInlineEdit(null);
+  };
+  const commitInlineEdit = async (expectedKind: InlineEditState["kind"], expectedKey: string) => {
+    if (!inlineEdit || inlineEditLockRef.current !== `${expectedKind}:${expectedKey}`) return;
+    inlineEditLockRef.current = null;
+    const { kind, key, path, initial, value } = inlineEdit;
+    const trimmed = value.trim();
+    setInlineEdit(null);
+    if (kind === "project") {
+      if (!path || !trimmed || trimmed === initial) return;
+      await runAction(() => useDesktopStore.getState().updateProject(path, { name: trimmed }));
+      return;
     }
+    await runAction(() => useDesktopStore.getState().renameSession(key, trimmed));
   };
 
-  const commitRename = async (sessionId: string) => {
-    const nextTitle = editingTitle.trim();
-    setEditingSessionId(null);
-    await renameSession(sessionId, nextTitle);
-  };
-
-  const buildTeleportCommandPreview = (
-    session: DesktopSessionInfo,
-    target: TeleportTarget,
-    seq?: number
-  ): string => {
-    const seqPart = typeof seq === "number" ? ` --expected-seq ${seq}` : "";
-    const sessionCwd = session.cwd || cwd;
-    const cwdPart = sessionCwd
-      ? ` --cwd ${/^[A-Za-z0-9_./\\:-]+$/.test(sessionCwd) ? sessionCwd : `"${sessionCwd.replace(/(["$`\\])/g, "\\$1")}"`}`
-      : "";
-    return `equaxis teleport ${session.id} --to ${target}${seqPart}${cwdPart}`;
-  };
-
-  const copyCommandText = async (text: string): Promise<boolean> => {
-    if (!text) return false;
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        setTeleportCopied(true);
-        if (teleportCopyTimerRef.current !== null) {
-          window.clearTimeout(teleportCopyTimerRef.current);
-        }
-        teleportCopyTimerRef.current = window.setTimeout(() => {
-          setTeleportCopied(false);
-        }, 1800);
-        return true;
-      }
-    } catch {
-      // 剪贴板权限受限时静默降级为展示命令文本供手动复制
-    }
-    return false;
-  };
-
-  const refreshTeleportStatus = async (session: DesktopSessionInfo) => {
-    const api = getDesktopClient();
-    if (typeof api.sessionTeleportStatus !== "function") return;
-    const epoch = ++teleportEpochRef.current;
-    setTeleportLoading(true);
-    try {
-      const next = await api.sessionTeleportStatus({ sessionId: session.id });
-      if (teleportEpochRef.current !== epoch) return;
-      setTeleportStatus(next);
-      setTeleportCommand(buildTeleportCommandPreview(session, "cli", next.seq));
-    } catch (err) {
-      if (teleportEpochRef.current !== epoch) return;
-      setTeleportNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err)
-      });
-    } finally {
-      if (teleportEpochRef.current === epoch) {
-        setTeleportLoading(false);
-      }
-    }
-  };
-
-  const openTeleportPanel = (session: DesktopSessionInfo, rect: DOMRect) => {
-    setViewMenuPos(null);
-    setViewSubmenu(null);
-    setRowMenu(null);
-    setTeleportNotice(null);
-    setTeleportCopied(false);
-    setTeleportStatus(null);
-    setTeleportCommand(buildTeleportCommandPreview(session, "cli"));
-    setTeleportMenu({
-      session,
-      ...clampPopoverPosition(rect, 304, 480, true)
-    });
-    void refreshTeleportStatus(session);
-  };
-
-  const formatTeleportHolderLabel = (target: TeleportTarget | null): string => {
-    switch (target) {
-      case "cli":
-        return "CLI";
-      case "companion":
-        return "Companion Worker";
-      case "pwa":
-        return isZh ? "手机 PWA" : "Mobile PWA";
-      case "desktop":
-        return "Desktop";
-      default:
-        return isZh ? "空闲" : "Unlocked";
-    }
-  };
-
-  const handleTeleportTarget = async (target: TeleportTarget) => {
-    if (!teleportMenu || teleportBusyTarget) return;
-    const api = getDesktopClient();
-    if (typeof api.sessionTeleport !== "function") return;
-    const targetSession = teleportMenu.session;
-    setTeleportBusyTarget(target);
-    setTeleportNotice(null);
-    setTeleportCopied(false);
-    try {
-      const res = await api.sessionTeleport({
-        sessionId: targetSession.id,
-        target,
-        cwd: targetSession.cwd || cwd || undefined,
-        sessionFile: targetSession.path || undefined,
-        expectedSeq: teleportStatus?.seq
-      });
-      setTeleportStatus(res.lock);
-      setTeleportCommand(res.command || buildTeleportCommandPreview(targetSession, target, res.seq));
-      if (!res.ok) {
-        setTeleportNotice({
-          kind: "error",
-          text:
-            res.error ||
-            (isZh
-              ? "接力 seq 冲突，已同步最新锁状态"
-              : "Teleport sequence conflict; refreshed lock state")
-        });
-        return;
-      }
-      if (target === "cli" && res.command) {
-        await copyCommandText(res.command);
-      }
-      setTeleportNotice({
-        kind: "ok",
-        text: isZh
-          ? `已接力至 ${formatTeleportHolderLabel(target)} (seq #${res.seq})`
-          : `Teleported to ${formatTeleportHolderLabel(target)} (seq #${res.seq})`
-      });
-    } catch (err) {
-      setTeleportNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err)
-      });
-    } finally {
-      setTeleportBusyTarget(null);
-    }
-  };
-
-  const handleTeleportRelease = async () => {
-    if (!teleportMenu || teleportBusyTarget) return;
-    const api = getDesktopClient();
-    if (typeof api.sessionTeleportRelease !== "function") return;
-    const targetSession = teleportMenu.session;
-    setTeleportBusyTarget("release");
-    setTeleportNotice(null);
-    try {
-      const res = await api.sessionTeleportRelease({
-        sessionId: targetSession.id,
-        expectedSeq: teleportStatus?.seq,
-        force: true
-      });
-      setTeleportStatus(res.lock);
-      setTeleportCommand(buildTeleportCommandPreview(targetSession, "cli", res.seq));
-      if (!res.ok) {
-        setTeleportNotice({
-          kind: "error",
-          text:
-            res.error ||
-            (isZh
-              ? "释放锁发生 seq 冲突，已刷新状态"
-              : "Release failed due to sequence conflict")
-        });
-        return;
-      }
-      setTeleportNotice({
-        kind: "ok",
-        text: res.released
-          ? isZh
-            ? `接力锁已释放 (seq #${res.seq})`
-            : `Teleport lock released (seq #${res.seq})`
-          : isZh
-            ? "当前会话未持有接力锁"
-            : "No active teleport lock"
-      });
-    } catch (err) {
-      setTeleportNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err)
-      });
-    } finally {
-      setTeleportBusyTarget(null);
-    }
-  };
-
-  const executeSessionExitAction = async (
-    action: WorktreeExitAction,
-    sessionId: string
-  ) => {
-    if (action === "archive") {
-      await archiveSession(sessionId, true);
-    } else {
-      await deleteSession(sessionId);
-    }
+  const executeSessionExitAction = async (action: WorktreeExitAction, sessionId: string) => {
+    const store = useDesktopStore.getState();
+    if (action === "archive") await store.archiveSession(sessionId, true);
+    else await store.deleteSession(sessionId);
   };
 
   const removeSessionWorktree = async (
-    sessionCwd: string,
-    wt: GitWorktreeInfo,
-    allWorktrees: readonly GitWorktreeInfo[],
-    force: boolean
+    sessionCwd: string, wt: GitWorktreeInfo, allWorktrees: readonly GitWorktreeInfo[], force: boolean
   ) => {
-    const currentStoreCwd = useDesktopStore.getState().cwd;
+    const store = useDesktopStore.getState();
     const mainWt = findMainWorktree(allWorktrees);
     const anyMainWt = allWorktrees.find((w) => w.isMain) ?? null;
     const normWt = normalizeWorktreePath(wt.path);
-    const normStoreCwd = normalizeWorktreePath(currentStoreCwd);
-
-    // 若当前活跃工作区正是即将移除的 Worktree，先切回主工作树避免 Windows 目录句柄占用导致移除失败
+    const normStoreCwd = normalizeWorktreePath(store.cwd);
+    // 若当前活跃工作区正是即将移除的 Worktree，先切回主工作树避免 Windows 目录句柄占用
     if (normStoreCwd === normWt && mainWt && normalizeWorktreePath(mainWt.path) !== normWt) {
-      await switchWorkspace(mainWt.path);
-      await removeWorktree(wt.path, force);
+      await store.switchWorkspace(mainWt.path);
+      await store.removeWorktree(wt.path, force);
       return;
     }
-
-    // 若当前活跃工作区位于同一仓库的其他目录，直接通过 store action 移除并同步刷新工作树状态
-    if (
-      normStoreCwd !== normWt &&
-      allWorktrees.some((w) => normalizeWorktreePath(w.path) === normStoreCwd)
-    ) {
-      await removeWorktree(wt.path, force);
+    if (normStoreCwd !== normWt && allWorktrees.some((w) => normalizeWorktreePath(w.path) === normStoreCwd)) {
+      await store.removeWorktree(wt.path, force);
       return;
     }
-
-    // 待退出会话属于其他仓库时，以该仓库主目录作为 cwd 调用移除 RPC，避免意外切换当前工作区
-    await getDesktopClient().gitWorktreeRemove({
-      cwd: mainWt?.path ?? anyMainWt?.path ?? sessionCwd,
-      worktreePath: wt.path,
-      force
-    });
+    await getDesktopClient().gitWorktreeRemove({ cwd: mainWt?.path ?? anyMainWt?.path ?? sessionCwd, worktreePath: wt.path, force });
   };
 
-  const handleSessionExit = async (
-    action: WorktreeExitAction,
-    session: DesktopSessionInfo
-  ) => {
+  const handleSessionExit = async (action: WorktreeExitAction, session: DesktopSessionInfo) => {
     if (exitingSessionsRef.current.has(session.id)) return;
     exitingSessionsRef.current.add(session.id);
     setActionError(null);
     setExitingSessionIds((prev) => (prev.includes(session.id) ? prev : [...prev, session.id]));
     try {
-      if (!session.cwd) {
-        await executeSessionExitAction(action, session.id);
-        return;
-      }
-
-      const worktrees = await getDesktopClient()
-        .gitWorktrees({ cwd: session.cwd })
-        .catch(() => [] as GitWorktreeInfo[]);
-      const matchedWorktree = findSessionWorktree(session.cwd, worktrees);
-      const plan = resolveWorktreeExitPlan(action, matchedWorktree);
-
-      if (plan === "none" || !matchedWorktree) {
-        await executeSessionExitAction(action, session.id);
-        return;
-      }
-
+      if (!session.cwd) { await executeSessionExitAction(action, session.id); return; }
+      const worktrees = await getDesktopClient().gitWorktrees({ cwd: session.cwd }).catch(() => [] as GitWorktreeInfo[]);
+      const matchedWt = findSessionWorktree(session.cwd, worktrees);
+      const plan = resolveWorktreeExitPlan(action, matchedWt);
+      if (plan === "none" || !matchedWt) { await executeSessionExitAction(action, session.id); return; }
       if (plan === "auto-clean") {
         try {
-          await removeSessionWorktree(session.cwd, matchedWorktree, worktrees, false);
+          await removeSessionWorktree(session.cwd, matchedWt, worktrees, false);
         } catch {
-          const refreshed = await getDesktopClient()
-            .gitWorktrees({ cwd: session.cwd })
-            .catch(() => [] as GitWorktreeInfo[]);
+          const refreshed = await getDesktopClient().gitWorktrees({ cwd: session.cwd }).catch(() => [] as GitWorktreeInfo[]);
           const latestWt = findSessionWorktree(session.cwd, refreshed);
-          if (latestWt) {
-            setWorktreeExitPrompt({
-              action,
-              session,
-              worktree: latestWt,
-              worktrees: refreshed
-            });
-            return;
-          }
+          if (latestWt) { setWorktreeExitPrompt({ action, session, worktree: latestWt, worktrees: refreshed }); return; }
         }
         await executeSessionExitAction(action, session.id);
         return;
       }
-
-      setWorktreeExitPrompt({
-        action,
-        session,
-        worktree: matchedWorktree,
-        worktrees
-      });
+      setWorktreeExitPrompt({ action, session, worktree: matchedWt, worktrees });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      reportActionError(err);
     } finally {
       exitingSessionsRef.current.delete(session.id);
       setExitingSessionIds((prev) => prev.filter((id) => id !== session.id));
@@ -771,330 +380,186 @@ export const SessionSidebar: React.FC = () => {
   };
 
   const isDefaultView =
-    sessionGroupBy === "project" &&
-    sortBy === "updated" &&
-    sessionFilter === "active" &&
-    !showSearch &&
-    query === "" &&
-    Object.values(collapsedGroups).every((v) => !v);
+    sessionGroupBy === "project" && sortBy === "updated" && sessionFilter === "active" &&
+    !showSearch && query === "" && Object.values(collapsedGroups).every((v) => !v);
+
+  const renderInlineInput = (kind: InlineEditState["kind"], key: string, testId?: string, sizeClass = "h-6 text-[12px]") => (
+    <input
+      ref={inlineInputRef} data-testid={testId} value={inlineEdit?.value ?? ""}
+      onChange={(e) => setInlineEdit((p) => (p ? { ...p, value: e.target.value } : null))}
+      onClick={(e) => e.stopPropagation()} onBlur={() => void commitInlineEdit(kind, key)}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") void commitInlineEdit(kind, key);
+        else if (e.key === "Escape") cancelInlineEdit();
+      }}
+      className={`${sizeClass} min-w-0 flex-1 rounded border border-[var(--accent-primary)] bg-[var(--bg-input)] px-1.5 text-[var(--text-primary)] outline-none`}
+    />
+  );
+
+  /** 渲染单条会话行（水银悬停背板、快捷键提示、不分组项目胶囊及行内重命名） */
+  const renderSessionRow = (session: DesktopSessionInfo) => {
+    const isPinned = Boolean(sessionMeta[session.id]?.pinned);
+    const isExiting = exitingSessionIds.includes(session.id);
+    const isActive = sidebarView === "sessions" && session.id === activeSessionId;
+    const isSplit = session.id === splitSessionId;
+    const title = getSessionTitle(session);
+    const isEditing = inlineEdit?.kind === "session" && inlineEdit.key === session.id;
+    const isRowMenuOpen = activeMenu?.kind === "row" && activeMenu.session.id === session.id;
+    const isTeleportOpen = activeMenu?.kind === "teleport" && activeMenu.session.id === session.id;
+    const quickSlot = sessionFilter === "archived" ? undefined : quickSlotBySessionId.get(session.id);
+    const rowTooltip = quickSlot ? `${title} (${formatShortcutForDisplay(`Mod+Alt+${quickSlot}`)})` : title;
+    const projectPill = sessionGroupBy === "recent" ? resolveSessionProjectLabel(session.cwd, registeredProjects, isZh) : "";
+    const rowStateClass = isActive
+      ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+      : isSplit ? "bg-[var(--status-warn-soft)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]";
+    const selectThis = (split: boolean) =>
+      void useDesktopStore.getState().selectSession(session, split ? { split: true } : undefined).catch(reportActionError);
+
+    return (
+      <div
+        key={session.id} data-testid={`session-row-${session.id}`} role="button" tabIndex={0} title={rowTooltip}
+        onPointerEnter={(e) => trackMercuryPlate(e.currentTarget, isActive)}
+        onClick={(e) => { if (!isEditing) selectThis(e.ctrlKey || e.metaKey); }}
+        onKeyDown={(e) => { if (!isEditing && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); selectThis(e.ctrlKey || e.metaKey); } }}
+        className={`group relative z-10 flex h-8 cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${isExiting ? "pointer-events-none opacity-55" : ""} ${rowStateClass}`}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {session.isRunning && <span title={translate(locale, "sessionRunning")} className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent-primary)]" />}
+          {isEditing ? renderInlineInput("session", session.id, undefined, "h-6 text-[12px]") : <span className="truncate">{title}</span>}
+        </div>
+        {!isEditing && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            {projectPill && <span data-testid={`session-project-pill-${session.id}`} title={session.cwd || projectPill} className="max-w-[78px] shrink-0 truncate rounded bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">{projectPill}</span>}
+            {isExiting && <span className="mr-1 rounded bg-red-500/12 px-1 py-0.5 text-[10px] font-medium text-red-400">{isZh ? "删除中…" : "Deleting…"}</span>}
+            {isSplit && <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />}
+            {isPinned && !isRowMenuOpen && !isTeleportOpen && <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)] group-hover:hidden" />}
+            <button
+              type="button" data-session-teleport-trigger="true" data-testid={`session-teleport-btn-${session.id}`} title={isZh ? "跨端接力 / Teleport" : "Teleport session"}
+              onClick={(e) => { e.stopPropagation(); setActiveMenu(isTeleportOpen ? null : { kind: "teleport", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 304, 480, true) }); }}
+              className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isTeleportOpen ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] opacity-100" : isActive || isRowMenuOpen ? "opacity-75 group-hover:opacity-100" : "opacity-0 group-hover:opacity-100"}`}
+            ><ArrowLeftRight className="h-3.5 w-3.5" /></button>
+            <button
+              type="button" data-session-more-trigger="true" data-testid={`session-more-btn-${session.id}`} title={isZh ? "更多操作" : "More actions"}
+              onClick={(e) => { e.stopPropagation(); setActiveMenu(isRowMenuOpen ? null : { kind: "row", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 196, 300, true) }); }}
+              className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isActive || isRowMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}
+            ><MoreHorizontal className="h-3.5 w-3.5" /></button>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <aside className="flex h-full w-full flex-col overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
-      {/* Top Mode Switcher: [ Chat | Code ] (10px/6px 同心物理弹簧胶囊) */}
+      {/* 顶部工作模式切换栏（同心物理弹簧胶囊） */}
       <div className="border-b border-[var(--border-subtle)] px-2.5 pt-2.5 pb-2">
-        <div
-          ref={modeBarRef}
-          role="tablist"
-          aria-label="Workspace mode"
-          className="relative grid grid-cols-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]"
-        >
-          <div
-            ref={modePillRef}
-            aria-hidden="true"
-            className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150"
-          />
-          {(
-            [
-              { id: "chat" as const, labelKey: "navChat" as const, icon: NerdChatStreamIcon },
-              { id: "code" as const, labelKey: "navCode" as const, icon: NerdCodeWorkspaceIcon }
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = sidebarView === "sessions" && topMode === item.id;
+        <div ref={modeBarRef} role="tablist" aria-label="Workspace mode" className="relative grid grid-cols-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]">
+          <div ref={modePillRef} aria-hidden="true" className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150" />
+          {([{ id: "chat" as const, labelKey: "navChat" as const, icon: NerdChatStreamIcon }, { id: "code" as const, labelKey: "navCode" as const, icon: NerdCodeWorkspaceIcon }] as const).map(({ id, labelKey, icon: Icon }) => {
+            const active = sidebarView === "sessions" && topMode === id;
             return (
               <button
-                key={item.id}
-                type="button"
-                role="tab"
-                data-nav-mode={item.id}
-                aria-selected={active}
-                onClick={() => setTopMode(item.id)}
-                className={`relative z-10 flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-colors active:scale-[0.96] ${
-                  active
-                    ? "font-semibold text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
+                key={id} type="button" role="tab" data-nav-mode={id} aria-selected={active}
+                onClick={() => useDesktopStore.getState().setTopMode(id)}
+                className={`relative z-10 flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-colors active:scale-[0.96] ${active ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}
               >
-                <Icon
-                  className={`h-3.5 w-3.5 ${
-                    active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
-                  }`}
-                />
-                <span>{translate(locale, item.labelKey)}</span>
+                <Icon className={`h-3.5 w-3.5 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
+                <span>{translate(locale, labelKey)}</span>
               </button>
             );
           })}
         </div>
       </div>
 
-      {/* Top Action Block: New session + New/Open project, Cowork, Scheduled, Customize */}
+      {/* 顶部主操作区：新建会话、新建/打开项目及功能导航 */}
       <div className="space-y-1 border-b border-[var(--border-subtle)] p-2.5">
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => void handleNewSession()}
-            disabled={creating}
-            className="flex h-8 min-w-0 flex-1 items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60"
-          >
+          <button type="button" data-testid="sidebar-new-session-btn" onClick={() => void handleNewSession()} disabled={creating} className="flex h-8 min-w-0 flex-1 items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60">
             <span className="flex items-center gap-2 truncate">
-              <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]">
-                <Plus className="h-3 w-3 stroke-[2.25]" />
-              </span>
+              <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]"><Plus className="h-3 w-3 stroke-[2.25]" /></span>
               <span className="truncate">{translate(locale, "newSession")}</span>
             </span>
             {formatShortcutForDisplay(shortcuts.newSession) && (
-              <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-                {formatShortcutForDisplay(shortcuts.newSession)}
-              </kbd>
+              <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">{formatShortcutForDisplay(shortcuts.newSession)}</kbd>
             )}
           </button>
-
-          <button
-            type="button"
-            data-testid="sidebar-new-project-btn"
-            title={isZh ? "新建或打开项目" : "New or open project"}
-            aria-label={isZh ? "新建或打开项目" : "New or open project"}
-            onClick={() => setProjectModalOpen(true)}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]"
-          >
+          <button type="button" data-testid="sidebar-new-project-btn" title={isZh ? "新建或打开项目" : "New or open project"} aria-label={isZh ? "新建或打开项目" : "New or open project"} onClick={() => setProjectModalOpen(true)} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]">
             <FolderPlus className="h-3.5 w-3.5" />
           </button>
         </div>
 
         <div className="space-y-0.5 pt-1">
-          <button
-            type="button"
-            onClick={() => setSidebarView(sidebarView === "cowork" ? "sessions" : "cowork")}
-            className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
-              sidebarView === "cowork"
-                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <NerdCoworkMeshIcon
-                className={`h-3.5 w-3.5 ${
-                  sidebarView === "cowork"
-                    ? "text-[var(--accent-primary)]"
-                    : "text-[var(--text-muted)]"
-                }`}
-              />
-              <span>{translate(locale, "navCowork")}</span>
-            </span>
-            {approvals.length > 0 && (
-              <span className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--status-warn)]">
-                {approvals.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSidebarView(sidebarView === "scheduled" ? "sessions" : "scheduled")}
-            className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
-              sidebarView === "scheduled"
-                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <Clock
-                className={`h-3.5 w-3.5 ${
-                  sidebarView === "scheduled"
-                    ? "text-[var(--accent-primary)]"
-                    : "text-[var(--text-muted)]"
-                }`}
-              />
-              <span>{translate(locale, "navScheduled")}</span>
-            </span>
-            {enabledSchedulesCount > 0 && (
-              <span className="tabular-nums rounded-full bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
-                {enabledSchedulesCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSidebarView(sidebarView === "customize" ? "sessions" : "customize")}
-            className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
-              sidebarView === "customize"
-                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <SlidersHorizontal
-                className={`h-3.5 w-3.5 ${
-                  sidebarView === "customize"
-                    ? "text-[var(--accent-primary)]"
-                    : "text-[var(--text-muted)]"
-                }`}
-              />
-              <span>{translate(locale, "navCustomize")}</span>
-            </span>
-          </button>
+          {[
+            { id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: approvals.length, warn: true },
+            { id: "scheduled" as const, labelKey: "navScheduled" as const, icon: Clock, count: enabledSchedulesCount, warn: false },
+            { id: "customize" as const, labelKey: "navCustomize" as const, icon: SlidersHorizontal, count: 0, warn: false }
+          ].map(({ id, labelKey, icon: Icon, count, warn }) => {
+            const active = sidebarView === id;
+            return (
+              <button key={id} type="button" onClick={() => useDesktopStore.getState().setSidebarView(active ? "sessions" : id)} className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${active ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
+                <span className="flex items-center gap-2">
+                  <Icon className={`h-3.5 w-3.5 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
+                  <span>{translate(locale, labelKey)}</span>
+                </span>
+                {count > 0 && <span className={`tabular-nums rounded-full px-1.5 py-0.2 font-mono text-[10px] ${warn ? "bg-[var(--status-warn-soft)] font-medium text-[var(--status-warn)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"}`}>{count}</span>}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* Compact Background Tasks & Windowless Quick Approvals */}
+      {/* 后台托管任务与跨会话快捷审批 */}
       {(bgActiveSessions.length > 0 || bgPendingApprovals.length > 0 || hubDaemonManaged) && (
-        <div
-          data-testid="sidebar-background-tasks"
-          className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-2.5 py-2"
-        >
+        <div data-testid="sidebar-background-tasks" className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-2.5 py-2">
           <div className="flex items-center justify-between gap-1.5">
-            <button
-              type="button"
-              onClick={() => setBgExpanded((v) => !v)}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-[var(--text-primary)]"
-            >
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                  bgRunningCount > 0
-                    ? "animate-pulse bg-[var(--accent-primary)]"
-                    : bgPendingCount > 0
-                      ? "bg-[var(--status-warn)]"
-                      : "bg-[var(--text-muted)]"
-                }`}
-              />
+            <button type="button" onClick={() => setBgExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-[var(--text-primary)]">
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bgRunningCount > 0 ? "animate-pulse bg-[var(--accent-primary)]" : bgPendingCount > 0 ? "bg-[var(--status-warn)]" : "bg-[var(--text-muted)]"}`} />
               <span className="truncate">{isZh ? "后台任务" : "Background"}</span>
-              {(backgroundTasks?.managedByHub || hubDaemonManaged) && (
-                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
-                  Hub
-                </span>
-              )}
+              {(backgroundTasks?.managedByHub || hubDaemonManaged) && <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">Hub</span>}
             </button>
             <div className="flex shrink-0 items-center gap-1">
-              {bgRunningCount > 0 && (
-                <span
-                  data-testid="sidebar-bg-running-count"
-                  className="tabular-nums rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]"
-                >
-                  {isZh ? `运行 ${bgRunningCount}` : `${bgRunningCount} run`}
-                </span>
-              )}
-              {bgPendingCount > 0 && (
-                <span
-                  data-testid="sidebar-bg-pending-count"
-                  className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--status-warn)]"
-                >
-                  {isZh ? `审批 ${bgPendingCount}` : `${bgPendingCount} apr`}
-                </span>
-              )}
+              {bgRunningCount > 0 && <span data-testid="sidebar-bg-running-count" className="tabular-nums rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]">{isZh ? `运行 ${bgRunningCount}` : `${bgRunningCount} run`}</span>}
+              {bgPendingCount > 0 && <span data-testid="sidebar-bg-pending-count" className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--status-warn)]">{isZh ? `审批 ${bgPendingCount}` : `${bgPendingCount} apr`}</span>}
               {(bgActiveSessions.length > 0 || bgPendingApprovals.length > 0) && (
-                <button
-                  type="button"
-                  onClick={() => setBgExpanded((v) => !v)}
-                  aria-label={isZh ? "展开或折叠后台任务" : "Toggle background tasks"}
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  {bgExpanded ? (
-                    <ChevronDown className="h-3 w-3" />
-                  ) : (
-                    <ChevronRight className="h-3 w-3" />
-                  )}
-                </button>
+                <button type="button" onClick={() => setBgExpanded((v) => !v)} aria-label={isZh ? "展开或折叠后台任务" : "Toggle background tasks"} className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]">{bgExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}</button>
               )}
             </div>
           </div>
-
           {bgExpanded && (bgActiveSessions.length > 0 || bgPendingApprovals.length > 0) && (
             <div className="mt-1.5 space-y-1">
               {bgActiveSessions.slice(0, 4).map((bgSess) => {
                 const matched = sessions.find((s) => s.id === bgSess.sessionId);
-                const label = matched
-                  ? getSessionTitle(matched)
-                  : bgSess.name?.trim() || bgSess.sessionId.slice(0, 8);
+                const label = matched ? getSessionTitle(matched) : bgSess.name?.trim() || bgSess.sessionId.slice(0, 8);
                 const startedTs = Date.parse(bgSess.startedAt || "");
-                const liveElapsedMs =
-                  bgSess.isRunning && Number.isFinite(startedTs)
-                    ? Math.max(bgSess.elapsedMs, bgNowMs - startedTs)
-                    : bgSess.elapsedMs;
+                const liveElapsedMs = bgSess.isRunning && Number.isFinite(startedTs) ? Math.max(bgSess.elapsedMs, bgNowMs - startedTs) : bgSess.elapsedMs;
                 return (
-                  <button
-                    key={bgSess.sessionId}
-                    type="button"
-                    data-testid={`sidebar-bg-session-${bgSess.sessionId}`}
-                    onClick={() => void handleLocateBackgroundSession(bgSess)}
-                    title={bgSess.cwd || label}
-                    className="flex w-full items-center justify-between gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                  >
+                  <button key={bgSess.sessionId} type="button" data-testid={`sidebar-bg-session-${bgSess.sessionId}`} onClick={() => void handleLocateBackgroundSession(bgSess)} title={bgSess.cwd || label} className="flex w-full items-center justify-between gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]">
                     <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <span
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                          bgSess.pendingApprovalCount > 0
-                            ? "bg-[var(--status-warn)]"
-                            : bgSess.isRunning
-                              ? "animate-pulse bg-[var(--accent-primary)]"
-                              : "bg-[var(--text-muted)]"
-                        }`}
-                      />
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bgSess.pendingApprovalCount > 0 ? "bg-[var(--status-warn)]" : bgSess.isRunning ? "animate-pulse bg-[var(--accent-primary)]" : "bg-[var(--text-muted)]"}`} />
                       <span className="truncate">{label}</span>
-                      {bgSess.detached && (
-                        <span className="shrink-0 font-mono text-[9.5px] text-[var(--text-muted)]">
-                          detach
-                        </span>
-                      )}
+                      {bgSess.detached && <span className="shrink-0 font-mono text-[9.5px] text-[var(--text-muted)]">detach</span>}
                     </span>
-                    <span className="tabular-nums shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                      {formatElapsedCompact(liveElapsedMs)}
-                    </span>
+                    <span className="tabular-nums shrink-0 font-mono text-[10px] text-[var(--text-muted)]">{formatElapsedCompact(liveElapsedMs)}</span>
                   </button>
                 );
               })}
-
               {bgPendingApprovals.slice(0, 4).map((item) => {
                 const busy = resolvingBgApprovalId === item.id;
                 return (
-                  <div
-                    key={`${item.sessionId}-${item.id}`}
-                    data-testid={`sidebar-bg-approval-${item.id}`}
-                    className="rounded-md border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)]/45 px-2 py-1.5 text-[11px]"
-                  >
+                  <div key={`${item.sessionId}-${item.id}`} data-testid={`sidebar-bg-approval-${item.id}`} className="rounded-md border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)]/45 px-2 py-1.5 text-[11px]">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate font-medium text-[var(--text-primary)]">
-                        {item.toolName}
-                      </span>
+                      <span className="truncate font-medium text-[var(--text-primary)]">{item.toolName}</span>
                       {item.sessionId && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const target = bgActiveSessions.find(
-                              (s) => s.sessionId === item.sessionId
-                            );
-                            if (target) {
-                              void handleLocateBackgroundSession(target);
-                            }
-                          }}
-                          className="shrink-0 font-mono text-[9.5px] text-[var(--accent-primary)] hover:underline"
-                        >
-                          {item.sessionId.slice(0, 6)}
-                        </button>
+                        <button type="button" onClick={() => { const t = bgActiveSessions.find((s) => s.sessionId === item.sessionId); if (t) void handleLocateBackgroundSession(t); }} className="shrink-0 font-mono text-[9.5px] text-[var(--accent-primary)] hover:underline">{item.sessionId.slice(0, 6)}</button>
                       )}
                     </div>
-                    {item.summary && (
-                      <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-secondary)]">
-                        {item.summary}
-                      </div>
-                    )}
+                    {item.summary && <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-secondary)]">{item.summary}</div>}
                     <div className="mt-1.5 flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        data-testid={`sidebar-bg-approve-${item.id}`}
-                        disabled={resolvingBgApprovalId !== null}
-                        onClick={() => void handleSidebarBackgroundApproval(item, "approve")}
-                        className="flex-1 rounded bg-[var(--accent-primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50"
-                      >
+                      <button type="button" data-testid={`sidebar-bg-approve-${item.id}`} disabled={resolvingBgApprovalId !== null} onClick={() => void handleSidebarBackgroundApproval(item, "approve")} className="flex-1 rounded bg-[var(--accent-primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50">
                         {busy ? "..." : isZh ? "✓ 批准" : "✓ Approve"}
                       </button>
-                      <button
-                        type="button"
-                        data-testid={`sidebar-bg-deny-${item.id}`}
-                        disabled={resolvingBgApprovalId !== null}
-                        onClick={() => void handleSidebarBackgroundApproval(item, "deny")}
-                        className="flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                      >
+                      <button type="button" data-testid={`sidebar-bg-deny-${item.id}`} disabled={resolvingBgApprovalId !== null} onClick={() => void handleSidebarBackgroundApproval(item, "deny")} className="flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50">
                         {isZh ? "✕ 拒绝" : "✕ Deny"}
                       </button>
                     </div>
@@ -1106,899 +571,209 @@ export const SessionSidebar: React.FC = () => {
         </div>
       )}
 
-      {/* Optional On-Demand Filter Input (hidden unless enabled in View Menu) */}
+      {/* 按需展开的搜索栏 */}
       {showSearch && (
         <div className="border-b border-[var(--border-subtle)] px-2.5 py-1.5">
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={isZh ? "搜索会话名称..." : "Filter sessions..."}
-              autoFocus
-              className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-6 pl-6.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                setQuery("");
-                setShowSearch(false);
-              }}
-              aria-label={isZh ? "关闭搜索" : "Close search"}
-              className="absolute right-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            >
-              <X className="h-3 w-3" />
-            </button>
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={translate(locale, "filterSessionsPlaceholder")} autoFocus className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-6 pl-6.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]" />
+            <button type="button" onClick={() => { setQuery(""); setShowSearch(false); }} aria-label={isZh ? "关闭搜索" : "Close search"} className="absolute right-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"><X className="h-3 w-3" /></button>
           </div>
         </div>
       )}
 
-      {/* Compact Single-Line Grouped Session List with Zero-Padding 水银悬停舞台 */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-        {actionError && (
-          <div
-            data-testid="sidebar-action-error"
-            className="mb-2 flex items-start gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500"
-          >
-            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 break-all">{actionError}</span>
-            <button
-              type="button"
-              onClick={() => setActionError(null)}
-              aria-label={isZh ? "关闭提示" : "Dismiss"}
-              className="shrink-0 rounded p-0.5 hover:bg-red-500/15"
-            >
-              <X className="h-3 w-3" />
+      {/* 「项目与会话」统一标题栏 */}
+      <div data-testid="sidebar-projects-header" aria-label={isZh ? "项目与会话" : "Projects & Sessions"} className="flex items-center justify-between gap-1 border-b border-[var(--border-subtle)]/70 px-2.5 py-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
+            {sessionGroupBy === "recent" ? (isZh ? `全部会话 (${recentTotalCount})` : `All Sessions (${recentTotalCount})`) : isZh ? `项目 (${projectGroupCount})` : `Projects (${projectGroupCount})`}
+          </span>
+          {sessionGroupBy === "project" && projectGroups.length > 0 && (
+            <button type="button" data-testid="sidebar-collapse-all-btn" onClick={handleToggleCollapseAll} title={allCollapsed ? (isZh ? "全部展开" : "Expand all") : isZh ? "全部折叠" : "Collapse all"} className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+              {allCollapsed ? <ChevronsUpDown className="h-3 w-3" /> : <ChevronsDownUp className="h-3 w-3" />}
+              <span>{allCollapsed ? (isZh ? "全部展开" : "Expand") : isZh ? "全部折叠" : "Collapse"}</span>
             </button>
-          </div>
-        )}
-        <div
-          ref={mercuryStageRef}
-          onPointerLeave={hideMercuryPlate}
-          className="relative"
-        >
-          <div
-            ref={mercuryPlateRef}
-            aria-hidden="true"
-            className="eq-mercury-plate pointer-events-none absolute top-0 right-0 left-0 rounded-md opacity-0 transition-opacity duration-150"
-          />
-          <div className="space-y-2.5">
-            {groupedSessions.map((group, groupIdx) => {
-              const isCollapsed = Boolean(collapsedGroups[group.key]);
-              return (
-                <div key={group.key} className="space-y-0.5">
-                  {/* Group Header Row: Folder/Group dropdown on left; Filter & + on right (first group) */}
-                  <div className="relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-2 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCollapsedGroups((prev) => ({
-                          ...prev,
-                          [group.key]: !prev[group.key]
-                        }))
-                      }
-                      className="flex min-w-0 flex-1 items-center gap-1 text-left font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    >
-                      <span className="truncate">{group.label}</span>
-                      {isCollapsed ? (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-65" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-65" />
-                      )}
-                    </button>
-
-                    {groupIdx === 0 && (
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <button
-                          type="button"
-                          data-testid="session-view-menu-btn"
-                          aria-haspopup="menu"
-                          aria-expanded={Boolean(viewMenuPos)}
-                          title={isZh ? "分组与排序选项" : "View & filter options"}
-                          onClick={(e) => {
-                            if (viewMenuPos) {
-                              setViewMenuPos(null);
-                              setViewSubmenu(null);
-                              return;
-                            }
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            setRowMenu(null);
-                            setViewSubmenu(null);
-                            setViewMenuPos(clampPopoverPosition(rect, 232, 260, true));
-                          }}
-                          className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                            viewMenuPos || sessionFilter === "archived" || showSearch
-                              ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                              : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          }`}
-                        >
-                          <ListFilter className="h-3.5 w-3.5" />
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid="session-quick-new-btn"
-                          disabled={creating}
-                          title={translate(locale, "newSession")}
-                          onClick={() => void handleNewSession(group.groupCwd)}
-                          className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Single-line session rows */}
-                  {!isCollapsed &&
-                    (group.items.length === 0 ? (
-                      <div className="relative z-10 px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
-                        {sessions.length === 0
-                          ? translate(locale, "noSessions")
-                          : translate(locale, "noSessionsFiltered")}
-                      </div>
-                    ) : (
-                      group.items.map((session) => {
-                        const meta = sessionMeta[session.id];
-                        const isPinned = Boolean(meta?.pinned);
-                        const isExiting = exitingSessionIds.includes(session.id);
-                        const isActive =
-                          sidebarView === "sessions" && session.id === activeSessionId;
-                        const isSplit = session.id === splitSessionId;
-                        const title = getSessionTitle(session);
-                        const isEditing = editingSessionId === session.id;
-                        const isRowMenuOpen = rowMenu?.session.id === session.id;
-                        const isTeleportMenuOpen = teleportMenu?.session.id === session.id;
-                        const quickSlot =
-                          sessionFilter === "archived"
-                            ? undefined
-                            : quickSlotBySessionId.get(session.id);
-                        const rowTooltip = quickSlot
-                          ? `${title} (${formatShortcutForDisplay(`Mod+Alt+${quickSlot}`)})`
-                          : title;
-
-                        return (
-                          <div
-                            key={session.id}
-                            data-testid={`session-row-${session.id}`}
-                            role="button"
-                            tabIndex={0}
-                            title={rowTooltip}
-                            onPointerEnter={(e) => trackMercuryPlate(e.currentTarget, isActive)}
-                            onClick={(e) => {
-                              if (isEditing) return;
-                              const isSplitClick = e.ctrlKey || e.metaKey;
-                              void selectSession(
-                                session,
-                                isSplitClick ? { split: true } : undefined
-                              );
-                            }}
-                            onKeyDown={(e) => {
-                              if (isEditing) return;
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                void selectSession(
-                                  session,
-                                  e.ctrlKey || e.metaKey ? { split: true } : undefined
-                                );
-                              }
-                            }}
-                            className={`group relative z-10 flex h-8 cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${
-                              isExiting ? "pointer-events-none opacity-55" : ""
-                            } ${
-                              isActive
-                                ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                                : isSplit
-                                  ? "bg-[var(--status-warn-soft)] font-medium text-[var(--text-primary)]"
-                                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                            }`}
-                          >
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                            {session.isRunning && (
-                              <span
-                                title={translate(locale, "sessionRunning")}
-                                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent-primary)]"
-                              />
-                            )}
-                            {isEditing ? (
-                              <input
-                                ref={renameInputRef}
-                                value={editingTitle}
-                                onChange={(e) => setEditingTitle(e.target.value)}
-                                onClick={(e) => e.stopPropagation()}
-                                onBlur={() => void commitRename(session.id)}
-                                onKeyDown={(e) => {
-                                  e.stopPropagation();
-                                  if (e.key === "Enter") {
-                                    void commitRename(session.id);
-                                  } else if (e.key === "Escape") {
-                                    setEditingSessionId(null);
-                                  }
-                                }}
-                                className="h-6 min-w-0 flex-1 rounded border border-[var(--accent-primary)] bg-[var(--bg-input)] px-1.5 text-[12px] text-[var(--text-primary)] outline-none"
-                              />
-                            ) : (
-                              <span className="truncate">{title}</span>
-                            )}
-                          </div>
-
-                          {!isEditing && (
-                            <div className="flex shrink-0 items-center gap-0.5">
-                              {isExiting && (
-                                <span className="mr-1 rounded bg-red-500/12 px-1 py-0.5 text-[10px] font-medium text-red-400">
-                                  {isZh ? "删除中…" : "Deleting…"}
-                                </span>
-                              )}
-                              {isSplit && (
-                                <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />
-                              )}
-                              {isPinned && !isRowMenuOpen && !isTeleportMenuOpen && (
-                                <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)] group-hover:hidden" />
-                              )}
-                              <button
-                                type="button"
-                                data-session-teleport-trigger="true"
-                                data-testid={`session-teleport-btn-${session.id}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (isTeleportMenuOpen) {
-                                    setTeleportMenu(null);
-                                    return;
-                                  }
-                                  openTeleportPanel(session, e.currentTarget.getBoundingClientRect());
-                                }}
-                                title={isZh ? "跨端接力 / Teleport" : "Teleport session"}
-                                className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${
-                                  isTeleportMenuOpen
-                                    ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] opacity-100"
-                                    : isActive || isRowMenuOpen
-                                      ? "opacity-75 group-hover:opacity-100"
-                                      : "opacity-0 group-hover:opacity-100"
-                                }`}
-                              >
-                                <ArrowLeftRight className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                data-session-more-trigger="true"
-                                data-testid={`session-more-btn-${session.id}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (isRowMenuOpen) {
-                                    setRowMenu(null);
-                                    return;
-                                  }
-                                  const rect = e.currentTarget.getBoundingClientRect();
-                                  setViewMenuPos(null);
-                                  setViewSubmenu(null);
-                                  setTeleportMenu(null);
-                                  setRowMenu({
-                                    session,
-                                    ...clampPopoverPosition(rect, 168, 224, true)
-                                  });
-                                }}
-                                title={isZh ? "更多操作" : "More actions"}
-                                className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${
-                                  isActive || isRowMenuOpen
-                                    ? "opacity-100"
-                                    : "opacity-0 group-hover:opacity-100"
-                                }`}
-                              >
-                                <MoreHorizontal className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
-                  ))}
-              </div>
-            );
-          })}
-          </div>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} title={isZh ? "搜索会话与项目" : "Search sessions & projects"} onClick={() => setShowSearch((prev) => { if (prev) setQuery(""); return !prev; })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><Search className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="session-view-menu-btn" aria-haspopup="menu" aria-expanded={activeMenu?.kind === "view"} title={isZh ? "分组与排序选项" : "View & filter options"} onClick={(e) => setActiveMenu(activeMenu?.kind === "view" ? null : { kind: "view", ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 232, 260, true) })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${activeMenu?.kind === "view" || sessionFilter === "archived" || sessionGroupBy === "recent" ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><ListFilter className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="session-quick-new-btn" disabled={creating} title={translate(locale, "newSession")} onClick={() => void handleNewSession()} className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"><Plus className="h-3.5 w-3.5" /></button>
         </div>
       </div>
 
-      {/* Fixed Popup View / Filter Menu */}
-      {viewMenuPos &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={viewMenuRef}
-          data-testid="session-view-menu"
-          role="menu"
-          style={{
-            top: viewMenuPos.top,
-            left: viewMenuPos.left,
-            boxShadow: "var(--shadow-popover)"
-          }}
-          className="eq-modal-enter fixed z-50 w-58 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
-        >
-          {/* Group by */}
-          <button
-            type="button"
-            onClick={() => setViewSubmenu((v) => (v === "group" ? null : "group"))}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <span>{isZh ? "分组" : "Group by"}</span>
-            <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
-              <span>
-                {sessionGroupBy === "project"
-                  ? isZh
-                    ? "文件夹"
-                    : "Folder"
-                  : isZh
-                    ? "不分组"
-                    : "None"}
-              </span>
-              <ChevronRight
-                className={`h-3.5 w-3.5 transition-transform ${
-                  viewSubmenu === "group" ? "rotate-90" : ""
-                }`}
-              />
-            </span>
-          </button>
-          {viewSubmenu === "group" && (
-            <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
-              {(
-                [
-                  { id: "project", label: isZh ? "文件夹" : "Folder" },
-                  { id: "recent", label: isZh ? "不分组" : "None" }
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => {
-                    setSessionGroupBy(opt.id);
-                    setViewSubmenu(null);
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span>{opt.label}</span>
-                  {sessionGroupBy === opt.id && (
-                    <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Sort by */}
-          <button
-            type="button"
-            onClick={() => setViewSubmenu((v) => (v === "sort" ? null : "sort"))}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <span>{isZh ? "排序" : "Sort by"}</span>
-            <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
-              <span>
-                {sortBy === "updated"
-                  ? isZh
-                    ? "最近更新"
-                    : "Last updated"
-                  : sortBy === "created"
-                    ? isZh
-                      ? "创建时间"
-                      : "Created"
-                    : isZh
-                      ? "名称"
-                      : "Name"}
-              </span>
-              <ChevronRight
-                className={`h-3.5 w-3.5 transition-transform ${
-                  viewSubmenu === "sort" ? "rotate-90" : ""
-                }`}
-              />
-            </span>
-          </button>
-          {viewSubmenu === "sort" && (
-            <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
-              {(
-                [
-                  { id: "updated", label: isZh ? "最近更新" : "Last updated" },
-                  { id: "created", label: isZh ? "创建时间" : "Created" },
-                  { id: "name", label: isZh ? "名称" : "Name" }
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => {
-                    setSortBy(opt.id);
-                    setViewSubmenu(null);
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span>{opt.label}</span>
-                  {sortBy === opt.id && (
-                    <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Show */}
-          <button
-            type="button"
-            onClick={() => setViewSubmenu((v) => (v === "show" ? null : "show"))}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <span>{isZh ? "显示" : "Show"}</span>
-            <ChevronRight
-              className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
-                viewSubmenu === "show" ? "rotate-90" : ""
-              }`}
-            />
-          </button>
-          {viewSubmenu === "show" && (
-            <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
-              <button
-                type="button"
-                onClick={() => setSessionFilter("active")}
-                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{isZh ? "活跃会话" : "Active"}</span>
-                {sessionFilter === "active" && (
-                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setSessionFilter("archived")}
-                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{isZh ? "已归档" : "Archived"}</span>
-                {sessionFilter === "archived" && (
-                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSearch((v) => !v)}
-                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{isZh ? "搜索栏" : "Search bar"}</span>
-                {showSearch && (
-                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                )}
-              </button>
-            </div>
-          )}
-
-          <div className="my-1 h-px bg-[var(--border-subtle)]" />
-
-          <button
-            type="button"
-            disabled={isDefaultView}
-            onClick={() => {
-              setSessionGroupBy("project");
-              setSortBy("updated");
-              setSessionFilter("active");
-              setShowSearch(false);
-              setQuery("");
-              setCollapsedGroups({});
-              setViewMenuPos(null);
-              setViewSubmenu(null);
-            }}
-            className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-default disabled:text-[var(--text-muted)] disabled:hover:bg-transparent"
-          >
-            {isZh ? "恢复默认" : "Reset to defaults"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCollapsedGroups({});
-              setSessionFilter("active");
-              setQuery("");
-              setViewMenuPos(null);
-              setViewSubmenu(null);
-            }}
-            className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            {isZh ? "查看全部" : "View all"}
-          </button>
-          </div>,
-          document.body
+      {/* 多项目会话树与零 padding 水银悬停舞台 */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        {actionError && (
+          <div data-testid="sidebar-action-error" className="mb-2 flex items-start gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-all">{actionError}</span>
+            <button type="button" onClick={() => setActionError(null)} aria-label={isZh ? "关闭提示" : "Dismiss"} className="shrink-0 rounded p-0.5 hover:bg-red-500/15"><X className="h-3 w-3" /></button>
+          </div>
         )}
 
-      {/* Fixed Row More Actions Popover */}
-      {rowMenu &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={rowMenuRef}
-          data-testid="session-row-menu"
-          role="menu"
-          style={{
-            top: rowMenu.top,
-            left: rowMenu.left,
-            boxShadow: "var(--shadow-popover)"
-          }}
-          className="eq-modal-enter fixed z-50 w-42 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
-        >
-          <button
-            type="button"
-            onClick={() => {
-              const target = rowMenu.session;
-              setRowMenu(null);
-              setEditingSessionId(target.id);
-              setEditingTitle(getSessionTitle(target));
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <Pencil className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{isZh ? "重命名" : "Rename"}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const sid = rowMenu.session.id;
-              setRowMenu(null);
-              void pinSession(sid);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <Pin className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>
-              {sessionMeta[rowMenu.session.id]?.pinned
-                ? translate(locale, "unpinSession")
-                : translate(locale, "pinSession")}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const target = rowMenu.session;
-              setRowMenu(null);
-              void selectSession(target, { split: true });
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <SplitSquareHorizontal className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{isZh ? "分屏对比" : "Compare split"}</span>
-          </button>
-
-          <button
-            type="button"
-            data-session-teleport-trigger="true"
-            data-testid="row-menu-teleport-btn"
-            onClick={(e) => {
-              const target = rowMenu.session;
-              const rect = e.currentTarget.getBoundingClientRect();
-              openTeleportPanel(target, rect);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            <span>{isZh ? "接力 / Teleport" : "Teleport"}</span>
-          </button>
-
-          <div className="my-1 h-px bg-[var(--border-subtle)]" />
-
-          <button
-            type="button"
-            onClick={() => {
-              const target = rowMenu.session;
-              const isArchived = Boolean(sessionMeta[target.id]?.archived);
-              setRowMenu(null);
-              if (isArchived) {
-                void archiveSession(target.id, false);
-              } else {
-                void handleSessionExit("archive", target);
-              }
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            {sessionMeta[rowMenu.session.id]?.archived ? (
-              <>
-                <ArchiveRestore className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                <span>{translate(locale, "unarchiveSession")}</span>
-              </>
-            ) : (
-              <>
-                <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                <span>{translate(locale, "archiveSession")}</span>
-              </>
-            )}
-          </button>
-
-          {confirmDeleteSessionId === rowMenu.session.id ? (
-            <div className="mt-1 flex items-center gap-1 px-1">
-              <button
-                type="button"
-                data-testid="confirm-delete-session-btn"
-                onClick={() => {
-                  const target = rowMenu.session;
-                  setConfirmDeleteSessionId(null);
-                  setRowMenu(null);
-                  void handleSessionExit("delete", target);
-                }}
-                className="flex-1 rounded-md bg-red-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
-              >
-                {translate(locale, "confirmDeleteSession")}
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteSessionId(null)}
-                className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                {isZh ? "取消" : "Cancel"}
-              </button>
-            </div>
+        <div ref={mercuryStageRef} onPointerLeave={hideMercuryPlate} className="relative">
+          <div ref={mercuryPlateRef} aria-hidden="true" className="eq-mercury-plate pointer-events-none absolute top-0 right-0 left-0 rounded-md opacity-0 transition-opacity duration-150" />
+          {projectGroups.length === 0 ? (
+            <div className="relative z-10 px-2.5 py-6 text-center text-[11.5px] text-[var(--text-muted)]">{translate(locale, "noSessionsFiltered")}</div>
           ) : (
-            <button
-              type="button"
-              data-testid="delete-session-btn"
-              onClick={() => setConfirmDeleteSessionId(rowMenu.session.id)}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-red-500 hover:bg-red-500/10"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>{translate(locale, "deleteSession")}</span>
-            </button>
-          )}
-          </div>,
-          document.body
-        )}
+            <div className="space-y-2.5">
+              {projectGroups.map((group) => {
+                const isAllMode = group.kind === "all";
+                const isProject = group.kind === "project";
+                const isCollapsed = !isAllMode && Boolean(collapsedGroups[group.key]);
+                const isEditingProj = isProject && inlineEdit?.kind === "project" && inlineEdit.key === group.key;
+                const isProjMenuOpen = activeMenu?.kind === "project" && activeMenu.group.key === group.key;
+                const isLongExpanded = Boolean(expandedLongGroups[group.key]);
+                const { visibleItems, hiddenCount } = resolveGroupVisibleItems(
+                  group, isLongExpanded, Boolean(query.trim()), projectGroupCount, activeSessionId
+                );
+                const showExpandToggle = !query.trim() && (hiddenCount > 0 || (isLongExpanded && projectGroupCount > 1 && group.items.length > SIDEBAR_DEFAULT_VISIBLE_SESSIONS));
 
-      {/* Fixed Session Teleport Control Popover */}
-      {teleportMenu &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={teleportMenuRef}
-            data-testid="session-teleport-panel"
-            role="dialog"
-            aria-label={isZh ? "跨端会话接力" : "Session Teleport"}
-            style={{
-              top: teleportMenu.top,
-              left: teleportMenu.left,
-              maxHeight: `calc(100vh - ${Math.max(8, teleportMenu.top + 8)}px)`,
-              boxShadow: "var(--shadow-popover)"
-            }}
-            className="eq-modal-enter fixed z-50 w-[304px] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[12px] text-[var(--text-primary)]"
-          >
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <ArrowLeftRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                <span className="truncate font-semibold">
-                  {isZh ? "跨端接力 / Teleport" : "Session Teleport"}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  data-testid="teleport-refresh-btn"
-                  disabled={teleportLoading}
-                  onClick={() => void refreshTeleportStatus(teleportMenu.session)}
-                  title={isZh ? "刷新锁状态" : "Refresh lock status"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${teleportLoading ? "animate-spin" : ""}`} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTeleportMenu(null)}
-                  aria-label={isZh ? "关闭接力面板" : "Close teleport panel"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
+                return (
+                  <div key={group.key} data-testid={isProject ? `project-group-${group.key}` : `session-group-${group.key}`} className="space-y-0.5">
+                    {!isAllMode && (
+                      <div
+                        data-testid={`project-header-${group.key}`}
+                        onContextMenu={(e) => {
+                          if (!isProject) return;
+                          e.preventDefault();
+                          setActiveMenu({ kind: "project", group, ...clampPopoverPosition(toPointRect(e.clientX, e.clientY), 212, 260, false) });
+                        }}
+                        className={`group/proj relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-1.5 text-[12px] transition-colors ${group.isActiveProject ? "bg-[var(--bg-hover)]/65 text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50 hover:text-[var(--text-primary)]"}`}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1">
+                          <button type="button" onClick={() => toggleGroupCollapsed(group.key)} aria-label={isCollapsed ? (isZh ? "展开分组" : "Expand") : isZh ? "折叠分组" : "Collapse"} className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]">
+                            {isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                          </button>
+                          {isProject && <span title={group.isActiveProject ? (isZh ? "当前活跃项目" : "Active project") : group.path} className={`h-1.5 w-1.5 shrink-0 rounded-full ${group.isActiveProject ? "bg-[var(--accent-primary)] ring-2 ring-[var(--accent-soft)]" : "bg-[var(--text-muted)]/40"}`} />}
+                          {isEditingProj ? (
+                            renderInlineInput("project", group.key, `project-rename-input-${group.key}`, "h-5.5 text-[11.5px]")
+                          ) : (
+                            <button
+                              type="button" title={group.path || group.label}
+                              onClick={() => {
+                                if (isProject && !group.isActiveProject && group.path) void runAction(() => useDesktopStore.getState().switchWorkspace(group.path));
+                                else toggleGroupCollapsed(group.key);
+                              }}
+                              className={`min-w-0 flex-1 truncate text-left font-medium ${group.isActiveProject ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}
+                            >{group.label}</button>
+                          )}
+                        </div>
 
-            <div className="mb-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2.5 py-2">
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="flex items-center gap-1.5 font-medium">
-                  {teleportStatus?.locked ? (
-                    <>
-                      <Lock className="h-3 w-3 text-[var(--status-warn)]" />
-                      <span>
-                        {isZh ? "持有端：" : "Holder: "}
-                        {formatTeleportHolderLabel(teleportStatus.holder)}
-                      </span>
-                    </>
-                  ) : teleportStatus?.stale ? (
-                    <>
-                      <Unlock className="h-3 w-3 text-[var(--status-warn)]" />
-                      <span className="text-[var(--status-warn)]">
-                        {isZh ? "旧锁已过期（可接管）" : "Stale lock (recoverable)"}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <Unlock className="h-3 w-3 text-[var(--status-ok)]" />
-                      <span className="text-[var(--text-secondary)]">
-                        {isZh ? "未锁定（可安全接力）" : "Unlocked"}
-                      </span>
-                    </>
-                  )}
-                </span>
-                <span
-                  data-testid="teleport-seq-badge"
-                  className="tabular-nums rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
-                >
-                  seq #{teleportStatus?.seq ?? 0}
-                </span>
-              </div>
-              <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
-                {teleportMenu.session.id}
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <button
-                type="button"
-                data-testid="teleport-to-cli-btn"
-                disabled={teleportBusyTarget !== null}
-                onClick={() => void handleTeleportTarget("cli")}
-                className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              >
-                <span className="flex items-center gap-2">
-                  <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  <span>{isZh ? "在 CLI 打开" : "Open in CLI"}</span>
-                </span>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                  equaxis teleport
-                </span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="teleport-to-companion-btn"
-                disabled={teleportBusyTarget !== null}
-                onClick={() => void handleTeleportTarget("companion")}
-                className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              >
-                <span className="flex items-center gap-2">
-                  <Bot className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                  <span>{isZh ? "发往 Companion Worker" : "Send to Companion Worker"}</span>
-                </span>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">worker</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="teleport-to-pwa-btn"
-                disabled={teleportBusyTarget !== null}
-                onClick={() => void handleTeleportTarget("pwa")}
-                className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              >
-                <span className="flex items-center gap-2">
-                  <Smartphone className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                  <span>{isZh ? "手机 PWA 接管" : "Hand off to Mobile PWA"}</span>
-                </span>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">pwa</span>
-              </button>
-
-              {teleportStatus?.locked && teleportStatus.holder !== "desktop" && (
-                <button
-                  type="button"
-                  data-testid="teleport-to-desktop-btn"
-                  disabled={teleportBusyTarget !== null}
-                  onClick={() => void handleTeleportTarget("desktop")}
-                  className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                >
-                  <span className="flex items-center gap-2">
-                    <Monitor className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    <span>{isZh ? "接回 Desktop" : "Reclaim in Desktop"}</span>
-                  </span>
-                  <span className="font-mono text-[10px] text-[var(--text-muted)]">desktop</span>
-                </button>
-              )}
-            </div>
-
-            {teleportCommand && (
-              <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
-                <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]">
-                  <span>{isZh ? "接力命令（不含凭据）" : "Teleport CLI command"}</span>
-                  <button
-                    type="button"
-                    data-testid="teleport-copy-cmd-btn"
-                    onClick={() => void copyCommandText(teleportCommand)}
-                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    {teleportCopied ? (
-                      <>
-                        <Check className="h-3 w-3 text-[var(--status-ok)]" />
-                        <span>{isZh ? "已复制" : "Copied"}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3 w-3" />
-                        <span>{isZh ? "复制" : "Copy"}</span>
-                      </>
+                        {!isEditingProj && (
+                          <div className="flex shrink-0 items-center gap-1">
+                            {group.pinned && <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent-primary)]" aria-label={isZh ? "已置顶" : "Pinned"} />}
+                            {group.runningCount > 0 && (
+                              <span data-testid={`project-running-badge-${group.key}`} title={isZh ? `${group.runningCount} 个会话运行中` : `${group.runningCount} running`} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-emerald-500">
+                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                                {group.runningCount}
+                              </span>
+                            )}
+                            <span className="tabular-nums shrink-0 rounded-full bg-[var(--bg-canvas)]/75 px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">{group.totalCount}</span>
+                            {isProject ? (
+                              <div className={`flex items-center gap-0.5 transition-opacity ${group.isActiveProject || isProjMenuOpen ? "opacity-100" : "opacity-60 group-hover/proj:opacity-100"}`}>
+                                <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} title={isZh ? "在此项目新建会话" : "New session in project"} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"><Plus className="h-3 w-3" /></button>
+                                <button type="button" data-project-more-trigger="true" data-testid={`project-more-btn-${group.key}`} title={isZh ? "项目更多操作" : "Project actions"} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"><MoreHorizontal className="h-3 w-3" /></button>
+                              </div>
+                            ) : (
+                              <button type="button" data-testid="unassigned-new-session-btn" disabled={creating} title={isZh ? "新建临时会话" : "New scratch session"} onClick={(e) => { e.stopPropagation(); void handleCreateUnassignedSession(); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] opacity-65 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover/proj:opacity-100 disabled:opacity-45"><Plus className="h-3 w-3" /></button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     )}
-                  </button>
-                </div>
-                <div
-                  data-testid="teleport-command-text"
-                  className="break-all select-all font-mono text-[10.5px] leading-relaxed text-[var(--text-primary)]"
-                >
-                  {teleportCommand}
-                </div>
-              </div>
-            )}
 
-            {teleportNotice && (
-              <div
-                data-testid="teleport-notice"
-                className={`mt-2 rounded-md px-2 py-1.5 text-[11px] ${
-                  teleportNotice.kind === "error"
-                    ? "bg-red-500/10 text-red-400"
-                    : "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                }`}
-              >
-                {teleportNotice.text}
-              </div>
-            )}
-
-            <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
-              <span className="text-[10.5px] text-[var(--text-muted)]">
-                {isZh ? "seq 乐观锁防跨端双写" : "Monotonic seq anti-dual-write"}
-              </span>
-              <button
-                type="button"
-                data-testid="teleport-release-btn"
-                disabled={
-                  teleportBusyTarget !== null ||
-                  (!teleportStatus?.locked && !teleportStatus?.stale)
-                }
-                onClick={() => void handleTeleportRelease()}
-                className="flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Unlock className="h-3 w-3" />
-                <span>{isZh ? "释放锁" : "Release lock"}</span>
-              </button>
+                    {(!isCollapsed || isAllMode) &&
+                      (group.items.length === 0 ? (
+                        isProject ? (
+                          <button type="button" data-testid={`project-empty-new-btn-${group.key}`} disabled={creating} onClick={() => void handleNewSession(group.path)} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-3 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-50">
+                            <Plus className="h-3 w-3 shrink-0" />
+                            <span>{isZh ? "暂无会话 · 点击新建" : "No sessions · Click to create"}</span>
+                          </button>
+                        ) : (
+                          <div className="relative z-10 px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+                            {sessions.length === 0 ? translate(locale, "noSessions") : translate(locale, "noSessionsFiltered")}
+                          </div>
+                        )
+                      ) : (
+                        <>
+                          {visibleItems.map(renderSessionRow)}
+                          {showExpandToggle && (
+                            <button type="button" data-testid={`project-expand-btn-${group.key}`} onClick={() => setExpandedLongGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+                              <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${isLongExpanded ? "rotate-180" : ""}`} />
+                              <span>{hiddenCount > 0 ? (isZh ? `展开其余 ${hiddenCount} 条会话` : `Show ${hiddenCount} more sessions`) : isZh ? "收起会话" : "Show fewer"}</span>
+                            </button>
+                          )}
+                        </>
+                      ))}
+                  </div>
+                );
+              })}
             </div>
-          </div>,
-          document.body
-        )}
-
-      {/* Bottom Bar: Settings trigger */}
-      <div className="border-t border-[var(--border-subtle)] p-2">
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"
-        >
-          <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <span>{translate(locale, "settingsLabel")}</span>
-        </button>
+          )}
+        </div>
       </div>
 
-      <WorktreeExitModal
-        open={Boolean(worktreeExitPrompt)}
-        action={worktreeExitPrompt?.action ?? "archive"}
-        session={worktreeExitPrompt?.session ?? null}
-        worktree={worktreeExitPrompt?.worktree ?? null}
-        mainBranch={
-          worktreeExitPrompt ? resolveMainBranch(worktreeExitPrompt.worktrees) : "main"
-        }
-        onRemoveWorktree={
-          worktreeExitPrompt
-            ? (wt, force) =>
-                removeSessionWorktree(
-                  worktreeExitPrompt.session.cwd,
-                  wt,
-                  worktreeExitPrompt.worktrees,
-                  force
-                )
-            : undefined
-        }
-        onClose={() => setWorktreeExitPrompt(null)}
-      />
+      {/* Portal 弹层：视图筛选、单行会话操作、跨端 Teleport 与项目操作菜单 */}
+      {activeMenu?.kind === "view" && (
+        <SessionViewMenu
+          pos={{ top: activeMenu.top, left: activeMenu.left }} isZh={isZh} menuRef={menuBoxRef}
+          sessionGroupBy={sessionGroupBy} onChangeGroupBy={(g) => useDesktopStore.getState().setSessionGroupBy(g)}
+          sortBy={sortBy} onChangeSortBy={setSortBy}
+          sessionFilter={sessionFilter} onChangeFilter={(f) => useDesktopStore.getState().setSessionFilter(f)}
+          showSearch={showSearch} onToggleSearch={() => setShowSearch((prev) => { if (prev) setQuery(""); return !prev; })}
+          isDefaultView={isDefaultView}
+          onResetDefaults={() => {
+            const store = useDesktopStore.getState();
+            store.setSessionGroupBy("project"); setSortBy("updated"); store.setSessionFilter("active");
+            setShowSearch(false); setQuery(""); setCollapsedGroups({}); setExpandedLongGroups({});
+          }}
+          onViewAll={() => { setCollapsedGroups({}); useDesktopStore.getState().setSessionFilter("active"); setQuery(""); }}
+          onClose={() => setActiveMenu(null)}
+        />
+      )}
 
-      <ProjectCreateModal
-        open={projectModalOpen}
-        initialMode="create"
-        switchOnSuccess
-        onClose={() => setProjectModalOpen(false)}
-      />
+      {activeMenu?.kind === "row" && (
+        <SessionRowActionMenu
+          session={activeMenu.session} pos={{ top: activeMenu.top, left: activeMenu.left }} locale={locale}
+          isPinned={Boolean(sessionMeta[activeMenu.session.id]?.pinned)} isArchived={Boolean(sessionMeta[activeMenu.session.id]?.archived)}
+          availableProjects={registeredProjects} menuRef={menuBoxRef}
+          onRename={(t) => startInlineEdit("session", t.id, t.cwd, getSessionTitle(t))}
+          onTogglePin={(t) => void runAction(() => useDesktopStore.getState().pinSession(t.id))}
+          onCompareSplit={(t) => void runAction(() => useDesktopStore.getState().selectSession(t, { split: true }))}
+          onOpenTeleport={(t, rect) => setActiveMenu({ kind: "teleport", session: t, ...clampPopoverPosition(rect, 304, 480, true) })}
+          onMoveToProject={(t, targetPath) => void runAction(() => useDesktopStore.getState().reassignSession(t.id, targetPath))}
+          onToggleArchive={(t) => { if (sessionMeta[t.id]?.archived) void runAction(() => useDesktopStore.getState().archiveSession(t.id, false)); else void handleSessionExit("archive", t); }}
+          onDelete={(t) => void handleSessionExit("delete", t)} onClose={() => setActiveMenu(null)}
+        />
+      )}
+
+      {activeMenu?.kind === "teleport" && (
+        <SessionTeleportPopover session={activeMenu.session} pos={{ top: activeMenu.top, left: activeMenu.left }} cwd={cwd} isZh={isZh} menuRef={menuBoxRef} onClose={() => setActiveMenu(null)} />
+      )}
+
+      {activeMenu?.kind === "project" && (
+        <ProjectGroupMenu
+          group={activeMenu.group} pos={{ top: activeMenu.top, left: activeMenu.left }} isZh={isZh} menuRef={menuBoxRef}
+          onSwitchProject={(p) => void runAction(() => useDesktopStore.getState().switchWorkspace(p))}
+          onNewSession={(p) => void handleNewSession(p)}
+          onStartRename={(g) => startInlineEdit("project", g.key, g.path, g.label)}
+          onTogglePin={(g) => void runAction(() => useDesktopStore.getState().updateProject(g.path, { pinned: !g.pinned }))}
+          onOpenProjectSettings={(p) => { const s = useDesktopStore.getState(); s.setSettingsSelectedProject(p); s.openSettingsAt("projects"); }}
+          onRemoveProject={(p) => void runAction(() => useDesktopStore.getState().removeProject(p))}
+          onClose={() => setActiveMenu(null)}
+        />
+      )}
+
+      {/* 底部全局设置入口 */}
+      <div className="border-t border-[var(--border-subtle)] p-2">
+        <button type="button" onClick={() => useDesktopStore.getState().setSettingsOpen(true)} className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]">
+          <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" /><span>{translate(locale, "settingsLabel")}</span>
+        </button>
+      </div>
+      <WorktreeExitModal open={Boolean(worktreeExitPrompt)} action={worktreeExitPrompt?.action ?? "archive"} session={worktreeExitPrompt?.session ?? null} worktree={worktreeExitPrompt?.worktree ?? null} mainBranch={worktreeExitPrompt ? resolveMainBranch(worktreeExitPrompt.worktrees) : "main"} onRemoveWorktree={worktreeExitPrompt ? (wt, force) => removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force) : undefined} onClose={() => setWorktreeExitPrompt(null)} />
+      <ProjectCreateModal open={projectModalOpen} initialMode="create" switchOnSuccess onClose={() => setProjectModalOpen(false)} />
     </aside>
   );
 };

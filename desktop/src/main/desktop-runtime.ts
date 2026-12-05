@@ -853,12 +853,13 @@ export class DesktopRuntime {
     return await this.agentBridge.setPermissionMode({ ...params, cwd });
   }
 
+  /** 拉取工作区或全项目会话列表（全量模式跳过 git 分支探测以避免阻塞） */
   async sessionsList(params?: { cwd?: string }): Promise<DesktopSessionInfo[]> {
     if (params?.cwd) {
       const cwd = this.assertAuthorizedWorkspace(params.cwd);
       return await this.agentBridge.sessionsList({ cwd });
     }
-    return await this.agentBridge.sessionsList(undefined);
+    return await this.agentBridge.sessionsList({ includeBranch: false, includeHub: true });
   }
 
   async sessionsRead(params: {
