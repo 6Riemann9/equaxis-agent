@@ -175,6 +175,43 @@ export function assertPiPackageVersions(projectRoot = defaultProjectRoot, option
     }
   }
 
+  // 当仓库下已安装 node_modules/@earendil-works 时，同步校验磁盘实际版本避免顶层旧包与嵌套新包分裂
+  const diskErrors = [];
+  for (const pkgName of PI_ALIGNED_PACKAGES) {
+    const parts = pkgName.split("/");
+    const topPkgJsonPath = path.join(resolvedRoot, "node_modules", ...parts, "package.json");
+    if (fs.existsSync(topPkgJsonPath)) {
+      const topPkg = readJsonFile(topPkgJsonPath, `installed ${pkgName}`);
+      if (topPkg?.version !== expectedVersion) {
+        diskErrors.push(
+          `installed "node_modules/${pkgName}" version is ${JSON.stringify(topPkg?.version)} (expected "${expectedVersion}"; run npm ci)`
+        );
+      }
+    }
+    if (pkgName !== "@earendil-works/pi-coding-agent") {
+      const nestedPkgJsonPath = path.join(
+        resolvedRoot,
+        "node_modules",
+        "@earendil-works",
+        "pi-coding-agent",
+        "node_modules",
+        ...parts,
+        "package.json"
+      );
+      if (fs.existsSync(nestedPkgJsonPath)) {
+        const nestedPkg = readJsonFile(nestedPkgJsonPath, `nested ${pkgName}`);
+        if (nestedPkg?.version !== expectedVersion) {
+          diskErrors.push(
+            `installed nested "${pkgName}" version is ${JSON.stringify(nestedPkg?.version)} (expected "${expectedVersion}"; run npm ci)`
+          );
+        }
+      }
+    }
+  }
+  if (diskErrors.length > 0) {
+    throw new Error(`Pi installed node_modules version check failed:\n- ${diskErrors.join("\n- ")}`);
+  }
+
   return {
     ok: true,
     version: expectedVersion,

@@ -323,9 +323,20 @@ export async function runHubDaemonCli(argv = process.argv.slice(2), env = proces
   return result;
 }
 
-const isEntrypoint =
-  Boolean(process.argv[1]) &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function checkIsEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    const selfReal = fs.realpathSync.native(fileURLToPath(import.meta.url));
+    const argvReal = fs.realpathSync.native(path.resolve(process.argv[1]));
+    return process.platform === "win32"
+      ? selfReal.toLowerCase() === argvReal.toLowerCase()
+      : selfReal === argvReal;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
+
+const isEntrypoint = checkIsEntrypoint();
 
 if (isEntrypoint) {
   runHubDaemonCli(process.argv.slice(2), process.env).catch((error) => {

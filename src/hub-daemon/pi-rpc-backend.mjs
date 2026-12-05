@@ -13,7 +13,8 @@ import {
   parseApprovalMetaFallback,
   parseStructuredStatusApproval,
   pickSelectOptionForDecision,
-  summarizeToolArgs
+  summarizeToolArgs,
+  syncPermissionModeViaRpc
 } from "./rpc-helpers.mjs";
 
 function tryParseRpcJsonLine(line) {
@@ -59,37 +60,24 @@ export function createDefaultPiRpcSessionBackend({
   let sessionId = "";
   let sessionFile;
   let permissionMode = "default";
+  let permissionModeSynced = true;
   let isRunning = false;
   let currentMessageId = null;
   let lastAssistantMessageId = null;
   let currentModelLabel;
   let thinkingLevel;
 
-  const emit = (ev) => {
-    for (const listener of [...eventListeners]) {
+  const dispatchListeners = (listeners, label, payload) => {
+    for (const listener of [...listeners]) {
       try {
-        listener(ev);
+        listener(payload);
       } catch (err) {
-        console.warn(
-          "[hub-daemon] event listener error:",
-          err instanceof Error ? err.message : String(err)
-        );
+        console.warn(`[hub-daemon] ${label} listener error:`, err instanceof Error ? err.message : String(err));
       }
     }
   };
-
-  const emitExit = (info) => {
-    for (const listener of [...exitListeners]) {
-      try {
-        listener(info);
-      } catch (err) {
-        console.warn(
-          "[hub-daemon] exit listener error:",
-          err instanceof Error ? err.message : String(err)
-        );
-      }
-    }
-  };
+  const emit = (ev) => dispatchListeners(eventListeners, "event", ev);
+  const emitExit = (info) => dispatchListeners(exitListeners, "exit", info);
 
   const sendExtensionUiResponse = (id, payload) => {
     const stdin = child?.stdin;
@@ -212,7 +200,8 @@ export function createDefaultPiRpcSessionBackend({
         approvalId: staged?.approvalId ?? fallback.approvalId,
         isEscalation: staged?.isEscalation ?? fallback.isEscalation,
         toolName: staged?.toolName ?? fallback.toolName,
-        summary: staged?.summary ?? fallback.summary
+        summary: staged?.summary ?? fallback.summary,
+        risk: staged?.risk ?? fallback.risk ?? "high"
       };
 
       if (permissionMode === "plan" || permissionMode === "dontAsk") {
@@ -268,6 +257,7 @@ export function createDefaultPiRpcSessionBackend({
         options,
         toolName: meta.toolName,
         summary: meta.summary,
+        risk: meta.risk,
         createdAt,
         isEscalation: meta.isEscalation,
         timer
@@ -280,7 +270,7 @@ export function createDefaultPiRpcSessionBackend({
           id: meta.approvalId,
           toolName: meta.toolName,
           summary: meta.summary,
-          risk: "high",
+          risk: meta.risk,
           createdAt,
           status: "pending"
         }
@@ -502,6 +492,7 @@ export function createDefaultPiRpcSessionBackend({
       sessionId = startOpts.sessionId;
       sessionFile = startOpts.sessionFile;
       permissionMode = startOpts.permissionMode ?? "default";
+      permissionModeSynced = true;
       isRunning = false;
       currentMessageId = null;
       lastAssistantMessageId = null;
@@ -665,9 +656,15 @@ export function createDefaultPiRpcSessionBackend({
       stopping = false;
     },
     async prompt(params) {
+      const msgText = String(params?.message ?? "");
+      if (!permissionModeSynced && permissionMode && !isRunning && !msgText.trimStart().startsWith("/")) {
+        await api.setMode(permissionMode).catch((err) => {
+          console.warn("[hub-daemon] deferred setMode sync warning:", err instanceof Error ? err.message : String(err));
+        });
+      }
       const resp = await sendRpc({
         type: "prompt",
-        message: String(params?.message ?? ""),
+        message: msgText,
         ...(Array.isArray(params?.images) && params.images.length > 0
           ? { images: params.images }
           : {}),
@@ -697,7 +694,17 @@ export function createDefaultPiRpcSessionBackend({
       emit({ sessionId, type: "status", isRunning: false });
     },
     async setMode(mode) {
+      if (permissionMode === mode && permissionModeSynced && api.isAlive()) return true;
       permissionMode = mode;
+      if (!api.isAlive() || isRunning) { permissionModeSynced = false; return false; }
+      try {
+        permissionModeSynced = await syncPermissionModeViaRpc(sendRpc, mode);
+        return permissionModeSynced;
+      } catch (err) {
+        console.warn("[hub-daemon] setMode RPC sync failed:", err instanceof Error ? err.message : String(err));
+        permissionModeSynced = false;
+        return false;
+      }
     },
     async setModel(provider, modelId) {
       const resp = await sendRpc({ type: "set_model", provider, modelId });
@@ -773,7 +780,7 @@ export function createDefaultPiRpcSessionBackend({
         id: d.approvalId,
         toolName: d.toolName,
         summary: d.summary,
-        risk: "high",
+        risk: d.risk ?? "high",
         createdAt: d.createdAt,
         status: "pending"
       }));

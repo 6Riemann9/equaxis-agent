@@ -171,6 +171,8 @@ export function createHubDaemonManager(options = {}) {
       {
         files,
         effectiveHost,
+        allowNonLoopback,
+        containerBridge,
         parsedPort,
         version,
         maxEventBufferSize,
@@ -271,6 +273,32 @@ export function createHubDaemonManager(options = {}) {
     return await lifecycle.requestControl("POST", "/sessions/mode", { sessionId, mode });
   }
 
+  async function setSessionModel(sessionId, provider, modelId) {
+    if (ownedServer) return await ownedServer.setManagedSessionModel({ sessionId, provider, modelId });
+    return await lifecycle.requestControl("POST", "/sessions/model", {
+      sessionId,
+      provider,
+      modelId
+    });
+  }
+
+  async function setSessionThinkingLevel(sessionId, level) {
+    if (ownedServer) return await ownedServer.setManagedSessionThinkingLevel({ sessionId, level });
+    return await lifecycle.requestControl("POST", "/sessions/thinking", { sessionId, level });
+  }
+
+  async function compactSession(sessionId, customInstructions) {
+    if (ownedServer) {
+      return await ownedServer.compactManagedSession({ sessionId, customInstructions });
+    }
+    return await lifecycle.requestControl("POST", "/sessions/compact", {
+      sessionId,
+      ...(typeof customInstructions === "string" && customInstructions.trim()
+        ? { customInstructions: customInstructions.trim() }
+        : {})
+    });
+  }
+
   async function stopSession(sessionId) {
     if (ownedServer) return await ownedServer.stopManagedSession({ sessionId });
     return await lifecycle.requestControl("POST", "/sessions/stop", { sessionId });
@@ -326,6 +354,9 @@ export function createHubDaemonManager(options = {}) {
     promptSession,
     abortSession,
     setSessionMode,
+    setSessionModel,
+    setSessionThinkingLevel,
+    compactSession,
     stopSession,
     getEvents,
     listApprovals,

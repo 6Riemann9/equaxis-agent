@@ -416,3 +416,24 @@ test("I10: package.json#files 收录 desktop/build/、剔除 tests/ 与 desktop/
   assert.equal(packedPaths.some((p) => p.startsWith("tests/")), false);
   assert.equal(packedPaths.some((p) => p.startsWith("desktop/tests/")), false);
 });
+
+test("I11: assertPiPackageVersions 拦截磁盘 node_modules 中 Pi 子包与锁版本漂移", (t) => {
+  const driftRoot = makeTempDir(t, "equaxis-pi-disk-drift-");
+  fs.writeFileSync(
+    path.join(driftRoot, "package.json"),
+    JSON.stringify({
+      dependencies: { "@earendil-works/pi-coding-agent": "1.3.0" },
+      devDependencies: { "@earendil-works/pi-ai": "1.3.0", "@earendil-works/pi-tui": "1.3.0" }
+    })
+  );
+  for (const [pkg, ver] of [
+    ["pi-coding-agent", "1.3.0"],
+    ["pi-ai", "1.3.0"],
+    ["pi-tui", "0.83.0"]
+  ]) {
+    const dir = path.join(driftRoot, "node_modules", "@earendil-works", pkg);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: `@earendil-works/${pkg}`, version: ver }));
+  }
+  assert.throws(() => assertPiPackageVersions(driftRoot), /installed "node_modules\/@earendil-works\/pi-tui" version is "0\.83\.0"/);
+});

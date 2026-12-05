@@ -262,6 +262,12 @@ export function createDaemonLifecycleOps({
         await killProcessTree(child.pid, { platform, timeoutMs: 2000 }).catch(() => false);
       }
       storage.releaseLock(launchToken);
+      if (child?.pid && !isPidAlive(child.pid)) {
+        const leftoverLock = storage.inspectLock();
+        if (leftoverLock.holder?.pid === child.pid && leftoverLock.holder?.lockToken) {
+          storage.releaseLock(leftoverLock.holder.lockToken);
+        }
+      }
       throw error;
     }
   }

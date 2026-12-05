@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { resolveCliPiAgentDir } from "../../src/cli-subcommands.mjs";
 
 const HOST = "127.0.0.1";
 const DEFAULT_PORT = 30142;
@@ -229,7 +230,7 @@ function buildSpawnEnv(root: string, port: number, layout: DesktopLayout): NodeJ
     EQUAXIS_PROJECT_ROOT: root,
     EQUAXIS_RUNTIME_HOME: packageRoot(),
     ...(layout.nativeBinary ? { EQUAXIS_NATIVE_BIN: layout.nativeBinary } : {}),
-    PI_CODING_AGENT_DIR: path.join(root, ".pi"),
+    PI_CODING_AGENT_DIR: resolveCliPiAgentDir(process.env),
     PI_CODING_AGENT_SESSION_DIR: historicalSessionDir()
   };
 }

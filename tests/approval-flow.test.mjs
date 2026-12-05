@@ -406,3 +406,45 @@ test("A10: real risk labels, MCP redacted summary, structured metadata & deferre
   );
   assert.match(String(limit3), /high-risk tool-call limit exceeded/i);
 });
+
+test("A9: requestToolApproval 超时触发 abort 后若 select 异步 reject 不得产生 UnhandledPromiseRejection", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-reject-"));
+  let unhandledCount = 0;
+  const onUnhandled = () => {
+    unhandledCount += 1;
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const res = await requestToolApproval({
+      event: { toolCallId: "tc-abort-rej", toolName: "bash", input: { command: "curl https://example.com" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          select: (_title, _opts, opts) =>
+            new Promise((_resolve, reject) => {
+              opts?.signal?.addEventListener("abort", () => {
+                setTimeout(() => reject(new Error("dialog aborted asynchronously")), 10);
+              });
+            })
+        }
+      },
+      state: makeState(),
+      config: { approval: { timeoutMs: 25 }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: { risk: "high", reason: "outbound curl", approval: true },
+      decision: { toolCallId: "tc-abort-rej", toolName: "bash" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+    assert.equal(res.approved, false);
+    assert.equal(res.outcome, "timeout");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(unhandledCount, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});

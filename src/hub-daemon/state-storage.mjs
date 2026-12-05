@@ -204,6 +204,7 @@ export function createHubStorage({
       };
     }
 
+    let truncatedActiveInPlace = false;
     for (let idx = fileLimit; idx >= 1; idx -= 1) {
       const dst = archiveLogPath(idx);
       const src = idx === 1 ? files.logFile : archiveLogPath(idx - 1);
@@ -211,11 +212,32 @@ export function createHubStorage({
         runWithFsRetry(() => fs.rmSync(dst, { force: true }));
       }
       if (fs.existsSync(src)) {
-        runWithFsRetry(() => fs.renameSync(src, dst));
+        try {
+          runWithFsRetry(() => fs.renameSync(src, dst));
+        } catch (err) {
+          // Windows 下 detached daemon 长期持有 hub.log stderr 句柄时 rename 会报 EBUSY/EPERM，回退为复制归档 + 原地截断
+          if (idx === 1 && ["EBUSY", "EPERM", "EACCES"].includes(err?.code)) {
+            fs.copyFileSync(src, dst);
+            fs.truncateSync(files.logFile, 0);
+            truncatedActiveInPlace = true;
+          } else {
+            throw err;
+          }
+        }
       }
     }
 
-    atomicWriteText(files.logFile, "", { mode: 0o600, platform });
+    if (!truncatedActiveInPlace) {
+      try {
+        atomicWriteText(files.logFile, "", { mode: 0o600, platform });
+      } catch (err) {
+        if (["EBUSY", "EPERM", "EACCES"].includes(err?.code)) {
+          fs.truncateSync(files.logFile, 0);
+        } else {
+          throw err;
+        }
+      }
+    }
     return {
       rotated: true,
       logFile: files.logFile,
@@ -253,6 +275,7 @@ export function createHubStorage({
       }
       return true;
     } catch {
+      // catch-ok: 日志追加受控返回 false，防止遥测写入或轮转失败中断守护进程控制面
       return false;
     }
   }

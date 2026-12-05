@@ -599,11 +599,7 @@ export async function requestToolApproval({
       let choice;
       if (dialogTimeout > 0) {
         const timeoutPromise = new Promise((resolve) => {
-          timeoutTimer = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            resolve(undefined);
-          }, dialogTimeout);
+          timeoutTimer = setTimeout(() => { timedOut = true; selectPromise.catch(() => undefined); controller.abort(); resolve(undefined); }, dialogTimeout);
         });
         choice = await Promise.race([selectPromise, timeoutPromise]);
       } else {

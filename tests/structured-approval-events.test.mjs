@@ -464,3 +464,83 @@ test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sa
   assert.equal(parsedEsc.rememberForSession, false);
   assert.match(parsedEsc.blockedTarget ?? "", /blocked\.example\.com/);
 });
+
+test("hub-daemon rpc-helpers 解析 equaxis.event:v1: 与 Medium/Low 风险并在 PiRpcSessionBackend setMode 时下发 /mode", async (t) => {
+  const { parseApprovalMetaFallback, parseStructuredStatusApproval } = await import(
+    "../src/hub-daemon/rpc-helpers.mjs"
+  );
+  const { createDefaultPiRpcSessionBackend } = await import("../src/hub-daemon/pi-rpc-backend.mjs");
+
+  const encoded = encodeStructuredApprovalStatus(
+    createApprovalRequestEvent({
+      approvalId: "apr-v1-med",
+      toolCallId: "tc-med-9",
+      toolName: "mcp__github__list_prs",
+      risk: "medium",
+      reason: "External MCP read",
+      summary: "mcp__github__list_prs (list PRs)",
+      rememberForSession: true
+    })
+  );
+  const decoded = parseStructuredStatusApproval(encoded);
+  assert.ok(decoded);
+  assert.equal(decoded.approvalId, "apr-v1-med");
+  assert.equal(decoded.toolName, "mcp__github__list_prs");
+  assert.equal(decoded.risk, "medium");
+
+  const medFallback = parseApprovalMetaFallback(
+    "[approval:tc-2] Medium-risk web_crawl action: external domain",
+    "Crawl docs"
+  );
+  assert.equal(medFallback.risk, "medium");
+  assert.equal(medFallback.toolName, "web_crawl");
+
+  const lowFallback = parseApprovalMetaFallback("Low-risk read action: check readme", "");
+  assert.equal(lowFallback.risk, "low");
+  assert.equal(lowFallback.toolName, "read");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-hub-setmode-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const mockCli = path.join(tmpDir, "mock-mode-cli.mjs");
+  fs.writeFileSync(
+    mockCli,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "get_commands") {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "get_commands", success: true, data: { commands: [{ name: "mode" }] } }) + "\\n");
+    return;
+  }
+  if (cmd.type === "prompt" && String(cmd.message).startsWith("/mode ")) {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "extension_ui_request", id: "st-1", method: "setStatus", statusKey: "equaxis.event", statusText: ${JSON.stringify(encoded)} }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "extension_ui_request", id: "sel-1", method: "select", title: "[approval:apr-v1-med] Medium-risk mcp__github__list_prs action", message: "Inspect PR", options: ["Approve this call", "Deny"] }) + "\\n");
+    return;
+  }
+  process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true }) + "\\n");
+});
+`.trim(),
+    "utf8"
+  );
+
+  const events = [];
+  const backend = createDefaultPiRpcSessionBackend({ cliPath: mockCli });
+  backend.onEvent((ev) => events.push(ev));
+  t.after(() => backend.stop().catch(() => {}));
+
+  await backend.start({ sessionId: "sess-mode", cwd: tmpDir, permissionMode: "default" });
+  const synced = await backend.setMode("acceptEdits");
+  assert.equal(synced, true);
+  await new Promise((r) => setTimeout(r, 80));
+
+  const aprEvent = events.find((e) => e.type === "approval_requested");
+  assert.ok(aprEvent, "expected approval_requested event after setMode");
+  assert.equal(aprEvent.approval.id, "apr-v1-med");
+  assert.equal(aprEvent.approval.risk, "medium");
+  assert.equal(aprEvent.approval.toolName, "mcp__github__list_prs");
+  await backend.stop();
+});
