@@ -21,11 +21,14 @@ export const GIT_RPC_METHODS = [
   "gitDiscardHunk",
   "prStatus",
   "prAutofix",
-  "prAutoMerge"
+  "prAutoMerge",
+  "checkpointList",
+  "checkpointDiff",
+  "checkpointRestore"
 ] as const;
 
 /** Git 领域 RPC 参数与返回类型契约 */
-export interface GitRpcSchema {
+export interface GitRpcSchema extends CheckpointRpcSchema {
   gitStatus: {
     params: { cwd: string };
     result: GitStatusResult;

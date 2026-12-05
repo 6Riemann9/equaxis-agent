@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type { ModelDescriptor, SwarmWorkerCard, SwarmWorkerState } from "@shared/protocol";
 import type { Locale } from "../../lib/i18n";
+import { EquaxisSelect } from "../ui/EquaxisSelect";
 
 export interface SwarmRosterListProps {
   workers: SwarmWorkerCard[];
@@ -220,31 +221,31 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
             {/* 模型热切换与操作按钮栏 */}
             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/70 pt-2">
               <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                <select
-                  aria-label={isZh ? `${worker.name} 模型热切换` : `Switch model for ${worker.name}`}
-                  data-testid={`swarm-worker-model-${worker.name}`}
+                <EquaxisSelect
+                  size="sm"
+                  mono
+                  dataTestId={`swarm-worker-model-${worker.name}`}
+                  ariaLabel={isZh ? `${worker.name} 模型热切换` : `Switch model for ${worker.name}`}
                   disabled={isKilled || isBusySwitch || modelOptions.length === 0}
                   value={worker.model ?? ""}
-                  onChange={(e) => {
-                    if (e.target.value) onSwitchModel(worker.name, e.target.value);
+                  placeholder={worker.model || (isZh ? "继承会话默认模型" : "Inherit session model")}
+                  searchable={modelOptions.length > 6}
+                  searchPlaceholder={isZh ? "筛选模型..." : "Filter models..."}
+                  options={
+                    modelOptions.length === 0
+                      ? [{ value: "", label: worker.model || (isZh ? "继承主模型" : "Inherited") }]
+                      : [
+                          ...(!worker.model
+                            ? [{ value: "", label: isZh ? "继承会话默认模型" : "Inherit session model" }]
+                            : []),
+                          ...modelOptions
+                        ]
+                  }
+                  onChange={(next) => {
+                    if (next) onSwitchModel(worker.name, next);
                   }}
-                  className="h-7 min-w-[140px] max-w-full flex-1 truncate rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {modelOptions.length === 0 ? (
-                    <option value="">{worker.model || (isZh ? "继承主模型" : "Inherited")}</option>
-                  ) : (
-                    <>
-                      {!worker.model && (
-                        <option value="">{isZh ? "继承会话默认模型" : "Inherit session model"}</option>
-                      )}
-                      {modelOptions.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </>
-                  )}
-                </select>
+                  className="min-w-[140px] max-w-full flex-1"
+                />
                 {isBusySwitch && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-primary)]" />}
               </div>
 

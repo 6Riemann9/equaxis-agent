@@ -11,6 +11,7 @@ import { SwarmBoardFeed } from "./swarm/SwarmBoardFeed";
 import { SwarmEmptyState, SwarmPlanSection } from "./swarm/SwarmPlanSection";
 import { SwarmRosterList } from "./swarm/SwarmRosterList";
 import { SwarmWorktreeDrawer } from "./swarm/SwarmWorktreeDrawer";
+import { EquaxisSelect } from "./ui/EquaxisSelect";
 
 export interface SwarmOverviewPaneProps {
   /** 可选外部覆盖快照与语言，便于无远程环境或 SSR 独立测试 */
@@ -196,18 +197,17 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <Users className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
           {swarmList.length > 1 ? (
-            <select
-              aria-label={isZh ? "切换 Swarm 会话" : "Select swarm"}
+            <EquaxisSelect
+              size="sm"
+              ariaLabel={isZh ? "切换 Swarm 会话" : "Select swarm"}
               value={activeSwarm.swarmId}
-              onChange={(e) => setActiveSwarmId(e.target.value)}
-              className="h-7 max-w-[220px] truncate rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-[12px] font-medium text-[var(--text-primary)] outline-none"
-            >
-              {swarmList.map((item) => (
-                <option key={item.swarmId} value={item.swarmId}>
-                  {item.title || item.swarmId}
-                </option>
-              ))}
-            </select>
+              options={swarmList.map((item) => ({
+                value: item.swarmId,
+                label: item.title || item.swarmId
+              }))}
+              onChange={(next) => setActiveSwarmId(next)}
+              className="max-w-[220px]"
+            />
           ) : (
             <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
               {activeSwarm.title || activeSwarm.plan?.title || activeSwarm.swarmId}

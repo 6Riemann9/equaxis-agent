@@ -143,5 +143,33 @@ export function parseEquaxisStatusPayload(statusKey, statusText) {
   if (wsEvent?.kind === "todo.snapshot" && wsEvent.graph) {
     return { kind: "todo_updated", graph: wsEvent.graph };
   }
+  if (wsEvent?.kind === "swarm.update") {
+    return {
+      kind: "swarm_updated",
+      overview: {
+        swarmId: wsEvent.swarmId,
+        ...(wsEvent.title ? { title: wsEvent.title } : {}),
+        ...(wsEvent.status ? { status: wsEvent.status } : {}),
+        workers: Array.isArray(wsEvent.workers) ? wsEvent.workers : [],
+        headSeq: 0,
+        updatedAt: wsEvent.createdAt || new Date().toISOString()
+      }
+    };
+  }
+  if (wsEvent?.kind === "swarm.board_message") {
+    return {
+      kind: "swarm_board_message",
+      swarmId: wsEvent.swarmId || "default",
+      message: {
+        seq: wsEvent.seq,
+        ...(wsEvent.swarmId ? { swarmId: wsEvent.swarmId } : {}),
+        agent: wsEvent.agent,
+        text: wsEvent.text,
+        createdAt: wsEvent.createdAt,
+        ...(Array.isArray(wsEvent.mentions) ? { mentions: wsEvent.mentions } : {}),
+        ...(wsEvent.msgKind ? { msgKind: wsEvent.msgKind } : {})
+      }
+    };
+  }
   return { kind: "ignored" };
 }

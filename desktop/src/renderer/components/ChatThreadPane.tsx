@@ -544,6 +544,7 @@ const MessageRow: React.FC<{
   userAvatar: string;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
+  onExecuteSwarm: () => void;
   onRefinePlan: () => void;
 }> = ({
   message,
@@ -553,6 +554,7 @@ const MessageRow: React.FC<{
   userAvatar,
   onExecuteAuto,
   onExecuteStep,
+  onExecuteSwarm,
   onRefinePlan
 }) => {
   const locale = useDesktopStore((s) => s.locale);
@@ -702,6 +704,7 @@ const MessageRow: React.FC<{
           locale={locale}
           onExecuteAuto={onExecuteAuto}
           onExecuteStep={onExecuteStep}
+          onExecuteSwarm={onExecuteSwarm}
           onRefinePlan={onRefinePlan}
         />
       )}
@@ -955,6 +958,17 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                         locale === "zh"
                           ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
                           : "Proceed step-by-step under Default approval mode."
+                      );
+                    }}
+                    onExecuteSwarm={async () => {
+                      const st = useDesktopStore.getState();
+                      st.setTopMode("code");
+                      st.openPane("swarm");
+                      await setPermissionMode("acceptEdits");
+                      await sendPrompt(
+                        locale === "zh"
+                          ? "请将以上已确认的计划拆分为互不冲突的任务，使用 Equaxis Swarm（`swarm` / `post_message` / `swarm_wait`）拉起多智能体并行协同执行；代码写者 Worker 请强制使用 `workspace: \"worktree\"` 隔离并在完成后通知审阅与合并。"
+                          : "Execute the confirmed plan concurrently using Equaxis Swarm (`swarm` / `post_message` / `swarm_wait`): decompose into non-overlapping tasks, isolate code writers with `workspace: \"worktree\"`, and notify when ready for diff review and merge."
                       );
                     }}
                     onRefinePlan={() => {

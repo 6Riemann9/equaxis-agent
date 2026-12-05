@@ -183,6 +183,10 @@ export function createDefaultPiRpcSessionBackend({
         if (stagedStructuredApprovals.length > 32) stagedStructuredApprovals.shift();
       } else if (parsed.kind === "todo_updated") {
         emit({ sessionId, type: "todo_updated", graph: parsed.graph });
+      } else if (parsed.kind === "swarm_updated") {
+        emit({ sessionId, type: "swarm_updated", overview: parsed.overview });
+      } else if (parsed.kind === "swarm_board_message") {
+        emit({ sessionId, type: "swarm_board_message", swarmId: parsed.swarmId, message: parsed.message });
       }
       return;
     }

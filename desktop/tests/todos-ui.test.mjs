@@ -234,15 +234,29 @@ test("equaxis-event-router 正确路由 todo.snapshot 并经由 PiRpcAdapter 输
   assert.equal(routedTodo.event.graph.items.length, 4);
   assert.equal(routedTodo.event.graph.focus, sampleGraph.focus);
 
-  // 预留 swarm.* 与 checkpoint.* 信道
+  // 正式接通 swarm.update 与预留 checkpoint.* 信道
   const routedSwarm = routeEquaxisStatusEvent({
+    statusKey: EQUAXIS_EVENT_STATUS_KEY,
+    statusText: `${EQUAXIS_EVENT_STATUS_PREFIX}${JSON.stringify({
+      version: 1,
+      kind: "swarm.update",
+      swarmId: "default",
+      workers: [{ name: "coder", state: "working" }]
+    })}`,
+    sessionId: "sess-runtime-99",
+    approvalDecoder: dummyDecoder
+  });
+  assert.equal(routedSwarm.route, "agent_event");
+  assert.equal(routedSwarm.event.type, "swarm_updated");
+  assert.equal(routedSwarm.event.overview.workers.length, 1);
+
+  const routedSwarmInvalid = routeEquaxisStatusEvent({
     statusKey: EQUAXIS_EVENT_STATUS_KEY,
     statusText: `${EQUAXIS_EVENT_STATUS_PREFIX}${JSON.stringify({ version: 1, kind: "swarm.update", workers: 2 })}`,
     sessionId: "sess-runtime-99",
     approvalDecoder: dummyDecoder
   });
-  assert.equal(routedSwarm.route, "reserved");
-  assert.equal(routedSwarm.channel, "swarm");
+  assert.equal(routedSwarmInvalid.route, "invalid");
 
   const routedCheckpoint = routeEquaxisStatusEvent({
     statusKey: EQUAXIS_EVENT_STATUS_KEY,

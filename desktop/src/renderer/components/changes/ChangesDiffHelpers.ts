@@ -8,8 +8,8 @@ import type {
 import { shouldAutoCollapseDiffFile } from "../../lib/diff-limits";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
-/** 因 registry.ts 尚未注册 checkpoint RPC 方法，局部扩展 EquaxisDesktopApi 保证编译期安全 */
-export interface CheckpointCapableApi extends EquaxisDesktopApi {
+/** Shadow Checkpoint 客户端最小契约接口（兼容完整 EquaxisDesktopApi 与单测精简 Mock） */
+export interface CheckpointCapableApi {
   checkpointList?: (params: { cwd: string; shadowDir?: string; limit?: number }) => Promise<ShadowCheckpointListResult>;
   checkpointDiff?: (params: {
     cwd: string;

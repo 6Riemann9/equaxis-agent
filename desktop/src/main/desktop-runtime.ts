@@ -7,6 +7,7 @@ import {
 import { AgentBridge } from "./agent-bridge.js";
 import { BrowserManager } from "./browser-manager.js";
 import * as backgroundOps from "./desktop-runtime/background-tasks.js";
+import * as checkpointOps from "./desktop-runtime/checkpoint-ops.js";
 import { AgentNotificationDispatcher } from "./desktop-runtime/notification-helpers.js";
 import * as projectOps from "./desktop-runtime/project-session-handlers.js";
 import { createDesktopRpcHandlers } from "./desktop-runtime/rpc-handlers.js";
@@ -18,6 +19,7 @@ import {
   type ResolvedRuntimePaths
 } from "./desktop-runtime/runtime-factories.js";
 import * as settingsOps from "./desktop-runtime/settings-ops.js";
+import * as swarmOps from "./desktop-runtime/swarm-ops.js";
 import * as tasksOps from "./desktop-runtime/tasks-ops.js";
 import type { DesktopRuntimeOptions, EquaxisAutoUpdaterOptions } from "./desktop-runtime/types.js";
 import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-runtime/updater-controller.js";
@@ -54,6 +56,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   private readonly workspaceAuth: WorkspaceAuthManager;
   private readonly updateController: DesktopUpdateController;
   private readonly notificationDispatcher = new AgentNotificationDispatcher();
+  private readonly swarmClientPool: swarmOps.SwarmOpsContext["clientPool"] = new Map();
   private readonly pickDirectoryImpl?: () => Promise<string | null>;
   private readonly agentEventUnsubscribe: () => void;
   private readonly contexts: ReturnType<typeof createDesktopContextBuilders>;
@@ -703,17 +706,47 @@ export class DesktopRuntime implements DesktopRpcApi {
   }
 
   async tasksClear(params: Parameters<DesktopRpcApi["tasksClear"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksClearOperation(
-      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
-      params
-    );
+    return await tasksOps.tasksClearOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
   }
+
+  private getCheckpointOpsContext(): checkpointOps.CheckpointOpsContext {
+    return { repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth };
+  }
+
+  checkpointList = (params: Parameters<DesktopRpcApi["checkpointList"]>[0]) =>
+    checkpointOps.checkpointListOperation(this.getCheckpointOpsContext(), params);
+  checkpointDiff = (params: Parameters<DesktopRpcApi["checkpointDiff"]>[0]) =>
+    checkpointOps.checkpointDiffOperation(this.getCheckpointOpsContext(), params);
+  checkpointRestore = (params: Parameters<DesktopRpcApi["checkpointRestore"]>[0]) =>
+    checkpointOps.checkpointRestoreOperation(this.getCheckpointOpsContext(), params);
+
+  private getSwarmOpsContext(): swarmOps.SwarmOpsContext {
+    return { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth, clientPool: this.swarmClientPool };
+  }
+
+  swarmList = (params?: Parameters<DesktopRpcApi["swarmList"]>[0]) =>
+    swarmOps.swarmListOperation(this.getSwarmOpsContext(), params);
+  swarmOverview = (params: Parameters<DesktopRpcApi["swarmOverview"]>[0]) =>
+    swarmOps.swarmOverviewOperation(this.getSwarmOpsContext(), params);
+  swarmBoardRead = (params: Parameters<DesktopRpcApi["swarmBoardRead"]>[0]) =>
+    swarmOps.swarmBoardReadOperation(this.getSwarmOpsContext(), params);
+  swarmPost = (params: Parameters<DesktopRpcApi["swarmPost"]>[0]) =>
+    swarmOps.swarmPostOperation(this.getSwarmOpsContext(), params);
+  swarmSwitchModel = (params: Parameters<DesktopRpcApi["swarmSwitchModel"]>[0]) =>
+    swarmOps.swarmSwitchModelOperation(this.getSwarmOpsContext(), params);
+  swarmKillWorker = (params: Parameters<DesktopRpcApi["swarmKillWorker"]>[0]) =>
+    swarmOps.swarmKillWorkerOperation(this.getSwarmOpsContext(), params);
+  swarmWorktreeDiff = (params: Parameters<DesktopRpcApi["swarmWorktreeDiff"]>[0]) =>
+    swarmOps.swarmWorktreeDiffOperation(this.getSwarmOpsContext(), params);
+  swarmWorktreeMerge = (params: Parameters<DesktopRpcApi["swarmWorktreeMerge"]>[0]) =>
+    swarmOps.swarmWorktreeMergeOperation(this.getSwarmOpsContext(), params);
 
   async dispose(): Promise<void> {
     this.agentEventUnsubscribe();
     await this.scheduleRunner.stop().catch(() => false);
     const detachOnly = settingsOps.readCurrentSettings(this.paths.settingsFile).system.detachOnQuit !== false;
     await Promise.allSettled([
+      swarmOps.disposeSwarmClients(this.swarmClientPool),
       this.agentBridge.dispose({ detachOnly }),
       this.previewManager.dispose(),
       this.browserManager.dispose(),
