@@ -5,14 +5,9 @@ import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   ArrowDown,
-  Check,
   Loader2,
   Lock,
   Maximize2,
-  MessageSquarePlus,
-  Play,
-  ShieldAlert,
-  ShieldCheck,
   X
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
@@ -27,6 +22,7 @@ import {
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
+import { ChatApprovalsBar } from "./ChatApprovalsBar";
 import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
@@ -38,6 +34,8 @@ import {
   NerdSandboxShieldIcon,
   NerdToolIcon
 } from "./NerdIcons";
+import { PlanConfirmationCard } from "./PlanConfirmationCard";
+import { TodoProgressDock } from "./TodoProgressDock";
 import { UserAvatar } from "./UserAvatar";
 
 // 仅在工具结果出现 ui:// 资源且卡片处于展开态时按需加载 MCP App 安全沙箱视图
@@ -700,75 +698,16 @@ const MessageRow: React.FC<{
 
       {/* Interactive Plan Confirmation Card */}
       {message.planPending && !message.streaming && (
-        <div className="mt-4 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/75 p-3.5">
-          <div className="flex items-start gap-2.5">
-            <NerdSandboxShieldIcon className="mt-0.5 h-4 w-4 text-[var(--status-warn)]" />
-            <div className="flex-1">
-              <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                {translate(locale, "planConfirmTitle")}
-              </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {translate(locale, "planConfirmDesc")}
-              </p>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onExecuteAuto}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                >
-                  <Play className="h-3 w-3" />
-                  {translate(locale, "planExecAuto")}
-                </button>
-                <button
-                  type="button"
-                  onClick={onExecuteStep}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  {translate(locale, "planExecStep")}
-                </button>
-                <button
-                  type="button"
-                  onClick={onRefinePlan}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-transparent px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <MessageSquarePlus className="h-3 w-3" />
-                  {translate(locale, "planAddFeedback")}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <PlanConfirmationCard
+          locale={locale}
+          onExecuteAuto={onExecuteAuto}
+          onExecuteStep={onExecuteStep}
+          onRefinePlan={onRefinePlan}
+        />
       )}
     </div>
   );
 };
-
-function formatApprovalRiskBadge(risk: string | undefined, locale: string) {
-  const normalized = String(risk ?? "high").toLowerCase();
-  const isZh = locale === "zh";
-  switch (normalized) {
-    case "blocked":
-      return {
-        label: isZh ? "已阻断" : "BLOCKED",
-        cls: "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
-      };
-    case "low":
-      return {
-        label: isZh ? "低风险" : "LOW",
-        cls: "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-      };
-    case "medium":
-      return {
-        label: isZh ? "中风险" : "MEDIUM",
-        cls: "border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
-      };
-    default:
-      return {
-        label: isZh ? "高风险" : "HIGH",
-        cls: "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
-      };
-  }
-}
 
 export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   sessionId: sessionIdProp,
@@ -962,6 +901,11 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               </h1>
 
               {/* Centered Equaxis Workbench Composer */}
+              <TodoProgressDock
+                sessionId={targetSessionId}
+                widthClass="w-full"
+                className="mb-2"
+              />
               <ComposerBox
                 textareaRef={composerTextareaRef}
                 onSubmitted={enableOuterStick}
@@ -1065,141 +1009,25 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       )}
 
       {/* Inline Pending Approvals & Active Session Rules Bar */}
-      {!isSplitCompare && (approvals.length > 0 || sessionApprovalRules.length > 0) && (
-        <div
-          data-testid="inline-approvals-bar"
-          className="shrink-0 space-y-2 border-t border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-4 py-2.5"
-        >
-          {approvals.map((item) => {
-            const riskBadge = formatApprovalRiskBadge(item.risk, locale);
-            const canRememberSession =
-              !item.isEscalation && String(item.risk).toLowerCase() !== "blocked";
-            return (
-              <div
-                key={item.id}
-                className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] ring-1 ring-[var(--status-warn)]/35`}
-              >
-                <div className="flex min-w-0 flex-1 items-start gap-2">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                      <span className="font-mono text-[11.5px] text-[var(--status-warn)]">
-                        {item.toolName}
-                      </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.2 font-mono text-[10px] font-semibold uppercase ${riskBadge.cls}`}
-                      >
-                        {riskBadge.label}
-                      </span>
-                      {item.isEscalation && (
-                        <span className="rounded border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--status-danger)]">
-                          {locale === "zh" ? "沙箱提权" : "ESCALATION"}
-                        </span>
-                      )}
-                      {item.ruleId && (
-                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
-                          {item.ruleId}
-                        </span>
-                      )}
-                      {item.timeoutMs !== undefined && (
-                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                          {item.timeoutMs === 0
-                            ? locale === "zh"
-                              ? "不超时"
-                              : "No timeout"
-                            : `${Math.max(1, Math.round(item.timeoutMs / 1000))}s`}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
-                      {item.summary}
-                    </div>
-                    {item.reason && item.reason !== item.summary && (
-                      <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                        {item.reason}
-                      </div>
-                    )}
-                    {item.allowHint && (
-                      <div className="mt-1 rounded bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                        {locale === "zh" ? "放行建议：" : "Allow hint: "}
-                        {item.allowHint}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void resolveApproval(item.id, "approve")}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18"
-                  >
-                    <Check className="h-3 w-3" />
-                    {locale === "zh" ? "批准" : "Approve"}
-                  </button>
-                  {canRememberSession && (
-                    <button
-                      type="button"
-                      onClick={() => void resolveApproval(item.id, "approve_session")}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
-                    >
-                      <ShieldCheck className="h-3 w-3" />
-                      {locale === "zh" ? "允许本会话" : "Allow Session"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void resolveApproval(item.id, "deny")}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15"
-                  >
-                    <X className="h-3 w-3" />
-                    {locale === "zh" ? "拒绝" : "Deny"}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-          {sessionApprovalRules.length > 0 && (
-            <div
-              data-testid="session-approval-rules-bar"
-              className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px]`}
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)]">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  {locale === "zh" ? "本会话已放行规则" : "Session Allow Rules"}
-                </span>
-                {sessionApprovalRules.map((rule) => (
-                  <span
-                    key={rule.id}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]"
-                  >
-                    <span>{rule.signature}</span>
-                    <button
-                      type="button"
-                      title={locale === "zh" ? "撤销该会话放行规则" : "Revoke rule"}
-                      onClick={() => void revokeSessionApprovalRule({ id: rule.id })}
-                      className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={() => void revokeSessionApprovalRule({})}
-                className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-              >
-                {locale === "zh" ? "全部撤销" : "Clear all"}
-              </button>
-            </div>
-          )}
-        </div>
+      {!isSplitCompare && (
+        <ChatApprovalsBar
+          approvals={approvals}
+          sessionApprovalRules={sessionApprovalRules}
+          locale={locale}
+          widthClass={widthClass}
+          onResolveApproval={resolveApproval}
+          onRevokeSessionRule={revokeSessionApprovalRule}
+        />
       )}
 
       {/* Docked Bottom Composer when Conversation is Active */}
       {!isSplitCompare && messages.length > 0 && (
         <div className="shrink-0 bg-[var(--bg-canvas)] px-4 pb-3 pt-2">
+          <TodoProgressDock
+            sessionId={targetSessionId}
+            widthClass={widthClass}
+            className="mb-2"
+          />
           <ComposerBox
             textareaRef={composerTextareaRef}
             onSubmitted={enableOuterStick}

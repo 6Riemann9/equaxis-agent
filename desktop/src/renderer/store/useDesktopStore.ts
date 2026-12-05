@@ -26,6 +26,7 @@ import {
   THEME_STORAGE_KEY
 } from "./slices/layout-slice";
 import { createSessionSlice } from "./slices/session-slice";
+import { createTodosSlice } from "./slices/todos-slice";
 import type {
   DesktopSliceCreator,
   DesktopState,
@@ -36,7 +37,9 @@ import type {
   SessionFilter,
   SessionGroupBy,
   TerminalTabItem,
-  ThemeMode
+  ThemeMode,
+  TodosSlice,
+  UpdateSessionTaskInput
 } from "./slices/types";
 import { createWorkspaceSlice } from "./slices/workspace-slice";
 
@@ -50,7 +53,9 @@ export type {
   SessionFilter,
   SessionGroupBy,
   TerminalTabItem,
-  ThemeMode
+  ThemeMode,
+  TodosSlice,
+  UpdateSessionTaskInput
 };
 
 export {
@@ -67,12 +72,13 @@ let initializedOnce = false;
 let initInFlight: Promise<void> | null = null;
 let listenersBound = false;
 
-/** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session 与 Governance */
+/** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session、Governance 与 Todos */
 export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => ({
   ...createLayoutSlice(set, get, store),
   ...createWorkspaceSlice(set, get, store),
   ...createSessionSlice(set, get, store),
   ...createGovernanceSlice(set, get, store),
+  ...createTodosSlice(set, get, store),
 
   theme: initialDomVisuals.theme,
   brandTheme: initialDomVisuals.brandTheme,
@@ -140,6 +146,9 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
               void get().refreshProjects();
               const activeId = get().activeSessionId;
               const activePath = get().activeSessionPath;
+              if (activeId) {
+                void get().loadSessionTasks?.(activeId, curCwd || undefined);
+              }
               if (activeId && activePath) {
                 void api
                   .sessionsRead({
