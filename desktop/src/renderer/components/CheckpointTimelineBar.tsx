@@ -1,0 +1,232 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { GitCommitHorizontal, History, RefreshCw, RotateCcw, Undo2, X } from "lucide-react";
+import type { CheckpointBackend, ShadowCheckpointDiffResult, ShadowCheckpointMeta } from "@shared/rpc/domains/git";
+import { getDesktopClient } from "../lib/client";
+import { useDesktopStore } from "../store/useDesktopStore";
+import { executeCheckpointRestore, formatCheckpointTime, type CheckpointCapableApi } from "./changes/ChangesDiffHelpers";
+
+export { executeCheckpointRestore, type CheckpointCapableApi };
+
+export interface CheckpointTimelineBarProps {
+  initialCheckpoints?: ShadowCheckpointMeta[];
+  initialBackend?: CheckpointBackend | null;
+  initialSelectedId?: string | null;
+  initialDiff?: ShadowCheckpointDiffResult | null;
+  onRestoreWithConversation?: (checkpoint: ShadowCheckpointMeta) => Promise<void> | void;
+  onAfterRestore?: () => Promise<void> | void;
+}
+
+/** ChangesPane 顶部的 Shadow Checkpoint 回滚时间线组件 */
+export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
+  initialCheckpoints,
+  initialBackend = null,
+  initialSelectedId = null,
+  initialDiff = null,
+  onRestoreWithConversation,
+  onAfterRestore
+}) => {
+  const cwd = useDesktopStore((s) => s.cwd);
+  const locale = useDesktopStore((s) => s.locale);
+  const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const refreshGit = useDesktopStore((s) => s.refreshGit);
+  const refreshFileTree = useDesktopStore((s) => s.refreshFileTree);
+  const isZh = locale === "zh";
+
+  const [checkpoints, setCheckpoints] = useState<ShadowCheckpointMeta[]>(() => initialCheckpoints ?? []);
+  const [backend, setBackend] = useState<CheckpointBackend | null>(initialBackend);
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId);
+  const [diffResult, setDiffResult] = useState<ShadowCheckpointDiffResult | null>(initialDiff);
+  const [loadingList, setLoadingList] = useState(false);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadCheckpoints = useCallback(async () => {
+    if (!cwd || typeof window === "undefined") return;
+    const api = getDesktopClient() as CheckpointCapableApi;
+    if (typeof api.checkpointList !== "function") return;
+    setLoadingList(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.checkpointList({ cwd, limit: 20 });
+      setCheckpoints(Array.isArray(res?.checkpoints) ? res.checkpoints : []);
+      setBackend(res?.backend ?? "shadow-git");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingList(false);
+    }
+  }, [cwd]);
+
+  useEffect(() => {
+    if (!initialCheckpoints) void loadCheckpoints();
+  }, [initialCheckpoints, loadCheckpoints]);
+
+  const selectedCheckpoint = checkpoints.find((item) => item.id === selectedId) ?? null;
+
+  const handleSelectCheckpoint = async (cp: ShadowCheckpointMeta) => {
+    if (selectedId === cp.id) {
+      setSelectedId(null);
+      setDiffResult(null);
+      return;
+    }
+    setSelectedId(cp.id);
+    setStatusNote(null);
+    setErrorMsg(null);
+    const api = getDesktopClient() as CheckpointCapableApi;
+    if (!cwd || typeof api.checkpointDiff !== "function") return;
+    setLoadingDiff(true);
+    try {
+      setDiffResult(await api.checkpointDiff({ cwd, from: cp.id, maxDiffBytes: 256 * 1024 }));
+    } catch (err) {
+      setDiffResult(null);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingDiff(false);
+    }
+  };
+
+  const handleRestore = async (mode: "code_only" | "code_and_chat") => {
+    if (!cwd || !selectedCheckpoint) return;
+    setRestoring(true);
+    setErrorMsg(null);
+    try {
+      const res = await executeCheckpointRestore({
+        mode, cwd, checkpoint: selectedCheckpoint, api: getDesktopClient() as CheckpointCapableApi,
+        activeSessionId, refreshGit, refreshFileTree, onRestoreWithConversation
+      });
+      setStatusNote(
+        isZh
+          ? `已回滚至 ${selectedCheckpoint.label || selectedCheckpoint.id}（恢复 ${res.restoredCount} 项，清理 ${res.deletedCount} 项）`
+          : `Restored to ${selectedCheckpoint.label || selectedCheckpoint.id} (${res.restoredCount} restored, ${res.deletedCount} deleted)`
+      );
+      await loadCheckpoints();
+      if (onAfterRestore) await onAfterRestore();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  return (
+    <section data-testid="checkpoint-timeline-bar" className="border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/45 px-2.5 py-1.5 font-sans">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+          <History className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+          <span className="truncate">{isZh ? "影子快照时间线" : "Shadow Checkpoints"}</span>
+          <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+            {checkpoints.length}
+          </span>
+          {backend && (
+            <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
+              {backend === "shadow-git" ? "Shadow Git" : "Fallback"}
+            </span>
+          )}
+        </div>
+        <button
+          type="button" data-testid="checkpoint-refresh-btn" disabled={loadingList}
+          onClick={() => void loadCheckpoints()} title={isZh ? "刷新影子快照" : "Refresh checkpoints"}
+          className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3 w-3 ${loadingList ? "animate-spin" : ""}`} />
+        </button>
+      </div>
+
+      {checkpoints.length > 0 ? (
+        <div className="mt-1.5 flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {checkpoints.map((cp) => (
+            <button
+              key={cp.id} type="button" data-testid={`checkpoint-item-${cp.id}`}
+              onClick={() => void handleSelectCheckpoint(cp)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[10.5px] transition-colors ${
+                cp.id === selectedId
+                  ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+              }`}
+            >
+              <GitCommitHorizontal className="h-3 w-3 text-[var(--accent-primary)]" />
+              <span className="max-w-[140px] truncate font-medium">{cp.label || cp.id}</span>
+              <span className="font-mono text-[9.5px] text-[var(--text-muted)]">{formatCheckpointTime(cp.createdAt)}</span>
+            </button>
+          ))}
+        </div>
+      ) : (
+        <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+          {isZh ? "暂无影子快照（执行编辑或命令后自动生成）" : "No shadow checkpoints yet"}
+        </p>
+      )}
+
+      {selectedCheckpoint && (
+        <div data-testid="checkpoint-detail-drawer" className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 text-[11px] font-medium text-[var(--text-primary)]">
+              <span className="truncate">{selectedCheckpoint.label || selectedCheckpoint.id}</span>
+              <span className="ml-2 font-mono text-[10px] text-[var(--text-muted)]">
+                {selectedCheckpoint.fileCount} {isZh ? "文件" : "files"}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button" data-testid="checkpoint-restore-code-btn" disabled={restoring}
+                onClick={() => void handleRestore("code_only")}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:brightness-95 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3 text-[var(--status-warn)]" />
+                <span>{isZh ? "仅回滚代码" : "Restore Code Only"}</span>
+              </button>
+              <button
+                type="button" data-testid="checkpoint-restore-sync-btn" disabled={restoring}
+                onClick={() => void handleRestore("code_and_chat")}
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                <Undo2 className="h-3 w-3" />
+                <span>{isZh ? "代码+对话同步回滚" : "Restore Code + Chat"}</span>
+              </button>
+              <button
+                type="button" onClick={() => { setSelectedId(null); setDiffResult(null); }}
+                className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+          {loadingDiff ? (
+            <div className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">
+              {isZh ? "正在计算快照 Diff..." : "Computing checkpoint diff..."}
+            </div>
+          ) : diffResult ? (
+            <div className="mt-1.5 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="font-mono text-[var(--diff-add-text)]">+{diffResult.added}</span>
+                <span className="font-mono text-[var(--diff-del-text)]">-{diffResult.removed}</span>
+                {diffResult.files.slice(0, 6).map((f) => (
+                  <span key={f.path} className="rounded bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                    [{f.status[0]?.toUpperCase() ?? "M"}] {f.path}
+                  </span>
+                ))}
+              </div>
+              {diffResult.unifiedDiff && (
+                <pre data-testid="checkpoint-diff-preview" className="max-h-36 overflow-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2 font-mono text-[10.5px] text-[var(--text-primary)]">
+                  {diffResult.unifiedDiff}
+                </pre>
+              )}
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {statusNote && (
+        <div data-testid="checkpoint-status-banner" className="mt-1.5 rounded bg-[var(--status-ok-soft)] px-2 py-1 text-[10.5px] text-[var(--status-ok)]">
+          {statusNote}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="mt-1.5 rounded bg-[var(--status-danger-soft)] px-2 py-1 text-[10.5px] text-[var(--status-danger)]">
+          {errorMsg}
+        </div>
+      )}
+    </section>
+  );
+};

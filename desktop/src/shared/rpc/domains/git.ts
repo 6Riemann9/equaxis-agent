@@ -83,3 +83,112 @@ export interface GitRpcSchema {
     result: PrAutoMergeResult;
   };
 }
+
+/** 影子快照后端类型（优先 Rust Shadow Git，不可用时自动降级为 workspace-guard） */
+export type CheckpointBackend = "shadow-git" | "workspace-guard";
+
+/** 单个 Shadow Checkpoint 元数据 */
+export interface ShadowCheckpointMeta {
+  id: string;
+  commit: string;
+  label: string;
+  createdAt: string;
+  fileCount: number;
+  changedCount: number;
+  skippedLargeFiles: number;
+}
+
+/** `checkpoint.snapshot` 返回结构 */
+export interface ShadowCheckpointSnapshotResult extends ShadowCheckpointMeta {
+  backend?: CheckpointBackend;
+  shadowDir: string | null;
+  elapsedMs: number;
+}
+
+/** `checkpointList` 返回结构 */
+export interface ShadowCheckpointListResult {
+  backend?: CheckpointBackend;
+  checkpoints: ShadowCheckpointMeta[];
+  shadowDir: string | null;
+  elapsedMs: number;
+}
+
+/** `checkpointDiff` 单个变更文件摘要 */
+export interface ShadowCheckpointDiffFile {
+  path: string;
+  oldPath?: string;
+  status: "modified" | "added" | "deleted" | "renamed" | string;
+  added: number;
+  removed: number;
+  binary: boolean;
+}
+
+/** `checkpointDiff` 返回结构 */
+export interface ShadowCheckpointDiffResult {
+  backend?: CheckpointBackend;
+  from: string;
+  to?: string | null;
+  files: ShadowCheckpointDiffFile[];
+  added: number;
+  removed: number;
+  unifiedDiff: string;
+  truncated: boolean;
+  shadowDir: string | null;
+  elapsedMs: number;
+}
+
+/** `checkpointRestore` 返回结构 */
+export interface ShadowCheckpointRestoreResult {
+  ok: boolean;
+  backend?: CheckpointBackend;
+  id: string;
+  commit: string;
+  dryRun: boolean;
+  restoredFiles: string[];
+  deletedFiles: string[];
+  restoredCount: number;
+  deletedCount: number;
+  skippedLargeFiles: number;
+  shadowDir: string | null;
+  elapsedMs: number;
+}
+
+/**
+ * Shadow Checkpoint 领域 RPC 方法与契约。
+ * TODO(coordinator): 合入 desktop-runtime.ts 与 rpc-handlers.ts 后，
+ * 将 ...CHECKPOINT_RPC_METHODS 并入 GIT_RPC_METHODS 并让 GitRpcSchema extends CheckpointRpcSchema。
+ */
+export const CHECKPOINT_RPC_METHODS = [
+  "checkpointList",
+  "checkpointDiff",
+  "checkpointRestore"
+] as const;
+
+/** Shadow Checkpoint RPC 参数与返回类型契约 */
+export interface CheckpointRpcSchema {
+  checkpointList: {
+    params: { cwd: string; shadowDir?: string; limit?: number };
+    result: ShadowCheckpointListResult;
+  };
+  checkpointDiff: {
+    params: {
+      cwd: string;
+      from: string;
+      to?: string;
+      shadowDir?: string;
+      maxDiffBytes?: number;
+      maxFileBytes?: number;
+    };
+    result: ShadowCheckpointDiffResult;
+  };
+  checkpointRestore: {
+    params: {
+      cwd: string;
+      id: string;
+      dryRun?: boolean;
+      shadowDir?: string;
+      maxFileBytes?: number;
+    };
+    result: ShadowCheckpointRestoreResult;
+  };
+}

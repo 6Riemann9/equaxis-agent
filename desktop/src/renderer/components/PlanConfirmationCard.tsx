@@ -1,21 +1,23 @@
 import React from "react";
-import { MessageSquarePlus, Play } from "lucide-react";
+import { MessageSquarePlus, Network, Play } from "lucide-react";
 import { translate, type Locale } from "../lib/i18n";
 import { NerdSandboxShieldIcon } from "./NerdIcons";
 
 export interface PlanConfirmationCardProps {
-  locale: Locale;
+  locale?: Locale;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onRefinePlan: () => void;
+  onExecuteSwarm?: () => void;
 }
 
-/** Plan Mode 只读规划完成后的交互式执行确认卡片 */
+/** Plan Mode 只读规划完成后的交互式执行确认卡片（含 Swarm 并发执行入口） */
 export const PlanConfirmationCard: React.FC<PlanConfirmationCardProps> = ({
-  locale,
+  locale = "zh",
   onExecuteAuto,
   onExecuteStep,
-  onRefinePlan
+  onRefinePlan,
+  onExecuteSwarm
 }) => (
   <div className="mt-4 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/75 p-3.5">
     <div className="flex items-start gap-2.5">
@@ -35,6 +37,16 @@ export const PlanConfirmationCard: React.FC<PlanConfirmationCardProps> = ({
           >
             <Play className="h-3 w-3" />
             {translate(locale, "planExecAuto")}
+          </button>
+          <button
+            type="button"
+            data-testid="plan-exec-swarm-btn"
+            disabled={!onExecuteSwarm}
+            onClick={() => onExecuteSwarm?.()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            <Network className="h-3 w-3 text-[var(--accent-primary)]" />
+            {locale === "zh" ? "作为 Swarm 并发执行" : "Execute as Swarm"}
           </button>
           <button
             type="button"
