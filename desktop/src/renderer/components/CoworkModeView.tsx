@@ -17,7 +17,7 @@ import {
   Users,
   X
 } from "lucide-react";
-import type { ApprovalItem, ScheduledTaskItem } from "@shared/protocol";
+import type { ApprovalDecision, ApprovalItem, ScheduledTaskItem } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisSelect } from "./ui/EquaxisSelect";
@@ -26,8 +26,20 @@ interface ResolvedLogItem {
   id: string;
   toolName: string;
   summary: string;
-  decision: "approve" | "deny";
+  decision: ApprovalDecision;
   resolvedAt: string;
+}
+
+function coworkRiskBadgeClass(risk: string | undefined): string {
+  switch (String(risk ?? "high").toLowerCase()) {
+    case "blocked":
+    case "high":
+      return "border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] text-[var(--status-danger)]";
+    case "low":
+      return "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]";
+    default:
+      return "border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
+  }
 }
 
 function formatRelativeTime(iso: string | undefined, isZh: boolean): string {
@@ -49,6 +61,7 @@ export const CoworkModeView: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const approvals = useDesktopStore((s) => s.approvals);
+  const sessionApprovalRules = useDesktopStore((s) => s.sessionApprovalRules);
   const sessions = useDesktopStore((s) => s.sessions);
   const worktrees = useDesktopStore((s) => s.worktrees);
   const scheduledTasks = useDesktopStore((s) => s.scheduledTasks);
@@ -61,6 +74,7 @@ export const CoworkModeView: React.FC = () => {
   const refreshCompanion = useDesktopStore((s) => s.refreshCompanion);
   const submitCompanionTask = useDesktopStore((s) => s.submitCompanionTask);
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
+  const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
   const selectSession = useDesktopStore((s) => s.selectSession);
   const createSession = useDesktopStore((s) => s.createSession);
   const upsertScheduledTask = useDesktopStore((s) => s.upsertScheduledTask);
@@ -130,7 +144,7 @@ export const CoworkModeView: React.FC = () => {
     }
   };
 
-  const handleResolve = async (item: ApprovalItem, decision: "approve" | "deny") => {
+  const handleResolve = async (item: ApprovalItem, decision: ApprovalDecision) => {
     if (resolvingId) return;
     setResolvingId(item.id);
     setActionError(null);
@@ -397,13 +411,25 @@ export const CoworkModeView: React.FC = () => {
                         className="rounded-xl border border-[var(--accent-primary)]/35 bg-[var(--bg-elevated)] p-4 transition-colors"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[12px] font-semibold text-[var(--accent-primary)]">
                               {item.toolName}
                             </span>
-                            <span className="rounded-md border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--status-warn)]">
+                            <span
+                              className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase ${coworkRiskBadgeClass(item.risk)}`}
+                            >
                               {item.risk}
                             </span>
+                            {item.isEscalation && (
+                              <span className="rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
+                                {isZh ? "沙箱提权" : "ESCALATION"}
+                              </span>
+                            )}
+                            {item.ruleId && (
+                              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                                {item.ruleId}
+                              </span>
+                            )}
                           </div>
                           <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
                             {formatRelativeTime(item.createdAt, isZh)}
@@ -413,12 +439,23 @@ export const CoworkModeView: React.FC = () => {
                         <div className="mt-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 font-mono text-[12px] leading-relaxed break-all text-[var(--text-primary)]">
                           {item.summary || item.id}
                         </div>
+                        {item.reason && item.reason !== item.summary && (
+                          <div className="mt-1.5 text-[11.5px] text-[var(--text-secondary)]">
+                            {item.reason}
+                          </div>
+                        )}
+                        {item.allowHint && (
+                          <div className="mt-1.5 rounded-md bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
+                            {isZh ? "放行指引：" : "Allow hint: "}
+                            {item.allowHint}
+                          </div>
+                        )}
 
-                        <div className="mt-3 flex items-center justify-between gap-2">
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                           <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
                             ID: {item.id}
                           </span>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
                               disabled={busy}
@@ -428,6 +465,17 @@ export const CoworkModeView: React.FC = () => {
                               <X className="h-3.5 w-3.5" />
                               <span>{isZh ? "拒绝" : "Deny"}</span>
                             </button>
+                            {!item.isEscalation && String(item.risk).toLowerCase() !== "blocked" && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleResolve(item, "approve_session")}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18 disabled:opacity-50"
+                              >
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                                <span>{isZh ? "本会话允许" : "Allow Session"}</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={busy}
@@ -449,6 +497,42 @@ export const CoworkModeView: React.FC = () => {
                 </div>
               )}
 
+              {/* 本会话已记住规则 */}
+              {sessionApprovalRules.length > 0 && (
+                <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      {isZh ? "本会话已允许规则" : "Session Approval Rules"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void revokeSessionApprovalRule({})}
+                      className="text-[11px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+                    >
+                      {isZh ? "全部撤销" : "Clear all"}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {sessionApprovalRules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)]"
+                      >
+                        <span>{rule.signature}</span>
+                        <button
+                          type="button"
+                          onClick={() => void revokeSessionApprovalRule({ id: rule.id })}
+                          className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+                          title={isZh ? "撤销" : "Revoke"}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* 本次控制台已处理记录 */}
               {resolvedLog.length > 0 && (
                 <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
@@ -466,16 +550,22 @@ export const CoworkModeView: React.FC = () => {
                             className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-[10px] font-semibold ${
                               entry.decision === "approve"
                                 ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                                : "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                                : entry.decision === "approve_session"
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                                  : "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
                             }`}
                           >
                             {entry.decision === "approve"
                               ? isZh
                                 ? "已批准"
                                 : "APPROVED"
-                              : isZh
-                                ? "已拒绝"
-                                : "DENIED"}
+                              : entry.decision === "approve_session"
+                                ? isZh
+                                  ? "本会话已允许"
+                                  : "SESSION ALLOW"
+                                : isZh
+                                  ? "已拒绝"
+                                  : "DENIED"}
                           </span>
                           <span className="shrink-0 font-mono text-[var(--text-primary)]">
                             {entry.toolName}

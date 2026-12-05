@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand";
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
   BackgroundApprovalResolveResult,
   BackgroundTasksSnapshot,
@@ -32,6 +33,7 @@ import type {
   PromptImageAttachment,
   RegisteredProjectItem,
   ScheduledTaskItem,
+  SessionApprovalRuleItem,
   SessionMetaOverride,
   SideChatMessage,
   SidebarView,
@@ -367,9 +369,9 @@ export interface SessionSlice {
       displayAttachments?: ChatMessageAttachment[];
       promptPrefix?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   abortAgent: () => Promise<void>;
-  compactSession: () => Promise<void>;
+  compactSession: () => Promise<boolean | void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
   setThinkingLevel: (level: string) => Promise<void>;
   handleAgentEvent: (event: AgentStreamEvent) => void;
@@ -402,6 +404,7 @@ export interface GovernanceSlice {
   memoryResults: MemorySearchItem[];
   memoryGraph: MemoryGraphData | null;
   approvals: ApprovalItem[];
+  sessionApprovalRules: SessionApprovalRuleItem[];
   companionOverview: CompanionOverviewData | null;
   scheduledTasks: ScheduledTaskItem[];
 
@@ -425,7 +428,13 @@ export interface GovernanceSlice {
   removeProject: (projectPath: string) => Promise<void>;
   pruneMissingProjects: () => Promise<void>;
   refreshGovernance: (targetCwd?: string) => Promise<void>;
-  resolveApproval: (id: string, decision: "approve" | "deny") => Promise<void>;
+  resolveApproval: (id: string, decision: ApprovalDecision) => Promise<void>;
+  refreshSessionApprovalRules: (targetCwd?: string, sessionId?: string) => Promise<void>;
+  revokeSessionApprovalRule: (params?: {
+    id?: string;
+    signature?: string;
+    sessionId?: string;
+  }) => Promise<void>;
   refreshCompanion: (targetCwd?: string) => Promise<void>;
   submitCompanionTask: (params: {
     teammate: string;
@@ -446,7 +455,12 @@ export interface GovernanceSlice {
 export interface AppBootstrapSlice {
   bootstrapping: boolean;
   bootstrap: BootstrapPayload | null;
+  bootstrapError: string | null;
+  globalErrorBanner: string | null;
   initDesktop: () => Promise<void>;
+  retryBootstrap: () => Promise<void>;
+  reportGlobalError: (msg: string) => void;
+  dismissGlobalError: () => void;
 }
 
 export type DesktopStoreState = LayoutSlice &

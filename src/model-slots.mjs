@@ -4,8 +4,9 @@
  * and automatic fallback to the main model at use time.
  *
  * Slots:
- *   main    — the session's default model (project .pi/settings.json,
- *             defaultProvider/defaultModel); no fallback (it IS the fallback)
+ *   main    — the session's default model (defaultProvider/defaultModel, stored
+ *             in user ~/.pi/agent/settings.json by default, or overridden in
+ *             project .pi/settings.json); no fallback (it IS the fallback)
  *   dream   — memory dream consolidation (memory.dream.provider/model);
  *             falls back to the session model when unavailable
  *   advisor — recommendation advisor (advisor.provider/model); same fallback
@@ -108,7 +109,7 @@ export function loadBuiltinCatalog() {
   if (!dataDir) return catalog;
   let files = [];
   try {
-    files = fs.readdirSync(dataDir).filter((file) => file.endsWith(".json"));
+    files = fs.readdirSync(dataDir).filter((file) => !file.startsWith(".") && file.endsWith(".json"));
   } catch {
     return catalog;
   }
@@ -124,8 +125,14 @@ export function loadBuiltinCatalog() {
     for (const apiEntry of Object.values(parsed ?? {})) {
       if (typeof apiEntry !== "object" || apiEntry === null) continue;
       for (const [key, value] of Object.entries(apiEntry)) {
-        if (typeof value === "object" && value !== null && value.id === key) {
-          models.set(key, { name: typeof value.name === "string" ? value.name : null });
+        if (
+          typeof value === "object" &&
+          value !== null &&
+          typeof value.id === "string" &&
+          value.id &&
+          (value.id === key || key.endsWith(`:${value.id}`))
+        ) {
+          models.set(value.id, { name: typeof value.name === "string" ? value.name : null });
         }
       }
     }
@@ -135,20 +142,18 @@ export function loadBuiltinCatalog() {
 }
 
 /**
- * The user's own providers (custom gateways etc.): Map<provider, Map<modelId, {name}>>
- * from ~/.pi/agent/models.json and models-store.json. `homeDir` defaults to
- * os.homedir(); tests pass a fixture dir.
+ * 从指定 Pi agent 目录读取用户的自定义服务商目录（models.json 与 models-store.json）。
  */
-export function loadUserCatalog(homeDir = os.homedir()) {
+function loadUserCatalogFromAgentDir(agentDir) {
   const catalog = new Map();
   const files = [
-    path.join(homeDir, ".pi", "agent", "models.json"),
-    path.join(homeDir, ".pi", "agent", "models-store.json")
+    path.join(agentDir, "models.json"),
+    path.join(agentDir, "models-store.json")
   ];
   for (const file of files) {
     let parsed;
     try {
-      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     } catch {
       continue;
     }
@@ -162,6 +167,16 @@ export function loadUserCatalog(homeDir = os.homedir()) {
     }
   }
   return catalog;
+}
+
+/**
+ * The user's own providers (custom gateways etc.): Map<provider, Map<modelId, {name}>>
+ * from ~/.pi/agent/models.json and models-store.json. `homeDir` defaults to
+ * os.homedir(); tests pass a fixture dir.
+ */
+export function loadUserCatalog(homeDir = os.homedir()) {
+  const agentDir = path.join(path.resolve(homeDir || os.homedir()), ".pi", "agent");
+  return loadUserCatalogFromAgentDir(agentDir);
 }
 
 /** The full catalog: bundled pi-ai providers overlaid by the user's own. */
@@ -240,19 +255,130 @@ export function validateModelRef(catalog, provider, model, { builtinAvailable = 
 }
 
 /**
- * Resolve every slot against the merged config + project Pi settings.
- * `effective` is loadEquaxisConfigLayers(cwd).effective; `piSettings` is the
- * parsed project .pi/settings.json ({} when absent).
+ * 安全读取 JSON 对象文件（自动剥离 UTF-8 BOM）；不存在或损坏时返回 null。
  */
-export function listModelSlots({ effective, piSettings, catalog }) {
-  const builtinAvailable = catalog.size > 0;
+function readPiSettingsSafe(filePath) {
+  if (!filePath) return null;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 判断 settings 对象是否完整配置了非空的 defaultProvider 与 defaultModel。
+ */
+function hasCompleteMainModel(settings) {
+  if (!settings || typeof settings !== "object") return false;
+  const provider = typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+  const model = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+  return Boolean(provider && model);
+}
+
+/**
+ * 解析用户级 Pi settings.json 路径：
+ * 优先尊重环境变量 PI_CODING_AGENT_DIR，否则回落到 <homeDir>/.pi/agent/settings.json。
+ */
+export function resolveUserPiSettingsPath(homeDir = os.homedir(), env = process.env) {
+  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string"
+    ? env.PI_CODING_AGENT_DIR.trim()
+    : "";
+  if (customAgentDir) {
+    return path.join(path.resolve(customAgentDir), "settings.json");
+  }
+  const resolvedHome = path.resolve(homeDir || os.homedir());
+  return path.join(resolvedHome, ".pi", "agent", "settings.json");
+}
+
+/**
+ * 按「项目 <cwd>/.pi/settings.json 优先、用户级 Pi settings.json 兜底」解析主默认模型。
+ * 仅当 defaultProvider 与 defaultModel 均非空时命中；绝不回退读取 runtimeRoot/.pi/settings.json。
+ */
+export function resolveDefaultMainModel({ cwd, homeDir = os.homedir(), env = process.env } = {}) {
+  const candidates = [];
+  if (typeof cwd === "string" && cwd.trim()) {
+    candidates.push({
+      scope: "project",
+      file: path.join(path.resolve(cwd), ".pi", "settings.json")
+    });
+  }
+  candidates.push({
+    scope: "user",
+    file: resolveUserPiSettingsPath(homeDir, env)
+  });
+
+  for (const candidate of candidates) {
+    const parsed = readPiSettingsSafe(candidate.file);
+    if (!parsed) continue;
+    const provider = typeof parsed.defaultProvider === "string" ? parsed.defaultProvider.trim() : "";
+    const model = typeof parsed.defaultModel === "string" ? parsed.defaultModel.trim() : "";
+    if (!provider || !model) continue;
+    const thinkingLevel = typeof parsed.defaultThinkingLevel === "string" && parsed.defaultThinkingLevel.trim()
+      ? parsed.defaultThinkingLevel.trim()
+      : null;
+    return {
+      provider,
+      model,
+      thinkingLevel,
+      scope: candidate.scope,
+      file: candidate.file
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Resolve every slot against the merged config + Pi settings.
+ * `effective` is loadEquaxisConfigLayers(cwd).effective; `piSettings` is an
+ * optional parsed settings object. When `cwd`/`homeDir`/`env` is provided (or
+ * `piSettings` is omitted), main slot resolves project-first with user-level fallback.
+ */
+export function listModelSlots({ effective, piSettings, cwd, homeDir, env, catalog } = {}) {
+  const builtinCatalog = loadBuiltinCatalog();
+  const resolvedHome = homeDir ?? os.homedir();
+  const resolvedEnv = env ?? process.env;
+  const resolvedCatalog = catalog ?? loadModelCatalog(resolvedHome);
+  const builtinAvailable = builtinCatalog.size > 0;
+
+  // 仅在调用方仅传 piSettings（未传 cwd/homeDir/env）时保持纯内存兼容行为，避免误读宿主 home
+  const hasExplicitMainInArg = hasCompleteMainModel(piSettings);
+  const hasScopeContext =
+    piSettings === undefined ||
+    cwd !== undefined ||
+    homeDir !== undefined ||
+    env !== undefined;
+
+  let resolvedPiSettings = piSettings ?? {};
+  if (hasScopeContext && !hasExplicitMainInArg) {
+    const mainDefault = resolveDefaultMainModel({
+      cwd,
+      homeDir: resolvedHome,
+      env: resolvedEnv
+    });
+    if (mainDefault) {
+      resolvedPiSettings = {
+        ...resolvedPiSettings,
+        defaultProvider: mainDefault.provider,
+        defaultModel: mainDefault.model,
+        ...(mainDefault.thinkingLevel ? { defaultThinkingLevel: mainDefault.thinkingLevel } : {})
+      };
+    }
+  }
+
   return MODEL_SLOTS.map((slot) => {
-    const source = slot.file === "pi-settings" ? (piSettings ?? {}) : (effective ?? {});
+    const source = slot.file === "pi-settings" ? resolvedPiSettings : (effective ?? {});
     const provider = readPath(source, slot.providerKey);
     const model = readPath(source, slot.modelKey);
     const configured = Boolean(provider && model);
     const validation = configured
-      ? validateModelRef(catalog, provider, model, { builtinAvailable })
+      ? validateModelRef(resolvedCatalog, provider, model, { builtinAvailable })
       : { ok: true, known: false };
     return {
       slot: slot.id,
@@ -284,35 +410,87 @@ function writeLayerFile(filePath, layer) {
 }
 
 /**
- * Apply (or clear) a slot value. `layers` is loadEquaxisConfigLayers(cwd)
- * output; writes only the owning layer file.
- *   applyModelSlot({ slotId: "dream", provider, model, cwd, layers })
- *   applyModelSlot({ slotId: "dream", clear: true, cwd, layers })
+ * Apply (or clear) a slot value.
+ * - `main` slot (`pi-settings`) defaults to user scope (`~/.pi/agent/settings.json` or
+ *   `$PI_CODING_AGENT_DIR/settings.json`) so setting a default never pollutes project repos;
+ *   pass `scope: "project"` to explicitly write `<cwd>/.pi/settings.json` with strict
+ *   provider validation.
+ * - `dream` / `advisor` slots write only the project layer in `layers.projectPath`.
  */
-export function applyModelSlot({ slotId, provider, model, clear = false, cwd, layers, homeDir = os.homedir() }) {
+export function applyModelSlot({
+  slotId,
+  provider,
+  model,
+  clear = false,
+  cwd,
+  layers,
+  homeDir = os.homedir(),
+  env = process.env,
+  scope
+}) {
   const slot = getSlot(slotId);
   if (!slot) {
     throw new Error(`unknown model slot "${slotId}" (available: ${MODEL_SLOTS.map((s) => s.id).join(", ")})`);
   }
+
+  const builtinCatalog = loadBuiltinCatalog();
   const catalog = loadModelCatalog(homeDir);
-  const builtinAvailable = catalog.size > 0;
-  if (!clear) {
-    const validation = validateModelRef(catalog, provider, model, { builtinAvailable });
-    if (!validation.ok) throw new Error(validation.error);
+  // 若通过 PI_CODING_AGENT_DIR 指定了隔离 agent 目录，将其中自定义服务商目录并入当前目录而不覆盖 homeDir 显式项
+  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (customAgentDir) {
+    for (const [provName, provModels] of loadUserCatalogFromAgentDir(path.resolve(customAgentDir))) {
+      if (!catalog.has(provName)) {
+        catalog.set(provName, provModels);
+      } else {
+        const targetModels = catalog.get(provName);
+        for (const [mId, mInfo] of provModels) {
+          if (!targetModels.has(mId)) targetModels.set(mId, mInfo);
+        }
+      }
+    }
   }
 
+  const builtinAvailable = builtinCatalog.size > 0 || catalog.size > 0;
+
   if (slot.file === "pi-settings") {
-    const settingsPath = path.join(cwd, ".pi", "settings.json");
-    let settings = {};
-    try {
-      settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-    } catch {
-      // no project settings yet
+    // 主模型默认写入用户级配置；仅在显式指定 scope === "project" 时才允许写项目 .pi/settings.json
+    const effectiveScope = scope === "project" ? "project" : "user";
+    if (effectiveScope === "project" && (!cwd || !String(cwd).trim())) {
+      throw new Error('cwd is required when applying "main" slot with project scope');
     }
+
+    let validation = { ok: true, known: false, unverified: false };
+    if (!clear) {
+      if (effectiveScope === "project" && builtinAvailable && !builtinCatalog.has(provider) && !catalog.has(provider)) {
+        throw new Error(
+          `cannot write unresolvable private provider "${provider}" to project .pi/settings.json (not found in builtin or user model catalog)`
+        );
+      }
+      validation = validateModelRef(catalog, provider, model, { builtinAvailable });
+      if (!validation.ok) throw new Error(validation.error);
+    }
+
+    const settingsPath = effectiveScope === "project"
+      ? path.join(path.resolve(cwd), ".pi", "settings.json")
+      : resolveUserPiSettingsPath(homeDir, env);
+    const settings = readPiSettingsSafe(settingsPath) ?? {};
     let next = setAtPath(settings, slot.providerKey, clear ? undefined : provider);
     next = setAtPath(next, slot.modelKey, clear ? undefined : model);
     writeLayerFile(settingsPath, next);
-    return { slot: slotId, file: settingsPath, provider: clear ? null : provider, model: clear ? null : model };
+    return {
+      slot: slotId,
+      scope: effectiveScope,
+      file: settingsPath,
+      provider: clear ? null : provider,
+      model: clear ? null : model,
+      unverified: clear ? false : Boolean(validation.unverified)
+    };
+  }
+
+  let validation = { ok: true, known: false, unverified: false };
+  if (!clear) {
+    validation = validateModelRef(catalog, provider, model, { builtinAvailable });
+    if (!validation.ok) throw new Error(validation.error);
   }
 
   // equaxis.json slot: write the project layer with the same schema
@@ -329,7 +507,7 @@ export function applyModelSlot({ slotId, provider, model, clear = false, cwd, la
     file: filePath,
     provider: clear ? null : provider,
     model: clear ? null : model,
-    unverified: clear ? false : Boolean(validateModelRef(catalog, provider, model, { builtinAvailable }).unverified)
+    unverified: clear ? false : Boolean(validation.unverified)
   };
 }
 

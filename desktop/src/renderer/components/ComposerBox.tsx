@@ -11,6 +11,9 @@ import {
   toChatMessageAttachments
 } from "../lib/composer-attachments";
 import { translate } from "../lib/i18n";
+import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
+import type { ComposerAttachment } from "../lib/composer-attachments";
+import type { SessionSlice } from "../store/slices/types";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import {
   ComposerAttachmentStrip,
@@ -57,6 +60,128 @@ export interface ComposerBoxProps {
 }
 
 type PopoverKind = "plus" | "perm" | "model" | "context" | ComposerEnvMenuKind | null;
+
+export interface ComposerSubmitDeps {
+  mode: "code" | "chat";
+  isZh: boolean;
+  activeSessionId: string | null;
+  activeMessagesCount: number;
+  composerDraft: string;
+  attachments: ComposerAttachment[];
+  reviewCommentsCount: number;
+  setComposerDraft: (value: string) => void;
+  setAttachments: SessionSlice["setComposerAttachments"];
+  setAttachmentErrors: (errors: string[]) => void;
+  setSubmitError: (error: string | null) => void;
+  closeMenus: () => void;
+  sendPrompt: SessionSlice["sendPrompt"];
+  compactSession: SessionSlice["compactSession"];
+  setPermissionMode: SessionSlice["setPermissionMode"];
+  readPermissionNotice?: () => string | null;
+  onSubmitted?: () => void;
+}
+
+/** 执行 Composer 提交：在失败/拒绝时保留草稿与附件，仅在确认成功后清空输入状态 */
+export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<boolean> {
+  const prevDraft = deps.composerDraft;
+  const prevAttachments = [...deps.attachments];
+  const text = prevDraft.trim();
+  const activeCommentsCount = deps.mode === "chat" ? 0 : deps.reviewCommentsCount;
+  if (!text && activeCommentsCount === 0 && prevAttachments.length === 0) return false;
+
+  deps.setSubmitError(null);
+
+  const failAndRestore = (msg: string, restoreAttachments = false): false => {
+    deps.setComposerDraft(prevDraft);
+    if (restoreAttachments) deps.setAttachments(prevAttachments);
+    deps.setSubmitError(msg);
+    return false;
+  };
+  const finishSuccess = (clearAttachments = false): true => {
+    deps.setComposerDraft("");
+    if (clearAttachments) {
+      deps.setAttachments([]);
+      deps.setAttachmentErrors([]);
+    }
+    deps.closeMenus();
+    deps.onSubmitted?.();
+    return true;
+  };
+  const toErrorMessage = (err: unknown, fallback: string): string =>
+    err instanceof Error && err.message ? err.message : fallback;
+
+  if (text === "/compact") {
+    if (!deps.activeSessionId) {
+      return failAndRestore(
+        deps.isZh ? "当前没有活跃会话，无法执行 /compact 压缩上下文。" : "No active session available to compact."
+      );
+    }
+    if (deps.activeMessagesCount === 0) {
+      return failAndRestore(
+        deps.isZh ? "当前会话暂无消息记录，无需执行 /compact。" : "Current session has no messages to compact."
+      );
+    }
+    const fallbackMsg = deps.isZh ? "上下文压缩失败，已保留 /compact 指令。" : "Failed to compact context; /compact draft preserved.";
+    try {
+      const result = await deps.compactSession();
+      if (result === false) return failAndRestore(deps.readPermissionNotice?.() || fallbackMsg);
+      return finishSuccess(false);
+    } catch (err) {
+      return failAndRestore(toErrorMessage(err, fallbackMsg));
+    }
+  }
+
+  if (text === "/plan") {
+    try {
+      await deps.setPermissionMode("plan");
+      const notice = deps.readPermissionNotice?.();
+      return notice ? failAndRestore(notice) : finishSuccess(false);
+    } catch (err) {
+      return failAndRestore(toErrorMessage(err, String(err)));
+    }
+  }
+
+  const promptImages = extractPromptImages(prevAttachments);
+  const displayAttachments = toChatMessageAttachments(prevAttachments);
+  const promptPrefix = formatAttachmentPromptPrefix(prevAttachments);
+  const sendFallback = deps.isZh
+    ? "消息发送失败，草稿与附件已保留，请检查后重试。"
+    : "Failed to send prompt. Your draft and attachments have been preserved.";
+
+  try {
+    const result = await deps.sendPrompt(text, deps.mode === "chat" ? [] : undefined, {
+      images: promptImages.length > 0 ? promptImages : undefined,
+      displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
+      promptPrefix: promptPrefix || undefined
+    });
+    if (result === false) {
+      return failAndRestore(deps.readPermissionNotice?.() || sendFallback, true);
+    }
+    return finishSuccess(true);
+  } catch (err) {
+    return failAndRestore(toErrorMessage(err, sendFallback), true);
+  }
+}
+
+const ComposerAlertBanner: React.FC<{
+  message: string;
+  onDismiss: () => void;
+  testId?: string;
+  dismissLabel: string;
+  className?: string;
+  iconSize?: string;
+}> = ({ message, onDismiss, testId, dismissLabel, className = "mb-2 rounded-xl px-3 py-1.5 text-[11.5px]", iconSize = "h-3.5 w-3.5" }) => (
+  <div
+    data-testid={testId}
+    role="alert"
+    className={`flex items-center justify-between gap-2 border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)] ${className}`}
+  >
+    <span className="truncate">{message}</span>
+    <button type="button" onClick={onDismiss} aria-label={dismissLabel} className="rounded p-0.5 opacity-80 hover:opacity-100">
+      <X className={iconSize} />
+    </button>
+  </div>
+);
 
 /** 桌面端底部指令与附件组合输入框（协调子组件与交互状态） */
 export const ComposerBox: React.FC<ComposerBoxProps> = ({
@@ -110,7 +235,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
   const [attachmentErrors, setAttachmentErrors] = useState<string[]>([]);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const submittingRef = useRef(false);
 
   const voice = useVoiceDictation({ containerRef, textareaRef, isZh });
 
@@ -124,23 +252,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     elapsedMs: number;
     totalScanned: number;
     selectedIdx: number;
-  }>({
-    open: false,
-    start: 0,
-    end: 0,
-    query: "",
-    matches: [],
-    elapsedMs: 0,
-    totalScanned: 0,
-    selectedIdx: 0
-  });
+  }>({ open: false, start: 0, end: 0, query: "", matches: [], elapsedMs: 0, totalScanned: 0, selectedIdx: 0 });
 
   // / 斜杠命令弹层状态
-  const [slashState, setSlashState] = useState<{
-    open: boolean;
-    query: string;
-    selectedIdx: number;
-  }>({
+  const [slashState, setSlashState] = useState<{ open: boolean; query: string; selectedIdx: number }>({
     open: false,
     query: "",
     selectedIdx: 0
@@ -235,11 +350,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
     const slashMatch = /^\/([a-zA-Z0-9_-]*)$/.exec(before);
     if (slashMatch) {
-      setSlashState({
-        open: true,
-        query: slashMatch[1] ?? "",
-        selectedIdx: 0
-      });
+      setSlashState({ open: true, query: slashMatch[1] ?? "", selectedIdx: 0 });
       setAtState((prev) => ({ ...prev, open: false }));
       return;
     }
@@ -327,111 +438,109 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   };
 
   const handleSubmit = async () => {
-    const text = composerDraft.trim();
-    const activeComments = mode === "chat" ? [] : reviewComments;
-    if (!text && activeComments.length === 0 && attachments.length === 0) return;
-
-    if (text === "/compact") {
-      setComposerDraft("");
-      await compactSession();
-      onSubmitted?.();
-      return;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      await executeComposerSubmit({
+        mode,
+        isZh,
+        activeSessionId,
+        activeMessagesCount: activeMessages.length,
+        composerDraft,
+        attachments,
+        reviewCommentsCount: reviewComments.length,
+        setComposerDraft,
+        setAttachments,
+        setAttachmentErrors,
+        setSubmitError,
+        closeMenus: () => {
+          setAtState((prev) => ({ ...prev, open: false }));
+          setSlashState((prev) => ({ ...prev, open: false }));
+          setOpenMenu(null);
+        },
+        sendPrompt,
+        compactSession,
+        setPermissionMode,
+        readPermissionNotice: () => useDesktopStore.getState().permissionNotice,
+        onSubmitted
+      });
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
-    if (text === "/plan") {
-      setComposerDraft("");
-      await setPermissionMode("plan");
-      onSubmitted?.();
-      return;
-    }
-
-    const promptImages = extractPromptImages(attachments);
-    const displayAttachments = toChatMessageAttachments(attachments);
-    const promptPrefix = formatAttachmentPromptPrefix(attachments);
-
-    setComposerDraft("");
-    setAttachments([]);
-    setAttachmentErrors([]);
-    setAtState((prev) => ({ ...prev, open: false }));
-    setSlashState((prev) => ({ ...prev, open: false }));
-    setOpenMenu(null);
-
-    await sendPrompt(text, mode === "chat" ? [] : undefined, {
-      images: promptImages.length > 0 ? promptImages : undefined,
-      displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
-      promptPrefix: promptPrefix || undefined
-    });
-    onSubmitted?.();
   };
 
-  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
-
-    if (atState.open && atState.matches.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setAtState((prev) => ({
-          ...prev,
-          selectedIdx: (prev.selectedIdx + 1) % prev.matches.length
-        }));
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setAtState((prev) => ({
-          ...prev,
-          selectedIdx: (prev.selectedIdx - 1 + prev.matches.length) % prev.matches.length
-        }));
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        const chosen = atState.matches[atState.selectedIdx];
-        if (chosen) applyAtMatch(chosen.relPath);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setAtState((prev) => ({ ...prev, open: false }));
-        return;
-      }
-    }
-
-    if (slashState.open && filteredCommands.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setSlashState((prev) => ({
-          ...prev,
-          selectedIdx: (prev.selectedIdx + 1) % filteredCommands.length
-        }));
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setSlashState((prev) => ({
-          ...prev,
-          selectedIdx: (prev.selectedIdx - 1 + filteredCommands.length) % filteredCommands.length
-        }));
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        const chosen = filteredCommands[slashState.selectedIdx];
-        if (chosen) applySlashCommand(chosen.name);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setSlashState((prev) => ({ ...prev, open: false }));
-        return;
-      }
-    }
-
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      if (!isRunning) {
+  const composerIme = useImeSafeEnter<HTMLTextAreaElement>({
+    allowShiftEnter: true,
+    onEnter: () => {
+      if (!isRunning && !submittingRef.current) {
         void handleSubmit();
       }
     }
+  });
+
+  const handlePopupKeyDown = <T,>(
+    e: React.KeyboardEvent<HTMLTextAreaElement>,
+    items: readonly T[],
+    selectedIdx: number,
+    setSelectedIdx: (updater: (prevIdx: number) => number) => void,
+    onSelect: (item: T) => void,
+    onClose: () => void
+  ): boolean => {
+    if (items.length === 0) return false;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      setSelectedIdx((idx) => (idx + delta + items.length) % items.length);
+      return true;
+    }
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      const chosen = items[selectedIdx];
+      if (chosen) onSelect(chosen);
+      return true;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+      return true;
+    }
+    return false;
+  };
+
+  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeComposingKeyEvent(e)) return;
+
+    if (
+      atState.open &&
+      handlePopupKeyDown(
+        e,
+        atState.matches,
+        atState.selectedIdx,
+        (fn) => setAtState((prev) => ({ ...prev, selectedIdx: fn(prev.selectedIdx) })),
+        (item) => applyAtMatch(item.relPath),
+        () => setAtState((prev) => ({ ...prev, open: false }))
+      )
+    ) {
+      return;
+    }
+
+    if (
+      slashState.open &&
+      handlePopupKeyDown(
+        e,
+        filteredCommands,
+        slashState.selectedIdx,
+        (fn) => setSlashState((prev) => ({ ...prev, selectedIdx: fn(prev.selectedIdx) })),
+        (item) => applySlashCommand(item.name),
+        () => setSlashState((prev) => ({ ...prev, open: false }))
+      )
+    ) {
+      return;
+    }
+
+    composerIme.handleKeyDown(e);
   };
 
   const activeModelObj = models.find(
@@ -483,37 +592,25 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       />
 
       {permissionNotice && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[11.5px] text-[var(--status-danger)]">
-          <span className="truncate">{permissionNotice}</span>
-          <button
-            type="button"
-            onClick={clearPermissionNotice}
-            className="rounded p-0.5 opacity-80 hover:opacity-100"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        <ComposerAlertBanner
+          message={permissionNotice}
+          onDismiss={clearPermissionNotice}
+          dismissLabel={isZh ? "关闭提示" : "Dismiss notice"}
+        />
+      )}
+      {submitError && submitError !== permissionNotice && (
+        <ComposerAlertBanner
+          testId="composer-submit-error"
+          message={submitError}
+          onDismiss={() => setSubmitError(null)}
+          dismissLabel={isZh ? "关闭错误提示" : "Dismiss error"}
+        />
       )}
 
       {/* 弹层锚点包裹层，确保所有向上弹层位于输入卡片上方且不遮挡输入 */}
       <div className="relative">
-        <ComposerFileSearchMenu
-          open={atState.open}
-          query={atState.query}
-          matches={atState.matches}
-          elapsedMs={atState.elapsedMs}
-          selectedIdx={atState.selectedIdx}
-          locale={locale}
-          onSelectMatch={applyAtMatch}
-        />
-
-        <ComposerSlashMenu
-          open={slashState.open}
-          commands={filteredCommands}
-          selectedIdx={slashState.selectedIdx}
-          locale={locale}
-          onSelectCommand={applySlashCommand}
-        />
+        <ComposerFileSearchMenu open={atState.open} query={atState.query} matches={atState.matches} elapsedMs={atState.elapsedMs} selectedIdx={atState.selectedIdx} locale={locale} onSelectMatch={applyAtMatch} />
+        <ComposerSlashMenu open={slashState.open} commands={filteredCommands} selectedIdx={slashState.selectedIdx} locale={locale} onSelectCommand={applySlashCommand} />
 
         <div
           data-testid="composer-card"
@@ -579,6 +676,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               value={composerDraft}
               onChange={(e) => {
                 const val = e.target.value;
+                if (submitError) setSubmitError(null);
                 setComposerDraft(val);
                 detectTriggers(val, e.target.selectionStart ?? val.length);
               }}
@@ -614,7 +712,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 type="button"
                 data-testid="composer-send-btn"
                 onClick={() => void handleSubmit()}
-                disabled={!canSubmit}
+                disabled={!canSubmit || submitting}
                 title={translate(locale, "send")}
                 aria-label={translate(locale, "send")}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:text-[var(--text-muted)] disabled:opacity-45"
@@ -625,66 +723,30 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           </div>
         </div>
 
-        <ComposerEnvPopovers
-          showEnvBar={showEnvBar}
-          activeMenu={activeEnvMenu}
-          onClose={() => setOpenMenu(null)}
-        />
-
+        <ComposerEnvPopovers showEnvBar={showEnvBar} activeMenu={activeEnvMenu} onClose={() => setOpenMenu(null)} />
         <ComposerModelMenu open={openMenu === "model"} onClose={() => setOpenMenu(null)} />
-
         <ComposerPermissionMenu open={openMenu === "perm"} onClose={() => setOpenMenu(null)} />
-
-        <ComposerContextPopover
-          open={openMenu === "context"}
-          mode={mode}
-          contextUsage={contextUsage}
-          hasMessages={activeMessages.length > 0}
-          isRunning={isRunning}
-          onClose={() => setOpenMenu(null)}
-        />
+        <ComposerContextPopover open={openMenu === "context"} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
 
-      <ComposerVoiceErrorBanner
-        voiceError={voice.voiceError}
-        isZh={isZh}
-        onOpenSettings={voice.openVoiceSettings}
-        onDismiss={voice.clearVoiceError}
-      />
+      <ComposerVoiceErrorBanner voiceError={voice.voiceError} isZh={isZh} onOpenSettings={voice.openVoiceSettings} onDismiss={voice.clearVoiceError} />
 
       {attachmentErrors.length > 0 && (
-        <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] text-[var(--status-danger)]">
-          <span className="truncate">{attachmentErrors[0]}</span>
-          <button
-            type="button"
-            onClick={() => setAttachmentErrors([])}
-            className="rounded p-0.5 hover:opacity-100"
-          >
-            <X className="h-3 w-3" />
-          </button>
-        </div>
+        <ComposerAlertBanner
+          message={attachmentErrors[0]}
+          onDismiss={() => setAttachmentErrors([])}
+          dismissLabel={isZh ? "关闭附件错误" : "Dismiss attachment error"}
+          className="mt-1.5 rounded-lg px-2.5 py-1 text-[11px]"
+          iconSize="h-3 w-3"
+        />
       )}
 
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[12px]">
-        <ComposerEnvBar
-          showEnvBar={showEnvBar}
-          onToggleMenu={(menu) => setOpenMenu(openMenu === menu ? null : menu)}
-        />
-
+        <ComposerEnvBar showEnvBar={showEnvBar} onToggleMenu={(menu) => setOpenMenu(openMenu === menu ? null : menu)} />
         <div className="ml-auto flex shrink-0 items-center gap-2.5">
-          <ComposerModelButton
-            onToggle={() => setOpenMenu(openMenu === "model" ? null : "model")}
-          />
-
-          <ComposerPermissionButton
-            onToggle={() => setOpenMenu(openMenu === "perm" ? null : "perm")}
-          />
-
-          <ComposerContextRingButton
-            contextUsage={contextUsage}
-            isZh={isZh}
-            onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")}
-          />
+          <ComposerModelButton onToggle={() => setOpenMenu(openMenu === "model" ? null : "model")} />
+          <ComposerPermissionButton onToggle={() => setOpenMenu(openMenu === "perm" ? null : "perm")} />
+          <ComposerContextRingButton contextUsage={contextUsage} isZh={isZh} onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")} />
         </div>
       </div>
     </div>

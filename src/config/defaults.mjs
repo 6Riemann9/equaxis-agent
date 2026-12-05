@@ -64,6 +64,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
       externalEditPolicy: "prompt",
       externalEditRoots: [],
       sessionFork: false,
+      timeoutMs: 120_000,
       webQueue: { enabled: true, timeoutMs: 60000 },
       denyRephrase: true,
       batchPerTurn: true

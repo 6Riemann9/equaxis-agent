@@ -11,15 +11,20 @@ test("leadingCommandToken normalizes paths quotes and wrappers", () => {
   assert.equal(leadingCommandToken(""), null);
 });
 
-test("allowlisted read commands classify as low risk", () => {
+test("allowlisted read and dev commands classify as low risk unless disabled", () => {
   assert.equal(classifyBash("ls -la .").risk, RISK.LOW);
   assert.equal(classifyBash("cat package.json").risk, RISK.LOW);
   assert.equal(classifyBash("grep -r \"foo\" src").risk, RISK.LOW);
   assert.equal(classifyBash("git status --short").risk, RISK.LOW);
   assert.equal(classifyBash("git diff HEAD").risk, RISK.LOW);
-  // Interpreters (node/python/...) are never allowlisted: `node -e` can run
-  // arbitrary code, so even `node -v` classifies MEDIUM and is audited.
-  assert.equal(classifyBash("node -v").risk, RISK.MEDIUM);
+  assert.equal(classifyBash("git -C repo status").risk, RISK.LOW);
+  // Default devCommands allows pure version probes & standard checks, while
+  // inline code execution (`node -e`) remains audited and allowDevCommands=false blocks them.
+  assert.equal(classifyBash("node -v").risk, RISK.LOW);
+  assert.equal(classifyBash("npm test").risk, RISK.LOW);
+  assert.equal(classifyBash("node -v", { allowDevCommands: false }).risk, RISK.MEDIUM);
+  assert.equal(classifyBash("npm test", { allowDevCommands: false }).risk, RISK.MEDIUM);
+  assert.equal(classifyBash('node -e "console.log(1)"').risk, RISK.MEDIUM);
 });
 
 test("unrecognized commands default to medium risk", () => {

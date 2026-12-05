@@ -182,7 +182,7 @@ async function stopPiRpcProcessSafe(rpc) {
       try {
         entry?.reject?.(stopErr);
       } catch {
-        // 忽略停机过程中的清理回调异常
+        // catch-ok: ignore pending request rejection callback failure during ACP shutdown
       }
     }
   }
@@ -195,7 +195,7 @@ async function stopPiRpcProcessSafe(rpc) {
     proc?.stdout?.destroy?.();
     proc?.stderr?.destroy?.();
   } catch {
-    // 忽略销毁流时的竞态异常
+    // catch-ok: ignore stream destroy race during ACP shutdown
   }
   if (pid) {
     await killProcessTree(pid, { signal: "SIGKILL" }).catch(() => {});
@@ -264,9 +264,11 @@ function createDefaultPiRunner(options = {}) {
     const stdin = rpc?.process?.stdin;
     if (!stdin || !stdin.writable || stdin.destroyed) return;
     try {
-      stdin.write(JSON.stringify({ type: "extension_ui_response", id: reqId, ...payload }) + "\n");
-    } catch {
-      // 忽略关闭期间写入竞态
+      stdin.write(JSON.stringify({ type: "extension_ui_response", id, ...payload }) + "\n");
+    } catch (error) {
+      logDiag(
+        `[equaxis-acp] extension_ui_response write failed (${reqId}): ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 
@@ -1011,7 +1013,7 @@ export function runAcpStdioServer(options = {}) {
     try {
       rl.close();
     } catch {
-      // ignore
+      // catch-ok: ignore readline close race during ACP stdio teardown
     }
 
     if (ownsProcessStdout && prevStdoutWrite) {

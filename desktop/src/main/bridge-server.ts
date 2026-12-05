@@ -332,6 +332,7 @@ export async function startDesktopBridgeServer(
 
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set<WebSocket>();
+  const gapSockets = new Map<WebSocket, { droppedLastCursor?: number }>();
 
   const getAllowedOriginPorts = (): number[] => {
     const addr = server.address();
@@ -339,23 +340,74 @@ export async function startDesktopBridgeServer(
     return [activePort, DEFAULT_PORT, VITE_DEV_PORT];
   };
 
-  const sendFrameToSocket = (ws: WebSocket, event: string, payload: unknown): boolean => {
+  const sendRawFrameToSocket = (
+    ws: WebSocket,
+    event: string,
+    payload: unknown,
+    serializedFrame?: string
+  ): boolean => {
     if (ws.readyState !== WebSocket.OPEN) return false;
     if (ws.bufferedAmount > HARD_CLOSE_WS_BUFFERED_BYTES) {
       clients.delete(ws);
+      gapSockets.delete(ws);
       try {
         ws.close(1008, "Slow WebSocket consumer exceeded backpressure limit");
       } catch {
-        // ignore
+        // catch-ok: ignore ws.close error when dropping already-closing slow consumer socket
       }
       return false;
     }
+
+    const payloadCursor =
+      payload &&
+      typeof payload === "object" &&
+      typeof (payload as { cursor?: unknown }).cursor === "number" &&
+      Number.isFinite((payload as { cursor: number }).cursor)
+        ? (payload as { cursor: number }).cursor
+        : undefined;
+
     if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
-      // 慢消费者背压保护：暂丢高吞吐增量帧避免主进程内存积压
+      // 慢消费者背压保护：暂丢高吞吐增量帧并记录背压断层标记，待缓冲恢复后补发 cursor_gap
+      if (event === "agent.event") {
+        const prev = gapSockets.get(ws);
+        const droppedLastCursor =
+          payloadCursor !== undefined
+            ? Math.max(prev?.droppedLastCursor ?? 0, payloadCursor)
+            : prev?.droppedLastCursor;
+        gapSockets.set(ws, { droppedLastCursor });
+      }
       return false;
     }
+
+    if (gapSockets.has(ws)) {
+      const gapInfo = gapSockets.get(ws);
+      gapSockets.delete(ws);
+      if (event !== "agent.cursor_gap") {
+        const bridgeLatest = runtime.agentBridge?.getLatestEventCursor?.() ?? 0;
+        const oldestCursor = runtime.agentBridge?.getEventsSince?.(0, undefined, 1)?.oldestCursor ?? 0;
+        const latestCursor =
+          event === "agent.event" && payloadCursor !== undefined && payloadCursor > 0
+            ? Math.max(gapInfo?.droppedLastCursor ?? 0, payloadCursor - 1)
+            : Math.max(bridgeLatest, gapInfo?.droppedLastCursor ?? 0);
+        try {
+          ws.send(
+            JSON.stringify({
+              event: "agent.cursor_gap",
+              payload: {
+                latestCursor,
+                oldestCursor,
+                backpressure: true
+              }
+            })
+          );
+        } catch {
+          return false;
+        }
+      }
+    }
+
     try {
-      ws.send(JSON.stringify({ event, payload }));
+      ws.send(serializedFrame ?? JSON.stringify({ event, payload }));
       return true;
     } catch {
       // 忽略单个断开连接错误
@@ -363,29 +415,14 @@ export async function startDesktopBridgeServer(
     }
   };
 
+  const sendFrameToSocket = (ws: WebSocket, event: string, payload: unknown): boolean =>
+    sendRawFrameToSocket(ws, event, payload);
+
   const broadcast = (event: string, payload: unknown): void => {
     if (clients.size === 0) return;
     const frame = JSON.stringify({ event, payload });
     for (const ws of [...clients]) {
-      if (ws.readyState !== WebSocket.OPEN) continue;
-      if (ws.bufferedAmount > HARD_CLOSE_WS_BUFFERED_BYTES) {
-        clients.delete(ws);
-        try {
-          ws.close(1008, "Slow WebSocket consumer exceeded backpressure limit");
-        } catch {
-          // ignore
-        }
-        continue;
-      }
-      if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
-        // 慢消费者背压保护：暂丢高吞吐增量帧避免主进程内存积压
-        continue;
-      }
-      try {
-        ws.send(frame);
-      } catch {
-        // 忽略单个断开连接错误
-      }
+      sendRawFrameToSocket(ws, event, payload, frame);
     }
   };
 
@@ -442,15 +479,19 @@ export async function startDesktopBridgeServer(
           if (ws.readyState !== WebSocket.OPEN) break;
           sendFrameToSocket(ws, "agent.event", ev);
         }
-      } catch {
-        // 忽略单次增量游标补发异常
+      } catch (err) {
+        console.warn(
+          `[bridge-server] WS delta resume failed: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
     });
     ws.on("close", () => {
       clients.delete(ws);
+      gapSockets.delete(ws);
     });
     ws.on("error", () => {
       clients.delete(ws);
+      gapSockets.delete(ws);
     });
   });
 
@@ -579,6 +620,13 @@ export async function startDesktopBridgeServer(
 
       if (req.method === "GET" && pathname === "/api/approvals") {
         sendJson(res, 200, await runtime.approvalsList({ cwd: cwdParam }));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/approvals/rules") {
+        const sessionId = reqUrl.searchParams.get("sessionId")?.trim() || undefined;
+        const rulesCwd = reqUrl.searchParams.get("cwd")?.trim() || undefined;
+        sendJson(res, 200, await runtime.sessionApprovalRulesList({ sessionId, cwd: rulesCwd }));
         return;
       }
 
@@ -764,7 +812,7 @@ export async function startDesktopBridgeServer(
       try {
         ws.terminate();
       } catch {
-        // ignore
+        // catch-ok: ignore ws.terminate error when shutting down bridge server
       }
     }
     clients.clear();

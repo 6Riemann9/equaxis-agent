@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "./protocol-alias.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
 
 const EXTERNALS = ["electron", "ws", "@earendil-works/*", "fsevents"];
 
@@ -31,6 +33,8 @@ export async function buildDesktopMain() {
   fs.mkdirSync(path.join(desktopRoot, "dist", "preload"), { recursive: true });
   copyDesktopIconAssets();
 
+  const protocolAlias = getProtocolEsbuildAlias(repoRoot);
+
   await Promise.all([
     build({
       entryPoints: [path.join(desktopRoot, "src", "main", "index.ts")],
@@ -40,6 +44,7 @@ export async function buildDesktopMain() {
       format: "esm",
       target: "node22",
       sourcemap: true,
+      alias: protocolAlias,
       external: EXTERNALS,
       logLevel: "info"
     }),
@@ -51,6 +56,7 @@ export async function buildDesktopMain() {
       format: "esm",
       target: "node22",
       sourcemap: true,
+      alias: protocolAlias,
       external: EXTERNALS,
       logLevel: "info"
     }),
@@ -62,6 +68,7 @@ export async function buildDesktopMain() {
       format: "cjs",
       target: "node22",
       sourcemap: true,
+      alias: protocolAlias,
       external: EXTERNALS,
       logLevel: "info"
     })

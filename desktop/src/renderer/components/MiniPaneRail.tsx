@@ -15,6 +15,7 @@ import {
 import type { GitDiffFile } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { estimateSessionContextUsage } from "../lib/composer-attachments";
+import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import {
   computeAutoRailCollapseMap,
   computeRailWidth,
@@ -430,6 +431,13 @@ const SideChatMiniContent: React.FC<{
     await askSideChat(q);
   };
 
+  const sideChatIme = useImeSafeEnter<HTMLInputElement>({
+    allowShiftEnter: true,
+    onEnter: () => {
+      void handleSubmit();
+    }
+  });
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden text-[11px]">
       <div ref={scrollRef} className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2.5 py-2">
@@ -480,12 +488,7 @@ const SideChatMiniContent: React.FC<{
           type="text"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              void handleSubmit();
-            }
-          }}
+          onKeyDown={sideChatIme.onKeyDown}
           placeholder={isZh ? "快速提问 (Enter 发送)..." : "Ask side note..."}
           className="min-w-0 flex-1 bg-transparent text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />

@@ -1,0 +1,187 @@
+import crypto from "node:crypto";
+import http from "node:http";
+import {
+  MAX_CONTROL_BODY_BYTES,
+  normalizeHostname,
+  nowIso,
+  sanitizeIdentifier,
+  scrubValueSecrets
+} from "./security-utils.mjs";
+
+export function normalizeClientInfo(raw = {}, activeToken = "") {
+  const now = nowIso();
+  const clientId = sanitizeIdentifier(
+    raw?.clientId ?? raw?.id,
+    `client-${crypto.randomUUID().slice(0, 8)}`
+  );
+  const clientType = sanitizeIdentifier(raw?.clientType ?? raw?.kind ?? "cli", "cli");
+  const label = sanitizeIdentifier(raw?.label ?? raw?.name ?? clientType, clientType);
+  const pid = Number.isInteger(raw?.pid) && raw.pid > 0 ? raw.pid : null;
+  const metadata =
+    raw?.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata)
+      ? scrubValueSecrets(raw.metadata, activeToken)
+      : undefined;
+  return {
+    clientId,
+    clientType,
+    label,
+    ...(pid ? { pid } : {}),
+    attachedAt: typeof raw?.attachedAt === "string" && raw.attachedAt ? raw.attachedAt : now,
+    lastSeenAt: now,
+    ...(metadata ? { metadata } : {})
+  };
+}
+
+export function normalizeDetachedSession(entry, clientId, activeToken = "") {
+  const now = nowIso();
+  if (typeof entry === "string") {
+    const sessionId = sanitizeIdentifier(entry);
+    if (!sessionId) return null;
+    return {
+      sessionId,
+      clientId,
+      status: "detached",
+      detachedAt: now,
+      updatedAt: now
+    };
+  }
+  if (!entry || typeof entry !== "object") return null;
+  const sessionId = sanitizeIdentifier(entry.sessionId ?? entry.id);
+  if (!sessionId) return null;
+  const cleaned = scrubValueSecrets(entry, activeToken);
+  return {
+    ...cleaned,
+    sessionId,
+    clientId: sanitizeIdentifier(cleaned.clientId, clientId),
+    status: sanitizeIdentifier(cleaned.status, "detached"),
+    detachedAt:
+      typeof cleaned.detachedAt === "string" && cleaned.detachedAt ? cleaned.detachedAt : now,
+    updatedAt: now
+  };
+}
+
+export function formatHostForUrl(host) {
+  const norm = normalizeHostname(host);
+  if (norm === "::1" || norm.includes(":")) return `[${norm}]`;
+  return norm || "127.0.0.1";
+}
+
+export function buildHubUrl(host, port) {
+  const connectHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  return `http://${formatHostForUrl(connectHost)}:${port}`;
+}
+
+export function sendJsonResponse(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(body);
+}
+
+export async function readJsonBody(req, maxBytes = MAX_CONTROL_BODY_BYTES) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      const err = new Error("Request body too large");
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const err = new Error("Invalid JSON request body");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const err = new Error("Request body must be a JSON object");
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
+}
+
+export function parseUrlSafe(rawUrl) {
+  try {
+    return new URL(rawUrl || "/", "http://127.0.0.1");
+  } catch {
+    return null;
+  }
+}
+
+export function requestJson({
+  host,
+  port,
+  method = "GET",
+  reqPath = "/",
+  token = null,
+  body = undefined,
+  timeoutMs = 3000
+}) {
+  return new Promise((resolve, reject) => {
+    const connectHost =
+      host === "0.0.0.0" || host === "::" ? "127.0.0.1" : normalizeHostname(host);
+    const hostHeader = `${formatHostForUrl(connectHost)}:${port}`;
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const headers = {
+      Host: hostHeader,
+      Accept: "application/json"
+    };
+    if (token) {
+      headers["X-Equaxis-Token"] = token;
+    }
+    if (payload !== null) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = String(Buffer.byteLength(payload));
+    }
+
+    const req = http.request(
+      {
+        host: connectHost,
+        port,
+        method,
+        path: reqPath,
+        headers,
+        timeout: timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try {
+            json = text ? JSON.parse(text) : null;
+          } catch {
+            json = null;
+          }
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            text,
+            json
+          });
+        });
+      }
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Request timeout after ${timeoutMs}ms (${method} ${reqPath})`));
+    });
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}

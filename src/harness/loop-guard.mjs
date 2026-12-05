@@ -284,7 +284,7 @@ function extractContentJsonObject(content) {
       const parsed = JSON.parse(trimmed);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
     } catch {
-      // ignore non-JSON text blocks
+      // catch-ok: ignore non-JSON text blocks starting with '{'
     }
   }
   return null;

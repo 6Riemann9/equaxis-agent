@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { WebSocket } from "ws";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 
 const {
@@ -75,8 +76,9 @@ test("loopback Host and Origin header validators block DNS rebinding & cross-sit
 });
 
 test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin, Content-Type, and workspace ACL", async (t) => {
+  withIsolatedHome(t, "equaxis-bs-home-");
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-bs-state-"));
-  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const handle = await startDesktopBridgeServer({
     port: 0,
     runtime: new DesktopRuntime({
@@ -84,6 +86,7 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
       repoRoot,
       defaultCwd: repoRoot,
       uiStateFile: path.join(stateDir, "ui-state.json"),
+      // 隔离 settingsFile 与 projectsFile，避免测试读取宿主机 ~/.equaxis 配置
       settingsFile: path.join(stateDir, "desktop-settings.json"),
       projectsFile: path.join(stateDir, "projects.json"),
       scratchSessionsDir: path.join(stateDir, "scratch-sessions"),
@@ -281,6 +284,7 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
 });
 
 test("Real E2E approval flow, ConnectorPolicy, Companion & ScheduleRunner RPC roundtrips work end-to-end", async (t) => {
+  withIsolatedHome(t, "equaxis-e2e-bridge-home-");
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-e2e-bridge-"));
   const workspaceDir = path.join(tempDir, "workspace");
   fs.mkdirSync(workspaceDir, { recursive: true });
@@ -309,12 +313,12 @@ rl.on("line", (line) => {
   if (msg.type === "prompt") {
     process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
-    // 1. 普通请求（在 auto 模式下自动放行）
+    // 1. 中风险普通请求（在 auto 模式下自动放行）
     process.stdout.write(JSON.stringify({
       type: "extension_ui_request",
       id: "req-normal-1",
       method: "confirm",
-      title: "[approval:tc-norm-1] Run npm test",
+      title: "[approval:tc-norm-1] Medium-risk bash action: Run npm test",
       message: "Allow running safe unit test?"
     }) + "\\n");
     // 2. 沙箱提权请求（即使在 auto 模式下也必须阻塞等待人工审批）
@@ -347,6 +351,8 @@ rl.on("line", (line) => {
   compStore.createTeammate({ name: "architect", persona: "Reviewer" });
 
   let scheduleRunCount = 0;
+  // S0-4 根因记录：若未显式隔离 settingsFile 与 projectsFile，DesktopRuntime 会回退读取宿主机
+  // ~/.equaxis/desktop-settings.json 中的 `hubDaemonManaged: true` 并连向宿主机 Hub Daemon，导致 E2E 的 agentSend 失败。
   const runtime = new DesktopRuntime({
     desktopRoot,
     repoRoot,

@@ -82,7 +82,11 @@ export async function disposeLazyServices(owner) {
  *   load: () => Promise<any> | any,
  *   dispose?: (instance: any) => Promise<void> | void,
  *   healthCheck?: (instance: any) => Promise<boolean | { ok: boolean, reason?: string }> | boolean | { ok: boolean, reason?: string },
- *   owner?: object
+ *   owner?: object,
+ *   retryBackoffMs?: number,
+ *   maxRetryBackoffMs?: number,
+ *   maxAutoRetries?: number,
+ *   now?: () => number
  * }} options
  */
 export function createLazyService(options = {}) {
@@ -94,15 +98,111 @@ export function createLazyService(options = {}) {
     throw new TypeError(`createLazyService("${name}") requires a load function`);
   }
 
+  const retryBackoffMs =
+    typeof options.retryBackoffMs === "number" && Number.isFinite(options.retryBackoffMs) && options.retryBackoffMs >= 0
+      ? options.retryBackoffMs
+      : 5000;
+  const rawMaxBackoff =
+    typeof options.maxRetryBackoffMs === "number" &&
+    Number.isFinite(options.maxRetryBackoffMs) &&
+    options.maxRetryBackoffMs >= 0
+      ? options.maxRetryBackoffMs
+      : 60_000;
+  const maxRetryBackoffMs = Math.max(retryBackoffMs, rawMaxBackoff);
+  const maxAutoRetries =
+    typeof options.maxAutoRetries === "number" &&
+    Number.isInteger(options.maxAutoRetries) &&
+    options.maxAutoRetries >= 0
+      ? options.maxAutoRetries
+      : 5;
+  const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
+
   let status = LAZY_SERVICE_STATES.IDLE;
   let instance;
   let inflight = null;
   let generation = 0;
   let degradedError = null;
   let reason = null;
+  let baseReason = null;
   let loadAttempts = 0;
+  let consecutiveFailures = 0;
+  let autoRetries = 0;
   let initializedAt = null;
   let failedAt = null;
+  let nextRetryAt = null;
+
+  function currentNow() {
+    const val = Number(nowFn());
+    return Number.isFinite(val) ? val : Date.now();
+  }
+
+  function computeRetryAfterMs(nowMs = currentNow()) {
+    if (status !== LAZY_SERVICE_STATES.DEGRADED || nextRetryAt === null) {
+      return null;
+    }
+    return Math.max(0, nextRetryAt - nowMs);
+  }
+
+  function enterDegraded(cause) {
+    consecutiveFailures += 1;
+    const failedAtMs = currentNow();
+    failedAt = new Date(failedAtMs).toISOString();
+    const wrapped = buildDegradedError(name, cause);
+    baseReason = wrapped.reason;
+    reason = wrapped.reason;
+    status = LAZY_SERVICE_STATES.DEGRADED;
+    if (autoRetries < maxAutoRetries) {
+      const exponent = Math.max(0, consecutiveFailures - 1);
+      const delayMs = Math.min(maxRetryBackoffMs, retryBackoffMs * Math.pow(2, exponent));
+      nextRetryAt = failedAtMs + delayMs;
+    } else {
+      nextRetryAt = null;
+    }
+    wrapped.consecutiveFailures = consecutiveFailures;
+    wrapped.autoRetries = autoRetries;
+    wrapped.maxAutoRetries = maxAutoRetries;
+    wrapped.failedAt = failedAt;
+    wrapped.nextRetryAt = nextRetryAt;
+    wrapped.retryAfterMs = computeRetryAfterMs(failedAtMs);
+    instance = undefined;
+    degradedError = wrapped;
+    return wrapped;
+  }
+
+  function buildCooldownRejectionError(nowMs) {
+    const core = baseReason ?? buildDegradedError(name, reason ?? "degraded").reason;
+    if (autoRetries >= maxAutoRetries || nextRetryAt === null) {
+      const err = new Error(
+        `${core} (max auto-retries (${maxAutoRetries}) exhausted; call reset() to retry)`
+      );
+      err.name = "LazyServiceDegradedError";
+      err.code = "LAZY_SERVICE_DEGRADED";
+      err.serviceName = name;
+      err.reason = core;
+      err.consecutiveFailures = consecutiveFailures;
+      err.autoRetries = autoRetries;
+      err.maxAutoRetries = maxAutoRetries;
+      err.failedAt = failedAt;
+      err.nextRetryAt = null;
+      err.retryAfterMs = null;
+      if (degradedError?.cause !== undefined) err.cause = degradedError.cause;
+      return err;
+    }
+    const retryAfterMs = Math.max(0, nextRetryAt - nowMs);
+    const err = new Error(`${core} (cooldown active, retry in ${retryAfterMs}ms)`);
+    err.name = "LazyServiceDegradedError";
+    err.code = "LAZY_SERVICE_DEGRADED";
+    err.serviceName = name;
+    err.reason = core;
+    err.consecutiveFailures = consecutiveFailures;
+    err.autoRetries = autoRetries;
+    err.maxAutoRetries = maxAutoRetries;
+    err.failedAt = failedAt;
+    err.nextRetryAt = nextRetryAt;
+    err.retryAfterMs = retryAfterMs;
+    if (degradedError?.cause !== undefined) err.cause = degradedError.cause;
+    return err;
+  }
 
   async function safeDisposeInstance(target) {
     if (target === undefined || typeof disposeImpl !== "function") return;
@@ -117,7 +217,11 @@ export function createLazyService(options = {}) {
       return inflight;
     }
     if (status === LAZY_SERVICE_STATES.DEGRADED) {
-      return Promise.reject(degradedError ?? buildDegradedError(name, reason ?? "degraded"));
+      const nowMs = currentNow();
+      if (autoRetries >= maxAutoRetries || nextRetryAt === null || nowMs < nextRetryAt) {
+        return Promise.reject(buildCooldownRejectionError(nowMs));
+      }
+      autoRetries += 1;
     }
 
     status = LAZY_SERVICE_STATES.INITIALIZING;
@@ -136,20 +240,19 @@ export function createLazyService(options = {}) {
         instance = loaded;
         degradedError = null;
         reason = null;
+        baseReason = null;
+        consecutiveFailures = 0;
+        autoRetries = 0;
+        nextRetryAt = null;
+        failedAt = null;
         status = LAZY_SERVICE_STATES.READY;
-        initializedAt = new Date().toISOString();
+        initializedAt = new Date(currentNow()).toISOString();
         return loaded;
       } catch (err) {
         if (myGeneration !== generation) {
           throw err;
         }
-        const wrapped = buildDegradedError(name, err);
-        instance = undefined;
-        degradedError = wrapped;
-        reason = wrapped.reason;
-        status = LAZY_SERVICE_STATES.DEGRADED;
-        failedAt = new Date().toISOString();
-        throw wrapped;
+        throw enterDegraded(err);
       } finally {
         if (myGeneration === generation) {
           inflight = null;
@@ -163,29 +266,88 @@ export function createLazyService(options = {}) {
   async function tryEnsure() {
     try {
       const value = await ensure();
-      return { ok: true, status: LAZY_SERVICE_STATES.READY, value, reason: null };
+      return {
+        ok: true,
+        status: LAZY_SERVICE_STATES.READY,
+        value,
+        reason: null,
+        consecutiveFailures: 0,
+        nextRetryAt: null,
+        retryAfterMs: null
+      };
     } catch (error) {
       return {
         ok: false,
         status,
         reason: reason ?? errorMessage(error),
-        error
+        error,
+        consecutiveFailures,
+        nextRetryAt,
+        retryAfterMs: computeRetryAfterMs()
       };
     }
   }
 
   async function healthCheck() {
     if (status === LAZY_SERVICE_STATES.IDLE) {
-      return { name, status, ok: true, initialized: false, reason: "not initialized (idle)" };
+      return {
+        name,
+        status,
+        ok: true,
+        initialized: false,
+        reason: "not initialized (idle)",
+        consecutiveFailures,
+        nextRetryAt,
+        retryAfterMs: null,
+        failedAt,
+        autoRetries,
+        maxAutoRetries
+      };
     }
     if (status === LAZY_SERVICE_STATES.INITIALIZING) {
-      return { name, status, ok: true, initialized: false, reason: "initializing" };
+      return {
+        name,
+        status,
+        ok: true,
+        initialized: false,
+        reason: "initializing",
+        consecutiveFailures,
+        nextRetryAt,
+        retryAfterMs: null,
+        failedAt,
+        autoRetries,
+        maxAutoRetries
+      };
     }
     if (status === LAZY_SERVICE_STATES.DEGRADED) {
-      return { name, status, ok: false, initialized: false, reason };
+      return {
+        name,
+        status,
+        ok: false,
+        initialized: false,
+        reason,
+        consecutiveFailures,
+        nextRetryAt,
+        retryAfterMs: computeRetryAfterMs(),
+        failedAt,
+        autoRetries,
+        maxAutoRetries
+      };
     }
     if (typeof healthCheckImpl !== "function") {
-      return { name, status, ok: true, initialized: true, reason: null };
+      return {
+        name,
+        status,
+        ok: true,
+        initialized: true,
+        reason: null,
+        consecutiveFailures: 0,
+        nextRetryAt: null,
+        retryAfterMs: null,
+        failedAt: null,
+        autoRetries: 0,
+        maxAutoRetries
+      };
     }
     try {
       const checkResult = await healthCheckImpl(instance);
@@ -196,14 +358,21 @@ export function createLazyService(options = {}) {
           ? String(checkResult.reason)
           : "health check failed";
         const prev = instance;
-        const wrapped = buildDegradedError(name, new Error(detail));
-        instance = undefined;
-        degradedError = wrapped;
-        reason = wrapped.reason;
-        status = LAZY_SERVICE_STATES.DEGRADED;
-        failedAt = new Date().toISOString();
+        enterDegraded(new Error(detail));
         await safeDisposeInstance(prev).catch(() => {});
-        return { name, status, ok: false, initialized: false, reason };
+        return {
+          name,
+          status,
+          ok: false,
+          initialized: false,
+          reason,
+          consecutiveFailures,
+          nextRetryAt,
+          retryAfterMs: computeRetryAfterMs(),
+          failedAt,
+          autoRetries,
+          maxAutoRetries
+        };
       }
       return {
         name,
@@ -211,18 +380,31 @@ export function createLazyService(options = {}) {
         ok: true,
         initialized: true,
         reason: null,
+        consecutiveFailures: 0,
+        nextRetryAt: null,
+        retryAfterMs: null,
+        failedAt: null,
+        autoRetries: 0,
+        maxAutoRetries,
         ...(checkResult && typeof checkResult === "object" ? checkResult : {})
       };
     } catch (error) {
       const prev = instance;
-      const wrapped = buildDegradedError(name, error);
-      instance = undefined;
-      degradedError = wrapped;
-      reason = wrapped.reason;
-      status = LAZY_SERVICE_STATES.DEGRADED;
-      failedAt = new Date().toISOString();
+      enterDegraded(error);
       await safeDisposeInstance(prev).catch(() => {});
-      return { name, status, ok: false, initialized: false, reason };
+      return {
+        name,
+        status,
+        ok: false,
+        initialized: false,
+        reason,
+        consecutiveFailures,
+        nextRetryAt,
+        retryAfterMs: computeRetryAfterMs(),
+        failedAt,
+        autoRetries,
+        maxAutoRetries
+      };
     }
   }
 
@@ -234,6 +416,11 @@ export function createLazyService(options = {}) {
     inflight = null;
     degradedError = null;
     reason = null;
+    baseReason = null;
+    consecutiveFailures = 0;
+    autoRetries = 0;
+    nextRetryAt = null;
+    failedAt = null;
     status = LAZY_SERVICE_STATES.IDLE;
     return { prevInstance, prevInflight };
   }
@@ -262,8 +449,13 @@ export function createLazyService(options = {}) {
       degraded: status === LAZY_SERVICE_STATES.DEGRADED,
       reason,
       loadAttempts,
+      consecutiveFailures,
+      autoRetries,
+      maxAutoRetries,
       initializedAt,
-      failedAt
+      failedAt,
+      nextRetryAt,
+      retryAfterMs: computeRetryAfterMs()
     };
   }
 
@@ -275,6 +467,11 @@ export function createLazyService(options = {}) {
     get degraded() { return status === LAZY_SERVICE_STATES.DEGRADED; },
     get reason() { return reason; },
     get error() { return degradedError; },
+    get consecutiveFailures() { return consecutiveFailures; },
+    get autoRetries() { return autoRetries; },
+    get failedAt() { return failedAt; },
+    get nextRetryAt() { return nextRetryAt; },
+    get retryAfterMs() { return computeRetryAfterMs(); },
     get instance() { return status === LAZY_SERVICE_STATES.READY ? instance : undefined; },
     ensure,
     tryEnsure,

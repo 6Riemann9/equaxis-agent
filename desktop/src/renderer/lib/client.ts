@@ -44,17 +44,140 @@ type WsServerFrame =
   | { event: "preview.event"; payload: PreviewServerState };
 
 class WebSocketEventBus {
+  private static readonly MAX_TRACKED_CURSORS = 2048;
+
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private backoffMs = 400;
   private closedManually = false;
   private hasConnectedOnce = false;
   private lastEventCursor = 0;
+  private deliveredCursors = new Set<number>();
+  private deliveredCursorOrder: number[] = [];
+  private deltaRecoveryPromise: Promise<void> | null = null;
+  private pendingGapBuffer: AgentStreamEvent[] = [];
 
   private ptyDataListeners = new Set<(ev: PtyDataEvent) => void>();
   private ptyExitListeners = new Set<(ev: PtyExitEvent) => void>();
   private agentListeners = new Set<(ev: AgentStreamEvent) => void>();
   private previewListeners = new Set<(ev: PreviewServerState) => void>();
+
+  private emitAgentEvent(ev: AgentStreamEvent): void {
+    for (const fn of this.agentListeners) fn(ev);
+  }
+
+  private dispatchWsReconnected(detail: unknown): void {
+    if (typeof window !== "undefined") {
+      const reconnectEv =
+        typeof CustomEvent === "function"
+          ? new CustomEvent("equaxis:ws-reconnected", { detail })
+          : ({ type: "equaxis:ws-reconnected", detail } as unknown as Event);
+      window.dispatchEvent(reconnectEv);
+    }
+  }
+
+  private markCursorDelivered(cursor: number): boolean {
+    if (this.deliveredCursors.has(cursor)) return false;
+    this.deliveredCursors.add(cursor);
+    this.deliveredCursorOrder.push(cursor);
+    if (this.deliveredCursorOrder.length > WebSocketEventBus.MAX_TRACKED_CURSORS) {
+      const evicted = this.deliveredCursorOrder.shift();
+      if (evicted !== undefined) {
+        this.deliveredCursors.delete(evicted);
+      }
+    }
+    if (cursor > this.lastEventCursor) {
+      this.lastEventCursor = cursor;
+    }
+    return true;
+  }
+
+  private triggerDeltaRecovery(sinceCursor: number): void {
+    if (this.deltaRecoveryPromise || this.closedManually) return;
+    let promise: Promise<void> | null = null;
+    promise = (async () => {
+      try {
+        let nextSince = sinceCursor;
+        let pages = 0;
+        const MAX_PAGES = 8;
+        while (!this.closedManually && pages < MAX_PAGES) {
+          pages += 1;
+          const delta = await httpGetJson<AgentEventsDeltaPayload & { cursorGap?: boolean }>(
+            `/api/events/delta?since=${encodeURIComponent(String(nextSince))}`
+          );
+          if (this.closedManually) return;
+
+          const hasGap = Boolean(delta?.gap || delta?.cursorGap);
+          if (hasGap) {
+            this.dispatchWsReconnected({
+              latestCursor: delta.latestCursor,
+              oldestCursor: delta.oldestCursor,
+              cursorGap: true
+            });
+          }
+
+          const events = Array.isArray(delta?.events) ? [...delta.events] : [];
+          events.sort((a, b) => (a.cursor ?? 0) - (b.cursor ?? 0));
+          let highestPageCursor = nextSince;
+          for (const item of events) {
+            const c = item?.cursor;
+            if (typeof c === "number" && Number.isInteger(c) && c > 0) {
+              if (c > highestPageCursor) highestPageCursor = c;
+              if (!this.deliveredCursors.has(c) && c > sinceCursor) {
+                this.markCursorDelivered(c);
+                this.emitAgentEvent(item);
+              }
+            } else {
+              this.emitAgentEvent(item);
+            }
+          }
+
+          if (!delta?.hasMore || events.length === 0 || highestPageCursor <= nextSince) {
+            break;
+          }
+          nextSince = highestPageCursor;
+        }
+      } catch {
+        // 增量补拉失败时不阻断后续实时事件继续消费
+      } finally {
+        if (!this.closedManually) {
+          const buffered = this.pendingGapBuffer.splice(0, this.pendingGapBuffer.length);
+          buffered.sort((a, b) => (a.cursor ?? 0) - (b.cursor ?? 0));
+          let nextJumpSince: number | null = null;
+          for (let i = 0; i < buffered.length; i += 1) {
+            const item = buffered[i];
+            const c = item?.cursor;
+            if (typeof c === "number" && Number.isInteger(c) && c > 0) {
+              if (this.deliveredCursors.has(c) || c <= this.lastEventCursor) {
+                continue;
+              }
+              if (this.lastEventCursor > 0 && c > this.lastEventCursor + 1) {
+                nextJumpSince = this.lastEventCursor;
+                this.pendingGapBuffer.push(...buffered.slice(i));
+                break;
+              }
+              this.markCursorDelivered(c);
+              this.emitAgentEvent(item);
+            } else {
+              this.emitAgentEvent(item);
+            }
+          }
+          if (this.deltaRecoveryPromise === promise) {
+            this.deltaRecoveryPromise = null;
+          }
+          if (nextJumpSince !== null && nextJumpSince > sinceCursor) {
+            this.triggerDeltaRecovery(nextJumpSince);
+          }
+        } else {
+          this.pendingGapBuffer.length = 0;
+          if (this.deltaRecoveryPromise === promise) {
+            this.deltaRecoveryPromise = null;
+          }
+        }
+      }
+    })();
+    this.deltaRecoveryPromise = promise;
+  }
 
   private ensureConnected() {
     if (typeof window === "undefined" || this.closedManually) return;
@@ -105,13 +228,43 @@ class WebSocketEventBus {
               break;
             case "agent.event": {
               const ev = parsed.payload;
-              if (ev && typeof ev.cursor === "number" && Number.isFinite(ev.cursor)) {
-                if (ev.cursor <= this.lastEventCursor) {
+              const rawCursor = ev?.cursor;
+              const hasValidPositiveIntCursor =
+                typeof rawCursor === "number" && Number.isInteger(rawCursor) && rawCursor > 0;
+              if (hasValidPositiveIntCursor) {
+                if (this.deliveredCursors.has(rawCursor)) {
                   break;
                 }
-                this.lastEventCursor = ev.cursor;
+                if (this.deltaRecoveryPromise !== null) {
+                  if (!this.pendingGapBuffer.some((b) => b.cursor === rawCursor)) {
+                    this.pendingGapBuffer.push(ev);
+                  }
+                  break;
+                }
+                if (rawCursor <= this.lastEventCursor) {
+                  break;
+                }
+                if (this.lastEventCursor > 0 && rawCursor > this.lastEventCursor + 1) {
+                  const sinceCursor = this.lastEventCursor;
+                  this.pendingGapBuffer.push(ev);
+                  this.triggerDeltaRecovery(sinceCursor);
+                  break;
+                }
+                this.markCursorDelivered(rawCursor);
+              } else if (
+                ev &&
+                typeof rawCursor === "number" &&
+                Number.isFinite(rawCursor)
+              ) {
+                if (rawCursor <= this.lastEventCursor) {
+                  break;
+                }
+                this.lastEventCursor = rawCursor;
+              } else if (this.deltaRecoveryPromise !== null) {
+                this.pendingGapBuffer.push(ev);
+                break;
               }
-              for (const fn of this.agentListeners) fn(ev);
+              this.emitAgentEvent(ev);
               break;
             }
             case "agent.cursor_gap": {
@@ -123,13 +276,7 @@ class WebSocketEventBus {
               ) {
                 this.lastEventCursor = latest;
               }
-              if (typeof window !== "undefined") {
-                const reconnectEv =
-                  typeof CustomEvent === "function"
-                    ? new CustomEvent("equaxis:ws-reconnected", { detail: parsed.payload })
-                    : ({ type: "equaxis:ws-reconnected" } as Event);
-                window.dispatchEvent(reconnectEv);
-              }
+              this.dispatchWsReconnected(parsed.payload);
               break;
             }
             case "preview.event":
@@ -216,6 +363,10 @@ class WebSocketEventBus {
     this.ptyExitListeners.clear();
     this.agentListeners.clear();
     this.previewListeners.clear();
+    this.pendingGapBuffer.length = 0;
+    this.deliveredCursors.clear();
+    this.deliveredCursorOrder.length = 0;
+    this.deltaRecoveryPromise = null;
   }
 }
 

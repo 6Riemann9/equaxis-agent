@@ -11,7 +11,13 @@ export const PTY_RPC_METHODS = [
 /** PTY 领域 RPC 参数与返回类型契约 */
 export interface PtyRpcSchema {
   ptySpawn: {
-    params: { cwd: string; cols: number; rows: number; shell?: string };
+    params: {
+      cwd: string;
+      cols: number;
+      rows: number;
+      /** 可选 Shell 路径或别名（`"pwsh"` / `"powershell"` / `"cmd"` / `"git-bash"`） */
+      shell?: string;
+    };
     result: PtySpawnResult;
   };
   ptyWrite: {

@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias, withProtocolEsbuildOptions } from "../scripts/protocol-alias.mjs";
 import {
   HOOK_LIFECYCLE_EVENTS,
   loadHooksConfig,
@@ -35,12 +36,15 @@ after(() => {
 });
 
 let modulesPromise = null;
+let builtPaths = null;
 
 async function loadDesktopModules() {
   if (!modulesPromise) {
     modulesPromise = (async () => {
       const teleportOut = path.join(tmpBuildDir, "teleport-service.mjs");
       const settingsOut = path.join(tmpBuildDir, "desktop-settings.mjs");
+      builtPaths = { teleportOut, settingsOut };
+      const protocolAlias = getProtocolEsbuildAlias(repoRoot);
 
       await Promise.all([
         build({
@@ -50,6 +54,7 @@ async function loadDesktopModules() {
           platform: "node",
           format: "esm",
           target: "node22",
+          alias: protocolAlias,
           external: ["electron", "ws", "@earendil-works/*", "fsevents"],
           logLevel: "silent"
         }),
@@ -60,6 +65,7 @@ async function loadDesktopModules() {
           platform: "node",
           format: "esm",
           target: "node22",
+          alias: protocolAlias,
           external: ["electron", "ws", "@earendil-works/*", "fsevents"],
           logLevel: "silent"
         })
@@ -101,8 +107,11 @@ test("Desktop TeleportService 命中 #protocol/teleport 并与 CLI 共享 stateD
   assert.equal(preloaded, true);
   assert.equal(isTeleportProtocolLoaded(), true);
   assert.equal(getTeleportProtocolSource(), "#protocol/teleport");
+  const tpDiag = getTeleportProtocolDiagnostics();
+  assert.equal(tpDiag.loaded, true);
+  assert.equal(tpDiag.source, "#protocol/teleport");
   assert.equal(
-    getTeleportProtocolDiagnostics().modulePath,
+    tpDiag.modulePath,
     path.join(repoRoot, "packages", "protocol", "teleport.mjs")
   );
 
@@ -243,8 +252,11 @@ test("Desktop validateHooksConfigDocument 命中 packages/protocol/hooks-schema.
   const desktopValid = validateHooksConfigDocument(validPayload);
   assert.equal(isHooksSchemaProtocolLoaded(), true);
   assert.equal(getHooksSchemaProtocolSource(), "packages/protocol/hooks-schema.mjs");
+  const hooksDiag = getHooksSchemaProtocolDiagnostics();
+  assert.equal(hooksDiag.loaded, true);
+  assert.equal(hooksDiag.source, "packages/protocol/hooks-schema.mjs");
   assert.equal(
-    getHooksSchemaProtocolDiagnostics().modulePath,
+    hooksDiag.modulePath,
     path.join(repoRoot, "packages", "protocol", "hooks-schema.mjs")
   );
   assert.equal(await preloadHooksSchemaProtocol(), true);
@@ -346,16 +358,18 @@ test("Desktop validateHooksConfigDocument 命中 packages/protocol/hooks-schema.
   assert.equal(desktopRead.projectHooks[0].scope, "project");
 });
 
-test("脱离根仓（EQUAXIS_REPO_ROOT 指向不存在目录）时安全兜底可用且不报错", async (t) => {
+test("脱离根仓（EQUAXIS_REPO_ROOT 指向不存在目录）仍直接执行构建期内联的 #protocol/* 单一事实源，无 fallback 状态", async (t) => {
   const { teleportMod, settingsMod } = await loadDesktopModules();
   const {
     TeleportService,
     TeleportServiceError,
+    getTeleportProtocolDiagnostics,
     getTeleportProtocolSource,
     isTeleportProtocolLoaded,
     preloadTeleportProtocol
   } = teleportMod;
   const {
+    getHooksSchemaProtocolDiagnostics,
     getHooksSchemaProtocolSource,
     isHooksSchemaProtocolLoaded,
     preloadHooksSchemaProtocol,
@@ -374,12 +388,18 @@ test("脱离根仓（EQUAXIS_REPO_ROOT 指向不存在目录）时安全兜底�
 
   process.env.EQUAXIS_REPO_ROOT = missingDir;
 
-  // 1. Hooks Schema 脱离根仓降级为安全兜底，且核心校验逻辑仍准确有效
-  assert.equal(isHooksSchemaProtocolLoaded(), false);
-  assert.equal(getHooksSchemaProtocolSource(), "fallback");
-  assert.equal(await preloadHooksSchemaProtocol(), false);
+  // 1. 脱离源码仓时，Hooks Schema 仍直接执行构建期内联打包的 packages/protocol/hooks-schema.mjs 单一事实源
+  assert.equal(isHooksSchemaProtocolLoaded(), true);
+  assert.equal(getHooksSchemaProtocolSource(), "packages/protocol/hooks-schema.mjs");
+  assert.notEqual(getHooksSchemaProtocolSource(), "fallback");
+  assert.equal(await preloadHooksSchemaProtocol(), true);
+  const missingHooksDiag = getHooksSchemaProtocolDiagnostics();
+  assert.equal(missingHooksDiag.loaded, true);
+  assert.equal(missingHooksDiag.source, "packages/protocol/hooks-schema.mjs");
+  assert.equal(missingHooksDiag.repoRoot, null);
+  assert.equal(missingHooksDiag.modulePath, null);
 
-  const fallbackValid = validateHooksConfigDocument({
+  const validPayload = {
     version: 1,
     hooks: [
       {
@@ -391,13 +411,14 @@ test("脱离根仓（EQUAXIS_REPO_ROOT 指向不存在目录）时安全兜底�
         onFailure: "block"
       }
     ]
-  });
-  assert.equal(fallbackValid.ok, true);
-  assert.equal(fallbackValid.hooks[0].timeoutMs, 500);
-  assert.equal(isHooksSchemaProtocolLoaded(), false);
-  assert.equal(getHooksSchemaProtocolSource(), "fallback");
+  };
+  const packagedValid = validateHooksConfigDocument(validPayload);
+  const cliValid = validateHooksConfig(validPayload, { locale: "en" });
+  assert.equal(packagedValid.ok, true);
+  assert.equal(packagedValid.hooks[0].timeoutMs, 500);
+  assert.deepEqual(packagedValid.hooks, cliValid.config.hooks);
 
-  const fallbackBad = validateHooksConfigDocument({
+  const invalidPayload = {
     version: 1,
     hooks: [
       {
@@ -408,28 +429,33 @@ test("脱离根仓（EQUAXIS_REPO_ROOT 指向不存在目录）时安全兜底�
         shell: true
       }
     ]
-  });
-  assert.equal(fallbackBad.ok, false);
-  assert.ok(fallbackBad.errors.some((e) => e.includes('unsupported field "shell"')));
-  assert.ok(fallbackBad.errors.some((e) => e.includes("matcher is invalid")));
+  };
+  const packagedBad = validateHooksConfigDocument(invalidPayload);
+  const cliBad = validateHooksConfig(invalidPayload, { locale: "en" });
+  assert.equal(packagedBad.ok, false);
+  assert.deepEqual(packagedBad.errors, cliBad.errors);
 
-  // 2. TeleportService 脱离根仓降级为离线兜底，完整支持加锁/接力/seq 冲突检测/释放
-  assert.equal(isTeleportProtocolLoaded(), false);
-  assert.equal(getTeleportProtocolSource(), "fallback");
-  assert.equal(await preloadTeleportProtocol(), false);
+  // 2. 脱离源码仓时，TeleportService 仍直接执行构建期内联的 #protocol/teleport，无降级状态
+  assert.equal(isTeleportProtocolLoaded(), true);
+  assert.equal(getTeleportProtocolSource(), "#protocol/teleport");
+  assert.notEqual(getTeleportProtocolSource(), "fallback");
+  assert.equal(await preloadTeleportProtocol(), true);
+  const missingTpDiag = getTeleportProtocolDiagnostics();
+  assert.equal(missingTpDiag.loaded, true);
+  assert.equal(missingTpDiag.source, "#protocol/teleport");
+  assert.equal(missingTpDiag.repoRoot, null);
+  assert.equal(missingTpDiag.modulePath, null);
 
-  const stateDir = makeTempDir(t, "equaxis-ssot-fallback-tp-");
-  const offlineService = new TeleportService({ stateDir });
-  const sid = "offline-fallback-sess";
+  const stateDir = makeTempDir(t, "equaxis-ssot-packaged-tp-");
+  const packagedService = new TeleportService({ stateDir });
+  const sid = "packaged-ssot-sess";
 
-  const acq = await offlineService.acquireLock({ sessionId: sid, cwd: stateDir });
+  const acq = await packagedService.acquireLock({ sessionId: sid, cwd: stateDir });
   assert.equal(acq.ok, true);
   assert.equal(acq.seq, 1);
   assert.equal(acq.lock.holder, "desktop");
-  assert.equal(isTeleportProtocolLoaded(), false);
-  assert.equal(getTeleportProtocolSource(), "fallback");
 
-  const handoff = await offlineService.transferLock({
+  const handoff = await packagedService.transferLock({
     sessionId: sid,
     target: "cli",
     expectedSeq: 1
@@ -438,7 +464,7 @@ test("脱离根仓（EQUAXIS_REPO_ROOT 指向不存在目录）时安全兜底�
   assert.equal(handoff.lock.holder, "cli");
 
   await assert.rejects(
-    () => offlineService.transferLock({ sessionId: sid, target: "pwa", expectedSeq: 1 }),
+    () => packagedService.transferLock({ sessionId: sid, target: "pwa", expectedSeq: 1 }),
     (err) =>
       err instanceof TeleportServiceError &&
       err.code === "TELEPORT_SEQ_CONFLICT" &&
@@ -446,18 +472,78 @@ test("脱离根仓（EQUAXIS_REPO_ROOT 指向不存在目录）时安全兜底�
       err.actualSeq === 2
   );
 
-  const rel = await offlineService.releaseLock({ sessionId: sid, expectedSeq: 2, force: true });
+  const rel = await packagedService.releaseLock({ sessionId: sid, expectedSeq: 2, force: true });
   assert.equal(rel.released, true);
   assert.equal(rel.seq, 2);
+});
 
-  // 3. 恢复根仓后可重新命中单一事实源
-  if (originalRepoRoot === undefined) {
-    delete process.env.EQUAXIS_REPO_ROOT;
-  } else {
-    process.env.EQUAXIS_REPO_ROOT = originalRepoRoot;
+test("静态断言 teleport-service.ts 与 settings/hooks.ts 彻底移除手工 fallback 副本与动态探测", async () => {
+  await loadDesktopModules();
+
+  const aliasMap = getProtocolEsbuildAlias(repoRoot);
+  assert.equal(
+    aliasMap["#protocol/teleport"],
+    path.join(repoRoot, "packages", "protocol", "teleport.mjs")
+  );
+  assert.equal(
+    aliasMap["#protocol/hooks-schema"],
+    path.join(repoRoot, "packages", "protocol", "hooks-schema.mjs")
+  );
+
+  const mergedOpts = withProtocolEsbuildOptions(
+    { bundle: true, alias: { "#custom/mod": "/tmp/custom.mjs" } },
+    repoRoot
+  );
+  assert.equal(mergedOpts.alias["#protocol/teleport"], aliasMap["#protocol/teleport"]);
+  assert.equal(mergedOpts.alias["#custom/mod"], "/tmp/custom.mjs");
+
+  const teleportSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "main", "teleport-service.ts"),
+    "utf8"
+  );
+  const hooksSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "main", "settings", "hooks.ts"),
+    "utf8"
+  );
+
+  assert.match(teleportSrc, /from\s+["']#protocol\/teleport["']/);
+  assert.match(hooksSrc, /from\s+["']#protocol\/hooks-schema["']/);
+
+  const forbiddenTokens = [
+    "FALLBACK_SECRET_RULES",
+    "createRequire",
+    "importRepoModule",
+    "validateTeleportSessionIdFallback",
+    "validateTeleportTargetFallback",
+    "validateTeleportExpectedSeqFallback",
+    "scrubTeleportTextFallback",
+    "buildTeleportCommandFallback",
+    "isPidAliveFallback",
+    "validateHooksConfigDocumentFallback",
+    "HOOK_EVENTS_SET",
+    "HOOK_POLICIES_SET",
+    '"fallback"'
+  ];
+
+  for (const token of forbiddenTokens) {
+    assert.equal(
+      teleportSrc.includes(token),
+      false,
+      `teleport-service.ts 不应再包含 ${token}`
+    );
+    assert.equal(
+      hooksSrc.includes(token),
+      false,
+      `settings/hooks.ts 不应再包含 ${token}`
+    );
   }
-  assert.equal(await preloadHooksSchemaProtocol(), true);
-  assert.equal(getHooksSchemaProtocolSource(), "packages/protocol/hooks-schema.mjs");
-  assert.equal(await preloadTeleportProtocol(), true);
-  assert.equal(getTeleportProtocolSource(), "#protocol/teleport");
+
+  // 验证构建期已将 packages/protocol/* 单一事实源内联进产物，不再包含运行期动态探测逻辑
+  const teleportBundle = fs.readFileSync(builtPaths.teleportOut, "utf8");
+  const settingsBundle = fs.readFileSync(builtPaths.settingsOut, "utf8");
+  assert.match(teleportBundle, /TELEPORT_PROTOCOL_VERSION/);
+  assert.equal(teleportBundle.includes("FALLBACK_SECRET_RULES"), false);
+  assert.equal(teleportBundle.includes("importRepoModule"), false);
+  assert.match(settingsBundle, /HOOKS_CONFIG_SCHEMA_VERSION/);
+  assert.equal(settingsBundle.includes("validateHooksConfigDocumentFallback"), false);
 });

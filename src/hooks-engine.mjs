@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +25,7 @@ import {
 import { SENSITIVE_KEY_RE, containsSecretText, redactSecretText } from "#protocol/secrets";
 import { buildSanitizedEnv } from "#sandbox/os-backends";
 import { killProcessTree } from "#sandbox/process-tree";
+import { spawnManaged } from "#sandbox/spawn-managed";
 
 export {
   DEFAULT_HOOKS_LOG_REL_PATH,
@@ -59,7 +59,7 @@ function pauseSyncMs(ms) {
   try {
     Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
   } catch {
-    // 禁用 SharedArrayBuffer 时忽略等待
+    // catch-ok: Atomics.wait throws when SharedArrayBuffer wait is disallowed on the current thread
   }
 }
 
@@ -85,8 +85,14 @@ function writeFileAtomicSync(filePath, content) {
     if (fs.existsSync(tmpFile)) {
       try {
         fs.rmSync(tmpFile, { force: true });
-      } catch {
-        // 清理临时文件失败时静默忽略
+      } catch (cleanupErr) {
+        if (cleanupErr?.code !== "ENOENT") {
+          console.warn(
+            `[hooks-engine] temp file cleanup failed (${path.basename(tmpFile)}): ${redactSecretText(
+              cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+            )}`
+          );
+        }
       }
     }
   }
@@ -313,7 +319,7 @@ function formatFailureReason(rule, { timedOut, exitCode, spawnError, stderr }) {
  *   logFile?: string;
  *   env?: Record<string, string | undefined>;
  *   envAllowlist?: string[];
- *   spawnImpl?: typeof spawn;
+ *   spawnImpl?: typeof import("node:child_process").spawn;
  *   killProcessTreeImpl?: typeof killProcessTree;
  *   onLog?: (entry: any) => void;
  * }} [options]
@@ -333,7 +339,7 @@ export function createHooksEngine(options = {}) {
       : null;
   const baseEnv = options.env ?? process.env;
   const envAllowlist = Array.isArray(options.envAllowlist) ? options.envAllowlist : [];
-  const spawnImpl = options.spawnImpl ?? spawn;
+  const spawnImpl = options.spawnImpl;
   const killProcessTreeImpl = options.killProcessTreeImpl ?? killProcessTree;
   const onLog = typeof options.onLog === "function" ? options.onLog : null;
 
@@ -358,16 +364,24 @@ export function createHooksEngine(options = {}) {
       try {
         fs.mkdirSync(path.dirname(logFile), { recursive: true });
         fs.appendFileSync(logFile, `${JSON.stringify(cleanEntry)}\n`, "utf8");
-      } catch {
-        // 日志落盘失败不应阻塞主执行链路
+      } catch (error) {
+        console.warn(
+          `[hooks-engine] failed to persist hook log: ${redactSecretText(
+            error instanceof Error ? error.message : String(error)
+          )}`
+        );
       }
     }
 
     if (onLog) {
       try {
         onLog(cleanEntry);
-      } catch {
-        // 观察者异常隔离
+      } catch (error) {
+        console.warn(
+          `[hooks-engine] onLog observer error: ${redactSecretText(
+            error instanceof Error ? error.message : String(error)
+          )}`
+        );
       }
     }
     return cleanEntry;
@@ -409,14 +423,16 @@ export function createHooksEngine(options = {}) {
 
     let child;
     try {
-      child = spawnImpl(rule.command, rule.args, {
+      child = spawnManaged(rule.command, rule.args, {
         cwd,
         env: childEnv,
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
         // POSIX 下将子进程置于独立进程组，便于 killProcessTree(-pid) 清理整棵进程树
-        detached: process.platform !== "win32"
+        detached: process.platform !== "win32",
+        ...(spawnImpl ? { spawnImpl } : {}),
+        ...(options.platform ? { platform: options.platform } : {})
       });
     } catch (error) {
       const spawnError = error instanceof Error ? error.message : String(error);
@@ -521,8 +537,14 @@ export function createHooksEngine(options = {}) {
         });
         try {
           child.stdin.end(stdinText, "utf8");
-        } catch {
-          // 忽略同步写入异常
+        } catch (error) {
+          if (error?.code !== "EPIPE" && error?.code !== "ERR_STREAM_DESTROYED") {
+            console.warn(
+              `[hooks-engine] hook stdin write error: ${redactSecretText(
+                error instanceof Error ? error.message : String(error)
+              )}`
+            );
+          }
         }
       }
 
@@ -546,20 +568,12 @@ export function createHooksEngine(options = {}) {
         ).finally(() => {
           if (settled) return;
           closeGraceTimer = setTimeout(() => {
-            try {
-              child.stdout?.destroy?.();
-            } catch {
-              // ignore
-            }
-            try {
-              child.stderr?.destroy?.();
-            } catch {
-              // ignore
-            }
-            try {
-              child.stdin?.destroy?.();
-            } catch {
-              // ignore
+            for (const stream of [child.stdout, child.stderr, child.stdin]) {
+              try {
+                stream?.destroy?.();
+              } catch {
+                // catch-ok: ignore stream destroy race during hook timeout cleanup
+              }
             }
             void finalize({ exitCode: null, signal: "SIGKILL", spawnError: null });
           }, 250);

@@ -1,463 +1,105 @@
-import { execFile } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import type {
   AgentStreamEvent,
   ApprovalItem,
-  ChatMessage,
   DesktopSessionInfo,
-  DesktopSettings,
   ExecutionEnv,
   InlineReviewComment,
   ModelDescriptor,
   PermissionMode,
   PromptImageAttachment,
+  SessionApprovalRuleItem,
   SessionDetailPayload,
-  SlashCommandItem,
-  ToolExecutionCard
+  SlashCommandItem
 } from "../shared/protocol.js";
 import { AcpAdapter } from "./acp-adapter.js";
 import {
-  extractTextFromContent,
-  extractThinkingFromContent,
   formatToolOutput,
-  summarizeToolArgs,
   type AgentBackend,
   type AgentBackendFactory,
   type AgentBackendFactoryContext,
   type AgentBackendKind
 } from "./agent-backend.js";
-import { defaultConnectorPoliciesPath, readConnectorPolicies } from "./desktop-extras.js";
-import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
+import {
+  getBackgroundTasksSnapshotOperation,
+  resolveBackgroundApprovalOperation
+} from "./agent-bridge/background-tasks.js";
+import { commandsListOperation, modelsListOperation } from "./agent-bridge/catalog-helpers.js";
+import {
+  buildRuntimeSnapshotForCwd,
+  computeRuntimeConfigSignature,
+  validateExecutionEnv,
+  validateSshHost
+} from "./agent-bridge/config-signature.js";
+import {
+  mapSessionMessagesToChat,
+  sanitizePromptImages
+} from "./agent-bridge/message-mapper.js";
+import {
+  agentSendOperation,
+  getPendingApprovalsOperation,
+  listSessionApprovalRulesOperation,
+  revokeSessionApprovalRuleOperation,
+  setPermissionModeOperation
+} from "./agent-bridge/prompt-runner.js";
+import {
+  disposeRuntimesOperation,
+  ensureRuntimeOperation,
+  stopSessionRuntimeOperation,
+  type RuntimeCoordinatorContext
+} from "./agent-bridge/runtime-coordinator.js";
+import {
+  sessionsCreateOperation,
+  sessionsListOperation,
+  sessionsReadOperation
+} from "./agent-bridge/session-helpers.js";
+import type {
+  AgentBridgeOptions,
+  BackgroundApprovalItem,
+  BackgroundTaskSessionSummary,
+  BackgroundTasksSnapshot,
+  InMemorySessionRecord,
+  ManagedSessionRuntime,
+  PiCodingAgentWithSessions
+} from "./agent-bridge/types.js";
+import { defaultConnectorPoliciesPath } from "./desktop-extras.js";
+import { defaultSettingsPath } from "./desktop-settings.js";
 import type { EquaxisServices } from "./equaxis-services.js";
 import {
   EventCursorRingBuffer,
   HubDaemonBackend,
   HubDaemonClient,
   type CursoredAgentEvent,
-  type EventCursorQueryResult,
-  type HubSessionSummary
+  type EventCursorQueryResult
 } from "./hub-daemon-client.js";
-import {
-  readConfiguredProviderIds,
-  readDefaultMainModel,
-  readUserDefinedModels
-} from "./model-config-service.js";
 import type { NativeClient } from "./native-client.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import { PiRpcAdapter, stopRpcClientSafe } from "./pi-rpc-adapter.js";
 import {
-  buildPlanModeSystemConstraint,
-  formatInlineReviewCommentsForPrompt,
-  validatePermissionModeChange
-} from "./permission-modes.js";
-import {
-  PiRpcAdapter,
-  stopRpcClientSafe,
-  type PiCodingAgentModule,
-  type PiRpcClientInstance
-} from "./pi-rpc-adapter.js";
-import { readProjectRuntimeOverrides } from "./projects-service.js";
+  defaultHooksConfigPath,
+  defaultMcpServersPath,
+  defaultUserSkillsDir
+} from "./settings/shared.js";
 
 export {
+  computeRuntimeConfigSignature,
   formatToolOutput,
+  mapSessionMessagesToChat,
+  sanitizePromptImages,
   stopRpcClientSafe,
+  validateExecutionEnv,
+  validateSshHost,
   type AgentBackend,
   type AgentBackendFactory,
   type AgentBackendFactoryContext,
   type AgentBackendKind,
+  type AgentBridgeOptions,
+  type BackgroundApprovalItem,
+  type BackgroundTaskSessionSummary,
+  type BackgroundTasksSnapshot,
   type CursoredAgentEvent,
   type EventCursorQueryResult
 };
-
-export interface BackgroundApprovalItem extends ApprovalItem {
-  sessionId: string;
-  cwd: string;
-}
-
-export interface BackgroundTaskSessionSummary {
-  sessionId: string;
-  cwd: string;
-  status: string;
-  isRunning: boolean;
-  startedAt: string;
-  elapsedMs: number;
-  lastCursor: number;
-  managedByHub: boolean;
-  detached: boolean;
-  pendingApprovals: BackgroundApprovalItem[];
-  pendingApprovalCount: number;
-}
-
-export interface BackgroundTasksSnapshot {
-  managedByHub: boolean;
-  sessions: BackgroundTaskSessionSummary[];
-  pendingApprovals: BackgroundApprovalItem[];
-  pendingApprovalCount: number;
-  totalRunning: number;
-  totalPendingApprovals: number;
-  latestCursor: number;
-  updatedAt: string;
-}
-
-const execFileAsync = promisify(execFile);
-
-interface PiSessionInfoRaw {
-  id: string;
-  path: string;
-  cwd: string;
-  name?: string;
-  created: Date | string;
-  modified: Date | string;
-  messageCount: number;
-  firstMessage: string;
-}
-
-interface PiSessionManagerInstance {
-  getSessionId(): string;
-  getSessionFile(): string | undefined;
-  getCwd(): string;
-  getHeader(): { id?: string; cwd?: string; timestamp?: string } | null;
-  getEntries(): Array<Record<string, any>>;
-  getSessionName(): string | undefined;
-  buildSessionProjection(): {
-    messages: Array<Record<string, any>>;
-    thinkingLevel: string;
-    model: { provider: string; modelId: string } | null;
-  };
-}
-
-interface PiSessionManagerStatic {
-  create(cwd: string, sessionDir?: string, options?: { id?: string }): PiSessionManagerInstance;
-  open(path: string, sessionDir?: string, cwdOverride?: string): PiSessionManagerInstance;
-  list(cwd: string, sessionDir?: string): Promise<PiSessionInfoRaw[]>;
-  listAll(): Promise<PiSessionInfoRaw[]>;
-}
-
-interface PiCodingAgentWithSessions extends PiCodingAgentModule {
-  SessionManager: PiSessionManagerStatic;
-  RpcClient: new (options: {
-    cliPath?: string;
-    cwd?: string;
-    env?: Record<string, string | undefined>;
-    args?: string[];
-  }) => PiRpcClientInstance;
-}
-
-interface ManagedSessionRuntime {
-  sessionId: string;
-  cwd: string;
-  sessionFile?: string;
-  backendKind: string;
-  backend: AgentBackend;
-  unsubscribeEvents: () => void;
-  unsubscribeExit: () => void;
-  isRunning: boolean;
-  startedAt: string;
-  startedAtMs: number;
-  runStartedAtMs: number | null;
-  lastRunElapsedMs: number;
-  permissionMode: PermissionMode;
-  executionEnv: ExecutionEnv;
-  sshHost?: string;
-  connectorPolicySignature: string;
-  projectEnvSignature: string;
-  proxySignature: string;
-  browserConfigSignature: string;
-  currentModelLabel?: string;
-  thinkingLevel?: string;
-}
-
-const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
-const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-\[\]]+$/;
-const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const MAX_PROMPT_IMAGES = 8;
-const MAX_SINGLE_IMAGE_BASE64_LEN = 28_000_000;
-const MAX_TOTAL_IMAGE_BASE64_LEN = 28_500_000;
-const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-
-export function sanitizePromptImages(
-  raw?: PromptImageAttachment[]
-): Array<{ type: "image"; data: string; mimeType: string }> {
-  if (!Array.isArray(raw) || raw.length === 0) return [];
-  const sanitized: Array<{ type: "image"; data: string; mimeType: string }> = [];
-  let totalLen = 0;
-  for (const item of raw) {
-    if (
-      !item ||
-      item.type !== "image" ||
-      typeof item.data !== "string" ||
-      typeof item.mimeType !== "string"
-    ) {
-      continue;
-    }
-    const mimeType = item.mimeType.trim().toLowerCase();
-    if (!ALLOWED_IMAGE_MIMES.has(mimeType)) continue;
-    const data = item.data.trim().replace(/\s+/g, "");
-    if (!data || data.length > MAX_SINGLE_IMAGE_BASE64_LEN || !BASE64_BODY_RE.test(data)) {
-      continue;
-    }
-    if (totalLen + data.length > MAX_TOTAL_IMAGE_BASE64_LEN) break;
-    totalLen += data.length;
-    sanitized.push({ type: "image", data, mimeType });
-    if (sanitized.length >= MAX_PROMPT_IMAGES) break;
-  }
-  return sanitized;
-}
-
-export function validateExecutionEnv(raw: unknown): ExecutionEnv {
-  if (raw === undefined || raw === null || raw === "") return "local";
-  if (typeof raw === "string" && VALID_EXECUTION_ENVS.has(raw as ExecutionEnv)) {
-    return raw as ExecutionEnv;
-  }
-  throw new Error(`Invalid executionEnv: "${String(raw)}" (expected local | cloud | ssh)`);
-}
-
-export function validateSshHost(raw: unknown): string | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== "string") {
-    throw new Error("sshHost must be a string");
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith("-")) {
-    throw new Error(`Unsafe sshHost rejected (must not start with "-"): "${trimmed}"`);
-  }
-  if (trimmed.length > 255 || !SAFE_SSH_HOST_RE.test(trimmed)) {
-    throw new Error(`Invalid sshHost format: "${trimmed}"`);
-  }
-  return trimmed;
-}
-
-function buildConnectorPolicySnapshot(filePath: string): {
-  json: string;
-  signature: string;
-} {
-  const policies = readConnectorPolicies(filePath);
-  const sorted: Record<string, string> = {};
-  for (const key of Object.keys(policies).sort()) {
-    sorted[key] = policies[key];
-  }
-  const json = JSON.stringify(sorted);
-  return { json, signature: json };
-}
-
-interface ProxyRuntimeConfig {
-  mode: "system" | "direct" | "custom";
-  proxyUrl: string;
-  noProxy: string;
-}
-
-function buildProxyRuntimeSnapshot(settings: DesktopSettings): {
-  signature: string;
-  config: ProxyRuntimeConfig;
-} {
-  const mode = settings.system?.proxyMode ?? "system";
-  if (mode === "custom") {
-    const proxyUrl = String(settings.system?.proxyUrl ?? "").trim();
-    const rawBypass = String(settings.system?.proxyBypassRules ?? "").trim();
-    const noProxy = rawBypass
-      .split(/[;\n,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .join(",");
-    if (proxyUrl) {
-      return {
-        signature: JSON.stringify(["custom", proxyUrl, noProxy]),
-        config: { mode: "custom", proxyUrl, noProxy }
-      };
-    }
-  }
-  if (mode === "direct") {
-    return {
-      signature: JSON.stringify(["direct"]),
-      config: { mode: "direct", proxyUrl: "", noProxy: "" }
-    };
-  }
-  return {
-    signature: JSON.stringify(["system"]),
-    config: { mode: "system", proxyUrl: "", noProxy: "" }
-  };
-}
-
-function buildBrowserConfigSnapshot(
-  settings: DesktopSettings,
-  proxy: ProxyRuntimeConfig
-): { signature: string; json: string } {
-  const json = JSON.stringify({
-    browser: settings.browser,
-    proxy
-  });
-  return { signature: json, json };
-}
-
-interface InMemorySessionRecord {
-  id: string;
-  path: string;
-  cwd: string;
-  name: string;
-  branch?: string;
-  createdAt: string;
-  updatedAt: string;
-  permissionMode: PermissionMode;
-}
-
-function sanitizeBranchSegment(raw: string): string {
-  return raw
-    .trim()
-    .replace(/[^A-Za-z0-9._/-]+/g, "-")
-    .replace(/^\/+|\/+$/g, "");
-}
-
-/**
- * 将 Pi SessionManager 的原始会话记录映射为桌面端 ChatMessage[]。
- */
-export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>): ChatMessage[] {
-  const result: ChatMessage[] = [];
-  const toolIndexByCallId = new Map<string, ToolExecutionCard>();
-
-  rawMessages.forEach((msg, idx) => {
-    const role = String(msg?.role ?? "");
-    const timestamp = typeof msg?.timestamp === "number" ? msg.timestamp : Date.now();
-    const id = `hist_${idx}_${timestamp}`;
-
-    if (role === "user") {
-      result.push({
-        id,
-        role: "user",
-        text: extractTextFromContent(msg.content),
-        timestamp
-      });
-      return;
-    }
-
-    if (role === "assistant") {
-      const contentArr = Array.isArray(msg.content) ? msg.content : [];
-      const text = extractTextFromContent(contentArr);
-      const thinking = extractThinkingFromContent(contentArr);
-      const tools: ToolExecutionCard[] = [];
-
-      for (const block of contentArr) {
-        if (block && typeof block === "object" && block.type === "toolCall") {
-          const card: ToolExecutionCard = {
-            id: String(block.id ?? `tool_${idx}_${tools.length}`),
-            name: String(block.name ?? "tool"),
-            argsSummary: summarizeToolArgs(block.arguments),
-            status: "done"
-          };
-          tools.push(card);
-          toolIndexByCallId.set(card.id, card);
-        }
-      }
-
-      const modelLabel =
-        msg.provider && msg.model ? `${msg.provider}/${msg.model}` : undefined;
-
-      result.push({
-        id,
-        role: "assistant",
-        text: text || (msg.errorMessage ? `Error: ${msg.errorMessage}` : ""),
-        ...(thinking ? { thinking } : {}),
-        ...(tools.length > 0 ? { tools } : {}),
-        timestamp,
-        ...(modelLabel ? { modelLabel } : {})
-      });
-      return;
-    }
-
-    if (role === "toolResult") {
-      const callId = String(msg.toolCallId ?? "");
-      const card = toolIndexByCallId.get(callId);
-      if (card) {
-        card.status = msg.isError ? "error" : "done";
-        card.output = extractTextFromContent(msg.content);
-      }
-      return;
-    }
-
-    if (role === "bashExecution") {
-      result.push({
-        id,
-        role: "system",
-        text: `\`$ ${String(msg.command ?? "")}\`\n${String(msg.output ?? "")}`.trim(),
-        timestamp
-      });
-      return;
-    }
-
-    if (role === "compactionSummary") {
-      result.push({
-        id,
-        role: "system",
-        text: `[Context Compacted (${Number(msg.tokensBefore ?? 0)} tokens)]\n${String(msg.summary ?? "")}`,
-        timestamp
-      });
-      return;
-    }
-
-    if (role === "branchSummary") {
-      result.push({
-        id,
-        role: "system",
-        text: `[Branch Summary]\n${String(msg.summary ?? "")}`,
-        timestamp
-      });
-      return;
-    }
-
-    if (role === "custom" && msg.display !== false) {
-      result.push({
-        id,
-        role: "system",
-        text: extractTextFromContent(msg.content),
-        timestamp
-      });
-    }
-  });
-
-  return result;
-}
-
-function isSameOrInsidePath(rootDir: string, candidatePath: string): boolean {
-  const rel = path.relative(rootDir, candidatePath);
-  if (rel === "") return true;
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
-  return true;
-}
-
-function resolveExistingOrNearestReal(targetPath: string): string {
-  try {
-    return fs.realpathSync.native(targetPath);
-  } catch {
-    return path.resolve(targetPath);
-  }
-}
-
-function getPiSessionsRootDir(): string {
-  const agentDir =
-    process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
-  return resolveExistingOrNearestReal(path.join(agentDir, "sessions"));
-}
-
-export interface AgentBridgeOptions {
-  repoRoot?: string;
-  nativeClient: NativeClient;
-  services: EquaxisServices;
-  connectorPoliciesFile?: string;
-  settingsFile?: string;
-  piAgentHomeDir?: string;
-  cliPath?: string;
-  defaultBackendKind?: AgentBackendKind | string;
-  backendFactory?: AgentBackendFactory;
-  backendFactories?: Partial<Record<string, AgentBackendFactory>>;
-  resolveBackendKind?: (sessionId: string) => AgentBackendKind | string | undefined;
-  managedHubMode?: boolean;
-  detachOnDispose?: boolean;
-  hubClient?: HubDaemonClient;
-  resolveManagedHubOptions?: () => { enabled: boolean; detachOnQuit: boolean };
-  eventBufferSize?: number;
-}
 
 /**
  * 桌面端 Agent 会话桥接层：基于 `AgentBackend` 统一边界，默认经 `PiRpcAdapter`
@@ -470,6 +112,7 @@ export class AgentBridge {
   private readonly services: EquaxisServices;
   private readonly runtimes = new Map<string, ManagedSessionRuntime>();
   private readonly startingRuntimes = new Map<string, Promise<ManagedSessionRuntime>>();
+  private readonly stoppingRuntimes = new Map<string, Promise<void>>();
   private readonly inMemorySessions = new Map<string, InMemorySessionRecord>();
   private readonly authorizedSessionPaths = new Set<string>();
   private readonly sessionModes = new Map<string, PermissionMode>();
@@ -480,6 +123,9 @@ export class AgentBridge {
   private readonly sessionBackendKinds = new Map<string, string>();
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
+  private readonly mcpServersFile: string;
+  private readonly hooksGlobalFile: string;
+  private readonly userSkillsDir: string;
   private readonly piAgentHomeDir?: string;
   private readonly cliPathOverride?: string;
   private readonly defaultBackendKind: string;
@@ -506,6 +152,13 @@ export class AgentBridge {
     this.services = options.services;
     this.connectorPoliciesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
     this.settingsFile = options.settingsFile ?? defaultSettingsPath();
+    this.mcpServersFile = options.mcpServersFile ?? defaultMcpServersPath();
+    this.hooksGlobalFile =
+      options.hooksGlobalFile ??
+      (options.settingsFile
+        ? path.join(path.dirname(path.resolve(options.settingsFile)), "hooks.json")
+        : defaultHooksConfigPath());
+    this.userSkillsDir = options.userSkillsDir ?? defaultUserSkillsDir();
     this.piAgentHomeDir = options.piAgentHomeDir;
     this.cliPathOverride = options.cliPath;
     this.defaultBackendKindExplicit = options.defaultBackendKind !== undefined;
@@ -556,6 +209,27 @@ export class AgentBridge {
       });
     }
     return this.hubClientInstance;
+  }
+
+  private getRuntimeCoordinatorContext(): RuntimeCoordinatorContext {
+    return {
+      runtimes: this.runtimes,
+      startingRuntimes: this.startingRuntimes,
+      stoppingRuntimes: this.stoppingRuntimes,
+      inMemorySessions: this.inMemorySessions,
+      authorizedSessionPaths: this.authorizedSessionPaths,
+      sessionModels: this.sessionModels,
+      sessionThinkingLevels: this.sessionThinkingLevels,
+      emit: (event) => this.emit(event),
+      createBackendForSession: (kind, ctx) => this.createBackendForSession(kind, ctx),
+      repoRoot: this.repoRoot,
+      isSandboxed: () => this.services.isSandboxed(),
+      cliPathOverride: this.cliPathOverride,
+      resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
+      getHubClientIfCreated: () => this.hubClientInstance,
+      hasHubClient: () => Boolean(this.hubClientInstance),
+      getOrCreateHubClient: () => this.getOrCreateHubClient()
+    };
   }
 
   registerBackendFactory(kind: string, factory: AgentBackendFactory): void {
@@ -614,8 +288,7 @@ export class AgentBridge {
     return new PiRpcAdapter({
       repoRoot: this.repoRoot,
       cliPath: this.cliPathOverride,
-      isSandboxed: () => this.services.isSandboxed(),
-      loadPiModule: () => this.loadPiModule()
+      isSandboxed: () => this.services.isSandboxed()
     });
   }
 
@@ -643,8 +316,11 @@ export class AgentBridge {
     for (const listener of [...this.listeners]) {
       try {
         listener(event);
-      } catch {
-        // 单个订阅方异常不影响事件广播
+      } catch (err) {
+        console.warn(
+          "[agent-bridge] listener error:",
+          err instanceof Error ? err.message : String(err)
+        );
       }
     }
   }
@@ -653,67 +329,19 @@ export class AgentBridge {
     return this.sessionModes.get(sessionId) ?? "default";
   }
 
-  async setPermissionMode(params: {
-    sessionId: string;
-    cwd: string;
-    mode: PermissionMode;
-  }) {
-    const config = await this.services.loadConfigSafe(params.cwd);
-    const result = await validatePermissionModeChange({
-      requestedMode: params.mode,
-      currentMode: this.getSessionPermissionMode(params.sessionId),
-      reliabilityConfig: config?.reliability ?? {},
-      sandboxed: this.services.isSandboxed(),
-      repoRoot: this.repoRoot
-    });
-
-    if (result.ok && result.mode === "bypass") {
-      const settings = readDesktopSettings(this.settingsFile);
-      if (!settings.code.allowBypassInSandbox) {
-        const currentSafe = this.getSessionPermissionMode(params.sessionId);
-        return {
-          ok: false,
-          mode: currentSafe !== "bypass" ? currentSafe : ("default" as PermissionMode),
-          reason:
-            "Bypass permissions mode is disabled in Code Settings (allowBypassInSandbox = false).",
-          policyRuleVersion: result.policyRuleVersion,
-          sandboxed: result.sandboxed
-        };
-      }
-    }
-
-    if (result.ok) {
-      this.sessionModes.set(params.sessionId, result.mode);
-      const mem = this.inMemorySessions.get(params.sessionId);
-      if (mem) mem.permissionMode = result.mode;
-      const runtime = this.runtimes.get(params.sessionId);
-      if (runtime) {
-        runtime.permissionMode = result.mode;
-        await runtime.backend.setMode?.(result.mode);
-      }
-    }
-    return result;
-  }
-
-  private async resolveBranchSafe(cwd: string): Promise<string | undefined> {
-    try {
-      const status = await this.nativeClient.gitStatus({ cwd });
-      if (!status.isRepo) return undefined;
-      if (status.branch) return status.branch;
-    } catch {
-      // native 引擎未就绪时回退 git CLI
-    }
-    try {
-      const { stdout } = await execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-        cwd,
-        windowsHide: true,
-        timeout: 2000
-      });
-      const branch = stdout.trim();
-      return branch && branch !== "HEAD" ? branch : undefined;
-    } catch {
-      return undefined;
-    }
+  async setPermissionMode(params: { sessionId: string; cwd: string; mode: PermissionMode }) {
+    return await setPermissionModeOperation(
+      {
+        repoRoot: this.repoRoot,
+        settingsFile: this.settingsFile,
+        services: this.services,
+        runtimes: this.runtimes,
+        inMemorySessions: this.inMemorySessions,
+        sessionModes: this.sessionModes,
+        getSessionPermissionMode: (id) => this.getSessionPermissionMode(id)
+      },
+      params
+    );
   }
 
   async sessionsList(params?: {
@@ -721,210 +349,39 @@ export class AgentBridge {
     includeBranch?: boolean;
     includeHub?: boolean;
   }): Promise<DesktopSessionInfo[]> {
-    const { SessionManager } = await this.loadPiModule();
-    const targetCwd = params?.cwd ? path.resolve(params.cwd) : undefined;
-    const includeBranch = params?.includeBranch !== false;
-    const includeHub = params?.includeHub !== false;
-
-    let persisted: PiSessionInfoRaw[] = [];
-    try {
-      persisted = targetCwd
-        ? await SessionManager.list(targetCwd)
-        : await SessionManager.listAll();
-    } catch {
-      persisted = [];
-    }
-
-    const hubRunningIds = new Set<string>();
-    const hubConfig = this.resolveManagedHubConfig();
-    if (includeHub && (hubConfig.enabled || this.hubClientInstance)) {
-      try {
-        const client = this.getOrCreateHubClient();
-        if (this.hubClientInstance || (await client.isRunning())) {
-          const hubSessions = await client.listSessions({ cwd: targetCwd });
-          for (const hs of hubSessions) {
-            if (hs.isRunning) {
-              hubRunningIds.add(hs.sessionId);
-            }
-          }
-        }
-      } catch {
-        // Hub 不可达时忽略，不影响本地会话列表展示
-      }
-    }
-
-    const byId = new Map<string, DesktopSessionInfo>();
-
-    for (const item of persisted) {
-      this.authorizedSessionPaths.add(path.resolve(item.path));
-      const runtime = this.runtimes.get(item.id);
-      const createdAt =
-        item.created instanceof Date ? item.created.toISOString() : String(item.created);
-      const updatedAt =
-        item.modified instanceof Date ? item.modified.toISOString() : String(item.modified);
-
-      byId.set(item.id, {
-        id: item.id,
-        path: item.path,
-        cwd: item.cwd || targetCwd || process.cwd(),
-        name: item.name || item.firstMessage?.slice(0, 48) || `Session ${item.id.slice(0, 8)}`,
-        createdAt,
-        updatedAt,
-        messageCount: item.messageCount ?? 0,
-        firstMessage: item.firstMessage ?? "",
-        isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(item.id)),
-        permissionMode: this.getSessionPermissionMode(item.id)
-      });
-    }
-
-    for (const mem of this.inMemorySessions.values()) {
-      if (targetCwd && path.resolve(mem.cwd) !== targetCwd) continue;
-      if (byId.has(mem.id)) {
-        const existing = byId.get(mem.id)!;
-        if (mem.branch && !existing.branch) existing.branch = mem.branch;
-        continue;
-      }
-      const runtime = this.runtimes.get(mem.id);
-      byId.set(mem.id, {
-        id: mem.id,
-        path: mem.path,
-        cwd: mem.cwd,
-        name: mem.name,
-        branch: mem.branch,
-        createdAt: mem.createdAt,
-        updatedAt: mem.updatedAt,
-        messageCount: 0,
-        firstMessage: "",
-        isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(mem.id)),
-        permissionMode: this.getSessionPermissionMode(mem.id)
-      });
-    }
-
-    const list = [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    if (!includeBranch) {
-      return list;
-    }
-
-    const uniqueCwds = [...new Set(list.map((s) => s.cwd).filter(Boolean))];
-    const branchCache = new Map<string, string | undefined>();
-    await Promise.all(
-      uniqueCwds.map(async (dir) => {
-        if (!fs.existsSync(dir)) return;
-        branchCache.set(dir, await this.resolveBranchSafe(dir));
-      })
+    return await sessionsListOperation(
+      {
+        loadPiModule: () => this.loadPiModule(),
+        nativeClient: this.nativeClient,
+        runtimes: this.runtimes,
+        inMemorySessions: this.inMemorySessions,
+        authorizedSessionPaths: this.authorizedSessionPaths,
+        getSessionPermissionMode: (id) => this.getSessionPermissionMode(id),
+        resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
+        hasHubClient: () => Boolean(this.hubClientInstance),
+        getOrCreateHubClient: () => this.getOrCreateHubClient()
+      },
+      params
     );
-
-    for (const session of list) {
-      if (!session.branch) {
-        session.branch = branchCache.get(session.cwd);
-      }
-    }
-
-    return list;
   }
 
   async sessionsRead(params: {
     sessionPath: string;
     permissionMode?: PermissionMode;
   }): Promise<SessionDetailPayload> {
-    const { SessionManager } = await this.loadPiModule();
-    const resolvedPath = path.resolve(params.sessionPath);
-
-    const inMem = [...this.inMemorySessions.values()].find(
-      (s) => path.resolve(s.path) === resolvedPath
-    );
-
-    const piSessionsRoot = getPiSessionsRootDir();
-    const realTarget = resolveExistingOrNearestReal(resolvedPath);
-    const isUnderPiRoot = isSameOrInsidePath(piSessionsRoot, realTarget);
-    const isAuthorizedPath =
-      Boolean(inMem) || this.authorizedSessionPaths.has(resolvedPath) || isUnderPiRoot;
-
-    if (!isAuthorizedPath || path.extname(resolvedPath).toLowerCase() !== ".jsonl") {
-      throw new Error(`Refusing to read session outside authorized Pi storage: ${params.sessionPath}`);
-    }
-
-    if (!fs.existsSync(resolvedPath) && inMem) {
-      if (params.permissionMode) {
-        await this.setPermissionMode({
-          sessionId: inMem.id,
-          cwd: inMem.cwd,
-          mode: params.permissionMode
-        });
-      }
-      const runtime = this.runtimes.get(inMem.id);
-      const rememberedModel = this.sessionModels.get(inMem.id);
-      return {
-        session: {
-          id: inMem.id,
-          path: inMem.path,
-          cwd: inMem.cwd,
-          name: inMem.name,
-          branch: inMem.branch,
-          createdAt: inMem.createdAt,
-          updatedAt: inMem.updatedAt,
-          messageCount: 0,
-          firstMessage: "",
-          isRunning: Boolean(runtime?.isRunning),
-          permissionMode: this.getSessionPermissionMode(inMem.id)
-        },
-        messages: [],
-        ...(rememberedModel
-          ? { model: { provider: rememberedModel.provider, id: rememberedModel.modelId } }
-          : {})
-      };
-    }
-
-    const sm = SessionManager.open(resolvedPath);
-    const id = sm.getSessionId();
-    const cwd = sm.getCwd();
-    const header = sm.getHeader();
-    const projection = sm.buildSessionProjection();
-    const messages = mapSessionMessagesToChat(projection.messages);
-    const firstUser = messages.find((m) => m.role === "user")?.text ?? "";
-
-    if (params.permissionMode) {
-      await this.setPermissionMode({
-        sessionId: id,
-        cwd,
-        mode: params.permissionMode
-      });
-    }
-
-    let updatedAt = header?.timestamp ?? new Date().toISOString();
-    try {
-      updatedAt = fs.statSync(resolvedPath).mtime.toISOString();
-    } catch {
-      // keep header timestamp
-    }
-
-    const runtime = this.runtimes.get(id);
-    const branch = await this.resolveBranchSafe(cwd);
-    const rememberedModel = !projection.model ? this.sessionModels.get(id) : undefined;
-    const resolvedModel = projection.model
-      ? { provider: projection.model.provider, id: projection.model.modelId }
-      : rememberedModel
-        ? { provider: rememberedModel.provider, id: rememberedModel.modelId }
-        : undefined;
-
-    return {
-      session: {
-        id,
-        path: resolvedPath,
-        cwd,
-        name: sm.getSessionName() || firstUser.slice(0, 48) || `Session ${id.slice(0, 8)}`,
-        branch,
-        createdAt: header?.timestamp ?? updatedAt,
-        updatedAt,
-        messageCount: messages.length,
-        firstMessage: firstUser,
-        isRunning: Boolean(runtime?.isRunning),
-        permissionMode: this.getSessionPermissionMode(id)
+    return await sessionsReadOperation(
+      {
+        loadPiModule: () => this.loadPiModule(),
+        nativeClient: this.nativeClient,
+        runtimes: this.runtimes,
+        inMemorySessions: this.inMemorySessions,
+        authorizedSessionPaths: this.authorizedSessionPaths,
+        sessionModels: this.sessionModels,
+        getSessionPermissionMode: (id) => this.getSessionPermissionMode(id),
+        setPermissionMode: (p) => this.setPermissionMode(p)
       },
-      messages,
-      model: resolvedModel,
-      thinkingLevel: projection.thinkingLevel
-    };
+      params
+    );
   }
 
   async sessionsCreate(params: {
@@ -936,399 +393,40 @@ export class AgentBridge {
     sshHost?: string;
     backendKind?: AgentBackendKind | string;
   }): Promise<SessionDetailPayload> {
-    let targetCwd = path.resolve(params.cwd);
-    const requestedMode = params.permissionMode ?? "default";
-    const executionEnv = validateExecutionEnv(params.executionEnv);
-    const sshHost = validateSshHost(params.sshHost);
-
-    const modeCheck = await validatePermissionModeChange({
-      requestedMode,
-      currentMode: "default",
-      reliabilityConfig: (await this.services.loadConfigSafe(targetCwd))?.reliability ?? {},
-      sandboxed: this.services.isSandboxed(),
-      repoRoot: this.repoRoot
-    });
-    if (!modeCheck.ok) {
-      throw new Error(modeCheck.reason ?? `Permission mode "${requestedMode}" is not allowed`);
-    }
-
-    let branch: string | undefined;
-    if (params.isolatedWorktree) {
-      const rawBranch =
-        params.branchName?.trim() ||
-        `equaxis/wt-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`;
-      const safeBranch = sanitizeBranchSegment(rawBranch) || `equaxis/wt-${Date.now()}`;
-      const wtResult = await this.nativeClient.gitWorktreeCreate({
-        cwd: targetCwd,
-        branch: safeBranch,
-        includeSync: true
-      });
-      if (!wtResult.ok) {
-        throw new Error(`Failed to create isolated worktree for branch "${safeBranch}"`);
-      }
-      targetCwd = wtResult.path;
-      branch = wtResult.branch;
-    } else {
-      branch = await this.resolveBranchSafe(targetCwd);
-    }
-
-    const { SessionManager } = await this.loadPiModule();
-    const sm = SessionManager.create(targetCwd);
-    const id = sm.getSessionId();
-    const sessionPath =
-      sm.getSessionFile() ?? path.join(os.tmpdir(), `equaxis-session-${id}.jsonl`);
-    const now = new Date().toISOString();
-    const name = branch ? `Session (${branch})` : `Session ${id.slice(0, 8)}`;
-
-    this.sessionModes.set(id, modeCheck.mode);
-    this.sessionExecutionEnvs.set(id, executionEnv);
-    if (sshHost !== undefined) {
-      this.sessionSshHosts.set(id, sshHost);
-    }
-    if (params.backendKind) {
-      this.sessionBackendKinds.set(id, params.backendKind);
-    }
-
-    const record: InMemorySessionRecord = {
-      id,
-      path: sessionPath,
-      cwd: targetCwd,
-      name,
-      branch,
-      createdAt: now,
-      updatedAt: now,
-      permissionMode: modeCheck.mode
-    };
-    this.authorizedSessionPaths.add(path.resolve(sessionPath));
-    this.inMemorySessions.set(id, record);
-
-    const defaultMain = readDefaultMainModel(targetCwd, this.piAgentHomeDir);
-    if (defaultMain) {
-      this.sessionModels.set(id, {
-        provider: defaultMain.provider,
-        modelId: defaultMain.id
-      });
-    }
-
-    return {
-      session: {
-        ...record,
-        messageCount: 0,
-        firstMessage: "",
-        isRunning: false
+    return await sessionsCreateOperation(
+      {
+        repoRoot: this.repoRoot,
+        piAgentHomeDir: this.piAgentHomeDir,
+        nativeClient: this.nativeClient,
+        services: this.services,
+        loadPiModule: () => this.loadPiModule(),
+        inMemorySessions: this.inMemorySessions,
+        authorizedSessionPaths: this.authorizedSessionPaths,
+        sessionModes: this.sessionModes,
+        sessionModels: this.sessionModels,
+        sessionExecutionEnvs: this.sessionExecutionEnvs,
+        sessionSshHosts: this.sessionSshHosts,
+        sessionBackendKinds: this.sessionBackendKinds
       },
-      messages: [],
-      ...(defaultMain ? { model: { provider: defaultMain.provider, id: defaultMain.id } } : {})
-    };
+      params
+    );
   }
 
   getPendingApprovals(cwd?: string): ApprovalItem[] {
-    const resolvedFilter = cwd ? path.resolve(cwd) : null;
-    const seen = new Set<string>();
-    const items: ApprovalItem[] = [];
-    for (const runtime of this.runtimes.values()) {
-      if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
-      for (const item of runtime.backend.getPendingApprovals?.() ?? []) {
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        items.push(item);
-      }
-    }
-    return items;
+    return getPendingApprovalsOperation(this.runtimes, cwd);
   }
 
-  private async ensureRuntime(params: {
-    sessionId: string;
-    cwd: string;
-    sessionFile?: string;
-    backendKind: string;
-    permissionMode: PermissionMode;
-    executionEnv: ExecutionEnv;
-    sshHost?: string;
-    connectorPolicySignature: string;
-    connectorPoliciesJson: string;
-    projectEnvSignature: string;
-    projectEnv: Record<string, string>;
-    proxySignature: string;
-    proxyConfig: ProxyRuntimeConfig;
-    browserConfigSignature: string;
-    browserConfigJson: string;
-    model?: { provider: string; modelId: string };
-    thinkingLevel?: string;
-  }): Promise<ManagedSessionRuntime> {
-    const matchesConfig = (rt: ManagedSessionRuntime) =>
-      rt.backend.isAlive() &&
-      rt.backendKind === params.backendKind &&
-      rt.executionEnv === params.executionEnv &&
-      (rt.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
-      rt.connectorPolicySignature === params.connectorPolicySignature &&
-      rt.projectEnvSignature === params.projectEnvSignature &&
-      rt.proxySignature === params.proxySignature &&
-      rt.browserConfigSignature === params.browserConfigSignature;
-
-    while (this.startingRuntimes.has(params.sessionId)) {
-      const inFlight = await this.startingRuntimes.get(params.sessionId)!;
-      if (matchesConfig(inFlight)) {
-        inFlight.permissionMode = params.permissionMode;
-        return inFlight;
-      }
-    }
-
-    const existing = this.runtimes.get(params.sessionId);
-    if (existing && matchesConfig(existing)) {
-      existing.permissionMode = params.permissionMode;
-      return existing;
-    }
-
-    const startPromise = this.createRuntimeInternal(params);
-    this.startingRuntimes.set(params.sessionId, startPromise);
-    try {
-      return await startPromise;
-    } finally {
-      if (this.startingRuntimes.get(params.sessionId) === startPromise) {
-        this.startingRuntimes.delete(params.sessionId);
-      }
-    }
+  listSessionApprovalRules(sessionId?: string, cwd?: string): SessionApprovalRuleItem[] {
+    return listSessionApprovalRulesOperation(this.runtimes, sessionId, cwd);
   }
 
-  private async stopRuntimeEntry(
-    runtime: ManagedSessionRuntime,
-    terminateRemote: boolean = true
-  ): Promise<void> {
-    runtime.unsubscribeEvents();
-    runtime.unsubscribeExit();
-    await runtime.backend.stop({ terminateRemote });
-  }
-
-  private async createRuntimeInternal(params: {
-    sessionId: string;
-    cwd: string;
-    sessionFile?: string;
-    backendKind: string;
-    permissionMode: PermissionMode;
-    executionEnv: ExecutionEnv;
-    sshHost?: string;
-    connectorPolicySignature: string;
-    connectorPoliciesJson: string;
-    projectEnvSignature: string;
-    projectEnv: Record<string, string>;
-    proxySignature: string;
-    proxyConfig: ProxyRuntimeConfig;
-    browserConfigSignature: string;
-    browserConfigJson: string;
-    model?: { provider: string; modelId: string };
-    thinkingLevel?: string;
-  }): Promise<ManagedSessionRuntime> {
-    const existing = this.runtimes.get(params.sessionId);
-    if (existing) {
-      this.runtimes.delete(params.sessionId);
-      await this.stopRuntimeEntry(existing);
-    }
-
-    const resolvedCwd = path.resolve(params.cwd);
-    const backend = await this.createBackendForSession(params.backendKind, {
-      sessionId: params.sessionId,
-      cwd: resolvedCwd,
-      repoRoot: this.repoRoot,
-      sandboxed: this.services.isSandboxed(),
-      permissionMode: params.permissionMode,
-      cliPath: this.cliPathOverride
-    });
-
-    const backendEnv: Record<string, string | undefined> = {
-      ...process.env,
-      ...params.projectEnv,
-      EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
-      EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,
-      EQUAXIS_DESKTOP_CONNECTOR_POLICIES: params.connectorPoliciesJson,
-      EQUAXIS_DESKTOP_BROWSER_CONFIG: params.browserConfigJson
-    };
-    if (params.proxyConfig.mode === "custom" && params.proxyConfig.proxyUrl) {
-      backendEnv.HTTP_PROXY = params.proxyConfig.proxyUrl;
-      backendEnv.HTTPS_PROXY = params.proxyConfig.proxyUrl;
-      backendEnv.ALL_PROXY = params.proxyConfig.proxyUrl;
-      backendEnv.http_proxy = params.proxyConfig.proxyUrl;
-      backendEnv.https_proxy = params.proxyConfig.proxyUrl;
-      backendEnv.all_proxy = params.proxyConfig.proxyUrl;
-      if (params.proxyConfig.noProxy) {
-        backendEnv.NO_PROXY = params.proxyConfig.noProxy;
-        backendEnv.no_proxy = params.proxyConfig.noProxy;
-      }
-    } else if (params.proxyConfig.mode === "direct") {
-      // 显式置 undefined 覆盖 process.env 中继承的代理环境变量
-      backendEnv.HTTP_PROXY = undefined;
-      backendEnv.HTTPS_PROXY = undefined;
-      backendEnv.ALL_PROXY = undefined;
-      backendEnv.http_proxy = undefined;
-      backendEnv.https_proxy = undefined;
-      backendEnv.all_proxy = undefined;
-      backendEnv.NO_PROXY = undefined;
-      backendEnv.no_proxy = undefined;
-    }
-    if (params.executionEnv === "ssh" && params.sshHost) {
-      backendEnv.EQUAXIS_DESKTOP_SSH_HOST = params.sshHost;
-    } else if (process.env.EQUAXIS_DESKTOP_SSH_HOST !== undefined) {
-      backendEnv.EQUAXIS_DESKTOP_SSH_HOST = "";
-    }
-
-    const targetModel = params.model ?? this.sessionModels.get(params.sessionId);
-    const targetThinking = params.thinkingLevel ?? this.sessionThinkingLevels.get(params.sessionId);
-
-    const nowIsoStr = new Date().toISOString();
-    const nowMs = Date.now();
-    const runtime: ManagedSessionRuntime = {
-      sessionId: params.sessionId,
-      cwd: resolvedCwd,
-      sessionFile: params.sessionFile,
-      backendKind: params.backendKind,
-      backend,
-      unsubscribeEvents: () => {},
-      unsubscribeExit: () => {},
-      isRunning: false,
-      startedAt: nowIsoStr,
-      startedAtMs: nowMs,
-      runStartedAtMs: null,
-      lastRunElapsedMs: 0,
-      permissionMode: params.permissionMode,
-      executionEnv: params.executionEnv,
-      sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
-      connectorPolicySignature: params.connectorPolicySignature,
-      projectEnvSignature: params.projectEnvSignature,
-      proxySignature: params.proxySignature,
-      browserConfigSignature: params.browserConfigSignature,
-      currentModelLabel:
-        targetModel?.provider && targetModel?.modelId
-          ? `${targetModel.provider}/${targetModel.modelId}`
-          : undefined,
-      thinkingLevel: targetThinking
-    };
-
-    runtime.unsubscribeEvents = backend.onEvent((ev) => {
-      if (ev.type === "status") {
-        const nextRunning = Boolean(ev.isRunning);
-        if (nextRunning && !runtime.isRunning) {
-          runtime.runStartedAtMs = Date.now();
-        } else if (!nextRunning && runtime.isRunning) {
-          if (runtime.runStartedAtMs) {
-            runtime.lastRunElapsedMs = Math.max(0, Date.now() - runtime.runStartedAtMs);
-          }
-          runtime.runStartedAtMs = null;
-        }
-        runtime.isRunning = nextRunning;
-        if (!ev.isRunning && !runtime.sessionFile && backend.isAlive()) {
-          void backend
-            .getState()
-            .then((st) => {
-              if (this.runtimes.get(params.sessionId) !== runtime) return;
-              if (st?.sessionFile) {
-                runtime.sessionFile = st.sessionFile;
-                this.authorizedSessionPaths.add(path.resolve(st.sessionFile));
-                const mem = this.inMemorySessions.get(params.sessionId);
-                if (mem) {
-                  mem.path = st.sessionFile;
-                  mem.updatedAt = new Date().toISOString();
-                }
-              }
-            })
-            .catch(() => {
-              // ignore
-            });
-        }
-      } else if (ev.type === "message_start" && ev.modelLabel) {
-        runtime.currentModelLabel = ev.modelLabel;
-      }
-      this.emit(ev);
-    });
-
-    runtime.unsubscribeExit =
-      backend.onExit?.(() => {
-        if (this.runtimes.get(params.sessionId) !== runtime) return;
-        runtime.unsubscribeEvents();
-        runtime.unsubscribeExit();
-        this.runtimes.delete(params.sessionId);
-        if (runtime.isRunning) {
-          runtime.isRunning = false;
-          this.emit({ sessionId: params.sessionId, type: "status", isRunning: false });
-        }
-      }) ?? (() => {});
-
-    try {
-      await backend.start({
-        sessionId: params.sessionId,
-        cwd: resolvedCwd,
-        sessionFile: params.sessionFile,
-        permissionMode: params.permissionMode,
-        model: targetModel,
-        thinkingLevel: targetThinking,
-        executionEnv: params.executionEnv,
-        sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
-        env: backendEnv
-      });
-    } catch (err) {
-      runtime.unsubscribeEvents();
-      runtime.unsubscribeExit();
-      throw err;
-    }
-
-    this.runtimes.set(params.sessionId, runtime);
-    return runtime;
-  }
-
-  private async buildCodeReviewPrompt(cwd: string, extraInstructions: string): Promise<string> {
-    let diffSummary = "";
-    try {
-      const diff = await this.nativeClient.gitDiff({ cwd });
-      const lines: string[] = [];
-      for (const file of diff.files.slice(0, 20)) {
-        lines.push(`File: ${file.path} (${file.status}, +${file.added} -${file.removed})`);
-        for (const hunk of file.hunks.slice(0, 8)) {
-          lines.push(hunk.header);
-          for (const line of hunk.lines.slice(0, 60)) {
-            const prefix = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
-            lines.push(`${prefix}${line.content}`);
-          }
-        }
-      }
-      diffSummary = lines.join("\n").slice(0, 18000);
-    } catch {
-      try {
-        const { stdout } = await execFileAsync("git", ["diff", "--stat"], {
-          cwd,
-          windowsHide: true,
-          timeout: 3000
-        });
-        diffSummary = stdout.trim().slice(0, 12000);
-      } catch {
-        diffSummary = "";
-      }
-    }
-
-    return [
-      "Perform a focused senior-engineer code review of the current workspace changes.",
-      "Check correctness, edge cases, security boundaries, resource lifecycle, and missing tests.",
-      "Cite exact file paths and line numbers for every finding, ranked by severity (P0/P1/P2).",
-      extraInstructions ? `Additional user focus:\n${extraInstructions}` : "",
-      diffSummary
-        ? `Current diff context:\n\`\`\`diff\n${diffSummary}\n\`\`\``
-        : "Inspect `git status` and `git diff` in the workspace first."
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-  }
-
-  private buildRuntimeSnapshotForCwd(cwd: string) {
-    const policySnapshot = buildConnectorPolicySnapshot(this.connectorPoliciesFile);
-    const projectOverrides = readProjectRuntimeOverrides(cwd);
-    const desktopSettings = readDesktopSettings(this.settingsFile);
-    const proxySnapshot = buildProxyRuntimeSnapshot(desktopSettings);
-    const browserSnapshot = buildBrowserConfigSnapshot(desktopSettings, proxySnapshot.config);
-    return {
-      policySnapshot,
-      projectOverrides,
-      desktopSettings,
-      proxySnapshot,
-      browserSnapshot
-    };
+  async revokeSessionApprovalRule(params: {
+    sessionId?: string;
+    cwd?: string;
+    id?: string;
+    signature?: string;
+  }): Promise<{ ok: boolean; removed: number; rules: SessionApprovalRuleItem[] }> {
+    return await revokeSessionApprovalRuleOperation(this.runtimes, params);
   }
 
   async agentSend(params: {
@@ -1345,145 +443,27 @@ export class AgentBridge {
     sshHost?: string;
     backendKind?: AgentBackendKind | string;
   }): Promise<{ accepted: boolean; disposition?: string }> {
-    const executionEnv =
-      params.executionEnv !== undefined
-        ? validateExecutionEnv(params.executionEnv)
-        : (this.sessionExecutionEnvs.get(params.sessionId) ?? "local");
-    const sshHost =
-      params.sshHost !== undefined
-        ? validateSshHost(params.sshHost)
-        : this.sessionSshHosts.get(params.sessionId);
-
-    const modeCheck = await this.setPermissionMode({
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      mode: params.permissionMode
-    });
-    if (!modeCheck.ok) {
-      throw new Error(modeCheck.reason ?? `Permission mode "${params.permissionMode}" is denied`);
-    }
-
-    if (params.backendKind) {
-      this.sessionBackendKinds.set(params.sessionId, params.backendKind);
-    }
-    const backendKind = params.backendKind ?? this.getSessionBackendKind(params.sessionId);
-
-    this.sessionExecutionEnvs.set(params.sessionId, executionEnv);
-    if (sshHost !== undefined || params.sshHost !== undefined) {
-      this.sessionSshHosts.set(params.sessionId, sshHost);
-    }
-
-    if (params.model?.provider && params.model?.modelId) {
-      this.sessionModels.set(params.sessionId, params.model);
-    }
-    if (params.thinkingLevel) {
-      this.sessionThinkingLevels.set(params.sessionId, params.thinkingLevel);
-    }
-
-    const { policySnapshot, projectOverrides, desktopSettings, proxySnapshot, browserSnapshot } =
-      this.buildRuntimeSnapshotForCwd(params.cwd);
-    const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
-    const prevRuntime = this.runtimes.get(params.sessionId) ?? null;
-    const runtime = await this.ensureRuntime({
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      sessionFile: params.sessionFile,
-      backendKind,
-      permissionMode: modeCheck.mode,
-      executionEnv,
-      sshHost: effectiveSshHost,
-      connectorPolicySignature: policySnapshot.signature,
-      connectorPoliciesJson: policySnapshot.json,
-      projectEnvSignature: projectOverrides.envSignature,
-      projectEnv: projectOverrides.env,
-      proxySignature: proxySnapshot.signature,
-      proxyConfig: proxySnapshot.config,
-      browserConfigSignature: browserSnapshot.signature,
-      browserConfigJson: browserSnapshot.json,
-      model: params.model,
-      thinkingLevel: params.thinkingLevel
-    });
-    const reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
-
-    if (reusedRuntime && params.model?.provider && params.model?.modelId && runtime.backend.setModel) {
-      const targetLabel = `${params.model.provider}/${params.model.modelId}`;
-      if (runtime.currentModelLabel !== targetLabel) {
-        try {
-          await runtime.backend.setModel(params.model.provider, params.model.modelId);
-          runtime.currentModelLabel = targetLabel;
-        } catch {
-          // ignore if runtime rejects switch mid-stream
-        }
-      }
-    }
-    if (
-      reusedRuntime &&
-      params.thinkingLevel &&
-      runtime.thinkingLevel !== params.thinkingLevel &&
-      runtime.backend.setThinkingLevel
-    ) {
-      try {
-        await runtime.backend.setThinkingLevel(params.thinkingLevel);
-        runtime.thinkingLevel = params.thinkingLevel;
-      } catch {
-        // ignore unsupported thinking level
-      }
-    }
-
-    const trimmed = params.message.trim();
-    let outgoing = params.message;
-    if (trimmed === "/code-review" || trimmed.startsWith("/code-review ")) {
-      const rest = trimmed.slice("/code-review".length).trim();
-      outgoing = await this.buildCodeReviewPrompt(params.cwd, rest);
-    }
-
-    const reviewBlock = formatInlineReviewCommentsForPrompt(params.reviewComments);
-    if (reviewBlock) {
-      outgoing = `${outgoing}\n\n${reviewBlock}`;
-    }
-
-    const prefParts: string[] = [];
-    if (desktopSettings.profile.globalInstructions.trim()) {
-      prefParts.push(`User instructions:\n${desktopSettings.profile.globalInstructions.trim()}`);
-    }
-    if (desktopSettings.cowork.globalInstructions.trim()) {
-      prefParts.push(`Cowork instructions:\n${desktopSettings.cowork.globalInstructions.trim()}`);
-    }
-    if (projectOverrides.instructions) {
-      prefParts.push(`Project instructions:\n${projectOverrides.instructions}`);
-    }
-    if (desktopSettings.code.outputStyle !== "default") {
-      const styleGuide: Record<string, string> = {
-        concise: "Keep responses terse, direct, and minimal.",
-        detailed: "Provide thorough explanations, edge cases, and structured rationale.",
-        technical: "Use precise engineering terminology, symbols, and verification commands."
-      };
-      prefParts.push(
-        `Preferred output style (${desktopSettings.code.outputStyle}): ${styleGuide[desktopSettings.code.outputStyle] ?? ""}`
-      );
-    }
-    if (!desktopSettings.code.summaryAndNextSteps) {
-      prefParts.push("Do not append a trailing summary or suggested next steps section.");
-    }
-    if (prefParts.length > 0) {
-      outgoing = `<equaxis_user_preferences>\n${prefParts.join("\n\n")}\n</equaxis_user_preferences>\n\n${outgoing}`;
-    }
-
-    if (modeCheck.mode === "plan") {
-      outgoing = `${buildPlanModeSystemConstraint()}\n\nUser request:\n${outgoing}`;
-    }
-
-    const streamingBehavior = runtime.isRunning ? "steer" : undefined;
-    const rpcImages = sanitizePromptImages(params.images);
-    const result = await runtime.backend.prompt({
-      message: outgoing,
-      images: rpcImages.length > 0 ? rpcImages : undefined,
-      streamingBehavior
-    });
-    return {
-      accepted: true,
-      disposition: result.disposition ?? "started"
-    };
+    return await agentSendOperation(
+      {
+        nativeClient: this.nativeClient,
+        runtimes: this.runtimes,
+        sessionModels: this.sessionModels,
+        sessionThinkingLevels: this.sessionThinkingLevels,
+        sessionExecutionEnvs: this.sessionExecutionEnvs,
+        sessionSshHosts: this.sessionSshHosts,
+        sessionBackendKinds: this.sessionBackendKinds,
+        connectorPoliciesFile: this.connectorPoliciesFile,
+        settingsFile: this.settingsFile,
+        mcpServersFile: this.mcpServersFile,
+        hooksGlobalFile: this.hooksGlobalFile,
+        userSkillsDir: this.userSkillsDir,
+        getSessionBackendKind: (id) => this.getSessionBackendKind(id),
+        setPermissionMode: (p) => this.setPermissionMode(p),
+        emit: (ev) => this.emit(ev),
+        getRuntimeCoordinatorContext: () => this.getRuntimeCoordinatorContext()
+      },
+      params
+    );
   }
 
   /**
@@ -1508,10 +488,22 @@ export class AgentBridge {
     const permissionMode =
       params.permissionMode ?? this.getSessionPermissionMode(params.sessionId);
 
-    const { policySnapshot, projectOverrides, proxySnapshot, browserSnapshot } =
-      this.buildRuntimeSnapshotForCwd(params.cwd);
+    const {
+      policySnapshot,
+      projectOverrides,
+      proxySnapshot,
+      browserSnapshot,
+      runtimeConfigSignature
+    } = buildRuntimeSnapshotForCwd({
+      cwd: params.cwd,
+      connectorPoliciesFile: this.connectorPoliciesFile,
+      settingsFile: this.settingsFile,
+      mcpServersFile: this.mcpServersFile,
+      hooksGlobalFile: this.hooksGlobalFile,
+      userSkillsDir: this.userSkillsDir
+    });
 
-    await this.ensureRuntime({
+    await ensureRuntimeOperation(this.getRuntimeCoordinatorContext(), {
       sessionId: params.sessionId,
       cwd: params.cwd,
       sessionFile: params.sessionFile,
@@ -1526,7 +518,8 @@ export class AgentBridge {
       proxySignature: proxySnapshot.signature,
       proxyConfig: proxySnapshot.config,
       browserConfigSignature: browserSnapshot.signature,
-      browserConfigJson: browserSnapshot.json
+      browserConfigJson: browserSnapshot.json,
+      runtimeConfigSignature
     });
   }
 
@@ -1543,7 +536,7 @@ export class AgentBridge {
           await client.abortSession(params.sessionId);
         }
       } catch {
-        // 远端会话不存在或未运行时静默忽略
+        return;
       }
     }
   }
@@ -1564,253 +557,88 @@ export class AgentBridge {
     provider: string;
     modelId: string;
   }): Promise<void> {
+    const prevModel = this.sessionModels.get(params.sessionId);
+    const runtime = this.runtimes.get(params.sessionId);
+    if (runtime) {
+      if (!runtime.backend.setModel) {
+        if (runtime.backend.isAlive()) {
+          throw new Error(
+            `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换模型，请新建会话以应用新模型`
+          );
+        }
+      } else {
+        try {
+          await runtime.backend.setModel(params.provider, params.modelId);
+          runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
+        } catch (err) {
+          if (prevModel) {
+            this.sessionModels.set(params.sessionId, prevModel);
+          } else {
+            this.sessionModels.delete(params.sessionId);
+          }
+          throw err;
+        }
+      }
+    }
     this.sessionModels.set(params.sessionId, {
       provider: params.provider,
       modelId: params.modelId
     });
-    const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime || !runtime.backend.setModel) return;
-    await runtime.backend.setModel(params.provider, params.modelId);
-    runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
   }
 
   async agentSetThinkingLevel(params: { sessionId: string; level: string }): Promise<void> {
-    this.sessionThinkingLevels.set(params.sessionId, params.level);
+    const prevLevel = this.sessionThinkingLevels.get(params.sessionId);
     const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime || !runtime.backend.setThinkingLevel) return;
-    await runtime.backend.setThinkingLevel(params.level);
-    runtime.thinkingLevel = params.level;
+    if (runtime) {
+      if (!runtime.backend.setThinkingLevel) {
+        if (runtime.backend.isAlive()) {
+          throw new Error(
+            `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换思考深度，请新建会话以应用新设置`
+          );
+        }
+      } else {
+        try {
+          await runtime.backend.setThinkingLevel(params.level);
+          runtime.thinkingLevel = params.level;
+        } catch (err) {
+          if (prevLevel !== undefined) {
+            this.sessionThinkingLevels.set(params.sessionId, prevLevel);
+          } else {
+            this.sessionThinkingLevels.delete(params.sessionId);
+          }
+          throw err;
+        }
+      }
+    }
+    this.sessionThinkingLevels.set(params.sessionId, params.level);
   }
 
   async modelsList(opts?: { cwd?: string }): Promise<ModelDescriptor[]> {
-    const merged = new Map<string, ModelDescriptor>();
-    const homeDir = this.piAgentHomeDir ?? os.homedir();
-    const addModel = (m: ModelDescriptor) => {
-      const key = `${m.provider}::${m.id}`;
-      const prev = merged.get(key);
-      if (!prev) {
-        merged.set(key, m);
-        return;
-      }
-      merged.set(key, {
-        ...prev,
-        ...m,
-        name: m.name || prev.name,
-        contextWindow: m.contextWindow ?? prev.contextWindow,
-        reasoning: m.reasoning ?? prev.reasoning
-      });
-    };
-
-    // 优先询问运行中的活跃后端，若无活跃进程则回落根仓模型目录
-    let loadedFromRuntime = false;
-    for (const runtime of this.runtimes.values()) {
-      if (!runtime.backend.getAvailableModels) continue;
-      try {
-        const models = await runtime.backend.getAvailableModels();
-        if (Array.isArray(models) && models.length > 0) {
-          for (const m of models) {
-            addModel(m);
-          }
-          loadedFromRuntime = true;
-          break;
-        }
-      } catch {
-        // try next or fallback to local catalog
-      }
-    }
-
-    if (!loadedFromRuntime) {
-      try {
-        const modelSlots = await importRepoModule<{
-          loadModelCatalog: (
-            homeDir?: string
-          ) => Map<string, Map<string, { name?: string | null }>>;
-        }>("src/model-slots.mjs", this.repoRoot);
-        const catalog = modelSlots.loadModelCatalog(homeDir);
-        for (const [provider, models] of catalog.entries()) {
-          for (const [id, info] of models.entries()) {
-            addModel({
-              provider,
-              id,
-              name: info?.name || id
-            });
-          }
-        }
-      } catch {
-        // ignore catalog read errors
-      }
-    }
-
-    // 始终叠加用户最新在 ~/.pi/agent/models.json 新增/修改的自定义模型（无需重启运行中 Agent）
-    const userModels = readUserDefinedModels(homeDir);
-    const userDefinedKeys = new Set<string>();
-    for (const userModel of userModels) {
-      userDefinedKeys.add(`${userModel.provider}::${userModel.id}`);
-      addModel(userModel);
-    }
-
-    // 读取已完成配置的服务商与工作区默认主模型，确保默认模型与自定义模型永不被尾部截断丢弃
-    const configuredProviders = readConfiguredProviderIds(homeDir);
-    const defaultMain = readDefaultMainModel(opts?.cwd, homeDir);
-    if (defaultMain) {
-      const defaultKey = `${defaultMain.provider}::${defaultMain.id}`;
-      if (!merged.has(defaultKey)) {
-        addModel({
-          provider: defaultMain.provider,
-          id: defaultMain.id,
-          name: defaultMain.id
-        });
-      }
-    }
-
-    const defaultModels: ModelDescriptor[] = [];
-    const configuredCustomModels: ModelDescriptor[] = [];
-    const configuredBuiltinModels: ModelDescriptor[] = [];
-    const unconfiguredModels: ModelDescriptor[] = [];
-
-    for (const item of merged.values()) {
-      if (defaultMain && item.provider === defaultMain.provider && item.id === defaultMain.id) {
-        defaultModels.push(item);
-        continue;
-      }
-      const key = `${item.provider}::${item.id}`;
-      if (userDefinedKeys.has(key)) {
-        configuredCustomModels.push(item);
-      } else if (configuredProviders.has(item.provider)) {
-        configuredBuiltinModels.push(item);
-      } else {
-        unconfiguredModels.push(item);
-      }
-    }
-
-    return [
-      ...defaultModels,
-      ...configuredCustomModels,
-      ...configuredBuiltinModels,
-      ...unconfiguredModels.slice(0, 260)
-    ];
+    return await modelsListOperation(
+      {
+        repoRoot: this.repoRoot,
+        piAgentHomeDir: this.piAgentHomeDir,
+        runtimes: this.runtimes
+      },
+      opts
+    );
   }
 
   async commandsList(params: { cwd: string }): Promise<SlashCommandItem[]> {
-    const byName = new Map<string, SlashCommandItem>();
-
-    // 内置桌面快捷斜杠命令
-    byName.set("code-review", {
-      name: "code-review",
-      description: "Review workspace git diff with Equaxis senior review checklist",
-      source: "builtin"
-    });
-    byName.set("compact", {
-      name: "compact",
-      description: "Compact conversation context to free token budget",
-      source: "builtin"
-    });
-
-    // 若该 cwd 有活跃后端会话，优先收集真实扩展/模板/技能命令
-    const resolvedCwd = path.resolve(params.cwd);
-    for (const runtime of this.runtimes.values()) {
-      if (path.resolve(runtime.cwd) !== resolvedCwd || !runtime.backend.getCommands) continue;
-      try {
-        const cmds = await runtime.backend.getCommands();
-        for (const cmd of cmds) {
-          byName.set(cmd.name, cmd);
-        }
-      } catch {
-        // ignore and supplement from contracts
-      }
-    }
-
-    // 通过 src/runtime-profiles.mjs 与 contracts.json 计算当前工作区实际激活的扩展命令
-    try {
-      const [config, profilesMod] = await Promise.all([
-        this.services.loadConfigSafe(resolvedCwd),
-        importRepoModule<{
-          profileExtensionSelection: (
-            profile: string,
-            selection?: { enabled?: string[]; disabled?: string[] }
-          ) => { enabled: string[] } | null;
-        }>("src/runtime-profiles.mjs", this.repoRoot).catch(() => null)
-      ]);
-      const profile = String(config?.runtime?.profile ?? "standard");
-      const selection = profilesMod
-        ? profilesMod.profileExtensionSelection(profile, config?.extensions)
-        : { enabled: [] };
-
-      const manifestRel = String(config?.extensions?.manifest ?? ".pi/extensions/contracts.json");
-      const manifestPath = path.resolve(this.repoRoot, manifestRel);
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
-        extensions?: Array<{ id?: string; failureMode?: string; provides?: string[] }>;
-      };
-
-      const disabled = new Set<string>(
-        Array.isArray(config?.extensions?.disabled) ? config.extensions.disabled : []
-      );
-      const enabledSet = selection ? new Set<string>(selection.enabled) : null;
-
-      for (const ext of manifest.extensions ?? []) {
-        if (!ext.id || disabled.has(ext.id)) continue;
-        if (selection === null) {
-          if (ext.failureMode !== "fatal") continue;
-        } else if (profile !== "full" && enabledSet && enabledSet.size > 0) {
-          if (!enabledSet.has(ext.id) && ext.failureMode !== "fatal") continue;
-        }
-
-        for (const cap of ext.provides ?? []) {
-          if (!cap.startsWith("command:")) continue;
-          const cmdName = cap.slice("command:".length);
-          if (!byName.has(cmdName)) {
-            byName.set(cmdName, {
-              name: cmdName,
-              description: `Equaxis ${ext.id} command`,
-              source: "extension"
-            });
-          }
-        }
-      }
-    } catch {
-      // ignore missing manifest
-    }
-
-    return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return await commandsListOperation(
+      {
+        repoRoot: this.repoRoot,
+        services: this.services,
+        runtimes: this.runtimes
+      },
+      params
+    );
   }
 
-  /**
-   * 仅停止指定会话的运行中子进程（迁移前释放文件占用，保留内存索引）。
-   */
   async stopSessionRuntime(sessionId: string): Promise<void> {
-    const starting = this.startingRuntimes.get(sessionId);
-    if (starting) {
-      this.startingRuntimes.delete(sessionId);
-      try {
-        const rt = await starting;
-        await this.stopRuntimeEntry(rt);
-      } catch {
-        // ignore startup failure during cleanup
-      }
-    }
-
-    const runtime = this.runtimes.get(sessionId);
-    if (runtime) {
-      this.runtimes.delete(sessionId);
-      await this.stopRuntimeEntry(runtime, true);
-      return;
-    }
-
-    if (this.resolveManagedHubConfig().enabled || this.hubClientInstance) {
-      try {
-        const client = this.getOrCreateHubClient();
-        if (this.hubClientInstance || (await client.isRunning())) {
-          await client.stopSession(sessionId);
-        }
-      } catch {
-        // 远端会话未在 Hub 运行时静默忽略
-      }
-    }
+    await stopSessionRuntimeOperation(this.getRuntimeCoordinatorContext(), sessionId);
   }
 
-  /**
-   * 停止并清理指定会话关联的运行中进程及内存缓存（永久删除前调用）。
-   */
   async stopAndForgetSession(sessionId: string): Promise<void> {
     await this.stopSessionRuntime(sessionId);
 
@@ -1828,9 +656,6 @@ export class AgentBridge {
     this.sessionBackendKinds.delete(sessionId);
   }
 
-  /**
-   * 同步更新已迁移会话在桥接层中的授权路径与内存 cwd 索引。
-   */
   updateSessionPathAndCwd(
     sessionId: string,
     oldPath: string,
@@ -1849,132 +674,16 @@ export class AgentBridge {
     }
   }
 
-  /**
-   * 汇总当前后台运行中或由 Hub Daemon 托管的会话快照与待审批列表。
-   */
   async getBackgroundTasksSnapshot(): Promise<BackgroundTasksSnapshot> {
-    const hubConfig = this.resolveManagedHubConfig();
-    let hubSessions: HubSessionSummary[] = [];
-    if (hubConfig.enabled || this.hubClientInstance) {
-      try {
-        const client = this.getOrCreateHubClient();
-        if (this.hubClientInstance || (await client.isRunning())) {
-          hubSessions = await client.listSessions();
-        }
-      } catch {
-        hubSessions = [];
-      }
-    }
-
-    const bySession = new Map<string, BackgroundTaskSessionSummary>();
-
-    for (const hs of hubSessions) {
-      const pendingApprovals: BackgroundApprovalItem[] = (hs.pendingApprovals ?? []).map((item) => ({
-        id: String(item.id || item.approvalId || ""),
-        toolName: String(item.toolName ?? "tool"),
-        summary: String(item.summary ?? ""),
-        risk: String(item.risk ?? "high"),
-        createdAt: String(item.createdAt ?? new Date().toISOString()),
-        status: String(item.status ?? "pending"),
-        sessionId: hs.sessionId,
-        cwd: hs.cwd
-      }));
-      bySession.set(hs.sessionId, {
-        sessionId: hs.sessionId,
-        cwd: hs.cwd,
-        status: hs.status,
-        isRunning: Boolean(hs.isRunning),
-        startedAt: hs.startedAt,
-        elapsedMs: Math.max(0, Number(hs.elapsedMs ?? 0)),
-        lastCursor: Number(hs.lastCursor ?? 0),
-        managedByHub: true,
-        detached: Boolean(hs.detached),
-        pendingApprovals,
-        pendingApprovalCount: pendingApprovals.length
-      });
-    }
-
-    for (const runtime of this.runtimes.values()) {
-      const localApprovals: BackgroundApprovalItem[] = (
-        runtime.backend.getPendingApprovals?.() ?? []
-      ).map((item) => ({
-        ...item,
-        sessionId: runtime.sessionId,
-        cwd: runtime.cwd
-      }));
-
-      const existing = bySession.get(runtime.sessionId);
-      if (existing) {
-        const seenIds = new Set(existing.pendingApprovals.map((a) => a.id));
-        for (const item of localApprovals) {
-          if (!seenIds.has(item.id)) {
-            seenIds.add(item.id);
-            existing.pendingApprovals.push(item);
-          }
-        }
-        existing.pendingApprovalCount = existing.pendingApprovals.length;
-        const localCursor = runtime.backend.getLastCursor?.() ?? 0;
-        if (localCursor > existing.lastCursor) {
-          existing.lastCursor = localCursor;
-        }
-        continue;
-      }
-
-      const elapsedMs = runtime.isRunning
-        ? Math.max(0, Date.now() - (runtime.runStartedAtMs ?? runtime.startedAtMs))
-        : runtime.lastRunElapsedMs > 0
-          ? runtime.lastRunElapsedMs
-          : Math.max(0, Date.now() - runtime.startedAtMs);
-      const managedByHub = runtime.backendKind === "hub";
-      const status =
-        localApprovals.length > 0
-          ? "waiting_approval"
-          : runtime.isRunning
-            ? "running"
-            : "idle";
-
-      bySession.set(runtime.sessionId, {
-        sessionId: runtime.sessionId,
-        cwd: runtime.cwd,
-        status,
-        isRunning: runtime.isRunning,
-        startedAt: runtime.startedAt,
-        elapsedMs,
-        lastCursor: runtime.backend.getLastCursor?.() ?? 0,
-        managedByHub,
-        detached: false,
-        pendingApprovals: localApprovals,
-        pendingApprovalCount: localApprovals.length
-      });
-    }
-
-    const sessions = [...bySession.values()];
-    const pendingApprovals: BackgroundApprovalItem[] = [];
-    const seenApprovalKeys = new Set<string>();
-    for (const sess of sessions) {
-      for (const item of sess.pendingApprovals) {
-        const key = `${item.sessionId}::${item.id}`;
-        if (seenApprovalKeys.has(key)) continue;
-        seenApprovalKeys.add(key);
-        pendingApprovals.push(item);
-      }
-    }
-
-    return {
-      managedByHub: hubConfig.enabled || sessions.some((s) => s.managedByHub),
-      sessions,
-      pendingApprovals,
-      pendingApprovalCount: pendingApprovals.length,
-      totalRunning: sessions.filter((s) => s.isRunning).length,
-      totalPendingApprovals: pendingApprovals.length,
-      latestCursor: this.eventBuffer.getLatestCursor(),
-      updatedAt: new Date().toISOString()
-    };
+    return await getBackgroundTasksSnapshotOperation({
+      runtimes: this.runtimes,
+      eventBuffer: this.eventBuffer,
+      resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
+      hasHubClient: () => Boolean(this.hubClientInstance),
+      getOrCreateHubClient: () => this.getOrCreateHubClient()
+    });
   }
 
-  /**
-   * 跨本地活跃后端与 Hub 托管会话解决指定后台待审批请求。
-   */
   async resolveBackgroundApproval(
     approvalId: string,
     decision: "approve" | "deny",
@@ -1985,99 +694,20 @@ export class AgentBridge {
     decision: "approve" | "deny";
     sessionId?: string;
   }> {
-    const cleanId = String(approvalId ?? "").trim();
-    if (!cleanId) {
-      return { ok: false, approvalId: cleanId, decision };
-    }
-
-    const targetRuntimes = sessionId
-      ? [this.runtimes.get(sessionId)].filter((r): r is ManagedSessionRuntime => Boolean(r))
-      : [...this.runtimes.values()];
-
-    for (const runtime of targetRuntimes) {
-      const backend = runtime.backend as AgentBackend & {
-        resolveApprovalRemote?: (id: string, d: "approve" | "deny") => Promise<boolean>;
-      };
-      if (typeof backend.resolveApprovalRemote === "function") {
-        const ok = await backend.resolveApprovalRemote(cleanId, decision).catch(() => false);
-        if (ok) {
-          return { ok: true, approvalId: cleanId, decision, sessionId: runtime.sessionId };
-        }
-      } else if (runtime.backend.resolveApprovalDialog?.(cleanId, decision)) {
-        return { ok: true, approvalId: cleanId, decision, sessionId: runtime.sessionId };
-      }
-    }
-
-    const hubConfig = this.resolveManagedHubConfig();
-    if (hubConfig.enabled || this.hubClientInstance) {
-      try {
-        const client = this.getOrCreateHubClient();
-        if (this.hubClientInstance || (await client.isRunning())) {
-          const res = await client.resolveApproval({
-            approvalId: cleanId,
-            decision,
-            ...(sessionId ? { sessionId } : {})
-          });
-          return {
-            ok: Boolean(res.ok),
-            approvalId: cleanId,
-            decision,
-            sessionId: res.sessionId ?? sessionId
-          };
-        }
-      } catch (err) {
-        if ((err as { status?: number })?.status !== 404) {
-          throw err;
-        }
-      }
-    }
-
-    return { ok: false, approvalId: cleanId, decision, ...(sessionId ? { sessionId } : {}) };
+    return await resolveBackgroundApprovalOperation(
+      {
+        runtimes: this.runtimes,
+        resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
+        hasHubClient: () => Boolean(this.hubClientInstance),
+        getOrCreateHubClient: () => this.getOrCreateHubClient()
+      },
+      approvalId,
+      decision,
+      sessionId
+    );
   }
 
   async dispose(options?: { detachOnly?: boolean }): Promise<void> {
-    const hubConfig = this.resolveManagedHubConfig();
-    const shouldDetachOnly = hubConfig.enabled && (options?.detachOnly ?? hubConfig.detachOnQuit);
-
-    const startingEntries = [...this.startingRuntimes.values()];
-    this.startingRuntimes.clear();
-    const entries = [...this.runtimes.values()];
-    this.runtimes.clear();
-
-    const cleanupRuntime = async (runtime: ManagedSessionRuntime): Promise<void> => {
-      runtime.unsubscribeEvents();
-      runtime.unsubscribeExit();
-      if (shouldDetachOnly) {
-        if (typeof runtime.backend.detach === "function") {
-          await runtime.backend.detach();
-          return;
-        }
-        if (runtime.backendKind === "hub") {
-          await runtime.backend.stop();
-          return;
-        }
-      }
-      await runtime.backend.stop({ terminateRemote: !shouldDetachOnly });
-    };
-
-    await Promise.all([
-      ...entries.map((runtime) => cleanupRuntime(runtime)),
-      ...startingEntries.map(async (promise) => {
-        try {
-          const runtime = await promise;
-          await cleanupRuntime(runtime);
-        } catch {
-          // ignore failed startup during dispose
-        }
-      })
-    ]);
-
-    if (
-      shouldDetachOnly &&
-      this.hubClientInstance &&
-      entries.every((r) => typeof r.backend.detach !== "function")
-    ) {
-      await this.hubClientInstance.detach([]).catch(() => {});
-    }
+    await disposeRuntimesOperation(this.getRuntimeCoordinatorContext(), options);
   }
 }

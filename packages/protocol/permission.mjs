@@ -32,8 +32,8 @@ export const PERMISSION_MODES = [
     id: "dontAsk",
     label: "Don't Ask",
     labelZh: "静默拒批",
-    description: "Headless-strict: rejects any operation requiring interactive approval.",
-    descriptionZh: "严格无头模式：自动拒绝所有需要人工审批的高风险动作。"
+    description: "Headless-strict: auto-denies any operation requiring interactive approval (edits, non-allowlisted shell, and high-risk calls).",
+    descriptionZh: "严格无头模式：只放行只读与低风险白名单操作，自动拒绝所有需要人工审批的操作（含文件写入与非白名单命令）。"
   },
   {
     id: "bypass",
@@ -72,38 +72,380 @@ export const RISK = Object.freeze({
  * 真正提供进程级/内核级边界隔离的沙箱后端（显式不含无内核隔离的 ssh）。
  */
 export const ISOLATED_SANDBOX_BACKENDS = Object.freeze([
-  "bwrap",
-  "seatbelt",
-  "windows-restricted-token",
-  "windows-appcontainer",
-  "container",
-  "docker",
-  "podman",
-  "microvm",
-  "firecracker"
+  "bwrap", "seatbelt", "windows-restricted-token", "windows-appcontainer",
+  "container", "docker", "podman", "microvm", "firecracker"
 ]);
 
 export const PLAN_READ_ONLY_TOOLS = new Set([
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "ast_inspect",
-  "tool_search",
-  "tool_schedule",
-  "advisor_consult",
-  "web_crawl",
-  "search",
-  "crawl",
-  "scrape",
-  "code_graph_query",
-  "wiki_search",
-  "wiki_graph",
-  "goal_status"
+  "read", "grep", "find", "ls", "ast_inspect", "tool_search", "tool_schedule",
+  "advisor_consult", "web_crawl", "search", "crawl", "scrape",
+  "code_graph_query", "wiki_search", "wiki_graph", "goal_status"
 ]);
 
-export const MUTATING_SHELL_HINTS_RE =
-  /\b(git\s+(add|commit|push|pull|merge|rebase|cherry-pick|reset|clean|checkout|restore|switch|stash|branch\s+-[dDmM]|tag\s+-[dD]|worktree\s+(add|remove|prune))|npm\s+(install|i|ci|uninstall|update|publish|run|exec)|pnpm\s+(add|install|remove|update)|yarn\s+(add|install|remove)|cargo\s+(add|install|build|run|test)|pip\s+(install|uninstall)|rm|del|rmdir|rd|mv|move|cp|copy|mkdir|touch|truncate|chmod|chown|sed\s+-i|tee)\b/i;
+const SHELL_TOOL_NAMES = new Set(["bash", "powershell", "pwsh"]);
+
+const PLAN_MUTATING_COMMANDS = new Set([
+  "rm", "del", "erase", "rmdir", "rd", "mv", "move", "cp", "copy",
+  "xcopy", "robocopy", "mklink", "ren", "rename", "mkdir", "md", "touch",
+  "truncate", "shred", "ln", "install", "chmod", "chown", "chgrp",
+  "rsync", "tee", "dd", "unlink",
+  "remove-item", "ri", "set-content", "sc", "add-content", "ac",
+  "clear-content", "clc", "out-file", "new-item", "ni", "copy-item", "cpi",
+  "move-item", "mi", "rename-item", "rni", "set-item", "si",
+  "remove-itemproperty", "rp", "set-itemproperty", "sp",
+  "clear-itemproperty", "clp", "new-itemproperty",
+  "export-csv", "epcsv", "export-clixml", "export-alias",
+  "invoke-expression", "iex", "eval", "exec", "source",
+  "start-process", "saps", "stop-process", "spps", "kill", "pkill", "killall",
+  "stop-computer", "restart-computer", "shutdown", "reboot", "halt", "poweroff",
+  "format", "format-volume", "clear-disk", "initialize-disk",
+  "mkfs", "diskpart", "fdisk", "parted", "reg", "set-executionpolicy",
+  "sudo", "su", "doas", "pkexec", "runas",
+  "bash", "sh", "zsh", "dash", "ash", "ksh", "mksh", "fish",
+  "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe",
+  "foreach-object", "foreach", "%",
+  "apt", "apt-get", "brew", "winget", "choco", "scoop",
+  "make", "cmake", "docker", "podman", "kubectl", "terraform", "helm",
+  "ansible", "systemctl", "service", "crontab", "schtasks"
+]);
+
+const PLAN_SAFE_GIT_SUBCOMMANDS = new Set([
+  "status", "log", "diff", "show", "rev-parse", "ls-files",
+  "ls-tree", "describe", "shortlog", "blame", "grep"
+]);
+
+const PLAN_GIT_VALUE_FLAGS = new Set([
+  "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"
+]);
+const PLAN_GIT_VALUE_PREFIXES = [
+  "--git-dir=", "--work-tree=", "--namespace=", "--super-prefix=", "--config-env="
+];
+const PLAN_GIT_BOOL_FLAGS = new Set([
+  "--no-pager", "--literal-pathspecs", "--no-optional-locks", "--paginate", "-P", "-p",
+  "--bare", "--no-replace-objects", "--icase-pathspecs", "--glob-pathspecs", "--noglob-pathspecs"
+]);
+const PLAN_DANGEROUS_GIT_C_RE =
+  /^(?:alias\.|core\.fsmonitor|core\.pager|core\.sshcommand|core\.editor|core\.askpass|diff\.external|credential\.|pager\.|protocol\.|uploadpack\.|receivepack\.)/i;
+
+const PLAN_RUNTIME_OR_PKG_COMMANDS = new Set([
+  "npm", "pnpm", "yarn", "npx", "cargo", "pip", "pip3",
+  "node", "nodejs", "python", "python3", "python2", "py",
+  "rustc", "ruby", "perl", "php", "deno", "bun"
+]);
+
+const PLAN_FIND_VALUE_PREDICATES = new Set([
+  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename",
+  "-regex", "-iregex", "-lname", "-ilname", "-type", "-maxdepth", "-mindepth"
+]);
+
+const PLAN_SEPARATORS = new Set([" ", "\t", "\n", "\r", ";", "&", "|", "<", ">", "(", ")", "{", "}"]);
+
+function deobfuscateBackticks(text) {
+  let out = "";
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "`" && i + 1 < text.length) {
+      i += 1;
+      out += text[i];
+    } else {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
+function normalizeCmdBase(raw) {
+  const clean = deobfuscateBackticks(String(raw ?? "")).trim();
+  if (!clean) return "";
+  const tail = clean.includes("/") || clean.includes("\\") ? (clean.split(/[\\/]/).pop() ?? clean) : clean;
+  return tail.toLowerCase();
+}
+
+function isPlanReadOnlyGit(args) {
+  if (args.length === 0) return true;
+  let idx = 0;
+  while (idx < args.length) {
+    const arg = args[idx];
+    if (arg === "--") return false;
+    if (arg === "--version" || arg === "--help" || arg === "-v" || arg === "-h") {
+      return idx === args.length - 1;
+    }
+    if (PLAN_GIT_VALUE_FLAGS.has(arg)) {
+      if (idx + 1 >= args.length) return false;
+      if (arg === "-c" && PLAN_DANGEROUS_GIT_C_RE.test(String(args[idx + 1] ?? "").trim())) return false;
+      idx += 2;
+      continue;
+    }
+    if ((arg.startsWith("-C") || arg.startsWith("-c")) && arg.length > 2) {
+      if (arg.startsWith("-c") && PLAN_DANGEROUS_GIT_C_RE.test(arg.slice(2).trim())) return false;
+      idx += 1;
+      continue;
+    }
+    if (PLAN_GIT_VALUE_PREFIXES.some((p) => arg.startsWith(p))) {
+      idx += 1;
+      continue;
+    }
+    if (PLAN_GIT_BOOL_FLAGS.has(arg)) {
+      idx += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) return false;
+    break;
+  }
+  if (idx >= args.length) return false;
+  const sub = args[idx].toLowerCase();
+  const rest = args.slice(idx + 1);
+  for (const arg of rest) {
+    if (arg === "--") break;
+    const low = arg.toLowerCase();
+    if (low === "--output" || low.startsWith("--output=") || low === "--ext-diff") return false;
+  }
+  if (PLAN_SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
+  if (sub === "branch" || sub === "tag") {
+    let hasList = false;
+    const mutShort = sub === "branch" ? /^-[a-zA-Z]*[dDmMfCu]/ : /^-[a-zA-Z]*[dDasufmFe]/;
+    const mutLong = sub === "branch"
+      ? new Set(["--delete", "--move", "--copy", "--force", "--create-reflog", "--edit-description", "--set-upstream-to", "--unset-upstream", "--track", "--no-track"])
+      : new Set(["--delete", "--annotate", "--sign", "--local-user", "--force", "--file", "--edit", "--cleanup", "--create-reflog"]);
+    for (let i = 0; i < rest.length; i += 1) {
+      const a = rest[i];
+      if (!a) continue;
+      if (a === "--") return false;
+      if (a.startsWith("-")) {
+        const flag = a.split("=")[0];
+        if (mutLong.has(flag)) return false;
+        if (flag.startsWith("--")) {
+          if (flag === "--list" || (sub === "tag" && flag === "--verify")) hasList = true;
+          continue;
+        }
+        if (mutShort.test(flag)) return false;
+        if (flag.includes("l") || (sub === "tag" && flag.includes("v"))) hasList = true;
+        continue;
+      }
+      if (!hasList) return false;
+    }
+    return true;
+  }
+  if (sub === "remote") return !rest.some((p) => /^(add|remove|rm|set-url|rename|prune|update)$/i.test(p));
+  if (sub === "config") return rest.length <= 1 || rest.some((p) => p === "--list" || p === "--get" || p === "--get-all" || p === "-l");
+  return false;
+}
+
+function isPlanSegmentMutating(tokens) {
+  if (tokens.length === 0) return false;
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok.quoted && /^[A-Za-z_][A-Za-z0-9_]*\+?=.*/.test(tok.text)) {
+      idx += 1;
+      continue;
+    }
+    if (!tok.quoted && (tok.text === "!" || tok.text === "then" || tok.text === "else" || tok.text === "do")) {
+      idx += 1;
+      continue;
+    }
+    if (!tok.quoted && (tok.text === "&" || tok.text === ".")) {
+      idx += 1;
+      if (idx >= tokens.length) return true;
+      continue;
+    }
+    break;
+  }
+  if (idx >= tokens.length) return false;
+  const head = tokens[idx];
+  if (head.hasVariable) return true;
+  const cmdName = normalizeCmdBase(head.text);
+  if (!cmdName) return false;
+  const cmdNoExe = cmdName.endsWith(".exe") ? cmdName.slice(0, -4) : cmdName;
+  const args = tokens.slice(idx + 1).map((t) => t.text);
+
+  if (PLAN_MUTATING_COMMANDS.has(cmdName) || PLAN_MUTATING_COMMANDS.has(cmdNoExe) || cmdNoExe.startsWith("mkfs.")) {
+    return true;
+  }
+  if (cmdNoExe === "git") return !isPlanReadOnlyGit(args);
+  if (PLAN_RUNTIME_OR_PKG_COMMANDS.has(cmdNoExe)) {
+    return !(args.length === 1 && (args[0] === "--version" || args[0] === "-v" || args[0] === "-V" || args[0] === "--help" || args[0] === "-h"));
+  }
+  if (cmdNoExe === "rg") {
+    for (const a of args) {
+      if (a === "--") break;
+      const low = a.toLowerCase();
+      if (low === "--pre" || low.startsWith("--pre=") || low === "--pre-glob" || low.startsWith("--pre-glob=")) return true;
+    }
+  }
+  if (cmdNoExe === "find") {
+    for (let i = 0; i < args.length; i += 1) {
+      const low = args[i].toLowerCase();
+      if (PLAN_FIND_VALUE_PREDICATES.has(low)) {
+        i += 1;
+        continue;
+      }
+      if (/^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(low)) return true;
+    }
+  }
+  if (cmdNoExe === "sort") {
+    for (const a of args) {
+      if (a === "--") break;
+      const low = a.toLowerCase();
+      if (low === "--output" || low.startsWith("--output=") || (!low.startsWith("--") && /^-[a-z]*o/i.test(a))) return true;
+    }
+  }
+  if (cmdNoExe === "sed") {
+    for (const a of args) {
+      if (a === "--") break;
+      const low = a.toLowerCase();
+      if (low === "--in-place" || low.startsWith("--in-place=") || (!low.startsWith("--") && /^-[a-z]*i/i.test(a))) return true;
+    }
+  }
+  if (cmdNoExe === "env" && args.length > 0) return true;
+  if (cmdNoExe === "curl" || cmdNoExe === "wget" || cmdNoExe === "iwr" || cmdNoExe === "invoke-webrequest" || cmdNoExe === "irm" || cmdNoExe === "invoke-restmethod") {
+    for (const a of args) {
+      const low = a.toLowerCase();
+      if (low === "-o" || low === "-O" || low === "--output" || low.startsWith("--output=") || low === "--output-document" || low.startsWith("--output-document=") || low === "-T" || low === "--upload-file" || /^[-/]outfile(?:[:=]|$)/i.test(low)) {
+        return true;
+      }
+    }
+  }
+  if (args.some((a) => /^[-/]outfile(?:[:=]|$)/i.test(a))) return true;
+  return false;
+}
+
+/**
+ * 基于引号感知的词法/命令头与重定向分析，判定 Plan Mode 下 Shell 命令是否含变更或非只读操作。
+ * 绝不对引号内的搜索字面量（如 `rg "copy" src`、`grep -rn "rm -rf" src`）误判。
+ */
+export function hasMutatingShellSyntaxForPlan(command, options = {}) {
+  const text = typeof command === "string" ? command : String(command ?? "");
+  if (!text.trim()) return false;
+  if (text.includes("\0")) return true;
+
+  const isPsDialect =
+    options?.dialect === "powershell" ||
+    /<#[\s\S]*?#>|\$env:|\[(?:System\.)?IO\.File\]::/i.test(text);
+
+  const segments = [];
+  let currentTokens = [];
+  let i = 0;
+  const len = text.length;
+
+  const flushSegment = () => { if (currentTokens.length > 0) { segments.push(currentTokens); currentTokens = []; } };
+
+  while (i < len) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t") { i += 1; continue; }
+    if (ch === "\n" || ch === "\r" || ch === ";") { flushSegment(); i += 1; continue; }
+    if (ch === "<" && text[i + 1] === "#") {
+      const close = text.indexOf("#>", i + 2);
+      if (close === -1) return true;
+      i = close + 2;
+      continue;
+    }
+    if (ch === "#") { while (i < len && text[i] !== "\n" && text[i] !== "\r") i += 1; continue; }
+    if (ch === "|" || (ch === "&" && text[i + 1] === "&")) {
+      flushSegment();
+      i += ch === "|" && (text[i + 1] === "|" || text[i + 1] === "&") ? 2 : ch === "&" ? 2 : 1;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "{" || ch === "}") { flushSegment(); i += 1; continue; }
+    if (ch === "&" && text[i + 1] !== ">") {
+      if (currentTokens.length === 0) currentTokens.push({ text: "&", quoted: false, hasVariable: false });
+      else flushSegment();
+      i += 1;
+      continue;
+    }
+
+    // 检查未加引号的重定向与进程替换
+    if ((ch === "<" || ch === ">") && text[i + 1] === "(") return true;
+    const isDigitFdRedirect = ch >= "0" && ch <= "9" && text[i + 1] === ">";
+    const isStreamRedirect = (ch === "&" || ch === "*") && text[i + 1] === ">";
+    if (ch === ">" || isDigitFdRedirect || isStreamRedirect) {
+      let pos = isDigitFdRedirect || isStreamRedirect ? i + 2 : i + 1;
+      if (text[pos] === ">" || text[pos] === "|") pos += 1;
+      if (text[pos] === "(") return true;
+      if (text[pos] === "&") {
+        const dupMatch = /^&(?:[0-9]+|-)(?=[\s;|&<>()}]|$)/.exec(text.slice(pos));
+        if (dupMatch) { i = pos + dupMatch[0].length; continue; }
+        pos += 1;
+      }
+      while (pos < len && (text[pos] === " " || text[pos] === "\t")) pos += 1;
+      if (pos >= len) return true;
+      let target = "";
+      if (text[pos] === "'" || text[pos] === '"') {
+        const q = text[pos];
+        pos += 1;
+        const start = pos;
+        while (pos < len && text[pos] !== q) {
+          if (q === '"' && !isPsDialect && text[pos] === "\\" && pos + 1 < len) { pos += 2; continue; }
+          pos += 1;
+        }
+        if (pos >= len) return true;
+        target = text.slice(start, pos);
+        pos += 1;
+      } else {
+        const start = pos;
+        while (pos < len && !PLAN_SEPARATORS.has(text[pos])) pos += 1;
+        target = text.slice(start, pos);
+      }
+      const lowTarget = target.toLowerCase();
+      if (lowTarget !== "/dev/null" && lowTarget !== "$null" && lowTarget !== "nul") return true;
+      i = pos;
+      continue;
+    }
+
+    // 读取单个 Word（尊重单/双引号并拦截未闭合或命令替换）
+    let wordText = "";
+    let quoted = false;
+    let hasVariable = false;
+    while (i < len) {
+      const c = text[i];
+      if ((c === "<" || c === ">") && text[i + 1] === "(") return true;
+      if (PLAN_SEPARATORS.has(c)) break;
+      if (c === "'") {
+        quoted = true;
+        const close = text.indexOf("'", i + 1);
+        if (close === -1) return true;
+        wordText += text.slice(i + 1, close);
+        i = close + 1;
+        continue;
+      }
+      if (c === '"') {
+        quoted = true;
+        i += 1;
+        let closed = false;
+        while (i < len) {
+          const dc = text[i];
+          if (dc === '"') { closed = true; i += 1; break; }
+          if (dc === "$" && text[i + 1] === "(") return true;
+          if (dc === "`") {
+            if (!isPsDialect) return true;
+            if (i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
+          }
+          if (dc === "\\" && !isPsDialect && i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
+          wordText += dc;
+          i += 1;
+        }
+        if (!closed) return true;
+        continue;
+      }
+      if (c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") return true;
+      if (c === "`") {
+        // 允许 PowerShell 反引号转义，并在之后由 normalizeCmdBase 脱混淆检测；Bash 反引号视作命令替换拦截
+        const prevWord = i > 0 ? text[i - 1] : "";
+        const nextWord = text[i + 1] ?? "";
+        const looksPsEscape = isPsDialect || (/[A-Za-z0-9_-]/.test(prevWord) && /[A-Za-z0-9_-]/.test(nextWord));
+        if (!looksPsEscape) return true;
+        if (i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
+      }
+      if (c === "\\" && !isPsDialect && i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
+      if (c === "$" && /[A-Za-z_?]/.test(text[i + 1] ?? "")) hasVariable = true;
+      wordText += c;
+      i += 1;
+    }
+    currentTokens.push({ text: wordText, quoted, hasVariable });
+  }
+  flushSegment();
+
+  return segments.some((seg) => isPlanSegmentMutating(seg));
+}
 
 /**
  * 将 6 档桌面权限模式投影为 Reliability 运行时配置视图，供策略指纹与前后端共享。
@@ -244,11 +586,19 @@ export function evaluateDesktopPermissionMode({
     };
   }
 
+  const lowerName = name.trim().toLowerCase();
+  const isShellTool = SHELL_TOOL_NAMES.has(lowerName);
+
   // Plan Mode：严格只读探索，拦截一切写入与变更命令
   if (mode === "plan") {
-    if (name === "bash" || name === "powershell") {
+    if (isShellTool) {
       const command = String(safeInput.command ?? "");
-      if (safeClass.risk !== RISK.LOW || MUTATING_SHELL_HINTS_RE.test(command)) {
+      const dialect = lowerName === "powershell" || lowerName === "pwsh" ? "powershell" : "auto";
+      const isMutating =
+        safeClass.risk !== RISK.LOW ||
+        Boolean(safeClass.isDevCommand) ||
+        hasMutatingShellSyntaxForPlan(command, { dialect });
+      if (isMutating) {
         return {
           allowed: false,
           decision: "deny",
@@ -295,7 +645,6 @@ export function evaluateDesktopPermissionMode({
 
   const isFileWriteTool =
     name === "write" || name === "edit" || (name === "ast_rename" && safeInput.apply === true);
-  const isShellTool = name === "bash" || name === "powershell";
   const externalWriteNeedsApproval = Boolean(
     isFileWriteTool && isOutsideWorkspace && safeClass.reason !== "external edit root auto-approved"
   );
@@ -319,7 +668,7 @@ export function evaluateDesktopPermissionMode({
         decision: "ask",
         mode,
         risk: safeClass.risk ?? RISK.MEDIUM,
-        reason: `Approval required for non-allowlisted bash in Default mode: ${safeClass.reason}`,
+        reason: `Approval required for non-allowlisted ${name} in Default mode: ${safeClass.reason}`,
         sandboxed: isSandboxed
       };
     }
@@ -385,8 +734,8 @@ export function evaluateDesktopPermissionMode({
     };
   }
 
-  // dontAsk：无头严格模式，任何需要人工审批的操作一律直接拒绝
-  if (requiresApproval) {
+  // dontAsk：严格无头拒批模式，自动拒绝所有需要交互审批的操作（含文件写入与非白名单命令）
+  if (isFileWriteTool || requiresApproval || (isShellTool && safeClass.risk !== RISK.LOW)) {
     return {
       allowed: false,
       decision: "deny",

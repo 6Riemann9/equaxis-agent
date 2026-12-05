@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cloud,
+  Download,
   ExternalLink,
   FolderOpen,
   Globe,
@@ -26,6 +27,8 @@ import type {
   McpServerEntry,
   ProxyMode,
   StorageStatsData,
+  UpdateCheckResult,
+  UpdateDownloadResult,
   WindowCloseBehavior,
   WorkbenchShortcutActionId
 } from "@shared/protocol";
@@ -86,14 +89,22 @@ export const SystemTab: React.FC = () => {
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const updateStatus = useDesktopStore((s) => s.updateStatus);
-  const checkingUpdates = useDesktopStore((s) => s.checkingUpdates);
-  const checkUpdates = useDesktopStore((s) => s.checkUpdates);
+  const storeUpdateStatus = useDesktopStore((s) => s.updateStatus);
+  const storeCheckingUpdates = useDesktopStore((s) => s.checkingUpdates);
 
   const locale = settings.appearance.locale;
   const isZh = locale === "zh";
   const engineOk = Boolean(bootstrap?.engineHealth?.ok);
   const api = getDesktopClient();
+
+  const [updateChannel, setUpdateChannel] = useState<"stable" | "beta">("stable");
+  const [localUpdateStatus, setLocalUpdateStatus] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdatesLocal, setCheckingUpdatesLocal] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadResult, setDownloadResult] = useState<UpdateDownloadResult | null>(null);
+
+  const effectiveUpdateStatus = localUpdateStatus ?? storeUpdateStatus;
+  const isCheckingUpdates = checkingUpdatesLocal || storeCheckingUpdates;
 
   const [manageStorage, setManageStorage] = useState(false);
   const [storage, setStorage] = useState<StorageStatsData | null>(null);
@@ -187,6 +198,57 @@ export const SystemTab: React.FC = () => {
     }
   };
 
+  const handleCheckUpdates = async () => {
+    if (isCheckingUpdates) return;
+    setCheckingUpdatesLocal(true);
+    setDownloadResult(null);
+    try {
+      const res = await api.systemCheckUpdates({ channel: updateChannel });
+      setLocalUpdateStatus(res);
+      useDesktopStore.setState({ updateStatus: res, checkingUpdates: false });
+    } catch (err) {
+      const fallback: UpdateCheckResult = {
+        ok: false,
+        currentVersion: bootstrap?.equaxisVersion ?? "0.0.0",
+        hasUpdate: false,
+        channel: updateChannel,
+        checkedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : String(err)
+      };
+      setLocalUpdateStatus(fallback);
+      useDesktopStore.setState({ updateStatus: fallback, checkingUpdates: false });
+    } finally {
+      setCheckingUpdatesLocal(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (downloadingUpdate) return;
+    const targetChannel = effectiveUpdateStatus?.channel ?? updateChannel;
+    setDownloadingUpdate(true);
+    setDownloadResult(null);
+    try {
+      const res = await api.systemDownloadUpdate({ channel: targetChannel });
+      setDownloadResult(res);
+    } catch (err) {
+      setDownloadResult({
+        ok: false,
+        version: effectiveUpdateStatus?.latestVersion ?? "",
+        channel: targetChannel,
+        filePath: "",
+        byteLength: 0,
+        sha256Hex: "",
+        sha512Base64: "",
+        differentialUsed: false,
+        reusedBytes: 0,
+        downloadedBytes: 0,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <SettingSection title={isZh ? "应用与系统集成" : "App settings"}>
@@ -201,18 +263,30 @@ export const SystemTab: React.FC = () => {
             </span>
           }
           control={
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                v{bootstrap?.equaxisVersion ?? "0.6.0"}
+                v{bootstrap?.equaxisVersion ?? "1.0.0"}
               </span>
+              <SegmentedControl<"stable" | "beta">
+                value={updateChannel}
+                disabled={isCheckingUpdates || downloadingUpdate}
+                onChange={(channel) => {
+                  setUpdateChannel(channel);
+                  setDownloadResult(null);
+                }}
+                options={[
+                  { value: "stable", label: isZh ? "稳定版 (stable)" : "Stable" },
+                  { value: "beta", label: isZh ? "抢先版 (beta)" : "Beta" }
+                ]}
+              />
               <button
                 type="button"
                 data-testid="system-check-updates-btn"
-                disabled={checkingUpdates}
-                onClick={() => void checkUpdates()}
+                disabled={isCheckingUpdates}
+                onClick={() => void handleCheckUpdates()}
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50"
               >
-                {checkingUpdates ? (
+                {isCheckingUpdates ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -223,52 +297,155 @@ export const SystemTab: React.FC = () => {
           }
         />
 
-        {updateStatus && (
+        {effectiveUpdateStatus && (
           <div
             data-testid="system-update-status"
-            className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-canvas)]/45 px-4 py-2.5 text-[12px]"
+            className="space-y-2.5 bg-[var(--bg-canvas)]/45 px-4 py-3 text-[12px]"
           >
-            {updateStatus.ok ? (
-              updateStatus.hasUpdate ? (
-                <>
-                  <div className="flex items-center gap-2 text-[var(--accent-primary)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {effectiveUpdateStatus.ok ? (
+                effectiveUpdateStatus.hasUpdate ? (
+                  <>
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[var(--accent-primary)]">
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                        <span className="font-medium">
+                          {isZh
+                            ? `发现新版本 v${effectiveUpdateStatus.latestVersion}（当前 v${effectiveUpdateStatus.currentVersion}）`
+                            : `New version v${effectiveUpdateStatus.latestVersion} available (current v${effectiveUpdateStatus.currentVersion})`}
+                        </span>
+                        {effectiveUpdateStatus.channel && (
+                          <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.2 font-mono text-[10px]">
+                            {effectiveUpdateStatus.channel}
+                          </span>
+                        )}
+                        {effectiveUpdateStatus.blockmapAvailable && (
+                          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]">
+                            {isZh ? "支持块差分" : "Delta blockmap"}
+                          </span>
+                        )}
+                      </div>
+                      {(effectiveUpdateStatus.artifactName || effectiveUpdateStatus.expectedSha256Hex) && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-6 font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {effectiveUpdateStatus.artifactName && (
+                            <span>{effectiveUpdateStatus.artifactName}</span>
+                          )}
+                          {effectiveUpdateStatus.expectedSha256Hex && (
+                            <span className="truncate">
+                              SHA-256: {effectiveUpdateStatus.expectedSha256Hex.slice(0, 16)}…
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="system-download-update-btn"
+                        disabled={downloadingUpdate}
+                        onClick={() => void handleDownloadUpdate()}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      >
+                        {downloadingUpdate ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Download className="h-3 w-3" />
+                        )}
+                        <span>
+                          {downloadingUpdate
+                            ? isZh
+                              ? "正在下载并校验..."
+                              : "Downloading & verifying..."
+                            : isZh
+                              ? "下载并校验更新包"
+                              : "Download & verify update"}
+                        </span>
+                      </button>
+                      {effectiveUpdateStatus.releaseUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void api.openExternal?.(effectiveUpdateStatus.releaseUrl!)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15"
+                        >
+                          <span>{isZh ? "查看 Release" : "Open Release"}</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    <span className="font-medium">
+                    <span>
                       {isZh
-                        ? `发现新版本 v${updateStatus.latestVersion}（当前 v${updateStatus.currentVersion}）`
-                        : `New version v${updateStatus.latestVersion} available (current v${updateStatus.currentVersion})`}
+                        ? `当前已是最新版本 (v${effectiveUpdateStatus.currentVersion}${effectiveUpdateStatus.channel ? ` · ${effectiveUpdateStatus.channel}` : ""})`
+                        : `You are up to date (v${effectiveUpdateStatus.currentVersion}${effectiveUpdateStatus.channel ? ` · ${effectiveUpdateStatus.channel}` : ""})`}
                     </span>
                   </div>
-                  {updateStatus.releaseUrl && (
-                    <button
-                      type="button"
-                      onClick={() => void api.openExternal?.(updateStatus.releaseUrl!)}
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15"
-                    >
-                      <span>{isZh ? "查看 Release" : "Open Release"}</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </button>
-                  )}
-                </>
+                )
               ) : (
-                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
                   <span>
                     {isZh
-                      ? `当前已是最新版本 (v${updateStatus.currentVersion})`
-                      : `You are up to date (v${updateStatus.currentVersion})`}
+                      ? `检查更新失败：${effectiveUpdateStatus.error ?? "网络不可达"}`
+                      : `Update check failed: ${effectiveUpdateStatus.error ?? "network error"}`}
                   </span>
                 </div>
-              )
-            ) : (
-              <div className="flex items-center gap-2 text-[var(--text-secondary)]">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
-                <span>
+              )}
+            </div>
+
+            {downloadResult && (
+              downloadResult.ok ? (
+                <div
+                  data-testid="system-update-download-result"
+                  className="space-y-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/8 px-3 py-2 text-[11.5px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                      {isZh
+                        ? `v${downloadResult.version} (${downloadResult.channel}) 更新包已通过双摘要校验并暂存，运行安装包或重启即可完成升级`
+                        : `Verified v${downloadResult.version} (${downloadResult.channel}) update staged; run the installer or restart to apply`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void api.openPath?.(downloadResult.filePath)}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      <span>{isZh ? "打开暂存文件" : "Open staged file"}</span>
+                    </button>
+                  </div>
+                  <div className="space-y-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    <div className="break-all">SHA-256: {downloadResult.sha256Hex}</div>
+                    <div>
+                      {isZh ? "下载模式" : "Transfer"}:{" "}
+                      {downloadResult.differentialUsed
+                        ? isZh
+                          ? "块差分增量"
+                          : "Differential delta"
+                        : isZh
+                          ? "全量校验下载"
+                          : "Full verified download"}{" "}
+                      · {isZh ? "复用" : "reused"} {formatBytes(downloadResult.reusedBytes)} ·{" "}
+                      {isZh ? "实际下载" : "downloaded"} {formatBytes(downloadResult.downloadedBytes)} ·{" "}
+                      {isZh ? "总大小" : "total"} {formatBytes(downloadResult.byteLength)}
+                    </div>
+                    <div className="break-all">
+                      {isZh ? "暂存位置" : "Staged path"}: {downloadResult.filePath}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  data-testid="system-update-download-error"
+                  className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--status-danger)]"
+                >
                   {isZh
-                    ? `检查更新失败：${updateStatus.error ?? "网络不可达"}`
-                    : `Update check failed: ${updateStatus.error ?? "network error"}`}
-                </span>
-              </div>
+                    ? `更新包下载或校验失败：${downloadResult.error ?? "未知错误"}`
+                    : `Update download or verification failed: ${downloadResult.error ?? "unknown error"}`}
+                </div>
+              )
             )}
           </div>
         )}
@@ -1028,6 +1205,12 @@ export const DeveloperTab: React.FC = () => {
   const [editingJsonOpen, setEditingJsonOpen] = useState(false);
   const [rawJsonDraft, setRawJsonDraft] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [mcpSavedNotice, setMcpSavedNotice] = useState<string | null>(null);
+  const [extSavedNotice, setExtSavedNotice] = useState<string | null>(null);
+
+  const nextMessageNotice = isZh
+    ? "配置已保存，运行中会话将在下一条消息自动应用新配置"
+    : "Saved. Active sessions will apply the new config on the next message.";
 
   // Add MCP server form state
   const [newName, setNewName] = useState("");
@@ -1051,15 +1234,29 @@ export const DeveloperTab: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cwd]);
 
+  useEffect(() => {
+    if (!mcpSavedNotice) return;
+    const timer = setTimeout(() => setMcpSavedNotice(null), 4500);
+    return () => clearTimeout(timer);
+  }, [mcpSavedNotice]);
+
+  useEffect(() => {
+    if (!extSavedNotice) return;
+    const timer = setTimeout(() => setExtSavedNotice(null), 4500);
+    return () => clearTimeout(timer);
+  }, [extSavedNotice]);
+
   const userServers = (mcpData?.servers ?? []).filter((s) => s.scope === "user");
   const projectServers = (mcpData?.servers ?? []).filter((s) => s.scope === "project");
 
   const saveUserServers = async (nextUserServers: McpServerEntry[]) => {
     if (!cwd) return;
     setErrorMsg(null);
+    setMcpSavedNotice(null);
     try {
       const saved = await api.mcpServersSave({ cwd, servers: nextUserServers });
       setMcpData(saved);
+      setMcpSavedNotice(nextMessageNotice);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -1091,8 +1288,10 @@ export const DeveloperTab: React.FC = () => {
 
     try {
       setErrorMsg(null);
+      setMcpSavedNotice(null);
       const saved = await api.mcpServersSave({ cwd, servers: [...userServers, entry] });
       setMcpData(saved);
+      setMcpSavedNotice(nextMessageNotice);
       setAddingServer(false);
       setNewName("");
       setNewCommand("");
@@ -1122,6 +1321,7 @@ export const DeveloperTab: React.FC = () => {
   const handleSaveRawJson = async () => {
     if (!cwd) return;
     setErrorMsg(null);
+    setMcpSavedNotice(null);
     try {
       const saved = await api.mcpServersSave({
         cwd,
@@ -1129,6 +1329,7 @@ export const DeveloperTab: React.FC = () => {
         rawJson: rawJsonDraft
       });
       setMcpData(saved);
+      setMcpSavedNotice(nextMessageNotice);
       setEditingJsonOpen(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -1138,9 +1339,11 @@ export const DeveloperTab: React.FC = () => {
   const handleChangeProfile = async (profile: ExtensionsListData["profile"]) => {
     if (!cwd) return;
     setErrorMsg(null);
+    setExtSavedNotice(null);
     try {
       const updated = await api.extensionsUpdate({ cwd, profile });
       setExtData(updated);
+      setExtSavedNotice(nextMessageNotice);
       await refreshGovernance(cwd);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -1160,6 +1363,15 @@ export const DeveloperTab: React.FC = () => {
 
       {/* Local MCP Servers */}
       <section className="space-y-3">
+        {mcpSavedNotice && (
+          <div
+            data-testid="developer-mcp-saved-notice"
+            className="flex items-center gap-2 rounded-xl border border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] px-3.5 py-2 text-[12px] text-[var(--status-ok)]"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{mcpSavedNotice}</span>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
             Local MCP servers
@@ -1404,6 +1616,15 @@ export const DeveloperTab: React.FC = () => {
 
       {/* Equaxis Runtime Profile & Diagnostics */}
       <SettingSection title={isZh ? "Equaxis 运行时与诊断" : "Equaxis runtime & diagnostics"}>
+        {extSavedNotice && (
+          <div
+            data-testid="developer-extensions-saved-notice"
+            className="flex items-center gap-2 bg-[var(--status-ok-soft)] px-4 py-2 text-[12px] text-[var(--status-ok)]"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{extSavedNotice}</span>
+          </div>
+        )}
         <SettingRow
           title={isZh ? "全局 Runtime Profile" : "Global Runtime Profile"}
           control={

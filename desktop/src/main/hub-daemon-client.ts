@@ -4,10 +4,10 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   AgentStreamEvent,
   ApprovalItem,
-  ExecutionEnv,
   PermissionMode
 } from "../shared/protocol.js";
 import type {
@@ -18,217 +18,39 @@ import type {
   AgentBackendStartOptions,
   AgentBackendState
 } from "./agent-backend.js";
+import {
+  DEFAULT_HUB_PORT,
+  EventCursorRingBuffer,
+  HubDaemonClientError,
+  type CursoredAgentEvent,
+  type EventCursorQueryResult,
+  type HubDaemonClientOptions,
+  type HubDaemonStatus,
+  type HubEnsureSessionParams,
+  type HubEnsureSessionResult,
+  type HubEventsPage,
+  type HubSessionApprovalItem,
+  type HubSessionSummary
+} from "./hub-daemon-types.js";
 import { resolveRepoRoot } from "./paths.js";
 
-const DEFAULT_EVENT_BUFFER_SIZE = 2000;
+export { DEFAULT_HUB_PORT, EventCursorRingBuffer, HubDaemonClientError };
+export type {
+  CursoredAgentEvent,
+  EventCursorQueryResult,
+  HubDaemonClientOptions,
+  HubDaemonStatus,
+  HubEnsureSessionParams,
+  HubEnsureSessionResult,
+  HubEventsPage,
+  HubSessionApprovalItem,
+  HubSessionSummary
+};
+
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MAX_VALID_PID = 2_147_483_647;
-
-export type CursoredAgentEvent = AgentStreamEvent & {
-  cursor: number;
-  timestamp?: string;
-};
-
-export interface EventCursorQueryResult {
-  events: CursoredAgentEvent[];
-  latestCursor: number;
-  oldestCursor: number;
-  gap: boolean;
-  hasMore: boolean;
-}
-
-/**
- * 进程内单调递增游标有界环形事件缓冲区（零外部依赖）。
- * 每次 `push(event)` 都会覆盖/盖上严格递增的 `cursor`（从 1 起步），
- * 超出容量上限时淘汰最旧条目，并在重连游标断层时准确返回 `gap: true`。
- */
-export class EventCursorRingBuffer {
-  private readonly maxSize: number;
-  private readonly entries: CursoredAgentEvent[] = [];
-  private nextCursor = 1;
-  private latestCursor = 0;
-
-  constructor(maxSize: number = DEFAULT_EVENT_BUFFER_SIZE) {
-    this.maxSize = Number.isInteger(maxSize) && maxSize >= 1 ? maxSize : DEFAULT_EVENT_BUFFER_SIZE;
-  }
-
-  push(event: AgentStreamEvent & { timestamp?: string }): CursoredAgentEvent {
-    const cursor = this.nextCursor;
-    this.nextCursor += 1;
-    this.latestCursor = cursor;
-
-    const record: CursoredAgentEvent = {
-      ...event,
-      cursor,
-      timestamp:
-        typeof event.timestamp === "string" && event.timestamp
-          ? event.timestamp
-          : new Date().toISOString()
-    };
-
-    this.entries.push(record);
-    while (this.entries.length > this.maxSize) {
-      this.entries.shift();
-    }
-    return record;
-  }
-
-  getSince(
-    sinceCursor: number = 0,
-    sessionId?: string,
-    limit?: number
-  ): EventCursorQueryResult {
-    const since =
-      typeof sinceCursor === "number" && Number.isFinite(sinceCursor) && sinceCursor >= 0
-        ? Math.floor(sinceCursor)
-        : 0;
-    const cleanLimit =
-      typeof limit === "number" && Number.isInteger(limit) && limit > 0
-        ? Math.min(limit, this.maxSize)
-        : this.maxSize;
-
-    if (this.entries.length === 0) {
-      return {
-        events: [],
-        latestCursor: this.latestCursor,
-        oldestCursor: 0,
-        gap: false,
-        hasMore: false
-      };
-    }
-
-    const oldestCursor = this.entries[0].cursor;
-    const gap = since > 0 && since < oldestCursor - 1;
-    const matched = this.entries.filter(
-      (ev) => ev.cursor > since && (!sessionId || ev.sessionId === sessionId)
-    );
-    const hasMore = matched.length > cleanLimit;
-    const events = hasMore ? matched.slice(0, cleanLimit) : matched;
-    return {
-      events,
-      latestCursor: this.latestCursor,
-      oldestCursor,
-      gap,
-      hasMore
-    };
-  }
-
-  getLatestCursor(): number {
-    return this.latestCursor;
-  }
-
-  getOldestCursor(): number {
-    return this.entries.length > 0 ? this.entries[0].cursor : 0;
-  }
-
-  get size(): number {
-    return this.entries.length;
-  }
-}
-
-export interface HubSessionApprovalItem extends ApprovalItem {
-  approvalId?: string;
-  sessionId: string;
-  cwd: string;
-}
-
-export interface HubSessionSummary {
-  sessionId: string;
-  cwd: string;
-  sessionFile?: string;
-  status: string;
-  isRunning: boolean;
-  startedAt: string;
-  elapsedMs: number;
-  lastCursor: number;
-  pendingApprovals: HubSessionApprovalItem[];
-  pendingApprovalCount: number;
-  detached: boolean;
-  permissionMode?: PermissionMode;
-  executionEnv?: ExecutionEnv;
-  sshHost?: string;
-  model?: { provider: string; modelId: string };
-  modelLabel?: string;
-  thinkingLevel?: string;
-  pid?: number | null;
-  error?: string;
-}
-
-export interface HubEnsureSessionParams {
-  sessionId: string;
-  cwd: string;
-  sessionFile?: string;
-  permissionMode?: PermissionMode;
-  model?: { provider: string; modelId: string };
-  thinkingLevel?: string;
-  executionEnv?: ExecutionEnv;
-  sshHost?: string;
-  env?: Record<string, string | undefined>;
-  args?: string[];
-}
-
-export interface HubEnsureSessionResult {
-  ok: boolean;
-  reused: boolean;
-  created: boolean;
-  session: HubSessionSummary;
-  latestCursor: number;
-}
-
-export interface HubEventsPage {
-  ok: boolean;
-  events: CursoredAgentEvent[];
-  latestCursor: number;
-  oldestCursor: number;
-  gap: boolean;
-  hasMore?: boolean;
-}
-
-export interface HubDaemonStatus {
-  ok: boolean;
-  running: boolean;
-  pid: number | null;
-  host: string;
-  port: number | null;
-  url?: string | null;
-  startedAt?: string | null;
-  updatedAt?: string | null;
-  uptimeMs?: number;
-  activeClients?: Array<Record<string, unknown>>;
-  detachedSessions?: Array<Record<string, unknown>>;
-  managedSessions?: HubSessionSummary[];
-  latestCursor?: number;
-  version?: string;
-}
-
-export interface HubDaemonClientOptions {
-  stateDir?: string;
-  repoRoot?: string;
-  hubCliPath?: string;
-  host?: string;
-  port?: number;
-  token?: string;
-  clientId?: string;
-  clientType?: string;
-  label?: string;
-  autoStart?: boolean;
-  requestTimeoutMs?: number;
-  spawnImpl?: typeof spawn;
-}
-
-export class HubDaemonClientError extends Error {
-  readonly status?: number;
-  readonly code: string;
-
-  constructor(message: string, code: string = "EHUBCLIENT", status?: number) {
-    super(message);
-    this.name = "HubDaemonClientError";
-    this.code = code;
-    this.status = status;
-  }
-}
 
 function normalizeHostname(raw: string): string {
   const trimmed = raw.trim();
@@ -292,6 +114,47 @@ function readFirstExistingText(candidates: string[]): string | null {
   return null;
 }
 
+/**
+ * 安全读取 `hub.log` 末尾最多 `maxLines` 行，为启动失败提供诊断上下文。
+ */
+function readHubLogTailSafe(logPath: string, maxLines: number = 20): string {
+  if (!logPath) return "";
+  const lineLimit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : 20;
+  const maxTailBytes = 64 * 1024;
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(logPath);
+    if (!stat.isFile() || stat.size <= 0) return "";
+    const readLen = Math.min(stat.size, maxTailBytes);
+    const start = Math.max(0, stat.size - readLen);
+    const buf = Buffer.allocUnsafe(readLen);
+    fd = fs.openSync(logPath, "r");
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+    let chunk = buf.subarray(0, bytesRead);
+    if (start > 0) {
+      const firstNl = chunk.indexOf(0x0a);
+      if (firstNl !== -1 && firstNl + 1 < chunk.length) {
+        chunk = chunk.subarray(firstNl + 1);
+      }
+    }
+    const lines = chunk.toString("utf8").split(/\r?\n/);
+    while (lines.length > 0 && lines[lines.length - 1] === "") {
+      lines.pop();
+    }
+    return lines.slice(-lineLimit).join("\n");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+  }
+}
+
 interface HubConnectionEndpoint {
   host: string;
   port: number;
@@ -308,6 +171,7 @@ export class HubDaemonClient {
   readonly stateDir: string;
   readonly repoRoot: string;
   readonly hubCliPath: string;
+  readonly defaultPort: number = DEFAULT_HUB_PORT;
   readonly autoStart: boolean;
   readonly clientId: string;
   readonly clientType: string;
@@ -323,8 +187,9 @@ export class HubDaemonClient {
 
   constructor(options: HubDaemonClientOptions = {}) {
     this.repoRoot = options.repoRoot ?? resolveRepoRoot();
-    this.hasExplicitStateDir = Boolean(options.stateDir?.trim());
     const envStateDir = process.env.EQUAXIS_HUB_STATE_DIR?.trim();
+    // 显式传入或通过环境变量指定 stateDir 时，拉起 CLI 子进程需同步透传 --state-dir
+    this.hasExplicitStateDir = Boolean(options.stateDir?.trim() || envStateDir);
     this.stateDir = path.resolve(
       options.stateDir?.trim() ||
         envStateDir ||
@@ -334,7 +199,27 @@ export class HubDaemonClient {
       options.hubCliPath?.trim() || path.join(this.repoRoot, "scripts", "hub-daemon.mjs")
     );
     this.explicitHost = options.host ? assertLoopbackHost(options.host) : undefined;
-    this.explicitPort = options.port;
+    // 未显式传 port 时尊重合法环境变量 EQUAXIS_HUB_PORT（含 0 动态分配）
+    if (options.port !== undefined) {
+      if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535) {
+        throw new HubDaemonClientError(
+          `Invalid Hub daemon port: ${String(options.port)}`,
+          "EINVALPORT"
+        );
+      }
+      this.explicitPort = options.port;
+    } else {
+      const rawEnvPort = process.env.EQUAXIS_HUB_PORT?.trim() ?? "";
+      const envPortNum = rawEnvPort !== "" ? Number(rawEnvPort) : Number.NaN;
+      if (
+        rawEnvPort !== "" &&
+        Number.isInteger(envPortNum) &&
+        envPortNum >= 0 &&
+        envPortNum <= 65535
+      ) {
+        this.explicitPort = envPortNum;
+      }
+    }
     this.explicitToken = options.token?.trim() || undefined;
     this.clientId =
       options.clientId?.trim() ||
@@ -503,6 +388,16 @@ export class HubDaemonClient {
     }
   }
 
+  private readSanitizedHubLogTail(maxLines: number = 20): string {
+    const rawTail = readHubLogTailSafe(path.join(this.stateDir, "hub.log"), maxLines);
+    if (!rawTail) return "";
+    const token = this.explicitToken ?? this.readTokenFile();
+    if (token && token.length >= 8) {
+      return rawTail.split(token).join("[REDACTED:hub_token]");
+    }
+    return rawTail;
+  }
+
   private async startDaemonViaCli(): Promise<HubConnectionEndpoint> {
     if (this.startingPromise) {
       return await this.startingPromise;
@@ -524,19 +419,34 @@ export class HubDaemonClient {
         (resolve, reject) => {
           const child = this.spawnImpl(process.execPath, args, {
             cwd: this.repoRoot,
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
             windowsHide: true,
+            shell: false,
             stdio: ["ignore", "pipe", "pipe"]
           });
+          const stdoutDecoder = new StringDecoder("utf8");
+          const stderrDecoder = new StringDecoder("utf8");
           let stdout = "";
           let stderr = "";
+          const decodeChunk = (decoder: StringDecoder, chunk: unknown): string => {
+            if (chunk === null || chunk === undefined) return "";
+            if (typeof chunk === "string") return chunk;
+            if (Buffer.isBuffer(chunk)) return decoder.write(chunk);
+            if (ArrayBuffer.isView(chunk)) {
+              return decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+            }
+            return decoder.write(Buffer.from(String(chunk)));
+          };
           child.stdout?.on("data", (chunk) => {
-            stdout += String(chunk);
+            stdout += decodeChunk(stdoutDecoder, chunk);
           });
           child.stderr?.on("data", (chunk) => {
-            stderr += String(chunk);
+            stderr += decodeChunk(stderrDecoder, chunk);
           });
           child.once("error", reject);
           child.once("exit", (code) => {
+            stdout += stdoutDecoder.end();
+            stderr += stderrDecoder.end();
             resolve({ code, stdout, stderr });
           });
         }
@@ -547,8 +457,11 @@ export class HubDaemonClient {
           cliOutput.stderr.trim() ||
           cliOutput.stdout.trim() ||
           `hub-daemon start exited with code ${cliOutput.code ?? "null"}`;
+        const logTail = this.readSanitizedHubLogTail(20);
+        const logSuffix =
+          logTail && !msg.includes(logTail) ? `\n--- hub.log (tail) ---\n${logTail}` : "";
         throw new HubDaemonClientError(
-          `Failed to start Hub daemon: ${msg}`,
+          `Failed to start Hub daemon: ${msg}${logSuffix}`,
           "ESTARTFAILED"
         );
       }
@@ -567,8 +480,10 @@ export class HubDaemonClient {
         return finalEndpoint;
       }
 
+      const logTail = this.readSanitizedHubLogTail(20);
+      const logSuffix = logTail ? `\n--- hub.log (tail) ---\n${logTail}` : "";
       throw new HubDaemonClientError(
-        "Hub daemon started but state/token endpoint could not be resolved",
+        `Hub daemon started but state/token endpoint could not be resolved${logSuffix}`,
         "ESTATEUNAVAILABLE"
       );
     })();
@@ -728,6 +643,34 @@ export class HubDaemonClient {
     await this.requestAuthenticated("POST", "/sessions/mode", { sessionId, mode });
   }
 
+  async setSessionModel(
+    sessionId: string,
+    provider: string,
+    modelId: string
+  ): Promise<{ provider: string; id: string }> {
+    const res = await this.requestAuthenticated<{
+      ok?: boolean;
+      data?: { provider?: string; id?: string };
+      model?: { provider?: string; modelId?: string };
+    }>("POST", "/sessions/model", { sessionId, provider, modelId });
+    return {
+      provider: res?.data?.provider ?? res?.model?.provider ?? provider,
+      id: res?.data?.id ?? res?.model?.modelId ?? modelId
+    };
+  }
+
+  async setSessionThinkingLevel(sessionId: string, level: string): Promise<void> {
+    await this.requestAuthenticated("POST", "/sessions/thinking", { sessionId, level });
+  }
+
+  async compactSession(sessionId: string, customInstructions?: string): Promise<unknown> {
+    const res = await this.requestAuthenticated<{ data?: unknown }>("POST", "/sessions/compact", {
+      sessionId,
+      ...(customInstructions ? { customInstructions } : {})
+    });
+    return res?.data;
+  }
+
   async stopSession(sessionId: string): Promise<void> {
     await this.requestAuthenticated("POST", "/sessions/stop", { sessionId });
   }
@@ -822,6 +765,7 @@ export class HubDaemonBackend implements AgentBackend {
   private model?: { provider: string; id: string };
   private thinkingLevel?: string;
   private pid?: number;
+  private startOptions?: AgentBackendStartOptions;
   private isRunning = false;
   private alive = false;
   private detached = false;
@@ -1016,6 +960,19 @@ export class HubDaemonBackend implements AgentBackend {
         const ev = rawEv as unknown as AgentStreamEvent;
         if (ev.type === "status") {
           this.isRunning = Boolean(ev.isRunning);
+        } else if (
+          ev.type === "message_start" &&
+          typeof ev.modelLabel === "string" &&
+          ev.modelLabel.trim()
+        ) {
+          const label = ev.modelLabel.trim();
+          const slashIdx = label.indexOf("/");
+          if (slashIdx > 0 && slashIdx < label.length - 1) {
+            this.model = {
+              provider: label.slice(0, slashIdx),
+              id: label.slice(slashIdx + 1)
+            };
+          }
         } else if (ev.type === "approval_requested" && ev.approval?.id) {
           this.pendingApprovals.set(ev.approval.id, ev.approval);
         } else if (ev.type === "approval_resolved" && ev.id) {
@@ -1046,6 +1003,7 @@ export class HubDaemonBackend implements AgentBackend {
     this.sessionFile = options.sessionFile;
     this.permissionMode = options.permissionMode ?? "default";
     this.thinkingLevel = options.thinkingLevel;
+    this.startOptions = { ...options };
     this.detached = false;
     this.stopping = false;
 
@@ -1079,6 +1037,14 @@ export class HubDaemonBackend implements AgentBackend {
         provider: ensured.session.model.provider,
         id: ensured.session.model.modelId
       };
+    } else if (options.model?.provider && options.model?.modelId) {
+      this.model = {
+        provider: options.model.provider,
+        id: options.model.modelId
+      };
+    }
+    if (ensured.session?.thinkingLevel) {
+      this.thinkingLevel = ensured.session.thinkingLevel;
     }
 
     if (ensured.reused || this.lastCursor > 0) {
@@ -1159,6 +1125,94 @@ export class HubDaemonBackend implements AgentBackend {
     if (this.sessionId && this.alive) {
       await this.client.setSessionMode(this.sessionId, mode);
     }
+  }
+
+  private isLegacyRouteMissing(err: unknown): boolean {
+    if (!(err instanceof HubDaemonClientError) || err.status !== 404) return false;
+    if (err.code === "ESESSIONNOTFOUND") return false;
+    return !/Managed session not found/i.test(err.message);
+  }
+
+  async setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }> {
+    if (!this.sessionId || !this.isAlive()) {
+      throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
+    }
+    try {
+      const updated = await this.client.setSessionModel(this.sessionId, provider, modelId);
+      this.model = updated;
+      return updated;
+    } catch (err) {
+      if (!this.isLegacyRouteMissing(err)) {
+        throw err;
+      }
+      const ensured = await this.client.ensureSession({
+        sessionId: this.sessionId,
+        cwd: this.cwd,
+        sessionFile: this.sessionFile,
+        permissionMode: this.permissionMode,
+        model: { provider, modelId },
+        thinkingLevel: this.thinkingLevel,
+        executionEnv: this.startOptions?.executionEnv,
+        sshHost: this.startOptions?.sshHost,
+        env: this.startOptions?.env,
+        args: this.startOptions?.args
+      });
+      if (ensured.session?.model?.provider && ensured.session?.model?.modelId) {
+        this.model = {
+          provider: ensured.session.model.provider,
+          id: ensured.session.model.modelId
+        };
+      }
+      if (this.model?.provider !== provider || this.model?.id !== modelId) {
+        throw new HubDaemonClientError(
+          `Hub daemon failed to switch model to ${provider}/${modelId}`,
+          "EMODELSYNCFAILED"
+        );
+      }
+      return this.model;
+    }
+  }
+
+  async setThinkingLevel(level: string): Promise<void> {
+    if (!this.sessionId || !this.isAlive()) {
+      throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
+    }
+    try {
+      await this.client.setSessionThinkingLevel(this.sessionId, level);
+      this.thinkingLevel = level;
+    } catch (err) {
+      if (!this.isLegacyRouteMissing(err)) {
+        throw err;
+      }
+      const ensured = await this.client.ensureSession({
+        sessionId: this.sessionId,
+        cwd: this.cwd,
+        sessionFile: this.sessionFile,
+        permissionMode: this.permissionMode,
+        model: this.model ? { provider: this.model.provider, modelId: this.model.id } : undefined,
+        thinkingLevel: level,
+        executionEnv: this.startOptions?.executionEnv,
+        sshHost: this.startOptions?.sshHost,
+        env: this.startOptions?.env,
+        args: this.startOptions?.args
+      });
+      if (ensured.session?.thinkingLevel) {
+        this.thinkingLevel = ensured.session.thinkingLevel;
+      }
+      if (this.thinkingLevel !== level) {
+        throw new HubDaemonClientError(
+          `Hub daemon failed to switch thinking level to ${level}`,
+          "ETHINKINGSYNCFAILED"
+        );
+      }
+    }
+  }
+
+  async compact(customInstructions?: string): Promise<unknown> {
+    if (!this.sessionId || !this.isAlive()) {
+      throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
+    }
+    return await this.client.compactSession(this.sessionId, customInstructions);
   }
 
   async getState(): Promise<AgentBackendState> {

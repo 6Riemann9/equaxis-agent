@@ -114,8 +114,12 @@ export function cleanupApprovals(projectRoot, traceDir = ".pi/runtime", maxAgeMs
       try {
         fs.unlinkSync(filePath);
         removed += 1;
-      } catch {
-        // best effort
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          console.warn(
+            `[approval-queue] failed to remove stale approval file ${name}: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       }
     }
   }

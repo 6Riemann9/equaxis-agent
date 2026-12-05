@@ -3,7 +3,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -81,11 +83,252 @@ const PTY_WRITE_QUEUE_CAPACITY: usize = 256;
 const PTY_DRAIN_IDLE_MS: u64 = 35;
 const PTY_DRAIN_MAX_WAIT_MS: u64 = 250;
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobobjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        _pad0: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        _pad1: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobobjectExtendedLimitInformation {
+        basic_limit_information: JobobjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn CreateJobObjectW(
+            lp_job_attributes: *const SecurityAttributes,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+    }
+
+    struct OwnedProcessHandle(*mut c_void);
+
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    /// 绑定 ConPTY shell 及其全部后代子进程的 Windows Job Object，关闭或终止时回收整棵进程树。
+    pub(super) struct WinJobObject {
+        handle: *mut c_void,
+    }
+
+    // Win32 Job Object 内核句柄可安全跨线程转移所有权，所有访问均经 Mutex 串行化保护。
+    unsafe impl Send for WinJobObject {}
+
+    impl WinJobObject {
+        pub(super) fn create_kill_on_close() -> Result<Self, String> {
+            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if handle.is_null() {
+                return Err(format!(
+                    "CreateJobObjectW failed (win32={})",
+                    unsafe { GetLastError() }
+                ));
+            }
+            let job = Self { handle };
+            let mut ext_limits = JobobjectExtendedLimitInformation::default();
+            ext_limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                    &ext_limits as *const _ as *const c_void,
+                    std::mem::size_of::<JobobjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "SetInformationJobObject failed (win32={})",
+                    unsafe { GetLastError() }
+                ));
+            }
+            Ok(job)
+        }
+
+        pub(super) fn assign_pid(&self, pid: u32) -> Result<(), String> {
+            if self.handle.is_null() {
+                return Err("Job Object handle already closed".to_string());
+            }
+            let proc_raw = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if proc_raw.is_null() {
+                return Err(format!(
+                    "OpenProcess({}) failed (win32={})",
+                    pid,
+                    unsafe { GetLastError() }
+                ));
+            }
+            let proc = OwnedProcessHandle(proc_raw);
+            let ok = unsafe { AssignProcessToJobObject(self.handle, proc.0) };
+            if ok == 0 {
+                return Err(format!(
+                    "AssignProcessToJobObject({}) failed (win32={})",
+                    pid,
+                    unsafe { GetLastError() }
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn terminate_and_close(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    TerminateJobObject(self.handle, 1);
+                    CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for WinJobObject {
+        fn drop(&mut self) {
+            self.terminate_and_close();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pid_alive(pid: u32) -> bool {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const STILL_ACTIVE: u32 = 259;
+
+        extern "system" {
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        }
+
+        let proc_raw =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        if proc_raw.is_null() {
+            return false;
+        }
+        let proc = OwnedProcessHandle(proc_raw);
+        let wait_res = unsafe { WaitForSingleObject(proc.0, 0) };
+        if wait_res != WAIT_TIMEOUT {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        if unsafe { GetExitCodeProcess(proc.0, &mut exit_code) } == 0 {
+            return false;
+        }
+        exit_code == STILL_ACTIVE
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_terminate_pid(pid: u32) {
+        extern "system" {
+            fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        }
+        let proc_raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !proc_raw.is_null() {
+            let proc = OwnedProcessHandle(proc_raw);
+            unsafe {
+                TerminateProcess(proc.0, 1);
+            }
+        }
+    }
+}
+
 struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
     write_tx: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    #[cfg(windows)]
+    job_object: Mutex<Option<win_job::WinJobObject>>,
     killed: AtomicBool,
+}
+
+impl PtySession {
+    fn terminate_processes(&self) {
+        if let Ok(mut tx_guard) = self.write_tx.lock() {
+            *tx_guard = None;
+        }
+        if !self.killed.swap(true, Ordering::SeqCst) {
+            #[cfg(windows)]
+            if let Ok(mut job_guard) = self.job_object.lock() {
+                if let Some(mut job) = job_guard.take() {
+                    job.terminate_and_close();
+                }
+            }
+            if let Ok(mut killer) = self.killer.lock() {
+                let _ = killer.kill();
+            }
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        self.terminate_processes();
+    }
 }
 
 pub struct PtyManager {
@@ -93,17 +336,178 @@ pub struct PtyManager {
     sink: PtyEventSink,
 }
 
-fn command_exists_in_path(exe_name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
+/// 剥离 Windows `std::fs::canonicalize` 产生的 `\\?\` 或 `\\?\UNC\` 扩展路径前缀。
+pub(crate) fn strip_unc_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{}", rest);
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    raw.to_string()
+}
+
+fn has_windows_drive_prefix(path_str: &str) -> bool {
+    let bytes = path_str.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// 在通过 `path_guard::validate_root_dir` 校验后选择传递给 PTY 的工作目录：
+/// Windows 下优先保留合法的驱动器映射路径（如 `Z:\repo`），避免映射盘经 `canonicalize` 退化为 `\\server\share` UNC 路径导致 `cmd.exe` 拒跑，同时剥离 `\\?\` 前缀。
+pub(crate) fn select_pty_spawn_cwd(requested_cwd: &str, validated_canon_cwd: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let stripped_req = strip_unc_verbatim_prefix(requested_cwd.trim());
+        if has_windows_drive_prefix(&stripped_req)
+            && !stripped_req.split(['\\', '/']).any(|seg| seg == "..")
+        {
+            let mut normalized = stripped_req.replace('/', "\\");
+            while normalized.len() > 3 && normalized.ends_with('\\') {
+                normalized.pop();
+            }
+            let candidate = PathBuf::from(&normalized);
+            let canon_str = validated_canon_cwd.to_string_lossy();
+            if candidate.is_dir() || canon_str.starts_with(r"\\") {
+                return candidate;
+            }
+        }
+        let canon_str = validated_canon_cwd.to_string_lossy();
+        PathBuf::from(strip_unc_verbatim_prefix(&canon_str))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = requested_cwd;
+        validated_canon_cwd.to_path_buf()
+    }
+}
+
+fn find_exe_in_path_var(exe_name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
         let candidate = dir.join(exe_name);
         if candidate.is_file() {
-            return true;
+            return Some(candidate);
         }
     }
-    false
+    None
+}
+
+fn command_exists_in_path(exe_name: &str) -> bool {
+    let path_os = std::env::var_os("PATH");
+    find_exe_in_path_var(exe_name, path_os.as_deref()).is_some()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_wsl_bash_shim(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    lower.ends_with(r"\system32\bash.exe")
+        || lower.ends_with(r"\syswow64\bash.exe")
+        || lower.contains(r"\windowsapps\bash.exe")
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn resolve_git_bash_from(
+    path_var: Option<&OsStr>,
+    fallback_candidates: &[PathBuf],
+) -> Result<String, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // 1. 优先由 PATH 中的 git.exe 位置反推配套 Git\bin\bash.exe / Git\usr\bin\bash.exe
+    if let Some(git_exe) = find_exe_in_path_var("git.exe", path_var) {
+        if let Some(git_dir) = git_exe.parent() {
+            candidates.push(git_dir.join("bash.exe"));
+            if let Some(root) = git_dir.parent() {
+                candidates.push(root.join("bin").join("bash.exe"));
+                candidates.push(root.join("usr").join("bin").join("bash.exe"));
+                // Scoop shim: <scoop>\shims\git.exe -> <scoop>\apps\git\current\bin\bash.exe
+                candidates.push(
+                    root.join("apps")
+                        .join("git")
+                        .join("current")
+                        .join("bin")
+                        .join("bash.exe"),
+                );
+                candidates.push(
+                    root.join("apps")
+                        .join("git")
+                        .join("current")
+                        .join("usr")
+                        .join("bin")
+                        .join("bash.exe"),
+                );
+                if let Some(grand_root) = root.parent() {
+                    candidates.push(grand_root.join("bin").join("bash.exe"));
+                    candidates.push(grand_root.join("usr").join("bin").join("bash.exe"));
+                }
+            }
+        }
+    }
+
+    // 2. 搜索 PATH 中的 bash.exe（显式跳过 WSL System32\bash.exe 避免误启动 WSL）
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(pv) {
+            let candidate = dir.join("bash.exe");
+            if candidate.is_file() && !is_wsl_bash_shim(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+
+    // 3. 标准安装目录与 Scoop 目录回退
+    candidates.extend(fallback_candidates.iter().cloned());
+
+    for candidate in candidates {
+        if candidate.is_file() && !is_wsl_bash_shim(&candidate) {
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+    }
+
+    Err(
+        "Git Bash (bash.exe) not found in PATH, standard Git directories, or Scoop"
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn resolve_git_bash() -> Result<String, String> {
+    let mut fallbacks = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let git_root = PathBuf::from(base).join("Git");
+            fallbacks.push(git_root.join("bin").join("bash.exe"));
+            fallbacks.push(git_root.join("usr").join("bin").join("bash.exe"));
+        }
+    }
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        let git_root = PathBuf::from(local_app).join("Programs").join("Git");
+        fallbacks.push(git_root.join("bin").join("bash.exe"));
+        fallbacks.push(git_root.join("usr").join("bin").join("bash.exe"));
+    }
+    if let Some(scoop) = std::env::var_os("SCOOP") {
+        let git_root = PathBuf::from(scoop).join("apps").join("git").join("current");
+        fallbacks.push(git_root.join("bin").join("bash.exe"));
+        fallbacks.push(git_root.join("usr").join("bin").join("bash.exe"));
+    }
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        let git_root = PathBuf::from(user_profile)
+            .join("scoop")
+            .join("apps")
+            .join("git")
+            .join("current");
+        fallbacks.push(git_root.join("bin").join("bash.exe"));
+        fallbacks.push(git_root.join("usr").join("bin").join("bash.exe"));
+    }
+    fallbacks.push(PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"));
+    fallbacks.push(PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe"));
+
+    let path_var = std::env::var_os("PATH");
+    resolve_git_bash_from(path_var.as_deref(), &fallbacks)
 }
 
 fn resolve_shell(requested: Option<&str>) -> Result<String, String> {
@@ -113,7 +517,65 @@ fn resolve_shell(requested: Option<&str>) -> Result<String, String> {
             return Err("Shell path contains invalid NUL byte".to_string());
         }
         if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "pwsh" => {
+                    #[cfg(windows)]
+                    {
+                        if let Some(found) =
+                            find_exe_in_path_var("pwsh.exe", std::env::var_os("PATH").as_deref())
+                        {
+                            return Ok(found.to_string_lossy().into_owned());
+                        }
+                        if let Some(pf) = std::env::var_os("ProgramFiles") {
+                            let candidate =
+                                PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe");
+                            if candidate.is_file() {
+                                return Ok(candidate.to_string_lossy().into_owned());
+                            }
+                        }
+                        return Ok("pwsh.exe".to_string());
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Ok("pwsh".to_string());
+                    }
+                }
+                "powershell" => {
+                    #[cfg(windows)]
+                    {
+                        return Ok("powershell.exe".to_string());
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Ok("powershell".to_string());
+                    }
+                }
+                "cmd" => {
+                    #[cfg(windows)]
+                    {
+                        return Ok("cmd.exe".to_string());
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Ok("cmd".to_string());
+                    }
+                }
+                "git-bash" => {
+                    #[cfg(windows)]
+                    {
+                        return resolve_git_bash();
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if Path::new("/bin/bash").exists() {
+                            return Ok("/bin/bash".to_string());
+                        }
+                        return Err("git-bash alias is only supported on Windows".to_string());
+                    }
+                }
+                _ => return Ok(trimmed.to_string()),
+            }
         }
     }
 
@@ -159,6 +621,7 @@ impl PtyManager {
     /// Spawn a ConPTY / POSIX PTY session and start background stdout/exit streaming.
     pub fn spawn(&self, params: PtySpawnParams) -> Result<PtySpawnResult, String> {
         let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+        let spawn_cwd = select_pty_spawn_cwd(&params.cwd, &canon_cwd);
         let shell = resolve_shell(params.shell.as_deref())?;
         let cols = params.cols.clamp(2, 1000);
         let rows = params.rows.clamp(2, 500);
@@ -174,7 +637,7 @@ impl PtyManager {
             .map_err(|e| format!("Failed to open PTY: {}", e))?;
 
         let mut cmd = CommandBuilder::new(&shell);
-        cmd.cwd(&canon_cwd);
+        cmd.cwd(&spawn_cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
@@ -185,6 +648,35 @@ impl PtyManager {
 
         // Drop slave handle in parent immediately so EOF propagates when child exits.
         drop(pair.slave);
+
+        #[cfg(windows)]
+        let job_object = match win_job::WinJobObject::create_kill_on_close() {
+            Ok(job) => match child.process_id() {
+                Some(pid) => match job.assign_pid(pid) {
+                    Ok(()) => Some(job),
+                    Err(err) => {
+                        eprintln!(
+                            "[equaxis-native] warning: failed to assign PTY child pid {} to Job Object ({}); falling back to ChildKiller",
+                            pid, err
+                        );
+                        None
+                    }
+                },
+                None => {
+                    eprintln!(
+                        "[equaxis-native] warning: spawned PTY child returned no process_id; falling back to ChildKiller"
+                    );
+                    None
+                }
+            },
+            Err(err) => {
+                eprintln!(
+                    "[equaxis-native] warning: failed to create PTY Job Object ({}); falling back to ChildKiller",
+                    err
+                );
+                None
+            }
+        };
 
         let killer = child.clone_killer();
         let mut reader = pair
@@ -203,6 +695,8 @@ impl PtyManager {
             master: Mutex::new(pair.master),
             write_tx: Mutex::new(Some(write_tx)),
             killer: Mutex::new(killer),
+            #[cfg(windows)]
+            job_object: Mutex::new(job_object),
             killed: AtomicBool::new(false),
         });
 
@@ -313,7 +807,7 @@ impl PtyManager {
         Ok(PtySpawnResult {
             id,
             shell,
-            cwd: canon_cwd.to_string_lossy().into_owned(),
+            cwd: spawn_cwd.to_string_lossy().into_owned(),
             cols,
             rows,
         })
@@ -404,14 +898,7 @@ impl PtyManager {
             return Ok(PtyOkResult { ok: true });
         };
 
-        if let Ok(mut tx_guard) = session.write_tx.lock() {
-            *tx_guard = None;
-        }
-        if !session.killed.swap(true, Ordering::SeqCst) {
-            if let Ok(mut killer) = session.killer.lock() {
-                let _ = killer.kill();
-            }
-        }
+        session.terminate_processes();
 
         Ok(PtyOkResult { ok: true })
     }
@@ -426,14 +913,7 @@ impl PtyManager {
         };
 
         for (_, session) in drained {
-            if let Ok(mut tx_guard) = session.write_tx.lock() {
-                *tx_guard = None;
-            }
-            if !session.killed.swap(true, Ordering::SeqCst) {
-                if let Ok(mut killer) = session.killer.lock() {
-                    let _ = killer.kill();
-                }
-            }
+            session.terminate_processes();
         }
     }
 }
@@ -622,6 +1102,8 @@ mod tests {
                     master: Mutex::new(pair.master),
                     write_tx: Mutex::new(Some(tx)),
                     killer: Mutex::new(killer),
+                    #[cfg(windows)]
+                    job_object: Mutex::new(None),
                     killed: AtomicBool::new(false),
                 }),
             );
@@ -650,5 +1132,221 @@ mod tests {
 
         let _ = manager.kill(PtyKillParams { id });
         let _ = child.wait();
+    }
+
+    #[test]
+    fn strip_unc_verbatim_prefix_and_select_cwd_preserve_mapped_drives() {
+        assert_eq!(
+            strip_unc_verbatim_prefix(r"\\?\C:\Users\dev\repo"),
+            r"C:\Users\dev\repo"
+        );
+        assert_eq!(
+            strip_unc_verbatim_prefix(r"\\?\Z:\mapped\repo"),
+            r"Z:\mapped\repo"
+        );
+        assert_eq!(
+            strip_unc_verbatim_prefix(r"\\?\UNC\fileserver\share\repo"),
+            r"\\fileserver\share\repo"
+        );
+        assert_eq!(
+            strip_unc_verbatim_prefix(r"\\?\unc\fileserver\share\repo"),
+            r"\\fileserver\share\repo"
+        );
+
+        #[cfg(windows)]
+        {
+            // 当 canonicalize 将映射盘解析为 UNC 路径时，必须保留原始 Z:\ 映射盘路径供 cmd.exe 使用
+            let selected = select_pty_spawn_cwd(
+                r"\\?\Z:\mapped\project\",
+                Path::new(r"\\fileserver\share\project"),
+            );
+            assert_eq!(selected, PathBuf::from(r"Z:\mapped\project"));
+
+            let selected_unc_raw = select_pty_spawn_cwd(
+                "Z:/mapped/sub/",
+                Path::new(r"\\fileserver\share\sub"),
+            );
+            assert_eq!(selected_unc_raw, PathBuf::from(r"Z:\mapped\sub"));
+
+            // 包含 .. 或非驱动器相对路径时退回剥离 \\?\ 后的规范路径
+            let fallback = select_pty_spawn_cwd(
+                ".",
+                Path::new(r"\\?\C:\Users\dev\repo"),
+            );
+            assert_eq!(fallback, PathBuf::from(r"C:\Users\dev\repo"));
+        }
+    }
+
+    #[test]
+    fn resolve_shell_supports_aliases_and_git_bash_discovery() {
+        assert!(resolve_shell(Some("bad\0shell")).is_err());
+
+        let cmd_resolved = resolve_shell(Some("cmd")).expect("cmd alias");
+        let ps_resolved = resolve_shell(Some("powershell")).expect("powershell alias");
+        let pwsh_resolved = resolve_shell(Some("pwsh")).expect("pwsh alias");
+        #[cfg(windows)]
+        {
+            assert_eq!(cmd_resolved.to_ascii_lowercase(), "cmd.exe");
+            assert_eq!(ps_resolved.to_ascii_lowercase(), "powershell.exe");
+            assert!(pwsh_resolved.to_ascii_lowercase().ends_with("pwsh.exe"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(cmd_resolved, "cmd");
+            assert_eq!(ps_resolved, "powershell");
+            assert_eq!(pwsh_resolved, "pwsh");
+        }
+
+        // 测试 git-bash 从 PATH 中 git.exe 与 Scoop 目录发现 bash.exe，并跳过 WSL System32\bash.exe
+        let root = std::env::temp_dir().join(format!("eq-gitbash-{}", Uuid::new_v4()));
+        let wsl_dir = root.join("Windows").join("System32");
+        let git_cmd_dir = root.join("Git").join("cmd");
+        let git_bin_dir = root.join("Git").join("bin");
+        let scoop_bin_dir = root
+            .join("scoop")
+            .join("apps")
+            .join("git")
+            .join("current")
+            .join("usr")
+            .join("bin");
+        std::fs::create_dir_all(&wsl_dir).unwrap();
+        std::fs::create_dir_all(&git_cmd_dir).unwrap();
+        std::fs::create_dir_all(&git_bin_dir).unwrap();
+        std::fs::create_dir_all(&scoop_bin_dir).unwrap();
+
+        let fake_wsl_bash = wsl_dir.join("bash.exe");
+        let fake_git_exe = git_cmd_dir.join("git.exe");
+        let fake_git_bash = git_bin_dir.join("bash.exe");
+        let fake_scoop_bash = scoop_bin_dir.join("bash.exe");
+        std::fs::write(&fake_wsl_bash, "").unwrap();
+        std::fs::write(&fake_git_exe, "").unwrap();
+        std::fs::write(&fake_git_bash, "").unwrap();
+        std::fs::write(&fake_scoop_bash, "").unwrap();
+
+        let path_with_git = std::env::join_paths([&wsl_dir, &git_cmd_dir]).unwrap();
+        let found_via_git = resolve_git_bash_from(Some(path_with_git.as_os_str()), &[])
+            .expect("should resolve bash.exe via git.exe and skip System32\\bash.exe");
+        assert_eq!(PathBuf::from(found_via_git), fake_git_bash);
+
+        let wsl_only_path = std::env::join_paths([&wsl_dir]).unwrap();
+        let found_via_scoop = resolve_git_bash_from(
+            Some(wsl_only_path.as_os_str()),
+            std::slice::from_ref(&fake_scoop_bash),
+        )
+        .expect("should fall back to Scoop bash.exe when PATH only has WSL bash");
+        assert_eq!(PathBuf::from(found_via_scoop), fake_scoop_bash);
+
+        let missing = resolve_git_bash_from(Some(wsl_only_path.as_os_str()), &[]);
+        assert!(missing.is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_terminates_grandchild_process_tree() {
+        let temp_dir = std::env::temp_dir().join(format!("eq-pty-job-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let pid_file = temp_dir.join("grandchild.pid");
+
+        let (tx, rx) = mpsc::channel::<PtyEvent>();
+        let sink: PtyEventSink = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        let manager = PtyManager::new(sink);
+
+        let spawned = manager
+            .spawn(PtySpawnParams {
+                cwd: temp_dir.to_string_lossy().into_owned(),
+                cols: 120,
+                rows: 30,
+                shell: Some("powershell".to_string()),
+            })
+            .expect("spawn powershell pty");
+
+        let marker = "EQUAXIS_JOB_GRANDCHILD_READY_5521";
+        let pid_file_ps = pid_file.to_string_lossy().replace('\'', "''");
+        let cmd_line = format!(
+            "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','ping -n 30 127.0.0.1 > nul' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('{}', [string]$p.Id); Write-Output '{}'\r\n",
+            pid_file_ps, marker
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut collected = Vec::<u8>::new();
+        let mut sent_command = false;
+        let mut replied_dsr = false;
+        let mut saw_marker = false;
+        let command_send_at = Instant::now() + Duration::from_millis(500);
+
+        while Instant::now() < deadline {
+            if !sent_command && (replied_dsr || Instant::now() >= command_send_at) {
+                manager
+                    .write(PtyWriteParams {
+                        id: spawned.id.clone(),
+                        data_base64: STANDARD.encode(cmd_line.as_bytes()),
+                    })
+                    .expect("write grandchild spawn command");
+                sent_command = true;
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(PtyEvent::Data(payload)) if payload.id == spawned.id => {
+                    let bytes = STANDARD.decode(payload.data_base64.as_bytes()).unwrap();
+                    collected.extend_from_slice(&bytes);
+                    if !replied_dsr && collected.windows(4).any(|w| w == b"\x1b[6n") {
+                        replied_dsr = true;
+                        let _ = manager.write(PtyWriteParams {
+                            id: spawned.id.clone(),
+                            data_base64: STANDARD.encode(b"\x1b[1;1R"),
+                        });
+                    }
+                    if String::from_utf8_lossy(&collected).contains(marker) && pid_file.exists() {
+                        saw_marker = true;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        assert!(
+            saw_marker,
+            "expected grandchild spawn marker '{}' in PTY output, got: {:?}",
+            marker,
+            String::from_utf8_lossy(&collected)
+        );
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("read grandchild pid");
+        let grandchild_pid: u32 = pid_text.trim().parse().expect("parse grandchild pid");
+        assert!(
+            win_job::is_pid_alive(grandchild_pid),
+            "grandchild pid {} should be alive before PtyManager::kill",
+            grandchild_pid
+        );
+
+        manager
+            .kill(PtyKillParams {
+                id: spawned.id.clone(),
+            })
+            .expect("kill pty session");
+
+        let kill_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < kill_deadline && win_job::is_pid_alive(grandchild_pid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let still_alive = win_job::is_pid_alive(grandchild_pid);
+        if still_alive {
+            win_job::force_terminate_pid(grandchild_pid);
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(
+            !still_alive,
+            "grandchild pid {} survived PtyManager::kill() despite Job Object",
+            grandchild_pid
+        );
     }
 }

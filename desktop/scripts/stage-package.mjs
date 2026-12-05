@@ -42,6 +42,7 @@ function readNextFlagValue(argv, index, flagName) {
 export function parseArgs(argv = [], env = process.env) {
   let outDir = path.join(desktopRoot, "build-resources");
   let skipNpmInstall = false;
+  let skipGitCheck = false;
   let targetArch = normalizeTargetArch(env.EQUAXIS_TARGET_ARCH ?? env.TARGET_ARCH ?? null);
   let nativeBin = env.EQUAXIS_NATIVE_BIN?.trim() || null;
   let targetPlatform = process.platform;
@@ -76,6 +77,8 @@ export function parseArgs(argv = [], env = process.env) {
       targetPlatform = value;
     } else if (arg === "--skip-npm-install") {
       skipNpmInstall = true;
+    } else if (arg === "--skip-git-check") {
+      skipGitCheck = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -85,7 +88,7 @@ export function parseArgs(argv = [], env = process.env) {
     throw new Error(`Unsupported target arch: ${targetArch}`);
   }
 
-  return { outDir, skipNpmInstall, targetArch, nativeBin, targetPlatform };
+  return { outDir, skipNpmInstall, skipGitCheck, targetArch, nativeBin, targetPlatform };
 }
 
 /**
@@ -338,19 +341,102 @@ function copyTree(src, dst) {
   });
 }
 
+const FORBIDDEN_BUNDLED_PI_SETTING_KEYS = ["defaultProvider", "defaultModel"];
+
+/**
+ * 校验 `.pi/` 目录在 git 下是否存在未提交改动（工作区或暂存区），非零退出即拦截打包。
+ * @param {string} resolvedRoot
+ * @param {string[]} gitArgs
+ * @param {string} changeLabel
+ */
+function runPiGitDiffCheck(resolvedRoot, gitArgs, changeLabel) {
+  try {
+    execFileSync("git", gitArgs, {
+      cwd: resolvedRoot,
+      windowsHide: true,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+  } catch (err) {
+    const detail = String(err?.stderr || err?.stdout || err?.message || "").trim();
+    const suffix = detail ? `\n${detail}` : "";
+    throw new Error(
+      `打包门禁失败：检测到 .pi/ 目录存在${changeLabel}（git ${gitArgs.join(" ")} 退出码非 0）。请先提交或还原 .pi/ 变更后再打包；如需只读调试请传入 --skip-git-check。${suffix}`
+    );
+  }
+}
+
+/**
+ * 校验随安装包暂存的 `.pi/settings.json` 不含个人默认模型字段，且 `.pi/` 在 git 中无脏变更。
+ * 依据基线约定保留 `defaultThinkingLevel: "off"`，仅严格拦截非空 `defaultProvider` 与 `defaultModel`。
+ * @param {string} [targetRepoRoot]
+ * @param {{ skipGitCheck?: boolean; allowMissingSettings?: boolean }} [options]
+ */
+export function assertCleanBundledPiSettings(targetRepoRoot = repoRoot, options = {}) {
+  const resolvedRoot = path.resolve(targetRepoRoot || repoRoot);
+  const settingsPath = path.join(resolvedRoot, ".pi", "settings.json");
+  const allowMissingSettings = Boolean(options?.allowMissingSettings);
+  const skipGitCheck = Boolean(options?.skipGitCheck);
+
+  if (!fs.existsSync(settingsPath)) {
+    if (!allowMissingSettings) {
+      throw new Error(`打包门禁失败：缺少必要配置文件 ${settingsPath}`);
+    }
+  } else {
+    let parsed;
+    try {
+      const raw = fs.readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, "");
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`打包门禁失败：无法解析 ${settingsPath}（${reason}）`);
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`打包门禁失败：${settingsPath} 根节点必须为 JSON 对象`);
+    }
+
+    const dirtyFields = [];
+    for (const key of FORBIDDEN_BUNDLED_PI_SETTING_KEYS) {
+      const value = parsed[key];
+      if (value !== undefined && value !== null && String(value).trim() !== "") {
+        dirtyFields.push(`${key}=${JSON.stringify(value)}`);
+      }
+    }
+    if (dirtyFields.length > 0) {
+      throw new Error(
+        `打包门禁失败：${settingsPath} 包含个人默认模型字段（${dirtyFields.join("、")}），禁止将私有配置随安装包打入用户机器。请移除上述字段（个人默认模型应写入 ~/.pi/agent/settings.json）。`
+      );
+    }
+  }
+
+  if (!skipGitCheck && fs.existsSync(path.join(resolvedRoot, ".git"))) {
+    runPiGitDiffCheck(resolvedRoot, ["diff", "--exit-code", "--", ".pi/"], "未提交工作区变更");
+    runPiGitDiffCheck(resolvedRoot, ["diff", "--cached", "--exit-code", "--", ".pi/"], "已暂存未提交变更");
+  }
+}
+
 export function stageDesktopResources(options = {}) {
   const {
     outDir = path.join(desktopRoot, "build-resources"),
     skipNpmInstall = false,
+    skipGitCheck = false,
     targetArch = null,
     nativeBin = null,
-    targetPlatform = process.platform
+    targetPlatform = process.platform,
+    repoRoot: customRepoRoot = repoRoot
   } = options;
+
+  const effectiveRepoRoot = path.resolve(customRepoRoot);
+
+  // 暂存 copyEntries 前强制拦截个人默认模型及未提交 .pi/ 脏配置
+  assertCleanBundledPiSettings(effectiveRepoRoot, { skipGitCheck: Boolean(skipGitCheck) });
 
   const { nativeSrc, exeName } = resolveNativeSource({
     targetArch,
     nativeBin,
-    targetPlatform
+    targetPlatform,
+    baseRepoRoot: effectiveRepoRoot
   });
 
   fs.rmSync(outDir, { recursive: true, force: true });
@@ -379,7 +465,7 @@ export function stageDesktopResources(options = {}) {
     path.join(".pi", "extensions")
   ];
   for (const rel of copyEntries) {
-    copyTree(path.join(repoRoot, rel), path.join(runtimeOutDir, rel));
+    copyTree(path.join(effectiveRepoRoot, rel), path.join(runtimeOutDir, rel));
   }
 
   // 3. 在 runtime 目录内安装精简生产依赖并裁剪 *.map / *.d.ts 减小安装包体积

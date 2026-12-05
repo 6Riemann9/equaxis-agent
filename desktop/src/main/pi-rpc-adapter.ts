@@ -5,9 +5,12 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
+  ApprovalOutcome,
   ModelDescriptor,
   PermissionMode,
+  SessionApprovalRuleItem,
   SlashCommandItem,
   ToolExecutionCard
 } from "../shared/protocol.js";
@@ -25,6 +28,8 @@ import {
   type AgentBackendState
 } from "./agent-backend.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
+import { buildPiRpcCliArgs } from "./pi-cli-args.js";
+import { ManagedPiRpcClient } from "./pi-rpc-transport.js";
 
 export interface PiRpcClientInstance {
   process?: {
@@ -86,13 +91,20 @@ export interface PiCodingAgentModule {
 interface PendingApprovalDialogEntry {
   id: string;
   approvalId: string;
-  method: "select" | "confirm";
+  method: "select" | "confirm" | "input" | "editor";
   options?: string[];
   toolName: string;
   summary: string;
   risk: string;
   createdAt: string;
   isEscalation: boolean;
+  isApproval: boolean;
+  reason?: string;
+  ruleId?: string;
+  allowHint?: string;
+  signature?: string;
+  timeoutMs?: number;
+  rememberForSession?: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -110,9 +122,29 @@ export interface StructuredApprovalEventPayload {
   blockedTarget?: string;
   currentTier?: string;
   requestedTier?: string;
+  ruleId?: string;
+  allowHint?: string;
+  timeoutMs?: number;
+  sessionSignature?: string;
   rememberForSession: boolean;
   createdAt: string;
 }
+
+export interface StructuredApprovalResolvedPayload {
+  version: number;
+  kind: "approval.resolved";
+  approvalId: string;
+  toolCallId?: string;
+  toolName?: string;
+  outcome: ApprovalOutcome;
+  reason: string;
+  rememberForSession?: boolean;
+  resolvedAt: string;
+}
+
+export type ParsedStructuredApprovalPayload =
+  | StructuredApprovalEventPayload
+  | StructuredApprovalResolvedPayload;
 
 interface ApprovalEventsProtocolModule {
   APPROVAL_PROTOCOL_VERSION: number;
@@ -122,7 +154,7 @@ interface ApprovalEventsProtocolModule {
   parseStructuredApprovalStatus: (
     statusKey: unknown,
     statusText: unknown
-  ) => StructuredApprovalEventPayload | null;
+  ) => ParsedStructuredApprovalPayload | null;
   parseLegacyApprovalMeta: (
     titleRaw: unknown,
     messageRaw: unknown,
@@ -138,10 +170,17 @@ interface StagedStructuredApprovalEntry {
 const APPROVAL_PROTOCOL_REL = ["packages", "protocol", "approval-events.mjs"] as const;
 const APPROVAL_PROTOCOL_STATUS_KEY = "equaxis.event";
 const APPROVAL_PROTOCOL_STATUS_PREFIX = "equaxis.event:v1:";
+const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
 const STRUCTURED_EVENT_TTL_MS = 60_000;
 const MAX_STAGED_STRUCTURED_EVENTS = 32;
 const FALLBACK_VALID_RISKS = new Set(["low", "medium", "high", "blocked"]);
 const FALLBACK_VALID_KINDS = new Set(["approval.request", "sandbox.escalation"]);
+const FALLBACK_VALID_OUTCOMES = new Set<ApprovalOutcome>([
+  "approved",
+  "denied",
+  "timeout",
+  "cancelled"
+]);
 
 const FALLBACK_SECRET_RULES: ReadonlyArray<{
   pattern: RegExp;
@@ -207,6 +246,31 @@ function fallbackRedactText(raw: unknown, maxLen: number, singleLine = false): s
   return `${cut}…`;
 }
 
+function formatUnexpectedExitErrorMessage(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  rawStderr: string
+): string {
+  const exitParts: string[] = [];
+  if (code !== null) exitParts.push(`exit code ${code}`);
+  if (signal) exitParts.push(`signal ${signal}`);
+  const exitSummary = exitParts.length > 0 ? exitParts.join(", ") : "unknown status";
+
+  const lines = String(rawStderr ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  const tailLines = lines.slice(-15);
+  const tailJoined = tailLines.join("\n");
+  const redactedTail = tailJoined ? fallbackRedactText(tailJoined.slice(-8192), 4096, false) : "";
+
+  if (!redactedTail) {
+    return `Agent process exited unexpectedly (${exitSummary}).`;
+  }
+  return `Agent process exited unexpectedly (${exitSummary}).\nStderr (last ${tailLines.length} line${tailLines.length === 1 ? "" : "s"}):\n${redactedTail}`;
+}
+
 // 打包态脱离根仓时的离线安全兜底实现（语义与 packages/protocol/approval-events.mjs 保持一致）
 const FALLBACK_APPROVAL_PROTOCOL: ApprovalEventsProtocolModule = {
   APPROVAL_PROTOCOL_VERSION: 1,
@@ -231,10 +295,54 @@ const FALLBACK_APPROVAL_PROTOCOL: ApprovalEventsProtocolModule = {
     }
     if (raw.version !== undefined && raw.version !== 1) return null;
     const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
-    if (!FALLBACK_VALID_KINDS.has(kind)) return null;
     const approvalId =
       typeof raw.approvalId === "string" ? fallbackRedactText(raw.approvalId, 128, true) : "";
     if (!approvalId) return null;
+
+    if (kind === "approval.resolved") {
+      const outcomeRaw =
+        typeof raw.outcome === "string" ? raw.outcome.trim().toLowerCase() : "cancelled";
+      if (!FALLBACK_VALID_OUTCOMES.has(outcomeRaw as ApprovalOutcome)) return null;
+      const outcome = outcomeRaw as ApprovalOutcome;
+      if (raw.rememberForSession !== undefined && typeof raw.rememberForSession !== "boolean") {
+        return null;
+      }
+      const toolCallId =
+        typeof raw.toolCallId === "string"
+          ? fallbackRedactText(raw.toolCallId, 128, true) || undefined
+          : undefined;
+      const toolName =
+        typeof raw.toolName === "string"
+          ? fallbackRedactText(raw.toolName, 64, true) || undefined
+          : undefined;
+      const reason =
+        (typeof raw.reason === "string" ? fallbackRedactText(raw.reason, 512) : "") ||
+        (outcome === "timeout"
+          ? "Approval timed out"
+          : outcome === "approved"
+            ? "Approved"
+            : outcome === "denied"
+              ? "Denied"
+              : "Cancelled");
+      const rawTs = raw.resolvedAt ?? raw.createdAt;
+      const resolvedAt =
+        typeof rawTs === "string" && Number.isFinite(Date.parse(rawTs))
+          ? fallbackRedactText(rawTs, 64, true)
+          : new Date().toISOString();
+      return {
+        version: 1,
+        kind: "approval.resolved",
+        approvalId,
+        ...(toolCallId ? { toolCallId } : {}),
+        ...(toolName ? { toolName } : {}),
+        outcome,
+        reason,
+        ...(raw.rememberForSession === true ? { rememberForSession: true } : {}),
+        resolvedAt
+      };
+    }
+
+    if (!FALLBACK_VALID_KINDS.has(kind)) return null;
     if (raw.isEscalation !== undefined && typeof raw.isEscalation !== "boolean") return null;
     if (kind === "sandbox.escalation" && raw.isEscalation === false) return null;
     if (raw.rememberForSession !== undefined && typeof raw.rememberForSession !== "boolean") return null;
@@ -282,6 +390,22 @@ const FALLBACK_APPROVAL_PROTOCOL: ApprovalEventsProtocolModule = {
       typeof raw.requestedTier === "string"
         ? fallbackRedactText(raw.requestedTier, 64, true) || undefined
         : undefined;
+    const ruleId =
+      typeof raw.ruleId === "string"
+        ? fallbackRedactText(raw.ruleId, 128, true) || undefined
+        : undefined;
+    const sessionSignature =
+      typeof raw.sessionSignature === "string"
+        ? fallbackRedactText(raw.sessionSignature, 512, true) || undefined
+        : undefined;
+    const allowHint =
+      typeof raw.allowHint === "string"
+        ? fallbackRedactText(raw.allowHint, 512) || undefined
+        : undefined;
+    const timeoutMs =
+      typeof raw.timeoutMs === "number" && Number.isFinite(raw.timeoutMs) && raw.timeoutMs >= 0
+        ? Math.trunc(raw.timeoutMs)
+        : undefined;
 
     return {
       version: 1,
@@ -297,6 +421,10 @@ const FALLBACK_APPROVAL_PROTOCOL: ApprovalEventsProtocolModule = {
       ...(blockedTarget ? { blockedTarget } : {}),
       ...(currentTier ? { currentTier } : {}),
       ...(requestedTier ? { requestedTier } : {}),
+      ...(ruleId ? { ruleId } : {}),
+      ...(allowHint ? { allowHint } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(sessionSignature ? { sessionSignature } : {}),
       rememberForSession: raw.rememberForSession === true,
       createdAt
     };
@@ -319,10 +447,19 @@ const FALLBACK_APPROVAL_PROTOCOL: ApprovalEventsProtocolModule = {
       .replace(/\[approval:[^\]]+\]/g, "")
       .replace(/\[sandbox-escalation\]/gi, "")
       .trim();
-    const toolMatch = /High-risk\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle);
+    const riskLevelMatch = /\b(Low|Medium|High)-risk\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle);
+    const blockedMatch = !riskLevelMatch ? /\bBlocked\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle) : null;
+    const risk = (
+      riskLevelMatch
+        ? riskLevelMatch[1].toLowerCase()
+        : blockedMatch
+          ? "blocked"
+          : "high"
+    ) as "low" | "medium" | "high" | "blocked";
+    const parsedTool = riskLevelMatch?.[2] ?? blockedMatch?.[1];
     const toolName = isEscalation
       ? "sandbox_escalation"
-      : fallbackRedactText(toolMatch?.[1] ?? (cleanedTitle ? cleanedTitle.slice(0, 48) : "tool"), 64, true) ||
+      : fallbackRedactText(parsedTool ?? (cleanedTitle ? cleanedTitle.slice(0, 48) : "tool"), 64, true) ||
         "tool";
     const summary =
       fallbackRedactText(cleanedMessage || cleanedTitle || "Requires explicit confirmation", 1024) ||
@@ -339,7 +476,7 @@ const FALLBACK_APPROVAL_PROTOCOL: ApprovalEventsProtocolModule = {
       approvalId,
       ...(taggedId ? { toolCallId: taggedId } : {}),
       toolName,
-      risk: "high",
+      risk,
       reason,
       summary,
       isEscalation,
@@ -413,7 +550,7 @@ function tryLoadApprovalProtocolSync(explicitRepoRoot?: string): ApprovalEventsP
       return loaded;
     }
   } catch {
-    // 脱离根仓或运行环境不支持同步 require(esm) 时由异步预热或安全兜底接管
+    // catch-ok: packaged runtime or environments without sync require(esm) fall back to async preload or offline parser
   }
   return null;
 }
@@ -443,8 +580,14 @@ export async function preloadApprovalEventsProtocol(repoRoot?: string): Promise<
       approvalProtocolCache.set(effectiveRoot, loaded);
       return true;
     }
-  } catch {
-    // 脱离根仓或加载失败时安全降级为离线兜底实现
+  } catch (err) {
+    console.warn(
+      `[pi-rpc-adapter] failed to preload approval-events protocol; falling back offline: ${fallbackRedactText(
+        err instanceof Error ? err.message : String(err),
+        240,
+        true
+      )}`
+    );
   }
   return false;
 }
@@ -516,7 +659,7 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
       try {
         entry?.reject?.(stopErr);
       } catch {
-        // 忽略关闭过程中的清理异常
+        // catch-ok: ignore pending request rejection callback failure while stopping RPC client
       }
     }
   }
@@ -541,7 +684,7 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
     proc?.stdout?.destroy?.();
     proc?.stderr?.destroy?.();
   } catch {
-    // ignore
+    // catch-ok: ignore stream destroy race while stopping RPC client
   }
   await closePromise;
   if (pid) {
@@ -551,11 +694,19 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
 
 function pickSelectOptionForDecision(
   options: string[] | undefined,
-  decision: "approve" | "deny"
+  decision: ApprovalDecision
 ): { value: string } | { cancelled: true } {
   const list = Array.isArray(options) ? options.map(String).filter(Boolean) : [];
   if (list.length === 0) {
+    if (decision === "approve_session") return { value: "Approve for this session" };
     return decision === "approve" ? { value: "Approve this call" } : { cancelled: true };
+  }
+  if (decision === "approve_session") {
+    const sessionOpt =
+      list.find((o) => /(session|always|本会话|记住)/i.test(o.trim())) ??
+      list.find((o) => /^(approve|allow|yes|retry|once)/i.test(o.trim())) ??
+      list[0];
+    return { value: sessionOpt };
   }
   if (decision === "approve") {
     const chosen = list.find((o) => /^(approve|allow|yes|retry|once)/i.test(o.trim())) ?? list[0];
@@ -565,6 +716,43 @@ function pickSelectOptionForDecision(
     list.find((o) => /^(deny|reject|block|cancel|no)/i.test(o.trim())) ??
     list.find((o) => !/^(approve|allow|yes|retry|once)/i.test(o.trim()));
   return denyOpt ? { value: denyOpt } : { cancelled: true };
+}
+
+function deriveFallbackSessionSignature(toolName: string, summary: string): string {
+  const cleanTool = String(toolName ?? "tool").trim().toLowerCase() || "tool";
+  const cleanSummary = String(summary ?? "").trim();
+  if (!cleanSummary) return cleanTool;
+  if (cleanTool === "bash" || cleanTool === "exec" || cleanTool === "shell") {
+    const firstCmd = cleanSummary.split(/\r?\n|&&|\|\||;/)[0]?.trim() ?? "";
+    const tokens = firstCmd.split(/\s+/).filter(Boolean);
+    let idx = 0;
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx += 1;
+    const head = (tokens[idx] ?? cleanTool).replace(/^["']|["']$/g, "");
+    const base = path.basename(head).toLowerCase() || head.toLowerCase();
+    const sub = tokens[idx + 1] && !tokens[idx + 1].startsWith("-") ? ` ${tokens[idx + 1].toLowerCase()}` : "";
+    return `${cleanTool}:${base}${sub}`;
+  }
+  const normalizedTarget = cleanSummary.replace(/\\/g, "/").slice(0, 120);
+  return `${cleanTool}:${normalizedTarget}`;
+}
+
+export function isApprovalDialogRequest(
+  raw: Record<string, any>,
+  approvalEvent?: StructuredApprovalEventPayload | null
+): boolean {
+  if (approvalEvent) return true;
+  if (raw?.isApproval === true) return true;
+  const rawKind = typeof raw?.kind === "string" ? raw.kind.trim() : "";
+  if (rawKind === "approval.request" || rawKind === "sandbox.escalation") return true;
+  if (typeof raw?.approvalId === "string" && raw.approvalId.trim().length > 0) return true;
+  const combined = `${String(raw?.title ?? "")}\n${String(raw?.message ?? "")}`;
+  return (
+    /\[approval:[^\]]+\]/i.test(combined) ||
+    /\[sandbox-escalation\]/i.test(combined) ||
+    /\b(?:low|medium|high)-risk\s+[a-z0-9_:-]+\s+action\b/i.test(combined) ||
+    /\bblocked\s+[a-z0-9_:-]+\s+action\b/i.test(combined) ||
+    /\bsandbox escalation\b/i.test(combined)
+  );
 }
 
 export interface PiRpcAdapterOptions {
@@ -592,16 +780,20 @@ export class PiRpcAdapter implements AgentBackend {
   private sessionId = "";
   private sessionFile?: string;
   private permissionMode: PermissionMode = "default";
+  private permissionModeSynced = false;
   private isRunning = false;
   private stopping = false;
   private currentMessageId: string | null = null;
   private lastAssistantMessageId: string | null = null;
   private currentModelLabel?: string;
   private thinkingLevel?: string;
+  private agentStartCounter = 0;
+  private settledCounter = 0;
   private readonly activeTools = new Map<string, ToolExecutionCard>();
   private readonly toolMessageByCallId = new Map<string, string>();
   private readonly pendingApprovalDialogs = new Map<string, PendingApprovalDialogEntry>();
   private readonly stagedStructuredEvents: StagedStructuredApprovalEntry[] = [];
+  private readonly sessionApprovalRules: SessionApprovalRuleItem[] = [];
   private readonly eventListeners = new Set<(event: AgentStreamEvent) => void>();
   private readonly exitListeners = new Set<(info: AgentBackendExitEvent) => void>();
 
@@ -617,10 +809,19 @@ export class PiRpcAdapter implements AgentBackend {
     if (this.loadPiModuleFn) {
       return await this.loadPiModuleFn();
     }
-    return await importRepoModule<PiCodingAgentModule>(
-      "node_modules/@earendil-works/pi-coding-agent/dist/index.js",
-      this.repoRoot
-    );
+    const repoRoot = this.repoRoot;
+    return {
+      RpcClient: class extends ManagedPiRpcClient {
+        constructor(options: {
+          cliPath?: string;
+          cwd?: string;
+          env?: Record<string, string | undefined>;
+          args?: string[];
+        }) {
+          super({ ...options, repoRoot });
+        }
+      } as unknown as PiCodingAgentModule["RpcClient"]
+    };
   }
 
   onEvent(listener: (event: AgentStreamEvent) => void): () => void {
@@ -641,8 +842,14 @@ export class PiRpcAdapter implements AgentBackend {
     for (const listener of [...this.eventListeners]) {
       try {
         listener(event);
-      } catch {
-        // 单个订阅方异常不影响其他监听者
+      } catch (err) {
+        console.warn(
+          `[pi-rpc-adapter] event listener error isolated: ${fallbackRedactText(
+            err instanceof Error ? err.message : String(err),
+            240,
+            true
+          )}`
+        );
       }
     }
   }
@@ -651,8 +858,14 @@ export class PiRpcAdapter implements AgentBackend {
     for (const listener of [...this.exitListeners]) {
       try {
         listener(info);
-      } catch {
-        // 忽略退出监听器异常
+      } catch (err) {
+        console.warn(
+          `[pi-rpc-adapter] exit listener error isolated: ${fallbackRedactText(
+            err instanceof Error ? err.message : String(err),
+            240,
+            true
+          )}`
+        );
       }
     }
   }
@@ -676,6 +889,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.sessionId = options.sessionId;
     this.sessionFile = options.sessionFile;
     this.permissionMode = options.permissionMode ?? "default";
+    this.permissionModeSynced = true;
     this.isRunning = false;
     this.currentMessageId = null;
     this.lastAssistantMessageId = null;
@@ -684,6 +898,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.activeTools.clear();
     this.toolMessageByCallId.clear();
     this.clearStagedStructuredEvents();
+    this.sessionApprovalRules.length = 0;
 
     const [{ RpcClient }] = await Promise.all([
       this.loadPiModule(),
@@ -691,16 +906,7 @@ export class PiRpcAdapter implements AgentBackend {
     ]);
     const cliPath = this.cliPathOverride ?? path.join(this.repoRoot, "scripts", "equaxis.mjs");
     const resolvedCwd = path.resolve(options.cwd);
-    const args: string[] = ["--no-banner"];
-
-    if (options.sessionFile && fs.existsSync(options.sessionFile)) {
-      args.push("--session", options.sessionFile);
-    } else if (/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(options.sessionId)) {
-      args.push("--session-id", options.sessionId);
-    }
-    if (Array.isArray(options.args) && options.args.length > 0) {
-      args.push(...options.args);
-    }
+    const args = buildPiRpcCliArgs(options);
 
     const rpc = new RpcClient({
       cliPath,
@@ -729,8 +935,23 @@ export class PiRpcAdapter implements AgentBackend {
     const proc = rpc.process;
     proc?.once?.("exit", (code: number | null, signal: NodeJS.Signals | null) => {
       if (this.rpc !== rpc) return;
+      const normalizedCode = typeof code === "number" ? code : null;
+      const normalizedSignal = typeof signal === "string" && signal ? signal : null;
+      const rawStderr = typeof rpc.getStderr === "function" ? rpc.getStderr() : "";
+      const unexpectedCrash =
+        !this.stopping && (normalizedCode !== 0 || normalizedSignal !== null);
+
+      if (unexpectedCrash) {
+        this.emit({
+          sessionId: this.sessionId,
+          type: "error",
+          message: formatUnexpectedExitErrorMessage(normalizedCode, normalizedSignal, rawStderr)
+        });
+      }
+
       this.clearPendingApprovals("agent process exited");
       this.clearStagedStructuredEvents();
+      this.permissionModeSynced = false;
       this.unsubscribeRpc?.();
       this.unsubscribeRpc = null;
       this.activeTools.clear();
@@ -741,17 +962,25 @@ export class PiRpcAdapter implements AgentBackend {
         this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
       }
       this.emitExit({
-        code: typeof code === "number" ? code : null,
-        signal: signal ?? null
+        code: normalizedCode,
+        signal: normalizedSignal
       });
     });
 
     if (options.model?.provider && options.model?.modelId) {
+      const targetModel = `${options.model.provider}/${options.model.modelId}`;
       try {
         await rpc.setModel(options.model.provider, options.model.modelId);
-        this.currentModelLabel = `${options.model.provider}/${options.model.modelId}`;
-      } catch {
-        // 首次设置模型失败时不阻塞会话启动，由后续提示处理
+        this.currentModelLabel = targetModel;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const retained = this.currentModelLabel ?? "current default model";
+        this.emit({
+          sessionId: this.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Failed to apply model "${targetModel}" on start (${reason}); keeping ${retained}.`
+        });
       }
     }
 
@@ -759,8 +988,15 @@ export class PiRpcAdapter implements AgentBackend {
       try {
         await rpc.setThinkingLevel(options.thinkingLevel);
         this.thinkingLevel = options.thinkingLevel;
-      } catch {
-        // 忽略当前模型不支持的思考等级
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const retained = this.thinkingLevel ?? "current default level";
+        this.emit({
+          sessionId: this.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Failed to apply thinking level "${options.thinkingLevel}" on start (${reason}); keeping ${retained}.`
+        });
       }
     }
   }
@@ -769,6 +1005,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.stopping = true;
     const rpc = this.rpc;
     this.rpc = null;
+    this.permissionModeSynced = false;
 
     this.clearPendingApprovals("backend stopped");
     this.clearStagedStructuredEvents();
@@ -789,6 +1026,8 @@ export class PiRpcAdapter implements AgentBackend {
       throw new Error("Pi RPC backend is not started");
     }
 
+    const startSeqBefore = this.agentStartCounter;
+    const settledSeqBefore = this.settledCounter;
     try {
       const disposition = await this.rpc.prompt(
         params.message,
@@ -796,8 +1035,18 @@ export class PiRpcAdapter implements AgentBackend {
         params.streamingBehavior
       );
       if (disposition === "started") {
-        this.isRunning = true;
-        this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
+        const alreadySettled = this.settledCounter > settledSeqBefore;
+        const alreadyStarted = this.agentStartCounter > startSeqBefore;
+        if (alreadySettled) {
+          if (!alreadyStarted) {
+            this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
+          }
+          this.isRunning = false;
+          this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+        } else {
+          this.isRunning = true;
+          this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
+        }
       }
       return { disposition };
     } catch (err) {
@@ -845,8 +1094,36 @@ export class PiRpcAdapter implements AgentBackend {
     this.thinkingLevel = level;
   }
 
-  async setMode(mode: PermissionMode): Promise<void> {
+  isPermissionModeSynced(): boolean {
+    return this.permissionModeSynced;
+  }
+
+  async setMode(mode: PermissionMode): Promise<boolean> {
+    if (this.permissionMode === mode && this.permissionModeSynced && this.isAlive()) {
+      return true;
+    }
     this.permissionMode = mode;
+    if (!this.rpc || !this.isAlive() || this.isRunning) {
+      this.permissionModeSynced = false;
+      return false;
+    }
+    try {
+      const commands =
+        typeof this.rpc.getCommands === "function" ? await this.rpc.getCommands() : [];
+      const hasModeCmd = Array.isArray(commands)
+        ? commands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "mode")
+        : false;
+      if (!hasModeCmd) {
+        this.permissionModeSynced = false;
+        return false;
+      }
+      const disposition = await this.rpc.prompt(`/mode ${mode}`);
+      this.permissionModeSynced = disposition === "handled" || disposition === undefined;
+      return this.permissionModeSynced;
+    } catch {
+      this.permissionModeSynced = false;
+      return false;
+    }
   }
 
   async getState(): Promise<AgentBackendState> {
@@ -905,7 +1182,7 @@ export class PiRpcAdapter implements AgentBackend {
     });
   }
 
-  resolveApprovalDialog(approvalId: string, decision: "approve" | "deny"): boolean {
+  resolveApprovalDialog(approvalId: string, decision: ApprovalDecision): boolean {
     let dialog = this.pendingApprovalDialogs.get(approvalId);
     let dialogKey = approvalId;
     if (!dialog) {
@@ -921,17 +1198,39 @@ export class PiRpcAdapter implements AgentBackend {
 
     if (dialog.timer) clearTimeout(dialog.timer);
     this.pendingApprovalDialogs.delete(dialogKey);
-    this.sendExtensionUiResponse(
-      dialog.id,
+    if (
+      decision === "approve_session" &&
+      dialog.isApproval &&
+      !dialog.isEscalation &&
+      dialog.risk !== "blocked"
+    ) {
+      const sig = dialog.signature || deriveFallbackSessionSignature(dialog.toolName, dialog.summary);
+      this.recordSessionApprovalRule(dialog.toolName, sig);
+    }
+
+    const responsePayload =
       dialog.method === "confirm"
-        ? { confirmed: decision === "approve" }
-        : pickSelectOptionForDecision(dialog.options, decision)
-    );
+        ? { confirmed: decision === "approve" || decision === "approve_session" }
+        : dialog.method === "select"
+          ? pickSelectOptionForDecision(dialog.options, decision)
+          : decision === "deny"
+            ? ({ cancelled: true } as const)
+            : { value: "" };
+
+    this.sendExtensionUiResponse(dialog.id, responsePayload);
+    const outcome: ApprovalOutcome = decision === "deny" ? "denied" : "approved";
     this.emit({
       sessionId: this.sessionId,
       type: "approval_resolved",
       id: dialog.approvalId,
-      decision
+      decision,
+      outcome,
+      reason:
+        decision === "deny"
+          ? "Denied by user"
+          : decision === "approve_session"
+            ? "Approved for this session"
+            : "Approved by user"
     });
     return true;
   }
@@ -945,10 +1244,83 @@ export class PiRpcAdapter implements AgentBackend {
         summary: dialog.summary,
         risk: dialog.risk || "high",
         createdAt: dialog.createdAt,
-        status: "pending"
+        status: "pending",
+        ...(dialog.reason ? { reason: dialog.reason } : {}),
+        ...(dialog.ruleId ? { ruleId: dialog.ruleId } : {}),
+        ...(dialog.allowHint ? { allowHint: dialog.allowHint } : {}),
+        ...(dialog.signature ? { signature: dialog.signature } : {}),
+        ...(dialog.timeoutMs !== undefined ? { timeoutMs: dialog.timeoutMs } : {}),
+        isEscalation: dialog.isEscalation,
+        ...(dialog.rememberForSession !== undefined
+          ? { rememberForSession: dialog.rememberForSession }
+          : {})
       });
     }
     return items;
+  }
+
+  listSessionApprovalRules(): SessionApprovalRuleItem[] {
+    return this.sessionApprovalRules.map((rule) => ({ ...rule }));
+  }
+
+  async revokeSessionApprovalRule(idOrSignature?: string): Promise<number> {
+    const target = typeof idOrSignature === "string" ? idOrSignature.trim() : "";
+    let removed = 0;
+    if (!target || target === "*") {
+      removed = this.sessionApprovalRules.length;
+      this.sessionApprovalRules.length = 0;
+    } else {
+      for (let i = this.sessionApprovalRules.length - 1; i >= 0; i -= 1) {
+        const rule = this.sessionApprovalRules[i];
+        if (rule.id === target || rule.signature === target) {
+          this.sessionApprovalRules.splice(i, 1);
+          removed += 1;
+        }
+      }
+    }
+    if (this.rpc && this.isAlive() && !this.isRunning) {
+      try {
+        const commands =
+          typeof this.rpc.getCommands === "function" ? await this.rpc.getCommands() : [];
+        const hasCmd = Array.isArray(commands)
+          ? commands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "approval-rules")
+          : false;
+        if (hasCmd) {
+          await this.rpc.prompt(target ? `/approval-rules revoke ${target}` : "/approval-rules clear");
+        }
+      } catch (err) {
+        console.warn(
+          `[pi-rpc-adapter] failed to sync approval-rules revoke via RPC: ${fallbackRedactText(
+            err instanceof Error ? err.message : String(err),
+            240,
+            true
+          )}`
+        );
+      }
+    }
+    return removed;
+  }
+
+  private recordSessionApprovalRule(toolName: string, signature: string): SessionApprovalRuleItem {
+    const cleanSig = String(signature ?? "").trim();
+    const existing = this.sessionApprovalRules.find((r) => r.signature === cleanSig);
+    if (existing) return existing;
+    const rule: SessionApprovalRuleItem = {
+      id: `sar_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`,
+      signature: cleanSig,
+      toolName: String(toolName ?? "tool").trim() || "tool",
+      createdAt: new Date().toISOString(),
+      matchCount: 0,
+      ...(this.sessionId ? { sessionId: this.sessionId } : {})
+    };
+    this.sessionApprovalRules.push(rule);
+    return rule;
+  }
+
+  private findMatchingSessionApprovalRule(signature: string): SessionApprovalRuleItem | undefined {
+    const cleanSig = String(signature ?? "").trim();
+    if (!cleanSig) return undefined;
+    return this.sessionApprovalRules.find((rule) => rule.signature === cleanSig);
   }
 
   private pruneStagedStructuredEvents(now: number = Date.now()): void {
@@ -1032,8 +1404,56 @@ export class PiRpcAdapter implements AgentBackend {
     if (!stdin || !stdin.writable || stdin.destroyed) return;
     try {
       stdin.write(JSON.stringify({ type: "extension_ui_response", id, ...payload }) + "\n");
-    } catch {
-      // 忽略关闭过程中的写入竞态
+    } catch (err) {
+      console.warn(
+        `[pi-rpc-adapter] extension_ui_response write failed (${id}): ${fallbackRedactText(
+          err instanceof Error ? err.message : String(err),
+          200,
+          true
+        )}`
+      );
+    }
+  }
+
+  private handleStructuredApprovalResolved(payload: StructuredApprovalResolvedPayload): void {
+    let dialogKey = payload.approvalId;
+    let dialog = this.pendingApprovalDialogs.get(dialogKey);
+    if (!dialog && payload.toolCallId) {
+      dialog = this.pendingApprovalDialogs.get(payload.toolCallId);
+      if (dialog) dialogKey = payload.toolCallId;
+    }
+    if (!dialog) return;
+
+    if (dialog.timer) clearTimeout(dialog.timer);
+    this.pendingApprovalDialogs.delete(dialogKey);
+
+    if (payload.outcome === "approved" && payload.rememberForSession && dialog.signature) {
+      this.recordSessionApprovalRule(dialog.toolName, dialog.signature);
+    }
+
+    const decision: ApprovalDecision =
+      payload.outcome === "approved"
+        ? payload.rememberForSession
+          ? "approve_session"
+          : "approve"
+        : "deny";
+
+    this.emit({
+      sessionId: this.sessionId,
+      type: "approval_resolved",
+      id: dialog.approvalId,
+      decision,
+      outcome: payload.outcome,
+      reason: payload.reason
+    });
+
+    if (payload.outcome === "timeout") {
+      this.emit({
+        sessionId: this.sessionId,
+        type: "system_notice",
+        level: "warn",
+        message: `审批已超时 (${dialog.toolName}): ${payload.reason || dialog.summary}`
+      });
     }
   }
 
@@ -1046,7 +1466,9 @@ export class PiRpcAdapter implements AgentBackend {
         sessionId: this.sessionId,
         type: "approval_resolved",
         id: dialog.approvalId,
-        decision: "deny"
+        decision: "deny",
+        outcome: "cancelled",
+        reason: reason || "Approval cancelled"
       });
     }
     if (reason && this.pendingApprovalDialogs.size > 0) {
@@ -1072,6 +1494,10 @@ export class PiRpcAdapter implements AgentBackend {
             return;
           }
           const parsed = protocol.parseStructuredApprovalStatus(statusKey, rawText);
+          if (parsed && parsed.kind === "approval.resolved") {
+            this.handleStructuredApprovalResolved(parsed);
+            return;
+          }
           if (parsed) {
             const existingIdx = this.stagedStructuredEvents.findIndex(
               (entry) => entry.event.approvalId === parsed.approvalId
@@ -1102,16 +1528,88 @@ export class PiRpcAdapter implements AgentBackend {
         return;
       }
 
-      if (method === "confirm" || method === "select") {
+      if (method === "confirm" || method === "select" || method === "input" || method === "editor") {
         const mode = this.permissionMode;
         const rawTitle = String(raw.title ?? "");
         const rawMessage = String(raw.message ?? "");
         const protocol = resolveApprovalProtocol(this.explicitRepoRoot);
+        const stagedEvent =
+          method === "confirm" || method === "select"
+            ? this.consumeStructuredApprovalEvent(raw, rawTitle, rawMessage, reqId)
+            : null;
+        const isApproval = isApprovalDialogRequest(raw, stagedEvent);
+
+        if (!isApproval) {
+          // A12: 非审批类的 ask-user 提问（select / confirm / input / editor）在 plan / dontAsk 下不误杀为 cancelled:true，
+          // 而是挂起为待用户交互条目，避免自动化提问流程被强制中止。
+          const approvalId = reqId || `ask-${crypto.randomUUID().slice(0, 12)}`;
+          const rawTimeout =
+            typeof raw.timeout === "number" && Number.isFinite(raw.timeout) && raw.timeout > 0
+              ? Math.trunc(raw.timeout)
+              : 0;
+          const summary = rawMessage.trim() || rawTitle.trim() || `${method} requested`;
+          const createdAt = new Date().toISOString();
+          const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
+          const existing = this.pendingApprovalDialogs.get(approvalId);
+          if (existing?.timer) clearTimeout(existing.timer);
+          const timer =
+            rawTimeout > 0
+              ? setTimeout(() => {
+                  const current = this.pendingApprovalDialogs.get(approvalId);
+                  if (!current || current.id !== reqId) return;
+                  this.pendingApprovalDialogs.delete(approvalId);
+                  this.sendExtensionUiResponse(reqId, { cancelled: true });
+                  this.emit({
+                    sessionId,
+                    type: "approval_resolved",
+                    id: approvalId,
+                    decision: "deny",
+                    outcome: "timeout",
+                    reason: "审批已超时"
+                  });
+                }, rawTimeout)
+              : undefined;
+          timer?.unref?.();
+
+          this.pendingApprovalDialogs.set(approvalId, {
+            id: reqId,
+            approvalId,
+            method: method as "select" | "confirm" | "input" | "editor",
+            options,
+            toolName: "ask_user",
+            summary,
+            risk: "low",
+            createdAt,
+            isEscalation: false,
+            isApproval: false,
+            reason: rawTitle.trim() || summary,
+            timeoutMs: rawTimeout,
+            timer
+          });
+          this.emit({
+            sessionId,
+            type: "approval_requested",
+            approval: {
+              id: approvalId,
+              toolName: "ask_user",
+              summary,
+              risk: "low",
+              createdAt,
+              status: "pending",
+              ...(rawTitle.trim() ? { reason: rawTitle.trim() } : {}),
+              timeoutMs: rawTimeout,
+              isEscalation: false,
+              rememberForSession: false
+            }
+          });
+          return;
+        }
+
         const approvalEvent =
-          this.consumeStructuredApprovalEvent(raw, rawTitle, rawMessage, reqId) ??
-          protocol.parseLegacyApprovalMeta(rawTitle, rawMessage, reqId);
+          stagedEvent ?? protocol.parseLegacyApprovalMeta(rawTitle, rawMessage, reqId);
         const isEscalation =
           approvalEvent.kind === "sandbox.escalation" || approvalEvent.isEscalation === true;
+        const risk = approvalEvent.risk || "high";
 
         if (mode === "plan" || mode === "dontAsk") {
           this.sendExtensionUiResponse(reqId, { cancelled: true });
@@ -1124,54 +1622,100 @@ export class PiRpcAdapter implements AgentBackend {
           return;
         }
 
-        // 结构化 sandbox.escalation / isEscalation 请求严禁在 auto 模式下自动批准；仅真正隔离沙箱下的 bypass 允许放行
+        // A3: auto 模式下高风险 (risk === "high" / "blocked") 与提权请求 (isEscalation) 绝不自动批准，
+        // 仅允许 auto 放行非提权的低/中风险请求，或真正隔离沙箱内的 bypass 模式放行。
         const allowAutoApprove =
-          (!isEscalation && mode === "auto") ||
-          (mode === "bypass" && this.isSandboxedFn());
+          (mode === "bypass" && this.isSandboxedFn()) ||
+          (mode === "auto" && !isEscalation && risk !== "high" && risk !== "blocked");
 
+        const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
         if (allowAutoApprove) {
           if (method === "confirm") {
             this.sendExtensionUiResponse(reqId, { confirmed: true });
+          } else if (method === "select") {
+            this.sendExtensionUiResponse(reqId, pickSelectOptionForDecision(options, "approve"));
           } else {
-            const opts = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
-            this.sendExtensionUiResponse(reqId, pickSelectOptionForDecision(opts, "approve"));
+            this.sendExtensionUiResponse(reqId, { value: "" });
           }
           return;
         }
 
-        const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
-        const timeoutMs =
-          typeof raw.timeout === "number" && raw.timeout > 0 ? raw.timeout : 120_000;
+        const signature =
+          approvalEvent.sessionSignature ||
+          deriveFallbackSessionSignature(approvalEvent.toolName, approvalEvent.summary);
+        if (!isEscalation && risk !== "blocked" && signature) {
+          const matchedRule = this.findMatchingSessionApprovalRule(signature);
+          if (matchedRule) {
+            matchedRule.matchCount = (matchedRule.matchCount ?? 0) + 1;
+            if (method === "confirm") {
+              this.sendExtensionUiResponse(reqId, { confirmed: true });
+            } else if (method === "select") {
+              this.sendExtensionUiResponse(reqId, pickSelectOptionForDecision(options, "approve"));
+            } else {
+              this.sendExtensionUiResponse(reqId, { value: "" });
+            }
+            return;
+          }
+        }
+
+        const rawTimeout =
+          typeof raw.timeout === "number" && Number.isFinite(raw.timeout) && raw.timeout >= 0
+            ? Math.trunc(raw.timeout)
+            : undefined;
+        const structuredTimeout =
+          typeof approvalEvent.timeoutMs === "number" &&
+          Number.isFinite(approvalEvent.timeoutMs) &&
+          approvalEvent.timeoutMs >= 0
+            ? Math.trunc(approvalEvent.timeoutMs)
+            : undefined;
+        const effectiveTimeoutMs = rawTimeout ?? structuredTimeout ?? DEFAULT_APPROVAL_TIMEOUT_MS;
         const createdAt = approvalEvent.createdAt || new Date().toISOString();
-        const risk = approvalEvent.risk || "high";
 
         const existing = this.pendingApprovalDialogs.get(approvalEvent.approvalId);
         if (existing?.timer) clearTimeout(existing.timer);
 
-        const timer = setTimeout(() => {
-          const current = this.pendingApprovalDialogs.get(approvalEvent.approvalId);
-          if (!current || current.id !== reqId) return;
-          this.pendingApprovalDialogs.delete(approvalEvent.approvalId);
-          this.sendExtensionUiResponse(reqId, { cancelled: true });
-          this.emit({
-            sessionId,
-            type: "approval_resolved",
-            id: approvalEvent.approvalId,
-            decision: "deny"
-          });
-        }, timeoutMs);
-        timer.unref?.();
+        const timer =
+          effectiveTimeoutMs > 0
+            ? setTimeout(() => {
+                const current = this.pendingApprovalDialogs.get(approvalEvent.approvalId);
+                if (!current || current.id !== reqId) return;
+                this.pendingApprovalDialogs.delete(approvalEvent.approvalId);
+                this.sendExtensionUiResponse(reqId, { cancelled: true });
+                this.emit({
+                  sessionId,
+                  type: "approval_resolved",
+                  id: approvalEvent.approvalId,
+                  decision: "deny",
+                  outcome: "timeout",
+                  reason: "审批已超时"
+                });
+                this.emit({
+                  sessionId,
+                  type: "system_notice",
+                  level: "warn",
+                  message: `审批已超时 (${approvalEvent.toolName}): ${approvalEvent.summary}`
+                });
+              }, effectiveTimeoutMs)
+            : undefined;
+        timer?.unref?.();
 
         this.pendingApprovalDialogs.set(approvalEvent.approvalId, {
           id: reqId,
           approvalId: approvalEvent.approvalId,
-          method: method as "select" | "confirm",
+          method: method as "select" | "confirm" | "input" | "editor",
           options,
           toolName: approvalEvent.toolName,
           summary: approvalEvent.summary,
           risk,
           createdAt,
           isEscalation,
+          isApproval: true,
+          reason: approvalEvent.reason,
+          ruleId: approvalEvent.ruleId,
+          allowHint: approvalEvent.allowHint,
+          signature,
+          timeoutMs: effectiveTimeoutMs,
+          rememberForSession: approvalEvent.rememberForSession,
           timer
         });
 
@@ -1184,7 +1728,14 @@ export class PiRpcAdapter implements AgentBackend {
             summary: approvalEvent.summary,
             risk,
             createdAt,
-            status: "pending"
+            status: "pending",
+            reason: approvalEvent.reason,
+            ...(approvalEvent.ruleId ? { ruleId: approvalEvent.ruleId } : {}),
+            ...(approvalEvent.allowHint ? { allowHint: approvalEvent.allowHint } : {}),
+            ...(signature ? { signature } : {}),
+            timeoutMs: effectiveTimeoutMs,
+            isEscalation,
+            rememberForSession: approvalEvent.rememberForSession
           }
         });
         this.emit({
@@ -1198,9 +1749,6 @@ export class PiRpcAdapter implements AgentBackend {
         return;
       }
 
-      if (method === "input" || method === "editor") {
-        this.sendExtensionUiResponse(reqId, { cancelled: true });
-      }
       return;
     }
 
@@ -1215,6 +1763,7 @@ export class PiRpcAdapter implements AgentBackend {
     }
 
     if (type === "agent_start") {
+      this.agentStartCounter += 1;
       this.isRunning = true;
       this.emit({ sessionId, type: "status", isRunning: true });
       return;
@@ -1344,6 +1893,7 @@ export class PiRpcAdapter implements AgentBackend {
     }
 
     if (type === "agent_settled") {
+      this.settledCounter += 1;
       this.isRunning = false;
       this.activeTools.clear();
       this.toolMessageByCallId.clear();

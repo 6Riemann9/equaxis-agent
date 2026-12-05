@@ -12,9 +12,17 @@ export const STRUCTURED_APPROVAL_KINDS = Object.freeze([
   "approval.request",
   "sandbox.escalation"
 ]);
+export const APPROVAL_RESOLVED_KIND = "approval.resolved";
+export const APPROVAL_RESOLVED_OUTCOMES = Object.freeze([
+  "approved",
+  "denied",
+  "timeout",
+  "cancelled"
+]);
 
 const VALID_KINDS = new Set(STRUCTURED_APPROVAL_KINDS);
 const VALID_RISKS = new Set(["low", "medium", "high", "blocked"]);
+const VALID_OUTCOMES = new Set(APPROVAL_RESOLVED_OUTCOMES);
 
 const MAX_ID_LEN = 128;
 const MAX_TOOL_NAME_LEN = 64;
@@ -66,6 +74,7 @@ const SECRET_RULES = Object.freeze([
 /**
  * @typedef {"approval.request" | "sandbox.escalation"} StructuredApprovalKind
  * @typedef {"low" | "medium" | "high" | "blocked"} StructuredApprovalRisk
+ * @typedef {"approved" | "denied" | "timeout" | "cancelled"} ApprovalResolvedOutcome
  *
  * @typedef {Object} StructuredApprovalEvent
  * @property {number} version
@@ -81,8 +90,23 @@ const SECRET_RULES = Object.freeze([
  * @property {string} [blockedTarget]
  * @property {string} [currentTier]
  * @property {string} [requestedTier]
+ * @property {string} [ruleId]
+ * @property {string} [allowHint]
+ * @property {number} [timeoutMs]
+ * @property {string} [sessionSignature]
  * @property {boolean} rememberForSession
  * @property {string} createdAt
+ *
+ * @typedef {Object} StructuredApprovalResolvedEvent
+ * @property {number} version
+ * @property {"approval.resolved"} kind
+ * @property {string} approvalId
+ * @property {string} [toolCallId]
+ * @property {string} [toolName]
+ * @property {ApprovalResolvedOutcome} outcome
+ * @property {string} reason
+ * @property {boolean} [rememberForSession]
+ * @property {string} resolvedAt
  */
 
 function isPlainObject(value) {
@@ -186,6 +210,16 @@ function buildStructuredApprovalEvent(kind, defaults, input) {
   const blockedTarget = sanitizeOptionalSingleLine(src.blockedTarget, MAX_TARGET_LEN);
   const currentTier = sanitizeOptionalSingleLine(src.currentTier, MAX_LABEL_LEN);
   const requestedTier = sanitizeOptionalSingleLine(src.requestedTier, MAX_LABEL_LEN);
+  const ruleId = sanitizeOptionalSingleLine(src.ruleId, MAX_ID_LEN);
+  const allowHint =
+    typeof src.allowHint === "string"
+      ? redactApprovalText(src.allowHint, MAX_REASON_LEN) || undefined
+      : undefined;
+  const sessionSignature = sanitizeOptionalSingleLine(src.sessionSignature, MAX_TARGET_LEN);
+  const timeoutMs =
+    typeof src.timeoutMs === "number" && Number.isFinite(src.timeoutMs) && src.timeoutMs >= 0
+      ? Math.trunc(src.timeoutMs)
+      : undefined;
 
   return {
     version: APPROVAL_PROTOCOL_VERSION,
@@ -201,8 +235,58 @@ function buildStructuredApprovalEvent(kind, defaults, input) {
     ...(blockedTarget ? { blockedTarget } : {}),
     ...(currentTier ? { currentTier } : {}),
     ...(requestedTier ? { requestedTier } : {}),
+    ...(ruleId ? { ruleId } : {}),
+    ...(allowHint ? { allowHint } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(sessionSignature ? { sessionSignature } : {}),
     rememberForSession: src.rememberForSession === true,
     createdAt: normalizeCreatedAt(src.createdAt)
+  };
+}
+
+function defaultReasonForOutcome(outcome) {
+  switch (outcome) {
+    case "approved":
+      return "Approved by user";
+    case "denied":
+      return "Denied by user";
+    case "timeout":
+      return "Approval timed out";
+    case "cancelled":
+    default:
+      return "Approval cancelled";
+  }
+}
+
+/**
+ * 构造并规范化结构化审批结束事件（`approval.resolved`）。
+ * @param {Record<string, unknown>} [input]
+ * @returns {StructuredApprovalResolvedEvent}
+ */
+export function createApprovalResolvedEvent(input = {}) {
+  const src = isPlainObject(input) ? input : {};
+  const toolCallId = sanitizeOptionalSingleLine(src.toolCallId, MAX_ID_LEN);
+  const approvalId =
+    sanitizeOptionalSingleLine(src.approvalId ?? src.id ?? toolCallId, MAX_ID_LEN) ||
+    `apr-${crypto.randomUUID().slice(0, 12)}`;
+  const toolName = sanitizeOptionalSingleLine(src.toolName, MAX_TOOL_NAME_LEN);
+  const rawOutcome = typeof src.outcome === "string" ? src.outcome.trim().toLowerCase() : "";
+  const outcome = VALID_OUTCOMES.has(rawOutcome)
+    ? /** @type {ApprovalResolvedOutcome} */ (rawOutcome)
+    : "cancelled";
+  const reason = redactApprovalText(src.reason, MAX_REASON_LEN) || defaultReasonForOutcome(outcome);
+  const resolvedAt = normalizeCreatedAt(src.resolvedAt ?? src.createdAt);
+
+  return {
+    version: APPROVAL_PROTOCOL_VERSION,
+    kind: APPROVAL_RESOLVED_KIND,
+    approvalId,
+    ...(toolCallId ? { toolCallId } : {}),
+    ...(toolName ? { toolName } : {}),
+    outcome,
+    reason,
+    ...(src.rememberForSession === true ? { rememberForSession: true } : {}),
+    resolvedAt
   };
 }
 
@@ -271,8 +355,9 @@ export function validateStructuredApprovalEvent(raw, options = {}) {
   }
 
   const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
-  if (!VALID_KINDS.has(kind)) {
-    errors.push(`kind must be one of: ${STRUCTURED_APPROVAL_KINDS.join(", ")}`);
+  const isResolved = kind === APPROVAL_RESOLVED_KIND;
+  if (!VALID_KINDS.has(kind) && !isResolved) {
+    errors.push(`kind must be one of: ${[...STRUCTURED_APPROVAL_KINDS, APPROVAL_RESOLVED_KIND].join(", ")}`);
   }
 
   let approvalId;
@@ -286,6 +371,67 @@ export function validateStructuredApprovalEvent(raw, options = {}) {
   }
 
   const toolCallId = readOptionalSingleLine(raw, "toolCallId", MAX_ID_LEN, errors);
+
+  if (isResolved) {
+    const toolName = readOptionalSingleLine(raw, "toolName", MAX_TOOL_NAME_LEN, errors);
+    let outcome = /** @type {ApprovalResolvedOutcome} */ ("cancelled");
+    if (typeof raw.outcome !== "string" || !VALID_OUTCOMES.has(raw.outcome.trim().toLowerCase())) {
+      errors.push(`outcome must be one of: ${APPROVAL_RESOLVED_OUTCOMES.join(", ")}`);
+    } else {
+      outcome = /** @type {ApprovalResolvedOutcome} */ (raw.outcome.trim().toLowerCase());
+    }
+    let reason = "";
+    if (raw.reason !== undefined && raw.reason !== null) {
+      if (typeof raw.reason !== "string") {
+        errors.push("reason must be a string");
+      } else {
+        reason = redactApprovalText(raw.reason, MAX_REASON_LEN);
+      }
+    }
+    if (!reason) {
+      reason = defaultReasonForOutcome(outcome);
+    }
+    if (raw.rememberForSession !== undefined && typeof raw.rememberForSession !== "boolean") {
+      errors.push("rememberForSession must be a boolean");
+    }
+    let resolvedAt;
+    const rawTs = raw.resolvedAt ?? raw.createdAt;
+    if (rawTs !== undefined && rawTs !== null) {
+      if (typeof rawTs !== "string") {
+        errors.push("resolvedAt must be an ISO timestamp string");
+      } else {
+        const cleaned = redactApprovalText(rawTs, MAX_LABEL_LEN, { singleLine: true });
+        if (!cleaned || !Number.isFinite(Date.parse(cleaned))) {
+          errors.push("resolvedAt must be a valid ISO timestamp string");
+        } else {
+          resolvedAt = cleaned;
+        }
+      }
+    } else {
+      resolvedAt = new Date().toISOString();
+    }
+
+    if (errors.length > 0) {
+      if (options?.throwOnError) {
+        throw new Error(`Invalid structured approval event: ${errors.join("; ")}`);
+      }
+      return { ok: false, valid: false, errors, event: null };
+    }
+
+    const normalizedResolved = /** @type {StructuredApprovalResolvedEvent} */ ({
+      version: APPROVAL_PROTOCOL_VERSION,
+      kind: APPROVAL_RESOLVED_KIND,
+      approvalId: /** @type {string} */ (approvalId),
+      ...(toolCallId ? { toolCallId } : {}),
+      ...(toolName ? { toolName } : {}),
+      outcome,
+      reason,
+      ...(raw.rememberForSession === true ? { rememberForSession: true } : {}),
+      resolvedAt: /** @type {string} */ (resolvedAt)
+    });
+    return { ok: true, valid: true, errors: [], event: normalizedResolved };
+  }
+
   let toolName = readOptionalSingleLine(raw, "toolName", MAX_TOOL_NAME_LEN, errors) ?? "";
   if (!toolName) {
     if (kind === "sandbox.escalation") {
@@ -340,6 +486,26 @@ export function validateStructuredApprovalEvent(raw, options = {}) {
   const blockedTarget = readOptionalSingleLine(raw, "blockedTarget", MAX_TARGET_LEN, errors);
   const currentTier = readOptionalSingleLine(raw, "currentTier", MAX_LABEL_LEN, errors);
   const requestedTier = readOptionalSingleLine(raw, "requestedTier", MAX_LABEL_LEN, errors);
+  const ruleId = readOptionalSingleLine(raw, "ruleId", MAX_ID_LEN, errors);
+  const sessionSignature = readOptionalSingleLine(raw, "sessionSignature", MAX_TARGET_LEN, errors);
+
+  let allowHint;
+  if (raw.allowHint !== undefined && raw.allowHint !== null) {
+    if (typeof raw.allowHint !== "string") {
+      errors.push("allowHint must be a string");
+    } else {
+      allowHint = redactApprovalText(raw.allowHint, MAX_REASON_LEN) || undefined;
+    }
+  }
+
+  let timeoutMs;
+  if (raw.timeoutMs !== undefined && raw.timeoutMs !== null) {
+    if (typeof raw.timeoutMs !== "number" || !Number.isFinite(raw.timeoutMs) || raw.timeoutMs < 0) {
+      errors.push("timeoutMs must be a non-negative finite number");
+    } else {
+      timeoutMs = Math.trunc(raw.timeoutMs);
+    }
+  }
 
   if (raw.rememberForSession !== undefined && typeof raw.rememberForSession !== "boolean") {
     errors.push("rememberForSession must be a boolean");
@@ -383,6 +549,10 @@ export function validateStructuredApprovalEvent(raw, options = {}) {
     ...(blockedTarget ? { blockedTarget } : {}),
     ...(currentTier ? { currentTier } : {}),
     ...(requestedTier ? { requestedTier } : {}),
+    ...(ruleId ? { ruleId } : {}),
+    ...(allowHint ? { allowHint } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(sessionSignature ? { sessionSignature } : {}),
     rememberForSession,
     createdAt: /** @type {string} */ (createdAt)
   });
@@ -468,11 +638,20 @@ export function parseLegacyApprovalMeta(titleRaw = "", messageRaw = "", fallback
     .replace(/\[sandbox-escalation\]/gi, "")
     .trim();
 
-  const toolMatch = /High-risk\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle);
+  const riskToolMatch = /\b(Low|Medium|High)-risk\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle);
+  const blockedToolMatch = !riskToolMatch
+    ? /\bBlocked\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle)
+    : null;
+  const legacyRisk = riskToolMatch?.[1]
+    ? normalizeRisk(riskToolMatch[1], "high")
+    : blockedToolMatch
+      ? "blocked"
+      : "high";
+  const matchedTool = riskToolMatch?.[2] ?? blockedToolMatch?.[1];
   const toolName = isEscalation
     ? "sandbox_escalation"
     : sanitizeOptionalSingleLine(
-        toolMatch?.[1] ?? (cleanedTitle ? cleanedTitle.slice(0, 48) : "tool"),
+        matchedTool ?? (cleanedTitle ? cleanedTitle.slice(0, 48) : "tool"),
         MAX_TOOL_NAME_LEN
       ) || "tool";
 
@@ -503,7 +682,7 @@ export function parseLegacyApprovalMeta(titleRaw = "", messageRaw = "", fallback
     approvalId,
     ...(taggedId ? { toolCallId: taggedId } : {}),
     toolName,
-    risk: "high",
+    risk: legacyRisk,
     reason,
     summary
   });

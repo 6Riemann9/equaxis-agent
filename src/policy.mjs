@@ -5,7 +5,7 @@ import { resolveSafeRealPath } from "#protocol/path-safety";
 import { RISK } from "#protocol/permission";
 import { containsSecretInValue } from "#protocol/secrets";
 import { analyzeShellAst, normalizeCommandBasename } from "./shell-ast.mjs";
-import { isAllowlistedCommand, isAllowlistedCommandLegacy } from "./shell-allowlist.mjs";
+import { classifyAllowlistCommand, isAllowlistedCommand, isAllowlistedCommandLegacy } from "./shell-allowlist.mjs";
 
 export { RISK };
 
@@ -268,7 +268,7 @@ function getConnectorCategoryCandidates(lowerToolName) {
     candidates.push("search", "firecrawl");
   } else if (lowerToolName === "read" || lowerToolName === "write" || lowerToolName === "edit") {
     candidates.push("filesystem");
-  } else if (lowerToolName === "bash" || lowerToolName === "powershell") {
+  } else if (lowerToolName === "bash" || lowerToolName === "powershell" || lowerToolName === "pwsh") {
     candidates.push("shell");
   } else if (lowerToolName.startsWith("github") || lowerToolName.startsWith("gh_")) {
     candidates.push("github");
@@ -491,7 +491,7 @@ function extractGitSubcommand(args) {
   let i = 0;
   while (i < args.length) {
     const arg = args[i];
-    if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree" || arg === "--namespace") {
+    if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree" || arg === "--namespace" || arg === "--super-prefix" || arg === "--config-env") {
       i += 2;
       continue;
     }
@@ -502,6 +502,17 @@ function extractGitSubcommand(args) {
     return { sub: arg.toLowerCase(), rest: args.slice(i + 1) };
   }
   return { sub: "", rest: [] };
+}
+
+function isGitRestoreStagedOnly(rest) {
+  const preDash = [];
+  for (const arg of rest) {
+    if (arg === "--") break;
+    preDash.push(arg);
+  }
+  const hasStaged = preDash.some((a) => a === "--staged" || (!a.startsWith("--") && /^-[a-zA-Z]*S/.test(a)));
+  const hasWorktree = preDash.some((a) => a === "--worktree" || (!a.startsWith("--") && /^-[a-zA-Z]*W/.test(a)));
+  return hasStaged && !hasWorktree;
 }
 
 function pipelineStageMatches(stage, targetSet) {
@@ -543,7 +554,16 @@ function hasRemoteScriptExecutionAst(analysis) {
   return false;
 }
 
-function isHighRiskCommandAst(cmd) {
+const POWERSHELL_MUTATING_CMDLETS = new Set([
+  "set-content", "sc", "add-content", "ac", "clear-content", "clc", "out-file",
+  "new-item", "ni", "copy-item", "cpi", "move-item", "mi", "rename-item", "rni",
+  "set-item", "si", "export-csv", "epcsv", "export-clixml",
+  "remove-itemproperty", "rp", "set-itemproperty", "sp", "clear-itemproperty", "clp", "new-itemproperty"
+]);
+
+const DELETE_FILE_COMMANDS = new Set(["remove-item", "ri", "rm", "del", "erase", "rd", "rmdir"]);
+
+function isHighRiskCommandAst(cmd, dialect = "auto") {
   const name = cmd.name;
   const args = cmd.args;
 
@@ -551,80 +571,122 @@ function isHighRiskCommandAst(cmd) {
     let hasRec = false;
     let hasForce = false;
     let hasLongRecOrForce = false;
+    let hasPsRecOrForce = false;
     for (const arg of args) {
       if (arg === "--") break;
       const low = arg.toLowerCase();
       if (low === "--recursive" || low === "--force") hasLongRecOrForce = true;
       if (low === "-r" || low === "--recursive") hasRec = true;
       if (low === "-f" || low === "--force") hasForce = true;
+      if (/^[-/](?:re|rec|recu|recur|recurs|recurse)$/i.test(low) || /^[-/](?:fo|for|forc|force)$/i.test(low)) {
+        hasPsRecOrForce = true;
+      }
       if (!low.startsWith("--") && /^-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*$/i.test(arg)) {
-        return { risk: RISK.HIGH, reason: "recursive deletion" };
+        return { risk: RISK.HIGH, reason: "recursive deletion", ruleId: "shell.recursive_deletion" };
       }
       if (!low.startsWith("--") && /^-[a-z]*r[a-z]*$/i.test(arg)) hasRec = true;
       if (!low.startsWith("--") && /^-[a-z]*f[a-z]*$/i.test(arg)) hasForce = true;
     }
-    if (hasLongRecOrForce || (hasRec && hasForce)) {
-      return { risk: RISK.HIGH, reason: "recursive deletion" };
+    if (hasLongRecOrForce || hasPsRecOrForce || (hasRec && hasForce) || (dialect === "powershell" && (hasRec || hasForce))) {
+      return { risk: RISK.HIGH, reason: "recursive deletion", ruleId: "shell.recursive_deletion" };
     }
   }
 
   if (name === "del" || name === "erase" || name === "rd" || name === "rmdir") {
-    if (args.some((arg) => /^\/(?:s|q)$/i.test(arg) || /^-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r|-recursive|-force)$/i.test(arg))) {
-      return { risk: RISK.HIGH, reason: "recursive deletion" };
+    if (
+      args.some(
+        (arg) =>
+          /^\/(?:s|q)$/i.test(arg) ||
+          /^-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r|-recursive|-force)$/i.test(arg) ||
+          /^[-/](?:r|re|rec|recu|recur|recurs|recurse)$/i.test(arg) ||
+          /^[-/](?:f|fo|for|forc|force)$/i.test(arg)
+      )
+    ) {
+      return { risk: RISK.HIGH, reason: "recursive deletion", ruleId: "shell.recursive_deletion" };
     }
   }
 
-  if (name === "remove-item") {
-    if (args.some((arg) => /^[-/](?:r|re|rec|recu|recur|recurs|recurse)$/i.test(arg))) {
-      return { risk: RISK.HIGH, reason: "recursive deletion" };
+  if (name === "remove-item" || name === "ri") {
+    if (
+      args.some(
+        (arg) =>
+          /^[-/](?:r|re|rec|recu|recur|recurs|recurse)$/i.test(arg) ||
+          /^[-/](?:f|fo|for|forc|force)$/i.test(arg)
+      )
+    ) {
+      return { risk: RISK.HIGH, reason: "recursive deletion", ruleId: "shell.recursive_deletion" };
     }
   }
 
   if (name === "git") {
     const { sub, rest } = extractGitSubcommand(args);
     if (sub === "reset" && rest.some((arg) => arg === "--hard")) {
-      return { risk: RISK.HIGH, reason: "destructive git operation" };
+      return { risk: RISK.HIGH, reason: "destructive git operation", ruleId: "shell.destructive_git" };
     }
     if (sub === "clean" && rest.some((arg) => arg === "--force" || (!arg.startsWith("--") && /^-[a-z]*f/i.test(arg)))) {
-      return { risk: RISK.HIGH, reason: "destructive git operation" };
+      return { risk: RISK.HIGH, reason: "destructive git operation", ruleId: "shell.destructive_git" };
     }
     if (sub === "checkout") {
       const sepIdx = rest.indexOf("--");
       if (sepIdx !== -1 && sepIdx + 1 < rest.length) {
-        return { risk: RISK.HIGH, reason: "destructive git operation" };
+        return { risk: RISK.HIGH, reason: "destructive git operation", ruleId: "shell.destructive_git" };
       }
     }
-    if (sub === "restore" && rest.some((arg) => arg && arg !== "--")) {
-      return { risk: RISK.HIGH, reason: "destructive git operation" };
+    if (sub === "restore" && rest.some((arg) => arg && arg !== "--") && !isGitRestoreStagedOnly(rest)) {
+      return { risk: RISK.HIGH, reason: "destructive git operation", ruleId: "shell.destructive_git" };
     }
   }
 
-  if (name === "format" || name === "mkfs" || name.startsWith("mkfs.") || name === "diskpart" || name === "fdisk") {
-    return { risk: RISK.HIGH, reason: "disk modification" };
+  if (
+    name === "format" ||
+    name === "format-volume" ||
+    name === "clear-disk" ||
+    name === "initialize-disk" ||
+    name === "mkfs" ||
+    name.startsWith("mkfs.") ||
+    name === "diskpart" ||
+    name === "fdisk"
+  ) {
+    return { risk: RISK.HIGH, reason: "disk modification", ruleId: "shell.disk_modification" };
   }
 
   if (name === "shutdown" || name === "reboot" || name === "halt" || name === "poweroff" || name === "stop-computer" || name === "restart-computer") {
-    return { risk: RISK.HIGH, reason: "system shutdown" };
+    return { risk: RISK.HIGH, reason: "system shutdown", ruleId: "shell.system_shutdown" };
+  }
+
+  if (name === "stop-process" || name === "spps" || name === "kill" || name === "pkill" || name === "killall") {
+    return { risk: RISK.HIGH, reason: "process termination", ruleId: "shell.process_termination" };
+  }
+
+  if (name === "reg") {
+    const sub = String(args[0] ?? "").toLowerCase();
+    if (sub === "delete" || sub === "import" || sub === "restore") {
+      return { risk: RISK.HIGH, reason: "registry modification", ruleId: "shell.registry_modification" };
+    }
+  }
+
+  if (name === "set-executionpolicy") {
+    return { risk: RISK.HIGH, reason: "execution policy modification", ruleId: "shell.execution_policy" };
   }
 
   if (name === "sudo" || name === "runas" || name === "doas" || name === "pkexec") {
-    return { risk: RISK.HIGH, reason: "privilege escalation" };
+    return { risk: RISK.HIGH, reason: "privilege escalation", ruleId: "shell.privilege_escalation" };
   }
 
   if (name === "start-process" || name === "saps") {
     for (let i = 0; i < args.length; i += 1) {
       const low = args[i].toLowerCase();
       if (/^[-/](?:v|ve|ver|verb)$/.test(low) && String(args[i + 1] ?? "").toLowerCase() === "runas") {
-        return { risk: RISK.HIGH, reason: "privilege escalation" };
+        return { risk: RISK.HIGH, reason: "privilege escalation", ruleId: "shell.privilege_escalation" };
       }
       if (/^[-/](?:v|ve|ver|verb)[:=]runas$/i.test(low)) {
-        return { risk: RISK.HIGH, reason: "privilege escalation" };
+        return { risk: RISK.HIGH, reason: "privilege escalation", ruleId: "shell.privilege_escalation" };
       }
     }
   }
 
   if ((name === "chmod" || name === "chown") && args.some((arg) => /(?:^|[^0-9])0?777(?=$|[^0-9])/.test(arg))) {
-    return { risk: RISK.HIGH, reason: "unsafe permissions" };
+    return { risk: RISK.HIGH, reason: "unsafe permissions", ruleId: "shell.unsafe_permissions" };
   }
 
   return null;
@@ -636,39 +698,65 @@ function isMediumRiskCommandAst(cmd) {
   if (name === "npm" || name === "pnpm" || name === "yarn" || name === "pip" || name === "pip3" || name === "cargo") {
     const sub = String(args[0] ?? "").toLowerCase();
     if (sub === "install" || sub === "add") {
-      return { risk: RISK.MEDIUM, reason: "dependency mutation" };
+      return { risk: RISK.MEDIUM, reason: "dependency mutation", ruleId: "shell.dependency_mutation" };
     }
   }
   if (name === "git") {
     const { sub } = extractGitSubcommand(args);
     if (sub === "commit" || sub === "push" || sub === "merge" || sub === "rebase") {
-      return { risk: RISK.MEDIUM, reason: "repository mutation" };
+      return { risk: RISK.MEDIUM, reason: "repository mutation", ruleId: "shell.repository_mutation" };
+    }
+    if (sub === "restore") {
+      return { risk: RISK.MEDIUM, reason: "repository index mutation", ruleId: "shell.git_restore_staged" };
     }
   }
   if (name === "gh" && String(args[0] ?? "").toLowerCase() === "pr") {
-    return { risk: RISK.MEDIUM, reason: "repository mutation" };
+    return { risk: RISK.MEDIUM, reason: "repository mutation", ruleId: "shell.repository_mutation" };
   }
   if (name === "docker" || name === "kubectl" || name === "terraform") {
-    return { risk: RISK.MEDIUM, reason: "infrastructure command" };
+    return { risk: RISK.MEDIUM, reason: "infrastructure command", ruleId: "shell.infrastructure" };
+  }
+  if (name === "reg") {
+    return { risk: RISK.MEDIUM, reason: "registry mutation", ruleId: "shell.registry_mutation" };
+  }
+  if (name === "start-process" || name === "saps") {
+    return { risk: RISK.MEDIUM, reason: "process launch", ruleId: "shell.process_launch" };
+  }
+  if (POWERSHELL_MUTATING_CMDLETS.has(name)) {
+    return { risk: RISK.MEDIUM, reason: "shell file mutation", ruleId: "shell.ps_file_write" };
+  }
+  if (DELETE_FILE_COMMANDS.has(name)) {
+    return { risk: RISK.MEDIUM, reason: "file deletion", ruleId: "shell.file_deletion" };
   }
   return null;
 }
 
 /**
  * 基于 Bash/PowerShell 语法树 AST 对命令进行风险分类。
- * 支持 `options.engine = "ast" | "legacy"`（默认 `"ast"`）。
+ * 支持 `options.engine = "ast" | "legacy"`（默认 `"ast"`）与 `options.dialect = "auto" | "bash" | "powershell"`。
  */
 export function classifyBash(command, options = {}) {
   if (options?.engine === "legacy") {
     return classifyBashLegacy(command, options);
   }
-  const analysis = options?.analysis ?? analyzeShellAst(command);
+  const astOpts = options?.dialect ? { dialect: options.dialect } : {};
+  const analysis = options?.analysis ?? analyzeShellAst(command, astOpts);
 
   if (analysis.encodedCommands.length > 0) {
-    return { risk: RISK.HIGH, reason: "encoded shell command" };
+    return {
+      risk: RISK.HIGH,
+      reason: "encoded shell command",
+      ruleId: "shell.encoded_command",
+      allowHint: "Use plain-text commands instead of -EncodedCommand."
+    };
   }
   if (hasRemoteScriptExecutionAst(analysis)) {
-    return { risk: RISK.HIGH, reason: "remote script execution" };
+    return {
+      risk: RISK.HIGH,
+      reason: "remote script execution",
+      ruleId: "shell.remote_script_exec",
+      allowHint: "Download and inspect scripts locally before execution."
+    };
   }
   if (
     analysis.dynamicEvaluations.some(
@@ -679,10 +767,15 @@ export function classifyBash(command, options = {}) {
         (item.kind === "powershell-call" && item.isDynamicTarget)
     )
   ) {
-    return { risk: RISK.HIGH, reason: "dynamic shell evaluation" };
+    return {
+      risk: RISK.HIGH,
+      reason: "dynamic shell evaluation",
+      ruleId: "shell.dynamic_eval",
+      allowHint: "Avoid Invoke-Expression / eval on dynamic strings."
+    };
   }
   for (const cmd of analysis.commands) {
-    const hit = isHighRiskCommandAst(cmd);
+    const hit = isHighRiskCommandAst(cmd, analysis.dialect);
     if (hit) return hit;
   }
 
@@ -691,7 +784,9 @@ export function classifyBash(command, options = {}) {
     return {
       risk: RISK.HIGH,
       reason: `malformed shell syntax (${analysis.parseError.code}): ${analysis.parseError.message}`,
-      parseError: analysis.parseError
+      parseError: analysis.parseError,
+      ruleId: "shell.syntax_error",
+      allowHint: "Fix unclosed quotes, brackets, or syntax errors."
     };
   }
 
@@ -700,10 +795,40 @@ export function classifyBash(command, options = {}) {
     if (hit) return hit;
   }
 
-  if (options.allowlist !== false && isAllowlistedCommand(command, options.extraCommands, { analysis })) {
-    return { risk: RISK.LOW, reason: "read-only or low-risk command" };
+  if (options.allowlist !== false) {
+    const allow = classifyAllowlistCommand(command, options.extraCommands, {
+      analysis,
+      dialect: options?.dialect,
+      allowDevCommands: options?.allowDevCommands
+    });
+    if (allow.allowlisted) {
+      if (allow.category === "dev-task") {
+        return {
+          risk: RISK.LOW,
+          reason: "allowlisted dev command",
+          ruleId: "shell.dev_command",
+          isDevCommand: true
+        };
+      }
+      if (allow.category === "dev-version") {
+        return {
+          risk: RISK.LOW,
+          reason: "read-only version probe",
+          ruleId: "shell.dev_version_probe"
+        };
+      }
+      return {
+        risk: RISK.LOW,
+        reason: "read-only or low-risk command",
+        ruleId: "shell.allowlist_read"
+      };
+    }
   }
-  return { risk: RISK.MEDIUM, reason: "command not in the safe allowlist" };
+  return {
+    risk: RISK.MEDIUM,
+    reason: "command not in the safe allowlist",
+    ruleId: "shell.unallowlisted"
+  };
 }
 
 export function normalizeForPolicy(value) {
@@ -730,6 +855,12 @@ function canonicalizeSegmentsForPolicy(value) {
   return stack;
 }
 
+const ENV_TEMPLATE_SUFFIXES = [".env.example", ".env.sample", ".env.template"];
+
+function isEnvTemplateSegment(part) {
+  return ENV_TEMPLATE_SUFFIXES.some((suffix) => part === suffix || part.endsWith(suffix));
+}
+
 export function matchesProtectedPath(targetPath, patterns) {
   if (!targetPath || !Array.isArray(patterns)) return null;
   if (String(targetPath).includes("\0")) return patterns[0] ?? "null-byte";
@@ -745,7 +876,9 @@ export function matchesProtectedPath(targetPath, patterns) {
     const literalParts = canonicalizeSegmentsForPolicy(pattern);
     const literal = literalParts.join("/");
     if (!literal) return false;
-    if (literal === ".env") return parts.some((part) => part === ".env" || part.startsWith(".env."));
+    if (literal === ".env") {
+      return parts.some((part) => (part === ".env" || part.startsWith(".env.")) && !isEnvTemplateSegment(part));
+    }
     if (literal.includes("/")) {
       return normalized === literal || normalized.startsWith(`${literal}/`) || normalized.includes(`/${literal}/`) || normalized.endsWith(`/${literal}`);
     }
@@ -908,31 +1041,52 @@ export function protectedShellWriteTargetLegacy(command, patterns) {
   return null;
 }
 
+const INLINE_SCRIPT_WRITE_RE =
+  /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|openWrite|writeAllText|writeAllBytes|writeAllLines|appendAllText|unlinkSync|unlink|rmSync|rmdirSync|renameSync|copyFileSync|copyFile|truncateSync|chmodSync|chownSync|mkdirSync|fs\.(?:write|rm|rmdir|rename|truncate|chmod|chown|mkdir)|Deno\.write[A-Za-z]*|Bun\.write|Set-Content|Add-Content|Clear-Content|Out-File|Remove-Item|New-Item|Copy-Item|Move-Item|Rename-Item|Set-Item|write_text|write_bytes|rmtree|makedirs|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rmdir|rename|chmod))\b|open\s*\([^)]*,\s*["'][waxr+]|(?:>>?|\|&?\s*tee\b)|exec(?:Sync)?\s*\(|spawn(?:Sync)?\s*\(/i;
+
+/**
+ * 细粒度检查 Shell 命令是否触及受保护路径，区分：
+ * - `write` / `dynamic`：显式写入或动态求值命中，需硬阻断（BLOCKED）
+ * - `inline-read`：内联解释器保守 token 命中且无显式写特征（疑似读取/检查），降级为可审批（HIGH + approval）
+ */
+function inspectProtectedShellTarget(command, patterns, options = {}) {
+  if (options?.engine === "legacy") {
+    const hit = protectedShellWriteTargetLegacy(command, patterns);
+    return hit ? { pattern: hit, kind: "write" } : null;
+  }
+  const astOpts = options?.dialect ? { dialect: options.dialect } : {};
+  const analysis = options?.analysis ?? analyzeShellAst(command, astOpts);
+  for (const target of analysis.writeTargetPaths) {
+    const hit = matchesProtectedPath(target, patterns);
+    if (hit) return { pattern: hit, kind: "write" };
+  }
+  for (const interp of analysis.inlineInterpreters) {
+    if (interp.kind === "script" && interp.code) {
+      const hit = scanConservativePathTokens(interp.code, patterns);
+      if (hit) {
+        if (INLINE_SCRIPT_WRITE_RE.test(interp.code)) {
+          return { pattern: hit, kind: "write", interpreter: interp.command };
+        }
+        return { pattern: hit, kind: "inline-read", interpreter: interp.command };
+      }
+    }
+  }
+  if (analysis.hasDynamicWriteTarget || analysis.dynamicEvaluations.length > 0 || analysis.parseError) {
+    const hit = scanConservativePathTokens(command, patterns);
+    if (hit) return { pattern: hit, kind: "dynamic" };
+  }
+  return null;
+}
+
 /**
  * 基于 AST 提取命令中的精确写目标路径并校验是否触及受保护路径。
  * 精准豁免仅出现在 `echo`/`rg`/`git commit -m` 等引号字面量中的受保护路径文本；
  * 支持 `options.engine = "ast" | "legacy"`（默认 `"ast"`）。
  */
 export function protectedShellWriteTarget(command, patterns, options = {}) {
-  if (options?.engine === "legacy") {
-    return protectedShellWriteTargetLegacy(command, patterns);
-  }
-  const analysis = options?.analysis ?? analyzeShellAst(command);
-  for (const target of analysis.writeTargetPaths) {
-    const hit = matchesProtectedPath(target, patterns);
-    if (hit) return hit;
-  }
-  for (const interp of analysis.inlineInterpreters) {
-    if (interp.kind === "script" && interp.code) {
-      const hit = scanConservativePathTokens(interp.code, patterns);
-      if (hit) return hit;
-    }
-  }
-  if (analysis.hasDynamicWriteTarget || analysis.dynamicEvaluations.length > 0 || analysis.parseError) {
-    const hit = scanConservativePathTokens(command, patterns);
-    if (hit) return hit;
-  }
-  return null;
+  const hit = inspectProtectedShellTarget(command, patterns, options);
+  if (!hit || hit.kind === "inline-read") return null;
+  return hit.pattern;
 }
 
 const PORTABLE_ABSOLUTE_RE = /^([A-Za-z]:[\\/]|[\\/]{2})/;
@@ -988,6 +1142,8 @@ const REQUIRED_STRING_FIELDS = Object.freeze({
   write: ["path"],
   edit: ["path"],
   bash: ["command"],
+  powershell: ["command"],
+  pwsh: ["command"],
   web_crawl: ["url"],
   browser_action: ["action"],
   memory: ["command"],
@@ -1094,93 +1250,213 @@ export function containsSecretLikeInput(input, options = {}) {
   return containsSecretInValue(input ?? {}, options);
 }
 
+export const UNREGISTERED_SHELL_TOOLS = new Set([
+  "cmd", "cmd.exe", "shell", "sh", "zsh", "dash", "ash", "ksh", "mksh", "fish",
+  "terminal_exec", "run_command", "exec_command", "execute_command",
+  "shell_exec", "bash_exec", "pwsh_exec", "powershell_exec", "win_shell"
+]);
+
+function classifyRegisteredShellCall(dialect, input, config) {
+  const command = String(input?.command ?? "");
+  const analysis = analyzeShellAst(command, { dialect });
+  const targetHit = inspectProtectedShellTarget(command, config?.protectPaths, { dialect, analysis });
+  if (targetHit && targetHit.kind !== "inline-read") {
+    return {
+      risk: RISK.BLOCKED,
+      reason: `shell write targets protected path: ${targetHit.pattern} (explicit write blocked)`,
+      approval: false,
+      ruleId: "shell.protected_path_write",
+      allowHint: "Write to an unprotected workspace file instead."
+    };
+  }
+  if (targetHit && targetHit.kind === "inline-read") {
+    return {
+      risk: RISK.HIGH,
+      reason: `inline ${targetHit.interpreter ?? "script"} references protected path (${targetHit.pattern}) in suspected read/inspect operation; approval required`,
+      approval: true,
+      ruleId: "shell.inline_protected_inspect",
+      allowHint: "Prefer read-only workspace tools or approve this inline inspection."
+    };
+  }
+  const result = classifyBash(command, {
+    dialect,
+    allowlist: config?.commandAllowlist?.enabled !== false,
+    extraCommands: config?.commandAllowlist?.extraCommands ?? [],
+    allowDevCommands: config?.approval?.allowDevCommands !== false,
+    analysis
+  });
+  return {
+    ...result,
+    approval: result.risk === RISK.HIGH && Boolean(config?.approval?.highRiskBash)
+  };
+}
+
+function classifyUnregisteredShellCall(toolName, input, config) {
+  const rawCmd =
+    typeof input?.command === "string"
+      ? input.command
+      : typeof input?.cmd === "string"
+        ? input.cmd
+        : typeof input?.script === "string"
+          ? input.script
+          : "";
+  if (rawCmd) {
+    const protectedPattern = protectedShellWriteTarget(rawCmd, config?.protectPaths, { dialect: "auto" });
+    if (protectedPattern) {
+      return {
+        risk: RISK.BLOCKED,
+        reason: `shell write targets protected path: ${protectedPattern} (explicit write blocked)`,
+        approval: false,
+        ruleId: "shell.protected_path_write",
+        allowHint: "Write to an unprotected workspace file instead."
+      };
+    }
+  }
+  return {
+    risk: RISK.HIGH,
+    reason: `unregistered shell tool "${toolName}" requires explicit approval (fail-closed)`,
+    approval: true,
+    ruleId: "shell.unregistered_tool",
+    allowHint: "Use registered bash or powershell tools instead of unregistered shell runners."
+  };
+}
+
+function classifyFileMutation(input, config, cwd) {
+  const targetPath = String(input?.path ?? "");
+  const protectedPattern = matchesProtectedPath(targetPath, config?.protectPaths);
+  if (protectedPattern) {
+    return {
+      risk: RISK.BLOCKED,
+      reason: `protected path matched: ${protectedPattern}`,
+      approval: false,
+      ruleId: "fs.protected_path",
+      allowHint: "Edit an unprotected workspace file instead."
+    };
+  }
+  if (isOutsideWorkspace(targetPath, cwd)) {
+    const externalPolicy = config?.approval?.externalEditPolicy ?? "prompt";
+    if (externalPolicy === "deny") {
+      return {
+        risk: RISK.BLOCKED,
+        reason: "external edit denied by policy",
+        approval: false,
+        ruleId: "fs.external_denied",
+        allowHint: "Keep edits within the workspace or add the root to externalEditRoots."
+      };
+    }
+    if (externalPolicy === "auto" && isWithinConfiguredRoot(targetPath, cwd, config?.approval?.externalEditRoots ?? [])) {
+      return {
+        risk: RISK.MEDIUM,
+        reason: "external edit root auto-approved",
+        approval: false,
+        ruleId: "fs.external_auto_root"
+      };
+    }
+    if (config?.approval?.writesOutsideWorkspace || externalPolicy === "prompt") {
+      return {
+        risk: RISK.HIGH,
+        reason: "write outside workspace",
+        approval: true,
+        ruleId: "fs.outside_workspace",
+        allowHint: "Approve external edit or add the directory to externalEditRoots."
+      };
+    }
+    return {
+      risk: RISK.MEDIUM,
+      reason: "external write requires review",
+      approval: false,
+      ruleId: "fs.external_review"
+    };
+  }
+  return {
+    risk: RISK.MEDIUM,
+    reason: "workspace file mutation",
+    approval: false,
+    ruleId: "fs.workspace_mutation"
+  };
+}
+
+const READ_ONLY_BROWSER_ACTIONS = new Set([
+  "status", "snapshot", "console", "network", "tabs", "screenshot"
+]);
+
+/** 工具名 → 策略分类器注册表（统一覆盖 Shell 方言与内建工具）。 */
+export const TOOL_CLASSIFIER_REGISTRY = new Map([
+  ["bash", (input, config) => classifyRegisteredShellCall("auto", input, config)],
+  ["powershell", (input, config) => classifyRegisteredShellCall("powershell", input, config)],
+  ["pwsh", (input, config) => classifyRegisteredShellCall("powershell", input, config)],
+  ["ast_inspect", () => ({ risk: RISK.LOW, reason: "read-only AST inspection", approval: false, ruleId: "ast.inspect" })],
+  [
+    "ast_rename",
+    (input, config, cwd) =>
+      input?.apply !== true
+        ? { risk: RISK.LOW, reason: "AST rename preview", approval: false, ruleId: "ast.rename_preview" }
+        : classifyFileMutation(input, config, cwd)
+  ],
+  ["write", (input, config, cwd) => classifyFileMutation(input, config, cwd)],
+  ["edit", (input, config, cwd) => classifyFileMutation(input, config, cwd)],
+  ["web_crawl", () => ({ risk: RISK.MEDIUM, reason: "external network request", approval: false, ruleId: "network.web_crawl" })],
+  [
+    "browser_action",
+    (input) =>
+      READ_ONLY_BROWSER_ACTIONS.has(String(input?.action ?? ""))
+        ? { risk: RISK.LOW, reason: "read-only browser inspection", approval: false, ruleId: "browser.read" }
+        : { risk: RISK.MEDIUM, reason: "interactive browser control", approval: false, ruleId: "browser.control" }
+  ],
+  ["advisor_consult", () => ({ risk: RISK.LOW, reason: "recommendation-only advisor request", approval: false, ruleId: "advisor.consult" })],
+  [
+    "lsp_probe",
+    (input) =>
+      input?.mode === "process"
+        ? { risk: RISK.HIGH, reason: "external protocol adapter process", approval: true, ruleId: "protocol.process_probe", allowHint: "Use in-memory probe mode or approve adapter launch." }
+        : { risk: RISK.LOW, reason: "in-memory protocol probe", approval: false, ruleId: "protocol.memory_probe" }
+  ],
+  [
+    "dap_probe",
+    (input) =>
+      input?.mode === "process"
+        ? { risk: RISK.HIGH, reason: "external protocol adapter process", approval: true, ruleId: "protocol.process_probe", allowHint: "Use in-memory probe mode or approve adapter launch." }
+        : { risk: RISK.LOW, reason: "in-memory protocol probe", approval: false, ruleId: "protocol.memory_probe" }
+  ],
+  [
+    "memory",
+    (input) =>
+      input?.command === "view"
+        ? { risk: RISK.LOW, reason: "read-only memory view", approval: false, ruleId: "memory.view" }
+        : { risk: RISK.MEDIUM, reason: "durable file memory mutation", approval: false, ruleId: "memory.mutation" }
+  ]
+]);
+
 function classifyBaseToolCall(toolName, input, config, cwd) {
   if (containsSecretLikeInput(input, { ignoreKeys: ["old_str", "oldText"] })) {
-    return { risk: RISK.BLOCKED, reason: "possible raw secret in tool arguments", approval: false, redactInput: true };
+    return {
+      risk: RISK.BLOCKED,
+      reason: "possible raw secret in tool arguments",
+      approval: false,
+      redactInput: true,
+      ruleId: "policy.secret_redaction",
+      allowHint: "Remove raw secrets/tokens or reference environment variables."
+    };
   }
 
-  if (toolName === "bash") {
-    const command = String(input?.command ?? "");
-    const analysis = analyzeShellAst(command);
-    const protectedPattern = protectedShellWriteTarget(command, config.protectPaths, { analysis });
-    if (protectedPattern) {
-      return { risk: RISK.BLOCKED, reason: `shell write targets protected path: ${protectedPattern}`, approval: false };
-    }
-    const result = classifyBash(command, {
-      allowlist: config.commandAllowlist?.enabled !== false,
-      extraCommands: config.commandAllowlist?.extraCommands ?? [],
-      analysis
-    });
-    return { ...result, approval: result.risk === RISK.HIGH && config.approval.highRiskBash };
+  const normalizedName = String(toolName ?? "").trim().toLowerCase();
+  const classifier = TOOL_CLASSIFIER_REGISTRY.get(normalizedName);
+  if (classifier) {
+    return classifier(input, config, cwd);
   }
 
-  if (toolName === "ast_inspect") {
-    return { risk: RISK.LOW, reason: "read-only AST inspection", approval: false };
-  }
-
-  if (toolName === "ast_rename" && input?.apply !== true) {
-    return { risk: RISK.LOW, reason: "AST rename preview", approval: false };
-  }
-
-  if (toolName === "write" || toolName === "edit" || toolName === "ast_rename") {
-    const targetPath = String(input?.path ?? "");
-    const protectedPattern = matchesProtectedPath(targetPath, config.protectPaths);
-    if (protectedPattern) {
-      return { risk: RISK.BLOCKED, reason: `protected path matched: ${protectedPattern}`, approval: false };
-    }
-    if (isOutsideWorkspace(targetPath, cwd)) {
-      const externalPolicy = config.approval.externalEditPolicy ?? "prompt";
-      if (externalPolicy === "deny") {
-        return { risk: RISK.BLOCKED, reason: "external edit denied by policy", approval: false };
-      }
-      if (externalPolicy === "auto" && isWithinConfiguredRoot(targetPath, cwd, config.approval.externalEditRoots ?? [])) {
-        return { risk: RISK.MEDIUM, reason: "external edit root auto-approved", approval: false };
-      }
-      if (config.approval.writesOutsideWorkspace || externalPolicy === "prompt") {
-        return { risk: RISK.HIGH, reason: "write outside workspace", approval: true };
-      }
-      return { risk: RISK.MEDIUM, reason: "external write requires review", approval: false };
-    }
-    return { risk: RISK.MEDIUM, reason: "workspace file mutation", approval: false };
-  }
-
-  if (toolName === "web_crawl") {
-    return { risk: RISK.MEDIUM, reason: "external network request", approval: false };
-  }
-
-  if (toolName === "browser_action") {
-    const readOnlyBrowserActions = new Set([
-      "status",
-      "snapshot",
-      "console",
-      "network",
-      "tabs",
-      "screenshot"
-    ]);
-    if (readOnlyBrowserActions.has(String(input?.action ?? ""))) {
-      return { risk: RISK.LOW, reason: "read-only browser inspection", approval: false };
-    }
-    return { risk: RISK.MEDIUM, reason: "interactive browser control", approval: false };
-  }
-
-  if (toolName === "advisor_consult") {
-    return { risk: RISK.LOW, reason: "recommendation-only advisor request", approval: false };
-  }
-
-  if (toolName === "lsp_probe" || toolName === "dap_probe") {
-    if (input?.mode === "process") return { risk: RISK.HIGH, reason: "external protocol adapter process", approval: true };
-    return { risk: RISK.LOW, reason: "in-memory protocol probe", approval: false };
-  }
-
-  if (toolName === "memory") {
-    if (input?.command === "view") {
-      return { risk: RISK.LOW, reason: "read-only memory view", approval: false };
-    }
-    return { risk: RISK.MEDIUM, reason: "durable file memory mutation", approval: false };
+  if (UNREGISTERED_SHELL_TOOLS.has(normalizedName)) {
+    return classifyUnregisteredShellCall(toolName, input, config);
   }
 
   // An extension tool without an explicit policy is not trusted by default.
-  return { risk: RISK.MEDIUM, reason: "unregistered tool requires explicit policy", approval: false };
+  return {
+    risk: RISK.MEDIUM,
+    reason: "unregistered tool requires explicit policy",
+    approval: false,
+    ruleId: "policy.unregistered_tool",
+    allowHint: "Configure connectorPolicies for this tool."
+  };
 }
 
 export function classifyToolCall(toolName, input, config, cwd) {

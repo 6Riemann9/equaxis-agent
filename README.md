@@ -58,7 +58,7 @@ Install from npm:
 ```powershell
 npm install -g equaxis-agent
 $env:OPENAI_API_KEY = "<your-key>"   # or configure a provider key (see docs/PROVIDER.md)
-equaxis --approve                    # first run only
+equaxis --approve                    # approve high-risk actions for this run
 ```
 
 Run from any project directory — Equaxis walks up to detect `./.pi/equaxis.json` (plus `~/.equaxis/config.json`) and falls back to the bundled template config.
@@ -69,7 +69,7 @@ Run from any project directory — Equaxis walks up to detect `./.pi/equaxis.jso
 git clone https://github.com/6Riemann9/equaxis-agent.git
 cd equaxis-agent
 npm run setup          # toolchain check + npm install + config + doctor
-npm run equaxis -- --approve
+npm run equaxis -- --approve       # approve high-risk actions for this run
 ```
 
 **Desktop & Rust native engine**:

@@ -1,0 +1,404 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  NON_SECRET_TOKEN_COUNT_KEY_RE,
+  SENSITIVE_KEY_RE,
+  STRUCTURAL_METADATA_KEYS,
+  redactSecretText
+} from "#protocol/secrets";
+
+/** 默认严格绑定本地回环地址，禁止默认监听 0.0.0.0。 */
+export const DEFAULT_HUB_HOST = "127.0.0.1";
+/** 默认 Hub 控制面端口（与桌面端 Bridge 默认端口 30142 错开）。 */
+export const DEFAULT_HUB_PORT = 30143;
+/** 默认单日志文件字节上限（1 MiB）。 */
+export const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
+/** 默认轮转归档文件保留数量。 */
+export const DEFAULT_MAX_LOG_FILES = 3;
+/** 默认托管事件环形缓冲区最大条目数。 */
+export const DEFAULT_MAX_EVENT_BUFFER_SIZE = 2000;
+/** 控制面 JSON 请求体上限（64 KiB）。 */
+export const MAX_CONTROL_BODY_BYTES = 64 * 1024;
+/** 会话提示词 JSON 请求体上限（16 MiB，允许携带图片或长上下文）。 */
+export const MAX_PROMPT_BODY_BYTES = 16 * 1024 * 1024;
+/** 最大合法 PID 上界（防 POSIX kill(-1) 或溢出）。 */
+export const MAX_VALID_PID = 2_147_483_647;
+
+export const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+export const VALID_PERMISSION_MODES = new Set([
+  "default",
+  "acceptEdits",
+  "plan",
+  "auto",
+  "dontAsk",
+  "bypass"
+]);
+export const VALID_EXECUTION_ENVS = new Set(["local", "cloud", "ssh"]);
+export const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-\[\]]+$/;
+export const STRUCTURAL_EVENT_KEYS = new Set([
+  ...STRUCTURAL_METADATA_KEYS,
+  "messageId",
+  "toolId",
+  "approvalId",
+  "id",
+  "type",
+  "modelLabel",
+  "thinkingLevel",
+  "executionEnv"
+]);
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = path.resolve(MODULE_DIR, "..", "..");
+export const DEFAULT_CLI_ENTRY = path.join(REPO_ROOT, "scripts", "hub-daemon.mjs");
+
+function readPackageVersion() {
+  try {
+    const raw = fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    return "0.6.0";
+  }
+  return "0.6.0";
+}
+
+export const HUB_DAEMON_VERSION = readPackageVersion();
+
+/**
+ * 解析默认 Hub 状态目录：未显式传入 `homeDir` 时优先尊重 `EQUAXIS_HUB_STATE_DIR`，否则回退 `~/.equaxis/hub`。
+ */
+export function resolveDefaultHubStateDir(homeDir) {
+  if (homeDir === undefined) {
+    const envStateDir = process.env.EQUAXIS_HUB_STATE_DIR?.trim();
+    if (envStateDir) {
+      return path.resolve(envStateDir);
+    }
+  }
+  return path.join(path.resolve(String(homeDir || os.homedir())), ".equaxis", "hub");
+}
+
+export function nowIso() {
+  return new Date().toISOString();
+}
+
+export function pauseSyncMs(ms) {
+  try {
+    Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function pauseAsyncMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function runWithFsRetry(fn, { maxAttempts = 5, delayMs = 8 } = {}) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return fn();
+    } catch (error) {
+      if (error?.code === "ENOENT") return null;
+      if (!WINDOWS_RETRY_CODES.has(error?.code) || attempt === maxAttempts) {
+        lastError = error;
+        break;
+      }
+      pauseSyncMs(delayMs * attempt);
+    }
+  }
+  throw lastError;
+}
+
+export function normalizeHostname(raw) {
+  const value = String(raw ?? "").trim();
+  const unbracketed = value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+  return unbracketed.toLowerCase().replace(/\.$/, "");
+}
+
+/**
+ * 判断主机名或 IP 是否属于本地回环地址（127.0.0.1 / localhost / ::1）。
+ */
+export function isLoopbackHost(host) {
+  if (typeof host !== "string") return false;
+  const trimmed = host.trim();
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return false;
+  return LOOPBACK_HOSTS.has(normalizeHostname(trimmed));
+}
+
+/**
+ * 强校验 HTTP Host 请求头必须为合法 loopback 主机（防 DNS Rebinding）。
+ */
+export function isLoopbackHostHeader(hostHeader) {
+  if (!hostHeader || typeof hostHeader !== "string") return false;
+  const trimmed = hostHeader.trim();
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(normalizeHostname(parsed.hostname));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 校验 Origin 与 Sec-Fetch-Site 头，阻断跨站请求与 null Origin CSRF。
+ */
+export function isLoopbackOriginAllowed(originHeader, secFetchSiteHeader) {
+  if (secFetchSiteHeader === "cross-site") return false;
+  if (!originHeader || String(originHeader).trim() === "") return true;
+  const trimmed = String(originHeader).trim();
+  if (trimmed.toLowerCase() === "null") return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "equaxis:") return true;
+    if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(normalizeHostname(parsed.hostname));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 综合校验 loopback 请求头的 Host / Origin 合法性。
+ */
+export function validateLoopbackRequestHeaders(headers = {}) {
+  const host = typeof headers.host === "string" ? headers.host : undefined;
+  if (!isLoopbackHostHeader(host)) {
+    return { ok: false, reason: `Forbidden Host header: ${host ?? "<missing>"}` };
+  }
+  const origin = typeof headers.origin === "string" ? headers.origin : undefined;
+  const fetchSite =
+    typeof headers["sec-fetch-site"] === "string" ? headers["sec-fetch-site"] : undefined;
+  if (!isLoopbackOriginAllowed(origin, fetchSite)) {
+    return { ok: false, reason: `Forbidden Origin header: ${origin ?? "<cross-site>"}` };
+  }
+  return { ok: true };
+}
+
+/**
+ * 检测当前是否运行在容器隔离环境内（依据容器标记文件，不轻信裸环境变量）。
+ */
+export function detectContainerEnvironment({
+  platform = process.platform,
+  fileExists = fs.existsSync
+} = {}) {
+  if (platform !== "linux") return false;
+  try {
+    return (
+      fileExists("/.dockerenv") ||
+      fileExists("/run/.containerenv") ||
+      fileExists("/run/systemd/container")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 校验 PID 是否合法且对应进程仍存活。
+ */
+export function isPidAlive(pid, { processKillImpl = process.kill } = {}) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > MAX_VALID_PID) {
+    return false;
+  }
+  try {
+    processKillImpl(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+export function timingSafeTokenEqual(candidate, expected) {
+  if (typeof candidate !== "string" || typeof expected !== "string") return false;
+  const a = candidate.trim();
+  const b = expected.trim();
+  if (!a || !b) return false;
+  const aDigest = crypto.createHash("sha256").update(a, "utf8").digest();
+  const bDigest = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(aDigest, bDigest);
+}
+
+/** 尽力调整 POSIX 文件/目录权限，只读或不支持场景返回 false。 */
+export function chmodBestEffort(targetPath, mode) {
+  try {
+    fs.chmodSync(targetPath, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 尽力删除临时或陈旧文件，忽略不存在与并发竞态错误。 */
+export function removeFileBestEffort(targetPath) {
+  try {
+    fs.rmSync(targetPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 尽力关闭文件描述符，避免异常路径句柄泄漏。 */
+export function closeFdBestEffort(fd) {
+  try {
+    fs.closeSync(fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function ensurePrivateDir(dirPath, { platform = process.platform } = {}) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (platform !== "win32") {
+    chmodBestEffort(dirPath, 0o700);
+  }
+}
+
+export function atomicWriteText(
+  filePath,
+  content,
+  { mode = 0o600, platform = process.platform } = {}
+) {
+  ensurePrivateDir(path.dirname(filePath), { platform });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+    if (platform !== "win32") {
+      fs.chmodSync(tmpPath, mode);
+    }
+    runWithFsRetry(() => fs.renameSync(tmpPath, filePath));
+    if (platform !== "win32") {
+      chmodBestEffort(filePath, mode);
+    }
+  } catch (error) {
+    removeFileBestEffort(tmpPath);
+    throw error;
+  }
+}
+
+export function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function readPidFile(pidFile) {
+  try {
+    const raw = fs.readFileSync(pidFile, "utf8").trim();
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeIdentifier(value, fallback = "") {
+  const cleaned = String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim();
+  return cleaned.slice(0, 128) || fallback;
+}
+
+export function scrubValueSecrets(value, activeToken = "", depth = 0, structuralKey = false) {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    let out = redactSecretText(value, { mode: "full", structuralKey });
+    if (activeToken && activeToken.length >= 8) {
+      out = out.split(activeToken).join("[REDACTED:hub_token]");
+    }
+    return out;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 100)
+      .map((item) => scrubValueSecrets(item, activeToken, depth + 1, false));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      const isStructural = STRUCTURAL_EVENT_KEYS.has(k);
+      if (
+        !isStructural &&
+        !NON_SECRET_TOKEN_COUNT_KEY_RE.test(k) &&
+        SENSITIVE_KEY_RE.test(k)
+      ) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = scrubValueSecrets(v, activeToken, depth + 1, isStructural);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
+export function createHubError(message, code, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  Object.assign(err, extra);
+  return err;
+}
+
+/**
+ * 安全读取 `hub.log` 末尾最多 `maxLines` 行，供守护进程启动失败或超时时附带排障上下文。
+ */
+export function readHubLogTailSafe(logPath, maxLines = 20) {
+  if (!logPath) return "";
+  const lineLimit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : 20;
+  const maxTailBytes = 64 * 1024;
+  let fd = null;
+  try {
+    const stat = fs.statSync(logPath);
+    if (!stat.isFile() || stat.size <= 0) return "";
+    const readLen = Math.min(stat.size, maxTailBytes);
+    const start = Math.max(0, stat.size - readLen);
+    const buf = Buffer.allocUnsafe(readLen);
+    fd = fs.openSync(logPath, "r");
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+    let chunk = buf.subarray(0, bytesRead);
+    // 若从日志文件中间截取，丢弃首行可能被截断的残片
+    if (start > 0) {
+      const firstNl = chunk.indexOf(0x0a);
+      if (firstNl !== -1 && firstNl + 1 < chunk.length) {
+        chunk = chunk.subarray(firstNl + 1);
+      }
+    }
+    const lines = chunk.toString("utf8").split(/\r?\n/);
+    while (lines.length > 0 && lines[lines.length - 1] === "") {
+      lines.pop();
+    }
+    if (lines.length === 0) return "";
+    return redactSecretText(lines.slice(-lineLimit).join("\n"), { mode: "full" });
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) {
+      closeFdBestEffort(fd);
+    }
+  }
+}

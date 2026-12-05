@@ -353,8 +353,10 @@ export function createRuntimeHooksBridge(options = {}) {
             event,
             cwd: paths.cwd
           });
-        } catch {
-          // 隔离错误回调异常
+        } catch (callbackError) {
+          console.warn(
+            `[hooks-bridge] onError callback failed: ${callbackError instanceof Error ? callbackError.message : String(callbackError)}`
+          );
         }
       }
       return { ready: false, error: message, paths };

@@ -144,8 +144,8 @@ function getSlotDesc(slot: ModelSlotId, isZh: boolean): string {
   switch (slot) {
     case "main":
       return isZh
-        ? "新会话启动时的默认模型，写入项目 .pi/settings.json"
-        : "Default model for new sessions (.pi/settings.json)";
+        ? "新会话启动时的默认模型，默认写入用户级 ~/.pi/agent/settings.json（不污染项目仓库；项目级独立覆盖可在项目配置页设置）"
+        : "Default model for new sessions, saved to user-level ~/.pi/agent/settings.json (keeps project repos clean; set per-project overrides in Project settings)";
     case "dream":
       return isZh
         ? "从历史会话提炼持久化记忆，留空则跟随当前会话主模型 (.pi/equaxis.json)"

@@ -21,6 +21,11 @@ import type {
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import {
+  assertResolvableProjectProvider,
+  readDefaultMainModel,
+  readJsonObjectSafe
+} from "./project-model-guard.js";
+import {
   SessionIndexStore,
   normalizeIndexPathKey,
   resolveCachedGitBranch,
@@ -284,32 +289,6 @@ export function sanitizeProjectEnvEntries(
     map[key] = value;
   }
   return { entries, map };
-}
-
-function readJsonObjectSafe(
-  filePath: string
-): { exists: boolean; data: Record<string, any>; error?: string } {
-  if (!fs.existsSync(filePath)) {
-    return { exists: false, data: {} };
-  }
-  try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {
-        exists: true,
-        data: {},
-        error: `${path.basename(filePath)} must be a JSON object`
-      };
-    }
-    return { exists: true, data: parsed as Record<string, any> };
-  } catch (err) {
-    return {
-      exists: true,
-      data: {},
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
 }
 
 function sortProjects(items: StoredProjectRecord[]): StoredProjectRecord[] {
@@ -661,6 +640,19 @@ export async function getProjectConfig(params: {
     typeof files.piSettingsFile.data.defaultModel === "string"
       ? files.piSettingsFile.data.defaultModel.trim()
       : "";
+  const hasExplicitProjectModel = Boolean(defaultProvider && defaultModel);
+  const inheritedDefault = hasExplicitProjectModel ? null : readDefaultMainModel(files.resolved);
+  const effectiveDefaultProvider = hasExplicitProjectModel
+    ? defaultProvider
+    : inheritedDefault?.provider ?? "";
+  const effectiveDefaultModel = hasExplicitProjectModel
+    ? defaultModel
+    : inheritedDefault?.id ?? "";
+  const effectiveDefaultSource: "project" | "global" | "none" = hasExplicitProjectModel
+    ? "project"
+    : effectiveDefaultProvider && effectiveDefaultModel
+      ? "global"
+      : "none";
 
   return {
     projectPath: files.resolved,
@@ -672,6 +664,9 @@ export async function getProjectConfig(params: {
     instructions,
     defaultProvider,
     defaultModel,
+    effectiveDefaultProvider,
+    effectiveDefaultModel,
+    effectiveDefaultSource,
     defaultPermissionMode,
     runtimeProfile,
     reliabilityMode,
@@ -806,6 +801,39 @@ export async function updateProjectConfig(params: {
     candidate.subagents = subagentsObj;
   }
 
+  const hasPiModelPatch = patch.defaultProvider !== undefined || patch.defaultModel !== undefined;
+  let nextPiSettings: Record<string, any> | null = null;
+  if (hasPiModelPatch) {
+    if (files.piSettingsFile.error) {
+      throw new Error(`Cannot patch invalid .pi/settings.json: ${files.piSettingsFile.error}`);
+    }
+    nextPiSettings = structuredClone(files.piSettingsFile.data);
+    const nextProvider = patch.defaultProvider !== undefined
+      ? patch.defaultProvider.trim()
+      : (typeof nextPiSettings.defaultProvider === "string"
+        ? nextPiSettings.defaultProvider.trim()
+        : "");
+    const nextModel = patch.defaultModel !== undefined
+      ? patch.defaultModel.trim()
+      : (typeof nextPiSettings.defaultModel === "string"
+        ? nextPiSettings.defaultModel.trim()
+        : "");
+
+    if (nextProvider && nextModel) {
+      // 在落盘任何配置文件前先验证服务商可解析，防止部分写入或污染项目 .pi/settings.json
+      await assertResolvableProjectProvider({
+        provider: nextProvider,
+        availableModels: params.availableModels,
+        repoRoot
+      });
+      nextPiSettings.defaultProvider = nextProvider;
+      nextPiSettings.defaultModel = nextModel;
+    } else {
+      delete nextPiSettings.defaultProvider;
+      delete nextPiSettings.defaultModel;
+    }
+  }
+
   if (equaxisTouched) {
     const mod = await importRepoModule<EquaxisConfigModule>(
       "src/equaxis-config.mjs",
@@ -822,29 +850,7 @@ export async function updateProjectConfig(params: {
     atomicWriteJsonFile(files.equaxisConfigPath, candidate);
   }
 
-  if (patch.defaultProvider !== undefined || patch.defaultModel !== undefined) {
-    if (files.piSettingsFile.error) {
-      throw new Error(`Cannot patch invalid .pi/settings.json: ${files.piSettingsFile.error}`);
-    }
-    const nextPiSettings = structuredClone(files.piSettingsFile.data);
-    const nextProvider = patch.defaultProvider !== undefined
-      ? patch.defaultProvider.trim()
-      : (typeof nextPiSettings.defaultProvider === "string"
-        ? nextPiSettings.defaultProvider.trim()
-        : "");
-    const nextModel = patch.defaultModel !== undefined
-      ? patch.defaultModel.trim()
-      : (typeof nextPiSettings.defaultModel === "string"
-        ? nextPiSettings.defaultModel.trim()
-        : "");
-
-    if (nextProvider && nextModel) {
-      nextPiSettings.defaultProvider = nextProvider;
-      nextPiSettings.defaultModel = nextModel;
-    } else {
-      delete nextPiSettings.defaultProvider;
-      delete nextPiSettings.defaultModel;
-    }
+  if (nextPiSettings !== null) {
     atomicWriteJsonFile(files.piSettingsPath, nextPiSettings);
   }
 

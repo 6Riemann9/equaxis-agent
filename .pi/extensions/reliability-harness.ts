@@ -9,7 +9,7 @@ import { beforeAgentStartText } from "../../src/pi-event-utils.mjs";
 import { RISK, classifyToolCall, isOutsideWorkspace } from "../../src/policy.mjs";
 import { createToolInvocation } from "../../src/tool-contract.mjs";
 import { recordL1GateDecision, requestSessionForkApproval, requestToolApproval } from "../../src/harness/approval-flow.mjs";
-import { applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
+import { applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, commitHighRiskToolCall, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
 import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, formatValidationFailureTrace, recordFileRead, resetLoopGuardTurn, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
 import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand } from "../../src/harness/permission-cli.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, compactToolInput, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
@@ -173,7 +173,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     }
 
     state.lastRisk = classification.risk;
-    const limitReason = checkTurnToolLimits(state, effectiveConfig, classification);
+    const limitReason = checkTurnToolLimits(state, effectiveConfig, classification, { deferHighRiskCount: true });
     const containsSecret = classification.redactInput === true;
     const redactedInput = compactToolInput(event, containsSecret);
     const invocation = createToolInvocation({ toolCallId: event.toolCallId, toolName: event.toolName, arguments: redactedInput, risk: classification.risk, reason: classification.reason });
@@ -236,6 +236,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     }
 
     snapshotToolCheckpoint({ event, ctx, state, config: effectiveConfig, projectRoot: services.paths.workspace, trace });
+    commitHighRiskToolCall(state, classification);
     state.toolCalls += 1;
     state.phase = "executing";
     const capability = capabilityForTool(event.toolName);
@@ -310,5 +311,5 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   pi.on("session_before_fork", async (event, ctx) => requestSessionForkApproval({ event, ctx, config, state, trace }));
 
   registerHarnessCommands(pi, { getState: () => state, getConfig: () => config, getTraceFile: () => traceFile, getTelemetry: () => services.telemetry, getWorkspace: () => services.paths.workspace, saveState, trace, updateStatus });
-  registerPermissionModeCommand(pi, { getActiveMode: permMode.sync, setActiveMode: permMode.set, getConfig: () => config, isSandboxed: detectCurrentSandbox, trace, updateStatus });
+  registerPermissionModeCommand(pi, { getActiveMode: permMode.sync, setActiveMode: permMode.set, getConfig: () => config, isSandboxed: detectCurrentSandbox, getState: () => state, trace, updateStatus });
 }

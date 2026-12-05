@@ -1,0 +1,657 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import { createManagedEventBuffer } from "./event-buffer.mjs";
+import {
+  buildHubUrl,
+  normalizeClientInfo,
+  normalizeDetachedSession,
+  parseUrlSafe,
+  readJsonBody,
+  sendJsonResponse
+} from "./http-utils.mjs";
+import { createManagedSessionRegistry } from "./managed-sessions.mjs";
+import {
+  MAX_CONTROL_BODY_BYTES,
+  MAX_PROMPT_BODY_BYTES,
+  atomicWriteText,
+  createHubError,
+  nowIso,
+  readPidFile,
+  runWithFsRetry,
+  sanitizeIdentifier,
+  timingSafeTokenEqual,
+  validateLoopbackRequestHeaders
+} from "./security-utils.mjs";
+
+const KNOWN_ROUTES = new Set([
+  "/status",
+  "/attach",
+  "/detach",
+  "/stop",
+  "/sessions",
+  "/sessions/ensure",
+  "/sessions/prompt",
+  "/sessions/abort",
+  "/sessions/mode",
+  "/sessions/model",
+  "/sessions/thinking",
+  "/sessions/compact",
+  "/sessions/stop",
+  "/sessions/events",
+  "/events",
+  "/approvals",
+  "/approvals/resolve"
+]);
+
+/**
+ * 在当前进程启动并运行 Hub HTTP 控制面（供 `inProcess: true`、`--foreground` 或 detached 子进程使用）。
+ */
+export async function startHubControlPlane(
+  {
+    files,
+    effectiveHost,
+    parsedPort,
+    version,
+    maxEventBufferSize,
+    cliPathOverride,
+    platform,
+    spawnImpl,
+    sessionBackendFactory,
+    isSandboxed,
+    storage,
+    getOwnedServer,
+    setOwnedServer
+  },
+  { launchToken = null, handleSignals = false } = {}
+) {
+  if (getOwnedServer()) {
+    throw createHubError(
+      "This manager instance already owns a running Hub server",
+      "EALREADYRUNNING",
+      { pid: process.pid }
+    );
+  }
+
+  const daemonLockToken = crypto.randomUUID();
+  if (launchToken) {
+    storage.handoffLockToCurrentProcess(launchToken, daemonLockToken, parsedPort);
+  } else {
+    storage.acquireLock({ mode: "running", lockToken: daemonLockToken, port: parsedPort });
+  }
+
+  const token = storage.ensureToken();
+  const priorState = storage.readStateSafe();
+  const startedAt = nowIso();
+  const startedMs = Date.now();
+
+  const runtimeState = {
+    pid: process.pid,
+    host: effectiveHost,
+    port: parsedPort,
+    status: "running",
+    startedAt,
+    updatedAt: startedAt,
+    activeClients: [],
+    detachedSessions: Array.isArray(priorState?.detachedSessions)
+      ? priorState.detachedSessions
+          .map((s) => normalizeDetachedSession(s, s?.clientId ?? "restored", token))
+          .filter(Boolean)
+      : [],
+    version
+  };
+
+  let boundPort = parsedPort;
+  let stopping = false;
+  let stopPromise = null;
+
+  const eventBuffer = createManagedEventBuffer(maxEventBufferSize, () => token);
+  const sessions = createManagedSessionRegistry({
+    platform,
+    cliPathOverride,
+    spawnImpl,
+    sessionBackendFactory,
+    isSandboxed,
+    eventBuffer,
+    runtimeState,
+    storage,
+    token
+  });
+
+  const persistState = () => {
+    runtimeState.port = boundPort;
+    runtimeState.updatedAt = nowIso();
+    storage.writeStateFile(runtimeState);
+  };
+
+  const buildPublicHealth = () => {
+    const list = sessions.listManagedSessions();
+    return {
+      ok: true,
+      status: runtimeState.status,
+      service: "equaxis-hub",
+      version: runtimeState.version,
+      pid: runtimeState.pid,
+      host: runtimeState.host,
+      port: boundPort,
+      startedAt: runtimeState.startedAt,
+      uptimeMs: Math.max(0, Date.now() - startedMs),
+      activeClientCount: runtimeState.activeClients.length,
+      detachedSessionCount: runtimeState.detachedSessions.length,
+      managedSessionCount: list.length,
+      runningSessionCount: list.filter((s) => s.isRunning).length,
+      pendingApprovalCount: list.reduce((sum, s) => sum + s.pendingApprovalCount, 0)
+    };
+  };
+
+  const buildFullStatus = () => ({
+    ok: true,
+    running: !stopping && runtimeState.status === "running",
+    pid: runtimeState.pid,
+    host: runtimeState.host,
+    port: boundPort,
+    url: buildHubUrl(runtimeState.host, boundPort),
+    startedAt: runtimeState.startedAt,
+    updatedAt: runtimeState.updatedAt,
+    uptimeMs: Math.max(0, Date.now() - startedMs),
+    activeClients: runtimeState.activeClients,
+    detachedSessions: runtimeState.detachedSessions,
+    managedSessions: sessions.listManagedSessions(),
+    latestCursor: eventBuffer.getLatestCursor(),
+    version: runtimeState.version
+  });
+
+  const applyAttach = (rawClientInfo = {}) => {
+    const client = normalizeClientInfo(rawClientInfo, token);
+    const idx = runtimeState.activeClients.findIndex((c) => c.clientId === client.clientId);
+    if (idx >= 0) {
+      runtimeState.activeClients[idx] = {
+        ...runtimeState.activeClients[idx],
+        ...client,
+        attachedAt: runtimeState.activeClients[idx].attachedAt
+      };
+    } else {
+      runtimeState.activeClients.push(client);
+    }
+
+    const claimDetached =
+      rawClientInfo?.claimDetached === true || rawClientInfo?.claimSessions === true;
+    const restoredSessions = runtimeState.detachedSessions.map((item) => ({ ...item }));
+    if (claimDetached && restoredSessions.length > 0) {
+      runtimeState.detachedSessions = [];
+    }
+    const targetIds = Array.isArray(rawClientInfo?.sessionIds)
+      ? new Set(rawClientInfo.sessionIds.map((id) => sanitizeIdentifier(id)).filter(Boolean))
+      : null;
+    sessions.clearDetachedForAttach(targetIds);
+    persistState();
+    storage.appendLog(
+      "info",
+      "client_attached",
+      {
+        clientId: client.clientId,
+        clientType: client.clientType,
+        activeClients: runtimeState.activeClients.length,
+        restoredSessions: restoredSessions.length
+      },
+      token
+    );
+
+    return {
+      ok: true,
+      client,
+      activeClients: runtimeState.activeClients,
+      detachedSessions: runtimeState.detachedSessions,
+      restoredSessions,
+      managedSessions: sessions.listManagedSessions(),
+      latestCursor: eventBuffer.getLatestCursor(),
+      state: buildFullStatus()
+    };
+  };
+
+  const applyDetach = (clientIdRaw, sessionsRaw = []) => {
+    const clientId = sanitizeIdentifier(clientIdRaw);
+    if (!clientId) {
+      throw createHubError("detach requires a non-empty clientId", "EINVAL");
+    }
+    runtimeState.activeClients = runtimeState.activeClients.filter((c) => c.clientId !== clientId);
+
+    const incoming = Array.isArray(sessionsRaw) ? sessionsRaw : [];
+    const mergedMap = new Map();
+    for (const existing of runtimeState.detachedSessions) {
+      if (existing?.sessionId) mergedMap.set(existing.sessionId, existing);
+    }
+    const explicitlyDetachedIds = new Set();
+    for (const rawSess of incoming) {
+      const normalized = normalizeDetachedSession(rawSess, clientId, token);
+      if (!normalized) continue;
+      explicitlyDetachedIds.add(normalized.sessionId);
+      const prev = mergedMap.get(normalized.sessionId);
+      mergedMap.set(
+        normalized.sessionId,
+        prev ? { ...prev, ...normalized, detachedAt: prev.detachedAt ?? normalized.detachedAt } : normalized
+      );
+    }
+    // 严禁终止任何托管会话子进程，仅将其标记为 detached 状态以供后续重连恢复
+    sessions.markDetachedForClients(explicitlyDetachedIds, runtimeState.activeClients.length === 0);
+    runtimeState.detachedSessions = [...mergedMap.values()];
+    persistState();
+    storage.appendLog(
+      "info",
+      "client_detached",
+      {
+        clientId,
+        savedSessions: incoming.length,
+        detachedSessions: runtimeState.detachedSessions.length,
+        activeClients: runtimeState.activeClients.length,
+        managedSessions: sessions.getManagedSessionCount()
+      },
+      token
+    );
+
+    return {
+      ok: true,
+      clientId,
+      activeClients: runtimeState.activeClients,
+      detachedSessions: runtimeState.detachedSessions,
+      managedSessions: sessions.listManagedSessions(),
+      latestCursor: eventBuffer.getLatestCursor(),
+      state: buildFullStatus()
+    };
+  };
+
+  const shutdown = async ({ exitProcess = false } = {}) => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      stopping = true;
+      await sessions.stopAllManagedSessions();
+      runtimeState.status = "stopped";
+      runtimeState.pid = null;
+      runtimeState.activeClients = [];
+      runtimeState.stoppedAt = nowIso();
+      runtimeState.updatedAt = runtimeState.stoppedAt;
+      try {
+        storage.writeStateFile(runtimeState);
+      } catch (err) {
+        storage.appendLog(
+          "warn",
+          "shutdown_write_state_failed",
+          { error: err instanceof Error ? err.message : String(err) },
+          token
+        );
+      }
+      try {
+        const curPid = readPidFile(files.pidFile);
+        if (!curPid || curPid === process.pid) {
+          runWithFsRetry(() => fs.rmSync(files.pidFile, { force: true }));
+        }
+      } catch (err) {
+        storage.appendLog(
+          "warn",
+          "shutdown_pid_cleanup_failed",
+          { error: err instanceof Error ? err.message : String(err) },
+          token
+        );
+      }
+      storage.releaseLock(daemonLockToken);
+      storage.appendLog("info", "daemon_stopped", { port: boundPort }, token);
+
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const timer = setTimeout(finish, 1500);
+        timer.unref?.();
+        try {
+          server.closeAllConnections?.();
+          server.close(() => {
+            clearTimeout(timer);
+            finish();
+          });
+        } catch {
+          clearTimeout(timer);
+          finish();
+        }
+      });
+
+      if (getOwnedServer()?.server === server) {
+        setOwnedServer(null);
+      }
+      if (handleSignals) {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+      }
+      if (exitProcess) {
+        process.exit(0);
+      }
+    })();
+    return stopPromise;
+  };
+
+  const onSignal = () => {
+    void shutdown({ exitProcess: true });
+  };
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const headerCheck = validateLoopbackRequestHeaders(req.headers);
+      if (!headerCheck.ok) {
+        sendJsonResponse(res, 403, { ok: false, error: headerCheck.reason });
+        return;
+      }
+
+      const parsedUrl = parseUrlSafe(req.url);
+      if (!parsedUrl) {
+        sendJsonResponse(res, 400, { ok: false, error: "Malformed request URL" });
+        return;
+      }
+
+      // 严禁通过 URL query 传递 token
+      if (parsedUrl.searchParams.has("token") || parsedUrl.searchParams.has("access_token")) {
+        sendJsonResponse(res, 400, {
+          ok: false,
+          error: "Token must not be passed in URL query parameters; use X-Equaxis-Token header"
+        });
+        return;
+      }
+
+      const pathname = parsedUrl.pathname;
+      const method = String(req.method || "GET").toUpperCase();
+
+      // /healthz 公开只读探针：仅返回非敏感状态
+      if (pathname === "/healthz") {
+        if (method !== "GET" && method !== "HEAD") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        if (method === "HEAD") {
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff"
+          });
+          res.end();
+          return;
+        }
+        sendJsonResponse(res, 200, buildPublicHealth());
+        return;
+      }
+
+      if (!KNOWN_ROUTES.has(pathname)) {
+        sendJsonResponse(res, 404, { ok: false, error: "Not Found" });
+        return;
+      }
+
+      // 其余控制面端点全部强制校验 X-Equaxis-Token
+      const rawHeaderToken = req.headers["x-equaxis-token"];
+      const candidateToken = typeof rawHeaderToken === "string" ? rawHeaderToken : "";
+      if (!timingSafeTokenEqual(candidateToken, token)) {
+        sendJsonResponse(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
+
+      if (pathname === "/status") {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        sendJsonResponse(res, 200, buildFullStatus());
+        return;
+      }
+
+      if (pathname === "/sessions") {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
+        const cwd = parsedUrl.searchParams.get("cwd") ?? "";
+        sendJsonResponse(res, 200, {
+          ok: true,
+          sessions: sessions.listManagedSessions({ sessionId, cwd }),
+          latestCursor: eventBuffer.getLatestCursor()
+        });
+        return;
+      }
+
+      if (pathname === "/sessions/events" || pathname === "/events") {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        const rawSince = parsedUrl.searchParams.get("since");
+        let since = 0;
+        if (rawSince !== null && rawSince !== "") {
+          if (!/^\d+$/.test(rawSince)) {
+            sendJsonResponse(res, 400, {
+              ok: false,
+              error: "since must be a non-negative integer"
+            });
+            return;
+          }
+          since = Number.parseInt(rawSince, 10);
+        }
+        const rawLimit = parsedUrl.searchParams.get("limit");
+        let limit = 200;
+        if (rawLimit !== null && rawLimit !== "") {
+          if (!/^[1-9]\d*$/.test(rawLimit)) {
+            sendJsonResponse(res, 400, {
+              ok: false,
+              error: "limit must be a positive integer"
+            });
+            return;
+          }
+          limit = Number.parseInt(rawLimit, 10);
+        }
+        const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
+        sendJsonResponse(res, 200, eventBuffer.query({ sessionId, since, limit }));
+        return;
+      }
+
+      if (pathname === "/approvals") {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
+        const cwd = parsedUrl.searchParams.get("cwd") ?? "";
+        const approvals = sessions.listManagedApprovals({ sessionId, cwd });
+        sendJsonResponse(res, 200, {
+          ok: true,
+          approvals,
+          count: approvals.length,
+          latestCursor: eventBuffer.getLatestCursor()
+        });
+        return;
+      }
+
+      if (method !== "POST") {
+        sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+        return;
+      }
+
+      const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+      const hasTransferEncoding = Boolean(req.headers["transfer-encoding"]);
+      if (contentType && !contentType.includes("application/json")) {
+        sendJsonResponse(res, 415, {
+          ok: false,
+          error: "Content-Type must be application/json"
+        });
+        return;
+      }
+      if (!contentType && (Number(req.headers["content-length"] ?? 0) > 0 || hasTransferEncoding)) {
+        sendJsonResponse(res, 415, {
+          ok: false,
+          error: "Content-Type must be application/json"
+        });
+        return;
+      }
+
+      const body = await readJsonBody(
+        req,
+        pathname === "/sessions/prompt" ? MAX_PROMPT_BODY_BYTES : MAX_CONTROL_BODY_BYTES
+      );
+
+      if (pathname === "/attach") {
+        sendJsonResponse(res, 200, applyAttach(body));
+        return;
+      }
+
+      if (pathname === "/detach") {
+        const clientId = body.clientId ?? body.id;
+        const detachedList = body.sessions ?? [];
+        if (!sanitizeIdentifier(clientId)) {
+          sendJsonResponse(res, 400, { ok: false, error: "clientId is required" });
+          return;
+        }
+        sendJsonResponse(res, 200, applyDetach(clientId, detachedList));
+        return;
+      }
+
+      if (pathname === "/sessions/ensure") {
+        sendJsonResponse(res, 200, await sessions.ensureManagedSession(body));
+        return;
+      }
+
+      if (pathname === "/sessions/prompt") {
+        sendJsonResponse(res, 200, await sessions.promptManagedSession(body));
+        return;
+      }
+
+      if (pathname === "/sessions/abort") {
+        sendJsonResponse(res, 200, await sessions.abortManagedSession(body));
+        return;
+      }
+
+      if (pathname === "/sessions/mode") {
+        sendJsonResponse(res, 200, await sessions.setManagedSessionMode(body));
+        return;
+      }
+
+      if (pathname === "/sessions/model") {
+        sendJsonResponse(res, 200, await sessions.setManagedSessionModel(body));
+        return;
+      }
+
+      if (pathname === "/sessions/thinking") {
+        sendJsonResponse(res, 200, await sessions.setManagedSessionThinkingLevel(body));
+        return;
+      }
+
+      if (pathname === "/sessions/compact") {
+        sendJsonResponse(res, 200, await sessions.compactManagedSession(body));
+        return;
+      }
+
+      if (pathname === "/sessions/stop") {
+        sendJsonResponse(res, 200, await sessions.stopManagedSession(body));
+        return;
+      }
+
+      if (pathname === "/approvals/resolve") {
+        sendJsonResponse(res, 200, await sessions.resolveManagedApproval(body));
+        return;
+      }
+
+      if (pathname === "/stop") {
+        const exitOnStop = Boolean(launchToken || handleSignals);
+        res.once("finish", () => {
+          void shutdown({ exitProcess: exitOnStop });
+        });
+        sendJsonResponse(res, 200, { ok: true, stopping: true, pid: process.pid });
+      }
+    } catch (error) {
+      const code = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+      sendJsonResponse(res, code, {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(parsedPort, effectiveHost, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+  } catch (error) {
+    storage.appendLog(
+      "error",
+      "daemon_listen_failed",
+      {
+        host: effectiveHost,
+        port: parsedPort,
+        code: error?.code ?? "ELISTENFAILED",
+        message: error instanceof Error ? error.message : String(error)
+      },
+      token
+    );
+    storage.releaseLock(daemonLockToken);
+    throw error;
+  }
+
+  const address = server.address();
+  boundPort = address && typeof address === "object" ? address.port : parsedPort;
+
+  atomicWriteText(files.pidFile, `${process.pid}\n`, { mode: 0o600, platform });
+  if (launchToken) {
+    storage.handoffLockToCurrentProcess(null, daemonLockToken, boundPort);
+  } else {
+    const lockPayload = JSON.stringify({
+      pid: process.pid,
+      lockToken: daemonLockToken,
+      mode: "running",
+      host: effectiveHost,
+      port: boundPort,
+      startedAt,
+      startedMs
+    });
+    atomicWriteText(files.lockFile, `${lockPayload}\n`, { mode: 0o600, platform });
+  }
+  persistState();
+  storage.appendLog(
+    "info",
+    "daemon_started",
+    {
+      pid: process.pid,
+      host: effectiveHost,
+      port: boundPort,
+      mode: launchToken ? "detached" : handleSignals ? "foreground" : "in-process"
+    },
+    token
+  );
+
+  if (handleSignals) {
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+  }
+
+  setOwnedServer({
+    server,
+    shutdown,
+    applyAttach,
+    applyDetach,
+    buildFullStatus,
+    ensureManagedSession: sessions.ensureManagedSession,
+    listManagedSessions: sessions.listManagedSessions,
+    promptManagedSession: sessions.promptManagedSession,
+    abortManagedSession: sessions.abortManagedSession,
+    setManagedSessionMode: sessions.setManagedSessionMode,
+    setManagedSessionModel: sessions.setManagedSessionModel,
+    setManagedSessionThinkingLevel: sessions.setManagedSessionThinkingLevel,
+    compactManagedSession: sessions.compactManagedSession,
+    stopManagedSession: sessions.stopManagedSession,
+    getEventsSince: (opts) => eventBuffer.query(opts),
+    listManagedApprovals: sessions.listManagedApprovals,
+    resolveManagedApproval: sessions.resolveManagedApproval,
+    getPort: () => boundPort
+  });
+
+  return buildFullStatus();
+}

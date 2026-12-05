@@ -2,8 +2,27 @@ import fs from "node:fs";
 import path from "node:path";
 import { nativeImage, type NativeImage } from "electron";
 
+const APP_ASAR_SEGMENT_RE = /(^|[\\/])app\.asar(?=[\\/]|$)/i;
+const ASAR_ARCHIVE_SEGMENT_RE = /(?:^|[\\/])[^\\/]+\.asar(?:[\\/]|$)/i;
+
 /**
- * 解析桌面端运行期图标文件路径，优先读取构建拷贝产物 `dist/main/assets/`，
+ * 将 Electron ASAR 虚拟路径（`.../app.asar/...`）映射为 `electron-builder` 解包后的物理磁盘路径
+ * （`.../app.asar.unpacked/...`）；若路径不含 `app.asar` 段或已处于 `.unpacked` 目录则原样返回。
+ */
+export function mapAsarPathToUnpacked(candidate: string): string {
+  if (typeof candidate !== "string" || !candidate) {
+    return candidate;
+  }
+  return candidate.replace(APP_ASAR_SEGMENT_RE, "$1app.asar.unpacked");
+}
+
+function isInsideAsarArchive(filePath: string): boolean {
+  return ASAR_ARCHIVE_SEGMENT_RE.test(filePath);
+}
+
+/**
+ * 解析桌面端运行期图标文件路径，优先读取构建拷贝产物 `dist/main/assets/`
+ * （打包 ASAR 环境下自动优先定位 `app.asar.unpacked` 对应物理路径），
  * 开发直连或源码测试场景下回退至 `desktop/build/`。
  */
 export function resolveDesktopIconPath(filename: string, mainDir: string): string {
@@ -12,11 +31,18 @@ export function resolveDesktopIconPath(filename: string, mainDir: string): strin
     path.resolve(mainDir, "../../build", filename)
   ];
   for (const candidate of candidates) {
+    const unpacked = mapAsarPathToUnpacked(candidate);
+    if (unpacked !== candidate && fs.existsSync(unpacked)) {
+      return unpacked;
+    }
     if (fs.existsSync(candidate)) {
       return candidate;
     }
   }
-  return candidates[0];
+  const fallbackUnpacked = mapAsarPathToUnpacked(candidates[0]);
+  return fallbackUnpacked !== candidates[0] && fs.existsSync(fallbackUnpacked)
+    ? fallbackUnpacked
+    : candidates[0];
 }
 
 function readIconBufferSafe(filename: string, mainDir: string): Buffer | null {
@@ -40,7 +66,7 @@ export function resolveAppIconFilePath(mainDir: string): string | null {
   }
   try {
     const icoPath = resolveDesktopIconPath("icon.ico", mainDir);
-    if (icoPath.toLowerCase().includes(".asar") || !fs.existsSync(icoPath)) {
+    if (isInsideAsarArchive(icoPath) || !fs.existsSync(icoPath)) {
       return null;
     }
     return icoPath;
@@ -51,7 +77,7 @@ export function resolveAppIconFilePath(mainDir: string): string | null {
 
 /**
  * 解析物理磁盘上的高分辨率 PNG 通知图标路径，供系统 Toast 通知与 AUMID 元数据使用。
- * ASAR 包内虚拟路径无法被系统通知服务直接读取，此时幂等提取至 fallbackExtractDir。
+ * ASAR 包内虚拟路径无法被系统通知服务直接读取，优先命中 `app.asar.unpacked`，否则幂等提取至 fallbackExtractDir。
  */
 export function resolveNotificationIconPath(
   mainDir: string,
@@ -59,7 +85,7 @@ export function resolveNotificationIconPath(
 ): string | null {
   try {
     const pngPath = resolveDesktopIconPath("icon-256.png", mainDir);
-    if (fs.existsSync(pngPath) && !pngPath.toLowerCase().includes(".asar")) {
+    if (fs.existsSync(pngPath) && !isInsideAsarArchive(pngPath)) {
       return pngPath;
     }
     if (!fallbackExtractDir) {
@@ -118,7 +144,7 @@ export function createAppIcon(mainDir: string): NativeImage {
 
 /**
  * 创建系统托盘图标：
- * - Windows 非 ASAR 环境优先加载多帧 `.ico`，否则使用单缓冲 PNG 兜底；
+ * - Windows 优先加载物理多分辨率 `.ico` 包（含 `app.asar.unpacked` 解包产物），回退高分辨率 PNG buffer；
  * - macOS / Linux 使用 1x 16x16 + 2x 32x32 多倍率 PNG 位图。
  */
 export function createTrayIcon(mainDir: string): NativeImage {
@@ -127,7 +153,10 @@ export function createTrayIcon(mainDir: string): NativeImage {
     if (winIco) {
       return winIco;
     }
-    const winBuf = readIconBufferSafe("tray-icon-32.png", mainDir) ?? readIconBufferSafe("tray-icon-16.png", mainDir);
+    const winBuf =
+      readIconBufferSafe("icon-256.png", mainDir) ??
+      readIconBufferSafe("tray-icon-32.png", mainDir) ??
+      readIconBufferSafe("tray-icon-16.png", mainDir);
     if (winBuf) {
       return nativeImage.createFromBuffer(winBuf);
     }

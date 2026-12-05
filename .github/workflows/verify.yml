@@ -37,7 +37,7 @@ jobs:
         run: node .github/scripts/classify-changes.mjs
 
   core:
-    name: Verify Core (${{ matrix.os }})
+    name: Verify Core (${{ matrix.os }} / Node ${{ matrix.node-version }})
     needs: [changes]
     if: needs.changes.outputs.run_core == 'true'
     runs-on: ${{ matrix.os }}
@@ -46,6 +46,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        node-version: ["24"]
+        include:
+          - os: ubuntu-latest
+            node-version: "22.19.0"
     steps:
       - uses: actions/checkout@v5
 
@@ -65,7 +69,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: ${{ matrix.node-version }}
           cache: npm
           cache-dependency-path: package-lock.json
 
@@ -120,6 +124,8 @@ jobs:
         run: node scripts/check-file-size.mjs
 
       - name: Root Node test suite
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm test
 
       - name: Vendored extensions test suite
@@ -131,6 +137,8 @@ jobs:
         run: npm run eval:bench -- --json
 
       - name: Protocol regression
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm run test:protocols
 
       - name: Verify npm pack manifest and hygiene
@@ -162,6 +170,13 @@ jobs:
           }
           if (!paths.has("scripts/eval-benchmark.mjs")) {
             throw new Error("Missing scripts/eval-benchmark.mjs in npm pack");
+          }
+          const piSettings = JSON.parse(fs.readFileSync(".pi/settings.json", "utf8"));
+          for (const forbiddenKey of ["defaultProvider", "defaultModel"]) {
+            const val = piSettings?.[forbiddenKey];
+            if (val !== undefined && val !== null && String(val).trim() !== "") {
+              throw new Error(`Bundled .pi/settings.json must not contain ${forbiddenKey} (found ${JSON.stringify(val)})`);
+            }
           }
           console.log(`npm pack hygiene OK: ${pack.id} (${pack.entryCount} files, ${pack.unpackedSize} bytes)`);
           EOF
@@ -284,20 +299,30 @@ jobs:
         run: npm --prefix desktop run typecheck
 
       - name: Desktop test suite
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm --prefix desktop test
 
       - name: Desktop build
         run: npm --prefix desktop run build
+
+      - name: Desktop packaged layout smoke
+        if: runner.os == 'Windows'
+        run: node desktop/scripts/verify-packaged-layout.mjs --stage-check
 
       - name: Desktop smoke suite
         run: npm run smoke:desktop
 
       - name: Desktop Electron E2E regression (Playwright · Linux)
         if: runner.os == 'Linux'
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: xvfb-run --auto-servernum --server-args="-screen 0 1440x920x24" npm --prefix desktop run test:e2e
 
       - name: Desktop Electron E2E regression (Playwright · Windows)
         if: runner.os == 'Windows'
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm --prefix desktop run test:e2e
 
   verify-summary:

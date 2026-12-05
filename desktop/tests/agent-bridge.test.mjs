@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 
 const { AgentBridge, mapSessionMessagesToChat, sanitizePromptImages } = await loadMainModule("agent-bridge");
 const { writeConnectorPolicies } = await loadMainModule("desktop-extras");
@@ -310,6 +311,7 @@ test("EquaxisServices.harnessSnapshot aggregates persisted telemetry without cre
 });
 
 test("AgentBridge blocks unauthorized session paths and aligns commandsList & harness extensions with runtime profiles", async (t) => {
+  withIsolatedHome(t, "equaxis-ab-security-home-");
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ab-security-"));
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
 

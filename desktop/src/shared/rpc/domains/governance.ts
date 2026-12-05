@@ -1,4 +1,5 @@
 import type {
+  ApprovalDecision,
   ApprovalItem,
   CompanionOverviewData,
   CompanionTaskSummary,
@@ -14,7 +15,8 @@ import type {
   PermissionCheckResult,
   PermissionMode,
   ScheduledRunHistoryResult,
-  ScheduledTaskItem
+  ScheduledTaskItem,
+  SessionApprovalRuleItem
 } from "../../protocol.js";
 
 /** 安全治理、权限模式、Memory Atlas、定时任务与 Companion 团队领域 RPC 方法列表 */
@@ -27,6 +29,8 @@ export const GOVERNANCE_RPC_METHODS = [
   "memoryEntity",
   "approvalsList",
   "approvalsResolve",
+  "sessionApprovalRulesList",
+  "sessionApprovalRulesRevoke",
   "scheduledList",
   "scheduledUpsert",
   "scheduledDelete",
@@ -75,8 +79,16 @@ export interface GovernanceRpcSchema {
     result: ApprovalItem[];
   };
   approvalsResolve: {
-    params: { cwd: string; id: string; decision: "approve" | "deny" };
-    result: { ok: boolean };
+    params: { cwd: string; id: string; decision: ApprovalDecision; sessionId?: string };
+    result: { ok: boolean; rememberedRule?: SessionApprovalRuleItem };
+  };
+  sessionApprovalRulesList: {
+    params: { sessionId?: string; cwd?: string };
+    result: SessionApprovalRuleItem[];
+  };
+  sessionApprovalRulesRevoke: {
+    params: { sessionId?: string; cwd?: string; id?: string; signature?: string };
+    result: { ok: boolean; removed: number; rules: SessionApprovalRuleItem[] };
   };
   scheduledList: {
     params: { cwd: string };

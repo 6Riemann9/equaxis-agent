@@ -121,6 +121,34 @@ pub struct SandboxKillResult {
     pub run_id: String,
 }
 
+/// 当捕获字节达到上限并发生切片截断时，若尾部刚好切断多字节 UTF-8 序列（末尾 1~3 字节为不完整的多字节头或孤立续字节），
+/// 回退至上一个完整 UTF-8 字符边界，避免原本合法的 UTF-8 输出因尾部残片退化为 OEM 乱码；未发生截断或非 UTF-8 OEM 字节原样保留。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn truncate_utf8_boundary(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() < max_bytes {
+        return bytes;
+    }
+    let capped = &bytes[..max_bytes];
+    match std::str::from_utf8(capped) {
+        Ok(_) => capped,
+        Err(err) => {
+            let valid = err.valid_up_to();
+            let tail_len = capped.len() - valid;
+            if tail_len <= 3
+                && (err.error_len().is_none()
+                    || (valid > 0
+                        && capped[valid..]
+                            .iter()
+                            .all(|b| (b & 0b1100_0000) == 0b1000_0000)))
+            {
+                &capped[..valid]
+            } else {
+                capped
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -2158,7 +2186,7 @@ mod imp {
                 data_base64: BASE64.encode(slice),
             }));
         }
-        decode_windows_output(&captured)
+        decode_windows_output(super::truncate_utf8_boundary(&captured, MAX_CAPTURE_BYTES))
     }
 
     fn set_low_integrity_level(token: *mut c_void) -> Result<(), String> {
@@ -3587,6 +3615,40 @@ mod imp {
                 "OEM bytes should decode cleanly via MultiByteToWideChar, got {:?}",
                 oem_decoded
             );
+        }
+
+        #[test]
+        fn truncate_utf8_boundary_preserves_multibyte_chars_and_oem_bytes() {
+            // 构造跨越上限把 3 字节中文 "中" 切半（1 字节 / 2 字节残片）的缓冲区
+            let prefix = "前置中文-";
+            let full = format!("{}中后继", prefix);
+            let full_bytes = full.as_bytes();
+            let prefix_len = prefix.as_bytes().len();
+
+            // 切在 "中" 第 1 字节后与第 2 字节后，均应安全回退到 prefix 结尾并完美解码
+            for cut in [prefix_len + 1, prefix_len + 2] {
+                let safe_slice = truncate_utf8_boundary(full_bytes, cut);
+                assert_eq!(safe_slice.len(), prefix_len);
+                let decoded = decode_windows_output(safe_slice);
+                assert_eq!(decoded, prefix);
+                assert!(!decoded.contains('\u{FFFD}'));
+            }
+
+            // 模拟达到 MAX_CAPTURE_BYTES 上限时尾部刚好把 "中" 切半的 4MB 缓冲区
+            let mut large_buf = vec![b'a'; MAX_CAPTURE_BYTES - 5];
+            large_buf.extend_from_slice("中".as_bytes()); // +3 bytes -> MAX_CAPTURE_BYTES - 2
+            large_buf.extend_from_slice(&"中".as_bytes()[..2]); // +2 bytes -> exact MAX_CAPTURE_BYTES
+            assert_eq!(large_buf.len(), MAX_CAPTURE_BYTES);
+            let large_safe = truncate_utf8_boundary(&large_buf, MAX_CAPTURE_BYTES);
+            assert_eq!(large_safe.len(), MAX_CAPTURE_BYTES - 2);
+            let large_decoded = decode_windows_output(large_safe);
+            assert!(large_decoded.ends_with('中'));
+            assert!(!large_decoded.contains('\u{FFFD}'));
+
+            // 未超上限或纯 OEM 非 UTF-8 短文本绝不被误伤
+            let oem = b"\xbe\xdc\xbe\xf8\xb7\xc3\xce\xca";
+            assert_eq!(truncate_utf8_boundary(oem, MAX_CAPTURE_BYTES), oem);
+            assert_eq!(truncate_utf8_boundary(oem, oem.len()), oem);
         }
 
         #[test]

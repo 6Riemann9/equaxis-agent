@@ -6,6 +6,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
@@ -70,6 +71,7 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
+  alias: getProtocolEsbuildAlias(repoRoot),
   external: ["electron", "ws", "@earendil-works/*", "fsevents"],
   logLevel: "silent"
 });
@@ -490,21 +492,21 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
 
-    // 1) 普通 confirm（auto 模式下自动确认）
+    // 1) 中风险普通 confirm（auto 模式下自动确认）
     process.stdout.write(JSON.stringify({
       type: "extension_ui_request",
       id: "req-norm-confirm",
       method: "confirm",
-      title: "[approval:tc-norm-confirm] Run unit tests",
+      title: "[approval:tc-norm-confirm] Medium-risk bash action: Run unit tests",
       message: "Execute safe local unit tests?"
     }) + "\\n");
 
-    // 2) 普通 select（auto 模式下自动选择 Approve）
+    // 2) 中风险普通 select（auto 模式下自动选择 Approve）
     process.stdout.write(JSON.stringify({
       type: "extension_ui_request",
       id: "req-norm-select",
       method: "select",
-      title: "[approval:tc-norm-select] High-risk write action: workspace mutation",
+      title: "[approval:tc-norm-select] Medium-risk write action: workspace mutation",
       message: "Choose action",
       options: ["Approve this call", "Deny this call", "Deny and rephrase this call"]
     }) + "\\n");

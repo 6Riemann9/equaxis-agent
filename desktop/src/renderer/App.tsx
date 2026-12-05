@@ -1,4 +1,5 @@
 import React, { Suspense, useEffect, useRef, useState } from "react";
+import { AlertCircle, AlertTriangle, RefreshCw, X } from "lucide-react";
 import { ChatModeView } from "./components/ChatModeView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
@@ -37,6 +38,12 @@ type RouteKey = (typeof ROUTE_ORDER)[number];
 
 export const App: React.FC = () => {
   const initDesktop = useDesktopStore((s) => s.initDesktop);
+  const retryBootstrap = useDesktopStore((s) => s.retryBootstrap);
+  const dismissGlobalError = useDesktopStore((s) => s.dismissGlobalError);
+  const locale = useDesktopStore((s) => s.locale);
+  const bootstrapping = useDesktopStore((s) => s.bootstrapping);
+  const bootstrapError = useDesktopStore((s) => s.bootstrapError);
+  const globalErrorBanner = useDesktopStore((s) => s.globalErrorBanner);
   const topMode = useDesktopStore((s) => s.topMode);
   const sidebarView = useDesktopStore((s) => s.sidebarView);
   const sidebarOpen = useDesktopStore((s) => s.sidebarOpen);
@@ -52,7 +59,9 @@ export const App: React.FC = () => {
 
   const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1280
+    typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+      ? window.innerWidth
+      : 1280
   );
 
   // 依据主视图路由索引变化方向计算 120fps 合成入场位移方向
@@ -101,7 +110,11 @@ export const App: React.FC = () => {
   }, [cwd, applyProjectBoundLayoutPreset]);
 
   useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
+    const onResize = () => {
+      if (Number.isFinite(window.innerWidth) && window.innerWidth > 0) {
+        setViewportWidth(window.innerWidth);
+      }
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -259,6 +272,66 @@ export const App: React.FC = () => {
     >
       <div className="eq-paper-noise" aria-hidden="true" />
       <TopNavBar />
+
+      {bootstrapError && (
+        <div
+          data-testid="bootstrap-error-banner"
+          role="alert"
+          className="z-30 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-2 text-[12px] text-[var(--status-danger)]"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <span className="font-semibold">
+                {locale === "zh" ? "桌面工作台初始化失败：" : "Desktop initialization failed: "}
+              </span>
+              <span className="break-all font-mono text-[11.5px]">{bootstrapError}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="retry-bootstrap-btn"
+            disabled={bootstrapping}
+            onClick={() => void retryBootstrap()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-elevated)] disabled:opacity-55"
+          >
+            <RefreshCw className={`h-3 w-3 ${bootstrapping ? "animate-spin" : ""}`} />
+            <span>
+              {bootstrapping
+                ? locale === "zh"
+                  ? "正在重试..."
+                  : "Retrying..."
+                : locale === "zh"
+                  ? "重试初始化"
+                  : "Retry Initialization"}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {globalErrorBanner && (
+        <div
+          data-testid="global-error-banner"
+          role="alert"
+          className="z-30 flex items-center justify-between gap-3 border-b border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-4 py-1.5 text-[12px] text-[var(--status-warn)]"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
+              {globalErrorBanner}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="dismiss-global-error-btn"
+            onClick={dismissGlobalError}
+            aria-label={locale === "zh" ? "关闭错误提示" : "Dismiss error"}
+            className="shrink-0 rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div

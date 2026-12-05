@@ -19,6 +19,12 @@ import {
   Zap
 } from "lucide-react";
 import type { GitDiffFile, GitDiffHunk, GitDiffLine } from "@shared/protocol";
+import {
+  buildLimitedDiffHunks,
+  countDiffFileLines,
+  DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT,
+  shouldAutoCollapseDiffFile
+} from "../lib/diff-limits";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
@@ -97,7 +103,16 @@ export const ChangesPane: React.FC = () => {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    for (const file of gitDiff?.files ?? []) {
+      if (shouldAutoCollapseDiffFile(file)) {
+        initial[file.path] = true;
+      }
+    }
+    return initial;
+  });
+  const [expandedLargeFiles, setExpandedLargeFiles] = useState<Record<string, boolean>>({});
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [draft, setDraft] = useState<ActiveDraft | null>(null);
   const [commentBody, setCommentBody] = useState("");
@@ -112,6 +127,9 @@ export const ChangesPane: React.FC = () => {
   const menuRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const fileSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const seenDiffPathsRef = useRef<Set<string>>(
+    new Set((gitDiff?.files ?? []).map((file) => file.path))
+  );
 
   useEffect(() => {
     const el = rootRef.current;
@@ -152,6 +170,48 @@ export const ChangesPane: React.FC = () => {
 
   useEffect(() => {
     setConfirmDiscardHunkKey(null);
+    const currentPaths = new Set(rawFiles.map((file) => file.path));
+    const newlyCollapsed: string[] = [];
+    for (const file of rawFiles) {
+      if (!seenDiffPathsRef.current.has(file.path) && shouldAutoCollapseDiffFile(file)) {
+        newlyCollapsed.push(file.path);
+      }
+    }
+    seenDiffPathsRef.current = currentPaths;
+
+    setCollapsedFiles((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [key, value] of Object.entries(prev)) {
+        if (currentPaths.has(key)) {
+          next[key] = value;
+        } else {
+          changed = true;
+        }
+      }
+      for (const filePath of newlyCollapsed) {
+        if (next[filePath] === undefined) {
+          next[filePath] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    setExpandedLargeFiles((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const key of keys) {
+        if (currentPaths.has(key) && prev[key]) {
+          next[key] = true;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [rawFiles]);
 
   const processedFiles = useMemo<ProcessedDiffFile[]>(() => {
@@ -793,6 +853,16 @@ export const ChangesPane: React.FC = () => {
           ) : (
             processedFiles.map((file) => {
               const isCollapsed = Boolean(collapsedFiles[file.path]);
+              const isLargeFile = shouldAutoCollapseDiffFile(file);
+              const showFullDiff = Boolean(expandedLargeFiles[file.path]);
+              const limitedResult = showFullDiff
+                ? {
+                    hunks: file.hunks,
+                    renderedLines: file.hunks.reduce((sum, h) => sum + h.lines.length, 0),
+                    totalLines: file.hunks.reduce((sum, h) => sum + h.lines.length, 0),
+                    truncated: false
+                  }
+                : buildLimitedDiffHunks(file.hunks, DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT);
               return (
                 <div
                   key={file.path}
@@ -820,6 +890,16 @@ export const ChangesPane: React.FC = () => {
                       </span>
                     </button>
                     <div className="flex shrink-0 items-center gap-2">
+                      {isCollapsed && isLargeFile && (
+                        <span
+                          data-testid={`diff-auto-collapsed-badge-${file.path}`}
+                          className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--text-muted)]"
+                        >
+                          {isZh
+                            ? `${countDiffFileLines(file)} 行 · 已默认折叠`
+                            : `${countDiffFileLines(file)} lines · collapsed`}
+                        </span>
+                      )}
                       <span className="tabular-nums font-mono text-[10.5px]">
                         <span className="text-[var(--diff-add-text)]">+{file.added}</span>{" "}
                         <span className="text-[var(--diff-del-text)]">-{file.removed}</span>
@@ -843,7 +923,8 @@ export const ChangesPane: React.FC = () => {
                         {translate(locale, "diffBinary")}
                       </div>
                     ) : (
-                      file.hunks.map((hunk, hIdx) => {
+                      <>
+                        {limitedResult.hunks.map((hunk, hIdx) => {
                         const hunkKey = `${file.path}::${hunk.rawHunkIndex}`;
                         const isConfirmingHunk = confirmDiscardHunkKey === hunkKey;
                         const isDiscardingHunk = discardingHunkKey === hunkKey;
@@ -1043,7 +1124,32 @@ export const ChangesPane: React.FC = () => {
                           )}
                         </div>
                         );
-                      })
+                        })}
+                        {limitedResult.truncated && (
+                          <div
+                            data-testid={`diff-truncated-footer-${file.path}`}
+                            className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]/75 px-3 py-2 font-sans text-[11.5px] text-[var(--text-secondary)]"
+                          >
+                            <span>
+                              {isZh
+                                ? `为保持渲染流畅，默认最多渲染 ${DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT} 行`
+                                : `Capped at ${DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT} lines for responsiveness`}
+                            </span>
+                            <button
+                              type="button"
+                              data-testid={`diff-show-all-btn-${file.path}`}
+                              onClick={() =>
+                                setExpandedLargeFiles((prev) => ({ ...prev, [file.path]: true }))
+                              }
+                              className="inline-flex items-center rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
+                            >
+                              {isZh
+                                ? `已截断显示 ${limitedResult.renderedLines} / ${limitedResult.totalLines} 行 · 显示全部`
+                                : `Showing ${limitedResult.renderedLines} / ${limitedResult.totalLines} lines · Show all`}
+                            </button>
+                          </div>
+                        )}
+                      </>
                     ))}
                 </div>
               );

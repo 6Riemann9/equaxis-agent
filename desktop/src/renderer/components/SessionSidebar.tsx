@@ -9,6 +9,7 @@ import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
+import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import { orderQuickSwitchSessions, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, type SessionSortBy } from "../lib/session-order";
 import {
   buildSidebarProjectGroups, normalizeProjectPathKey, readCollapsedGroups, resolveGroupVisibleItems,
@@ -115,6 +116,8 @@ export const SessionSidebar: React.FC = () => {
   const menuBoxRef = useRef<HTMLDivElement>(null);
   const inlineInputRef = useRef<HTMLInputElement>(null);
   const inlineEditLockRef = useRef<string | null>(null);
+  const inlineEditRef = useRef<InlineEditState | null>(null);
+  inlineEditRef.current = inlineEdit;
 
   const reportActionError = useCallback((err: unknown) => {
     setActionError(err instanceof Error ? err.message : String(err));
@@ -300,6 +303,7 @@ export const SessionSidebar: React.FC = () => {
   };
 
   const startInlineEdit = (kind: InlineEditState["kind"], key: string, path: string, initial: string) => {
+    inlineImeHandlers.reset();
     inlineEditLockRef.current = `${kind}:${key}`;
     setInlineEdit({ kind, key, path, initial, value: initial });
   };
@@ -320,6 +324,26 @@ export const SessionSidebar: React.FC = () => {
     }
     await runAction(() => useDesktopStore.getState().renameSession(key, trimmed));
   };
+
+  const inlineImeHandlers = useImeSafeEnter<HTMLInputElement>({
+    allowShiftEnter: false,
+    stopPropagation: true,
+    onEnter: () => {
+      const current = inlineEditRef.current;
+      if (current) {
+        void commitInlineEdit(current.kind, current.key);
+      }
+    },
+    onEscape: () => {
+      cancelInlineEdit();
+    },
+    onBlur: () => {
+      const current = inlineEditRef.current;
+      if (current) {
+        void commitInlineEdit(current.kind, current.key);
+      }
+    }
+  });
 
   const executeSessionExitAction = async (action: WorktreeExitAction, sessionId: string) => {
     const store = useDesktopStore.getState();
@@ -383,16 +407,12 @@ export const SessionSidebar: React.FC = () => {
     sessionGroupBy === "project" && sortBy === "updated" && sessionFilter === "active" &&
     !showSearch && query === "" && Object.values(collapsedGroups).every((v) => !v);
 
-  const renderInlineInput = (kind: InlineEditState["kind"], key: string, testId?: string, sizeClass = "h-6 text-[12px]") => (
+  const renderInlineInput = (_kind: InlineEditState["kind"], _key: string, testId?: string, sizeClass = "h-6 text-[12px]") => (
     <input
       ref={inlineInputRef} data-testid={testId} value={inlineEdit?.value ?? ""}
       onChange={(e) => setInlineEdit((p) => (p ? { ...p, value: e.target.value } : null))}
-      onClick={(e) => e.stopPropagation()} onBlur={() => void commitInlineEdit(kind, key)}
-      onKeyDown={(e) => {
-        e.stopPropagation();
-        if (e.key === "Enter") void commitInlineEdit(kind, key);
-        else if (e.key === "Escape") cancelInlineEdit();
-      }}
+      onClick={(e) => e.stopPropagation()} onBlur={inlineImeHandlers.onBlur}
+      onKeyDown={inlineImeHandlers.onKeyDown}
       className={`${sizeClass} min-w-0 flex-1 rounded border border-[var(--accent-primary)] bg-[var(--bg-input)] px-1.5 text-[var(--text-primary)] outline-none`}
     />
   );

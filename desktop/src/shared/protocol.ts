@@ -504,6 +504,9 @@ export interface SlashCommandItem {
   source: "builtin" | "extension" | "prompt" | "skill";
 }
 
+export type ApprovalDecision = "approve" | "deny" | "approve_session";
+export type ApprovalOutcome = "approved" | "denied" | "timeout" | "cancelled";
+
 export type AgentStreamEvent =
   | { sessionId: string; type: "status"; isRunning: boolean; cursor?: number }
   | { sessionId: string; type: "message_start"; messageId: string; modelLabel?: string; cursor?: number }
@@ -517,7 +520,15 @@ export type AgentStreamEvent =
   | { sessionId: string; type: "agent_end"; cursor?: number }
   | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string; cursor?: number }
   | { sessionId: string; type: "approval_requested"; approval: ApprovalItem; cursor?: number }
-  | { sessionId: string; type: "approval_resolved"; id: string; decision: "approve" | "deny"; cursor?: number };
+  | {
+      sessionId: string;
+      type: "approval_resolved";
+      id: string;
+      decision: ApprovalDecision;
+      outcome?: ApprovalOutcome;
+      reason?: string;
+      cursor?: number;
+    };
 
 export type CursoredAgentStreamEvent = AgentStreamEvent & {
   cursor: number;
@@ -627,6 +638,22 @@ export interface ApprovalItem {
   risk: string;
   createdAt: string;
   status: string;
+  reason?: string;
+  ruleId?: string;
+  allowHint?: string;
+  signature?: string;
+  timeoutMs?: number;
+  isEscalation?: boolean;
+  rememberForSession?: boolean;
+}
+
+export interface SessionApprovalRuleItem {
+  id: string;
+  signature: string;
+  toolName: string;
+  createdAt: string;
+  matchCount?: number;
+  sessionId?: string;
 }
 
 /** 后台会话或队列中的待审批条目 */
@@ -1495,6 +1522,9 @@ export interface ProjectConfigData {
   instructions: string;
   defaultProvider: string;
   defaultModel: string;
+  effectiveDefaultProvider?: string;
+  effectiveDefaultModel?: string;
+  effectiveDefaultSource?: "project" | "global" | "none";
   defaultPermissionMode: PermissionMode | "";
   runtimeProfile: RuntimeProfileId;
   reliabilityMode: ReliabilityMode;
@@ -1568,6 +1598,27 @@ export interface UpdateCheckResult {
   releaseNotes?: string;
   checkedAt: string;
   error?: string;
+  channel?: "stable" | "beta";
+  artifactUrl?: string;
+  artifactName?: string;
+  blockmapAvailable?: boolean;
+  expectedSha512Base64?: string;
+  expectedSha256Hex?: string;
+  releaseDate?: string;
+}
+
+export interface UpdateDownloadResult {
+  ok: boolean;
+  version: string;
+  channel: "stable" | "beta";
+  filePath: string;
+  byteLength: number;
+  sha256Hex: string;
+  sha512Base64: string;
+  differentialUsed: boolean;
+  reusedBytes: number;
+  downloadedBytes: number;
+  error?: string;
 }
 
 export interface DetectedBrowserEntry {
@@ -1613,19 +1664,4 @@ export interface BrowserConnectionTestResult {
   error?: string;
 }
 
-export interface BrowserNavigateResult {
-  ok: boolean;
-  url: string;
-  title: string;
-}
-
-export interface BrowserScreenshotResult {
-  ok: boolean;
-  mimeType: "image/png";
-  dataBase64: string;
-  dataUrl: string;
-  url: string;
-  title: string;
-  capturedAt: string;
-  savedPath?: string;
-}
+export type { BrowserNavigateResult, BrowserScreenshotResult } from "./browser-protocol.js";

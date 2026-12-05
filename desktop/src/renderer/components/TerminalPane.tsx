@@ -10,58 +10,20 @@ import {
   getDesktopClient
 } from "../lib/client";
 import { translate } from "../lib/i18n";
+import { useImeSafeEnter } from "../lib/useImeSafeEnter";
+import {
+  TERMINAL_SHELL_OPTIONS,
+  classifyWindowsTerminalKey,
+  readTerminalPrefs,
+  sanitizeTerminalReplayOutput,
+  writeTerminalPrefs,
+  type TerminalPrefs,
+  type TerminalShellId
+} from "../lib/terminal-helpers";
 import { buildCodeFontStack, useDesktopStore, type TerminalTabItem } from "../store/useDesktopStore";
+import { EquaxisSelect } from "./ui/EquaxisSelect";
 
-export interface TerminalPrefs {
-  cursorStyle: "block" | "bar" | "underline";
-  cursorBlink: boolean;
-  copyOnSelect: boolean;
-  scrollback: 1000 | 4000 | 10000 | 25000;
-}
-
-const TERMINAL_PREFS_KEY = "equaxis.desktop.terminalPrefs.v1";
-
-const DEFAULT_TERMINAL_PREFS: TerminalPrefs = {
-  cursorStyle: "block",
-  cursorBlink: true,
-  copyOnSelect: false,
-  scrollback: 4000
-};
-
-function readTerminalPrefs(): TerminalPrefs {
-  try {
-    const raw = localStorage.getItem(TERMINAL_PREFS_KEY);
-    if (!raw) return DEFAULT_TERMINAL_PREFS;
-    const parsed = JSON.parse(raw) as Partial<TerminalPrefs>;
-    const cursorStyle =
-      parsed.cursorStyle === "bar" || parsed.cursorStyle === "underline"
-        ? parsed.cursorStyle
-        : "block";
-    const scrollback =
-      parsed.scrollback === 1000 ||
-      parsed.scrollback === 4000 ||
-      parsed.scrollback === 10000 ||
-      parsed.scrollback === 25000
-        ? parsed.scrollback
-        : 4000;
-    return {
-      cursorStyle,
-      cursorBlink: typeof parsed.cursorBlink === "boolean" ? parsed.cursorBlink : true,
-      copyOnSelect: Boolean(parsed.copyOnSelect),
-      scrollback
-    };
-  } catch {
-    return DEFAULT_TERMINAL_PREFS;
-  }
-}
-
-function writeTerminalPrefs(prefs: TerminalPrefs): void {
-  try {
-    localStorage.setItem(TERMINAL_PREFS_KEY, JSON.stringify(prefs));
-  } catch {
-    // ignore storage quota errors
-  }
-}
+export type { TerminalPrefs };
 
 const OBSIDIAN_XTERM_THEME = {
   background: "#1C202C",
@@ -189,6 +151,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
     const api = getDesktopClient();
     const initialPrefs = prefsRef.current;
+    const isWindows = typeof navigator !== "undefined" && /win/i.test(navigator.userAgent);
     const term = new Terminal({
       cursorStyle: initialPrefs.cursorStyle,
       cursorBlink: initialPrefs.cursorBlink,
@@ -197,7 +160,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       fontFamily: buildCodeFontStack(codeFont),
       theme: getXtermTheme(brandTheme),
       scrollback: initialPrefs.scrollback,
-      allowProposedApi: true
+      allowProposedApi: true,
+      ...(isWindows ? { windowsPty: { backend: "conpty" } } : {})
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -223,6 +187,45 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     registerClearHandler(tab.id, () => term.clear());
 
     let disposed = false;
+    term.attachCustomKeyEventHandler((ev) => {
+      const action = classifyWindowsTerminalKey(
+        {
+          key: ev.key,
+          ctrlKey: ev.ctrlKey,
+          shiftKey: ev.shiftKey,
+          altKey: ev.altKey,
+          metaKey: ev.metaKey,
+          type: ev.type
+        },
+        term.hasSelection(),
+        isWindows
+      );
+      if (action === "copy") {
+        ev.preventDefault();
+        const selected = term.getSelection();
+        if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selected).catch(() => undefined);
+        }
+        term.clearSelection();
+        return false;
+      }
+      if (action === "paste") {
+        ev.preventDefault();
+        if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+          void navigator.clipboard
+            .readText()
+            .then((text) => {
+              if (!disposed && text) {
+                term.paste(text);
+              }
+            })
+            .catch(() => undefined);
+        }
+        return false;
+      }
+      return true;
+    });
+
     const textDecoder = new TextDecoder("utf-8", { fatal: false });
     let pendingOutput = "";
     let pendingPtyId: string | null = null;
@@ -274,10 +277,16 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     const inputDisposable = term.onData((data) => {
       const pid = ptyIdRef.current;
       if (!pid) return;
-      void api.ptyWrite({
-        id: pid,
-        dataBase64: encodeUtf8ToBase64(data)
-      });
+      void api
+        .ptyWrite({
+          id: pid,
+          dataBase64: encodeUtf8ToBase64(data)
+        })
+        .catch((err) => {
+          if (disposed) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          term.writeln(`\r\n[PTY write failed: ${msg}]`);
+        });
     });
 
     const selectionDisposable = term.onSelectionChange(() => {
@@ -308,8 +317,10 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id) ?? tab;
 
     if (latestTab.recentOutput) {
-      const normalized = latestTab.recentOutput.replace(/\r?\n/g, "\r\n");
-      term.write(normalized);
+      const sanitized = sanitizeTerminalReplayOutput(latestTab.recentOutput);
+      if (sanitized) {
+        term.write(sanitized.replace(/\r?\n/g, "\r\n"));
+      }
     }
 
     window.requestAnimationFrame(() => {
@@ -336,8 +347,14 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       pendingPtySpawns.add(tab.id);
       const cols = Math.max(40, term.cols || 80);
       const rows = Math.max(12, term.rows || 24);
+      const preferredShell = prefsRef.current.defaultShell.trim();
       void api
-        .ptySpawn({ cwd: liveTab.cwd, cols, rows })
+        .ptySpawn({
+          cwd: liveTab.cwd,
+          cols,
+          rows,
+          ...(preferredShell ? { shell: preferredShell } : {})
+        })
         .then((res) => {
           pendingPtySpawns.delete(tab.id);
           const shellBase = res.shell.split(/[/\\]/).pop() || "shell";
@@ -427,9 +444,36 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     }
   }, [active, paneVisible, compact]);
 
+  const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    const term = termRef.current;
+    if (!term) return;
+    e.preventDefault();
+    if (term.hasSelection()) {
+      const selected = term.getSelection();
+      if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(selected).catch(() => undefined);
+      }
+      term.clearSelection();
+      term.focus();
+      return;
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+      void navigator.clipboard
+        .readText()
+        .then((text) => {
+          if (text && termRef.current === term) {
+            term.paste(text);
+          }
+        })
+        .catch(() => undefined);
+    }
+    term.focus();
+  };
+
   return (
     <div
       ref={containerRef}
+      onContextMenu={handleContextMenu}
       className={`h-full w-full overflow-hidden ${active ? "block" : "hidden"}`}
     />
   );
@@ -495,7 +539,7 @@ const TerminalCompactPreview: React.FC<{
 
   const tailText = React.useMemo(() => {
     if (!activeTab?.recentOutput) return "";
-    const lines = activeTab.recentOutput
+    const lines = sanitizeTerminalReplayOutput(activeTab.recentOutput)
       .split(/\r?\n/)
       .map((line) => line.replace(/\s+$/, ""))
       .filter((line) => line.trim().length > 0);
@@ -512,14 +556,23 @@ const TerminalCompactPreview: React.FC<{
   const handleSendCommand = () => {
     const cmd = cmdDraft.trim();
     if (!cmd || !activeTab?.ptyId || activeTab.status !== "ready") return;
+    const ptyId = activeTab.ptyId;
     setCmdDraft("");
     void getDesktopClient()
       .ptyWrite({
-        id: activeTab.ptyId,
+        id: ptyId,
         dataBase64: encodeUtf8ToBase64(`${cmd}\r`)
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        appendTerminalOutput(ptyId, `\n[PTY write failed: ${msg}]\n`);
+      });
   };
+
+  const cmdIme = useImeSafeEnter<HTMLInputElement>({
+    allowShiftEnter: true,
+    onEnter: handleSendCommand
+  });
 
   const dirName = cwd ? cwd.split(/[/\\]/).filter(Boolean).pop() || cwd : "~";
 
@@ -630,12 +683,7 @@ const TerminalCompactPreview: React.FC<{
             type="text"
             value={cmdDraft}
             onChange={(e) => setCmdDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleSendCommand();
-              }
-            }}
+            onKeyDown={cmdIme.onKeyDown}
             placeholder={isZh ? "输入命令按 Enter 执行..." : "Run command..."}
             className="min-w-0 flex-1 bg-transparent font-mono text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
@@ -792,6 +840,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
               {activeTab.cwd}
             </span>
           )}
+
+          <EquaxisSelect<TerminalShellId>
+            size="sm"
+            mono
+            dataTestId="terminal-shell-select"
+            ariaLabel={isZh ? "默认终端 Shell" : "Default terminal shell"}
+            value={prefs.defaultShell}
+            options={TERMINAL_SHELL_OPTIONS.map((opt) => ({
+              value: opt.value,
+              label: isZh ? opt.labelZh : opt.label
+            }))}
+            onChange={(nextShell) => updatePrefs({ defaultShell: nextShell })}
+            className="!h-6 max-w-[144px] px-2 text-[10.5px]"
+          />
 
           <button
             type="button"

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   createEscalationRequest,
   createSandboxSpec,
@@ -125,6 +126,8 @@ const FILESYSTEM_DENIAL_RE =
   /(?:EROFS|EACCES|EPERM|Read-only file system|Permission denied|Operation not permitted|deny\(\d+\)\s+file-write|read-only filesystem|Access is denied|拒绝访问|UnauthorizedAccessException|ERROR_ACCESS_DENIED)/i;
 const NETWORK_DENIAL_RE =
   /(?:ENETUNREACH|EAI_AGAIN|ECONNREFUSED|WSAEACCES|connect EACCES|access a socket in a way forbidden|访问套接字|SocketException|network-outbound|Operation not permitted.*(?:socket|connect)|X-Equaxis-Sandbox-Deny|403 Forbidden)/i;
+const PROXY_DENIAL_RE =
+  /(?:X-Equaxis-Sandbox-Deny|HOST_NOT_ALLOWED|PRIVATE_IP_BLOCKED|is not in sandbox allowedHosts|403 Forbidden|502 Bad Gateway|HTTP(?:\/\d(?:\.\d)?)?\s+(?:code\s+)?(?:403|502)\b|(?:proxy|CONNECT).{0,40}\b(?:403|502)\b|\b(?:403|502)\b.{0,40}proxy)/i;
 const CAPABILITY_DENIAL_RE =
   /(?:bwrap:|sandbox-exec:|docker:|podman:|ssh:|equaxis-native:).*(?:denied|operation not permitted|read-only|capability)/i;
 
@@ -143,8 +146,53 @@ function extractPathHint(stderr, command = "") {
 }
 
 function extractUrlHostHint(text) {
-  const m = /https?:\/\/(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?/i.exec(String(text ?? ""));
-  return m?.[1]?.replace(/^\[|\]$/g, "").toLowerCase() ?? null;
+  const str = String(text ?? "");
+  const re = /https?:\/\/(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?/gi;
+  let firstHost = null;
+  let match;
+  while ((match = re.exec(str)) !== null) {
+    const host = match[1]?.replace(/^\[|\]$/g, "").toLowerCase();
+    if (!host) continue;
+    if (!firstHost) firstHost = host;
+    // 若 URL 紧跟在 HTTP_PROXY= / proxy: / --proxy 等代理上下文之后且存在后续目标 URL，则优先提取真实目标主机
+    const prefix = str.slice(Math.max(0, match.index - 24), match.index);
+    if (!/(?:proxy\s*(?:=|:|\s)\s*|--proxy\s+|-x\s+)$/i.test(prefix)) {
+      return host;
+    }
+  }
+  return firstHost;
+}
+
+/**
+ * 当命令行与 stderr 中未直接出现 http(s):// URL 时，尝试从代理或套接字错误文本中提取目标主机/IP。
+ */
+function extractHostFromDenialText(text) {
+  const str = String(text ?? "");
+  const patterns = [
+    /\bHost\s+(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?\s+(?:is not in|blocked)/i,
+    /"target"\s*:\s*"(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?"/i,
+    /\b(?:to|for|host|connect(?:\s+to)?)\s+['"]?(\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|localhost)(?::\d+)?['"]?/i,
+    /\b(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\b/
+  ];
+  for (const re of patterns) {
+    const m = re.exec(str);
+    if (m?.[1]) {
+      return m[1].replace(/^\[|\]$/g, "").toLowerCase();
+    }
+  }
+  return null;
+}
+
+/**
+ * 判断提取出的主机线索是否指向回环、内网、云元数据或非规范 IP 混淆地址（fail-closed 禁止提权）。
+ */
+function isNonEscalatePrivateTarget(hostHint) {
+  if (!hostHint) return false;
+  if (isLoopbackHost(hostHint)) return true;
+  if (net.isIP(hostHint) !== 0) return isPrivateOrReservedIp(hostHint);
+  // 拦截纯十进制/十六进制/八进制 IPv4 绕过写法（如 2130706433 / 0x7f000001 / 0177.0.0.1）
+  if (/^(?:\d+|0x[0-9a-f]+)$/i.test(hostHint) || /^0[0-7]+\./.test(hostHint)) return true;
+  return false;
 }
 
 function canonicalizeProtectedCandidate(value) {
@@ -286,16 +334,28 @@ export function classifySandboxDenial({
   const errText = String(stderr ?? "");
   if (!errText.trim()) return null;
 
-  if (spec.network === "none" && NETWORK_DENIAL_RE.test(errText)) {
-    const hostHint = extractUrlHostHint(command) || extractUrlHostHint(errText);
-    const isIpOrLoopback = hostHint ? (net.isIP(hostHint) !== 0 || isLoopbackHost(hostHint)) : false;
-    const blockedPrivateHint = isIpOrLoopback && hostHint ? isPrivateOrReservedIp(hostHint) : false;
+  const isNetworkRestrictedPolicy = spec.network === "none" || spec.network === "allowlist";
+  const hasNetworkDenialSignal =
+    NETWORK_DENIAL_RE.test(errText) ||
+    (spec.network === "allowlist" && PROXY_DENIAL_RE.test(errText));
+
+  if (isNetworkRestrictedPolicy && hasNetworkDenialSignal) {
+    const hostHint =
+      extractUrlHostHint(command) ||
+      extractUrlHostHint(errText) ||
+      extractHostFromDenialText(errText) ||
+      extractHostFromDenialText(command);
+    const hasExplicitPrivateIpBlock = /\bPRIVATE_IP_BLOCKED\b/i.test(errText);
+    const blockedPrivateHint = hasExplicitPrivateIpBlock || isNonEscalatePrivateTarget(hostHint);
     const canEscalateNet = Boolean(hostHint && !blockedPrivateHint);
+    const policyLabel = `network=${spec.network}`;
     return createEscalationRequest({
       kind: "network",
-      reason: hostHint
-        ? `Outbound network access to "${hostHint}" was blocked by sandbox network=none policy`
-        : "Outbound network access was blocked by sandbox network=none policy (target host unknown)",
+      reason: blockedPrivateHint
+        ? `Outbound network access to private/reserved IP "${hostHint || "unknown"}" was blocked by sandbox ${policyLabel} policy`
+        : hostHint
+          ? `Outbound network access to "${hostHint}" was blocked by sandbox ${policyLabel} policy`
+          : `Outbound network access was blocked by sandbox ${policyLabel} policy (target host unknown)`,
       blockedTarget: hostHint ?? undefined,
       currentTier: spec.tier,
       requestedTier: spec.tier,
@@ -382,6 +442,13 @@ export function classifySandboxDenial({
   }
 
   return null;
+}
+
+/**
+ * `classifySandboxDenial` 的兼容导出别名：根据执行退出码、stderr 与代理阻断记录分析可审批沙箱提权请求。
+ */
+export function analyzeEscalationFromResult(input) {
+  return classifySandboxDenial(input);
 }
 
 function buildHostFallbackEnv(baseEnv, spec, proxyPort) {
@@ -769,15 +836,18 @@ export async function executeInSandbox(
           }
         }
 
+        const stdoutDecoder = new StringDecoder("utf8");
+        const stderrDecoder = new StringDecoder("utf8");
+
         child.stdout?.on?.("data", (chunk) => {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-          stdout += buf.toString("utf8");
+          stdout += stdoutDecoder.write(buf);
           if (typeof onData === "function") onData(buf);
         });
 
         child.stderr?.on?.("data", (chunk) => {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-          stderr += buf.toString("utf8");
+          stderr += stderrDecoder.write(buf);
           if (typeof onData === "function") onData(buf);
         });
 
@@ -791,6 +861,8 @@ export async function executeInSandbox(
         child.once?.("close", (code, sig) => {
           if (settled) return;
           settled = true;
+          stdout += stdoutDecoder.end();
+          stderr += stderrDecoder.end();
           cleanupListeners();
           resolve({
             exitCode: typeof code === "number" ? code : 1,

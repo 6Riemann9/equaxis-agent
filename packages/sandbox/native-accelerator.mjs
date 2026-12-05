@@ -7,16 +7,26 @@ import { assertPathInside } from "./workspace-guard.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
+function profilePriority(profile) {
+  if (profile === "release" || profile === "desktop-release") return 0;
+  if (profile === "debug" || profile === "desktop-debug") return 1;
+  return 2;
+}
+
 /**
  * 探测共享 Rust 引擎二进制 `equaxis-native(.exe)`（Optional Native Accelerator）。
- * 找不到时返回 `{ available: false, binaryPath: null }`，调用方无感降级纯 Node。
+ * 1. explicitPath / EQUAXIS_NATIVE_BIN 最高优先级；
+ * 2. 存在多个候选二进制时按 mtimeMs 降序选取最新编译产物（mtime 相等时优先 release）；
+ * 3. 找不到时返回 `{ available: false, binaryPath: null }`，调用方无感降级纯 Node。
  */
 export function resolveNativeAccelerator({
   repoRoot = DEFAULT_REPO_ROOT,
   explicitPath,
   env = process.env,
   platform = process.platform,
-  existsSyncImpl = fs.existsSync
+  existsSyncImpl = fs.existsSync,
+  statSyncImpl = fs.statSync,
+  resourcesPath = process.resourcesPath
 } = {}) {
   const exeName = platform === "win32" ? "equaxis-native.exe" : "equaxis-native";
   const override = explicitPath?.trim() || env?.EQUAXIS_NATIVE_BIN?.trim();
@@ -31,13 +41,56 @@ export function resolveNativeAccelerator({
   const candidates = [
     { profile: "release", p: path.join(resolvedRoot, "crates", "equaxis-native", "target", "release", exeName) },
     { profile: "debug", p: path.join(resolvedRoot, "crates", "equaxis-native", "target", "debug", exeName) },
-    { profile: "desktop-release", p: path.join(resolvedRoot, "desktop", "native", "target", "release", exeName) }
+    { profile: "desktop-release", p: path.join(resolvedRoot, "desktop", "native", "target", "release", exeName) },
+    { profile: "desktop-debug", p: path.join(resolvedRoot, "desktop", "native", "target", "debug", exeName) }
   ];
+  if (resourcesPath) {
+    candidates.push({
+      profile: "packaged",
+      p: path.join(resourcesPath, "native", exeName)
+    });
+  }
 
-  for (const item of candidates) {
-    if (existsSyncImpl(item.p)) {
-      return { available: true, binaryPath: item.p, profile: item.profile };
+  const existing = [];
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const item = candidates[idx];
+    if (!existsSyncImpl(item.p)) continue;
+    let mtimeMs = 0;
+    try {
+      const st = statSyncImpl(item.p);
+      if (st && typeof st.isFile === "function" && !st.isFile()) {
+        continue;
+      }
+      if (st && Number.isFinite(st.mtimeMs)) {
+        mtimeMs = st.mtimeMs;
+      }
+    } catch {
+      if (existsSyncImpl === fs.existsSync && statSyncImpl === fs.statSync) {
+        continue;
+      }
     }
+    existing.push({
+      path: item.p,
+      profile: item.profile,
+      mtimeMs,
+      order: idx
+    });
+  }
+
+  if (existing.length > 0) {
+    existing.sort((a, b) => {
+      if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      const prioDiff = profilePriority(a.profile) - profilePriority(b.profile);
+      if (prioDiff !== 0) return prioDiff;
+      return a.order - b.order;
+    });
+    const best = existing[0];
+    return {
+      available: true,
+      binaryPath: best.path,
+      profile: best.profile,
+      mtimeMs: best.mtimeMs
+    };
   }
   return { available: false, binaryPath: null, profile: "missing" };
 }

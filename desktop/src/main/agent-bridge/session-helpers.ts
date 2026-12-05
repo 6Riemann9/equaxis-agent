@@ -1,0 +1,568 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type {
+  DesktopSessionInfo,
+  DesktopSettings,
+  ExecutionEnv,
+  InlineReviewComment,
+  PermissionMode,
+  SessionDetailPayload
+} from "../../shared/protocol.js";
+import type { AgentBackendKind } from "../agent-backend.js";
+import type { HubDaemonClient } from "../hub-daemon-client.js";
+import { readDefaultMainModel } from "../model-config-service.js";
+import type { NativeClient } from "../native-client.js";
+import {
+  buildPlanModeSystemConstraint,
+  formatInlineReviewCommentsForPrompt,
+  validatePermissionModeChange
+} from "../permission-modes.js";
+import type { ProjectRuntimeOverrides } from "../projects-service.js";
+import type { EquaxisServices } from "../equaxis-services.js";
+import { validateExecutionEnv, validateSshHost } from "./config-signature.js";
+import { mapSessionMessagesToChat } from "./message-mapper.js";
+import type {
+  InMemorySessionRecord,
+  ManagedSessionRuntime,
+  PiCodingAgentWithSessions,
+  PiSessionInfoRaw
+} from "./types.js";
+
+const execFileAsync = promisify(execFile);
+
+export function sanitizeBranchSegment(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[^A-Za-z0-9._/-]+/g, "-")
+    .replace(/^\/+|\/+$/g, "");
+}
+
+export function isSameOrInsidePath(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  if (rel === "") return true;
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  return true;
+}
+
+export function resolveExistingOrNearestReal(targetPath: string): string {
+  try {
+    return fs.realpathSync.native(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+export function getPiSessionsRootDir(): string {
+  const agentDir =
+    process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+  return resolveExistingOrNearestReal(path.join(agentDir, "sessions"));
+}
+
+async function readNativeGitStatusSafe(nativeClient: NativeClient, cwd: string) {
+  try {
+    return await nativeClient.gitStatus({ cwd });
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveBranchSafe(
+  nativeClient: NativeClient,
+  cwd: string
+): Promise<string | undefined> {
+  const status = await readNativeGitStatusSafe(nativeClient, cwd);
+  if (status) {
+    if (!status.isRepo) return undefined;
+    if (status.branch) return status.branch;
+  }
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd,
+      windowsHide: true,
+      timeout: 2000
+    });
+    const branch = stdout.trim();
+    return branch && branch !== "HEAD" ? branch : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readNativeGitDiffSummary(
+  nativeClient: NativeClient,
+  cwd: string
+): Promise<string | null> {
+  try {
+    const diff = await nativeClient.gitDiff({ cwd });
+    const lines: string[] = [];
+    for (const file of diff.files.slice(0, 20)) {
+      lines.push(`File: ${file.path} (${file.status}, +${file.added} -${file.removed})`);
+      for (const hunk of file.hunks.slice(0, 8)) {
+        lines.push(hunk.header);
+        for (const line of hunk.lines.slice(0, 60)) {
+          const prefix = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+          lines.push(`${prefix}${line.content}`);
+        }
+      }
+    }
+    return lines.join("\n").slice(0, 18000);
+  } catch {
+    return null;
+  }
+}
+
+export async function buildCodeReviewPrompt(
+  nativeClient: NativeClient,
+  cwd: string,
+  extraInstructions: string
+): Promise<string> {
+  let diffSummary = await readNativeGitDiffSummary(nativeClient, cwd);
+  if (diffSummary === null) {
+    try {
+      const { stdout } = await execFileAsync("git", ["diff", "--stat"], {
+        cwd,
+        windowsHide: true,
+        timeout: 3000
+      });
+      diffSummary = stdout.trim().slice(0, 12000);
+    } catch {
+      diffSummary = "";
+    }
+  }
+
+  return [
+    "Perform a focused senior-engineer code review of the current workspace changes.",
+    "Check correctness, edge cases, security boundaries, resource lifecycle, and missing tests.",
+    "Cite exact file paths and line numbers for every finding, ranked by severity (P0/P1/P2).",
+    extraInstructions ? `Additional user focus:\n${extraInstructions}` : "",
+    diffSummary
+      ? `Current diff context:\n\`\`\`diff\n${diffSummary}\n\`\`\``
+      : "Inspect `git status` and `git diff` in the workspace first."
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+export async function composeAgentPromptMessage(params: {
+  nativeClient: NativeClient;
+  cwd: string;
+  message: string;
+  permissionMode: PermissionMode;
+  reviewComments?: InlineReviewComment[];
+  desktopSettings: DesktopSettings;
+  projectOverrides: ProjectRuntimeOverrides;
+}): Promise<string> {
+  const trimmed = params.message.trim();
+  let outgoing = params.message;
+  if (trimmed === "/code-review" || trimmed.startsWith("/code-review ")) {
+    const rest = trimmed.slice("/code-review".length).trim();
+    outgoing = await buildCodeReviewPrompt(params.nativeClient, params.cwd, rest);
+  }
+
+  const reviewBlock = formatInlineReviewCommentsForPrompt(params.reviewComments);
+  if (reviewBlock) {
+    outgoing = `${outgoing}\n\n${reviewBlock}`;
+  }
+
+  const prefParts: string[] = [];
+  if (params.desktopSettings.profile.globalInstructions.trim()) {
+    prefParts.push(`User instructions:\n${params.desktopSettings.profile.globalInstructions.trim()}`);
+  }
+  if (params.desktopSettings.cowork.globalInstructions.trim()) {
+    prefParts.push(`Cowork instructions:\n${params.desktopSettings.cowork.globalInstructions.trim()}`);
+  }
+  if (params.projectOverrides.instructions) {
+    prefParts.push(`Project instructions:\n${params.projectOverrides.instructions}`);
+  }
+  if (params.desktopSettings.code.outputStyle !== "default") {
+    const styleGuide: Record<string, string> = {
+      concise: "Keep responses terse, direct, and minimal.",
+      detailed: "Provide thorough explanations, edge cases, and structured rationale.",
+      technical: "Use precise engineering terminology, symbols, and verification commands."
+    };
+    prefParts.push(
+      `Preferred output style (${params.desktopSettings.code.outputStyle}): ${styleGuide[params.desktopSettings.code.outputStyle] ?? ""}`
+    );
+  }
+  if (!params.desktopSettings.code.summaryAndNextSteps) {
+    prefParts.push("Do not append a trailing summary or suggested next steps section.");
+  }
+  if (prefParts.length > 0) {
+    outgoing = `<equaxis_user_preferences>\n${prefParts.join("\n\n")}\n</equaxis_user_preferences>\n\n${outgoing}`;
+  }
+
+  if (params.permissionMode === "plan") {
+    outgoing = `${buildPlanModeSystemConstraint()}\n\nUser request:\n${outgoing}`;
+  }
+
+  return outgoing;
+}
+
+async function listHubRunningIdsSafe(params: {
+  includeHub: boolean;
+  hubEnabled: boolean;
+  hasHubClient: boolean;
+  getOrCreateHubClient: () => HubDaemonClient;
+  targetCwd?: string;
+}): Promise<Set<string>> {
+  const hubRunningIds = new Set<string>();
+  if (!params.includeHub || (!params.hubEnabled && !params.hasHubClient)) {
+    return hubRunningIds;
+  }
+  try {
+    const client = params.getOrCreateHubClient();
+    if (params.hasHubClient || (await client.isRunning())) {
+      const hubSessions = await client.listSessions({ cwd: params.targetCwd });
+      for (const hs of hubSessions) {
+        if (hs.isRunning) {
+          hubRunningIds.add(hs.sessionId);
+        }
+      }
+    }
+  } catch {
+    return hubRunningIds;
+  }
+  return hubRunningIds;
+}
+
+export async function sessionsListOperation(
+  ctx: {
+    loadPiModule: () => Promise<PiCodingAgentWithSessions>;
+    nativeClient: NativeClient;
+    runtimes: Map<string, ManagedSessionRuntime>;
+    inMemorySessions: Map<string, InMemorySessionRecord>;
+    authorizedSessionPaths: Set<string>;
+    getSessionPermissionMode: (sessionId: string) => PermissionMode;
+    resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
+    hasHubClient: () => boolean;
+    getOrCreateHubClient: () => HubDaemonClient;
+  },
+  params?: { cwd?: string; includeBranch?: boolean; includeHub?: boolean }
+): Promise<DesktopSessionInfo[]> {
+  const { SessionManager } = await ctx.loadPiModule();
+  const targetCwd = params?.cwd ? path.resolve(params.cwd) : undefined;
+  const includeBranch = params?.includeBranch !== false;
+  const includeHub = params?.includeHub !== false;
+
+  let persisted: PiSessionInfoRaw[] = [];
+  try {
+    persisted = targetCwd
+      ? await SessionManager.list(targetCwd)
+      : await SessionManager.listAll();
+  } catch (err) {
+    console.warn(
+      "[agent-bridge] SessionManager.list failed:",
+      err instanceof Error ? err.message : String(err)
+    );
+    persisted = [];
+  }
+
+  const hubConfig = ctx.resolveManagedHubConfig();
+  const hubRunningIds = await listHubRunningIdsSafe({
+    includeHub,
+    hubEnabled: hubConfig.enabled,
+    hasHubClient: ctx.hasHubClient(),
+    getOrCreateHubClient: ctx.getOrCreateHubClient,
+    targetCwd
+  });
+
+  const byId = new Map<string, DesktopSessionInfo>();
+
+  for (const item of persisted) {
+    ctx.authorizedSessionPaths.add(path.resolve(item.path));
+    const runtime = ctx.runtimes.get(item.id);
+    const createdAt =
+      item.created instanceof Date ? item.created.toISOString() : String(item.created);
+    const updatedAt =
+      item.modified instanceof Date ? item.modified.toISOString() : String(item.modified);
+
+    byId.set(item.id, {
+      id: item.id,
+      path: item.path,
+      cwd: item.cwd || targetCwd || process.cwd(),
+      name: item.name || item.firstMessage?.slice(0, 48) || `Session ${item.id.slice(0, 8)}`,
+      createdAt,
+      updatedAt,
+      messageCount: item.messageCount ?? 0,
+      firstMessage: item.firstMessage ?? "",
+      isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(item.id)),
+      permissionMode: ctx.getSessionPermissionMode(item.id)
+    });
+  }
+
+  for (const mem of ctx.inMemorySessions.values()) {
+    if (targetCwd && path.resolve(mem.cwd) !== targetCwd) continue;
+    if (byId.has(mem.id)) {
+      const existing = byId.get(mem.id)!;
+      if (mem.branch && !existing.branch) existing.branch = mem.branch;
+      continue;
+    }
+    const runtime = ctx.runtimes.get(mem.id);
+    byId.set(mem.id, {
+      id: mem.id,
+      path: mem.path,
+      cwd: mem.cwd,
+      name: mem.name,
+      branch: mem.branch,
+      createdAt: mem.createdAt,
+      updatedAt: mem.updatedAt,
+      messageCount: 0,
+      firstMessage: "",
+      isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(mem.id)),
+      permissionMode: ctx.getSessionPermissionMode(mem.id)
+    });
+  }
+
+  const list = [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  if (!includeBranch) {
+    return list;
+  }
+
+  const uniqueCwds = [...new Set(list.map((s) => s.cwd).filter(Boolean))];
+  const branchCache = new Map<string, string | undefined>();
+  await Promise.all(
+    uniqueCwds.map(async (dir) => {
+      if (!fs.existsSync(dir)) return;
+      branchCache.set(dir, await resolveBranchSafe(ctx.nativeClient, dir));
+    })
+  );
+
+  for (const session of list) {
+    if (!session.branch) {
+      session.branch = branchCache.get(session.cwd);
+    }
+  }
+
+  return list;
+}
+
+export async function sessionsReadOperation(
+  ctx: {
+    loadPiModule: () => Promise<PiCodingAgentWithSessions>;
+    nativeClient: NativeClient;
+    runtimes: Map<string, ManagedSessionRuntime>;
+    inMemorySessions: Map<string, InMemorySessionRecord>;
+    authorizedSessionPaths: Set<string>;
+    sessionModels: Map<string, { provider: string; modelId: string }>;
+    getSessionPermissionMode: (sessionId: string) => PermissionMode;
+    setPermissionMode: (params: {
+      sessionId: string;
+      cwd: string;
+      mode: PermissionMode;
+    }) => Promise<unknown>;
+  },
+  params: { sessionPath: string; permissionMode?: PermissionMode }
+): Promise<SessionDetailPayload> {
+  const { SessionManager } = await ctx.loadPiModule();
+  const resolvedPath = path.resolve(params.sessionPath);
+
+  const inMem = [...ctx.inMemorySessions.values()].find(
+    (s) => path.resolve(s.path) === resolvedPath
+  );
+
+  const piSessionsRoot = getPiSessionsRootDir();
+  const realTarget = resolveExistingOrNearestReal(resolvedPath);
+  const isUnderPiRoot = isSameOrInsidePath(piSessionsRoot, realTarget);
+  const isAuthorizedPath =
+    Boolean(inMem) || ctx.authorizedSessionPaths.has(resolvedPath) || isUnderPiRoot;
+
+  if (!isAuthorizedPath || path.extname(resolvedPath).toLowerCase() !== ".jsonl") {
+    throw new Error(`Refusing to read session outside authorized Pi storage: ${params.sessionPath}`);
+  }
+
+  if (!fs.existsSync(resolvedPath) && inMem) {
+    if (params.permissionMode) {
+      await ctx.setPermissionMode({
+        sessionId: inMem.id,
+        cwd: inMem.cwd,
+        mode: params.permissionMode
+      });
+    }
+    const runtime = ctx.runtimes.get(inMem.id);
+    const rememberedModel = ctx.sessionModels.get(inMem.id);
+    return {
+      session: {
+        id: inMem.id,
+        path: inMem.path,
+        cwd: inMem.cwd,
+        name: inMem.name,
+        branch: inMem.branch,
+        createdAt: inMem.createdAt,
+        updatedAt: inMem.updatedAt,
+        messageCount: 0,
+        firstMessage: "",
+        isRunning: Boolean(runtime?.isRunning),
+        permissionMode: ctx.getSessionPermissionMode(inMem.id)
+      },
+      messages: [],
+      ...(rememberedModel
+        ? { model: { provider: rememberedModel.provider, id: rememberedModel.modelId } }
+        : {})
+    };
+  }
+
+  const sm = SessionManager.open(resolvedPath);
+  const id = sm.getSessionId();
+  const cwd = sm.getCwd();
+  const header = sm.getHeader();
+  const projection = sm.buildSessionProjection();
+  const messages = mapSessionMessagesToChat(projection.messages);
+  const firstUser = messages.find((m) => m.role === "user")?.text ?? "";
+
+  if (params.permissionMode) {
+    await ctx.setPermissionMode({
+      sessionId: id,
+      cwd,
+      mode: params.permissionMode
+    });
+  }
+
+  let updatedAt = header?.timestamp ?? new Date().toISOString();
+  try {
+    updatedAt = fs.statSync(resolvedPath).mtime.toISOString();
+  } catch {
+    updatedAt = header?.timestamp ?? updatedAt;
+  }
+
+  const runtime = ctx.runtimes.get(id);
+  const branch = await resolveBranchSafe(ctx.nativeClient, cwd);
+  const rememberedModel = !projection.model ? ctx.sessionModels.get(id) : undefined;
+  const resolvedModel = projection.model
+    ? { provider: projection.model.provider, id: projection.model.modelId }
+    : rememberedModel
+      ? { provider: rememberedModel.provider, id: rememberedModel.modelId }
+      : undefined;
+
+  return {
+    session: {
+      id,
+      path: resolvedPath,
+      cwd,
+      name: sm.getSessionName() || firstUser.slice(0, 48) || `Session ${id.slice(0, 8)}`,
+      branch,
+      createdAt: header?.timestamp ?? updatedAt,
+      updatedAt,
+      messageCount: messages.length,
+      firstMessage: firstUser,
+      isRunning: Boolean(runtime?.isRunning),
+      permissionMode: ctx.getSessionPermissionMode(id)
+    },
+    messages,
+    model: resolvedModel,
+    thinkingLevel: projection.thinkingLevel
+  };
+}
+
+export async function sessionsCreateOperation(
+  ctx: {
+    repoRoot: string;
+    piAgentHomeDir?: string;
+    nativeClient: NativeClient;
+    services: EquaxisServices;
+    loadPiModule: () => Promise<PiCodingAgentWithSessions>;
+    inMemorySessions: Map<string, InMemorySessionRecord>;
+    authorizedSessionPaths: Set<string>;
+    sessionModes: Map<string, PermissionMode>;
+    sessionModels: Map<string, { provider: string; modelId: string }>;
+    sessionExecutionEnvs: Map<string, ExecutionEnv>;
+    sessionSshHosts: Map<string, string | undefined>;
+    sessionBackendKinds: Map<string, string>;
+  },
+  params: {
+    cwd: string;
+    isolatedWorktree?: boolean;
+    branchName?: string;
+    permissionMode?: PermissionMode;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+    backendKind?: AgentBackendKind | string;
+  }
+): Promise<SessionDetailPayload> {
+  let targetCwd = path.resolve(params.cwd);
+  const requestedMode = params.permissionMode ?? "default";
+  const executionEnv = validateExecutionEnv(params.executionEnv);
+  const sshHost = validateSshHost(params.sshHost);
+
+  const modeCheck = await validatePermissionModeChange({
+    requestedMode,
+    currentMode: "default",
+    reliabilityConfig: (await ctx.services.loadConfigSafe(targetCwd))?.reliability ?? {},
+    sandboxed: ctx.services.isSandboxed(),
+    repoRoot: ctx.repoRoot
+  });
+  if (!modeCheck.ok) {
+    throw new Error(modeCheck.reason ?? `Permission mode "${requestedMode}" is not allowed`);
+  }
+
+  let branch: string | undefined;
+  if (params.isolatedWorktree) {
+    const rawBranch =
+      params.branchName?.trim() ||
+      `equaxis/wt-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`;
+    const safeBranch = sanitizeBranchSegment(rawBranch) || `equaxis/wt-${Date.now()}`;
+    const wtResult = await ctx.nativeClient.gitWorktreeCreate({
+      cwd: targetCwd,
+      branch: safeBranch,
+      includeSync: true
+    });
+    if (!wtResult.ok) {
+      throw new Error(`Failed to create isolated worktree for branch "${safeBranch}"`);
+    }
+    targetCwd = wtResult.path;
+    branch = wtResult.branch;
+  } else {
+    branch = await resolveBranchSafe(ctx.nativeClient, targetCwd);
+  }
+
+  const { SessionManager } = await ctx.loadPiModule();
+  const sm = SessionManager.create(targetCwd);
+  const id = sm.getSessionId();
+  const sessionPath =
+    sm.getSessionFile() ?? path.join(os.tmpdir(), `equaxis-session-${id}.jsonl`);
+  const now = new Date().toISOString();
+  const name = branch ? `Session (${branch})` : `Session ${id.slice(0, 8)}`;
+
+  ctx.sessionModes.set(id, modeCheck.mode);
+  ctx.sessionExecutionEnvs.set(id, executionEnv);
+  if (sshHost !== undefined) {
+    ctx.sessionSshHosts.set(id, sshHost);
+  }
+  if (params.backendKind) {
+    ctx.sessionBackendKinds.set(id, params.backendKind);
+  }
+
+  const record: InMemorySessionRecord = {
+    id,
+    path: sessionPath,
+    cwd: targetCwd,
+    name,
+    branch,
+    createdAt: now,
+    updatedAt: now,
+    permissionMode: modeCheck.mode
+  };
+  ctx.authorizedSessionPaths.add(path.resolve(sessionPath));
+  ctx.inMemorySessions.set(id, record);
+
+  const defaultMain = readDefaultMainModel(targetCwd, ctx.piAgentHomeDir);
+  if (defaultMain) {
+    ctx.sessionModels.set(id, {
+      provider: defaultMain.provider,
+      modelId: defaultMain.id
+    });
+  }
+
+  return {
+    session: {
+      ...record,
+      messageCount: 0,
+      firstMessage: "",
+      isRunning: false
+    },
+    messages: [],
+    ...(defaultMain ? { model: { provider: defaultMain.provider, id: defaultMain.id } } : {})
+  };
+}

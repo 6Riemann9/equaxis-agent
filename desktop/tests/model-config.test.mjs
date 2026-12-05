@@ -17,6 +17,7 @@ const {
   updateModelSlot,
   upsertModelProvider
 } = await loadMainModule("model-config-service");
+const { updateProjectConfig } = await loadMainModule("projects-service");
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
 
 function makeFixtureDirs(t) {
@@ -211,7 +212,7 @@ test("upsertModelProvider rejects malformed ids, URLs, CRLF headers, and non-pos
   );
 });
 
-test("updateModelSlot writes main to .pi/settings.json and dream/advisor to .pi/equaxis.json", async (t) => {
+test("updateModelSlot 默认将 main 写入用户级 settings.json（保持项目 .pi/settings.json 干净），支持显式 project 覆盖且 dream/advisor 写入 .pi/equaxis.json", async (t) => {
   const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
   const opts = { homeDir, env: {}, repoRoot, settingsFile };
 
@@ -230,10 +231,18 @@ test("updateModelSlot writes main to .pi/settings.json and dream/advisor to .pi/
     opts
   );
 
+  // 默认更新 main：写入 <homeDir>/.pi/agent/settings.json，快照立即生效，项目目录保持干净
   const s1 = await updateModelSlot(cwd, { slotId: "main", provider: "acme-ai", model: "acme-pro" }, opts);
   const mainSlot = s1.slots.find((s) => s.slot === "main");
   assert.equal(mainSlot.configured, true);
   assert.equal(mainSlot.resolved, "acme-ai/acme-pro");
+
+  const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+  assert.equal(fs.existsSync(projectSettingsPath), false);
+  const userSettingsPath = path.join(homeDir, ".pi", "agent", "settings.json");
+  const userPiSettings = JSON.parse(fs.readFileSync(userSettingsPath, "utf8"));
+  assert.equal(userPiSettings.defaultProvider, "acme-ai");
+  assert.equal(userPiSettings.defaultModel, "acme-pro");
 
   const s2 = await updateModelSlot(
     cwd,
@@ -242,16 +251,39 @@ test("updateModelSlot writes main to .pi/settings.json and dream/advisor to .pi/
   );
   assert.equal(s2.slots.find((s) => s.slot === "dream")?.resolved, "acme-ai/acme-fast");
 
-  const piSettings = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "settings.json"), "utf8"));
-  assert.equal(piSettings.defaultProvider, "acme-ai");
-  assert.equal(piSettings.defaultModel, "acme-pro");
-
   const equaxisJson = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "equaxis.json"), "utf8"));
   assert.equal(equaxisJson.memory.dream.provider, "acme-ai");
   assert.equal(equaxisJson.memory.dream.model, "acme-fast");
 
-  const cleared = await updateModelSlot(cwd, { slotId: "dream", clear: true }, opts);
-  assert.equal(cleared.slots.find((s) => s.slot === "dream")?.configured, false);
+  const clearedDream = await updateModelSlot(cwd, { slotId: "dream", clear: true }, opts);
+  assert.equal(clearedDream.slots.find((s) => s.slot === "dream")?.configured, false);
+
+  // 清除用户级 main 槽位后快照立刻更新，项目目录仍保持干净
+  const clearedMain = await updateModelSlot(cwd, { slotId: "main", clear: true }, opts);
+  assert.equal(clearedMain.slots.find((s) => s.slot === "main")?.configured, false);
+  assert.equal(fs.existsSync(projectSettingsPath), false);
+
+  // 显式 scope: "project" 允许写入可解析服务商到项目 .pi/settings.json，但拒绝不可解析的私有服务商
+  await assert.rejects(
+    () =>
+      updateModelSlot(
+        cwd,
+        { slotId: "main", provider: "unresolvable-private", model: "m1", scope: "project" },
+        opts
+      ),
+    /unresolvable private provider|unknown provider/i
+  );
+  assert.equal(fs.existsSync(projectSettingsPath), false);
+
+  const sProj = await updateModelSlot(
+    cwd,
+    { slotId: "main", provider: "acme-ai", model: "acme-fast", scope: "project" },
+    opts
+  );
+  assert.equal(sProj.slots.find((s) => s.slot === "main")?.resolved, "acme-ai/acme-fast");
+  const projPiSettings = JSON.parse(fs.readFileSync(projectSettingsPath, "utf8"));
+  assert.equal(projPiSettings.defaultProvider, "acme-ai");
+  assert.equal(projPiSettings.defaultModel, "acme-fast");
 });
 
 test("deleteModelProvider cleans up provider and stored credential", async (t) => {
@@ -387,12 +419,13 @@ test("DesktopRuntime routes modelsConfigGet, modelsProviderUpsert, modelsSlotUpd
   );
 });
 
-test("readConfiguredProviderIds 与 readDefaultMainModel 正确识别已配置服务商及项目默认模型", (t) => {
-  const { homeDir, cwd } = makeFixtureDirs(t);
+test("readConfiguredProviderIds 与 readDefaultMainModel 正确识别已配置服务商、PI_CODING_AGENT_DIR 及项目/用户默认模型优先级", (t) => {
+  const { root, homeDir, cwd } = makeFixtureDirs(t);
   const modelsJsonPath = path.join(homeDir, ".pi", "agent", "models.json");
   const authJsonPath = path.join(homeDir, ".pi", "agent", "auth.json");
   const globalSettingsPath = path.join(homeDir, ".pi", "agent", "settings.json");
   const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+  const customAgentDir = path.join(root, "custom-agent-dir");
 
   fs.writeFileSync(
     modelsJsonPath,
@@ -426,12 +459,31 @@ test("readConfiguredProviderIds 与 readDefaultMainModel 正确识别已配置�
     globalSettingsPath,
     JSON.stringify({ defaultProvider: "deepseek", defaultModel: "deepseek-chat" })
   );
-  assert.deepEqual(readDefaultMainModel(cwd, homeDir), {
+  assert.deepEqual(readDefaultMainModel(cwd, homeDir, {}), {
     provider: "deepseek",
     id: "deepseek-chat"
   });
 
+  // 支持 env.PI_CODING_AGENT_DIR
+  fs.mkdirSync(customAgentDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(customAgentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-4.1" })
+  );
+  assert.deepEqual(
+    readDefaultMainModel(cwd, homeDir, { PI_CODING_AGENT_DIR: customAgentDir }),
+    { provider: "openai", id: "gpt-4.1" }
+  );
+
+  // 若项目 .pi/settings.json 仅含 defaultThinkingLevel，仍应回落用户级配置
   fs.mkdirSync(path.dirname(projectSettingsPath), { recursive: true });
+  fs.writeFileSync(projectSettingsPath, JSON.stringify({ defaultThinkingLevel: "off" }));
+  assert.deepEqual(readDefaultMainModel(cwd, homeDir, {}), {
+    provider: "deepseek",
+    id: "deepseek-chat"
+  });
+
+  // 项目显式配置覆盖用户级配置
   fs.writeFileSync(
     projectSettingsPath,
     JSON.stringify({
@@ -439,10 +491,43 @@ test("readConfiguredProviderIds 与 readDefaultMainModel 正确识别已配置�
       defaultModel: "auto/deepseek-v4.1-flash"
     })
   );
-  assert.deepEqual(readDefaultMainModel(cwd, homeDir), {
+  assert.deepEqual(readDefaultMainModel(cwd, homeDir, {}), {
     provider: "magpie",
     id: "auto/deepseek-v4.1-flash"
   });
+});
+
+test("updateProjectConfig 拒绝写入不可解析的私有服务商到项目 .pi/settings.json", async (t) => {
+  const { cwd } = makeFixtureDirs(t);
+  const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+
+  await assert.rejects(
+    () =>
+      updateProjectConfig({
+        projectPath: cwd,
+        repoRoot,
+        availableModels: [{ provider: "deepseek", id: "deepseek-chat", name: "DeepSeek Chat" }],
+        patch: {
+          defaultProvider: "dangling-private",
+          defaultModel: "m1"
+        }
+      }),
+    /Unknown or unresolvable provider/i
+  );
+  assert.equal(fs.existsSync(projectSettingsPath), false);
+
+  const saved = await updateProjectConfig({
+    projectPath: cwd,
+    repoRoot,
+    availableModels: [{ provider: "custom-gw", id: "gw-model-1", name: "GW Model 1" }],
+    patch: {
+      defaultProvider: "custom-gw",
+      defaultModel: "gw-model-1"
+    }
+  });
+  assert.equal(saved.defaultProvider, "custom-gw");
+  assert.equal(saved.defaultModel, "gw-model-1");
+  assert.equal(fs.existsSync(projectSettingsPath), true);
 });
 
 test("DesktopRuntime.modelsList 优先保留自定义/默认模型且 sessionsCreate 注入 main 默认模型", async (t) => {
@@ -492,6 +577,10 @@ test("DesktopRuntime.modelsList 优先保留自定义/默认模型且 sessionsCr
     provider: "magpie",
     model: "auto/deepseek-v4.1-flash"
   });
+
+  // 验证桌面端「设为默认」后写用户级 settings.json 而不污染工作区 .pi/settings.json
+  assert.equal(fs.existsSync(path.join(cwd, ".pi", "settings.json")), false);
+  assert.equal(fs.existsSync(path.join(homeDir, ".pi", "agent", "settings.json")), true);
 
   const models = await runtime.invokeRpc("modelsList");
   assert.ok(models.length > 0);
