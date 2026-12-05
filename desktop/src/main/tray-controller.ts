@@ -1,7 +1,10 @@
 import type {
   BackgroundApprovalItem,
   BackgroundSessionTaskItem,
-  BackgroundTasksSnapshot
+  BackgroundTasksSnapshot,
+  DesktopAppAction,
+  DesktopSettings,
+  DesktopSettingsPatch
 } from "../shared/protocol.js";
 
 /** 与 Electron MenuItemConstructorOptions 结构兼容的无依赖托盘菜单项定义 */
@@ -9,8 +12,16 @@ export interface TrayMenuItemTemplate {
   label?: string;
   type?: "normal" | "separator" | "submenu" | "checkbox" | "radio";
   enabled?: boolean;
+  checked?: boolean;
   click?: () => void;
   submenu?: TrayMenuItemTemplate[];
+}
+
+export interface TrayMenuOptions {
+  appVersion?: string;
+  keepComputerAwake?: boolean;
+  runOnStartup?: boolean;
+  closeToTray?: boolean;
 }
 
 export interface TrayMenuHandlers {
@@ -20,6 +31,15 @@ export interface TrayMenuHandlers {
   onApprove?: (item: BackgroundApprovalItem) => void;
   onDeny?: (item: BackgroundApprovalItem) => void;
   onSelectSession?: (session: BackgroundSessionTaskItem) => void;
+  onNewSession?: () => void;
+  onOpenCommandPalette?: () => void;
+  onOpenSettings?: (tab?: string) => void;
+  onSwitchRoute?: (route: "chat" | "code" | "cowork" | "scheduled" | "customize") => void;
+  onCheckUpdates?: () => void;
+  onRefreshTasks?: () => void;
+  onToggleKeepAwake?: () => void;
+  onToggleRunOnStartup?: () => void;
+  onToggleCloseToTray?: () => void;
 }
 
 const MAX_TRAY_SESSIONS = 6;
@@ -90,9 +110,19 @@ export function buildTrayTooltip(snapshot: BackgroundTasksSnapshot | null | unde
  */
 export function buildTrayMenuTemplate(
   snapshot: BackgroundTasksSnapshot | null | undefined,
-  handlers: TrayMenuHandlers
+  handlers: TrayMenuHandlers,
+  options?: TrayMenuOptions
 ): TrayMenuItemTemplate[] {
   const items: TrayMenuItemTemplate[] = [];
+  if (options?.appVersion) {
+    items.push(
+      {
+        label: `Equaxis Desktop v${options.appVersion}${snapshot?.managedByHub ? " · Hub 常驻" : ""}`,
+        enabled: false
+      },
+      { type: "separator" }
+    );
+  }
   const allSessions = snapshot?.sessions ?? [];
   const activeSessions = allSessions.filter(
     (s) => s.isRunning || s.pendingApprovalCount > 0 || s.detached
@@ -180,6 +210,76 @@ export function buildTrayMenuTemplate(
     items.push({ type: "separator" });
   }
 
+  const quickItems: TrayMenuItemTemplate[] = [];
+  if (handlers.onNewSession) {
+    quickItems.push({ label: "新建会话", click: handlers.onNewSession });
+  }
+  if (handlers.onSwitchRoute) {
+    const switchRoute = handlers.onSwitchRoute;
+    quickItems.push({
+      label: "切换工作视图",
+      type: "submenu",
+      submenu: [
+        { label: "对话模式 (Chat)", click: () => switchRoute("chat") },
+        { label: "代码工作台 (Code)", click: () => switchRoute("code") },
+        { label: "Cowork 协同", click: () => switchRoute("cowork") },
+        { label: "定时任务", click: () => switchRoute("scheduled") },
+        { label: "扩展与治理", click: () => switchRoute("customize") }
+      ]
+    });
+  }
+  if (handlers.onOpenCommandPalette) {
+    quickItems.push({ label: "打开命令面板", click: handlers.onOpenCommandPalette });
+  }
+  if (handlers.onOpenSettings) {
+    const openSettings = handlers.onOpenSettings;
+    quickItems.push(
+      { label: "偏好设置…", click: () => openSettings("general") },
+      { label: "模型与服务商…", click: () => openSettings("models") }
+    );
+  }
+  if (quickItems.length > 0) {
+    items.push(...quickItems, { type: "separator" });
+  }
+
+  const prefItems: TrayMenuItemTemplate[] = [];
+  if (handlers.onToggleKeepAwake) {
+    prefItems.push({
+      label: "保持电脑唤醒",
+      type: "checkbox",
+      checked: Boolean(options?.keepComputerAwake),
+      click: handlers.onToggleKeepAwake
+    });
+  }
+  if (handlers.onToggleRunOnStartup) {
+    prefItems.push({
+      label: "开机自动启动",
+      type: "checkbox",
+      checked: Boolean(options?.runOnStartup),
+      click: handlers.onToggleRunOnStartup
+    });
+  }
+  if (handlers.onToggleCloseToTray) {
+    prefItems.push({
+      label: "关闭窗口最小化到托盘",
+      type: "checkbox",
+      checked: Boolean(options?.closeToTray),
+      click: handlers.onToggleCloseToTray
+    });
+  }
+  if (handlers.onRefreshTasks || handlers.onCheckUpdates) {
+    if (prefItems.length > 0) prefItems.push({ type: "separator" });
+    if (handlers.onRefreshTasks) {
+      prefItems.push({ label: "刷新后台状态", click: handlers.onRefreshTasks });
+    }
+    if (handlers.onCheckUpdates) {
+      prefItems.push({ label: "检查更新…", click: handlers.onCheckUpdates });
+    }
+  }
+  if (prefItems.length > 0) {
+    items.push({ label: "偏好与系统", type: "submenu", submenu: prefItems }, { type: "separator" });
+  }
+
   items.push(
     {
       label: "显示窗口",
@@ -197,6 +297,58 @@ export function buildTrayMenuTemplate(
   );
 
   return items;
+}
+
+export interface DesktopTrayMenuDeps {
+  showWindow: () => Promise<void> | void;
+  hideWindow: () => void;
+  quit: () => void;
+  dispatchAppAction: (action: DesktopAppAction) => Promise<void> | void;
+  approve: (item: BackgroundApprovalItem) => void;
+  deny: (item: BackgroundApprovalItem) => void;
+  refreshTasks: () => void;
+  getSettings: () => DesktopSettings;
+  updateSettings: (patch: DesktopSettingsPatch) => Promise<unknown>;
+}
+
+/**
+ * 组装完整桌面托盘交互回调集（含快捷新建会话、视图切换、审批与系统开关实时同步）。
+ */
+export function createDesktopTrayMenuHandlers(deps: DesktopTrayMenuDeps): TrayMenuHandlers {
+  return {
+    onShowWindow: () => void deps.showWindow(),
+    onHideWindow: deps.hideWindow,
+    onQuit: deps.quit,
+    onApprove: deps.approve,
+    onDeny: deps.deny,
+    onSelectSession: (sess) =>
+      void deps.dispatchAppAction({
+        type: "select_session",
+        sessionId: sess.sessionId,
+        ...(sess.cwd ? { cwd: sess.cwd } : {})
+      }),
+    onNewSession: () => void deps.dispatchAppAction({ type: "new_session" }),
+    onOpenCommandPalette: () => void deps.dispatchAppAction({ type: "open_command_palette" }),
+    onOpenSettings: (tab) =>
+      void deps.dispatchAppAction({ type: "open_settings", ...(tab ? { tab } : {}) }),
+    onSwitchRoute: (route) => void deps.dispatchAppAction({ type: "switch_route", route }),
+    onCheckUpdates: () => void deps.dispatchAppAction({ type: "check_updates" }),
+    onRefreshTasks: deps.refreshTasks,
+    onToggleKeepAwake: () => {
+      const cur = deps.getSettings();
+      void deps.updateSettings({ system: { keepComputerAwake: !cur.system.keepComputerAwake } });
+    },
+    onToggleRunOnStartup: () => {
+      const cur = deps.getSettings();
+      void deps.updateSettings({ system: { runOnStartup: !cur.system.runOnStartup } });
+    },
+    onToggleCloseToTray: () => {
+      const cur = deps.getSettings();
+      void deps.updateSettings({
+        system: { closeBehavior: cur.system.closeBehavior === "tray" ? "quit" : "tray" }
+      });
+    }
+  };
 }
 
 export interface TrayRefreshControllerOptions {
