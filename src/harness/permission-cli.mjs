@@ -4,6 +4,11 @@ import {
   isValidPermissionMode,
   projectReliabilityConfigForMode
 } from "#protocol/permission";
+import {
+  clearSessionApprovalRules,
+  listSessionApprovalRules,
+  revokeSessionApprovalRule
+} from "./approval-flow.mjs";
 
 const VALID_MODES_TEXT = PERMISSION_MODES.map((m) => m.id).join(", ");
 const PLAN_EXIT_MODES = new Set(["acceptEdits", "default", "auto"]);
@@ -290,12 +295,87 @@ function applyModeTransition({
 }
 
 /**
+ * 注册 /approval-rules 斜杠命令：查看、按 ID/签名/序号撤销或清空会话级审批记忆规则。
+ * @param {any} pi
+ * @param {any} deps
+ */
+export function registerApprovalRulesCommand(pi, deps) {
+  const { getState, trace, updateStatus } = deps ?? {};
+  pi.registerCommand("approval-rules", {
+    description: "List or revoke session-scoped approval rules: [list] | revoke <id|signature|index> | clear",
+    getArgumentCompletions: (prefix) => {
+      const q = String(prefix ?? "").trim().toLowerCase();
+      const base = [
+        { value: "list", label: "list — Show active session approval rules" },
+        { value: "revoke ", label: "revoke <id|signature> — Revoke a session approval rule" },
+        { value: "clear", label: "clear — Clear all session approval rules" }
+      ];
+      return base.filter((item) => item.value.toLowerCase().startsWith(q));
+    },
+    handler: async (args, ctx) => {
+      const state = getState?.();
+      const raw = String(args ?? "").trim();
+      const tokens = raw ? raw.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "list").toLowerCase();
+
+      if (!raw || sub === "list") {
+        const rules = listSessionApprovalRules(state);
+        if (rules.length === 0) {
+          ctx?.ui?.notify?.("No session approval rules active.", "info");
+          return;
+        }
+        const lines = rules.map(
+          (r, idx) =>
+            `  ${idx + 1}. [${r.id}] ${r.signature}${r.summary ? ` — ${r.summary}` : ""}`
+        );
+        ctx?.ui?.notify?.(
+          `Active session approval rules (${rules.length}):\n${lines.join("\n")}\nUse /approval-rules revoke <id|signature|index> to revoke.`,
+          "info"
+        );
+        return;
+      }
+
+      if (sub === "clear") {
+        const removed = clearSessionApprovalRules(state);
+        trace?.(ctx, "session_approval_rules_cleared", { removed });
+        updateStatus?.(ctx);
+        ctx?.ui?.notify?.(`Cleared ${removed} session approval rule(s).`, "info");
+        return;
+      }
+
+      if (sub === "revoke") {
+        const target = raw.slice(tokens[0].length).trim();
+        if (!target) {
+          ctx?.ui?.notify?.("Usage: /approval-rules revoke <id|signature|index>", "warning");
+          return;
+        }
+        const ok = revokeSessionApprovalRule(state, target);
+        if (ok) {
+          trace?.(ctx, "session_approval_rule_revoked", { target });
+          updateStatus?.(ctx);
+          ctx?.ui?.notify?.(`Revoked session approval rule: ${target}`, "info");
+        } else {
+          ctx?.ui?.notify?.(`Session approval rule not found: ${target}`, "warning");
+        }
+        return;
+      }
+
+      ctx?.ui?.notify?.("Usage: /approval-rules [list] | revoke <id|signature|index> | clear", "warning");
+    }
+  });
+}
+
+/**
  * 注册 /mode 斜杠命令：无参且有交互 UI 时弹出 6 档菜单，无 UI 时打印格式化状态；带参时校验切换。
  * @param {any} pi
  * @param {any} deps
  */
 export function registerPermissionModeCommand(pi, deps) {
-  const { getActiveMode, setActiveMode, getConfig, isSandboxed, trace, updateStatus } = deps;
+  const { getActiveMode, setActiveMode, getConfig, isSandboxed, getState, trace, updateStatus } = deps;
+
+  if (typeof getState === "function") {
+    registerApprovalRulesCommand(pi, { getState, trace, updateStatus });
+  }
 
   pi.registerCommand("mode", {
     description: `Show or switch permission mode (${VALID_MODES_TEXT})`,

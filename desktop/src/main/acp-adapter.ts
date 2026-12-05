@@ -4,6 +4,7 @@ import {
   type SpawnOptionsWithoutStdio
 } from "node:child_process";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   AgentStreamEvent,
   ApprovalItem,
@@ -294,17 +295,27 @@ export class AcpAdapter implements AgentBackend {
     }
   }
 
-  private resolveLaunchSpec(extraArgs?: string[]): { command: string; args: string[] } {
+  private resolveLaunchSpec(extraArgs?: string[]): {
+    command: string;
+    args: string[];
+    isNodeExec: boolean;
+  } {
     if (this.explicitCommand) {
+      const resolvedCmd =
+        this.explicitCommand === "node" ? process.execPath : this.explicitCommand;
       return {
-        command: this.explicitCommand,
-        args: [...this.baseArgs, ...(extraArgs ?? [])]
+        command: resolvedCmd,
+        args: [...this.baseArgs, ...(extraArgs ?? [])],
+        isNodeExec:
+          resolvedCmd === process.execPath ||
+          path.win32.basename(resolvedCmd).toLowerCase() === "node.exe"
       };
     }
     const defaultCli = path.join(this.repoRoot, "scripts", "equaxis.mjs");
     return {
       command: process.execPath,
-      args: [defaultCli, "--acp", ...this.baseArgs, ...(extraArgs ?? [])]
+      args: [defaultCli, "--acp", ...this.baseArgs, ...(extraArgs ?? [])],
+      isNodeExec: true
     };
   }
 
@@ -332,7 +343,12 @@ export class AcpAdapter implements AgentBackend {
 
     const resolvedCwd = path.resolve(options.cwd || this.defaultCwd || this.repoRoot);
     const launch = this.resolveLaunchSpec(options.args);
-    const env = buildCleanEnv(process.env, this.baseEnv, options.env);
+    const env = buildCleanEnv(
+      process.env,
+      this.baseEnv,
+      options.env,
+      launch.isNodeExec ? { ELECTRON_RUN_AS_NODE: "1" } : undefined
+    );
 
     const child = this.spawnImpl(launch.command, launch.args, {
       cwd: resolvedCwd,
@@ -343,17 +359,36 @@ export class AcpAdapter implements AgentBackend {
     });
 
     this.child = child;
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    const decodeChunk = (decoder: StringDecoder, chunk: unknown): string => {
+      if (chunk === null || chunk === undefined) return "";
+      if (typeof chunk === "string") return chunk;
+      if (Buffer.isBuffer(chunk)) return decoder.write(chunk);
+      if (ArrayBuffer.isView(chunk)) {
+        return decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      }
+      return decoder.write(Buffer.from(String(chunk)));
+    };
 
-    child.stdout.on("data", (chunk: string) => {
+    child.stdout.on("data", (chunk: unknown) => {
       if (this.child !== child) return;
-      this.handleStdoutChunk(chunk);
+      this.handleStdoutChunk(decodeChunk(stdoutDecoder, chunk));
+    });
+    child.stdout.once("end", () => {
+      if (this.child !== child) return;
+      const tail = stdoutDecoder.end();
+      if (tail) this.handleStdoutChunk(tail);
     });
 
-    child.stderr.on("data", (chunk: string) => {
+    child.stderr.on("data", (chunk: unknown) => {
       if (this.child !== child) return;
-      this.appendStderr(chunk);
+      this.appendStderr(decodeChunk(stderrDecoder, chunk));
+    });
+    child.stderr.once("end", () => {
+      if (this.child !== child) return;
+      const tail = stderrDecoder.end();
+      if (tail) this.appendStderr(tail);
     });
 
     child.stdin.on("error", (err) => {

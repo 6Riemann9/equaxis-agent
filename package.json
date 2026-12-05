@@ -74,7 +74,7 @@
     "exercise:equaxis": "node scripts/equaxis-product.mjs exercise",
     "eval:bench": "node scripts/eval-benchmark.mjs",
     "mcp:eval": "node scripts/mcp-eval-server.mjs",
-    "check": "node scripts/check-types.mjs && node scripts/check-arch-deps.mjs",
+    "check": "node scripts/check-types.mjs && node scripts/check-arch-deps.mjs && node scripts/check-spawn-hygiene.mjs",
     "test": "node --test tests/*.test.mjs",
     "test:protocols": "node scripts/test-protocols.mjs",
     "verify": "npm run check && npm test",

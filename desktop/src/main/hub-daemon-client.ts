@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   AgentStreamEvent,
   ApprovalItem,
@@ -599,19 +600,34 @@ export class HubDaemonClient {
         (resolve, reject) => {
           const child = this.spawnImpl(process.execPath, args, {
             cwd: this.repoRoot,
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
             windowsHide: true,
+            shell: false,
             stdio: ["ignore", "pipe", "pipe"]
           });
+          const stdoutDecoder = new StringDecoder("utf8");
+          const stderrDecoder = new StringDecoder("utf8");
           let stdout = "";
           let stderr = "";
+          const decodeChunk = (decoder: StringDecoder, chunk: unknown): string => {
+            if (chunk === null || chunk === undefined) return "";
+            if (typeof chunk === "string") return chunk;
+            if (Buffer.isBuffer(chunk)) return decoder.write(chunk);
+            if (ArrayBuffer.isView(chunk)) {
+              return decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+            }
+            return decoder.write(Buffer.from(String(chunk)));
+          };
           child.stdout?.on("data", (chunk) => {
-            stdout += String(chunk);
+            stdout += decodeChunk(stdoutDecoder, chunk);
           });
           child.stderr?.on("data", (chunk) => {
-            stderr += String(chunk);
+            stderr += decodeChunk(stderrDecoder, chunk);
           });
           child.once("error", reject);
           child.once("exit", (code) => {
+            stdout += stdoutDecoder.end();
+            stderr += stderrDecoder.end();
             resolve({ code, stdout, stderr });
           });
         }

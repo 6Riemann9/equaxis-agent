@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
   ChatMessage,
   DesktopSessionInfo,
@@ -14,6 +15,7 @@ import type {
   ModelDescriptor,
   PermissionMode,
   PromptImageAttachment,
+  SessionApprovalRuleItem,
   SessionDetailPayload,
   SlashCommandItem,
   ToolExecutionCard
@@ -159,6 +161,7 @@ interface ManagedSessionRuntime {
   runStartedAtMs: number | null;
   lastRunElapsedMs: number;
   permissionMode: PermissionMode;
+  permissionModeSynced: boolean;
   executionEnv: ExecutionEnv;
   sshHost?: string;
   connectorPolicySignature: string;
@@ -688,8 +691,31 @@ export class AgentBridge {
       if (mem) mem.permissionMode = result.mode;
       const runtime = this.runtimes.get(params.sessionId);
       if (runtime) {
-        runtime.permissionMode = result.mode;
-        await runtime.backend.setMode?.(result.mode);
+        if (runtime.permissionMode === result.mode && runtime.permissionModeSynced) {
+          // 运行时已热同步到目标权限模式，无需重复触发 /mode
+        } else if (runtime.backend.setMode) {
+          let synced = false;
+          try {
+            const setModeRes = await runtime.backend.setMode(result.mode);
+            if (typeof setModeRes === "boolean") {
+              synced = setModeRes;
+            } else if (typeof runtime.backend.isPermissionModeSynced === "function") {
+              synced = runtime.backend.isPermissionModeSynced();
+            } else {
+              synced = true;
+            }
+          } catch {
+            synced = false;
+          }
+          if (synced) {
+            runtime.permissionMode = result.mode;
+            runtime.permissionModeSynced = true;
+          } else {
+            runtime.permissionModeSynced = false;
+          }
+        } else {
+          runtime.permissionModeSynced = false;
+        }
       }
     }
     return result;
@@ -1037,6 +1063,58 @@ export class AgentBridge {
     return items;
   }
 
+  listSessionApprovalRules(sessionId?: string, cwd?: string): SessionApprovalRuleItem[] {
+    const cleanSessionId = typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : "";
+    const resolvedFilter = !cleanSessionId && cwd && cwd.trim() ? path.resolve(cwd) : null;
+    const targets = cleanSessionId
+      ? [this.runtimes.get(cleanSessionId)].filter((r): r is ManagedSessionRuntime => Boolean(r))
+      : [...this.runtimes.values()];
+    const rules: SessionApprovalRuleItem[] = [];
+    const seen = new Set<string>();
+    for (const runtime of targets) {
+      if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+      for (const rule of runtime.backend.listSessionApprovalRules?.() ?? []) {
+        const key = `${runtime.sessionId}:${rule.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rules.push({ ...rule, sessionId: rule.sessionId ?? runtime.sessionId });
+      }
+    }
+    return rules;
+  }
+
+  async revokeSessionApprovalRule(params: {
+    sessionId?: string;
+    cwd?: string;
+    id?: string;
+    signature?: string;
+  }): Promise<{ ok: boolean; removed: number; rules: SessionApprovalRuleItem[] }> {
+    const cleanSessionId =
+      typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : "";
+    const resolvedFilter =
+      !cleanSessionId && params.cwd && params.cwd.trim() ? path.resolve(params.cwd) : null;
+    const targetKey =
+      (typeof params.id === "string" && params.id.trim() ? params.id.trim() : "") ||
+      (typeof params.signature === "string" && params.signature.trim() ? params.signature.trim() : "") ||
+      undefined;
+    const targets = cleanSessionId
+      ? [this.runtimes.get(cleanSessionId)].filter((r): r is ManagedSessionRuntime => Boolean(r))
+      : [...this.runtimes.values()];
+
+    let removed = 0;
+    for (const runtime of targets) {
+      if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+      if (typeof runtime.backend.revokeSessionApprovalRule === "function") {
+        removed += Number(await runtime.backend.revokeSessionApprovalRule(targetKey)) || 0;
+      }
+    }
+    return {
+      ok: true,
+      removed,
+      rules: this.listSessionApprovalRules(cleanSessionId || undefined, params.cwd)
+    };
+  }
+
   private async ensureRuntime(params: {
     sessionId: string;
     cwd: string;
@@ -1064,7 +1142,9 @@ export class AgentBridge {
       rt.connectorPolicySignature === params.connectorPolicySignature &&
       rt.projectEnvSignature === params.projectEnvSignature &&
       rt.proxySignature === params.proxySignature &&
-      rt.browserConfigSignature === params.browserConfigSignature;
+      rt.browserConfigSignature === params.browserConfigSignature &&
+      rt.permissionMode === params.permissionMode &&
+      rt.permissionModeSynced;
 
     while (this.startingRuntimes.has(params.sessionId)) {
       const inFlight = await this.startingRuntimes.get(params.sessionId)!;
@@ -1190,6 +1270,7 @@ export class AgentBridge {
       runStartedAtMs: null,
       lastRunElapsedMs: 0,
       permissionMode: params.permissionMode,
+      permissionModeSynced: true,
       executionEnv: params.executionEnv,
       sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
       connectorPolicySignature: params.connectorPolicySignature,

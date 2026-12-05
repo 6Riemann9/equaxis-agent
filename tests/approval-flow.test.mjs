@@ -1,0 +1,408 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+
+const approvalFlowMod = await import(
+  pathToFileURL(path.join(repoRoot, "src", "harness", "approval-flow.mjs")).href
+);
+const budgetGuardMod = await import(
+  pathToFileURL(path.join(repoRoot, "src", "harness", "budget-guard.mjs")).href
+);
+const permCliMod = await import(
+  pathToFileURL(path.join(repoRoot, "src", "harness", "permission-cli.mjs")).href
+);
+const protocolEventsMod = await import(
+  pathToFileURL(path.join(repoRoot, "packages", "protocol", "approval-events.mjs")).href
+);
+const defaultsMod = await import(
+  pathToFileURL(path.join(repoRoot, "src", "config", "defaults.mjs")).href
+);
+const validateMod = await import(
+  pathToFileURL(path.join(repoRoot, "src", "config", "validate.mjs")).href
+);
+
+const {
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  addSessionApprovalRule,
+  clearSessionApprovalRules,
+  deriveApprovalRuleSignature,
+  formatApprovalSummary,
+  formatMcpToolSummary,
+  formatRiskLabel,
+  listSessionApprovalRules,
+  matchesSessionApprovalRule,
+  requestToolApproval,
+  resolveApprovalTimeoutMs,
+  revokeSessionApprovalRule
+} = approvalFlowMod;
+const { checkTurnToolLimits, commitHighRiskToolCall } = budgetGuardMod;
+const { registerApprovalRulesCommand } = permCliMod;
+const { EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, parseStructuredApprovalStatus } = protocolEventsMod;
+
+function makeState(overrides = {}) {
+  return {
+    mode: "enforce",
+    approvedCalls: 0,
+    blockedCalls: 0,
+    batchApprovedTurn: false,
+    toolCallsThisTurn: 0,
+    highRiskCallsThisTurn: 0,
+    phase: "planning",
+    sessionApprovalRules: [],
+    ...overrides
+  };
+}
+
+test("A8: DEFAULT_APPROVAL_TIMEOUT_MS is 120s and 0 means no timeout in config & resolveApprovalTimeoutMs", () => {
+  assert.equal(DEFAULT_APPROVAL_TIMEOUT_MS, 120_000);
+  const cfg = structuredClone(defaultsMod.DEFAULT_EQUAXIS_CONFIG);
+  assert.equal(cfg.reliability.approval.timeoutMs, 120_000);
+
+  assert.equal(resolveApprovalTimeoutMs({}), 120_000);
+  assert.equal(resolveApprovalTimeoutMs({ approval: { timeoutMs: 0 } }), 0);
+  assert.equal(resolveApprovalTimeoutMs({ approval: { timeoutMs: 45_000 } }), 45_000);
+  assert.equal(
+    resolveApprovalTimeoutMs({ approval: { webQueue: { timeoutMs: 0 } } }, { preferWebQueue: true }),
+    0
+  );
+
+  // Config validation accepts 0 and 120000, rejects negative
+  const validZero = validateMod.validateEquaxisConfig({
+    ...cfg,
+    reliability: { ...cfg.reliability, approval: { ...cfg.reliability.approval, timeoutMs: 0 } }
+  });
+  assert.equal(validZero.reliability.approval.timeoutMs, 0);
+
+  assert.throws(
+    () =>
+      validateMod.validateEquaxisConfig({
+        ...cfg,
+        reliability: { ...cfg.reliability, approval: { ...cfg.reliability.approval, timeoutMs: -10 } }
+      }),
+    /timeoutMs/
+  );
+});
+
+test("A8: requestToolApproval distinguishes timeout, denied, and cancelled outcomes & emits approval.resolved", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-outcomes-"));
+  try {
+    // 1) Timeout (never reports "denied by user")
+    const timeoutStatuses = [];
+    const timeoutTraces = [];
+    const timeoutRes = await requestToolApproval({
+      event: { toolCallId: "tc-timeout", toolName: "bash", input: { command: "curl https://example.com" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: (k, v) => timeoutStatuses.push({ k, v }),
+          select: () => new Promise(() => {}) // never resolves
+        }
+      },
+      state: makeState(),
+      config: { approval: { timeoutMs: 40 }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: { risk: "high", reason: "outbound curl", approval: true },
+      decision: { toolCallId: "tc-timeout", toolName: "bash" },
+      trace: (_ctx, kind, data) => timeoutTraces.push({ kind, data }),
+      updateStatus: () => {}
+    });
+
+    assert.equal(timeoutRes.approved, false);
+    assert.equal(timeoutRes.outcome, "timeout");
+    assert.match(timeoutRes.block.reason, /Approval timed out/i);
+    assert.doesNotMatch(timeoutRes.block.reason, /denied by user/i);
+    assert.ok(timeoutTraces.some((t) => t.kind === "approval_timeout"));
+
+    const resolvedStatus = timeoutStatuses
+      .map((s) => parseStructuredApprovalStatus(s.k, s.v))
+      .find((ev) => ev?.kind === "approval.resolved");
+    assert.equal(resolvedStatus?.approvalId, "tc-timeout");
+    assert.equal(resolvedStatus?.outcome, "timeout");
+
+    // 2) Explicit user deny
+    const denyRes = await requestToolApproval({
+      event: { toolCallId: "tc-deny", toolName: "bash", input: { command: "rm -rf build" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          select: async () => "Deny this call"
+        }
+      },
+      state: makeState(),
+      config: { approval: { timeoutMs: 5000 }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: { risk: "high", reason: "destructive rm", approval: true },
+      decision: { toolCallId: "tc-deny", toolName: "bash" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+    assert.equal(denyRes.approved, false);
+    assert.equal(denyRes.outcome, "denied");
+    assert.match(denyRes.block.reason, /denied by user/i);
+
+    // 3) Cancelled by signal / null selection
+    const controller = new AbortController();
+    const cancelStatuses = [];
+    const cancelPromise = requestToolApproval({
+      event: { toolCallId: "tc-cancel", toolName: "write", input: { path: "notes.md" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        signal: controller.signal,
+        ui: {
+          notify: () => {},
+          setStatus: (k, v) => cancelStatuses.push({ k, v }),
+          select: (_title, _opts, { signal }) =>
+            new Promise((resolve) => {
+              signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+            })
+        }
+      },
+      state: makeState(),
+      config: { approval: { timeoutMs: 0 }, traceDir: ".pi/runtime" }, // 0 = no timeout
+      projectRoot: ws,
+      classification: { risk: "medium", reason: "write file", approval: true },
+      decision: { toolCallId: "tc-cancel", toolName: "write" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    const cancelRes = await cancelPromise;
+    assert.equal(cancelRes.approved, false);
+    assert.equal(cancelRes.outcome, "cancelled");
+    assert.match(cancelRes.block.reason, /cancelled/i);
+
+    // Confirm request event advertised timeoutMs: 0 when configured to 0
+    const reqEv = cancelStatuses
+      .map((s) => parseStructuredApprovalStatus(s.k, s.v))
+      .find((ev) => ev?.kind === "approval.request");
+    assert.equal(reqEv?.timeoutMs, 0);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("A9: deriveApprovalRuleSignature, session memory auto-allow, and /approval-rules CLI", async () => {
+  const sigGit1 = deriveApprovalRuleSignature("bash", { command: "git push origin feat-a" });
+  const sigGit2 = deriveApprovalRuleSignature("bash", { command: "git -C /tmp/repo push origin feat-b" });
+  assert.equal(sigGit1, "bash:git push");
+  assert.equal(sigGit2, "bash:git push");
+
+  assert.equal(
+    deriveApprovalRuleSignature("bash", { command: "npm run test -- --watch" }),
+    "bash:npm run test"
+  );
+  assert.equal(
+    deriveApprovalRuleSignature("write", { path: "desktop/src/main/foo.ts" }),
+    "write:desktop/src/main"
+  );
+  assert.equal(
+    deriveApprovalRuleSignature("mcp__github__create_issue", { owner: "acme", repo: "app" }),
+    "mcp__github__create_issue:acme/app"
+  );
+
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-session-"));
+  try {
+    const state = makeState();
+    let promptCount = 0;
+
+    // 1st call: user clicks "Approve for this session"
+    const res1 = await requestToolApproval({
+      event: { toolCallId: "tc-s1", toolName: "bash", input: { command: "git push origin branch-1" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          select: async () => "Approve for this session (remember rule)"
+        }
+      },
+      state,
+      config: { approval: { timeoutMs: 5000 }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: { risk: "high", reason: "git push requires approval", approval: true },
+      decision: { toolCallId: "tc-s1", toolName: "bash" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+    assert.equal(res1.approved, true);
+    assert.equal(res1.sessionRuleApproved, true);
+    assert.equal(listSessionApprovalRules(state).length, 1);
+
+    // 2nd call with same normalized signature auto-approves without UI select!
+    const res2 = await requestToolApproval({
+      event: { toolCallId: "tc-s2", toolName: "bash", input: { command: "git push origin branch-2" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          select: async () => {
+            promptCount += 1;
+            return "Deny this call";
+          }
+        }
+      },
+      state,
+      config: { approval: { timeoutMs: 5000 }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: { risk: "high", reason: "git push requires approval", approval: true },
+      decision: { toolCallId: "tc-s2", toolName: "bash" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+    assert.equal(res2.approved, true);
+    assert.equal(promptCount, 0);
+    assert.ok(matchesSessionApprovalRule(state, "bash:git push"));
+
+    // /approval-rules command list & revoke
+    const commands = new Map();
+    const notices = [];
+    registerApprovalRulesCommand(
+      {
+        registerCommand: (name, def) => commands.set(name, def)
+      },
+      { getState: () => state, trace: () => {}, updateStatus: () => {} }
+    );
+    const cmdDef = commands.get("approval-rules");
+    assert.ok(cmdDef);
+
+    const mockCmdCtx = {
+      hasUI: true,
+      ui: { notify: (msg) => notices.push(msg) }
+    };
+    await cmdDef.handler("list", mockCmdCtx);
+    assert.match(notices.at(-1), /bash:git push/);
+
+    await cmdDef.handler("revoke 1", mockCmdCtx);
+    assert.equal(listSessionApprovalRules(state).length, 0);
+
+    addSessionApprovalRule(state, { signature: "write:src", toolName: "write" });
+    assert.equal(listSessionApprovalRules(state).length, 1);
+    revokeSessionApprovalRule(state, "write:src");
+    assert.equal(listSessionApprovalRules(state).length, 0);
+    addSessionApprovalRule(state, { signature: "edit:src", toolName: "edit" });
+    assert.equal(clearSessionApprovalRules(state), 1);
+    assert.equal(listSessionApprovalRules(state).length, 0);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("A10: real risk labels, MCP redacted summary, structured metadata & deferred highRiskCallsThisTurn", async () => {
+  assert.equal(formatRiskLabel("low"), "Low-risk");
+  assert.equal(formatRiskLabel("medium"), "Medium-risk");
+  assert.equal(formatRiskLabel("high"), "High-risk");
+  assert.equal(formatRiskLabel("blocked"), "Blocked");
+
+  const secret = "Bearer secret_live_token_987654";
+  const mcpSummary = formatMcpToolSummary("mcp__slack__post_message", {
+    channel: "#ops",
+    apiKey: "should-be-hidden",
+    text: `auth header ${secret}`
+  });
+  assert.match(mcpSummary, /mcp__slack__post_message\(/);
+  assert.match(mcpSummary, /apiKey=\[REDACTED\]/);
+  assert.equal(mcpSummary.includes("should-be-hidden"), false);
+  assert.equal(mcpSummary.includes("secret_live_token_987654"), false);
+  assert.equal(formatApprovalSummary("mcp__db__query", { sql: "SELECT 1", token: "abc123" }).includes("abc123"), false);
+
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-a10-"));
+  try {
+    const seenTitles = [];
+    const seenEvents = [];
+    const state = makeState();
+    await requestToolApproval({
+      event: {
+        toolCallId: "tc-med-1",
+        toolName: "mcp__github__list_prs",
+        input: { owner: "acme", token: "ghp_1234567890abcdef1234" }
+      },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: (k, v) => {
+            const parsed = parseStructuredApprovalStatus(k, v);
+            if (parsed?.kind === "approval.request") seenEvents.push(parsed);
+          },
+          select: async (title) => {
+            seenTitles.push(title);
+            return "Approve this call";
+          }
+        }
+      },
+      state,
+      config: { approval: { timeoutMs: 5000 }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: {
+        risk: "medium",
+        reason: "External MCP call requires confirmation",
+        ruleId: "connector:mcp-ask",
+        allowHint: "Set connector policy to allow in Settings",
+        approval: true
+      },
+      decision: { toolCallId: "tc-med-1", toolName: "mcp__github__list_prs" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+
+    assert.match(seenTitles[0], /Medium-risk mcp__github__list_prs action/);
+    assert.equal(seenTitles[0].includes("High-risk"), false);
+    assert.equal(seenEvents[0].risk, "medium");
+    assert.equal(seenEvents[0].ruleId, "connector:mcp-ask");
+    assert.equal(seenEvents[0].allowHint, "Set connector policy to allow in Settings");
+    assert.equal(seenEvents[0].sessionSignature, "mcp__github__list_prs:*");
+    assert.equal(seenEvents[0].summary.includes("ghp_1234567890abcdef1234"), false);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+
+  // Deferred highRiskCallsThisTurn budget test
+  const budgetState = makeState({ highRiskCallsThisTurn: 0, toolCallsThisTurn: 0 });
+  const budgetCfg = {
+    limits: { maxToolCallsPerTurn: 10, maxHighRiskCallsPerTurn: 1 }
+  };
+  const limit1 = checkTurnToolLimits(
+    budgetState,
+    budgetCfg,
+    { risk: "high" },
+    { deferHighRiskCount: true }
+  );
+  assert.equal(limit1, null);
+  assert.equal(budgetState.highRiskCallsThisTurn, 0, "denied/pending high-risk must not consume quota before approval");
+
+  // Second high-risk attempt after 1st was denied/timed out should still NOT be blocked
+  const limit2 = checkTurnToolLimits(
+    budgetState,
+    budgetCfg,
+    { risk: "high" },
+    { deferHighRiskCount: true }
+  );
+  assert.equal(limit2, null);
+
+  // Once approved & committed, quota increments to 1, and next check hits limit!
+  commitHighRiskToolCall(budgetState, { risk: "high" });
+  assert.equal(budgetState.highRiskCallsThisTurn, 1);
+  const limit3 = checkTurnToolLimits(
+    budgetState,
+    budgetCfg,
+    { risk: "high" },
+    { deferHighRiskCount: true }
+  );
+  assert.match(String(limit3), /high-risk tool-call limit exceeded/i);
+});

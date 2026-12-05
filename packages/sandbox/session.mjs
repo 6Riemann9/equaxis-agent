@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { isolationTierRank, validateSandboxSpec } from "#protocol/sandbox-spec";
 import { createContainerSession } from "./container-session.mjs";
 import { classifySandboxDenial, executeInSandbox } from "./executor.mjs";
@@ -525,15 +526,18 @@ export function createSandboxSession(options = {}) {
         }
       }
 
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
+
       child.stdout?.on?.("data", (chunk) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-        stdout += buf.toString("utf8");
+        stdout += stdoutDecoder.write(buf);
         if (typeof execOpts.onData === "function") execOpts.onData(buf);
       });
 
       child.stderr?.on?.("data", (chunk) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-        stderr += buf.toString("utf8");
+        stderr += stderrDecoder.write(buf);
         if (typeof execOpts.onData === "function") execOpts.onData(buf);
       });
 
@@ -547,6 +551,8 @@ export function createSandboxSession(options = {}) {
       child.once?.("close", (code, sig) => {
         if (settled) return;
         settled = true;
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         cleanupListeners();
         resolve({
           exitCode: typeof code === "number" ? code : 1,

@@ -3,6 +3,7 @@ import type {
   DesktopSettings,
   DesktopSettingsPatch,
   ScheduledTaskItem,
+  SessionApprovalRuleItem,
   UpdateCheckResult
 } from "@shared/protocol";
 import { DEFAULT_WORKBENCH_SHORTCUTS } from "@shared/shortcuts";
@@ -173,6 +174,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   memoryResults: [],
   memoryGraph: null,
   approvals: [],
+  sessionApprovalRules: [],
   companionOverview: null,
   scheduledTasks: [],
 
@@ -375,12 +377,21 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     const wEpoch = storeEpochs.workspace;
     const govEpoch = ++storeEpochs.governanceRefresh;
     const api = getDesktopClient();
-    const [harnessSnapshot, memoryStats, memoryGraph, approvals, companionOverview] =
+    const activeSessionId = get().activeSessionId ?? undefined;
+    const [harnessSnapshot, memoryStats, memoryGraph, approvals, sessionApprovalRules, companionOverview] =
       await Promise.all([
         api.harnessSnapshot({ cwd }).catch(() => null),
         api.memoryStats({ cwd }).catch(() => null),
         api.memoryGraph({ cwd, limit: 36 }).catch(() => null),
         api.approvalsList({ cwd }).catch(() => [] as ApprovalItem[]),
+        typeof api.sessionApprovalRulesList === "function"
+          ? api
+              .sessionApprovalRulesList({
+                cwd,
+                ...(activeSessionId ? { sessionId: activeSessionId } : {})
+              })
+              .catch(() => [] as SessionApprovalRuleItem[])
+          : Promise.resolve([] as SessionApprovalRuleItem[]),
         api.companionOverview({ cwd }).catch(() => null)
       ]);
     if (
@@ -390,14 +401,60 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     ) {
       return;
     }
-    set({ harnessSnapshot, memoryStats, memoryGraph, approvals, companionOverview });
+    set({
+      harnessSnapshot,
+      memoryStats,
+      memoryGraph,
+      approvals,
+      sessionApprovalRules,
+      companionOverview
+    });
   },
 
   resolveApproval: async (id, decision) => {
     const cwd = get().cwd;
     if (!cwd) return;
-    await getDesktopClient().approvalsResolve({ cwd, id, decision });
+    const sessionId = get().activeSessionId ?? undefined;
+    await getDesktopClient().approvalsResolve({
+      cwd,
+      id,
+      decision,
+      ...(sessionId ? { sessionId } : {})
+    });
     await get().refreshGovernance(cwd);
+  },
+
+  refreshSessionApprovalRules: async (targetCwd, sessionId) => {
+    const cwd = targetCwd ?? get().cwd;
+    if (!cwd) return;
+    const activeSid = sessionId ?? get().activeSessionId ?? undefined;
+    const api = getDesktopClient();
+    const sessionApprovalRules =
+      typeof api.sessionApprovalRulesList === "function"
+        ? await api
+            .sessionApprovalRulesList({ cwd, ...(activeSid ? { sessionId: activeSid } : {}) })
+            .catch(() => [] as SessionApprovalRuleItem[])
+        : [];
+    if (get().cwd === cwd) {
+      set({ sessionApprovalRules });
+    }
+  },
+
+  revokeSessionApprovalRule: async (params) => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const api = getDesktopClient();
+    if (typeof api.sessionApprovalRulesRevoke !== "function") return;
+    const activeSid = params?.sessionId ?? get().activeSessionId ?? undefined;
+    const res = await api.sessionApprovalRulesRevoke({
+      cwd,
+      ...(activeSid ? { sessionId: activeSid } : {}),
+      ...(params?.id ? { id: params.id } : {}),
+      ...(params?.signature ? { signature: params.signature } : {})
+    });
+    if (get().cwd === cwd) {
+      set({ sessionApprovalRules: res.rules });
+    }
   },
 
   refreshCompanion: async (targetCwd) => {

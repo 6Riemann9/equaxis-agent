@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +25,7 @@ import {
 import { SENSITIVE_KEY_RE, containsSecretText, redactSecretText } from "#protocol/secrets";
 import { buildSanitizedEnv } from "#sandbox/os-backends";
 import { killProcessTree } from "#sandbox/process-tree";
+import { spawnManaged } from "#sandbox/spawn-managed";
 
 export {
   DEFAULT_HOOKS_LOG_REL_PATH,
@@ -313,7 +313,7 @@ function formatFailureReason(rule, { timedOut, exitCode, spawnError, stderr }) {
  *   logFile?: string;
  *   env?: Record<string, string | undefined>;
  *   envAllowlist?: string[];
- *   spawnImpl?: typeof spawn;
+ *   spawnImpl?: typeof import("node:child_process").spawn;
  *   killProcessTreeImpl?: typeof killProcessTree;
  *   onLog?: (entry: any) => void;
  * }} [options]
@@ -333,7 +333,7 @@ export function createHooksEngine(options = {}) {
       : null;
   const baseEnv = options.env ?? process.env;
   const envAllowlist = Array.isArray(options.envAllowlist) ? options.envAllowlist : [];
-  const spawnImpl = options.spawnImpl ?? spawn;
+  const spawnImpl = options.spawnImpl;
   const killProcessTreeImpl = options.killProcessTreeImpl ?? killProcessTree;
   const onLog = typeof options.onLog === "function" ? options.onLog : null;
 
@@ -409,14 +409,16 @@ export function createHooksEngine(options = {}) {
 
     let child;
     try {
-      child = spawnImpl(rule.command, rule.args, {
+      child = spawnManaged(rule.command, rule.args, {
         cwd,
         env: childEnv,
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
         // POSIX 下将子进程置于独立进程组，便于 killProcessTree(-pid) 清理整棵进程树
-        detached: process.platform !== "win32"
+        detached: process.platform !== "win32",
+        ...(spawnImpl ? { spawnImpl } : {}),
+        ...(options.platform ? { platform: options.platform } : {})
       });
     } catch (error) {
       const spawnError = error instanceof Error ? error.message : String(error);

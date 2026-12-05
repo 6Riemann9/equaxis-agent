@@ -1,14 +1,22 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { spawnSyncManaged } from "#sandbox/spawn-managed";
 import { hashText } from "#sandbox/workspace-guard";
 
 const SUPPORTED_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]);
 const IGNORED_DIRECTORIES = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage"]);
 
 function defaultRunCommand(command, args, options) {
-  return spawnSync(command, args, { cwd: options?.cwd, encoding: "utf8", windowsHide: true, timeout: 60_000 });
+  return spawnSyncManaged(command, args, {
+    cwd: options?.cwd,
+    env: options?.env,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 60_000,
+    ...(options?.spawnSyncImpl ? { spawnSyncImpl: options.spawnSyncImpl } : {}),
+    ...(options?.platform ? { platform: options.platform } : {})
+  });
 }
 
 function assertWorkspacePath(cwd, absolutePath, label) {
@@ -153,8 +161,18 @@ export function renameAst(input, options = {}) {
   // Optional post-apply verification: run a type check after a workspace
   // rename so cross-file breakage surfaces immediately. Opt-in via verify.
   if (input.apply === true && input.verify === "tsc") {
-    const run = options.runCommand ?? defaultRunCommand;
-    const outcome = run("npx", ["tsc", "--noEmit"], { cwd });
+    const localTsc = path.join(cwd, "node_modules", "typescript", "bin", "tsc");
+    const hasLocalTsc = fs.existsSync(localTsc);
+    const tscCmd = hasLocalTsc ? "node" : "npx";
+    const tscArgs = hasLocalTsc ? [localTsc, "--noEmit"] : ["tsc", "--noEmit"];
+    const outcome = options.runCommand
+      ? options.runCommand(tscCmd, tscArgs, { cwd })
+      : defaultRunCommand(tscCmd, tscArgs, {
+          cwd,
+          env: options.env,
+          spawnSyncImpl: options.spawnSyncImpl,
+          platform: options.platform
+        });
     result.verify = { kind: "tsc", ok: outcome.status === 0, output: String(outcome.stderr || outcome.stdout || "").trim().slice(0, 2000) };
   }
   return result;

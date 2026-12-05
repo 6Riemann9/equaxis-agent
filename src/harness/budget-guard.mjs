@@ -42,14 +42,24 @@ export function sessionCost(ctx) {
 
 /**
  * 检查单轮工具调用上限与高风险调用上限，并更新单轮计数器。
+ * 传入 `{ deferHighRiskCount: true }` 时不在审批前扣减高风险额度，留待真正执行前通过 `commitHighRiskToolCall` 记账。
  */
-export function checkTurnToolLimits(state, config, classification) {
+export function checkTurnToolLimits(state, config, classification, options = {}) {
   const limitReason = shouldBlockForLimits(state, config, classification);
   state.toolCallsThisTurn += 1;
-  if (classification.risk === RISK.HIGH) {
+  if (!options?.deferHighRiskCount && classification.risk === RISK.HIGH) {
     state.highRiskCallsThisTurn += 1;
   }
   return limitReason;
+}
+
+/**
+ * 在审批通过且准备真正执行工具时记录高风险调用计数（避免被拒/超时请求占用配额）。
+ */
+export function commitHighRiskToolCall(state, classification) {
+  if (classification?.risk === RISK.HIGH) {
+    state.highRiskCallsThisTurn += 1;
+  }
 }
 
 /**

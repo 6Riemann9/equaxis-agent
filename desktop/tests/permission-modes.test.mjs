@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -344,4 +345,55 @@ test("permission-modes matches shared #protocol/permission isolated backends and
     ),
     false
   );
+});
+
+test("A11: permission-modes.ts delegates evaluation to #protocol/permission without duplicate rule tables", async () => {
+  const sourceCode = fs.readFileSync(
+    path.join(repoRoot, "desktop", "src", "main", "permission-modes.ts"),
+    "utf8"
+  );
+  assert.equal(/\bPLAN_READ_ONLY_TOOLS\b/.test(sourceCode), false);
+  assert.equal(/\bMUTATING_SHELL_HINTS_RE\b/.test(sourceCode), false);
+
+  const protoPermission = await import(
+    pathToFileURL(path.join(repoRoot, "packages", "protocol", "permission.mjs")).href
+  );
+  const directPlanWrite = protoPermission.evaluateDesktopPermissionMode({
+    mode: "plan",
+    toolName: "write",
+    input: { path: "src/app.ts" },
+    classification: { risk: "medium", approval: false, reason: "workspace write" },
+    sandboxed: false
+  });
+  const delegatedPlanWrite = await evaluateToolPermission({
+    mode: "plan",
+    toolName: "write",
+    input: { path: "src/app.ts" },
+    reliabilityConfig: BASE_CONFIG,
+    cwd: repoRoot,
+    sandboxed: false,
+    repoRoot
+  });
+  assert.equal(delegatedPlanWrite.decision, directPlanWrite.decision);
+  assert.equal(delegatedPlanWrite.allowed, directPlanWrite.allowed);
+  assert.equal(delegatedPlanWrite.requiresApproval, directPlanWrite.requiresApproval);
+
+  const directAutoHigh = protoPermission.evaluateDesktopPermissionMode({
+    mode: "auto",
+    toolName: "bash",
+    input: { command: "rm -rf ./dist" },
+    classification: { risk: "high", approval: true, reason: "destructive rm" },
+    sandboxed: false
+  });
+  const delegatedAutoHigh = await evaluateToolPermission({
+    mode: "auto",
+    toolName: "bash",
+    input: { command: "rm -rf ./dist" },
+    reliabilityConfig: BASE_CONFIG,
+    cwd: repoRoot,
+    sandboxed: false,
+    repoRoot
+  });
+  assert.equal(delegatedAutoHigh.decision, directAutoHigh.decision);
+  assert.equal(delegatedAutoHigh.decision, "ask");
 });

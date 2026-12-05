@@ -39,6 +39,17 @@ interface PendingRpc {
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const HEALTH_PING_TIMEOUT_MS = 5_000;
 const MAX_STDERR_BYTES = 8 * 1024;
+const MALFORMED_STDOUT_PREVIEW_CHARS = 160;
+const MALFORMED_STDOUT_WARN_THROTTLE_MS = 2_000;
+
+function formatMalformedStdoutPreview(
+  line: string,
+  maxChars: number = MALFORMED_STDOUT_PREVIEW_CHARS
+): string {
+  const normalized = line.replace(/[\r\n\t]+/g, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars)}...`;
+}
 
 /**
  * 查找 equaxis-native(.exe) 可执行文件路径：
@@ -109,6 +120,8 @@ export class NativeClient {
   private nextRequestId = 0;
   private stdoutBuffer = "";
   private stderrBuffer = "";
+  private lastMalformedStdoutWarnAt = 0;
+  private suppressedMalformedStdoutCount = 0;
   private readonly pending = new Map<string, PendingRpc>();
   private readonly activePtyIds = new Set<string>();
   private readonly ptyDataListeners = new Set<(event: PtyDataEvent) => void>();
@@ -157,15 +170,38 @@ export class NativeClient {
     }
   }
 
+  private warnMalformedStdoutLine(line: string, reason: string): void {
+    const now = Date.now();
+    if (
+      this.lastMalformedStdoutWarnAt > 0 &&
+      now - this.lastMalformedStdoutWarnAt < MALFORMED_STDOUT_WARN_THROTTLE_MS
+    ) {
+      this.suppressedMalformedStdoutCount += 1;
+      return;
+    }
+    const suppressed = this.suppressedMalformedStdoutCount;
+    this.suppressedMalformedStdoutCount = 0;
+    this.lastMalformedStdoutWarnAt = now;
+    const suppressedNote = suppressed > 0 ? ` (+${suppressed} suppressed)` : "";
+    const preview = formatMalformedStdoutPreview(line);
+    console.warn(
+      `[NativeClient] Ignoring malformed stdout line (${reason})${suppressedNote}: ${preview}`
+    );
+  }
+
   private handleLine(line: string): void {
     let message: Record<string, unknown>;
     try {
       message = JSON.parse(line) as Record<string, unknown>;
-    } catch {
+    } catch (err) {
+      this.warnMalformedStdoutLine(line, err instanceof Error ? err.message : "invalid JSON");
       return;
     }
 
-    if (typeof message !== "object" || message === null) return;
+    if (typeof message !== "object" || message === null || Array.isArray(message)) {
+      this.warnMalformedStdoutLine(line, "expected JSON object");
+      return;
+    }
 
     if (message.id !== undefined && message.id !== null) {
       const key = String(message.id);
@@ -244,6 +280,8 @@ export class NativeClient {
       const binaryPath = resolution.path;
       this.stdoutBuffer = "";
       this.stderrBuffer = "";
+      this.lastMalformedStdoutWarnAt = 0;
+      this.suppressedMalformedStdoutCount = 0;
       this.activeBinaryPath = binaryPath;
 
       const child = this.spawnImpl(binaryPath, [], {

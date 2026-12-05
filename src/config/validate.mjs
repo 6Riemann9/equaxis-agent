@@ -124,6 +124,9 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
   if (config.reliability.approval.externalEditPolicy === "auto" && config.reliability.approval.externalEditRoots.length === 0) {
     throw configError(configPath, "reliability.approval.externalEditRoots", "must not be empty when externalEditPolicy is auto");
   }
+  if (config.reliability.approval.timeoutMs !== undefined) {
+    assertInteger(config.reliability.approval.timeoutMs, configPath, "reliability.approval.timeoutMs", 0, 24 * 60 * 60 * 1000);
+  }
   assertRecord(config.reliability.limits, configPath, "reliability.limits");
   assertInteger(config.reliability.limits.maxToolCallsPerTurn, configPath, "reliability.limits.maxToolCallsPerTurn", 1, 1000);
   assertInteger(config.reliability.limits.maxHighRiskCallsPerTurn, configPath, "reliability.limits.maxHighRiskCallsPerTurn", 0, 100);

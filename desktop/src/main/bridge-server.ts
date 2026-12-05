@@ -582,6 +582,13 @@ export async function startDesktopBridgeServer(
         return;
       }
 
+      if (req.method === "GET" && pathname === "/api/approvals/rules") {
+        const sessionId = reqUrl.searchParams.get("sessionId")?.trim() || undefined;
+        const rulesCwd = reqUrl.searchParams.get("cwd")?.trim() || undefined;
+        sendJson(res, 200, await runtime.sessionApprovalRulesList({ sessionId, cwd: rulesCwd }));
+        return;
+      }
+
       if (req.method === "GET" && pathname === "/api/events/delta") {
         const sinceRaw = reqUrl.searchParams.get("since");
         let since = 0;

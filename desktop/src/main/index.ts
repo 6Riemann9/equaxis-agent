@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as electronNs from "electron";
 import {
   app,
   BrowserWindow,
@@ -41,6 +42,14 @@ import {
   buildTrayTooltip,
   createTrayRefreshController
 } from "./tray-controller.js";
+import {
+  attachWindowBoundsController,
+  clampWindowBoundsToWorkArea,
+  loadWindowBoundsState,
+  resolveWindowBoundsFilePath,
+  resolveWorkAreaForBounds,
+  type ScreenLike
+} from "./window-bounds.js";
 
 const APP_SCHEME = "equaxis";
 
@@ -301,6 +310,170 @@ function resolveE2eIsolationConfig(): E2eIsolationConfig {
   return { disableTray, userDataDir, runtimeOptions };
 }
 
+export interface QuitLifecycleHandlers {
+  onQuitApp: () => void;
+  onExitApp: (code: number) => void;
+  cleanup: () => Promise<void>;
+}
+
+export interface QuitLifecycleController {
+  readonly state: { allowWindowClose: boolean; cleanupStarted: boolean };
+  onTrayQuit: () => void;
+  shouldAllowWindowClose: (closeToTrayActive: boolean) => boolean;
+  onBeforeQuit: (event: { preventDefault: () => void }) => boolean;
+  onSessionEnd: () => Promise<void>;
+}
+
+/**
+ * 拆分托盘退出与进程清理生命周期状态：
+ * - `allowWindowClose`: 仅放行窗口 close 事件（避免误隐藏至托盘），绝不阻断 `before-quit`；
+ * - `cleanupStarted`: 确保 `before-quit` 仅接管并等待一次异步 `cleanup()` 后退出。
+ */
+export function createQuitLifecycleState(
+  handlers: QuitLifecycleHandlers
+): QuitLifecycleController {
+  const state = {
+    allowWindowClose: false,
+    cleanupStarted: false
+  };
+
+  return {
+    state,
+    onTrayQuit: () => {
+      state.allowWindowClose = true;
+      handlers.onQuitApp();
+    },
+    shouldAllowWindowClose: (closeToTrayActive: boolean) => {
+      if (state.allowWindowClose || state.cleanupStarted) {
+        return true;
+      }
+      return !closeToTrayActive;
+    },
+    onBeforeQuit: (event: { preventDefault: () => void }) => {
+      if (state.cleanupStarted) {
+        return false;
+      }
+      state.cleanupStarted = true;
+      state.allowWindowClose = true;
+      event.preventDefault();
+      void handlers
+        .cleanup()
+        .catch(() => {
+          // 退出清理异常不得阻断进程收尾退出
+        })
+        .finally(() => {
+          handlers.onExitApp(0);
+        });
+      return true;
+    },
+    onSessionEnd: () => {
+      state.allowWindowClose = true;
+      return handlers.cleanup().catch(() => {
+        // Windows 关机/注销时忽略异步清理尾错
+      });
+    }
+  };
+}
+
+/**
+ * 判断是否以隐藏到托盘模式静默启动主窗口（不抢占前台焦点）。
+ * 仅当系统托盘启用且传入 `--hidden` 或 OS 登录静默启动标记为 true 时生效。
+ */
+export function shouldStartWindowHidden(
+  argv: readonly string[],
+  wasOpenedAsHidden: boolean,
+  trayEnabled: boolean
+): boolean {
+  if (!trayEnabled) {
+    return false;
+  }
+  if (wasOpenedAsHidden) {
+    return true;
+  }
+  return (
+    Array.isArray(argv) &&
+    argv.some((arg) => typeof arg === "string" && arg.trim() === "--hidden")
+  );
+}
+
+/**
+ * 构建 Windows 任务栏 `win.setAppDetails(...)` 配置；
+ * 若物理 `.ico` 路径缺失则回退至可执行文件自身内嵌图标 (`process.execPath`, index 0)。
+ */
+export function buildWindowsAppDetailsOptions(params: {
+  appId: string;
+  icoFilePath: string | null;
+  execPath: string;
+  envCommand?: string;
+  isPackaged: boolean;
+  mainEntryPath: string;
+}) {
+  return {
+    appId: params.appId,
+    appIconPath: params.icoFilePath || params.execPath,
+    appIconIndex: 0,
+    relaunchCommand: resolveWindowsRelaunchCommand({
+      envCommand: params.envCommand,
+      isPackaged: params.isPackaged,
+      execPath: params.execPath,
+      mainEntryPath: params.mainEntryPath
+    }),
+    relaunchDisplayName: "Equaxis Desktop"
+  };
+}
+
+export function buildLoginItemSettings(
+  runOnStartup: boolean,
+  platform: NodeJS.Platform = process.platform
+) {
+  const enabled = Boolean(runOnStartup);
+  return {
+    openAtLogin: enabled,
+    ...(platform === "win32" ? { args: ["--hidden"] } : { openAsHidden: enabled })
+  };
+}
+
+export interface TrackableNotificationLike {
+  on: {
+    (event: "click", listener: () => void): unknown;
+    (event: "close", listener: () => void): unknown;
+    (event: "failed", listener: () => void): unknown;
+  };
+  show: () => void;
+}
+
+export interface NotificationCollectionLike<T> {
+  add: (item: T) => unknown;
+  delete: (item: T) => unknown;
+}
+
+/**
+ * 保留系统通知实例强引用直至 `click` / `close` / `failed` 触发，防止 V8 过早 GC 导致点击回调丢失。
+ */
+export function trackAndShowNotification<T extends TrackableNotificationLike>(
+  activeNotifications: NotificationCollectionLike<T>,
+  notification: T,
+  onClick: () => void
+): T {
+  activeNotifications.add(notification);
+  const release = (): void => {
+    activeNotifications.delete(notification);
+  };
+  notification.on("click", () => {
+    release();
+    onClick();
+  });
+  notification.on("close", release);
+  notification.on("failed", release);
+  try {
+    notification.show();
+  } catch (err) {
+    release();
+    throw err;
+  }
+  return notification;
+}
+
 function bringWindowToFront(win: BrowserWindow, isE2e: boolean): void {
   if (win.isDestroyed()) return;
   if (win.isMinimized()) win.restore();
@@ -316,7 +489,7 @@ function bringWindowToFront(win: BrowserWindow, isE2e: boolean): void {
   }
 }
 
-async function bootstrapElectronApp(): Promise<void> {
+export async function bootstrapElectronApp(): Promise<void> {
   const e2eConfig = resolveE2eIsolationConfig();
   const isE2e = Boolean(e2eConfig.userDataDir);
   const winAppUserModelId = app.isPackaged ? "dev.equaxis.desktop" : "dev.equaxis.desktop.live";
@@ -344,10 +517,17 @@ async function bootstrapElectronApp(): Promise<void> {
     e2eConfig.runtimeOptions.settingsFile
   );
   const runningSessions = new Set<string>();
-  let isQuitting = false;
+  const activeNotifications = new Set<Notification>();
+  let pendingMaximizeOnShow = false;
   let electronReady = false;
   let lastTraySnapshot: BackgroundTasksSnapshot | null = null;
   let cachedNotificationIconPath: string | null = null;
+  let cleanupPromise: Promise<void> | null = null;
+  const quitLifecycle = createQuitLifecycleState({
+    onQuitApp: () => app.quit(),
+    onExitApp: (code) => app.exit(code),
+    cleanup: () => cleanup()
+  });
 
   const resolveCachedNotificationIconPath = (): string | null => {
     if (cachedNotificationIconPath && fs.existsSync(cachedNotificationIconPath)) {
@@ -378,8 +558,7 @@ async function bootstrapElectronApp(): Promise<void> {
               mainWindow?.hide();
             },
             onQuit: () => {
-              isQuitting = true;
-              app.quit();
+              quitLifecycle.onTrayQuit();
             },
             onApprove: (item) => {
               void handleTrayApprovalDecision(item, "approve");
@@ -462,7 +641,7 @@ async function bootstrapElectronApp(): Promise<void> {
 
     try {
       if (app.isPackaged) {
-        app.setLoginItemSettings({ openAtLogin: Boolean(settings.system.runOnStartup) });
+        app.setLoginItemSettings(buildLoginItemSettings(Boolean(settings.system.runOnStartup)));
       }
     } catch {
       // ignore login item unsupported error
@@ -549,10 +728,9 @@ async function bootstrapElectronApp(): Promise<void> {
         ...(icon ? { icon } : {}),
         silent: true
       });
-      n.on("click", () => {
+      trackAndShowNotification(activeNotifications, n, () => {
         void showOrCreateWindow();
       });
-      n.show();
       return true;
     },
     flashAttention: () => {
@@ -605,15 +783,35 @@ async function bootstrapElectronApp(): Promise<void> {
     emitToRenderer("equaxis:event:preview.event", ev)
   );
 
-  const createMainWindow = async (): Promise<BrowserWindow> => {
+  const createMainWindow = async (options?: { startHidden?: boolean }): Promise<BrowserWindow> => {
+    const startHidden = Boolean(options?.startHidden);
     const initialChrome = resolveWindowChrome(currentSettings);
     const icoFilePath = resolveAppIconFilePath(currentDir);
     const appIcon = createAppIcon(currentDir);
+
+    let boundsFile: string | null = null;
+    try {
+      boundsFile = resolveWindowBoundsFilePath(app.getPath("userData"));
+    } catch {
+      boundsFile = null;
+    }
+    const savedBounds = boundsFile ? loadWindowBoundsState(boundsFile) : null;
+    const screenApi = (electronNs as unknown as { screen?: ScreenLike }).screen ?? null;
+    const targetWorkArea = resolveWorkAreaForBounds(screenApi, savedBounds);
+    const initialBounds = clampWindowBoundsToWorkArea(
+      savedBounds ?? { width: 1440, height: 920 },
+      targetWorkArea,
+      { defaultWidth: 1440, defaultHeight: 920, minWidth: 1024, minHeight: 680 }
+    );
+    pendingMaximizeOnShow = Boolean(savedBounds?.isMaximized);
+
     const win = new BrowserWindow({
-      width: 1440,
-      height: 920,
-      minWidth: 1024,
-      minHeight: 680,
+      x: initialBounds.x,
+      y: initialBounds.y,
+      width: initialBounds.width,
+      height: initialBounds.height,
+      minWidth: initialBounds.minWidth,
+      minHeight: initialBounds.minHeight,
       show: false,
       ...(icoFilePath ? { icon: icoFilePath } : !appIcon.isEmpty() ? { icon: appIcon } : {}),
       backgroundColor: initialChrome.bg,
@@ -647,24 +845,41 @@ async function bootstrapElectronApp(): Promise<void> {
     if (!appIcon.isEmpty()) {
       win.setIcon(appIcon);
     }
-    if (process.platform === "win32" && !isE2e && icoFilePath) {
-      const relaunchCommand = resolveWindowsRelaunchCommand({
-        envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND,
-        isPackaged: app.isPackaged,
-        execPath: process.execPath,
-        mainEntryPath: path.resolve(currentDir, "index.mjs")
-      });
-      win.setAppDetails({
-        appId: winAppUserModelId,
-        appIconPath: icoFilePath,
-        appIconIndex: 0,
-        relaunchCommand,
-        relaunchDisplayName: "Equaxis Desktop"
-      });
+    if (process.platform === "win32" && !isE2e) {
+      win.setAppDetails(
+        buildWindowsAppDetailsOptions({
+          appId: winAppUserModelId,
+          icoFilePath,
+          execPath: process.execPath,
+          envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND,
+          isPackaged: app.isPackaged,
+          mainEntryPath: path.resolve(currentDir, "index.mjs")
+        })
+      );
     }
 
-    win.once("ready-to-show", () => {
+    attachWindowBoundsController({
+      win,
+      screenApi,
+      stateFile: boundsFile,
+      initialBounds,
+      initialIsMaximized: pendingMaximizeOnShow,
+      constraints: { defaultWidth: 1440, defaultHeight: 920, minWidth: 1024, minHeight: 680 }
+    });
+
+    const revealWindow = (): void => {
+      if (win.isDestroyed()) return;
       bringWindowToFront(win, isE2e);
+      if (pendingMaximizeOnShow && !win.isDestroyed()) {
+        pendingMaximizeOnShow = false;
+        win.maximize();
+      }
+    };
+
+    win.once("ready-to-show", () => {
+      if (!startHidden) {
+        revealWindow();
+      }
     });
 
     win.on("focus", () => {
@@ -672,18 +887,20 @@ async function bootstrapElectronApp(): Promise<void> {
     });
 
     win.on("close", (event) => {
-      if (
-        !isQuitting &&
-        currentSettings.system.closeBehavior === "tray" &&
-        trayEnabled &&
-        tray
-      ) {
+      const closeToTrayActive =
+        currentSettings.system.closeBehavior === "tray" && trayEnabled && Boolean(tray);
+      if (!quitLifecycle.shouldAllowWindowClose(closeToTrayActive)) {
         event.preventDefault();
         win.hide();
       }
     });
 
+    win.on("session-end", () => {
+      void quitLifecycle.onSessionEnd();
+    });
+
     win.on("closed", () => {
+      pendingMaximizeOnShow = false;
       if (mainWindow === win) {
         mainWindow = null;
       }
@@ -697,8 +914,8 @@ async function bootstrapElectronApp(): Promise<void> {
       await win.loadURL(`${APP_SCHEME}://app/index.html`);
     }
 
-    if (!win.isDestroyed() && !win.isVisible()) {
-      bringWindowToFront(win, isE2e);
+    if (!startHidden && !win.isDestroyed() && !win.isVisible()) {
+      revealWindow();
     }
 
     return win;
@@ -707,6 +924,10 @@ async function bootstrapElectronApp(): Promise<void> {
   const showOrCreateWindow = async (): Promise<void> => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       bringWindowToFront(mainWindow, isE2e);
+      if (pendingMaximizeOnShow && !mainWindow.isDestroyed()) {
+        pendingMaximizeOnShow = false;
+        mainWindow.maximize();
+      }
       return;
     }
     await createMainWindow();
@@ -720,7 +941,6 @@ async function bootstrapElectronApp(): Promise<void> {
     });
   }
 
-  let cleanupPromise: Promise<void> | null = null;
   const cleanup = (): Promise<void> => {
     if (cleanupPromise) return cleanupPromise;
     cleanupPromise = (async () => {
@@ -729,6 +949,7 @@ async function bootstrapElectronApp(): Promise<void> {
       unsubPtyExit();
       unsubAgent();
       unsubPreview();
+      activeNotifications.clear();
       try {
         globalShortcut.unregisterAll();
       } catch {
@@ -774,19 +995,29 @@ async function bootstrapElectronApp(): Promise<void> {
 
   applySystemSettings(await runtime.settingsGet());
 
-  await createMainWindow();
+  let wasOpenedAsHidden = false;
+  try {
+    wasOpenedAsHidden = Boolean(app.getLoginItemSettings?.()?.wasOpenedAsHidden);
+  } catch {
+    wasOpenedAsHidden = false;
+  }
+  const startHidden = shouldStartWindowHidden(
+    process.argv,
+    wasOpenedAsHidden,
+    trayEnabled && Boolean(tray)
+  );
+  await createMainWindow({ startHidden });
 
   app.on("activate", () => {
     void showOrCreateWindow();
   });
 
   app.on("before-quit", (event) => {
-    if (isQuitting) return;
-    isQuitting = true;
-    event.preventDefault();
-    void cleanup().finally(() => {
-      app.exit(0);
-    });
+    quitLifecycle.onBeforeQuit(event);
+  });
+
+  (app as unknown as NodeJS.EventEmitter).on("session-end", () => {
+    void quitLifecycle.onSessionEnd();
   });
 
   app.on("window-all-closed", () => {

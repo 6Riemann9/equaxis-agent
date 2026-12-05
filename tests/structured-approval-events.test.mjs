@@ -290,13 +290,19 @@ test("requestToolApproval 在调用 select 前通过 setStatus 发送结构化�
   });
 
   assert.equal(res.approved, true);
-  assert.equal(timeline.length, 3);
+  assert.equal(timeline.length, 4);
   assert.equal(timeline[0].op, "setStatus");
   assert.equal(timeline[0].key, EQUAXIS_PROTOCOL_EVENT_STATUS_KEY);
   assert.equal(timeline[1].op, "select");
   assert.equal(timeline[2].op, "setStatus");
   assert.equal(timeline[2].key, EQUAXIS_PROTOCOL_EVENT_STATUS_KEY);
-  assert.equal(timeline[2].text, undefined);
+  const resolved = parseStructuredApprovalStatus(timeline[2].key, timeline[2].text);
+  assert.equal(resolved?.kind, "approval.resolved");
+  assert.equal(resolved?.approvalId, "tc-flow-1");
+  assert.equal(resolved?.outcome, "approved");
+  assert.equal(timeline[3].op, "setStatus");
+  assert.equal(timeline[3].key, EQUAXIS_PROTOCOL_EVENT_STATUS_KEY);
+  assert.equal(timeline[3].text, undefined);
 
   const parsed = parseStructuredApprovalStatus(timeline[0].key, timeline[0].text);
   assert.ok(parsed);
@@ -339,7 +345,11 @@ test("requestToolApproval 在调用 select 前通过 setStatus 发送结构化�
   assert.equal(errTimeline[0].op, "setStatus");
   assert.equal(typeof errTimeline[0].text, "string");
   assert.equal(errTimeline[2].op, "setStatus");
-  assert.equal(errTimeline[2].text, undefined);
+  const errResolved = parseStructuredApprovalStatus(errTimeline[2].key, errTimeline[2].text);
+  assert.equal(errResolved?.kind, "approval.resolved");
+  assert.equal(errResolved?.outcome, "cancelled");
+  assert.equal(errTimeline[3].op, "setStatus");
+  assert.equal(errTimeline[3].text, undefined);
 });
 
 test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sandbox.escalation 结构化状态并在结束后清理", async (t) => {

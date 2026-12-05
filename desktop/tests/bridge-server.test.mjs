@@ -313,12 +313,12 @@ rl.on("line", (line) => {
   if (msg.type === "prompt") {
     process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
-    // 1. 普通请求（在 auto 模式下自动放行）
+    // 1. 中风险普通请求（在 auto 模式下自动放行）
     process.stdout.write(JSON.stringify({
       type: "extension_ui_request",
       id: "req-normal-1",
       method: "confirm",
-      title: "[approval:tc-norm-1] Run npm test",
+      title: "[approval:tc-norm-1] Medium-risk bash action: Run npm test",
       message: "Allow running safe unit test?"
     }) + "\\n");
     // 2. 沙箱提权请求（即使在 auto 模式下也必须阻塞等待人工审批）

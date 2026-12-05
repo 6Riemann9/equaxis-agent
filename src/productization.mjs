@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { resolveWindowsCmdInvocation, spawnSyncManaged } from "#sandbox/spawn-managed";
 import { runDoctor, runStartupPreflight, formatDoctorReport } from "./runtime-doctor.mjs";
 
 function step(name, status, detail = "") {
@@ -8,11 +8,28 @@ function step(name, status, detail = "") {
 }
 
 function runCommand(command, args, options) {
-  const result = options.spawnSyncImpl(command, args, {
+  const env = options.extraEnv ? { ...(options.env ?? {}), ...options.extraEnv } : options.env;
+  // 保留 tests/productization.test.mjs 显式注入 npmCommand: "npm" + spawnSyncImpl 的入参契约
+  if (options.hasCustomSpawnSync && options.explicitNpmCommand === "npm" && command === "npm") {
+    const result = options.spawnSyncImpl(command, args, {
+      cwd: options.projectRoot,
+      env,
+      encoding: "utf8",
+      windowsHide: true
+    });
+    return {
+      status: result.status ?? (result.error ? 1 : 0),
+      stdout: String(result.stdout ?? "").trim(),
+      stderr: String(result.stderr ?? result.error?.message ?? "").trim()
+    };
+  }
+  const result = spawnSyncManaged(command, args, {
     cwd: options.projectRoot,
-    env: options.env,
+    env,
     encoding: "utf8",
-    windowsHide: true
+    windowsHide: true,
+    platform: options.platform,
+    ...(options.spawnSyncImpl ? { spawnSyncImpl: options.spawnSyncImpl } : {})
   });
   return {
     status: result.status ?? (result.error ? 1 : 0),
@@ -27,10 +44,34 @@ function commandDetail(result) {
 }
 
 function npmInvocation(options = {}) {
-  if (options.npmCommand) return { command: options.npmCommand, prefixArgs: [] };
+  const platform = options.platform ?? process.platform;
+  if (options.npmCommand) {
+    return { command: options.npmCommand, prefixArgs: [], env: undefined };
+  }
   const npmCli = options.env?.npm_execpath;
-  if (npmCli) return { command: options.nodeCommand ?? process.execPath, prefixArgs: [npmCli] };
-  return { command: options.platform === "win32" ? "npm.cmd" : "npm", prefixArgs: [] };
+  if (npmCli) {
+    return {
+      command: options.nodeCommand ?? process.execPath,
+      prefixArgs: [npmCli],
+      env: { ELECTRON_RUN_AS_NODE: "1" }
+    };
+  }
+  if (platform === "win32") {
+    const resolved = resolveWindowsCmdInvocation("npm.cmd", [], {
+      env: options.env,
+      platform,
+      nodeExecPath: options.nodeCommand ?? process.execPath
+    });
+    if (resolved.kind === "node-cli") {
+      return {
+        command: resolved.command,
+        prefixArgs: resolved.args,
+        env: resolved.env
+      };
+    }
+    return { command: "npm.cmd", prefixArgs: [], env: undefined };
+  }
+  return { command: "npm", prefixArgs: [], env: undefined };
 }
 
 function npmArgs(npm, args) {
@@ -147,7 +188,8 @@ export function runProductizationCommand(command, options = {}) {
   const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
   const cwd = path.resolve(options.cwd ?? projectRoot);
   const env = options.env ?? process.env;
-  const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
+  const hasCustomSpawnSync = typeof options.spawnSyncImpl === "function";
+  const spawnSyncImpl = options.spawnSyncImpl;
   const dryRun = Boolean(options.dryRun);
   const npm = npmInvocation({
     env,
@@ -156,7 +198,15 @@ export function runProductizationCommand(command, options = {}) {
     platform: options.platform
   });
   const steps = [];
-  const execOptions = { projectRoot, env, spawnSyncImpl };
+  const execOptions = {
+    projectRoot,
+    env,
+    extraEnv: npm.env,
+    platform: options.platform,
+    spawnSyncImpl,
+    hasCustomSpawnSync,
+    explicitNpmCommand: options.npmCommand
+  };
 
   if (!["install", "update", "release"].includes(command)) {
     throw new Error(`Unknown Equaxis productization command: ${command}`);

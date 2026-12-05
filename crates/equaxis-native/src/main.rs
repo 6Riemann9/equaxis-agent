@@ -8,7 +8,7 @@ mod windows_sandbox;
 use pty_engine::{PtyEvent, PtyEventSink, PtyManager};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{self, BufRead, BufReader, IsTerminal, Stdout, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use windows_sandbox::{SandboxEvent, SandboxEventSink, SandboxManager};
 
@@ -89,13 +89,20 @@ struct RpcEventFrame<T: Serialize> {
 
 #[derive(Clone)]
 struct RpcWriter {
-    stdout: Arc<Mutex<Stdout>>,
+    out: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
 impl RpcWriter {
     fn new() -> Self {
         Self {
-            stdout: Arc::new(Mutex::new(io::stdout())),
+            out: Arc::new(Mutex::new(Box::new(io::stdout()))),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_writer<W: Write + Send + 'static>(writer: W) -> Self {
+        Self {
+            out: Arc::new(Mutex::new(Box::new(writer))),
         }
     }
 
@@ -103,7 +110,7 @@ impl RpcWriter {
         let Ok(line) = serde_json::to_string(payload) else {
             return;
         };
-        if let Ok(mut out) = self.stdout.lock() {
+        if let Ok(mut out) = self.out.lock() {
             if out.write_all(line.as_bytes()).is_err() {
                 return;
             }
@@ -201,6 +208,133 @@ fn respond_with_result(writer: &RpcWriter, id: Value, res: Result<Value, String>
 
 const MAX_RPC_WORKERS: usize = 24;
 const MAX_RPC_QUEUE: usize = 256;
+const MALFORMED_LINE_PREVIEW_CHARS: usize = 160;
+
+fn is_fast_path_method(method: &str) -> bool {
+    matches!(
+        method,
+        "health.ping" | "pty.write" | "pty.resize" | "sandbox.kill"
+    )
+}
+
+fn truncate_log_preview(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = single_line.trim();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if count >= max_chars {
+            out.push_str("...");
+            return out;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn run_ndjson_loop<R: BufRead>(
+    mut reader: R,
+    writer: &RpcWriter,
+    job_tx: &mpsc::SyncSender<RpcJob>,
+    pty: &PtyManager,
+    sandbox: &SandboxManager,
+) {
+    let mut raw_buf = Vec::<u8>::with_capacity(1024);
+
+    loop {
+        raw_buf.clear();
+        match reader.read_until(b'\n', &mut raw_buf) {
+            Ok(0) => break, // 父进程关闭 stdin，正常退出清理
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                eprintln!("[equaxis-native] stdin read error: {}", err);
+                break;
+            }
+        }
+
+        let line = match std::str::from_utf8(&raw_buf) {
+            Ok(s) => s,
+            Err(utf8_err) => {
+                let preview = truncate_log_preview(
+                    &String::from_utf8_lossy(&raw_buf),
+                    MALFORMED_LINE_PREVIEW_CHARS,
+                );
+                eprintln!(
+                    "[equaxis-native] ignoring malformed NDJSON line (invalid UTF-8: {}): {}",
+                    utf8_err, preview
+                );
+                continue;
+            }
+        };
+
+        let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: RpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(parse_err) => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(id) = raw_val.get("id").cloned() {
+                        writer.send_response(RpcResponse {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some(format!("Malformed RPC request: {}", parse_err)),
+                        });
+                        continue;
+                    }
+                }
+                eprintln!(
+                    "[equaxis-native] ignoring malformed NDJSON line ({}): {}",
+                    parse_err,
+                    truncate_log_preview(trimmed, MALFORMED_LINE_PREVIEW_CHARS)
+                );
+                continue;
+            }
+        };
+
+        // 仅将无阻塞/需要严格串行保序的快路径保留在主循环：
+        // health.ping、无阻塞有界入队的 pty.write、连续 pty.resize（避免线程池乱序）、以及立即杀作业的 sandbox.kill；
+        // 其余阻塞/重负载 RPC 全部进入有界线程池，既防止死锁也避免无上限创建线程。
+        if is_fast_path_method(req.method.as_str()) {
+            let res = dispatch_request(&req.method, req.params, pty, sandbox);
+            respond_with_result(writer, req.id, res);
+            continue;
+        }
+
+        match job_tx.try_send(RpcJob {
+            id: req.id,
+            method: req.method,
+            params: req.params,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(job)) => {
+                respond_with_result(
+                    writer,
+                    job.id,
+                    Err("Native RPC worker queue full (backpressure)".to_string()),
+                );
+            }
+            Err(mpsc::TrySendError::Disconnected(job)) => {
+                respond_with_result(
+                    writer,
+                    job.id,
+                    Err("Native RPC worker pool stopped".to_string()),
+                );
+            }
+        }
+    }
+}
 
 struct RpcJob {
     id: Value,
@@ -295,66 +429,7 @@ fn main() {
 
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
-
-    for line_res in reader.lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let req: RpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(parse_err) => {
-                if let Ok(raw_val) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(id) = raw_val.get("id").cloned() {
-                        writer.send_response(RpcResponse {
-                            id,
-                            ok: false,
-                            result: None,
-                            error: Some(format!("Malformed RPC request: {}", parse_err)),
-                        });
-                        continue;
-                    }
-                }
-                eprintln!("[equaxis-native] ignoring malformed NDJSON line: {}", parse_err);
-                continue;
-            }
-        };
-
-        // 仅将无阻塞快路径保留在主循环：health.ping、无阻塞有界入队的 pty.write、以及立即杀作业的 sandbox.kill；
-        // 其余阻塞/重负载 RPC 全部进入有界线程池，既防止死锁也避免无上限创建线程。
-        if matches!(req.method.as_str(), "health.ping" | "pty.write" | "sandbox.kill") {
-            let res = dispatch_request(&req.method, req.params, &pty, &sandbox);
-            respond_with_result(&writer, req.id, res);
-            continue;
-        }
-
-        match job_tx.try_send(RpcJob {
-            id: req.id,
-            method: req.method,
-            params: req.params,
-        }) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(job)) => {
-                respond_with_result(
-                    &writer,
-                    job.id,
-                    Err("Native RPC worker queue full (backpressure)".to_string()),
-                );
-            }
-            Err(mpsc::TrySendError::Disconnected(job)) => {
-                respond_with_result(
-                    &writer,
-                    job.id,
-                    Err("Native RPC worker pool stopped".to_string()),
-                );
-            }
-        }
-    }
+    run_ndjson_loop(reader, &writer, &job_tx, &pty, &sandbox);
 
     // 父进程关闭 stdin 时先终止在途 PTY 与沙箱作业，再退出并等待有限线程池排空。
     pty.kill_all();
@@ -541,5 +616,92 @@ mod tests {
         let notice = format_interactive_notice();
         assert!(notice.contains("Equaxis Desktop"));
         assert!(notice.contains("health.ping"));
+    }
+
+    #[test]
+    fn fast_path_includes_pty_resize_and_loop_tolerates_eintr_and_malformed_lines() {
+        assert!(is_fast_path_method("health.ping"));
+        assert!(is_fast_path_method("pty.write"));
+        assert!(is_fast_path_method("pty.resize"));
+        assert!(is_fast_path_method("sandbox.kill"));
+        assert!(!is_fast_path_method("fs.search"));
+
+        let long_text = "x".repeat(200);
+        let preview = truncate_log_preview(&long_text, 32);
+        assert_eq!(preview.len(), 35);
+        assert!(preview.ends_with("..."));
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        enum Step {
+            Err(io::ErrorKind),
+            Bytes(&'static [u8]),
+        }
+        struct ScriptedReader {
+            steps: std::collections::VecDeque<Step>,
+        }
+        impl io::Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Step::Err(kind)) => Err(io::Error::new(kind, "injected error")),
+                    Some(Step::Bytes(data)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let out_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_bytes)));
+        let pty = test_pty();
+        let sbx = test_sandbox();
+        let (job_tx, _rx) = mpsc::sync_channel::<RpcJob>(8);
+
+        let reader = BufReader::new(ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Step::Err(io::ErrorKind::Interrupted),
+                Step::Bytes(b"not-json-at-all\n"),
+                Step::Bytes(b"\xff\xfe\xfd\n"),
+                Step::Bytes(b"\xef\xbb\xbf{\"id\":42,\"method\":\"health.ping\"}\n"),
+                Step::Bytes(b"{\"id\":43}\n"),
+            ]),
+        });
+
+        run_ndjson_loop(reader, &writer, &job_tx, &pty, &sbx);
+
+        let output = String::from_utf8(out_bytes.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid JSON response"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["id"], Value::from(42));
+        assert_eq!(lines[0]["ok"], Value::Bool(true));
+        assert_eq!(lines[1]["id"], Value::from(43));
+        assert_eq!(lines[1]["ok"], Value::Bool(false));
+
+        // 遇到真实读取错误时应退出循环不再继续处理后续输入
+        let out_err = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_err = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_err)));
+        let err_reader = BufReader::new(ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Step::Err(io::ErrorKind::BrokenPipe),
+                Step::Bytes(b"{\"id\":99,\"method\":\"health.ping\"}\n"),
+            ]),
+        });
+        run_ndjson_loop(err_reader, &writer_err, &job_tx, &pty, &sbx);
+        assert!(out_err.lock().unwrap().is_empty());
     }
 }

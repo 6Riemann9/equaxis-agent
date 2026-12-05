@@ -1,9 +1,11 @@
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
   ExecutionEnv,
   ModelDescriptor,
   PermissionMode,
+  SessionApprovalRuleItem,
   SlashCommandItem
 } from "../shared/protocol.js";
 
@@ -66,15 +68,18 @@ export interface AgentBackend {
   compact?(customInstructions?: string): Promise<unknown>;
   setModel?(provider: string, modelId: string): Promise<{ provider: string; id: string } | void>;
   setThinkingLevel?(level: string): Promise<void>;
-  setMode?(mode: PermissionMode): Promise<void>;
+  setMode?(mode: PermissionMode): Promise<boolean | void>;
+  isPermissionModeSynced?(): boolean;
   getState(): Promise<AgentBackendState>;
   getAvailableModels?(): Promise<ModelDescriptor[]>;
   getCommands?(): Promise<SlashCommandItem[]>;
   getStderr?(): string;
   onEvent(listener: (event: AgentStreamEvent) => void): () => void;
   onExit?(listener: (info: AgentBackendExitEvent) => void): () => void;
-  resolveApprovalDialog?(approvalId: string, decision: "approve" | "deny"): boolean;
+  resolveApprovalDialog?(approvalId: string, decision: ApprovalDecision): boolean;
   getPendingApprovals?(): ApprovalItem[];
+  listSessionApprovalRules?(): SessionApprovalRuleItem[];
+  revokeSessionApprovalRule?(idOrSignature?: string): number | Promise<number>;
 }
 
 export interface AgentBackendFactoryContext {

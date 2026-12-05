@@ -1453,7 +1453,21 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             break;
           }
           case "approval_resolved": {
+            const removed = state.approvals.find((a) => a.id === event.id);
             nextApprovals = state.approvals.filter((a) => a.id !== event.id);
+            if (event.outcome === "timeout") {
+              const targetName = removed?.toolName ? ` (${removed.toolName})` : "";
+              const reasonText = event.reason ? `：${event.reason}` : "";
+              nextMessages = [
+                ...prevMessages,
+                {
+                  id: makeLocalId("approval-timeout"),
+                  role: "system",
+                  text: `审批已超时${targetName}${reasonText}`,
+                  timestamp: Date.now()
+                }
+              ];
+            }
             break;
           }
           case "agent_end": {
@@ -1466,8 +1480,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           }
         }
 
-        const isMessageUpdate =
-          event.type !== "approval_requested" && event.type !== "approval_resolved";
+        const isMessageUpdate = nextMessages !== prevMessages;
         const cache = commitSessionCacheUpdate({
           state,
           sessionId,
@@ -1568,11 +1581,12 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       if (
         event.type === "approval_requested" ||
         event.type === "approval_resolved" ||
-        (event.type === "system_notice" && /approval/i.test(event.message))
+        (event.type === "system_notice" && /approval|审批/i.test(event.message))
       ) {
         const currentCwd = get().cwd;
         if (currentCwd) {
-          void getDesktopClient()
+          const client = getDesktopClient();
+          void client
             .approvalsList({ cwd: currentCwd })
             .then((approvals) => {
               if (get().cwd === currentCwd) {
@@ -1580,6 +1594,19 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
               }
             })
             .catch(() => undefined);
+          if (
+            event.type === "approval_resolved" &&
+            typeof client.sessionApprovalRulesList === "function"
+          ) {
+            void client
+              .sessionApprovalRulesList({ cwd: currentCwd, sessionId })
+              .then((sessionApprovalRules) => {
+                if (get().cwd === currentCwd) {
+                  set({ sessionApprovalRules });
+                }
+              })
+              .catch(() => undefined);
+          }
         }
       }
 

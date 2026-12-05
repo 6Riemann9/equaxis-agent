@@ -3,6 +3,7 @@ import path from "node:path";
 import type {
   AgentEventsDeltaPayload,
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
   BackgroundApprovalItem,
   BackgroundApprovalResolveInput,
@@ -70,6 +71,7 @@ import type {
   RegisteredProjectItem,
   ScheduledRunHistoryResult,
   ScheduledTaskItem,
+  SessionApprovalRuleItem,
   SessionDetailPayload,
   SessionExportResult,
   SessionMetaOverride,
@@ -995,10 +997,39 @@ export class DesktopRuntime {
   async approvalsResolve(params: {
     cwd: string;
     id: string;
-    decision: "approve" | "deny";
-  }): Promise<{ ok: boolean }> {
+    decision: ApprovalDecision;
+    sessionId?: string;
+  }): Promise<{ ok: boolean; rememberedRule?: SessionApprovalRuleItem }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
-    return await this.services.approvalsResolve(cwd, params.id, params.decision);
+    const res = await this.services.approvalsResolve(cwd, params.id, params.decision);
+    const rememberedRule =
+      params.decision === "approve_session"
+        ? this.agentBridge.listSessionApprovalRules(params.sessionId, cwd).at(-1)
+        : undefined;
+    return { ok: res.ok, ...(rememberedRule ? { rememberedRule } : {}) };
+  }
+
+  async sessionApprovalRulesList(params: {
+    sessionId?: string;
+    cwd?: string;
+  }): Promise<SessionApprovalRuleItem[]> {
+    const cwd = params.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : undefined;
+    return this.agentBridge.listSessionApprovalRules(params.sessionId, cwd);
+  }
+
+  async sessionApprovalRulesRevoke(params: {
+    sessionId?: string;
+    cwd?: string;
+    id?: string;
+    signature?: string;
+  }): Promise<{ ok: boolean; removed: number; rules: SessionApprovalRuleItem[] }> {
+    const cwd = params.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : undefined;
+    return await this.agentBridge.revokeSessionApprovalRule({
+      sessionId: params.sessionId,
+      cwd,
+      id: params.id,
+      signature: params.signature
+    });
   }
 
   private readCurrentSettings(): DesktopSettings {
@@ -2035,6 +2066,8 @@ export class DesktopRuntime {
     memoryEntity: (params) => this.memoryEntity(params),
     approvalsList: (params) => this.approvalsList(params),
     approvalsResolve: (params) => this.approvalsResolve(params),
+    sessionApprovalRulesList: (params) => this.sessionApprovalRulesList(params),
+    sessionApprovalRulesRevoke: (params) => this.sessionApprovalRulesRevoke(params),
     previewState: (params) => this.previewState(params),
     previewStart: (params) => this.previewStart(params),
     previewStop: (params) => this.previewStop(params),

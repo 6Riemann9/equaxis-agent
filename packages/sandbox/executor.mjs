@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   createEscalationRequest,
   createSandboxSpec,
@@ -835,15 +836,18 @@ export async function executeInSandbox(
           }
         }
 
+        const stdoutDecoder = new StringDecoder("utf8");
+        const stderrDecoder = new StringDecoder("utf8");
+
         child.stdout?.on?.("data", (chunk) => {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-          stdout += buf.toString("utf8");
+          stdout += stdoutDecoder.write(buf);
           if (typeof onData === "function") onData(buf);
         });
 
         child.stderr?.on?.("data", (chunk) => {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-          stderr += buf.toString("utf8");
+          stderr += stderrDecoder.write(buf);
           if (typeof onData === "function") onData(buf);
         });
 
@@ -857,6 +861,8 @@ export async function executeInSandbox(
         child.once?.("close", (code, sig) => {
           if (settled) return;
           settled = true;
+          stdout += stdoutDecoder.end();
+          stderr += stderrDecoder.end();
           cleanupListeners();
           resolve({
             exitCode: typeof code === "number" ? code : 1,

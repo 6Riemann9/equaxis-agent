@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  ApprovalDecision,
   ApprovalItem,
   CompanionBudgetSummary,
   CompanionFeedEntry,
@@ -251,7 +252,7 @@ export class EquaxisServices {
   private onApprovalResolvedCallback?: (event: {
     cwd: string;
     id: string;
-    decision: "approve" | "deny";
+    decision: ApprovalDecision;
   }) => void;
 
   constructor(options: { repoRoot?: string } = {}) {
@@ -263,7 +264,7 @@ export class EquaxisServices {
   }
 
   onApprovalResolved(
-    cb: (event: { cwd: string; id: string; decision: "approve" | "deny" }) => void
+    cb: (event: { cwd: string; id: string; decision: ApprovalDecision }) => void
   ): void {
     this.onApprovalResolvedCallback = cb;
   }
@@ -573,13 +574,14 @@ export class EquaxisServices {
   async approvalsResolve(
     cwd: string,
     id: string,
-    decision: "approve" | "deny"
+    decision: ApprovalDecision
   ): Promise<{ ok: boolean }> {
     const resolvedCwd = path.resolve(cwd);
     const config = await this.loadConfigSafe(resolvedCwd);
     const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
     const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
-    mod.writeApprovalDecision(resolvedCwd, traceDir, id, decision);
+    const queueDecision: "approve" | "deny" = decision === "approve_session" ? "approve" : decision;
+    mod.writeApprovalDecision(resolvedCwd, traceDir, id, queueDecision);
     this.harnessCache.delete(resolvedCwd);
     this.onApprovalResolvedCallback?.({ cwd: resolvedCwd, id, decision });
     return { ok: true };
