@@ -42,6 +42,10 @@ import type {
   SidebarView,
   SlashCommandItem,
   SshHostEntry,
+  SwarmBoardMessage,
+  SwarmOverviewSnapshot,
+  SwarmWorktreeDiffResult,
+  SwarmWorktreeMergeResult,
   TaskItemUpdatePatch,
   ThemePreference,
   TopNavMode,
@@ -479,6 +483,51 @@ export interface TodosSlice {
   clearSessionTasks: (sessionId: string, cwdOverride?: string) => Promise<boolean>;
 }
 
+/** Swarm 多智能体协同状态切片 */
+export interface SwarmSlice {
+  swarmsById: Record<string, SwarmOverviewSnapshot>;
+  activeSwarmId: string | null;
+  selectedWorkerDiff: SwarmWorktreeDiffResult | null;
+  swarmLoading: boolean;
+  swarmError: string | null;
+  setActiveSwarmId: (swarmId: string | null) => void;
+  clearSelectedWorkerDiff: () => void;
+  applySwarmUpdate: (overview: SwarmOverviewSnapshot) => void;
+  appendSwarmBoardMessage: (swarmId: string, message: SwarmBoardMessage) => void;
+  loadSwarmsList: (cwdOverride?: string) => Promise<SwarmOverviewSnapshot[]>;
+  loadSwarmOverview: (swarmId: string, cwdOverride?: string) => Promise<SwarmOverviewSnapshot | null>;
+  postSwarmMessage: (input: {
+    swarmId: string;
+    text: string;
+    agent?: string;
+    cwd?: string;
+  }) => Promise<SwarmBoardMessage | null>;
+  switchSwarmWorkerModel: (input: {
+    swarmId: string;
+    workerName: string;
+    model: string;
+    cwd?: string;
+  }) => Promise<SwarmOverviewSnapshot | null>;
+  killSwarmWorker: (input: {
+    swarmId: string;
+    workerName: string;
+    force?: boolean;
+    cwd?: string;
+  }) => Promise<{ ok: boolean; error?: string; blockedByDirty?: boolean }>;
+  loadSwarmWorktreeDiff: (input: {
+    swarmId: string;
+    workerName: string;
+    cwd?: string;
+  }) => Promise<SwarmWorktreeDiffResult | null>;
+  mergeSwarmWorktree: (input: {
+    swarmId: string;
+    workerName: string;
+    targetBranch?: string;
+    dryRun?: boolean;
+    cwd?: string;
+  }) => Promise<SwarmWorktreeMergeResult | null>;
+}
+
 /** 顶层应用启动与跨 Slice 初始化接口 */
 export interface AppBootstrapSlice {
   bootstrapping: boolean;
@@ -496,6 +545,7 @@ export type DesktopStoreState = LayoutSlice &
   SessionSlice &
   GovernanceSlice &
   TodosSlice &
+  SwarmSlice &
   AppBootstrapSlice;
 
 export type DesktopState = DesktopStoreState;

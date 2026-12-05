@@ -1512,12 +1512,17 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           get().applyTodoGraph(sessionId, event.graph);
         } else {
           set((state) => ({
-            taskGraphsBySession: {
-              ...state.taskGraphsBySession,
-              [sessionId]: event.graph
-            }
+            taskGraphsBySession: { ...state.taskGraphsBySession, [sessionId]: event.graph }
           }));
         }
+        syncStreamingWatchdog();
+        return;
+      } else if (event.type === "swarm_updated") {
+        get().applySwarmUpdate?.(event.overview);
+        syncStreamingWatchdog();
+        return;
+      } else if (event.type === "swarm_board_message") {
+        get().appendSwarmBoardMessage?.(event.swarmId, event.message);
         syncStreamingWatchdog();
         return;
       }

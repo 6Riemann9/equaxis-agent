@@ -6,6 +6,7 @@
  */
 
 import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/registry.js";
+import type { SwarmBoardMessage, SwarmOverviewSnapshot } from "./protocol/swarm.js";
 import type { SessionTaskGraph } from "./protocol/todos.js";
 import type { ThinkingLevel } from "./thinking-levels.js";
 
@@ -533,7 +534,15 @@ export type AgentStreamEvent =
       reason?: string;
       cursor?: number;
     }
-  | { sessionId: string; type: "todo_updated"; graph: SessionTaskGraph; cursor?: number };
+  | { sessionId: string; type: "todo_updated"; graph: SessionTaskGraph; cursor?: number }
+  | { sessionId: string; type: "swarm_updated"; overview: SwarmOverviewSnapshot; cursor?: number }
+  | {
+      sessionId: string;
+      type: "swarm_board_message";
+      swarmId: string;
+      message: SwarmBoardMessage;
+      cursor?: number;
+    };
 
 export type CursoredAgentStreamEvent = AgentStreamEvent & {
   cursor: number;
@@ -736,7 +745,8 @@ export type WorkspacePaneId =
   | "terminal"
   | "preview"
   | "sidechat"
-  | "inspector";
+  | "inspector"
+  | "swarm";
 
 export type VerbosityMode = "normal" | "verbose" | "summary";
 
@@ -747,6 +757,7 @@ export type ToolPolicyDecision = "allow" | "ask" | "block";
 export type ConnectorPolicyMap = Record<string, ToolPolicyDecision>;
 
 export * from "./protocol/companion.js";
+export * from "./protocol/swarm.js";
 export * from "./protocol/todos.js";
 
 export interface FileWriteResult {
@@ -1338,7 +1349,7 @@ export interface ModelProviderSummary {
   builtinModelCount: number;
 }
 
-export type ModelSlotId = "main" | "dream" | "advisor";
+export type ModelSlotId = "main" | "dream" | "advisor" | "planner" | "worker";
 
 export interface ModelSlotSummary {
   slot: ModelSlotId;

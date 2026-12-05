@@ -1,0 +1,669 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { checkFileSizes, countFileLines } from "../../scripts/check-file-size.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
+
+// Windows 下临时编译目录必须建在 desktop/node_modules/.cache/ 下，严禁使用 os.tmpdir()
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const cacheDir = fs.mkdtempSync(path.join(cacheBaseDir, `equaxis-swarm-ui-test-${process.pid}-`));
+
+after(() => {
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // 清理临时缓存目录失败时静默忽略
+  }
+});
+
+function readLinesCount(relPathFromRepo) {
+  const fullPath = path.join(repoRoot, relPathFromRepo);
+  return countFileLines(fs.readFileSync(fullPath, "utf8"));
+}
+
+let compiledPromise = null;
+async function loadCompiledModules() {
+  if (!compiledPromise) {
+    compiledPromise = (async () => {
+      const uiOutDir = path.join(cacheDir, "ui");
+      const mainOutDir = path.join(cacheDir, "main");
+      fs.mkdirSync(uiOutDir, { recursive: true });
+      fs.mkdirSync(mainOutDir, { recursive: true });
+
+      const zustandWrapperPlugin = {
+        name: "zustand-ssr-live-state",
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^zustand$/ }, (args) => {
+            if (args.namespace === "zustand-wrapper") {
+              return { path: "zustand", external: true };
+            }
+            return { path: "zustand", namespace: "zustand-wrapper" };
+          });
+          buildApi.onLoad({ filter: /.*/, namespace: "zustand-wrapper" }, () => ({
+            contents: `
+              import { create as realCreate } from "zustand";
+              export * from "zustand";
+              export const create = (fn) => {
+                if (typeof fn !== "function") {
+                  return (inner) => create(inner);
+                }
+                return realCreate((set, get, api) => {
+                  api.getInitialState = () => api.getState();
+                  return fn(set, get, api);
+                });
+              };
+            `,
+            loader: "js"
+          }));
+        }
+      };
+
+      await Promise.all([
+        build({
+          stdin: {
+            contents: [
+              'export { SwarmOverviewPane } from "./src/renderer/components/SwarmOverviewPane.tsx";',
+              'export { SwarmRosterList } from "./src/renderer/components/swarm/SwarmRosterList.tsx";',
+              'export { SwarmBoardFeed } from "./src/renderer/components/swarm/SwarmBoardFeed.tsx";',
+              'export { SwarmWorktreeDrawer } from "./src/renderer/components/swarm/SwarmWorktreeDrawer.tsx";',
+              'export { computeDropTarget, getZoneLabel } from "./src/renderer/lib/pane-drop-target.ts";',
+              'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
+              'export { createSwarmSlice } from "./src/renderer/store/slices/swarm-slice.ts";',
+              'export { SWARM_RPC_METHODS } from "./src/shared/rpc/domains/swarm.ts";'
+            ].join("\n"),
+            resolveDir: desktopRoot,
+            loader: "ts"
+          },
+          outfile: path.join(uiOutDir, "bundle.mjs"),
+          bundle: true,
+          platform: "browser",
+          format: "esm",
+          target: "es2022",
+          tsconfig: path.join(desktopRoot, "tsconfig.json"),
+          plugins: [zustandWrapperPlugin],
+          external: ["react", "react/*", "react-dom", "react-dom/*", "lucide-react", "zustand", "zustand/*"],
+          logLevel: "silent"
+        }),
+        build({
+          entryPoints: {
+            "equaxis-event-router": path.join(desktopRoot, "src", "main", "equaxis-event-router.ts"),
+            "pi-rpc-adapter": path.join(desktopRoot, "src", "main", "pi-rpc-adapter.ts")
+          },
+          outdir: mainOutDir,
+          outExtension: { ".js": ".mjs" },
+          bundle: true,
+          splitting: false,
+          platform: "node",
+          format: "esm",
+          target: "node22",
+          external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+          logLevel: "silent"
+        })
+      ]);
+
+      const [uiMod, routerMod, adapterMod] = await Promise.all([
+        import(pathToFileURL(path.join(uiOutDir, "bundle.mjs")).href),
+        import(pathToFileURL(path.join(mainOutDir, "equaxis-event-router.mjs")).href),
+        import(pathToFileURL(path.join(mainOutDir, "pi-rpc-adapter.mjs")).href)
+      ]);
+      return { uiMod, routerMod, adapterMod };
+    })();
+  }
+  return await compiledPromise;
+}
+
+function makeSampleSwarm(overrides = {}) {
+  return {
+    swarmId: "swarm-wave2-demo",
+    cwd: repoRoot,
+    title: "Wave 2 Swarm 并行攻坚",
+    status: "active",
+    headSeq: 4,
+    totalCostUsd: 0.1425,
+    budgetUsd: 2.0,
+    costBrakeTriggered: false,
+    updatedAt: "2026-12-06T00:20:00.000Z",
+    plan: {
+      title: "Equaxis Swarm 四联交互控制台",
+      objective: "并行落地协议路由、Store 状态机与桌面交互工作台",
+      threads: [
+        { id: "th-1", title: "协议与事件路由", status: "completed", owner: "parser", summary: "swarm.update 规范化通过" },
+        { id: "th-2", title: "四联交互看板 UI", status: "in_progress", owner: "ui-builder", summary: "渲染 Worker 与 Board" }
+      ]
+    },
+    workers: [
+      {
+        name: "parser",
+        state: "waiting",
+        model: "anthropic/claude-sonnet-4-5",
+        workspaceMode: "worktree",
+        worktreeBranch: "swarm/parser-feat",
+        dirty: true,
+        changedFilesCount: 3,
+        addedLines: 96,
+        removedLines: 14,
+        totalCostUsd: 0.0812,
+        turns: 5,
+        taskSummary: "完成协议解析与单测",
+        parent: "coordinator",
+        depth: 1
+      },
+      {
+        name: "ui-builder",
+        state: "working",
+        model: "magpie/auto/glm-5.3-flash",
+        workspaceMode: "inherit",
+        totalCostUsd: 0.0413,
+        turns: 3,
+        waitingOn: ["parser"],
+        taskSummary: "构建 SwarmOverviewPane 组件",
+        parent: "coordinator",
+        depth: 1
+      },
+      {
+        name: "verifier",
+        state: "stopped",
+        model: "openai/gpt-4.1",
+        workspaceMode: "inherit",
+        totalCostUsd: 0.02,
+        turns: 1,
+        taskSummary: "待命核验构建产物"
+      },
+      {
+        name: "legacy-helper",
+        state: "killed",
+        model: "openai/gpt-4.1-mini",
+        workspaceMode: "inherit",
+        parent: "parser",
+        depth: 2,
+        totalCostUsd: 0
+      }
+    ],
+    board: [
+      {
+        seq: 1,
+        swarmId: "swarm-wave2-demo",
+        agent: "coordinator",
+        text: "@parser 请先行完成协议类型定义并在完成时同步 @ui-builder",
+        time: "2026-12-06T00:10:00.000Z",
+        mentions: ["parser", "ui-builder"],
+        msgKind: "brief"
+      },
+      {
+        seq: 2,
+        swarmId: "swarm-wave2-demo",
+        agent: "parser",
+        text: "@ui-builder [done] 协议类型已合入，请开始构建看板",
+        time: "2026-12-06T00:15:00.000Z",
+        mentions: ["ui-builder"],
+        msgKind: "done"
+      }
+    ],
+    ...overrides
+  };
+}
+
+function makeSampleDiff(overrides = {}) {
+  return {
+    ok: true,
+    swarmId: "swarm-wave2-demo",
+    workerName: "parser",
+    worktreeBranch: "swarm/parser-feat",
+    baseBranch: "main",
+    dirty: true,
+    hasConflicts: false,
+    conflictFiles: [],
+    added: 2,
+    removed: 1,
+    files: [
+      {
+        path: "desktop/src/shared/protocol/swarm.ts",
+        status: "modified",
+        added: 2,
+        removed: 1,
+        binary: false,
+        hunks: [
+          {
+            header: "@@ -1,3 +1,4 @@",
+            oldStart: 1,
+            oldLines: 3,
+            newStart: 1,
+            newLines: 4,
+            lines: [
+              { type: "context", oldLine: 1, newLine: 1, content: "export type SwarmWorkerState =" },
+              { type: "del", oldLine: 2, newLine: null, content: '  | "idle";' },
+              { type: "add", oldLine: null, newLine: 2, content: '  | "working"' },
+              { type: "add", oldLine: null, newLine: 3, content: '  | "waiting";' }
+            ]
+          }
+        ]
+      }
+    ],
+    ...overrides
+  };
+}
+
+test("800 行基线棘轮与关键文件行数限制全部严格达标", () => {
+  const codeWorkspaceLines = readLinesCount("desktop/src/renderer/components/CodeWorkspace.tsx");
+  const protocolLines = readLinesCount("desktop/src/shared/protocol.ts");
+  const miniRailLines = readLinesCount("desktop/src/renderer/components/MiniPaneRail.tsx");
+  const sessionSliceLines = readLinesCount("desktop/src/renderer/store/slices/session-slice.ts");
+  const routerLines = readLinesCount("desktop/src/main/equaxis-event-router.ts");
+
+  assert.ok(codeWorkspaceLines <= 1668, `CodeWorkspace.tsx (${codeWorkspaceLines}) 必须 <= 1668`);
+  assert.ok(protocolLines <= 1679, `protocol.ts (${protocolLines}) 必须 <= 1679`);
+  assert.ok(miniRailLines <= 1493, `MiniPaneRail.tsx (${miniRailLines}) 必须 <= 1493`);
+  assert.ok(sessionSliceLines <= 2063, `session-slice.ts (${sessionSliceLines}) 必须 <= 2063`);
+  assert.ok(routerLines < 400, `equaxis-event-router.ts (${routerLines}) 必须 < 400`);
+
+  const limits = [
+    ["desktop/src/shared/protocol/swarm.ts", 220],
+    ["desktop/src/shared/rpc/domains/swarm.ts", 120],
+    ["desktop/src/renderer/store/slices/swarm-slice.ts", 240],
+    ["desktop/src/renderer/lib/pane-drop-target.ts", 220],
+    ["desktop/src/renderer/components/SwarmOverviewPane.tsx", 350],
+    ["desktop/src/renderer/components/swarm/SwarmRosterList.tsx", 800],
+    ["desktop/src/renderer/components/swarm/SwarmBoardFeed.tsx", 800],
+    ["desktop/src/renderer/components/swarm/SwarmWorktreeDrawer.tsx", 800]
+  ];
+  for (const [relPath, maxLimit] of limits) {
+    const lines = readLinesCount(relPath);
+    assert.ok(lines > 0 && lines < maxLimit, `${relPath} (${lines}) 必须在 1..${maxLimit - 1} 行以内`);
+  }
+
+  const sizeReport = checkFileSizes({
+    repoRoot,
+    useBaseline: true,
+    baselinePath: path.join(repoRoot, "scripts", "file-size-baseline.json")
+  });
+  assert.equal(
+    sizeReport.ratchet.ok,
+    true,
+    `基线棘轮失败: ${JSON.stringify(sizeReport.ratchet.violations)}`
+  );
+});
+
+test("CodeWorkspace 懒加载 SwarmOverviewPane 且抽离后的 computeDropTarget 工作正常", async () => {
+  const codeWorkspaceSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "CodeWorkspace.tsx"),
+    "utf8"
+  );
+  assert.equal(
+    /^\s*import\s+\{[^}]*\bSwarmOverviewPane\b/m.test(codeWorkspaceSrc),
+    false,
+    "CodeWorkspace.tsx 不得静态导入 SwarmOverviewPane"
+  );
+  assert.match(codeWorkspaceSrc, /const\s+SwarmOverviewPane\s*=\s*React\.lazy\(/);
+  assert.match(codeWorkspaceSrc, /case\s+"swarm":/);
+  assert.match(codeWorkspaceSrc, /workspace-swarm-toggle-btn/);
+
+  const { uiMod } = await loadCompiledModules();
+  const { computeDropTarget, getZoneLabel } = uiMod;
+  const fakeContainer = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 1000, bottom: 800, width: 1000, height: 800 })
+  };
+  const paneEls = new Map([
+    ["chat", { getBoundingClientRect: () => ({ left: 0, top: 0, right: 500, bottom: 800, width: 500, height: 800 }) }]
+  ]);
+  const rootLeft = computeDropTarget(10, 400, "swarm", fakeContainer, paneEls);
+  assert.equal(rootLeft?.zone, "root-left");
+  assert.equal(getZoneLabel("center", "zh"), "交换两个面板位置");
+  const centerChat = computeDropTarget(250, 400, "swarm", fakeContainer, paneEls);
+  assert.equal(centerChat?.targetPane, "chat");
+  assert.equal(centerChat?.zone, "center");
+});
+
+test("equaxis-event-router 正式路由 swarm.update 与 swarm.board_message 并经 PiRpcAdapter 派发", async (t) => {
+  const { routerMod, adapterMod } = await loadCompiledModules();
+  const { routeEquaxisStatusEvent, EQUAXIS_EVENT_STATUS_KEY, EQUAXIS_EVENT_STATUS_PREFIX } = routerMod;
+  const { PiRpcAdapter } = adapterMod;
+
+  const dummyDecoder = {
+    EQUAXIS_PROTOCOL_EVENT_STATUS_KEY: EQUAXIS_EVENT_STATUS_KEY,
+    parseStructuredApprovalStatus: () => null
+  };
+
+  const sample = makeSampleSwarm();
+  const encodedUpdate = `${EQUAXIS_EVENT_STATUS_PREFIX}${JSON.stringify({
+    version: 1,
+    kind: "swarm.update",
+    swarmId: sample.swarmId,
+    title: sample.title,
+    status: sample.status,
+    workers: sample.workers,
+    plan: sample.plan,
+    headSeq: sample.headSeq,
+    totalCostUsd: sample.totalCostUsd
+  })}`;
+  const routedUpdate = routeEquaxisStatusEvent({
+    statusKey: EQUAXIS_EVENT_STATUS_KEY,
+    statusText: encodedUpdate,
+    sessionId: "sess-swarm-1",
+    approvalDecoder: dummyDecoder
+  });
+  assert.equal(routedUpdate.route, "agent_event");
+  assert.equal(routedUpdate.event.type, "swarm_updated");
+  assert.equal(routedUpdate.event.overview.swarmId, "swarm-wave2-demo");
+  assert.equal(routedUpdate.event.overview.workers.length, 4);
+
+  const encodedMsg = `${EQUAXIS_EVENT_STATUS_PREFIX}${JSON.stringify({
+    version: 1,
+    kind: "swarm.board_message",
+    swarmId: sample.swarmId,
+    seq: 3,
+    agent: "ui-builder",
+    text: "@verifier UI 构建完成，请验证",
+    mentions: ["verifier"],
+    msgKind: "done"
+  })}`;
+  const routedMsg = routeEquaxisStatusEvent({
+    statusKey: EQUAXIS_EVENT_STATUS_KEY,
+    statusText: encodedMsg,
+    sessionId: "sess-swarm-1",
+    approvalDecoder: dummyDecoder
+  });
+  assert.equal(routedMsg.route, "agent_event");
+  assert.equal(routedMsg.event.type, "swarm_board_message");
+  assert.equal(routedMsg.event.swarmId, "swarm-wave2-demo");
+  assert.equal(routedMsg.event.message.seq, 3);
+
+  // 缺 swarmId 且 workers 非数组的畸形 swarm.update 严格按 invalid 丢弃
+  const invalidUpdate = routeEquaxisStatusEvent({
+    statusKey: EQUAXIS_EVENT_STATUS_KEY,
+    statusText: `${EQUAXIS_EVENT_STATUS_PREFIX}${JSON.stringify({ version: 1, kind: "swarm.update", workers: 2 })}`,
+    sessionId: "sess-swarm-1",
+    approvalDecoder: dummyDecoder
+  });
+  assert.equal(invalidUpdate.route, "invalid");
+
+  // PiRpcAdapter 端到端转发
+  let listener = null;
+  const fakeRpc = {
+    process: { pid: 0, stdin: { writable: true, destroyed: false, write: () => {} }, once: () => {} },
+    start: async () => {},
+    stop: async () => {},
+    onEvent: (cb) => {
+      listener = cb;
+      return () => {
+        listener = null;
+      };
+    },
+    getStderr: () => "",
+    prompt: async () => "started",
+    abort: async () => {},
+    compact: async () => ({}),
+    setModel: async (provider, id) => ({ provider, id }),
+    setThinkingLevel: async () => {},
+    getState: async () => ({}),
+    getAvailableModels: async () => [],
+    getCommands: async () => []
+  };
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    sandboxed: false,
+    loadPiModule: async () => ({ RpcClient: function () { return fakeRpc; } })
+  });
+  const emitted = [];
+  adapter.onEvent((ev) => emitted.push(ev));
+  t.after(() => adapter.stop());
+
+  await adapter.start({ sessionId: "sess-swarm-rpc", cwd: repoRoot, permissionMode: "default" });
+  listener?.({
+    type: "extension_ui_request",
+    id: "st-swarm-1",
+    method: "setStatus",
+    statusKey: EQUAXIS_EVENT_STATUS_KEY,
+    statusText: encodedUpdate
+  });
+  listener?.({
+    type: "extension_ui_request",
+    id: "st-swarm-2",
+    method: "setStatus",
+    statusKey: EQUAXIS_EVENT_STATUS_KEY,
+    statusText: encodedMsg
+  });
+
+  assert.equal(emitted.some((e) => e.type === "swarm_updated"), true);
+  assert.equal(emitted.some((e) => e.type === "swarm_board_message"), true);
+});
+
+test("SwarmOverviewPane SSR 验证空态、多 Worker 活跃态、消息板与 Worktree 冲突预检态", async () => {
+  const { uiMod } = await loadCompiledModules();
+  const { SwarmOverviewPane, SwarmWorktreeDrawer, SWARM_RPC_METHODS } = uiMod;
+
+  assert.deepEqual(
+    [...SWARM_RPC_METHODS],
+    [
+      "swarmList",
+      "swarmOverview",
+      "swarmBoardRead",
+      "swarmPost",
+      "swarmSwitchModel",
+      "swarmKillWorker",
+      "swarmWorktreeDiff",
+      "swarmWorktreeMerge"
+    ]
+  );
+
+  // 1. 空态验证
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(SwarmOverviewPane, { overview: null, locale: "zh" })
+  );
+  assert.match(emptyHtml, /data-testid="swarm-overview-pane"/);
+  assert.match(emptyHtml, /data-testid="swarm-empty-state"/);
+  assert.match(emptyHtml, /data-testid="swarm-refresh-btn"/);
+
+  // 2. 多 Worker 活跃态 + 预算熔断 + Diff 抽屉无冲突态
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(SwarmOverviewPane, {
+      overview: makeSampleSwarm({ costBrakeTriggered: true }),
+      diff: makeSampleDiff(),
+      locale: "zh"
+    })
+  );
+  for (const testId of [
+    "swarm-overview-pane",
+    "swarm-plan-section",
+    "swarm-cost-badge",
+    "swarm-cost-brake-banner",
+    "swarm-roster-list",
+    "swarm-worker-card-parser",
+    "swarm-worker-state-parser",
+    "swarm-worker-model-parser",
+    "swarm-worker-branch-parser",
+    "swarm-worker-cost-parser",
+    "swarm-inspect-diff-parser",
+    "swarm-kill-worker-parser",
+    "swarm-worker-card-ui-builder",
+    "swarm-worker-card-verifier",
+    "swarm-worker-card-legacy-helper",
+    "swarm-board-feed",
+    "swarm-board-head-seq",
+    "swarm-board-msg-1",
+    "swarm-board-msg-2",
+    "swarm-board-input",
+    "swarm-board-send-btn",
+    "swarm-worktree-drawer",
+    "swarm-worktree-conflict-banner",
+    "swarm-merge-worktree-btn"
+  ]) {
+    assert.ok(activeHtml.includes(`data-testid="${testId}"`), `缺少 data-testid="${testId}"`);
+  }
+  assert.match(activeHtml, /等待唤醒/);
+  assert.match(activeHtml, /执行中/);
+  assert.match(activeHtml, /已休眠/);
+  assert.match(activeHtml, /已终止/);
+  assert.match(activeHtml, /swarm\/parser-feat/);
+
+  // 3. Worktree 有冲突态：列出冲突文件并禁用安全合入按钮
+  const conflictHtml = renderToStaticMarkup(
+    React.createElement(SwarmWorktreeDrawer, {
+      diff: makeSampleDiff({ hasConflicts: true, conflictFiles: ["desktop/src/shared/protocol.ts"] }),
+      locale: "zh",
+      onClose: () => {},
+      onRefreshDiff: () => {},
+      onMergeWorktree: () => {}
+    })
+  );
+  assert.match(conflictHtml, /desktop\/src\/shared\/protocol\.ts/);
+  assert.match(conflictHtml, /data-testid="swarm-merge-worktree-btn"[^>]*disabled/);
+});
+
+test("useDesktopStore swarm-slice 实时消费 swarm_updated / swarm_board_message 与 RPC 控制动作", async () => {
+  const { uiMod } = await loadCompiledModules();
+  const { useDesktopStore } = uiMod;
+
+  const sample = makeSampleSwarm();
+  const sampleDiff = makeSampleDiff();
+  const prevWindow = globalThis.window;
+  const rpcCalls = [];
+
+  globalThis.window = {
+    equaxis: {
+      isElectron: false,
+      platform: "win32",
+      swarmList: async () => {
+        rpcCalls.push("swarmList");
+        return { ok: true, swarms: [sample] };
+      },
+      swarmOverview: async (params) => {
+        rpcCalls.push(`swarmOverview:${params.swarmId}`);
+        return { ok: true, overview: sample };
+      },
+      swarmPost: async (params) => {
+        rpcCalls.push(`swarmPost:${params.text}`);
+        return {
+          ok: true,
+          message: {
+            seq: 5,
+            swarmId: params.swarmId,
+            agent: "human",
+            text: params.text,
+            mentions: ["verifier"],
+            msgKind: "human",
+            time: "2026-12-06T00:25:00.000Z"
+          }
+        };
+      },
+      swarmSwitchModel: async (params) => {
+        rpcCalls.push(`swarmSwitchModel:${params.workerName}:${params.model}`);
+        return {
+          ok: true,
+          overview: makeSampleSwarm({
+            workers: sample.workers.map((w) =>
+              w.name === params.workerName ? { ...w, model: params.model } : w
+            )
+          })
+        };
+      },
+      swarmKillWorker: async (params) => {
+        rpcCalls.push(`swarmKillWorker:${params.workerName}:${Boolean(params.force)}`);
+        return params.force
+          ? { ok: true }
+          : { ok: false, blockedByDirty: true, error: "Worktree has uncommitted changes" };
+      },
+      swarmWorktreeDiff: async (params) => {
+        rpcCalls.push(`swarmWorktreeDiff:${params.workerName}`);
+        return sampleDiff;
+      },
+      swarmWorktreeMerge: async (params) => {
+        rpcCalls.push(`swarmWorktreeMerge:${params.workerName}`);
+        return {
+          ok: true,
+          merged: true,
+          swarmId: params.swarmId,
+          workerName: params.workerName,
+          commitSha: "abcdef123456"
+        };
+      }
+    }
+  };
+
+  try {
+    useDesktopStore.setState({
+      cwd: repoRoot,
+      locale: "zh",
+      swarmsById: {},
+      activeSwarmId: null,
+      selectedWorkerDiff: null,
+      swarmError: null
+    });
+
+    // 1. 消费流式 swarm_updated 与 swarm_board_message
+    useDesktopStore.getState().handleAgentEvent({
+      sessionId: "sess-live",
+      type: "swarm_updated",
+      overview: sample
+    });
+    assert.equal(useDesktopStore.getState().activeSwarmId, "swarm-wave2-demo");
+
+    useDesktopStore.getState().handleAgentEvent({
+      sessionId: "sess-live",
+      type: "swarm_board_message",
+      swarmId: "swarm-wave2-demo",
+      message: {
+        seq: 4,
+        swarmId: "swarm-wave2-demo",
+        agent: "verifier",
+        text: "@coordinator 校验通过",
+        time: "2026-12-06T00:22:00.000Z"
+      }
+    });
+    const boardAfterEvent = useDesktopStore.getState().swarmsById["swarm-wave2-demo"]?.board ?? [];
+    assert.equal(boardAfterEvent.length, 3);
+    assert.equal(boardAfterEvent[2].seq, 4);
+
+    // 2. 人类直发介入、热切模型、Kill 脏区保护、Diff 与安全合入
+    const posted = await useDesktopStore.getState().postSwarmMessage({
+      swarmId: "swarm-wave2-demo",
+      text: "@verifier 请重跑 build"
+    });
+    assert.equal(posted?.seq, 5);
+
+    const switched = await useDesktopStore.getState().switchSwarmWorkerModel({
+      swarmId: "swarm-wave2-demo",
+      workerName: "ui-builder",
+      model: "anthropic/claude-opus-4"
+    });
+    assert.equal(
+      switched?.workers.find((w) => w.name === "ui-builder")?.model,
+      "anthropic/claude-opus-4"
+    );
+
+    const blockedKill = await useDesktopStore.getState().killSwarmWorker({
+      swarmId: "swarm-wave2-demo",
+      workerName: "parser"
+    });
+    assert.equal(blockedKill.ok, false);
+    assert.equal(blockedKill.blockedByDirty, true);
+
+    const diffRes = await useDesktopStore.getState().loadSwarmWorktreeDiff({
+      swarmId: "swarm-wave2-demo",
+      workerName: "parser"
+    });
+    assert.equal(diffRes?.ok, true);
+    assert.equal(useDesktopStore.getState().selectedWorkerDiff?.worktreeBranch, "swarm/parser-feat");
+
+    const mergeRes = await useDesktopStore.getState().mergeSwarmWorktree({
+      swarmId: "swarm-wave2-demo",
+      workerName: "parser"
+    });
+    assert.equal(mergeRes?.merged, true);
+    assert.ok(rpcCalls.includes("swarmWorktreeMerge:parser"));
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+});

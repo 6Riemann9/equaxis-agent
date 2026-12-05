@@ -5,6 +5,12 @@ import type {
   EquaxisTaskStatus,
   SessionTaskGraph
 } from "../shared/protocol.js";
+import {
+  normalizeSwarmBoardMessage,
+  normalizeSwarmOverviewSnapshot
+} from "./swarm-event-normalizer.js";
+
+export { normalizeSwarmBoardMessage, normalizeSwarmOverviewSnapshot };
 
 /** Pi `extension_ui_request(method="setStatus")` 传输 Equaxis 结构化事件的约定键名 */
 export const EQUAXIS_EVENT_STATUS_KEY = "equaxis.event";
@@ -129,7 +135,9 @@ function normalizeTaskItem(raw: unknown, fallbackIso: string): EquaxisTaskItem |
   };
 }
 
-/** 校验并规范化来自 Pi 扩展的 `SessionTaskGraph` 快照载荷 */
+/**
+ * 校验并规范化来自 Pi 扩展的 `SessionTaskGraph` 快照载荷
+ */
 export function normalizeTodoSnapshotGraph(
   rawGraph: unknown,
   fallbackSessionId: string
@@ -198,7 +206,8 @@ export function decodeEquaxisEventPayload(
 
 /**
  * 统一路由 `extension_ui_request(method="setStatus")` 中的 `equaxis.event` 载荷：
- * 支持既有审批事件、`todo.snapshot` -> `todo_updated` 转换以及预留 `swarm.*` / `checkpoint.*` 信道。
+ * 支持既有审批事件、`todo.snapshot` -> `todo_updated`、`swarm.update` -> `swarm_updated`、
+ * `swarm.board_message` -> `swarm_board_message` 转换以及预留 `checkpoint.*` 信道。
  */
 export function routeEquaxisStatusEvent(params: {
   statusKey: unknown;
@@ -229,9 +238,19 @@ export function routeEquaxisStatusEvent(params: {
       ? { route: "agent_event", event: { sessionId, type: "todo_updated", graph } }
       : { route: "invalid" };
   }
-  if (kind.startsWith("swarm.")) return { route: "reserved", channel: "swarm", kind, payload: rawPayload };
-  if (kind.startsWith("checkpoint.")) {
-    return { route: "reserved", channel: "checkpoint", kind, payload: rawPayload };
+  if (kind === "swarm.update") {
+    const overview = normalizeSwarmOverviewSnapshot(rawPayload, sessionId);
+    return overview
+      ? { route: "agent_event", event: { sessionId, type: "swarm_updated", overview } }
+      : { route: "invalid" };
   }
+  if (kind === "swarm.board_message") {
+    const normalized = normalizeSwarmBoardMessage(rawPayload, sessionId);
+    return normalized
+      ? { route: "agent_event", event: { sessionId, type: "swarm_board_message", swarmId: normalized.swarmId, message: normalized.message } }
+      : { route: "invalid" };
+  }
+  if (kind.startsWith("swarm.")) return { route: "reserved", channel: "swarm", kind, payload: rawPayload };
+  if (kind.startsWith("checkpoint.")) return { route: "reserved", channel: "checkpoint", kind, payload: rawPayload };
   return { route: "invalid" };
 }
