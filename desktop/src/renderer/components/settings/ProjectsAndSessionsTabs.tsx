@@ -126,6 +126,7 @@ export const ProjectDetailTab: React.FC = () => {
   const addProject = useDesktopStore((s) => s.addProject);
   const updateProject = useDesktopStore((s) => s.updateProject);
   const removeProject = useDesktopStore((s) => s.removeProject);
+  const pruneMissingProjects = useDesktopStore((s) => s.pruneMissingProjects);
   const switchWorkspace = useDesktopStore((s) => s.switchWorkspace);
   const setOpen = useDesktopStore((s) => s.setSettingsOpen);
 
@@ -137,10 +138,17 @@ export const ProjectDetailTab: React.FC = () => {
     [registeredProjects, selectedPath]
   );
 
+  const missingProjectsCount = useMemo(
+    () => registeredProjects.filter((p) => !p.exists).length,
+    [registeredProjects]
+  );
+
   const [config, setConfig] = useState<ProjectConfigData | null>(null);
   const [draft, setDraft] = useState<ProjectDraft | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [pruningMissing, setPruningMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
 
@@ -261,6 +269,43 @@ export const ProjectDetailTab: React.FC = () => {
       setSaveNotice(isZh ? "项目显示名称已更新" : "Project name updated");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRemoveProject = async () => {
+    if (!selectedProject || removing || pruningMissing) return;
+    setRemoving(true);
+    setError(null);
+    setSaveNotice(null);
+    try {
+      await removeProject(selectedProject.path);
+      setSaveNotice(
+        isZh ? `已将「${selectedProject.name}」移出列表` : `Removed "${selectedProject.name}" from list`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  const handlePruneMissingProjects = async () => {
+    if (missingProjectsCount === 0 || removing || pruningMissing) return;
+    const count = missingProjectsCount;
+    setPruningMissing(true);
+    setError(null);
+    setSaveNotice(null);
+    try {
+      await pruneMissingProjects();
+      setSaveNotice(
+        isZh
+          ? `已清理 ${count} 个磁盘不存在的项目记录`
+          : `Cleaned up ${count} missing project entries`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPruningMissing(false);
     }
   };
 
@@ -404,12 +449,50 @@ export const ProjectDetailTab: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => void removeProject(selectedProject.path)}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-red-500/40 hover:text-red-500"
+              data-testid="project-remove-btn"
+              disabled={removing || pruningMissing}
+              onClick={() => void handleRemoveProject()}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-red-500/40 hover:text-red-500 disabled:cursor-wait disabled:opacity-50"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>{isZh ? "移出列表" : "Remove"}</span>
+              {removing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {removing
+                  ? isZh
+                    ? "移除中..."
+                    : "Removing..."
+                  : isZh
+                    ? "移出列表"
+                    : "Remove"}
+              </span>
             </button>
+            {missingProjectsCount > 0 && (
+              <button
+                type="button"
+                data-testid="project-prune-missing-btn"
+                disabled={removing || pruningMissing}
+                onClick={() => void handlePruneMissingProjects()}
+                className="inline-flex items-center gap-1 rounded-md border border-red-500/35 bg-red-500/10 px-2.5 py-1 text-[11.5px] font-medium text-red-500 hover:bg-red-500/18 disabled:cursor-wait disabled:opacity-50"
+              >
+                {pruningMissing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {pruningMissing
+                    ? isZh
+                      ? "清理中..."
+                      : "Cleaning..."
+                    : isZh
+                      ? `清理缺失项 (${missingProjectsCount})`
+                      : `Prune Missing (${missingProjectsCount})`}
+                </span>
+              </button>
+            )}
           </div>
         }
       >
@@ -502,10 +585,31 @@ export const ProjectDetailTab: React.FC = () => {
           <span>{isZh ? "正在读取项目配置..." : "Loading project config..."}</span>
         </div>
       ) : !selectedProject.exists ? (
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-4 text-[12.5px] text-[var(--text-secondary)]">
-          {isZh
-            ? "该目录在磁盘上已不存在，无法编辑 .pi/equaxis.json。您可以前往「未归属项目 → 会话列表」迁移或清理其历史会话，或点击上方「移出列表」。"
-            : "This project directory no longer exists on disk. Reassign or delete its orphaned sessions, or remove this entry from the list."}
+        <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-4 text-[12.5px] text-[var(--text-secondary)]">
+          <p>
+            {isZh
+              ? "该目录在磁盘上已不存在，无法编辑 .pi/equaxis.json。您可以前往「未归属项目 → 会话列表」迁移或清理其历史会话，或点击上方「移出列表」。"
+              : "This project directory no longer exists on disk. Reassign or delete its orphaned sessions, or remove this entry from the list."}
+          </p>
+          {missingProjectsCount > 0 && (
+            <button
+              type="button"
+              disabled={removing || pruningMissing}
+              onClick={() => void handlePruneMissingProjects()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-500 hover:bg-red-500/18 disabled:cursor-wait disabled:opacity-50"
+            >
+              {pruningMissing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {isZh
+                  ? `一键清理全部缺失项 (${missingProjectsCount})`
+                  : `Clean Up All Missing Entries (${missingProjectsCount})`}
+              </span>
+            </button>
+          )}
         </div>
       ) : draft ? (
         <>

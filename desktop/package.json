@@ -36,8 +36,10 @@
     "appId": "dev.equaxis.desktop",
     "productName": "Equaxis Desktop",
     "executableName": "equaxis-desktop",
+    "icon": "build/icon.png",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "asar": true,
     "forceCodeSigning": false,
@@ -88,10 +90,13 @@
           ]
         }
       ],
+      "icon": "build/icon.ico",
       "verifyUpdateCodeSignature": true,
       "artifactName": "Equaxis-Desktop-${version}-win-${arch}.${ext}"
     },
     "nsis": {
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "differentialPackage": true,
@@ -116,6 +121,7 @@
       "gatekeeperAssess": false,
       "mergeASARs": true,
       "x64ArchFiles": "Contents/Resources/runtime/node_modules/**/*.node",
+      "icon": "build/icon.icns",
       "artifactName": "Equaxis-Desktop-${version}-mac-${arch}.${ext}"
     },
     "linux": {
@@ -128,6 +134,7 @@
         }
       ],
       "category": "Development",
+      "icon": "build/icon.png",
       "artifactName": "Equaxis-Desktop-${version}-linux-x64.${ext}"
     }
   },

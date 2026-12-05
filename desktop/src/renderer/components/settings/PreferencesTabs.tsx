@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   Check,
@@ -37,11 +37,13 @@ import {
   type UsageSummaryData,
   type WorktreeLocationOption
 } from "@shared/protocol";
+import { compressAvatarFileToDataUrl, isAvatarImageDataUrl } from "../../lib/avatar";
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
 import { highlightCodeToHtml } from "../../lib/shiki";
 import { BRAND_THEME_META, BRAND_THEME_ORDER } from "../../lib/spring";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { UserAvatar } from "../UserAvatar";
 import {
   SegmentedControl,
   SelectControl,
@@ -108,14 +110,19 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const isZh = settings.appearance.locale === "zh";
 
+  const toAvatarTextInput = (raw: string): string => (isAvatarImageDataUrl(raw) ? "" : raw);
+
   const [displayName, setDisplayName] = useState(settings.profile.displayName);
-  const [avatar, setAvatar] = useState(settings.profile.avatar);
+  const [avatar, setAvatar] = useState(() => toAvatarTextInput(settings.profile.avatar));
   const [globalInstructions, setGlobalInstructions] = useState(settings.profile.globalInstructions);
   const [savedFlag, setSavedFlag] = useState(false);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setDisplayName(settings.profile.displayName);
-    setAvatar(settings.profile.avatar);
+    setAvatar(toAvatarTextInput(settings.profile.avatar));
     setGlobalInstructions(settings.profile.globalInstructions);
   }, [
     settings.profile.displayName,
@@ -133,7 +140,24 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
     flashSaved();
   };
 
-  const avatarPreview = (avatar.trim() || displayName.trim() || "EQ").slice(0, 2).toUpperCase();
+  const handleAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setAvatarError(null);
+    setAvatarUploading(true);
+    try {
+      const dataUrl = await compressAvatarFileToDataUrl(file, 128);
+      await commitProfilePatch({ avatar: dataUrl });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAvatarError(isZh ? `头像上传失败：${msg}` : `Avatar upload failed: ${msg}`);
+    } finally {
+      setAvatarUploading(false);
+    }
+  };
+
+  const hasImageAvatar = isAvatarImageDataUrl(settings.profile.avatar);
 
   return (
     <div className="space-y-6">
@@ -150,36 +174,103 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
       >
         <SettingRow
           title={isZh ? "头像与昵称" : "Avatar & Display Name"}
+          description={
+            isZh
+              ? "点击头像上传本地图片（PNG/JPEG/WebP/GIF），或填写文字/Emoji 缩写"
+              : "Click to upload an image (PNG/JPEG/WebP/GIF) or enter short initials / emoji"
+          }
           control={
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--accent-soft)] text-[11.5px] font-semibold text-[var(--accent-primary)]">
-                {avatar ? avatarPreview : <User className="h-4 w-4" />}
+            <div className="flex flex-col items-end gap-1.5">
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <input
+                  ref={avatarFileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  onChange={(e) => void handleAvatarFileChange(e)}
+                  aria-label={isZh ? "上传自定义头像" : "Upload custom avatar"}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={avatarUploading}
+                  onClick={() => avatarFileInputRef.current?.click()}
+                  aria-label={isZh ? "点击更换头像" : "Click to change avatar"}
+                  title={isZh ? "点击上传本地图片作为头像" : "Upload a local image as avatar"}
+                  className="group relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:cursor-wait disabled:opacity-60"
+                >
+                  <UserAvatar
+                    avatar={settings.profile.avatar}
+                    displayName={displayName}
+                    sizeClass="h-10 w-10"
+                    fallbackIcon={<User className="h-4.5 w-4.5" />}
+                  />
+                  <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/50 text-white opacity-0 transition-opacity group-hover:opacity-100">
+                    <Upload className="h-3.5 w-3.5" />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={avatarUploading}
+                  onClick={() => avatarFileInputRef.current?.click()}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] hover:bg-[var(--bg-hover)] disabled:cursor-wait disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                  {avatarUploading
+                    ? isZh
+                      ? "处理中..."
+                      : "Processing..."
+                    : isZh
+                      ? "更换头像"
+                      : "Upload"}
+                </button>
+                {hasImageAvatar && (
+                  <button
+                    type="button"
+                    disabled={avatarUploading}
+                    onClick={() => {
+                      setAvatarError(null);
+                      void commitProfilePatch({ avatar: "" });
+                    }}
+                    title={isZh ? "移除自定义头像" : "Clear custom avatar"}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-transparent px-2 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/50 hover:text-[var(--status-danger)] disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {isZh ? "移除" : "Clear"}
+                  </button>
+                )}
+                <input
+                  value={avatar}
+                  maxLength={4}
+                  onChange={(e) => setAvatar(e.target.value)}
+                  onBlur={() => {
+                    const currentTextValue = toAvatarTextInput(settings.profile.avatar);
+                    if (avatar !== currentTextValue) {
+                      setAvatarError(null);
+                      void commitProfilePatch({ avatar });
+                    }
+                  }}
+                  placeholder="EQ"
+                  aria-label="Avatar"
+                  className="h-8 w-16 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2 text-center font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+                />
+                <input
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  onBlur={() => {
+                    if (displayName !== settings.profile.displayName) {
+                      void commitProfilePatch({ displayName });
+                    }
+                  }}
+                  placeholder={isZh ? "显示名称" : "Display name"}
+                  aria-label="Display name"
+                  className="h-8 w-36 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+                />
               </div>
-              <input
-                value={avatar}
-                maxLength={4}
-                onChange={(e) => setAvatar(e.target.value)}
-                onBlur={() => {
-                  if (avatar !== settings.profile.avatar) {
-                    void commitProfilePatch({ avatar });
-                  }
-                }}
-                placeholder="EQ"
-                aria-label="Avatar"
-                className="h-8 w-16 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2 text-center font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
-              />
-              <input
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                onBlur={() => {
-                  if (displayName !== settings.profile.displayName) {
-                    void commitProfilePatch({ displayName });
-                  }
-                }}
-                placeholder={isZh ? "显示名称" : "Display name"}
-                aria-label="Display name"
-                className="h-8 w-36 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
-              />
+              {avatarError && (
+                <div role="alert" className="text-[11.5px] text-[var(--status-danger)]">
+                  {avatarError}
+                </div>
+              )}
             </div>
           }
         />

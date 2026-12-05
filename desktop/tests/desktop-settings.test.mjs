@@ -511,3 +511,31 @@ rl.on("line", (line) => {
   const priv = await runtime.invokeRpc("privacyOverview", { cwd: tempDir });
   assert.ok(typeof priv.defaultProvider === "string" && priv.defaultProvider.length > 0);
 });
+
+test("updateDesktopSettings 支持安全图片 Data URL 头像并拦截 SVG 或超长载荷", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-avatar-sanitize-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const settingsFile = path.join(tempDir, "desktop-settings.json");
+  const pngAvatar = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const webpAvatar = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+
+  const afterPng = updateDesktopSettings({ profile: { avatar: pngAvatar } }, settingsFile);
+  assert.equal(afterPng.profile.avatar, pngAvatar);
+
+  const afterWebp = updateDesktopSettings({ profile: { avatar: webpAvatar } }, settingsFile);
+  assert.equal(afterWebp.profile.avatar, webpAvatar);
+
+  // 禁止 SVG（防脚本注入）以及超过 128 KB 的超长 Data URL，保留原合法头像
+  const svgAvatar = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg==";
+  const afterSvg = updateDesktopSettings({ profile: { avatar: svgAvatar } }, settingsFile);
+  assert.equal(afterSvg.profile.avatar, webpAvatar);
+
+  const oversizedAvatar = `data:image/png;base64,${"A".repeat(132_000)}`;
+  const afterOversize = updateDesktopSettings({ profile: { avatar: oversizedAvatar } }, settingsFile);
+  assert.equal(afterOversize.profile.avatar, webpAvatar);
+
+  // 允许通过传空串清空或切回短文字头像
+  const afterClear = updateDesktopSettings({ profile: { avatar: "" } }, settingsFile);
+  assert.equal(afterClear.profile.avatar, "");
+});

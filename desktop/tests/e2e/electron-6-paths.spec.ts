@@ -171,7 +171,42 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
   test("① 新建会话并发送：UI 新建会话、发送提示词并渲染流式回复", async () => {
     const ctx = await launchIsolatedDesktop();
     try {
-      const { window, pageErrors } = ctx;
+      const { electronApp, window, pageErrors } = ctx;
+
+      // 回归校验：真实 Electron 主进程加载 dist/main/assets 下的 PNG 位图均非空且尺寸精确（防止 SVG 托盘图标回归），并确认 icon.ico 已拷贝
+      const iconAssetsDir = path.join(desktopRoot, "dist", "main", "assets");
+      expect(fs.existsSync(path.join(iconAssetsDir, "icon.ico"))).toBe(true);
+      const iconMetrics = await electronApp.evaluate(({ nativeImage }, paths) => {
+        const tray16 = nativeImage.createFromPath(paths.tray16Path);
+        const tray32 = nativeImage.createFromPath(paths.tray32Path);
+        const app256 = nativeImage.createFromPath(paths.app256Path);
+        const appIcoEmpty =
+          process.platform === "win32" ? nativeImage.createFromPath(paths.icoPath).isEmpty() : false;
+        return {
+          tray16Empty: tray16.isEmpty(),
+          tray16Size: tray16.getSize(),
+          tray32Empty: tray32.isEmpty(),
+          tray32Size: tray32.getSize(),
+          app256Empty: app256.isEmpty(),
+          app256Size: app256.getSize(),
+          appIcoEmpty
+        };
+      }, {
+        tray16Path: path.join(iconAssetsDir, "tray-icon-16.png"),
+        tray32Path: path.join(iconAssetsDir, "tray-icon-32.png"),
+        app256Path: path.join(iconAssetsDir, "icon-256.png"),
+        icoPath: path.join(iconAssetsDir, "icon.ico")
+      });
+      expect(iconMetrics).toEqual({
+        tray16Empty: false,
+        tray16Size: { width: 16, height: 16 },
+        tray32Empty: false,
+        tray32Size: { width: 32, height: 32 },
+        app256Empty: false,
+        app256Size: { width: 256, height: 256 },
+        appIcoEmpty: false
+      });
+
       const sessionId = await createSessionFromSidebar(window);
       await expect(window.getByTestId(`session-row-${sessionId}`)).toBeVisible();
 

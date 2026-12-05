@@ -16,6 +16,7 @@ import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon } from "./NerdIcons";
+import { UserAvatar } from "./UserAvatar";
 
 const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => {
   const cwd = useDesktopStore((s) => s.cwd);
@@ -257,14 +258,7 @@ const ChatMessageItem: React.FC<{
           <div className="whitespace-pre-wrap">{message.text}</div>
           <MessageAttachmentsList attachments={message.attachments} />
         </div>
-        {userAvatar && (
-          <span
-            aria-hidden="true"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent-primary)]"
-          >
-            {userAvatar.slice(0, 2)}
-          </span>
-        )}
+        {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
       </div>
     );
   }

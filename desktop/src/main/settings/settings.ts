@@ -86,6 +86,26 @@ const VALID_OUTPUT_STYLES = new Set<OutputStyleOption>([
 const VALID_CLOSE_BEHAVIORS = new Set<WindowCloseBehavior>(["tray", "quit"]);
 const VALID_PROXY_MODES = new Set<ProxyMode>(["system", "direct", "custom"]);
 const VALID_SOUND_PRESETS = new Set<NotificationSoundPreset>(["subtle", "bell", "none"]);
+const SAFE_AVATAR_DATA_URL_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_AVATAR_DATA_URL_LENGTH = 131_072;
+
+/**
+ * 校验并规范化用户头像字段：
+ * - 允许空字符串或最多 16 个可见字符的文字/Emoji 缩写；
+ * - 允许不超过 128 KB 的安全栅格图片 Data URL（PNG/JPEG/WebP/GIF），拒绝 SVG 与超大载荷。
+ */
+export function sanitizeAvatarValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase().startsWith("data:")) {
+    if (trimmed.length > MAX_AVATAR_DATA_URL_LENGTH || !SAFE_AVATAR_DATA_URL_RE.test(trimmed)) {
+      return null;
+    }
+    return trimmed;
+  }
+  return Array.from(trimmed).slice(0, 16).join("");
+}
 const VALID_PROXY_PROTOCOLS = new Set([
   "http:",
   "https:",
@@ -196,7 +216,12 @@ function sanitizeProfileSection(rawProfile: unknown, out: DesktopSettings["profi
   const p = asObjectRecord(rawProfile);
   if (!p) return;
   if (typeof p.displayName === "string") out.displayName = p.displayName.trim().slice(0, 80);
-  if (typeof p.avatar === "string") out.avatar = p.avatar.trim().slice(0, 16);
+  if (typeof p.avatar === "string") {
+    const cleanAvatar = sanitizeAvatarValue(p.avatar);
+    if (cleanAvatar !== null) {
+      out.avatar = cleanAvatar;
+    }
+  }
   if (typeof p.workRole === "string") out.workRole = p.workRole.trim().slice(0, 64);
   if (typeof p.globalInstructions === "string") {
     out.globalInstructions = clampString(p.globalInstructions, out.globalInstructions, 8000);

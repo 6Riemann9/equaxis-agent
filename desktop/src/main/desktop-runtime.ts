@@ -183,7 +183,7 @@ import {
   normalizePathForCompare,
   readProjectRegistry,
   reassignSessionFileSafe,
-  removeProjectFromRegistry,
+  removeProjectsFromRegistry,
   updateProjectConfig,
   updateProjectInRegistry,
   upsertProjectInRegistry
@@ -295,13 +295,17 @@ export class DesktopRuntime {
     this.mcpServersFile = options.mcpServersFile ?? defaultMcpServersPath();
     this.userSkillsDir = options.userSkillsDir ?? defaultUserSkillsDir();
     this.piAgentHomeDir = options.piAgentHomeDir;
-    const customStateRoot = options.uiStateFile
-      ? path.dirname(path.resolve(options.uiStateFile))
-      : options.settingsFile
-        ? path.dirname(path.resolve(options.settingsFile))
-        : options.schedulesFile
-          ? path.dirname(path.resolve(options.schedulesFile))
-          : null;
+    const customStateAnchor =
+      options.uiStateFile ??
+      options.settingsFile ??
+      options.schedulesFile ??
+      options.connectorPoliciesFile ??
+      options.hooksGlobalFile ??
+      options.mcpServersFile ??
+      options.scheduleRunsFile;
+    const customStateRoot = customStateAnchor
+      ? path.dirname(path.resolve(customStateAnchor))
+      : null;
     this.hooksGlobalFile =
       options.hooksGlobalFile ??
       (customStateRoot ? path.join(customStateRoot, "hooks.json") : defaultHooksConfigPath());
@@ -1559,7 +1563,10 @@ export class DesktopRuntime {
 
   async projectsList(): Promise<RegisteredProjectItem[]> {
     const saved = readProjectRegistry(this.projectsFile);
-    const sessions = await this.agentBridge.sessionsList(undefined);
+    const sessions = await this.agentBridge.sessionsList({
+      includeBranch: false,
+      includeHub: false
+    });
     return enrichRegisteredProjects(saved, sessions);
   }
 
@@ -1617,12 +1624,20 @@ export class DesktopRuntime {
     return await this.projectsList();
   }
 
-  async projectsRemove(params: { projectPath: string }): Promise<RegisteredProjectItem[]> {
-    const targetKey = normalizePathForCompare(path.resolve(params.projectPath));
-    removeProjectFromRegistry(params.projectPath, this.projectsFile);
-    for (let i = this.recentWorkspaces.length - 1; i >= 0; i -= 1) {
-      if (normalizePathForCompare(this.recentWorkspaces[i]) === targetKey) {
-        this.recentWorkspaces.splice(i, 1);
+  async projectsRemove(params: {
+    projectPath?: string;
+    projectPaths?: string[];
+    pruneMissing?: boolean;
+  }): Promise<RegisteredProjectItem[]> {
+    const { removedPaths } = removeProjectsFromRegistry(params ?? {}, this.projectsFile);
+    if (removedPaths.length > 0) {
+      const removedKeys = new Set(
+        removedPaths.map((p) => normalizePathForCompare(path.resolve(p)))
+      );
+      for (let i = this.recentWorkspaces.length - 1; i >= 0; i -= 1) {
+        if (removedKeys.has(normalizePathForCompare(this.recentWorkspaces[i]))) {
+          this.recentWorkspaces.splice(i, 1);
+        }
       }
     }
     return await this.projectsList();

@@ -482,15 +482,54 @@ export function updateProjectInRegistry(params: {
   return next;
 }
 
+/**
+ * 批量或按缺失状态从持久化注册表中移除项目（单次原子写入）。
+ */
+export function removeProjectsFromRegistry(
+  params: {
+    projectPath?: string;
+    projectPaths?: string[];
+    pruneMissing?: boolean;
+  },
+  projectsFile: string = defaultProjectsFilePath()
+): { removedPaths: string[]; projects: StoredProjectRecord[] } {
+  const current = readProjectRegistry(projectsFile);
+  const keysToRemove = new Set<string>();
+  if (typeof params.projectPath === "string" && params.projectPath.trim()) {
+    keysToRemove.add(normalizePathForCompare(path.resolve(params.projectPath)));
+  }
+  if (Array.isArray(params.projectPaths)) {
+    for (const raw of params.projectPaths) {
+      if (typeof raw === "string" && raw.trim()) {
+        keysToRemove.add(normalizePathForCompare(path.resolve(raw)));
+      }
+    }
+  }
+  const pruneMissing = Boolean(params.pruneMissing);
+  const removedPaths: string[] = [];
+  const next: StoredProjectRecord[] = [];
+  for (const item of current) {
+    const itemKey = normalizePathForCompare(item.path);
+    const shouldRemove =
+      keysToRemove.has(itemKey) || (pruneMissing && !isExistingDirectory(item.path));
+    if (shouldRemove) {
+      removedPaths.push(item.path);
+    } else {
+      next.push(item);
+    }
+  }
+
+  if (removedPaths.length > 0) {
+    writeProjectRegistry(next, projectsFile);
+  }
+  return { removedPaths, projects: sortProjects(next) };
+}
+
 export function removeProjectFromRegistry(
   projectPath: string,
   projectsFile: string = defaultProjectsFilePath()
 ): StoredProjectRecord[] {
-  const key = normalizePathForCompare(path.resolve(projectPath));
-  const current = readProjectRegistry(projectsFile);
-  const next = current.filter((item) => normalizePathForCompare(item.path) !== key);
-  writeProjectRegistry(next, projectsFile);
-  return sortProjects(next);
+  return removeProjectsFromRegistry({ projectPath }, projectsFile).projects;
 }
 
 /**
