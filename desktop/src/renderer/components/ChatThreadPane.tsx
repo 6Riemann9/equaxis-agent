@@ -5,7 +5,6 @@ import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   ArrowDown,
-  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -66,7 +65,7 @@ const InlineToolMcpAppCard: React.FC<{
   return (
     <div
       data-testid="chat-inline-mcp-app"
-      className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-2.5 py-2"
+      className="ml-3 mt-1.5 border-l-2 border-[var(--accent-primary)]/35 pl-3 py-1"
     >
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <button
@@ -105,7 +104,7 @@ const InlineToolMcpAppCard: React.FC<{
           <button
             type="button"
             onClick={() => setCollapsed((v) => !v)}
-            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {collapsed ? (isZh ? "展开" : "Show") : isZh ? "收起" : "Hide"}
           </button>
@@ -113,7 +112,7 @@ const InlineToolMcpAppCard: React.FC<{
             type="button"
             data-testid="chat-inline-mcp-app-expand-preview"
             onClick={() => onOpenInPreview(resource)}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+            className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
           >
             <Maximize2 className="h-2.5 w-2.5 shrink-0" />
             <span>{isZh ? "在预览窗格中展开" : "Expand in Preview"}</span>
@@ -191,10 +190,10 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
 
   const statusColor =
     tool.status === "running"
-      ? "text-[var(--status-ok)] border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)]"
+      ? "text-[var(--status-ok)]"
       : tool.status === "error"
-        ? "text-[var(--status-danger)] border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)]"
-        : "text-[var(--status-ok)] border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)]";
+        ? "text-[var(--status-danger)]"
+        : "text-[var(--text-muted)]";
 
   const statusText =
     tool.status === "running"
@@ -204,28 +203,22 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         : translate(locale, "toolDone");
 
   return (
-    <div
-      className={`overflow-hidden rounded-xl border bg-[var(--bg-surface)]/80 ${
-        tool.status === "running"
-          ? "border-[var(--status-ok)]/40"
-          : "border-[var(--border-subtle)]"
-      }`}
-    >
-      <div className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]">
+    <div className="py-0.5">
+      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]/80">
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
-          {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          )}
+          <ChevronRight
+            className={`h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform duration-150 ${
+              expanded ? "rotate-90" : ""
+            }`}
+          />
           {tool.status === "running" ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--status-ok)]" />
           ) : (
-            <Wrench className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+            <Wrench className="h-3 w-3 shrink-0 text-[var(--accent-primary)]/85" />
           )}
           <span className="font-mono font-semibold text-[var(--text-primary)]">{tool.name}</span>
           {tool.argsSummary && (
@@ -235,7 +228,7 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
           )}
         </button>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2.5">
           {toolFileTarget ? (
             <button
               type="button"
@@ -256,12 +249,12 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
                     ? `在 Files 中打开 ${toolFileTarget.relPath}`
                     : `Open ${toolFileTarget.relPath} in Files`
               }
-              className="inline-flex items-center gap-1 rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-soft)]"
             >
               {toolFileTarget.isHtml ? (
-                <Globe className="h-2.5 w-2.5" />
+                <Globe className="h-3 w-3" />
               ) : (
-                <FileCode className="h-2.5 w-2.5" />
+                <FileCode className="h-3 w-3" />
               )}
               <span>{toolFileTarget.isHtml ? (isZh ? "预览" : "Preview") : isZh ? "打开" : "Open"}</span>
             </button>
@@ -278,7 +271,7 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
             )
           )}
           <span
-            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.2 text-[10px] font-medium ${statusColor}`}
+            className={`inline-flex items-center gap-1.5 text-[10.5px] font-medium ${statusColor}`}
           >
             {tool.status === "running" && (
               <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
@@ -300,14 +293,18 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         ))}
 
       {expanded && tool.output && (
-        <pre className="max-h-60 overflow-auto border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-          {tool.output}
-        </pre>
+        <div className="ml-3 mt-1 border-l-2 border-[var(--border-subtle)]/80 pl-3">
+          <pre className="max-h-60 overflow-auto rounded-lg bg-[var(--bg-input)]/75 px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+            {tool.output}
+          </pre>
+        </div>
       )}
       {expanded && !tool.output && tool.status === "running" && (
-        <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-mono text-[11px] text-[var(--text-muted)]">
-          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--status-ok)]" />
-          <span>{locale === "zh" ? "等待命令输出…" : "Waiting for command output…"}</span>
+        <div className="ml-3 mt-1 border-l-2 border-[var(--status-ok)]/40 pl-3">
+          <div className="flex items-center gap-2 rounded-lg bg-[var(--bg-input)]/70 px-3 py-2 font-mono text-[11px] text-[var(--text-muted)]">
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--status-ok)]" />
+            <span>{locale === "zh" ? "等待命令输出…" : "Waiting for command output…"}</span>
+          </div>
         </div>
       )}
     </div>
@@ -402,19 +399,20 @@ const ThinkingSection: React.FC<{
   };
 
   return (
-    <div className="mb-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/70">
-      <div className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
+    <div className="mb-3">
+      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/75">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium"
         >
-          <Brain
-            className={`h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)] ${
-              streaming ? "animate-pulse" : ""
-            }`}
+          <EquaxisMark
+            className="h-4 w-4 shrink-0"
+            thinking={Boolean(streaming)}
           />
-          <span className="truncate">{translate(locale, "thinkingLabel")}</span>
+          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>
+            {translate(locale, "thinkingLabel")}
+          </span>
         </button>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -423,7 +421,7 @@ const ThinkingSection: React.FC<{
               type="button"
               data-testid="thinking-follow-btn"
               onClick={handleResumeFollow}
-              className="rounded border border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
+              className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
             >
               {locale === "zh" ? "跟随最新" : "Follow"}
             </button>
@@ -431,9 +429,16 @@ const ThinkingSection: React.FC<{
           <button
             type="button"
             onClick={() => setOpen((v) => !v)}
-            className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]"
+            className="inline-flex items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
           >
-            {thinking.length} chars {open ? "▲" : "▼"}
+            <span>
+              {thinking.length} {locale === "zh" ? "字" : "chars"}
+            </span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                open ? "rotate-180" : ""
+              }`}
+            />
           </button>
         </div>
       </div>
@@ -445,7 +450,12 @@ const ThinkingSection: React.FC<{
             programmaticRef.current = false;
           }}
           onScroll={handleBodyScroll}
-          className="max-h-56 overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none]"
+          className={`mt-1 ml-2 max-h-60 overflow-y-auto overscroll-contain border-l-2 pl-3.5 py-1 text-[12.5px] leading-[1.72] whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none] ${
+            streaming
+              ? "border-[var(--accent-primary)]/45"
+              : "border-[var(--border-subtle)]/85"
+          }`}
+          style={{ fontFamily: "var(--font-response)" }}
         >
           {thinking}
         </div>
@@ -477,7 +487,7 @@ const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
               return (
                 <code
                   {...rest}
-                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--accent-primary)]"
+                  className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--accent-primary)]"
                 >
                   {children}
                 </code>
@@ -545,8 +555,8 @@ const MessageRow: React.FC<{
 
   if (message.role === "system") {
     return (
-      <div className={`mx-auto w-full ${widthClass} py-1.5`}>
-        <div className="flex items-start gap-2 rounded-xl border border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
+      <div className={`mx-auto w-full ${widthClass} py-2`}>
+        <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
           <div className="whitespace-pre-wrap leading-relaxed">{message.text}</div>
         </div>
@@ -556,16 +566,19 @@ const MessageRow: React.FC<{
 
   if (message.role === "user") {
     return (
-      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2 py-2.5`}>
-        <div className="max-w-[85%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2.5 py-3`}>
+        <div
+          className="max-w-[85%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)]"
+          style={{ fontFamily: "var(--font-response)" }}
+        >
           <div className="whitespace-pre-wrap">{message.text}</div>
           <MessageAttachmentsList attachments={message.attachments} />
           {message.reviewComments && message.reviewComments.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] pt-2">
+            <div className="mt-2 flex flex-wrap gap-1.5 pt-1.5">
               {message.reviewComments.map((rc) => (
                 <span
                   key={rc.id}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)]"
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)]"
                 >
                   <FileCode className="h-3 w-3" />
                   {rc.filePath}:{rc.line}
@@ -577,7 +590,7 @@ const MessageRow: React.FC<{
         {userAvatar && (
           <span
             aria-hidden="true"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[11px] font-semibold text-[var(--accent-primary)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent-primary)]"
           >
             {userAvatar.slice(0, 2)}
           </span>
@@ -592,17 +605,15 @@ const MessageRow: React.FC<{
   const collapseDetails = verbosity === "summary" && !summaryExpanded && !hasErrorTool;
 
   return (
-    <div className={`mx-auto w-full ${widthClass} py-3`}>
-      {/* Direct-on-canvas Equaxis prose layout */}
-      <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+    <div className={`mx-auto w-full ${widthClass} py-3.5`}>
+      {/* 无外框直接排印在画布上的助手回复流 */}
+      <div className="mb-2.5 flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
-          <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--text-primary)]">
-            <EquaxisMark className="h-3.5 w-3.5" />
-          </span>
+          <EquaxisMark className="h-4.5 w-4.5 shrink-0" thinking={Boolean(message.streaming)} />
           <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
           {message.modelLabel && (
-            <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px]">
-              {message.modelLabel}
+            <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+              · {message.modelLabel}
             </span>
           )}
           {message.streaming && (
@@ -640,7 +651,7 @@ const MessageRow: React.FC<{
         <button
           type="button"
           onClick={() => setSummaryExpanded(true)}
-          className="mb-2.5 inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+          className="mb-2.5 inline-flex items-center gap-2 rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <ChevronRight className="h-3 w-3 text-[var(--accent-primary)]" />
           <span>
@@ -676,7 +687,7 @@ const MessageRow: React.FC<{
           )}
 
           {message.tools && message.tools.length > 0 && (
-            <div className="mb-3 space-y-1.5">
+            <div className="mb-3 space-y-0.5">
               {message.tools.map((tool) => (
                 <ToolCard key={tool.id} tool={tool} verbosity={verbosity} />
               ))}
@@ -689,7 +700,7 @@ const MessageRow: React.FC<{
 
       {/* Interactive Plan Confirmation Card */}
       {message.planPending && !message.streaming && (
-        <div className="mt-4 rounded-xl border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] p-3.5">
+        <div className="mt-4 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/75 p-3.5">
           <div className="flex items-start gap-2.5">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
             <div className="flex-1">
@@ -1033,7 +1044,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
           {approvals.map((item) => (
             <div
               key={item.id}
-              className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--status-warn)]/40 bg-[var(--bg-surface)] px-3 py-2 text-[12px]`}
+              className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] ring-1 ring-[var(--status-warn)]/35`}
             >
               <div className="flex min-w-0 flex-1 items-start gap-2">
                 <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />

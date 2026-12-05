@@ -448,13 +448,84 @@ html.light[data-accent="amber"] {
   transition: opacity 220ms ease;
 }
 
+/* Equaxis 品牌标识思考态太极律动与翡翠微光动效 */
+@keyframes eqMarkBreath {
+  0%, 100% {
+    opacity: 0.96;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.56;
+    transform: scale(0.975);
+  }
+}
+
+@keyframes eqMarkOrb {
+  0%, 100% {
+    opacity: 0.55;
+    transform: scale(0.84);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+}
+
+@keyframes eqMarkAnchorGlow {
+  0%, 100% {
+    opacity: 0.72;
+    transform: translate3d(0, 0, 0) scale(0.95);
+    filter: drop-shadow(0 0 0 transparent);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0.6px, -0.6px, 0) scale(1.06);
+    filter: drop-shadow(0 0 4px var(--mark-accent, #5CD6A8));
+  }
+}
+
+.eq-mark-thinking .eq-mark-arch-left {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: eqMarkBreath 2.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.eq-mark-thinking .eq-mark-arch-right {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: eqMarkBreath 2.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) 0.55s infinite;
+}
+
+.eq-mark-thinking .eq-mark-dot-left {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: eqMarkOrb 1.9s ease-in-out infinite;
+}
+
+.eq-mark-thinking .eq-mark-dot-right {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: eqMarkOrb 1.9s ease-in-out 0.95s infinite;
+}
+
+.eq-mark-thinking .eq-mark-anchor {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: eqMarkAnchorGlow 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .eq-view-enter,
   .eq-modal-enter,
   .eq-backdrop-enter,
   .eq-pane-enter,
   .eq-mini-pane-enter,
-  .animate-equaxis-pulse {
+  .animate-equaxis-pulse,
+  .eq-mark-thinking .eq-mark-arch-left,
+  .eq-mark-thinking .eq-mark-arch-right,
+  .eq-mark-thinking .eq-mark-dot-left,
+  .eq-mark-thinking .eq-mark-dot-right,
+  .eq-mark-thinking .eq-mark-anchor {
     animation: none !important;
   }
 
@@ -472,6 +543,7 @@ html[data-motion="reduced"] .eq-backdrop-enter,
 html[data-motion="reduced"] .eq-pane-enter,
 html[data-motion="reduced"] .eq-mini-pane-enter,
 html[data-motion="reduced"] .animate-equaxis-pulse,
+html[data-motion="reduced"] .eq-mark-thinking *,
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,
 html[data-motion="reduced"] *::after {

@@ -50,9 +50,9 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
 
   return (
     <div
-      className={`group relative overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] ${className}`}
+      className={`group relative overflow-hidden rounded-xl bg-[var(--bg-input)]/85 ring-1 ring-[var(--border-subtle)]/65 ${className}`}
     >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+      <div className="flex items-center justify-between bg-[var(--bg-surface)]/80 px-3.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
         <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
           {language || "text"}
         </span>
@@ -78,7 +78,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
         </div>
       </div>
       <div
-        className={`equaxis-shiki overflow-x-auto bg-[var(--bg-input)]/60 ${
+        className={`equaxis-shiki overflow-x-auto ${
           showLineNumbers ? "equaxis-shiki-lines" : ""
         }`}
       >
