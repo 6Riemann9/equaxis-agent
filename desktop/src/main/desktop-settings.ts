@@ -18,6 +18,7 @@ export {
   exportSettingsBundle,
   importSettingsBundle,
   readDesktopSettings,
+  sanitizeAvatarValue,
   updateDesktopSettings
 } from "./settings/settings.js";
 

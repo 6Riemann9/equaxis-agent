@@ -293,6 +293,9 @@ function resolveE2eIsolationConfig(): E2eIsolationConfig {
 }
 
 async function bootstrapElectronApp(): Promise<void> {
+  if (process.platform === "win32") {
+    app.setAppUserModelId("dev.equaxis.desktop");
+  }
   const e2eConfig = resolveE2eIsolationConfig();
   if (e2eConfig.userDataDir) {
     app.setPath("userData", e2eConfig.userDataDir);
@@ -586,6 +589,10 @@ async function bootstrapElectronApp(): Promise<void> {
       }
       return { action: "deny" };
     });
+
+    if (!appIcon.isEmpty()) {
+      win.setIcon(appIcon);
+    }
 
     win.once("ready-to-show", () => {
       win.show();

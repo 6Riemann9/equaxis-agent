@@ -37,6 +37,7 @@ import {
   NerdSandboxShieldIcon,
   NerdToolIcon
 } from "./NerdIcons";
+import { UserAvatar } from "./UserAvatar";
 
 // 仅在工具结果出现 ui:// 资源且卡片处于展开态时按需加载 MCP App 安全沙箱视图
 const McpAppSandboxView = React.lazy(() =>
@@ -592,14 +593,7 @@ const MessageRow: React.FC<{
             </div>
           )}
         </div>
-        {userAvatar && (
-          <span
-            aria-hidden="true"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent-primary)]"
-          >
-            {userAvatar.slice(0, 2)}
-          </span>
-        )}
+        {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
       </div>
     );
   }

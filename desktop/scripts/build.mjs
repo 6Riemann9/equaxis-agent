@@ -8,10 +8,10 @@ const desktopRoot = path.resolve(__dirname, "..");
 
 const EXTERNALS = ["electron", "ws", "@earendil-works/*", "fsevents"];
 
-const RUNTIME_ICON_FILES = ["icon-256.png", "tray-icon-16.png", "tray-icon-32.png"];
+const RUNTIME_ICON_FILES = ["icon.ico", "icon-256.png", "tray-icon-16.png", "tray-icon-32.png"];
 
 /**
- * 将运行期窗口与托盘所需的 PNG 位图拷贝至 dist/main/assets/ 供 ASAR 内直接加载。
+ * 将运行期窗口与托盘所需的图标资产拷贝至 dist/main/assets/ 供主进程与 ASAR 内直接加载。
  */
 function copyDesktopIconAssets() {
   const srcDir = path.join(desktopRoot, "build");
