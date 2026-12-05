@@ -120,6 +120,8 @@ jobs:
         run: node scripts/check-file-size.mjs
 
       - name: Root Node test suite
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm test
 
       - name: Vendored extensions test suite
@@ -131,6 +133,8 @@ jobs:
         run: npm run eval:bench -- --json
 
       - name: Protocol regression
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm run test:protocols
 
       - name: Verify npm pack manifest and hygiene
@@ -162,6 +166,13 @@ jobs:
           }
           if (!paths.has("scripts/eval-benchmark.mjs")) {
             throw new Error("Missing scripts/eval-benchmark.mjs in npm pack");
+          }
+          const piSettings = JSON.parse(fs.readFileSync(".pi/settings.json", "utf8"));
+          for (const forbiddenKey of ["defaultProvider", "defaultModel"]) {
+            const val = piSettings?.[forbiddenKey];
+            if (val !== undefined && val !== null && String(val).trim() !== "") {
+              throw new Error(`Bundled .pi/settings.json must not contain ${forbiddenKey} (found ${JSON.stringify(val)})`);
+            }
           }
           console.log(`npm pack hygiene OK: ${pack.id} (${pack.entryCount} files, ${pack.unpackedSize} bytes)`);
           EOF
@@ -284,6 +295,8 @@ jobs:
         run: npm --prefix desktop run typecheck
 
       - name: Desktop test suite
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm --prefix desktop test
 
       - name: Desktop build
@@ -294,10 +307,14 @@ jobs:
 
       - name: Desktop Electron E2E regression (Playwright · Linux)
         if: runner.os == 'Linux'
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: xvfb-run --auto-servernum --server-args="-screen 0 1440x920x24" npm --prefix desktop run test:e2e
 
       - name: Desktop Electron E2E regression (Playwright · Windows)
         if: runner.os == 'Windows'
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: npm --prefix desktop run test:e2e
 
   verify-summary:

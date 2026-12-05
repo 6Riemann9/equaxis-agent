@@ -126,9 +126,13 @@ interface RawModelsJsonDoc {
 interface ModelSlotsModule {
   loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null }>>;
   loadModelCatalog: (homeDir?: string) => Map<string, Map<string, { name?: string | null }>>;
+  resolveUserPiSettingsPath?: (homeDir?: string, env?: NodeJS.ProcessEnv) => string;
   listModelSlots: (args: {
     effective: Record<string, unknown>;
-    piSettings: Record<string, unknown>;
+    piSettings?: Record<string, unknown>;
+    cwd?: string;
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
     catalog: Map<string, Map<string, { name?: string | null }>>;
   }) => Array<{
     slot: string;
@@ -150,6 +154,8 @@ interface ModelSlotsModule {
     cwd: string;
     layers: Record<string, unknown>;
     homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    scope?: "user" | "project";
   }) => unknown;
 }
 
@@ -164,21 +170,43 @@ interface EquaxisConfigModule {
   };
 }
 
+function resolveUserSettingsFilePath(
+  homeDir: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const customAgentDir =
+    typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (customAgentDir) {
+    return path.join(path.resolve(customAgentDir), "settings.json");
+  }
+  return path.join(path.resolve(homeDir), ".pi", "agent", "settings.json");
+}
+
+function hasExplicitMainSettings(settings: Record<string, unknown> | null | undefined): boolean {
+  if (!settings) return false;
+  const provider =
+    typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+  const model = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+  return Boolean(provider && model);
+}
+
 function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOptions = {}) {
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   const agentDir = path.join(homeDir, ".pi", "agent");
   const resolvedCwd = cwd ? path.resolve(cwd) : "";
+  const env = options.env ?? process.env;
   return {
     homeDir,
     agentDir,
     modelsJsonPath: path.join(agentDir, "models.json"),
     authJsonPath: path.join(agentDir, "auth.json"),
+    userSettingsPath: resolveUserSettingsFilePath(homeDir, env),
     projectSettingsPath: resolvedCwd ? path.join(resolvedCwd, ".pi", "settings.json") : "",
     projectConfigPath: resolvedCwd ? path.join(resolvedCwd, ".pi", "equaxis.json") : "",
     globalEquaxisConfigPath: path.join(homeDir, ".equaxis", "config.json"),
     settingsFile: options.settingsFile ?? defaultSettingsPath(),
     repoRoot: options.repoRoot ?? resolveRepoRoot(),
-    env: options.env ?? process.env,
+    env,
     fetchImpl: options.fetchImpl ?? fetch
   };
 }
@@ -620,17 +648,19 @@ export function readConfiguredProviderIds(
 }
 
 /**
- * 读取主默认模型配置（优先读取项目 `.pi/settings.json`，缺失或未设置时回落 `~/.pi/agent/settings.json`）。
+ * 读取主默认模型配置（与 `src/model-slots.mjs` 同源：优先读取项目 `.pi/settings.json`，
+ * 缺失或未设置时回落 `env.PI_CODING_AGENT_DIR/settings.json` 或 `<homeDir>/.pi/agent/settings.json`）。
  */
 export function readDefaultMainModel(
   cwd?: string,
-  homeDir: string = os.homedir()
+  homeDir: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
 ): { provider: string; id: string } | null {
   const candidates: string[] = [];
   if (cwd && cwd.trim()) {
     candidates.push(path.join(path.resolve(cwd), ".pi", "settings.json"));
   }
-  candidates.push(path.join(path.resolve(homeDir), ".pi", "agent", "settings.json"));
+  candidates.push(resolveUserSettingsFilePath(homeDir, env));
 
   for (const filePath of candidates) {
     const settings = readJsonObjectSafe(filePath);
@@ -662,7 +692,17 @@ export async function getModelsConfigSnapshot(
   const builtinCatalog = slotsMod.loadBuiltinCatalog();
   const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
   const authDoc = readAuthDoc(paths.authJsonPath);
-  const piSettings = readJsonObjectSafe(paths.projectSettingsPath) ?? {};
+  // 同时读取项目级与用户级 settings.json，按「项目显式配置优先、用户级兜底」保证变更后快照立即可见
+  const projectPiSettings = readJsonObjectSafe(paths.projectSettingsPath) ?? {};
+  const userPiSettingsPath = slotsMod.resolveUserPiSettingsPath
+    ? slotsMod.resolveUserPiSettingsPath(paths.homeDir, paths.env)
+    : paths.userSettingsPath;
+  const userPiSettings = readJsonObjectSafe(userPiSettingsPath) ?? {};
+  const piSettings = hasExplicitMainSettings(projectPiSettings)
+    ? projectPiSettings
+    : hasExplicitMainSettings(userPiSettings)
+      ? userPiSettings
+      : projectPiSettings;
   const layers = equaxisConfigMod.loadEquaxisConfigLayers(path.resolve(cwd), {
     globalConfigPath: paths.globalEquaxisConfigPath
   });
@@ -774,6 +814,9 @@ export async function getModelsConfigSnapshot(
   const rawSlots = slotsMod.listModelSlots({
     effective: layers.effective ?? {},
     piSettings,
+    cwd: path.resolve(cwd),
+    homeDir: paths.homeDir,
+    env: paths.env,
     catalog: slotsMod.loadModelCatalog(paths.homeDir)
   });
 
@@ -928,15 +971,24 @@ export async function deleteModelProvider(
 }
 
 /**
- * 更新 `main` / `dream` / `advisor` 模型槽位（直写 `.pi/settings.json` 或 `.pi/equaxis.json`）。
+ * 更新 `main` / `dream` / `advisor` 模型槽位：
+ * `main` 默认写入用户级 `~/.pi/agent/settings.json`（仅在显式 `scope: "project"` 时写入项目 `.pi/settings.json`），
+ * `dream` / `advisor` 写入项目 `.pi/equaxis.json`。
  */
 export async function updateModelSlot(
   cwd: string,
-  params: { slotId: ModelSlotId; provider?: string; model?: string; clear?: boolean },
+  params: {
+    slotId: ModelSlotId;
+    provider?: string;
+    model?: string;
+    clear?: boolean;
+    scope?: "user" | "project";
+  },
   options: ModelConfigServiceOptions = {}
 ): Promise<ModelsConfigSnapshot> {
   const paths = resolvePaths(cwd, options);
   const resolvedCwd = path.resolve(cwd);
+  const scope = params.scope === "project" ? "project" : "user";
   const [slotsMod, equaxisConfigMod] = await Promise.all([
     importRepoModule<ModelSlotsModule>("src/model-slots.mjs", paths.repoRoot),
     importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", paths.repoRoot)
@@ -953,7 +1005,9 @@ export async function updateModelSlot(
     clear: Boolean(params.clear),
     cwd: resolvedCwd,
     layers,
-    homeDir: paths.homeDir
+    homeDir: paths.homeDir,
+    env: paths.env,
+    scope
   });
 
   return await getModelsConfigSnapshot(resolvedCwd, options);

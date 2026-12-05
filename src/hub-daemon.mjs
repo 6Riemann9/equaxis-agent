@@ -15,8 +15,8 @@ import { killProcessTree } from "#sandbox/process-tree";
 
 /** 默认严格绑定本地回环地址，禁止默认监听 0.0.0.0。 */
 export const DEFAULT_HUB_HOST = "127.0.0.1";
-/** 默认 Hub 控制面端口（与桌面端 Bridge 端口约定对齐）。 */
-export const DEFAULT_HUB_PORT = 30142;
+/** 默认 Hub 控制面端口（与桌面端 Bridge 默认端口 30142 错开）。 */
+export const DEFAULT_HUB_PORT = 30143;
 /** 默认单日志文件字节上限（1 MiB）。 */
 export const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
 /** 默认轮转归档文件保留数量。 */
@@ -67,9 +67,15 @@ function readPackageVersion() {
 export const HUB_DAEMON_VERSION = readPackageVersion();
 
 /**
- * 解析默认 Hub 状态目录（`~/.equaxis/hub`）。
+ * 解析默认 Hub 状态目录：未显式传入 `homeDir` 时优先尊重 `EQUAXIS_HUB_STATE_DIR`，否则回退 `~/.equaxis/hub`。
  */
-export function resolveDefaultHubStateDir(homeDir = os.homedir()) {
+export function resolveDefaultHubStateDir(homeDir) {
+  if (homeDir === undefined) {
+    const envStateDir = process.env.EQUAXIS_HUB_STATE_DIR?.trim();
+    if (envStateDir) {
+      return path.resolve(envStateDir);
+    }
+  }
   return path.join(path.resolve(String(homeDir || os.homedir())), ".equaxis", "hub");
 }
 
@@ -1327,6 +1333,49 @@ function createHubError(message, code, extra = {}) {
 }
 
 /**
+ * 安全读取 `hub.log` 末尾最多 `maxLines` 行，供守护进程启动失败或超时时附带排障上下文。
+ */
+export function readHubLogTailSafe(logPath, maxLines = 20) {
+  if (!logPath) return "";
+  const lineLimit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : 20;
+  const maxTailBytes = 64 * 1024;
+  let fd = null;
+  try {
+    const stat = fs.statSync(logPath);
+    if (!stat.isFile() || stat.size <= 0) return "";
+    const readLen = Math.min(stat.size, maxTailBytes);
+    const start = Math.max(0, stat.size - readLen);
+    const buf = Buffer.allocUnsafe(readLen);
+    fd = fs.openSync(logPath, "r");
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+    let chunk = buf.subarray(0, bytesRead);
+    // 若从日志文件中间截取，丢弃首行可能被截断的残片
+    if (start > 0) {
+      const firstNl = chunk.indexOf(0x0a);
+      if (firstNl !== -1 && firstNl + 1 < chunk.length) {
+        chunk = chunk.subarray(firstNl + 1);
+      }
+    }
+    const lines = chunk.toString("utf8").split(/\r?\n/);
+    while (lines.length > 0 && lines[lines.length - 1] === "") {
+      lines.pop();
+    }
+    if (lines.length === 0) return "";
+    return redactSecretText(lines.slice(-lineLimit).join("\n"), { mode: "full" });
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+  }
+}
+
+/**
  * 创建可选 Detached 本地 Hub Daemon 生命周期管理器。
  *
  * 管理 `hub.pid`、`hub.lock`（排他锁与僵死 PID 回收）、`hub.state.json`、`hub.token`（0o600）
@@ -1334,7 +1383,13 @@ function createHubError(message, code, extra = {}) {
  */
 export function createHubDaemonManager(options = {}) {
   const platform = options.platform ?? process.platform;
-  const stateDir = path.resolve(String(options.stateDir ?? resolveDefaultHubStateDir()));
+  const stateDir = path.resolve(
+    String(
+      options.stateDir !== undefined && options.stateDir !== null && String(options.stateDir).trim() !== ""
+        ? options.stateDir
+        : resolveDefaultHubStateDir()
+    )
+  );
   const rawHost = options.host === undefined || options.host === null || String(options.host).trim() === ""
     ? DEFAULT_HUB_HOST
     : String(options.host).trim();
@@ -1359,10 +1414,39 @@ export function createHubDaemonManager(options = {}) {
     );
   }
 
-  const parsedPort = options.port === undefined ? DEFAULT_HUB_PORT : Number(options.port);
+  // 端口优先级：显式 options.port > 合法环境变量 EQUAXIS_HUB_PORT（0..65535）> DEFAULT_HUB_PORT（30143）
+  const rawEnvPort = process.env.EQUAXIS_HUB_PORT?.trim() ?? "";
+  const envPortCandidate = rawEnvPort !== "" ? Number(rawEnvPort) : Number.NaN;
+  const hasValidEnvPort =
+    rawEnvPort !== "" &&
+    Number.isInteger(envPortCandidate) &&
+    envPortCandidate >= 0 &&
+    envPortCandidate <= 65535;
+  const hasExplicitPortOption = options.port !== undefined;
+  const parsedPort = hasExplicitPortOption
+    ? Number(options.port)
+    : hasValidEnvPort
+      ? envPortCandidate
+      : DEFAULT_HUB_PORT;
   if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
     throw createHubError(`Invalid hub port: ${options.port}`, "EINVALPORT");
   }
+
+  // CLI 默认入口（未传 --port 且未设 EQUAXIS_HUB_PORT）也会将 DEFAULT_HUB_PORT 传入，需保持回退能力
+  const resolvedArgv1 = process.argv[1] ? path.resolve(process.argv[1]) : "";
+  const isDefaultCliEntry =
+    Boolean(resolvedArgv1) &&
+    (platform === "win32"
+      ? resolvedArgv1.toLowerCase() === DEFAULT_CLI_ENTRY.toLowerCase()
+      : resolvedArgv1 === DEFAULT_CLI_ENTRY);
+  const cliPassedPort = process.argv
+    .slice(2)
+    .some((arg) => arg === "--port" || arg.startsWith("--port="));
+  const allowPortFallback =
+    options.portFallback !== undefined
+      ? Boolean(options.portFallback)
+      : (!hasExplicitPortOption && !hasValidEnvPort) ||
+        (isDefaultCliEntry && !cliPassedPort && !hasValidEnvPort && parsedPort === DEFAULT_HUB_PORT);
 
   const maxLogBytes =
     Number.isInteger(options.maxLogBytes) && options.maxLogBytes >= 32
@@ -3022,6 +3106,17 @@ export function createHubDaemonManager(options = {}) {
         });
       });
     } catch (error) {
+      appendLog(
+        "error",
+        "daemon_listen_failed",
+        {
+          host: effectiveHost,
+          port: parsedPort,
+          code: error?.code ?? "ELISTENFAILED",
+          message: error instanceof Error ? error.message : String(error)
+        },
+        token
+      );
       releaseLock(daemonLockToken);
       throw error;
     }
@@ -3078,27 +3173,36 @@ export function createHubDaemonManager(options = {}) {
     return buildFullStatus();
   }
 
-  /**
-   * 启动 Hub Daemon：默认拉起真正的 detached 后台子进程；传入 `{ inProcess: true }` 时启动同进程控制面。
-   */
-  async function startDetached(startOpts = {}) {
-    if (startOpts.inProcess === true) {
-      return await startControlPlane({ handleSignals: false });
+  function readSanitizedHubLogTail(maxLines = 20) {
+    let tail = readHubLogTailSafe(files.logFile, maxLines);
+    if (!tail) return "";
+    const activeToken = readTokenSafe();
+    if (activeToken && activeToken.length >= 8) {
+      tail = tail.split(activeToken).join("[REDACTED:hub_token]");
     }
+    return tail;
+  }
 
-    if (ownedServer) {
-      throw createHubError("Hub daemon is already running in this process", "EALREADYRUNNING", {
-        pid: process.pid
-      });
-    }
+  function isAddrInUseFailure(error, logTail = "") {
+    const combined = [
+      error?.code,
+      error instanceof Error ? error.message : String(error ?? ""),
+      logTail
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return /\bEADDRINUSE\b|address already in use/i.test(combined);
+  }
 
+  async function launchAndAwaitDetached(targetPort, timeoutMs) {
     const launchToken = crypto.randomUUID();
-    acquireLock({ mode: "starting", lockToken: launchToken, port: parsedPort });
+    acquireLock({ mode: "starting", lockToken: launchToken, port: targetPort });
 
     let child = null;
     let childExited = null;
     try {
       ensureToken();
+      ensurePrivateDir(stateDir, { platform });
 
       const args = [
         daemonEntry,
@@ -3108,7 +3212,7 @@ export function createHubDaemonManager(options = {}) {
         "--host",
         effectiveHost,
         "--port",
-        String(parsedPort),
+        String(targetPort),
         "--max-log-bytes",
         String(maxLogBytes),
         "--max-log-files",
@@ -3123,15 +3227,39 @@ export function createHubDaemonManager(options = {}) {
         EQUAXIS_HUB_LAUNCH_TOKEN: launchToken
       };
 
-      child = spawnImpl(process.execPath, args, {
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-        env: childEnv
-      });
+      // 打开 hub.log 追加描述符作为 detached 子进程 stderr，彻底替换 stdio: "ignore" 盲盒启动
+      const logFd = fs.openSync(files.logFile, "a", 0o600);
+      if (platform !== "win32") {
+        try {
+          fs.chmodSync(files.logFile, 0o600);
+        } catch {
+          // 忽略只读权限误差
+        }
+      }
+      try {
+        child = spawnImpl(process.execPath, args, {
+          detached: true,
+          windowsHide: true,
+          stdio: ["ignore", "ignore", logFd],
+          env: childEnv
+        });
+      } finally {
+        // spawn 返回后立即释放父进程持有的 logFd，避免文件描述符与 Windows 句柄占用
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // 忽略关闭异常
+        }
+      }
 
       if (!child || !child.pid) {
-        throw createHubError("Failed to spawn detached Hub daemon process", "ESPAWNFAILED");
+        const logTail = readSanitizedHubLogTail(20);
+        const logSuffix = logTail ? `\n--- hub.log (tail) ---\n${logTail}` : "";
+        throw createHubError(
+          `Failed to spawn detached Hub daemon process${logSuffix}`,
+          "ESPAWNFAILED",
+          { logTail }
+        );
       }
 
       child.once("exit", (code, signal) => {
@@ -3140,18 +3268,23 @@ export function createHubDaemonManager(options = {}) {
       child.once("error", (err) => {
         childExited = { code: 1, signal: null, error: err };
       });
-      child.unref();
+      if (child.exitCode !== null || child.signalCode !== null) {
+        childExited = { code: child.exitCode, signal: child.signalCode ?? null };
+      }
+      child.unref?.();
 
-      const timeoutMs =
-        Number.isFinite(startOpts.startTimeoutMs) && startOpts.startTimeoutMs > 0
-          ? Number(startOpts.startTimeoutMs)
-          : 10_000;
       const deadline = Date.now() + timeoutMs;
 
       while (Date.now() < deadline) {
         if (childExited) {
           const detail = childExited.error?.message ?? `code=${childExited.code} signal=${childExited.signal}`;
-          throw createHubError(`Detached Hub daemon exited before becoming ready (${detail})`, "ESTARTFAILED");
+          const logTail = readSanitizedHubLogTail(20);
+          const logSuffix = logTail ? `\n--- hub.log (tail) ---\n${logTail}` : "";
+          throw createHubError(
+            `Detached Hub daemon exited before becoming ready (${detail})${logSuffix}`,
+            "ESTARTFAILED",
+            { logTail }
+          );
         }
 
         const diskState = readStateSafe();
@@ -3175,12 +3308,60 @@ export function createHubDaemonManager(options = {}) {
         await pauseAsyncMs(25);
       }
 
-      throw createHubError(`Timed out waiting ${timeoutMs}ms for detached Hub daemon readiness`, "ESTARTTIMEOUT");
+      const logTail = readSanitizedHubLogTail(20);
+      const logSuffix = logTail ? `\n--- hub.log (tail) ---\n${logTail}` : "";
+      throw createHubError(
+        `Timed out waiting ${timeoutMs}ms for detached Hub daemon readiness${logSuffix}`,
+        "ESTARTTIMEOUT",
+        { logTail }
+      );
     } catch (error) {
       if (child?.pid && isPidAlive(child.pid) && !childExited) {
         await killProcessTree(child.pid, { platform, timeoutMs: 2000 }).catch(() => {});
       }
       releaseLock(launchToken);
+      throw error;
+    }
+  }
+
+  /**
+   * 启动 Hub Daemon：默认拉起真正的 detached 后台子进程；传入 `{ inProcess: true }` 时启动同进程控制面。
+   */
+  async function startDetached(startOpts = {}) {
+    if (startOpts.inProcess === true) {
+      return await startControlPlane({ handleSignals: false });
+    }
+
+    if (ownedServer) {
+      throw createHubError("Hub daemon is already running in this process", "EALREADYRUNNING", {
+        pid: process.pid
+      });
+    }
+
+    const timeoutMs =
+      Number.isFinite(startOpts.startTimeoutMs) && startOpts.startTimeoutMs > 0
+        ? Number(startOpts.startTimeoutMs)
+        : 10_000;
+    const canFallbackToDynamicPort =
+      allowPortFallback &&
+      parsedPort !== 0 &&
+      startOpts.portFallback !== false;
+
+    try {
+      return await launchAndAwaitDetached(parsedPort, timeoutMs);
+    } catch (error) {
+      // 默认端口回退模式：若默认端口绑定冲突（EADDRINUSE），自动以 --port 0 再启动一次并从 hub.state.json 发现动态端口
+      if (
+        canFallbackToDynamicPort &&
+        error?.code === "ESTARTFAILED" &&
+        isAddrInUseFailure(error, error?.logTail ?? readSanitizedHubLogTail(20))
+      ) {
+        appendLog("warn", "default_port_eaddrinuse_fallback", {
+          occupiedPort: parsedPort,
+          fallbackPort: 0
+        });
+        return await launchAndAwaitDetached(0, timeoutMs);
+      }
       throw error;
     }
   }

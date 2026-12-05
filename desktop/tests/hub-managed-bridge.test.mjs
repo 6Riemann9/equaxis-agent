@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { createHubDaemonManager, isPidAlive } from "../../src/hub-daemon.mjs";
+import {
+  DEFAULT_HUB_PORT as DAEMON_DEFAULT_HUB_PORT,
+  createHubDaemonManager,
+  isPidAlive
+} from "../../src/hub-daemon.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
@@ -82,6 +88,7 @@ const [hubClientMod, agentBridgeMod, servicesMod, nativeMod] = await Promise.all
 ]);
 
 const {
+  DEFAULT_HUB_PORT,
   EventCursorRingBuffer,
   HubDaemonBackend,
   HubDaemonClient
@@ -96,6 +103,31 @@ function createTempDir(t, prefix) {
     await removeDirWithRetry(dir);
   });
   return dir;
+}
+
+/**
+ * 占用指定回环端口以复现端口冲突；若宿主机已占用（如真实桌面端占用 30142）则直接跳过强占。
+ */
+async function occupyLoopbackPortIfFree(t, port) {
+  const server = net.createServer();
+  return await new Promise((resolve, reject) => {
+    server.once("error", (err) => {
+      if (err?.code === "EADDRINUSE") {
+        resolve({ port, occupiedByHost: true, server: null });
+        return;
+      }
+      reject(err);
+    });
+    server.listen(port, "127.0.0.1", () => {
+      t.after(
+        () =>
+          new Promise((done) => {
+            server.close(() => done());
+          })
+      );
+      resolve({ port, occupiedByHost: false, server });
+    });
+  });
 }
 
 async function waitForCondition(predicate, timeoutMs = 6000, intervalMs = 25) {
@@ -246,6 +278,8 @@ test("EventCursorRingBuffer assigns 1-based monotonic cursors, evicts bounded ca
 });
 
 test("HubDaemonClient enforces zero importRepoModule, loopback host, state.json+token fallback, and autoStart", async (t) => {
+  const isolated = withIsolatedHome(t, "equaxis-hub-client-home-");
+
   // 1. 静态检查零 importRepoModule 导入与调用依赖
   const clientSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "main", "hub-daemon-client.ts"),
@@ -256,9 +290,9 @@ test("HubDaemonClient enforces zero importRepoModule, loopback host, state.json+
     false
   );
 
-  // 2. 拒绝非回环 Host
+  // 2. 拒绝非回环 Host（已隔离 HOME/EQUAXIS_HUB_STATE_DIR，绝不碰撞宿主机 30142）
   assert.throws(
-    () => new HubDaemonClient({ host: "192.168.1.99" }),
+    () => new HubDaemonClient({ stateDir: isolated.hubStateDir, host: "192.168.1.99" }),
     /Refusing non-loopback Hub daemon host/i
   );
 
@@ -340,6 +374,7 @@ test("HubDaemonClient enforces zero importRepoModule, loopback host, state.json+
 });
 
 test("AgentBridge managed Hub mode: cursor streaming, snapshot, dispose default detach, reopen reattach & approval resolve", async (t) => {
+  withIsolatedHome(t, "equaxis-hub-bridge-home-");
   const tempDir = createTempDir(t, "equaxis-hub-bridge-e2e-");
   const stateDir = path.join(tempDir, "hub-state");
   const workDir = path.join(tempDir, "workspace");
@@ -526,4 +561,81 @@ test("AgentBridge managed Hub mode: cursor streaming, snapshot, dispose default 
   assert.equal(hubAfterTerminate.sessions.length, 0);
   const childDead = await waitForCondition(() => !isPidAlive(childRpcPid), 3000);
   assert.equal(childDead, true);
+});
+
+test("HubDaemonClient aligns DEFAULT_HUB_PORT=30143, respects env isolation, falls back past 30142/30143 on autoStart, and reports hub.log tail", async (t) => {
+  assert.equal(DEFAULT_HUB_PORT, 30143);
+  assert.equal(DEFAULT_HUB_PORT, DAEMON_DEFAULT_HUB_PORT);
+
+  // 1. 验证未显式传 stateDir/port 时自动尊重 EQUAXIS_HUB_STATE_DIR 与 EQUAXIS_HUB_PORT="0"，并从 hub.state.json 读取实际动态端口
+  const isolated = withIsolatedHome(t, "equaxis-hub-client-env-");
+  const envClient = new HubDaemonClient({
+    repoRoot,
+    autoStart: true
+  });
+  assert.equal(envClient.stateDir, path.resolve(isolated.hubStateDir));
+  t.after(async () => {
+    await envClient.stopDaemon().catch(() => {});
+  });
+
+  const envStatus = await envClient.status();
+  assert.equal(envStatus.running, true);
+  assert.ok(Number.isInteger(envStatus.port) && envStatus.port > 0);
+  assert.notEqual(envStatus.port, 30142);
+  await envClient.stopDaemon();
+
+  // 2. 预先占用 30142（桌面 Bridge）与 30143（默认 Hub 端口），验证无显式 port 的 autoStart 仍能自动回退空闲端口成功拉起
+  delete process.env.EQUAXIS_HUB_PORT;
+  await occupyLoopbackPortIfFree(t, 30142);
+  await occupyLoopbackPortIfFree(t, DEFAULT_HUB_PORT);
+
+  const fallbackStateDir = createTempDir(t, "equaxis-hub-client-fallback-");
+  const fallbackClient = new HubDaemonClient({
+    repoRoot,
+    stateDir: fallbackStateDir,
+    autoStart: true
+  });
+  t.after(async () => {
+    await fallbackClient.stopDaemon().catch(() => {});
+  });
+
+  const fallbackStatus = await fallbackClient.status();
+  assert.equal(fallbackStatus.running, true);
+  assert.ok(Number.isInteger(fallbackStatus.port) && fallbackStatus.port > 0);
+  assert.notEqual(fallbackStatus.port, 30142);
+  assert.notEqual(fallbackStatus.port, DEFAULT_HUB_PORT);
+  await fallbackClient.stopDaemon();
+
+  // 3. 验证 startDaemon 子进程非 0 退出时，错误消息附带 hub.log 尾部上下文
+  const failDir = createTempDir(t, "equaxis-hub-client-fail-log-");
+  const logLines = Array.from({ length: 24 }, (_, idx) => `[stderr] hub-boot-line-${idx + 1}`);
+  fs.writeFileSync(path.join(failDir, "hub.log"), `${logLines.join("\n")}\n`, "utf8");
+
+  const failClient = new HubDaemonClient({
+    repoRoot,
+    stateDir: failDir,
+    autoStart: true,
+    spawnImpl() {
+      const fake = new EventEmitter();
+      fake.stdout = new EventEmitter();
+      fake.stderr = new EventEmitter();
+      queueMicrotask(() => {
+        fake.stderr.emit("data", "spawned hub CLI failed");
+        fake.emit("exit", 1);
+      });
+      return fake;
+    }
+  });
+
+  await assert.rejects(
+    () => failClient.status(),
+    (err) => {
+      assert.equal(err?.code, "ESTARTFAILED");
+      assert.match(err.message, /hub\.log \(tail\)/);
+      assert.ok(err.message.includes("hub-boot-line-24"));
+      assert.ok(err.message.includes("hub-boot-line-5"));
+      assert.equal(err.message.includes("hub-boot-line-4\n"), false);
+      return true;
+    }
+  );
 });

@@ -20,6 +20,8 @@ import type {
 } from "./agent-backend.js";
 import { resolveRepoRoot } from "./paths.js";
 
+/** 默认 Hub 控制面端口（与桌面 Bridge 默认端口 30142 错开）。 */
+export const DEFAULT_HUB_PORT = 30143;
 const DEFAULT_EVENT_BUFFER_SIZE = 2000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
@@ -292,6 +294,47 @@ function readFirstExistingText(candidates: string[]): string | null {
   return null;
 }
 
+/**
+ * 安全读取 `hub.log` 末尾最多 `maxLines` 行，为启动失败提供诊断上下文。
+ */
+function readHubLogTailSafe(logPath: string, maxLines: number = 20): string {
+  if (!logPath) return "";
+  const lineLimit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : 20;
+  const maxTailBytes = 64 * 1024;
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(logPath);
+    if (!stat.isFile() || stat.size <= 0) return "";
+    const readLen = Math.min(stat.size, maxTailBytes);
+    const start = Math.max(0, stat.size - readLen);
+    const buf = Buffer.allocUnsafe(readLen);
+    fd = fs.openSync(logPath, "r");
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
+    let chunk = buf.subarray(0, bytesRead);
+    if (start > 0) {
+      const firstNl = chunk.indexOf(0x0a);
+      if (firstNl !== -1 && firstNl + 1 < chunk.length) {
+        chunk = chunk.subarray(firstNl + 1);
+      }
+    }
+    const lines = chunk.toString("utf8").split(/\r?\n/);
+    while (lines.length > 0 && lines[lines.length - 1] === "") {
+      lines.pop();
+    }
+    return lines.slice(-lineLimit).join("\n");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+  }
+}
+
 interface HubConnectionEndpoint {
   host: string;
   port: number;
@@ -308,6 +351,7 @@ export class HubDaemonClient {
   readonly stateDir: string;
   readonly repoRoot: string;
   readonly hubCliPath: string;
+  readonly defaultPort: number = DEFAULT_HUB_PORT;
   readonly autoStart: boolean;
   readonly clientId: string;
   readonly clientType: string;
@@ -323,8 +367,9 @@ export class HubDaemonClient {
 
   constructor(options: HubDaemonClientOptions = {}) {
     this.repoRoot = options.repoRoot ?? resolveRepoRoot();
-    this.hasExplicitStateDir = Boolean(options.stateDir?.trim());
     const envStateDir = process.env.EQUAXIS_HUB_STATE_DIR?.trim();
+    // 显式传入或通过环境变量指定 stateDir 时，拉起 CLI 子进程需同步透传 --state-dir
+    this.hasExplicitStateDir = Boolean(options.stateDir?.trim() || envStateDir);
     this.stateDir = path.resolve(
       options.stateDir?.trim() ||
         envStateDir ||
@@ -334,7 +379,27 @@ export class HubDaemonClient {
       options.hubCliPath?.trim() || path.join(this.repoRoot, "scripts", "hub-daemon.mjs")
     );
     this.explicitHost = options.host ? assertLoopbackHost(options.host) : undefined;
-    this.explicitPort = options.port;
+    // 未显式传 port 时尊重合法环境变量 EQUAXIS_HUB_PORT（含 0 动态分配）
+    if (options.port !== undefined) {
+      if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535) {
+        throw new HubDaemonClientError(
+          `Invalid Hub daemon port: ${String(options.port)}`,
+          "EINVALPORT"
+        );
+      }
+      this.explicitPort = options.port;
+    } else {
+      const rawEnvPort = process.env.EQUAXIS_HUB_PORT?.trim() ?? "";
+      const envPortNum = rawEnvPort !== "" ? Number(rawEnvPort) : Number.NaN;
+      if (
+        rawEnvPort !== "" &&
+        Number.isInteger(envPortNum) &&
+        envPortNum >= 0 &&
+        envPortNum <= 65535
+      ) {
+        this.explicitPort = envPortNum;
+      }
+    }
     this.explicitToken = options.token?.trim() || undefined;
     this.clientId =
       options.clientId?.trim() ||
@@ -503,6 +568,16 @@ export class HubDaemonClient {
     }
   }
 
+  private readSanitizedHubLogTail(maxLines: number = 20): string {
+    const rawTail = readHubLogTailSafe(path.join(this.stateDir, "hub.log"), maxLines);
+    if (!rawTail) return "";
+    const token = this.explicitToken ?? this.readTokenFile();
+    if (token && token.length >= 8) {
+      return rawTail.split(token).join("[REDACTED:hub_token]");
+    }
+    return rawTail;
+  }
+
   private async startDaemonViaCli(): Promise<HubConnectionEndpoint> {
     if (this.startingPromise) {
       return await this.startingPromise;
@@ -547,8 +622,11 @@ export class HubDaemonClient {
           cliOutput.stderr.trim() ||
           cliOutput.stdout.trim() ||
           `hub-daemon start exited with code ${cliOutput.code ?? "null"}`;
+        const logTail = this.readSanitizedHubLogTail(20);
+        const logSuffix =
+          logTail && !msg.includes(logTail) ? `\n--- hub.log (tail) ---\n${logTail}` : "";
         throw new HubDaemonClientError(
-          `Failed to start Hub daemon: ${msg}`,
+          `Failed to start Hub daemon: ${msg}${logSuffix}`,
           "ESTARTFAILED"
         );
       }
@@ -567,8 +645,10 @@ export class HubDaemonClient {
         return finalEndpoint;
       }
 
+      const logTail = this.readSanitizedHubLogTail(20);
+      const logSuffix = logTail ? `\n--- hub.log (tail) ---\n${logTail}` : "";
       throw new HubDaemonClientError(
-        "Hub daemon started but state/token endpoint could not be resolved",
+        `Hub daemon started but state/token endpoint could not be resolved${logSuffix}`,
         "ESTATEUNAVAILABLE"
       );
     })();

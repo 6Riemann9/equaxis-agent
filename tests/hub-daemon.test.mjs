@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,9 +14,11 @@ import {
   createHubDaemonManager,
   isLoopbackHostHeader,
   isPidAlive,
+  readHubLogTailSafe,
   resolveDefaultHubStateDir
 } from "../src/hub-daemon.mjs";
 import { parseHubDaemonCliArgs } from "../scripts/hub-daemon.mjs";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cliScript = path.join(repoRoot, "scripts", "hub-daemon.mjs");
@@ -22,9 +26,34 @@ const cliScript = path.join(repoRoot, "scripts", "hub-daemon.mjs");
 function makeTempStateDir(t, prefix = "equaxis-hub-test-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   return dir;
+}
+
+/**
+ * 占用指定回环端口用于端口冲突验证；若宿主机已占用（如真实桌面 Bridge 占用 30142）则直接跳过强占。
+ */
+async function occupyLoopbackPortIfFree(t, port) {
+  const server = net.createServer();
+  return await new Promise((resolve, reject) => {
+    server.once("error", (err) => {
+      if (err?.code === "EADDRINUSE") {
+        resolve({ port, occupiedByHost: true, server: null });
+        return;
+      }
+      reject(err);
+    });
+    server.listen(port, "127.0.0.1", () => {
+      t.after(
+        () =>
+          new Promise((done) => {
+            server.close(() => done());
+          })
+      );
+      resolve({ port, occupiedByHost: false, server });
+    });
+  });
 }
 
 function rawHttpRequest({ host = "127.0.0.1", port, method = "GET", reqPath = "/healthz", headers = {}, body }) {
@@ -523,4 +552,133 @@ test("static security gate validates deploy/Dockerfile.hub, docker-compose.yml, 
   assert.match(doc, /Detach\s*\/\s*Reattach/);
   assert.match(doc, /127\.0\.0\.1/);
   assert.match(doc, /X-Equaxis-Token/);
+});
+
+test("DEFAULT_HUB_PORT is offset from 30142, and withIsolatedHome isolates env & restores precisely", async (t) => {
+  assert.equal(DEFAULT_HUB_PORT, 30143);
+  assert.notEqual(DEFAULT_HUB_PORT, 30142);
+
+  const prevHome = process.env.HOME;
+  const prevStateDir = process.env.EQUAXIS_HUB_STATE_DIR;
+  const prevPort = process.env.EQUAXIS_HUB_PORT;
+
+  const isolated = withIsolatedHome(t, "equaxis-hub-isolated-");
+  assert.equal(process.env.HOME, isolated.homeDir);
+  assert.equal(process.env.USERPROFILE, isolated.homeDir);
+  assert.equal(process.env.PI_CODING_AGENT_DIR, isolated.piAgentDir);
+  assert.equal(process.env.EQUAXIS_HUB_STATE_DIR, isolated.hubStateDir);
+  assert.equal(process.env.EQUAXIS_HUB_PORT, "0");
+  assert.equal(isolated.env.EQUAXIS_HUB_PORT, "0");
+
+  assert.equal(resolveDefaultHubStateDir(), path.resolve(isolated.hubStateDir));
+  const manager = createHubDaemonManager();
+  assert.equal(manager.stateDir, path.resolve(isolated.hubStateDir));
+  assert.equal(manager.port, 0);
+
+  // 显式测试 EQUAXIS_HUB_PORT 合法整数优先与越界回退
+  process.env.EQUAXIS_HUB_PORT = "31234";
+  assert.equal(createHubDaemonManager().port, 31234);
+  process.env.EQUAXIS_HUB_PORT = "invalid-port";
+  assert.equal(createHubDaemonManager().port, DEFAULT_HUB_PORT);
+
+  await isolated.restore();
+  assert.equal(process.env.HOME, prevHome);
+  assert.equal(process.env.EQUAXIS_HUB_STATE_DIR, prevStateDir);
+  assert.equal(process.env.EQUAXIS_HUB_PORT, prevPort);
+  assert.equal(fs.existsSync(isolated.root), false);
+});
+
+test("startDetached auto-falls back to --port 0 when 30142 and default Hub port 30143 are occupied", async (t) => {
+  const isolated = withIsolatedHome(t, "equaxis-hub-fallback-");
+  // 移除 EQUAXIS_HUB_PORT="0"，显式验证默认端口回退模式（30143 -> EADDRINUSE -> --port 0）
+  delete process.env.EQUAXIS_HUB_PORT;
+
+  await occupyLoopbackPortIfFree(t, 30142);
+  await occupyLoopbackPortIfFree(t, DEFAULT_HUB_PORT);
+
+  const manager = createHubDaemonManager({ stateDir: isolated.hubStateDir });
+  assert.equal(manager.port, DEFAULT_HUB_PORT);
+  t.after(async () => {
+    await manager.stop().catch(() => {});
+  });
+
+  const started = await manager.startDetached();
+  assert.equal(started.running, true);
+  assert.ok(Number.isInteger(started.port) && started.port > 0);
+  assert.notEqual(started.port, 30142);
+  assert.notEqual(started.port, DEFAULT_HUB_PORT);
+
+  const stateJson = JSON.parse(fs.readFileSync(manager.files.stateFile, "utf8"));
+  assert.equal(stateJson.port, started.port);
+
+  const logContent = fs.readFileSync(manager.files.logFile, "utf8");
+  assert.match(logContent, /EADDRINUSE|default_port_eaddrinuse_fallback/i);
+
+  const st = await manager.status();
+  assert.equal(st.running, true);
+  assert.equal(st.reachable, true);
+  assert.equal(st.port, started.port);
+
+  await manager.stop();
+
+  // 若调用方显式指定固定非零端口，则不应静默回退，且错误消息应包含 hub.log 上下文
+  const blocker = await occupyLoopbackPortIfFree(t, 0);
+  const occupiedPort = blocker.server.address().port;
+  const strictStateDir = makeTempStateDir(t, "equaxis-hub-strict-port-");
+  const strictManager = createHubDaemonManager({ stateDir: strictStateDir, port: occupiedPort });
+  await assert.rejects(
+    () => strictManager.startDetached(),
+    (err) => {
+      assert.equal(err?.code, "ESTARTFAILED");
+      assert.match(err.message, /EADDRINUSE/i);
+      assert.match(err.message, /hub\.log \(tail\)/);
+      return true;
+    }
+  );
+});
+
+test("startDetached captures child stderr to hub.log and includes last 20 lines in startup error", async (t) => {
+  const stateDir = makeTempStateDir(t, "equaxis-hub-logtail-");
+  const stackLines = Array.from({ length: 25 }, (_, i) => `Error stack frame #${i + 1}`);
+
+  const manager = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    spawnImpl(_cmd, _args, spawnOpts) {
+      assert.equal(Array.isArray(spawnOpts.stdio), true);
+      assert.equal(spawnOpts.stdio[0], "ignore");
+      assert.equal(spawnOpts.stdio[1], "ignore");
+      assert.equal(typeof spawnOpts.stdio[2], "number");
+
+      // 通过继承的 stderr 文件描述符写入 25 行模拟错误栈
+      fs.writeSync(spawnOpts.stdio[2], `${stackLines.join("\n")}\n`, null, "utf8");
+
+      const fakeChild = new EventEmitter();
+      fakeChild.pid = process.pid + 999_999;
+      fakeChild.exitCode = null;
+      fakeChild.signalCode = null;
+      fakeChild.unref = () => {};
+      queueMicrotask(() => {
+        fakeChild.exitCode = 1;
+        fakeChild.emit("exit", 1, null);
+      });
+      return fakeChild;
+    }
+  });
+
+  await assert.rejects(
+    () => manager.startDetached({ startTimeoutMs: 2000 }),
+    (err) => {
+      assert.equal(err?.code, "ESTARTFAILED");
+      assert.match(err.message, /hub\.log \(tail\)/);
+      assert.ok(err.message.includes("Error stack frame #25"));
+      assert.ok(err.message.includes("Error stack frame #6"));
+      assert.equal(err.message.includes("Error stack frame #5\n"), false, "仅附带末尾最多 20 行日志");
+      return true;
+    }
+  );
+
+  assert.equal(readHubLogTailSafe(path.join(stateDir, "missing.log"), 20), "");
+  const tail = readHubLogTailSafe(manager.files.logFile, 20);
+  assert.equal(tail.split("\n").length, 20);
 });

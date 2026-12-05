@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createDiagnosticBundle, openProjectTelemetryReadOnly } from "#observability";
 import { formatDoctorReport, runDoctor, runStartupPreflight } from "../src/runtime-doctor.mjs";
 import { loadEquaxisConfig, loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
-import { applyModelSlot, describeProviderModels, hasCredentials, listModelSlots, loadModelCatalog } from "../src/model-slots.mjs";
+import { applyModelSlot, describeProviderModels, hasCredentials, listModelSlots, loadModelCatalog, resolveDefaultMainModel } from "../src/model-slots.mjs";
 import { isRuntimeProfile, profileExtensionSelection } from "../src/runtime-profiles.mjs";
 import { formatProtocolRegressionReport, runProtocolRegression } from "../src/protocol-regression.mjs";
 import { VersionStore } from "../src/version-store.mjs";
@@ -229,7 +229,7 @@ async function handleLocalCommand(args) {
     const catalog = loadModelCatalog();
     const asJson = args.includes("--json");
     if (command === "list" || !command) {
-      const slots = listModelSlots({ effective: configLayers.effective, piSettings, catalog });
+      const slots = listModelSlots({ effective: configLayers.effective, piSettings, cwd: projectRoot, catalog });
       if (asJson) { printJson(slots); return true; }
       const fallbackNote = {
         true: "falls back to the main model",
@@ -259,7 +259,9 @@ async function handleLocalCommand(args) {
       }
       const result = applyModelSlot({ slotId, provider, model, cwd: projectRoot, layers: configLayers });
       if (asJson) { printJson(result); return true; }
-      console.log(`${result.slot}: ${provider}/${model} → ${path.relative(projectRoot, result.file)}`);
+      const relTarget = path.relative(projectRoot, result.file);
+      const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
+      console.log(`${result.slot}: ${provider}/${model} → ${displayTarget}`);
       if (result.unverified) console.log("  (not in the local catalog — accepted as a built-in/provider; verify the id)");
       return true;
     }
@@ -268,7 +270,9 @@ async function handleLocalCommand(args) {
       if (!slotId) throw new Error("usage: equaxis model unset <slot>");
       const result = applyModelSlot({ slotId, clear: true, cwd: projectRoot, layers: configLayers });
       if (asJson) { printJson(result); return true; }
-      console.log(`${result.slot}: cleared → falls back to the session model (${path.relative(projectRoot, result.file)})`);
+      const relTarget = path.relative(projectRoot, result.file);
+      const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
+      console.log(`${result.slot}: cleared → falls back to the session model (${displayTarget})`);
       return true;
     }
     if (command === "catalog") {
@@ -502,35 +506,15 @@ if (cliArgsWithoutProfile.includes("--diagnostics")) {
   process.exit(bundle.doctor?.ok ? 0 : 1);
 }
 
-/**
- * Resolve Pi's settings.json (the same file the spawned CLI reads via
- * getAgentDir()). Falls back to project-root settings, then to the
- * historical hardcoded defaults.
- */
-function readPiSettings() {
-  const candidates = [
-    path.join(process.cwd(), ".pi", "settings.json"),
-    path.join(runtimeRoot, ".pi", "settings.json")
-  ];
-  for (const file of candidates) {
-    try {
-      return JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {
-      // try the next candidate
-    }
-  }
-  return {};
-}
-
 const hasOption = (name) => cliArgsWithoutProfile.some((arg) => arg === name || arg.startsWith(`${name}=`));
-const piSettings = readPiSettings();
+// 按「当前工作区 <cwd>/.pi/settings.json 优先、用户级 Pi settings.json 兜底」同源解析主默认模型；
+// 完全移除 runtimeRoot/.pi/settings.json 回退，防止跨工作区启动误继承运行时目录默认模型。
+const defaultMain = resolveDefaultMainModel({ cwd: process.cwd(), env: process.env });
 const modelArgs = [];
-// Only force defaults that are explicitly configured: with no default
-// provider/model, Pi presents the full provider picker so the user can
-// choose (or /login) instead of being pinned to one vendor.
-if (!hasOption("--provider") && piSettings.defaultProvider) modelArgs.push("--provider", piSettings.defaultProvider);
-if (!hasOption("--model") && piSettings.defaultModel) modelArgs.push("--model", piSettings.defaultModel);
-if (!hasOption("--thinking") && piSettings.defaultThinkingLevel) modelArgs.push("--thinking", piSettings.defaultThinkingLevel);
+// 仅在明确配置了默认模型时注入参数；未配置时交由 Pi 展示完整模型选择器或引导 /login。
+if (!hasOption("--provider") && defaultMain?.provider) modelArgs.push("--provider", defaultMain.provider);
+if (!hasOption("--model") && defaultMain?.model) modelArgs.push("--model", defaultMain.model);
+if (!hasOption("--thinking") && defaultMain?.thinkingLevel) modelArgs.push("--thinking", defaultMain.thinkingLevel);
 if (modelArgs.length === 0 && !hasOption("--model") && !hasOption("--provider") && !cliArgsWithoutProfile.includes("--offline") && !cliArgsWithoutProfile.includes("--list-models")) {
   const hasKey = Boolean(process.env.OPENAI_API_KEY || process.env.DEEPSEEK_API_KEY || process.env.ANTHROPIC_API_KEY || process.env.GEMINI_API_KEY);
   if (!hasKey) {

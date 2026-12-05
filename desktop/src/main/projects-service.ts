@@ -76,6 +76,11 @@ interface EquaxisConfigModule {
   validateEquaxisConfig: (config: unknown, configPath?: string) => void;
 }
 
+interface ModelSlotsCatalogModule {
+  loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null }>>;
+  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, { name?: string | null }>>;
+}
+
 const MAX_REGISTERED_PROJECTS = 40;
 const MAX_PROJECT_ENV_VARS = 64;
 const MAX_ENV_VALUE_LENGTH = 16_384;
@@ -693,6 +698,75 @@ function isPlainEmptyObject(value: unknown): boolean {
 }
 
 /**
+ * 读取 PI_CODING_AGENT_DIR 目录下自定义服务商 ID 集合，供隔离环境校验项目覆盖模型时使用。
+ */
+function readEnvAgentDirProviderIds(): Set<string> {
+  const providers = new Set<string>();
+  const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+  if (!customAgentDir) return providers;
+  for (const fileName of ["models.json", "models-store.json"]) {
+    const parsed = readJsonObjectSafe(path.join(path.resolve(customAgentDir), fileName));
+    if (!parsed.exists || parsed.error) continue;
+    const rawProviders =
+      parsed.data.providers &&
+      typeof parsed.data.providers === "object" &&
+      !Array.isArray(parsed.data.providers)
+        ? parsed.data.providers
+        : parsed.data;
+    if (rawProviders && typeof rawProviders === "object" && !Array.isArray(rawProviders)) {
+      for (const key of Object.keys(rawProviders)) {
+        if (key.trim()) providers.add(key.trim());
+      }
+    }
+  }
+  return providers;
+}
+
+/**
+ * 校验写入项目 `.pi/settings.json` 的显式服务商在当前可用模型列表或模型目录中可解析，
+ * 避免写入无法被 CLI 解析的悬空服务商导致启动报 `Unknown provider`。
+ */
+async function assertResolvableProjectProvider(params: {
+  provider: string;
+  availableModels: ModelDescriptor[];
+  repoRoot: string;
+}): Promise<void> {
+  const availableList = Array.isArray(params.availableModels) ? params.availableModels : [];
+  if (availableList.some((item) => item.provider === params.provider)) {
+    return;
+  }
+
+  let inCatalog = false;
+  let hasCatalog = false;
+  try {
+    const slotsMod = await importRepoModule<ModelSlotsCatalogModule>(
+      "src/model-slots.mjs",
+      params.repoRoot
+    );
+    const builtinCatalog = slotsMod.loadBuiltinCatalog();
+    const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+    if (customAgentDir) {
+      const envProviders = readEnvAgentDirProviderIds();
+      hasCatalog = builtinCatalog.size > 0 || envProviders.size > 0;
+      inCatalog = builtinCatalog.has(params.provider) || envProviders.has(params.provider);
+    } else {
+      const fullCatalog = slotsMod.loadModelCatalog();
+      hasCatalog = builtinCatalog.size > 0 || fullCatalog.size > 0;
+      inCatalog = builtinCatalog.has(params.provider) || fullCatalog.has(params.provider);
+    }
+  } catch {
+    // 核心目录加载失败时退回仅按 availableModels 校验
+  }
+
+  if (inCatalog) return;
+  if (availableList.length > 0 || hasCatalog) {
+    throw new Error(
+      `Unknown or unresolvable provider "${params.provider}" cannot be written to project .pi/settings.json; configure this provider in ~/.pi/agent/models.json or select an available model`
+    );
+  }
+}
+
+/**
  * 保存项目覆盖配置，并在落盘前经过 `src/equaxis-config.mjs` 的 `validateEquaxisConfig` 校验。
  */
 export async function updateProjectConfig(params: {
@@ -806,6 +880,39 @@ export async function updateProjectConfig(params: {
     candidate.subagents = subagentsObj;
   }
 
+  const hasPiModelPatch = patch.defaultProvider !== undefined || patch.defaultModel !== undefined;
+  let nextPiSettings: Record<string, any> | null = null;
+  if (hasPiModelPatch) {
+    if (files.piSettingsFile.error) {
+      throw new Error(`Cannot patch invalid .pi/settings.json: ${files.piSettingsFile.error}`);
+    }
+    nextPiSettings = structuredClone(files.piSettingsFile.data);
+    const nextProvider = patch.defaultProvider !== undefined
+      ? patch.defaultProvider.trim()
+      : (typeof nextPiSettings.defaultProvider === "string"
+        ? nextPiSettings.defaultProvider.trim()
+        : "");
+    const nextModel = patch.defaultModel !== undefined
+      ? patch.defaultModel.trim()
+      : (typeof nextPiSettings.defaultModel === "string"
+        ? nextPiSettings.defaultModel.trim()
+        : "");
+
+    if (nextProvider && nextModel) {
+      // 在落盘任何配置文件前先验证服务商可解析，防止部分写入或污染项目 .pi/settings.json
+      await assertResolvableProjectProvider({
+        provider: nextProvider,
+        availableModels: params.availableModels,
+        repoRoot
+      });
+      nextPiSettings.defaultProvider = nextProvider;
+      nextPiSettings.defaultModel = nextModel;
+    } else {
+      delete nextPiSettings.defaultProvider;
+      delete nextPiSettings.defaultModel;
+    }
+  }
+
   if (equaxisTouched) {
     const mod = await importRepoModule<EquaxisConfigModule>(
       "src/equaxis-config.mjs",
@@ -822,29 +929,7 @@ export async function updateProjectConfig(params: {
     atomicWriteJsonFile(files.equaxisConfigPath, candidate);
   }
 
-  if (patch.defaultProvider !== undefined || patch.defaultModel !== undefined) {
-    if (files.piSettingsFile.error) {
-      throw new Error(`Cannot patch invalid .pi/settings.json: ${files.piSettingsFile.error}`);
-    }
-    const nextPiSettings = structuredClone(files.piSettingsFile.data);
-    const nextProvider = patch.defaultProvider !== undefined
-      ? patch.defaultProvider.trim()
-      : (typeof nextPiSettings.defaultProvider === "string"
-        ? nextPiSettings.defaultProvider.trim()
-        : "");
-    const nextModel = patch.defaultModel !== undefined
-      ? patch.defaultModel.trim()
-      : (typeof nextPiSettings.defaultModel === "string"
-        ? nextPiSettings.defaultModel.trim()
-        : "");
-
-    if (nextProvider && nextModel) {
-      nextPiSettings.defaultProvider = nextProvider;
-      nextPiSettings.defaultModel = nextModel;
-    } else {
-      delete nextPiSettings.defaultProvider;
-      delete nextPiSettings.defaultModel;
-    }
+  if (nextPiSettings !== null) {
     atomicWriteJsonFile(files.piSettingsPath, nextPiSettings);
   }
 

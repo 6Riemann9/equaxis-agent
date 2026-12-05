@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
 import {
   MODEL_SLOTS,
@@ -14,6 +16,8 @@ import {
   loadBuiltinCatalog,
   loadModelCatalog,
   loadUserCatalog,
+  resolveDefaultMainModel,
+  resolveUserPiSettingsPath,
   validateModelRef
 } from "../src/model-slots.mjs";
 
@@ -187,20 +191,183 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
   assert.equal(cleared.memory.dream.model, undefined);
 });
 
-test("applyModelSlot: main writes .pi/settings.json defaultProvider/defaultModel", () => {
+test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目仓库），并支持显式 project 覆盖与私有服务商校验", (t) => {
   const home = fixtureHome();
   const root = fixtureProject();
   const layers = loadEquaxisConfigLayers(root);
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 
-  applyModelSlot({ slotId: "main", provider: "magpie", model: "deepworks/Kimi-K3", cwd: root, layers, homeDir: home });
-  const settings = JSON.parse(fs.readFileSync(path.join(root, ".pi", "settings.json"), "utf8"));
-  assert.equal(settings.defaultProvider, "magpie");
-  assert.equal(settings.defaultModel, "deepworks/Kimi-K3");
+  // 预置仅含 defaultThinkingLevel 的项目 .pi/settings.json，验证默认 user 作用域绝不改写它
+  const projectSettingsPath = path.join(root, ".pi", "settings.json");
+  fs.writeFileSync(projectSettingsPath, JSON.stringify({ defaultThinkingLevel: "off" }, null, 2), "utf8");
 
-  applyModelSlot({ slotId: "main", clear: true, cwd: root, layers, homeDir: home });
-  const cleared = JSON.parse(fs.readFileSync(path.join(root, ".pi", "settings.json"), "utf8"));
+  const userRes = applyModelSlot({
+    slotId: "main",
+    provider: "magpie",
+    model: "deepworks/Kimi-K3",
+    cwd: root,
+    layers,
+    homeDir: home,
+    env: {}
+  });
+  assert.equal(userRes.scope, "user");
+  const userSettingsPath = path.join(home, ".pi", "agent", "settings.json");
+  assert.equal(path.resolve(userRes.file), path.resolve(userSettingsPath));
+  const userSettings = JSON.parse(fs.readFileSync(userSettingsPath, "utf8"));
+  assert.equal(userSettings.defaultProvider, "magpie");
+  assert.equal(userSettings.defaultModel, "deepworks/Kimi-K3");
+
+  // 项目 .pi/settings.json 必须保持原样干净
+  const untouchedProject = JSON.parse(fs.readFileSync(projectSettingsPath, "utf8"));
+  assert.equal(untouchedProject.defaultProvider, undefined);
+  assert.equal(untouchedProject.defaultModel, undefined);
+  assert.equal(untouchedProject.defaultThinkingLevel, "off");
+
+  // clear 同样默认清理用户级，不触碰项目 .pi/settings.json
+  const clearedUser = applyModelSlot({
+    slotId: "main",
+    clear: true,
+    cwd: root,
+    layers,
+    homeDir: home,
+    env: {}
+  });
+  assert.equal(clearedUser.scope, "user");
+  const cleared = JSON.parse(fs.readFileSync(userSettingsPath, "utf8"));
   assert.equal(cleared.defaultProvider, undefined);
   assert.equal(cleared.defaultModel, undefined);
+
+  // 显式 scope: "project" 时写入 <cwd>/.pi/settings.json，并保留既有字段
+  const projRes = applyModelSlot({
+    slotId: "main",
+    provider: "magpie",
+    model: "deepworks/Kimi-K3",
+    cwd: root,
+    layers,
+    homeDir: home,
+    env: {},
+    scope: "project"
+  });
+  assert.equal(projRes.scope, "project");
+  assert.equal(path.resolve(projRes.file), path.resolve(projectSettingsPath));
+  const projSettings = JSON.parse(fs.readFileSync(projectSettingsPath, "utf8"));
+  assert.equal(projSettings.defaultProvider, "magpie");
+  assert.equal(projSettings.defaultModel, "deepworks/Kimi-K3");
+  assert.equal(projSettings.defaultThinkingLevel, "off");
+
+  // scope: "project" 缺少 cwd 时抛错
+  assert.throws(
+    () => applyModelSlot({ slotId: "main", provider: "magpie", model: "deepworks/Kimi-K3", homeDir: home, env: {}, scope: "project" }),
+    /cwd is required/i
+  );
+
+  // scope: "project" 禁止写入不可解析的私有/未知 provider
+  assert.throws(
+    () =>
+      applyModelSlot({
+        slotId: "main",
+        provider: "unresolvable-private",
+        model: "secret-model",
+        cwd: root,
+        layers,
+        homeDir: home,
+        env: {},
+        scope: "project"
+      }),
+    /unresolvable private provider|unknown provider/i
+  );
+  const stillProjSettings = JSON.parse(fs.readFileSync(projectSettingsPath, "utf8"));
+  assert.equal(stillProjSettings.defaultProvider, "magpie");
+});
+
+test("resolveUserPiSettingsPath 与 resolveDefaultMainModel 按项目→用户优先级解析且不回退 runtimeRoot", (t) => {
+  const home = fixtureHome();
+  const root = fixtureProject();
+  const customAgentDir = path.join(tmpDir(), "custom-agent");
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(path.dirname(customAgentDir), { recursive: true, force: true });
+  });
+
+  // 1. resolveUserPiSettingsPath 优先 PI_CODING_AGENT_DIR，否则回落 homeDir/.pi/agent/settings.json
+  assert.equal(
+    path.resolve(resolveUserPiSettingsPath(home, {})),
+    path.resolve(path.join(home, ".pi", "agent", "settings.json"))
+  );
+  assert.equal(
+    path.resolve(resolveUserPiSettingsPath(home, { PI_CODING_AGENT_DIR: `  ${customAgentDir}  ` })),
+    path.resolve(path.join(customAgentDir, "settings.json"))
+  );
+
+  // 2. 项目与用户都未设置主模型（即便项目存在 defaultThinkingLevel 且外部工作区之外有 runtimeRoot）应返回 null
+  const projectSettingsPath = path.join(root, ".pi", "settings.json");
+  fs.writeFileSync(projectSettingsPath, JSON.stringify({ defaultThinkingLevel: "off" }), "utf8");
+  assert.equal(resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} }), null);
+
+  // 3. 仅用户级配置时命中 user 作用域
+  const userSettingsPath = path.join(home, ".pi", "agent", "settings.json");
+  fs.writeFileSync(
+    userSettingsPath,
+    JSON.stringify({ defaultProvider: "magpie", defaultModel: "deepworks/DeepSeek-V4-Flash", defaultThinkingLevel: "medium" }),
+    "utf8"
+  );
+  const userResolved = resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} });
+  assert.deepEqual(userResolved, {
+    provider: "magpie",
+    model: "deepworks/DeepSeek-V4-Flash",
+    thinkingLevel: "medium",
+    scope: "user",
+    file: path.resolve(userSettingsPath)
+  });
+
+  // 4. listModelSlots 传入 cwd/homeDir/env 时自动合并用户级主模型
+  const layers = loadEquaxisConfigLayers(root);
+  const mergedSlots = listModelSlots({
+    effective: layers.effective,
+    piSettings: {},
+    cwd: root,
+    homeDir: home,
+    env: {},
+    catalog: loadModelCatalog(home)
+  });
+  assert.equal(mergedSlots.find((s) => s.slot === "main")?.resolved, "magpie/deepworks/DeepSeek-V4-Flash");
+
+  // 5. 项目显式覆盖时命中 project 作用域并高于用户级
+  fs.writeFileSync(
+    projectSettingsPath,
+    JSON.stringify({ defaultProvider: "opencode-go", defaultModel: "beam-free", defaultThinkingLevel: "high" }),
+    "utf8"
+  );
+  const projectResolved = resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} });
+  assert.deepEqual(projectResolved, {
+    provider: "opencode-go",
+    model: "beam-free",
+    thinkingLevel: "high",
+    scope: "project",
+    file: path.resolve(projectSettingsPath)
+  });
+
+  // 6. PI_CODING_AGENT_DIR 可覆盖用户级 settings.json 来源
+  fs.mkdirSync(customAgentDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(customAgentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "magpie", defaultModel: "deepworks/Kimi-K3" }),
+    "utf8"
+  );
+  const freshProject = tmpDir();
+  t.after(() => fs.rmSync(freshProject, { recursive: true, force: true }));
+  const envResolved = resolveDefaultMainModel({
+    cwd: freshProject,
+    homeDir: home,
+    env: { PI_CODING_AGENT_DIR: customAgentDir }
+  });
+  assert.equal(envResolved?.scope, "user");
+  assert.equal(envResolved?.model, "deepworks/Kimi-K3");
+  assert.equal(path.resolve(envResolved?.file ?? ""), path.resolve(path.join(customAgentDir, "settings.json")));
 });
 
 test("applyModelSlot: unknown slots are refused; every declared slot is resolvable", () => {
@@ -249,4 +416,62 @@ test("describeProviderModels: rows sorted by id with names; unknown provider is 
     const flash = deepseek.find((m) => m.id === "deepseek-v4-flash");
     assert.equal(flash.name, "DeepSeek V4 Flash");
   }
+});
+
+test("scripts/equaxis.mjs CLI model 命令默认写用户级 settings.json 且移除 runtimeRoot/.pi/settings.json 回退", (t) => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const cliPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const cliSrc = fs.readFileSync(cliPath, "utf8");
+  assert.equal(cliSrc.includes('path.join(runtimeRoot, ".pi", "settings.json")'), false);
+  assert.match(cliSrc, /\bresolveDefaultMainModel\b/);
+
+  const sandbox = tmpDir();
+  const home = path.join(sandbox, "home");
+  const agentDir = path.join(sandbox, "agent");
+  const workspace = path.join(sandbox, "workspace");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(path.join(workspace, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(workspace, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+  fs.writeFileSync(
+    path.join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        magpie: {
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:3425/v1",
+          models: [{ id: "deepworks/Kimi-K3" }]
+        }
+      }
+    }),
+    "utf8"
+  );
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    PI_CODING_AGENT_DIR: agentDir,
+    NO_COLOR: "1"
+  };
+
+  const setStdout = execFileSync(
+    process.execPath,
+    [cliPath, "model", "main", "magpie", "deepworks/Kimi-K3", "--json"],
+    { cwd: workspace, env, encoding: "utf8", windowsHide: true }
+  );
+  const setResult = JSON.parse(setStdout);
+  assert.equal(setResult.scope, "user");
+  assert.equal(path.resolve(setResult.file), path.resolve(path.join(agentDir, "settings.json")));
+  assert.equal(fs.existsSync(path.join(workspace, ".pi", "settings.json")), false);
+
+  const listStdout = execFileSync(
+    process.execPath,
+    [cliPath, "model", "list", "--json"],
+    { cwd: workspace, env, encoding: "utf8", windowsHide: true }
+  );
+  const slots = JSON.parse(listStdout);
+  const mainSlot = slots.find((s) => s.slot === "main");
+  assert.equal(mainSlot?.configured, true);
+  assert.equal(mainSlot?.resolved, "magpie/deepworks/Kimi-K3");
 });
