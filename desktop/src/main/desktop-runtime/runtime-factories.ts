@@ -1,0 +1,302 @@
+import path from "node:path";
+import type * as P from "../../shared/protocol.js";
+import type {
+  NotificationDispatchInput,
+  NotificationDispatchResult
+} from "../../shared/protocol.js";
+import type { AgentBridge } from "../agent-bridge.js";
+import type { BrowserManager } from "../browser-manager.js";
+import {
+  defaultConnectorPoliciesPath,
+  defaultSchedulesPath,
+  defaultSshConfigPath,
+  defaultUiStatePath,
+  type SideChatCliRunner
+} from "../desktop-extras.js";
+import {
+  defaultHooksConfigPath,
+  defaultMcpServersPath,
+  defaultSettingsPath,
+  defaultUserSkillsDir
+} from "../desktop-settings.js";
+import type { EquaxisServices } from "../equaxis-services.js";
+import type { NativeClient } from "../native-client.js";
+import type { NotificationDispatchDeps } from "../notifications-service.js";
+import { resolveDesktopRoot, resolveRepoRoot } from "../paths.js";
+import { PrService } from "../pr-service.js";
+import { defaultProjectsFilePath, defaultScratchSessionsDir } from "../projects-service.js";
+import { defaultScheduleRunsPath } from "../schedule-history.js";
+import {
+  captureGitWorktreePatch,
+  DesktopScheduleRunner,
+  type ScheduleExecutionContext,
+  type ScheduleExecutionResult
+} from "../schedule-runner.js";
+import type { TeleportService } from "../teleport-service.js";
+import type { VoiceSttDeps } from "../voice-stt-service.js";
+import { readSessionUsageMetricsSafe } from "./notification-helpers.js";
+import type { DesktopRuntimeOptions } from "./types.js";
+import type { WorkspaceAuthManager } from "./workspace-auth.js";
+
+export interface ResolvedRuntimePaths {
+  desktopRoot: string;
+  repoRoot: string;
+  defaultCwd: string;
+  uiStateFile: string;
+  sshConfigFile: string;
+  schedulesFile: string;
+  scheduleRunsFile: string;
+  connectorPoliciesFile: string;
+  settingsFile: string;
+  hooksGlobalFile: string;
+  mcpServersFile: string;
+  userSkillsDir: string;
+  projectsFile: string;
+  scratchSessionsDir: string;
+  teleportStateDir?: string;
+}
+
+export function resolveRuntimePaths(options: DesktopRuntimeOptions): ResolvedRuntimePaths {
+  const desktopRoot = options.desktopRoot ?? resolveDesktopRoot();
+  const repoRoot = options.repoRoot ?? resolveRepoRoot();
+  const defaultCwd = path.resolve(
+    options.defaultCwd ??
+      process.env.EQUAXIS_DESKTOP_CWD?.trim() ??
+      process.env.EQUAXIS_PROJECT_ROOT?.trim() ??
+      repoRoot
+  );
+  const customStateAnchor =
+    options.uiStateFile ??
+    options.settingsFile ??
+    options.schedulesFile ??
+    options.connectorPoliciesFile ??
+    options.hooksGlobalFile ??
+    options.mcpServersFile ??
+    options.scheduleRunsFile;
+  const customStateRoot = customStateAnchor ? path.dirname(path.resolve(customStateAnchor)) : null;
+
+  return {
+    desktopRoot,
+    repoRoot,
+    defaultCwd,
+    uiStateFile: options.uiStateFile ?? defaultUiStatePath(),
+    sshConfigFile: options.sshConfigFile ?? defaultSshConfigPath(),
+    schedulesFile: options.schedulesFile ?? defaultSchedulesPath(),
+    connectorPoliciesFile: options.connectorPoliciesFile ?? defaultConnectorPoliciesPath(),
+    settingsFile: options.settingsFile ?? defaultSettingsPath(),
+    mcpServersFile: options.mcpServersFile ?? defaultMcpServersPath(),
+    userSkillsDir: options.userSkillsDir ?? defaultUserSkillsDir(),
+    hooksGlobalFile:
+      options.hooksGlobalFile ??
+      (customStateRoot ? path.join(customStateRoot, "hooks.json") : defaultHooksConfigPath()),
+    scheduleRunsFile:
+      options.scheduleRunsFile ??
+      (customStateRoot
+        ? path.join(customStateRoot, "desktop-schedule-runs.json")
+        : defaultScheduleRunsPath()),
+    projectsFile:
+      options.projectsFile ??
+      (customStateRoot
+        ? path.join(customStateRoot, "desktop-projects.json")
+        : defaultProjectsFilePath()),
+    scratchSessionsDir: path.resolve(
+      options.scratchSessionsDir ??
+        (customStateRoot
+          ? path.join(customStateRoot, "scratch-sessions")
+          : defaultScratchSessionsDir())
+    ),
+    teleportStateDir:
+      options.teleportStateDir ??
+      (customStateRoot ? path.join(customStateRoot, "teleport") : undefined)
+  };
+}
+
+export function createDesktopContextBuilders(deps: {
+  repoRoot: string;
+  paths: ResolvedRuntimePaths;
+  piAgentHomeDir?: string;
+  pickDirectoryImpl?: () => Promise<string | null>;
+  workspaceAuth: WorkspaceAuthManager;
+  agentBridge: AgentBridge;
+  nativeClient: NativeClient;
+  services: EquaxisServices;
+  browserManager: BrowserManager;
+  teleportService: TeleportService;
+  scheduleRunner: DesktopScheduleRunner;
+  onSettingsChanged?: (settings: P.DesktopSettings) => void;
+  notificationDeps: NotificationDispatchDeps;
+  voiceSttDeps?: VoiceSttDeps;
+  voiceTranscribeImpl?: DesktopRuntimeOptions["voiceTranscribeImpl"];
+  sideChatCliRunner?: SideChatCliRunner;
+}) {
+  return {
+    getProjectSessionContext: () => ({
+      repoRoot: deps.repoRoot,
+      projectsFile: deps.paths.projectsFile,
+      uiStateFile: deps.paths.uiStateFile,
+      scratchSessionsDir: deps.paths.scratchSessionsDir,
+      piAgentHomeDir: deps.piAgentHomeDir,
+      pickDirectoryImpl: deps.pickDirectoryImpl,
+      workspaceAuth: deps.workspaceAuth,
+      agentBridge: deps.agentBridge
+    }),
+    getSettingsOpsContext: () => ({
+      repoRoot: deps.repoRoot,
+      settingsFile: deps.paths.settingsFile,
+      hooksGlobalFile: deps.paths.hooksGlobalFile,
+      mcpServersFile: deps.paths.mcpServersFile,
+      userSkillsDir: deps.paths.userSkillsDir,
+      connectorPoliciesFile: deps.paths.connectorPoliciesFile,
+      piAgentHomeDir: deps.piAgentHomeDir,
+      services: deps.services,
+      agentBridge: deps.agentBridge,
+      browserManager: deps.browserManager,
+      workspaceAuth: deps.workspaceAuth,
+      onSettingsChanged: deps.onSettingsChanged,
+      notificationDeps: deps.notificationDeps,
+      voiceSttDeps: deps.voiceSttDeps,
+      voiceTranscribeImpl: deps.voiceTranscribeImpl
+    }),
+    getWorkspaceOpsContext: () => ({
+      repoRoot: deps.repoRoot,
+      uiStateFile: deps.paths.uiStateFile,
+      sshConfigFile: deps.paths.sshConfigFile,
+      schedulesFile: deps.paths.schedulesFile,
+      scheduleRunsFile: deps.paths.scheduleRunsFile,
+      connectorPoliciesFile: deps.paths.connectorPoliciesFile,
+      nativeClient: deps.nativeClient,
+      services: deps.services,
+      agentBridge: deps.agentBridge,
+      teleportService: deps.teleportService,
+      scheduleRunner: deps.scheduleRunner,
+      workspaceAuth: deps.workspaceAuth,
+      sideChatCliRunner: deps.sideChatCliRunner
+    })
+  };
+}
+
+export function createRuntimePrService(params: {
+  options: DesktopRuntimeOptions;
+  nativeClient: NativeClient;
+  services: EquaxisServices;
+  workspaceAuth: WorkspaceAuthManager;
+}): PrService {
+  if (params.options.prService) return params.options.prService;
+  return new PrService({
+    execImpl: params.options.prExecImpl,
+    createWorktreeImpl: async ({ cwd, branch }) => {
+      try {
+        const res = await params.nativeClient.gitWorktreeCreate({
+          cwd,
+          branch,
+          includeSync: true
+        });
+        if (res.ok && res.path) {
+          params.workspaceAuth.authorizeWorkspace(res.path);
+        }
+        return { ok: res.ok, path: res.path };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    },
+    resolveEquaxisGateImpl: async (cwd) => {
+      try {
+        const snap = await params.services.harnessSnapshot(cwd);
+        return Boolean(snap.ok && snap.doctor?.ok);
+      } catch {
+        return false;
+      }
+    }
+  });
+}
+
+export function createRuntimeScheduleRunner(params: {
+  options: DesktopRuntimeOptions;
+  schedulesFile: string;
+  scheduleRunsFile: string;
+  services: EquaxisServices;
+  nativeClient: NativeClient;
+  agentBridge: AgentBridge;
+  workspaceAuth: WorkspaceAuthManager;
+  notificationsDispatch: (input: NotificationDispatchInput) => Promise<NotificationDispatchResult>;
+}): DesktopScheduleRunner {
+  return new DesktopScheduleRunner({
+    services: params.services,
+    schedulesFile: params.schedulesFile,
+    historyFile: params.scheduleRunsFile,
+    getWorkspaces: () => [...params.workspaceAuth.registeredWorkspaceRoots],
+    createWorktree: async ({ cwd, branch, includeSync }) => {
+      const res = await params.nativeClient.gitWorktreeCreate({ cwd, branch, includeSync });
+      if (res.ok && res.path) {
+        params.workspaceAuth.authorizeWorkspace(res.path);
+      }
+      return { ok: res.ok, path: res.path, branch: res.branch };
+    },
+    captureWorktreePatch:
+      params.options.scheduleCaptureWorktreePatch ??
+      (async ({ runCwd, maxPatchBytes }) => await captureGitWorktreePatch(runCwd, maxPatchBytes)),
+    onRunRecorded: (record) => {
+      if (record.status === "budget_exceeded") {
+        void params
+          .notificationsDispatch({
+            event: "agentError",
+            title: `定时任务预算超限 · ${record.taskName}`,
+            body: record.error ?? `费用 $${record.costUsd.toFixed(4)} 超出预算上限`
+          })
+          .catch(() => undefined);
+      }
+    },
+    executor: async (context) => {
+      const runExecutor =
+        params.options.scheduleRunnerExecutor ??
+        (async ({ task, runCwd }: ScheduleExecutionContext): Promise<ScheduleExecutionResult> => {
+          const created = await params.agentBridge.sessionsCreate({
+            cwd: runCwd,
+            permissionMode: "default"
+          });
+          await params.agentBridge.agentSend({
+            sessionId: created.session.id,
+            cwd: runCwd,
+            sessionFile: created.session.path,
+            message: task.prompt,
+            permissionMode: "default"
+          });
+          return readSessionUsageMetricsSafe(created.session.path);
+        });
+      try {
+        const result = await runExecutor(context);
+        const budgetLimit =
+          typeof context.task.maxBudgetUsd === "number" &&
+          Number.isFinite(context.task.maxBudgetUsd)
+            ? context.task.maxBudgetUsd
+            : undefined;
+        const costUsd =
+          result && typeof result === "object" && typeof result.costUsd === "number"
+            ? result.costUsd
+            : 0;
+        if (budgetLimit === undefined || costUsd <= budgetLimit) {
+          await params
+            .notificationsDispatch({
+              event: "scheduleCompleted",
+              title: `定时任务完成 · ${context.task.name}`,
+              body: context.runCwd
+            })
+            .catch(() => undefined);
+        }
+        return result;
+      } catch (err) {
+        await params
+          .notificationsDispatch({
+            event: "agentError",
+            title: `定时任务失败 · ${context.task.name}`,
+            body: err instanceof Error ? err.message : String(err)
+          })
+          .catch(() => undefined);
+        throw err;
+      }
+    }
+  });
+}

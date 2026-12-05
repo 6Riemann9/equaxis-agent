@@ -1,0 +1,382 @@
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  ExecutionEnv,
+  GlobalSessionEntry,
+  PermissionMode,
+  ProjectConfigData,
+  ProjectConfigPatch,
+  RegisteredProjectItem,
+  SessionDetailPayload,
+  SessionExportResult
+} from "../../shared/protocol.js";
+import type { AgentBridge } from "../agent-bridge.js";
+import { listSessionMeta, removeSessionMetaEntries } from "../desktop-extras.js";
+import {
+  buildGlobalSessionEntries,
+  deleteSessionFileSafe,
+  enrichRegisteredProjects,
+  formatSessionExport,
+  getPiEncodedSessionDir,
+  getProjectConfig,
+  isRootFilesystemPath,
+  normalizePathForCompare,
+  readProjectRegistry,
+  reassignSessionFileSafe,
+  removeProjectsFromRegistry,
+  updateProjectConfig,
+  updateProjectInRegistry,
+  upsertProjectInRegistry
+} from "../projects-service.js";
+import type { WorkspaceAuthManager } from "./workspace-auth.js";
+
+export interface ProjectSessionHandlerContext {
+  repoRoot: string;
+  projectsFile: string;
+  uiStateFile: string;
+  scratchSessionsDir: string;
+  piAgentHomeDir?: string;
+  pickDirectoryImpl?: () => Promise<string | null>;
+  workspaceAuth: WorkspaceAuthManager;
+  agentBridge: AgentBridge;
+}
+
+export async function projectsListOperation(
+  ctx: ProjectSessionHandlerContext
+): Promise<RegisteredProjectItem[]> {
+  const saved = readProjectRegistry(ctx.projectsFile);
+  const sessions = await ctx.agentBridge.sessionsList({
+    includeBranch: false,
+    includeHub: false
+  });
+  return enrichRegisteredProjects(saved, sessions);
+}
+
+export async function projectsAddOperation(
+  ctx: ProjectSessionHandlerContext,
+  params?: { path?: string; name?: string; createIfMissing?: boolean }
+): Promise<{
+  project: RegisteredProjectItem | null;
+  projects: RegisteredProjectItem[];
+  canceled?: boolean;
+}> {
+  let targetPath = params?.path?.trim() ?? "";
+  if (!targetPath) {
+    if (!ctx.pickDirectoryImpl) {
+      throw new Error("Project path is required when directory picker is unavailable");
+    }
+    const picked = await ctx.pickDirectoryImpl();
+    if (!picked) {
+      return { project: null, projects: await projectsListOperation(ctx), canceled: true };
+    }
+    targetPath = picked;
+  }
+
+  if (targetPath.includes("\0")) {
+    throw new Error("Invalid project path containing NUL character");
+  }
+
+  const resolved = path.resolve(targetPath);
+  if (ctx.workspaceAuth.isScratchWorkspace(resolved)) {
+    throw new Error("Scratch sessions directory cannot be registered as a project");
+  }
+  if (isRootFilesystemPath(resolved)) {
+    throw new Error("Filesystem root directory cannot be registered as a project");
+  }
+
+  if (fs.existsSync(resolved)) {
+    if (!fs.statSync(resolved).isDirectory()) {
+      throw new Error(`Target path already exists as a file: ${resolved}`);
+    }
+  } else if (params?.createIfMissing === true) {
+    const rootDir = path.parse(resolved).root;
+    if (rootDir && !fs.existsSync(rootDir)) {
+      throw new Error(`Target drive or root does not exist: ${rootDir}`);
+    }
+    fs.mkdirSync(resolved, { recursive: true });
+  }
+
+  const { record } = upsertProjectInRegistry({
+    projectPath: resolved,
+    name: params?.name,
+    touchLastOpened: true,
+    requireExistingDir: true,
+    projectsFile: ctx.projectsFile
+  });
+  ctx.workspaceAuth.authorizeWorkspace(resolved);
+  const list = await projectsListOperation(ctx);
+  const key = normalizePathForCompare(record.path);
+  const enriched = list.find((item) => normalizePathForCompare(item.path) === key) ?? null;
+  return { project: enriched, projects: list };
+}
+
+export async function projectsUpdateOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: { projectPath: string; name?: string; pinned?: boolean }
+): Promise<RegisteredProjectItem[]> {
+  updateProjectInRegistry({
+    projectPath: params.projectPath,
+    name: params.name,
+    pinned: params.pinned,
+    projectsFile: ctx.projectsFile
+  });
+  return await projectsListOperation(ctx);
+}
+
+export async function projectsRemoveOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: { projectPath?: string; projectPaths?: string[]; pruneMissing?: boolean }
+): Promise<RegisteredProjectItem[]> {
+  const { removedPaths } = removeProjectsFromRegistry(params ?? {}, ctx.projectsFile);
+  if (removedPaths.length > 0) {
+    const removedKeys = new Set(
+      removedPaths.map((p) => normalizePathForCompare(path.resolve(p)))
+    );
+    const recent = ctx.workspaceAuth.recentWorkspaces;
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      if (removedKeys.has(normalizePathForCompare(recent[i]))) {
+        recent.splice(i, 1);
+      }
+    }
+  }
+  return await projectsListOperation(ctx);
+}
+
+export async function projectConfigGetOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: { projectPath: string }
+): Promise<ProjectConfigData> {
+  const resolved = path.resolve(params.projectPath);
+  const targetKey = normalizePathForCompare(resolved);
+  const isRegistered = readProjectRegistry(ctx.projectsFile).some(
+    (item) => normalizePathForCompare(item.path) === targetKey
+  );
+  if (!isRegistered) {
+    ctx.workspaceAuth.assertAuthorizedWorkspace(resolved, "projectPath");
+  }
+  const availableModels = await ctx.agentBridge.modelsList({ cwd: resolved });
+  return await getProjectConfig({
+    projectPath: resolved,
+    repoRoot: ctx.repoRoot,
+    availableModels
+  });
+}
+
+export async function projectConfigUpdateOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: { projectPath: string; patch: ProjectConfigPatch }
+): Promise<ProjectConfigData> {
+  const projectPath = ctx.workspaceAuth.assertAuthorizedWorkspace(
+    params.projectPath,
+    "projectPath"
+  );
+  const availableModels = await ctx.agentBridge.modelsList({ cwd: projectPath });
+  return await updateProjectConfig({
+    projectPath,
+    patch: params.patch,
+    repoRoot: ctx.repoRoot,
+    availableModels
+  });
+}
+
+export async function sessionsListAllOperation(
+  ctx: ProjectSessionHandlerContext,
+  params?: { query?: string; filter?: "all" | "unassigned" | "archived" }
+): Promise<GlobalSessionEntry[]> {
+  const sessions = await ctx.agentBridge.sessionsList({
+    includeBranch: false,
+    includeHub: false
+  });
+  const registeredProjects = readProjectRegistry(ctx.projectsFile);
+  const sessionMeta = listSessionMeta(ctx.uiStateFile);
+  let entries = buildGlobalSessionEntries({
+    sessions,
+    registeredProjects,
+    sessionMeta,
+    scratchSessionsDir: ctx.scratchSessionsDir
+  });
+
+  if (params?.filter === "unassigned") {
+    entries = entries.filter((item) => item.isUnassigned);
+  } else if (params?.filter === "archived") {
+    entries = entries.filter((item) => Boolean(item.archived));
+  }
+
+  const q = params?.query?.trim().toLowerCase();
+  if (q) {
+    entries = entries.filter((item) =>
+      `${item.name} ${item.firstMessage} ${item.cwd} ${item.registeredProjectName ?? ""} ${item.id}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }
+
+  return entries;
+}
+
+export async function sessionsDeleteOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: { sessionIds: string[] }
+): Promise<{
+  ok: boolean;
+  deletedIds: string[];
+  errors: Array<{ sessionId: string; error: string }>;
+}> {
+  const uniqueIds = [
+    ...new Set(
+      (Array.isArray(params?.sessionIds) ? params.sessionIds : [])
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter(Boolean)
+    )
+  ];
+  if (uniqueIds.length === 0) {
+    throw new Error("At least one sessionId is required");
+  }
+
+  const allSessions = await ctx.agentBridge.sessionsList({
+    includeBranch: false,
+    includeHub: false
+  });
+  const byId = new Map(allSessions.map((item) => [item.id, item]));
+  const deletedIds: string[] = [];
+  const errors: Array<{ sessionId: string; error: string }> = [];
+
+  for (const sid of uniqueIds) {
+    try {
+      await ctx.agentBridge.stopAndForgetSession(sid);
+      const info = byId.get(sid);
+      if (info?.path && fs.existsSync(info.path)) {
+        deleteSessionFileSafe(info.path, ctx.piAgentHomeDir);
+      } else if (!info) {
+        errors.push({ sessionId: sid, error: "Session not found" });
+        continue;
+      }
+      deletedIds.push(sid);
+    } catch (err) {
+      errors.push({
+        sessionId: sid,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+
+  if (deletedIds.length > 0) {
+    removeSessionMetaEntries(deletedIds, ctx.uiStateFile);
+  }
+
+  return {
+    ok: errors.length === 0,
+    deletedIds,
+    errors
+  };
+}
+
+export async function sessionsReassignOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: { sessionId: string; targetCwd: string }
+): Promise<{ ok: boolean; session: GlobalSessionEntry }> {
+  const sessionId = typeof params?.sessionId === "string" ? params.sessionId.trim() : "";
+  if (!sessionId) {
+    throw new Error("sessionId is required");
+  }
+  const targetCwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.targetCwd, "targetCwd");
+  if (ctx.workspaceAuth.isScratchWorkspace(targetCwd)) {
+    throw new Error("Cannot reassign session back to scratch folder as a target project");
+  }
+
+  const allSessions = await ctx.agentBridge.sessionsList({
+    includeBranch: false,
+    includeHub: false
+  });
+  const existing = allSessions.find((item) => item.id === sessionId);
+  if (!existing) {
+    throw new Error(`Session not found: ${sessionId}`);
+  }
+
+  await ctx.agentBridge.stopSessionRuntime(sessionId);
+  let newPath: string;
+  let newCwd: string;
+  if (existing.path && fs.existsSync(existing.path)) {
+    const moved = reassignSessionFileSafe({
+      sessionPath: existing.path,
+      targetCwd,
+      piAgentHomeDir: ctx.piAgentHomeDir
+    });
+    newPath = moved.newPath;
+    newCwd = moved.newCwd;
+  } else {
+    const destDir = getPiEncodedSessionDir(targetCwd, ctx.piAgentHomeDir);
+    fs.mkdirSync(destDir, { recursive: true });
+    const fileName = existing.path ? path.basename(existing.path) : `${sessionId}.jsonl`;
+    newPath = path.join(destDir, fileName);
+    newCwd = targetCwd;
+    fs.writeFileSync(
+      newPath,
+      `${JSON.stringify({
+        type: "session",
+        version: 3,
+        id: existing.id,
+        timestamp: existing.createdAt,
+        cwd: targetCwd
+      })}\n`,
+      "utf8"
+    );
+  }
+  ctx.agentBridge.updateSessionPathAndCwd(sessionId, existing.path, newPath, newCwd);
+  ctx.workspaceAuth.recordWorkspace(newCwd);
+
+  const refreshed = await sessionsListAllOperation(ctx);
+  const updated = refreshed.find((item) => item.id === sessionId);
+  if (!updated) {
+    throw new Error(`Reassigned session could not be reloaded: ${sessionId}`);
+  }
+  return { ok: true, session: updated };
+}
+
+export async function sessionsExportOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: { sessionId: string; format: "json" | "markdown"; saveToDisk?: boolean }
+): Promise<SessionExportResult> {
+  const sessionId = typeof params?.sessionId === "string" ? params.sessionId.trim() : "";
+  if (!sessionId) {
+    throw new Error("sessionId is required");
+  }
+  const format = params.format === "json" ? "json" : "markdown";
+  const allSessions = await ctx.agentBridge.sessionsList({
+    includeBranch: false,
+    includeHub: false
+  });
+  const found = allSessions.find((item) => item.id === sessionId);
+  if (!found) {
+    throw new Error(`Session not found: ${sessionId}`);
+  }
+
+  const detail = await ctx.agentBridge.sessionsRead({ sessionPath: found.path });
+  const exported = formatSessionExport(detail, format);
+  if (params.saveToDisk) {
+    const exportsDir = path.join(path.dirname(ctx.projectsFile), "exports");
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const targetPath = path.join(exportsDir, exported.fileName);
+    fs.writeFileSync(targetPath, exported.content, "utf8");
+    exported.savedPath = targetPath;
+  }
+  return exported;
+}
+
+export async function sessionsCreateUnassignedOperation(
+  ctx: ProjectSessionHandlerContext,
+  params?: {
+    permissionMode?: PermissionMode;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+  }
+): Promise<SessionDetailPayload> {
+  fs.mkdirSync(ctx.scratchSessionsDir, { recursive: true });
+  ctx.workspaceAuth.authorizeDirectoryOnly(ctx.scratchSessionsDir);
+  return await ctx.agentBridge.sessionsCreate({
+    cwd: ctx.scratchSessionsDir,
+    permissionMode: params?.permissionMode,
+    executionEnv: params?.executionEnv,
+    sshHost: params?.sshHost
+  });
+}

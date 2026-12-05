@@ -7,6 +7,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import util from "node:util";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
@@ -118,6 +119,7 @@ async function compileTestArtifacts() {
       platform: "node",
       format: "esm",
       target: "node22",
+      alias: getProtocolEsbuildAlias(repoRoot),
       external: ["ws", "@earendil-works/*", "fsevents"],
       plugins: [createElectronMockPlugin("__EQUAXIS_TEST_MAIN_ELECTRON__", "esm")],
       logLevel: "silent"

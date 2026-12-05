@@ -6,6 +6,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { verifyDesktopBuildConfig } from "../scripts/verify-release-signing.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -108,6 +109,7 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
+  alias: getProtocolEsbuildAlias(repoRoot),
   external: ["ws", "@earendil-works/*", "fsevents"],
   plugins: [createMutableElectronPlugin(ELECTRON_GLOBAL_KEY)],
   logLevel: "silent"

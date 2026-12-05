@@ -259,7 +259,10 @@ test("I3: pi-* 三包精确锁定 1.3.0 且 assertPiPackageVersions 拦截范围
   assert.equal(rootPkg.dependencies?.["@earendil-works/pi-coding-agent"], "1.3.0");
   assert.equal(rootPkg.devDependencies?.["@earendil-works/pi-ai"], "1.3.0");
   assert.equal(rootPkg.devDependencies?.["@earendil-works/pi-tui"], "1.3.0");
-  assert.match(rootPkg.scripts?.check ?? "", /&&\s*node scripts\/check-pi-versions\.mjs$/);
+  assert.match(
+    rootPkg.scripts?.check ?? "",
+    /&&\s*node scripts\/check-pi-versions\.mjs\s+--strict-lockfile(?:\s|$)/
+  );
 
   const realResult = assertPiPackageVersions(repoRoot);
   assert.equal(realResult.ok, true);

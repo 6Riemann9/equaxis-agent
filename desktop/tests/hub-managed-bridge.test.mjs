@@ -7,6 +7,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import {
   DEFAULT_HUB_PORT as DAEMON_DEFAULT_HUB_PORT,
   createHubDaemonManager,
@@ -73,6 +74,7 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
+  alias: getProtocolEsbuildAlias(repoRoot),
   external: ["electron", "ws", "@earendil-works/*", "fsevents"],
   logLevel: "silent"
 });

@@ -245,10 +245,15 @@ async function handleLocalCommand(args) {
   if (group === "model") {
     const configLayers = loadEquaxisConfigLayers(projectRoot);
     let piSettings = {};
+    const piSettingsPath = path.join(projectRoot, ".pi", "settings.json");
     try {
-      piSettings = JSON.parse(fs.readFileSync(path.join(projectRoot, ".pi", "settings.json"), "utf8"));
-    } catch {
-      // no project settings yet
+      piSettings = JSON.parse(fs.readFileSync(piSettingsPath, "utf8"));
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        console.warn(
+          `[equaxis] ignoring unreadable ${piSettingsPath}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
     const homeDir = resolveCliHomeDir(process.env);
     const agentDir = resolveCliPiAgentDir(process.env);

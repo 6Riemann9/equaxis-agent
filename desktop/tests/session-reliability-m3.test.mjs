@@ -1065,3 +1065,182 @@ test("D1 & D2: session-slice handles abortAgent failure cleanup, model/thinking 
   assert.deepEqual(useDesktopStore.getState().streamingSessionIds, []);
   t.mock.timers.reset();
 });
+
+test("M5 回归：AgentBridge 默认启用 ManagedPiRpcClient 透传 abort 失败，且 selectSession 不覆盖内存对话", async (t) => {
+  // 1. AgentBridge 默认不传入上游 loadPiModule，走 ManagedPiRpcClient 从而真实捕获 abort success:false 报错
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-m5-reg-"));
+  const workDir = path.join(tempDir, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockCliPath = path.join(tempDir, "mock-abort-fail-cli.mjs");
+  fs.writeFileSync(
+    mockCliPath,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+    return;
+  }
+  if (cmd.type === "abort") {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "abort", success: false, error: "simulated abort failure" }) + "\\n");
+    return;
+  }
+  process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const nativeClient = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
+  });
+  const services = new EquaxisServices({ repoRoot });
+  const bridge = new AgentBridge({
+    repoRoot,
+    nativeClient,
+    services,
+    cliPath: mockCliPath
+  });
+
+  t.after(async () => {
+    await bridge.dispose();
+    await nativeClient.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const created = await bridge.sessionsCreate({ cwd: workDir, permissionMode: "default" });
+  const events = [];
+  const off = bridge.onAgentEvent((ev) => events.push(ev));
+  t.after(off);
+
+  await bridge.agentSend({
+    sessionId: created.session.id,
+    cwd: workDir,
+    sessionFile: created.session.path,
+    message: "run abort-fail probe",
+    permissionMode: "default"
+  });
+  await waitForCondition(() =>
+    events.some((e) => e.sessionId === created.session.id && e.type === "status" && e.isRunning === true)
+  );
+
+  await assert.rejects(
+    () => bridge.agentAbort({ sessionId: created.session.id }),
+    /simulated abort failure/
+  );
+
+  // 2. selectSession 与 setSplitSessionId 收到空 detail.messages 或 streaming 更短消息时，保留内存已有对话
+  const prevWindow = globalThis.window;
+  let readPayloads = {
+    sA: {
+      session: {
+        id: "sA",
+        path: "D:\\proj\\sA.jsonl",
+        cwd: "D:\\proj",
+        name: "Session A",
+        createdAt: "2026-12-05T00:00:00.000Z",
+        updatedAt: "2026-12-05T00:00:00.000Z",
+        messageCount: 0,
+        firstMessage: "",
+        isRunning: false,
+        permissionMode: "default"
+      },
+      messages: [],
+      model: null,
+      thinkingLevel: "medium"
+    }
+  };
+
+  globalThis.window = {
+    equaxis: {
+      isElectron: true,
+      platform: "win32",
+      getBootstrap: async () => ({
+        defaultCwd: "D:\\proj",
+        equaxisVersion: "1.0.0",
+        piVersion: "1.3.0",
+        sandboxed: false,
+        engineHealth: { ok: true, engine: "rust" },
+        recentWorkspaces: []
+      }),
+      onAgentEvent: () => () => {},
+      onPreviewEvent: () => () => {},
+      sessionsList: async () => [],
+      sessionsRead: async ({ sessionPath }) => {
+        if (sessionPath.includes("sA")) return readPayloads.sA;
+        throw new Error(`unexpected path: ${sessionPath}`);
+      },
+      gitStatus: async () => ({ branch: "main", dirty: false, staged: [], modified: [], untracked: [] }),
+      fsTree: async () => [],
+      approvalsList: async () => [],
+      sessionApprovalRulesList: async () => [],
+      backgroundTasksSnapshot: async () => null
+    }
+  };
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const sessionA = {
+    id: "sA",
+    path: "D:\\proj\\sA.jsonl",
+    cwd: "D:\\proj",
+    name: "Session A",
+    createdAt: "2026-12-05T00:00:00.000Z",
+    updatedAt: "2026-12-05T00:00:00.000Z",
+    messageCount: 2,
+    firstMessage: "hi",
+    isRunning: false,
+    permissionMode: "default"
+  };
+  const sessionB = {
+    ...sessionA,
+    id: "sB",
+    path: "D:\\proj\\sB.jsonl",
+    name: "Session B"
+  };
+  const cachedA = [
+    { id: "m-u1", role: "user", text: "ALPHA prompt", timestamp: "2026-12-05T00:00:01.000Z" },
+    { id: "m-a1", role: "assistant", text: "ALPHA:完成", timestamp: "2026-12-05T00:00:02.000Z" }
+  ];
+
+  useDesktopStore.setState({
+    cwd: "D:\\proj",
+    activeSessionCwd: "D:\\proj",
+    activeSessionId: "sB",
+    activeSessionPath: sessionB.path,
+    splitSessionId: null,
+    sessions: [sessionA, sessionB],
+    streamingSessionIds: [],
+    messagesBySession: { sA: cachedA, sB: [] },
+    sessionAccessOrder: ["sB", "sA"],
+    activeModel: { provider: "openai", id: "gpt-4.1" },
+    thinkingLevel: "medium"
+  });
+
+  await useDesktopStore.getState().selectSession(sessionA);
+  assert.deepEqual(
+    useDesktopStore.getState().messagesBySession.sA.map((m) => m.text),
+    ["ALPHA prompt", "ALPHA:完成"]
+  );
+
+  // streaming 期间若磁盘读出仅 1 条（短于内存 2 条），同样不得覆写截断
+  readPayloads.sA = {
+    ...readPayloads.sA,
+    messages: [{ id: "m-u1", role: "user", text: "ALPHA prompt", timestamp: "2026-12-05T00:00:01.000Z" }]
+  };
+  useDesktopStore.setState({ activeSessionId: "sB", streamingSessionIds: ["sA"] });
+  await useDesktopStore.getState().selectSession(sessionA);
+  assert.deepEqual(
+    useDesktopStore.getState().messagesBySession.sA.map((m) => m.text),
+    ["ALPHA prompt", "ALPHA:完成"]
+  );
+});

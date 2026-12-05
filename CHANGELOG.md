@@ -13,6 +13,13 @@ All notable changes to Equaxis are documented here. Format follows [Keep a Chang
 - **审批/权限链硬化（`src/harness/approval-flow.mjs`、`packages/protocol/permission.mjs`、`desktop/src/main/permission-modes.ts`）**：统一 CLI/TUI 与 Desktop 权限模式契约、会话审批规则与结构化审批事件解析，补强 `policy.mjs` / `shell-allowlist.mjs` / `shell-ast.mjs` 命令分析。
 - **Windows 无黑窗进程管理与 PTY/沙箱稳健化（`packages/sandbox/spawn-managed.mjs`、`scripts/check-spawn-hygiene.mjs`、`crates/equaxis-native/`）**：统一 `resolveWindowsCmdInvocation` / `spawnManaged` / `spawnSyncManaged`（`windowsHide: true` + `npm-cli.js`/`cmd.exe` 安全调用）消除 Windows Node 24 `EINVAL` 与弹窗闪烁，并纳入 `npm run check` 静态门禁；强化 Rust `pty_engine` / `windows_sandbox` 与 Desktop `pi-rpc-transport` / `window-bounds`。
 
+### M5 工程护栏、Playwright 恢复测试与单一事实源收敛（G1–G5）
+- **错误可见性 AST 棘轮与核心清零（`scripts/check-error-visibility.mjs`、`scripts/error-visibility-baseline.json`）**：接入基于 `typescript` AST 的空 `catch` 棘轮校验（支持带原因 `// catch-ok: <reason>` 显式豁免），清理 `src/acp/`、`src/harness/`、`src/hooks-engine.mjs`、`src/approval-queue.mjs`、`src/cli-subcommands.mjs`、`scripts/equaxis.mjs`、`desktop/src/main/{pi-rpc-adapter,index,bridge-server}.ts` 全部存量未豁免空 `catch`。
+- **Windows 回归矩阵、打包态 ASAR 校验与进程零泄漏（`docs/WINDOWS_REGRESSION_MATRIX.md`、`desktop/scripts/verify-packaged-layout.mjs`、`scripts/smoke-desktop.mjs`、`.github/workflows/verify.yml`）**：补齐 Windows 多 DPI / 多终端 / 中文与空格路径回归矩阵，在 CI Windows 流水线接入 `verify-packaged-layout.mjs --stage-check`，并为 `smoke-desktop.mjs` 增加子孙进程退出零泄漏断言。
+- **Playwright 真实 Electron 7 大稳定性场景（`desktop/tests/e2e/electron-resilience-m5.spec.ts`、`desktop/tests/e2e/mock-agent-cli.mjs`）**：新增断流恢复、后端崩溃（Exit 17 + stderr 可见）、中止失败不锁死 UI、快速切会话隔离、中途切换权限模式、IME 回车防误发与退出清理零残留端到端测试；同步修复 `AgentBridge` 传入 `loadPiModule` 绕过 `ManagedPiRpcClient` 的回归与 `selectSession`/`setSplitSessionId` 用空磁盘结果覆写内存对话的缺陷。
+- **超大文件模块化拆分与行数棘轮（`scripts/check-file-size.mjs`、`scripts/file-size-baseline.json`）**：将 `src/hub-daemon.mjs`（3729→338 行）、`desktop/src/main/agent-bridge.ts`（2476→698 行）与 `desktop/src/main/desktop-runtime.ts`（2349→701 行）拆分为内聚子模块并保持导出兼容与全仓行数棘轮约束。
+- **协议单一事实源构建期打包（`desktop/scripts/protocol-alias.mjs`、`desktop/src/main/{teleport-service,settings/hooks}.ts`）**：通过 esbuild alias 与 `.d.ts` 类型声明将 `#protocol/teleport` 与 `#protocol/hooks-schema` 直接静态编译内联，彻底移除 `FALLBACK_SECRET_RULES`、`createRequire`/`importRepoModule` 动态探测及手工校验兜底副本，并在 `npm run check` 全量启用 `--strict-lockfile`、错误可见性与文件行数棘轮门禁。
+
 ## [1.0.0] — 三端版本统一、桌面工作台全栈演进、Windows AppContainer 断网与 1.0 发行工程化
 
 > 覆盖基线：自 `v0.6.0` 至 `main` @ `7f77dfb` 期间合并的 **PR #27–#78** 核心交付与 `v1.0.0` 全端版本号统一（根目录 `package.json`、`desktop/package.json`、`crates/equaxis-native/Cargo.toml`）。

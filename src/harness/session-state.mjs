@@ -338,7 +338,17 @@ export function registerHarnessCommands(pi, deps) {
       try {
         const layers = loadEquaxisConfigLayers(cwd);
         let piSettings = {};
-        try { piSettings = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "settings.json"), "utf8")); } catch { /* empty */ }
+        const piSettingsPath = path.join(cwd, ".pi", "settings.json");
+        try {
+          piSettings = JSON.parse(fs.readFileSync(piSettingsPath, "utf8"));
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            ctx.ui?.notify?.(
+              `Warning: failed to read ${piSettingsPath}: ${err instanceof Error ? err.message : String(err)}`,
+              "warning"
+            );
+          }
+        }
         const catalog = loadModelCatalog();
         if (tokens.length === 0 || tokens[0] === "list") {
           const lines = listModelSlots({ effective: layers.effective, piSettings, catalog }).map((slot) => {

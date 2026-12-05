@@ -379,8 +379,12 @@ function collectAgentDirs({ homeDir, agentDir, cwd, projectRoot }) {
     let key = dir;
     try {
       key = fs.realpathSync.native(dir);
-    } catch {
-      // ignore non-existent paths when deduping
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        console.warn(
+          `[cli] realpath probe failed for ${dir}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
     if (seen.has(key)) continue;
     seen.add(key);
@@ -397,8 +401,12 @@ function readOpenAiKeyFileExists(roots = []) {
       if (fs.existsSync(keyPath) && fs.readFileSync(keyPath, "utf8").trim().length > 0) {
         return true;
       }
-    } catch {
-      // ignore unreadable key file
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        console.warn(
+          `[cli] unreadable credential probe ${keyPath}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
   }
   return false;

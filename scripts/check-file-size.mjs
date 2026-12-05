@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_MAX_LINES = 800;
+export const DEFAULT_BASELINE_REL_PATH = path.join("scripts", "file-size-baseline.json");
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const IGNORED_DIRS = new Set(["node_modules", "dist", "target", ".git", "build-resources", "release"]);
@@ -62,12 +63,20 @@ export function countFileLines(content) {
   return content.endsWith("\n") ? newlines : newlines + 1;
 }
 
-/** 解析命令行参数：支持 --max-lines <N>、--json、--strict 与 --root <dir> */
+/** 解析默认 baseline 路径 */
+export function resolveDefaultBaselinePath(repoRoot = DEFAULT_ROOT) {
+  return path.join(path.resolve(repoRoot), DEFAULT_BASELINE_REL_PATH);
+}
+
+/** 解析命令行参数：支持 --max-lines <N>、--json、--strict、--root <dir>、--baseline [path] 与 --update-baseline */
 export function parseCheckFileSizeArgs(argv = []) {
   let maxLines = DEFAULT_MAX_LINES;
   let json = false;
   let strict = false;
   let repoRoot = DEFAULT_ROOT;
+  let useBaseline = false;
+  let explicitBaselinePath = null;
+  let updateBaseline = false;
 
   const readValue = (index, flag) => {
     const next = argv[index + 1];
@@ -83,6 +92,26 @@ export function parseCheckFileSizeArgs(argv = []) {
       json = true;
     } else if (token === "--strict") {
       strict = true;
+    } else if (token === "--update-baseline") {
+      updateBaseline = true;
+    } else if (token === "--baseline" || token.startsWith("--baseline=")) {
+      useBaseline = true;
+      if (token.includes("=")) {
+        const raw = token.slice("--baseline=".length);
+        if (!raw.trim()) {
+          throw new Error("--baseline 不能为空");
+        }
+        explicitBaselinePath = path.resolve(raw);
+      } else {
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          if (!next.trim()) {
+            throw new Error("--baseline 不能为空");
+          }
+          explicitBaselinePath = path.resolve(next);
+          i += 1;
+        }
+      }
     } else if (token === "--max-lines" || token.startsWith("--max-lines=")) {
       const raw = token.includes("=") ? token.slice("--max-lines=".length) : readValue(i, "--max-lines");
       if (!token.includes("=")) i += 1;
@@ -103,13 +132,126 @@ export function parseCheckFileSizeArgs(argv = []) {
     }
   }
 
-  return { maxLines, json, strict, repoRoot };
+  const baselinePath = explicitBaselinePath ?? resolveDefaultBaselinePath(repoRoot);
+  return {
+    maxLines,
+    json,
+    strict,
+    repoRoot,
+    useBaseline,
+    baselinePath,
+    updateBaseline
+  };
 }
 
-/** 扫描源码文件行数并输出超出上限的汇总统计 */
+/** 加载并规范化文件行数基线映射（兼容 `{ files: { ... } }` 与扁平 `{ [file]: lines }`） */
+export function loadFileSizeBaseline(baselinePath) {
+  const resolved = path.resolve(baselinePath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`基线文件不存在：${resolved}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
+  } catch (err) {
+    throw new Error(`基线文件 JSON 解析失败（${resolved}）：${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`基线文件格式无效（${resolved}）：顶层必须为对象`);
+  }
+  const rawFiles =
+    parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files)
+      ? parsed.files
+      : parsed;
+
+  const files = {};
+  for (const [rawKey, rawVal] of Object.entries(rawFiles)) {
+    if (rawKey === "version" || rawKey === "maxLines" || rawKey === "files") continue;
+    const normKey = rawKey.replace(/\\/g, "/");
+    if (typeof rawVal !== "number" || !Number.isInteger(rawVal) || rawVal < 1) {
+      throw new Error(`基线条目行数无效（${normKey}）：${String(rawVal)}`);
+    }
+    files[normKey] = rawVal;
+  }
+
+  return {
+    version: typeof parsed.version === "number" ? parsed.version : 1,
+    maxLines: typeof parsed.maxLines === "number" ? parsed.maxLines : null,
+    files
+  };
+}
+
+/** 生成规范排序的基线 JSON 数据并写入磁盘 */
+export function writeFileSizeBaseline(baselinePath, report) {
+  const resolved = path.resolve(baselinePath);
+  const files = {};
+  const sorted = [...report.oversized].sort((a, b) => a.file.localeCompare(b.file));
+  for (const entry of sorted) {
+    files[entry.file.replace(/\\/g, "/")] = entry.lines;
+  }
+  const payload = {
+    version: 1,
+    maxLines: report.maxLines,
+    files
+  };
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  return payload;
+}
+
+/** 基于当前扫描报告与基线映射执行棘轮校验 */
+export function evaluateBaselineRatchet(report, baselineFiles) {
+  const violations = [];
+  const lineMap = new Map();
+
+  for (const entry of report.oversized) {
+    const file = entry.file.replace(/\\/g, "/");
+    lineMap.set(file, entry.lines);
+    if (!Object.hasOwn(baselineFiles, file)) {
+      violations.push({
+        kind: "new_oversized",
+        file,
+        lines: entry.lines,
+        maxLines: report.maxLines,
+        excess: entry.excess
+      });
+    } else if (entry.lines > baselineFiles[file]) {
+      violations.push({
+        kind: "regressed",
+        file,
+        lines: entry.lines,
+        baselineLines: baselineFiles[file],
+        delta: entry.lines - baselineFiles[file]
+      });
+    }
+  }
+
+  const improved = [];
+  for (const [file, baselineLines] of Object.entries(baselineFiles)) {
+    const currentLines = lineMap.get(file);
+    if (currentLines === undefined) {
+      improved.push({ file, baselineLines, currentLines: null, status: "resolved" });
+    } else if (currentLines < baselineLines) {
+      improved.push({ file, baselineLines, currentLines, status: "shrunk" });
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    baselineCount: Object.keys(baselineFiles).length,
+    violationCount: violations.length,
+    improvedCount: improved.length,
+    violations,
+    improved
+  };
+}
+
+/** 扫描源码文件行数并输出超出上限的汇总统计（可选启用基线棘轮） */
 export function checkFileSizes({
   repoRoot = DEFAULT_ROOT,
-  maxLines = DEFAULT_MAX_LINES
+  maxLines = DEFAULT_MAX_LINES,
+  baselinePath = null,
+  useBaseline = false
 } = {}) {
   const entries = collectSourceFiles(repoRoot).map(({ absFile, relFile }) => {
     const content = fs.readFileSync(absFile, "utf8");
@@ -126,7 +268,7 @@ export function checkFileSizes({
       excess: entry.lines - maxLines
     }));
 
-  return {
+  const baseReport = {
     maxLines,
     totalFiles: entries.length,
     oversizedCount: oversized.length,
@@ -134,6 +276,19 @@ export function checkFileSizes({
     largestFile: sortedBySize[0] ?? null,
     oversized
   };
+
+  if (useBaseline) {
+    const resolvedBaseline = baselinePath ?? resolveDefaultBaselinePath(repoRoot);
+    const baseline = loadFileSizeBaseline(resolvedBaseline);
+    const ratchet = evaluateBaselineRatchet(baseReport, baseline.files);
+    return {
+      ...baseReport,
+      baselinePath: path.resolve(resolvedBaseline),
+      ratchet
+    };
+  }
+
+  return baseReport;
 }
 
 function escapeWorkflowCommandValue(text) {
@@ -182,9 +337,25 @@ export function formatSummaryLines(report) {
   return out;
 }
 
-const isEntrypoint =
-  Boolean(process.argv[1]) &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(fileURLToPath(import.meta.url)) ===
+      fs.realpathSync(path.resolve(process.argv[1]))
+    );
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+})();
+
+function formatRatchetErrorLines(ratchet) {
+  return ratchet.violations.map((v) =>
+    v.kind === "new_oversized"
+      ? `[file-size] 基线棘轮失败（新增超限）：${v.file} 为 ${v.lines} 行（超过上限 ${v.maxLines} 行 +${v.excess}），未列入基线。`
+      : `[file-size] 基线棘轮失败（存量增长）：${v.file} 为 ${v.lines} 行（超出基线 ${v.baselineLines} 行 +${v.delta}）。`
+  );
+}
 
 function runCheckFileSizeCli(argv = process.argv.slice(2)) {
   let args;
@@ -198,11 +369,51 @@ function runCheckFileSizeCli(argv = process.argv.slice(2)) {
     return;
   }
 
-  const report = checkFileSizes({
-    repoRoot: args.repoRoot,
-    maxLines: args.maxLines
-  });
-  const ok = args.strict ? report.withinLimit : true;
+  let report;
+  try {
+    report = checkFileSizes({
+      repoRoot: args.repoRoot,
+      maxLines: args.maxLines,
+      baselinePath: args.baselinePath,
+      useBaseline: args.useBaseline && !args.updateBaseline
+    });
+  } catch (err) {
+    process.stderr.write(
+      `[file-size] 检查失败：${err instanceof Error ? err.message : String(err)}\n`
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  if (args.updateBaseline) {
+    const written = writeFileSizeBaseline(args.baselinePath, report);
+    if (args.json) {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            ...report,
+            strict: args.strict,
+            baselinePath: args.baselinePath,
+            updatedBaseline: true,
+            baselineCount: Object.keys(written.files).length,
+            ok: true
+          },
+          null,
+          2
+        )}\n`
+      );
+    } else {
+      process.stdout.write(
+        `[file-size] 已更新基线 ${args.baselinePath}（共 ${Object.keys(written.files).length} 个超限文件，阈值 ${report.maxLines} 行）。\n`
+      );
+    }
+    process.exitCode = 0;
+    return;
+  }
+
+  const ratchetOk = report.ratchet ? report.ratchet.ok : true;
+  const strictOk = args.strict ? report.withinLimit : true;
+  const ok = strictOk && ratchetOk;
 
   // 避免在 stdout/stderr 管道尚未排空前调用 process.exit() 导致 Linux 管道输出被提前截断
   if (args.json) {
@@ -211,6 +422,15 @@ function runCheckFileSizeCli(argv = process.argv.slice(2)) {
     const lines = formatSummaryLines(report);
     if (lines.length > 0) {
       process.stdout.write(`${lines.join("\n")}\n`);
+    }
+    if (report.ratchet) {
+      if (report.ratchet.ok) {
+        process.stdout.write(
+          `[file-size] 基线棘轮通过（基线 ${report.ratchet.baselineCount} 项，消减/瘦身 ${report.ratchet.improvedCount} 项）。\n`
+        );
+      } else {
+        process.stderr.write(`${formatRatchetErrorLines(report.ratchet).join("\n")}\n`);
+      }
     }
     if (args.strict && !report.withinLimit) {
       process.stderr.write(

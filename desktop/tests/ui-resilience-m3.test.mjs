@@ -7,9 +7,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
 const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
 fs.mkdirSync(cacheBaseDir, { recursive: true });
 const cacheDir = fs.mkdtempSync(
@@ -198,6 +200,7 @@ async function loadMainIndexModule() {
         platform: "node",
         format: "esm",
         target: "node22",
+        alias: getProtocolEsbuildAlias(repoRoot),
         external: ["ws", "@earendil-works/*", "fsevents"],
         plugins: [electronStubPlugin],
         logLevel: "silent"

@@ -20,8 +20,10 @@ export function sessionUsageSummary(ctx) {
         cacheCreationTokens += Number(usage.cacheWrite ?? usage.cacheCreationTokens ?? 0);
       }
     }
-  } catch {
-    // best-effort：统计失败不阻断工具调用
+  } catch (err) {
+    console.warn(
+      `[equaxis-budget] failed to summarize session usage: ${err instanceof Error ? err.message : String(err)}`
+    );
   }
   return {
     costUsd,
@@ -72,8 +74,10 @@ export function checkCostBrakeBeforeCall({ state, config, ctx, classification })
       if (spent >= Number(config.costBrake.maxSessionCostUsd ?? 0)) {
         state.costBrakeTriggered = true;
       }
-    } catch {
-      // best-effort
+    } catch (err) {
+      console.warn(
+        `[equaxis-budget] cost brake check failed: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   }
   if (state.costBrakeTriggered && classification.risk === RISK.HIGH && state.mode === "enforce") {

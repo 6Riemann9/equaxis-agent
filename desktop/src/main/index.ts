@@ -580,12 +580,12 @@ export function installGlobalProcessErrorHandlers(
       try {
         writeStderr(`[Equaxis Main] ${kind}: ${detail}\n`);
       } catch {
-        // 忽略 stderr 写入异常
+        // catch-ok: avoid recursive throw if stderr stream itself is closed or unwritable
       }
       try {
         notify?.({ kind, message, detail });
       } catch {
-        // 防止通知渲染层回调二次抛出
+        // catch-ok: prevent secondary throw if renderer notification callback fails during error handling
       }
     } finally {
       handling = false;
@@ -718,8 +718,8 @@ export async function bootstrapElectronApp(): Promise<void> {
           })
         )
       );
-    } catch {
-      // 无图形托盘环境或销毁竞态安全忽略
+    } catch (err) {
+      console.warn(`[Equaxis Main] tray menu update failed: ${sanitizeProcessErrorText(err, 280)}`);
     }
   };
 
@@ -742,8 +742,10 @@ export async function bootstrapElectronApp(): Promise<void> {
         ...(item.sessionId ? { sessionId: item.sessionId } : {}),
         ...(item.cwd ? { cwd: item.cwd } : {})
       });
-    } catch {
-      // 忽略单次免开窗审批调用异常，随后刷新托盘状态
+    } catch (err) {
+      console.warn(
+        `[Equaxis Main] tray approval decision failed: ${sanitizeProcessErrorText(err, 280)}`
+      );
     } finally {
       await trayRefreshController.refreshNow();
     }
@@ -762,7 +764,7 @@ export async function bootstrapElectronApp(): Promise<void> {
         }
       });
     } catch {
-      // 无图形托盘环境（如无头 Linux 测试）安全跳过
+      // catch-ok: skip system tray cleanly in headless or unsupported desktop environments
     }
   };
 
@@ -779,8 +781,8 @@ export async function bootstrapElectronApp(): Promise<void> {
         }
         powerBlockerId = null;
       }
-    } catch {
-      // ignore unsupported platform power blocker errors
+    } catch (err) {
+      console.warn(`[Equaxis Main] powerSaveBlocker error: ${sanitizeProcessErrorText(err, 280)}`);
     }
   };
 
@@ -792,8 +794,10 @@ export async function bootstrapElectronApp(): Promise<void> {
       if (app.isPackaged) {
         app.setLoginItemSettings(buildLoginItemSettings(Boolean(settings.system.runOnStartup)));
       }
-    } catch {
-      // ignore login item unsupported error
+    } catch (err) {
+      console.warn(
+        `[Equaxis Main] setLoginItemSettings error: ${sanitizeProcessErrorText(err, 280)}`
+      );
     }
 
     if (!e2eConfig.disableTray) {
@@ -806,8 +810,10 @@ export async function bootstrapElectronApp(): Promise<void> {
             void showOrCreateWindow();
           });
         }
-      } catch {
-        // ignore invalid or conflicted OS shortcut
+      } catch (err) {
+        console.warn(
+          `[Equaxis Main] globalShortcut registration failed: ${sanitizeProcessErrorText(err, 280)}`
+        );
       }
     }
 
@@ -834,8 +840,10 @@ export async function bootstrapElectronApp(): Promise<void> {
             height: 38
           });
         }
-      } catch {
-        // 忽略不支持动态覆写窗口标题栏外观的平台异常
+      } catch (err) {
+        console.warn(
+          `[Equaxis Main] setTitleBarOverlay error: ${sanitizeProcessErrorText(err, 280)}`
+        );
       }
     }
 
@@ -853,8 +861,8 @@ export async function bootstrapElectronApp(): Promise<void> {
       } else {
         void session.defaultSession.setProxy({ mode: "system" });
       }
-    } catch {
-      // ignore unsupported session proxy error
+    } catch (err) {
+      console.warn(`[Equaxis Main] session.setProxy error: ${sanitizeProcessErrorText(err, 280)}`);
     }
   };
 
@@ -1112,7 +1120,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       try {
         globalShortcut.unregisterAll();
       } catch {
-        // ignore
+        // catch-ok: ignore globalShortcut.unregisterAll error during app quit cleanup
       }
       if (powerBlockerId !== null) {
         try {
@@ -1120,7 +1128,7 @@ export async function bootstrapElectronApp(): Promise<void> {
             powerSaveBlocker.stop(powerBlockerId);
           }
         } catch {
-          // ignore
+          // catch-ok: ignore powerSaveBlocker.stop error during app quit cleanup
         }
         powerBlockerId = null;
       }

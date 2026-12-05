@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { WebSocket } from "ws";
 import { createHubDaemonManager, isPidAlive } from "../../src/hub-daemon.mjs";
 import { readApprovalDecision, writeApprovalRequest } from "../../src/approval-queue.mjs";
@@ -81,6 +82,7 @@ await Promise.all([
     platform: "node",
     format: "esm",
     target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
     external: ["electron", "ws", "@earendil-works/*", "fsevents"],
     logLevel: "silent"
   }),

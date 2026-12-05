@@ -62,12 +62,36 @@ function extractPromptDirectives(rawPrompt) {
   const text = String(rawPrompt ?? "");
   const cleanPrompt = text
     .replace(/<equaxis_user_preferences>[\s\S]*?<\/equaxis_user_preferences>\s*/g, "")
+    .replace(/<equaxis_plan_mode>[\s\S]*?<\/equaxis_plan_mode>\s*(?:User request:\s*)?/g, "")
     .trim();
   const wantsApproval = /\[E2E_APPROVAL\]/i.test(cleanPrompt);
+  const wantsHighApproval = /\[E2E:APPROVAL_HIGH\]/i.test(cleanPrompt);
   const wantsHookTool = /\[E2E_HOOK_TOOL\]/i.test(cleanPrompt) || wantsApproval;
   const writeMatch = /\[E2E_WRITE_FILE:([^\]]+)\]/i.exec(cleanPrompt);
   const writeRelPath = writeMatch?.[1]?.trim() || "";
-  return { cleanPrompt, wantsApproval, wantsHookTool, writeRelPath };
+  const streamStallMatch = /\[E2E:STREAM_STALL(?::(\d+))?\]/i.exec(cleanPrompt);
+  const wantsStreamStall = Boolean(streamStallMatch);
+  const streamStallRecoverMs = streamStallMatch?.[1] ? Number(streamStallMatch[1]) : 0;
+  const slowReplyMatch = /\[E2E:SLOW_REPLY:([^:\]]+)(?::(\d+))?\]/i.exec(cleanPrompt);
+  const slowReplyTag = slowReplyMatch?.[1]?.trim() || "";
+  const slowReplyDelayMs = slowReplyMatch?.[2] ? Number(slowReplyMatch[2]) : 600;
+  const wantsCrashExit = /\[E2E:CRASH_EXIT\]/i.test(cleanPrompt);
+  const wantsAbortFail = /\[E2E:ABORT_FAIL\]/i.test(cleanPrompt);
+  const wantsEchoPid = /\[E2E:ECHO_PID\]/i.test(cleanPrompt);
+  return {
+    cleanPrompt,
+    wantsApproval,
+    wantsHighApproval,
+    wantsHookTool,
+    writeRelPath,
+    wantsStreamStall,
+    streamStallRecoverMs,
+    slowReplyTag,
+    slowReplyDelayMs,
+    wantsCrashExit,
+    wantsAbortFail,
+    wantsEchoPid
+  };
 }
 
 function safeWriteWorkspaceFile(cwd, relPath, content) {
@@ -100,8 +124,57 @@ if (cliOptions.mode === "acp") {
 
 function runRpcServer() {
   let isStreaming = false;
+  let turnAbortRequested = false;
+  let currentPermissionMode =
+    String(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE || "default").trim() || "default";
   let activePromptChain = Promise.resolve();
+  let activeWaiter = null;
   const pendingUiResponses = new Map();
+
+  const createWaiter = (mode, timeoutMs, timeoutReason = "completed", abortFailArmed = false) => {
+    let settled = false;
+    let timer = null;
+    let resolveFn = null;
+    const promise = new Promise((resolve) => {
+      resolveFn = resolve;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          waiter.finish(timeoutReason);
+        }, timeoutMs);
+        timer.unref?.();
+      }
+    });
+    const waiter = {
+      mode,
+      abortFailArmed,
+      promise,
+      scheduleFinish(reason, delayMs) {
+        if (settled) return;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        timer = setTimeout(() => {
+          waiter.finish(reason);
+        }, delayMs);
+        timer.unref?.();
+      },
+      finish(reason) {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (activeWaiter === waiter) {
+          activeWaiter = null;
+        }
+        resolveFn?.(reason);
+      }
+    };
+    activeWaiter = waiter;
+    return waiter;
+  };
 
   const waitForUiResponse = (reqId, timeoutMs = 45_000) =>
     new Promise((resolve) => {
@@ -128,8 +201,21 @@ function runRpcServer() {
 
   const executePromptTurn = async (message) => {
     isStreaming = true;
-    const { cleanPrompt, wantsApproval, wantsHookTool, writeRelPath } =
-      extractPromptDirectives(message);
+    turnAbortRequested = false;
+    const {
+      cleanPrompt,
+      wantsApproval,
+      wantsHighApproval,
+      wantsHookTool,
+      writeRelPath,
+      wantsStreamStall,
+      streamStallRecoverMs,
+      slowReplyTag,
+      slowReplyDelayMs,
+      wantsCrashExit,
+      wantsAbortFail,
+      wantsEchoPid
+    } = extractPromptDirectives(message);
 
     writeJsonLine({ type: "agent_start" });
     writeJsonLine({
@@ -150,13 +236,62 @@ function runRpcServer() {
       .catch(() => {});
 
     let replyChunks = [];
+    let stopReason = "stop";
+    let skipSettledEmit = false;
 
-    if (wantsApproval || wantsHookTool) {
+    if (wantsCrashExit) {
+      await emitTextChunks(["即将触发模拟崩溃..."]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      process.stderr.write(
+        "FATAL_MOCK_CRASH: simulated worker panic line 1\nFATAL_MOCK_CRASH_CODE_17\n"
+      );
+      setTimeout(() => {
+        process.exit(17);
+      }, 40);
+      return;
+    }
+
+    if (wantsStreamStall) {
+      const stallWaitMs = streamStallRecoverMs > 0 ? streamStallRecoverMs : 60_000;
+      const waiter = createWaiter("stall", 0, "completed", false);
+      await emitTextChunks(["正在等待响应流..."]);
+      waiter.scheduleFinish("completed", stallWaitMs);
+      const reason = turnAbortRequested ? "aborted" : await waiter.promise;
+      if (reason === "aborted") {
+        stopReason = "aborted";
+        replyChunks = [];
+      } else if (streamStallRecoverMs > 0) {
+        replyChunks = [" [STREAM_RECOVERED]"];
+      }
+    } else if (wantsAbortFail) {
+      const waiter = createWaiter("abort_fail", 60_000, "completed", true);
+      await emitTextChunks(["正在执行不可轻易中止任务..."]);
+      const reason = await waiter.promise;
+      if (reason === "preempted") {
+        skipSettledEmit = true;
+      } else if (reason === "abort_fail_done") {
+        replyChunks = [" [ABORT_FAIL_SETTLED]"];
+      }
+    } else if (slowReplyTag) {
+      const waiter = createWaiter("slow", 0, "completed", false);
+      await emitTextChunks([`${slowReplyTag}:开始 `]);
+      waiter.scheduleFinish("completed", Math.max(0, slowReplyDelayMs));
+      const reason = turnAbortRequested ? "aborted" : await waiter.promise;
+      if (reason === "aborted") {
+        stopReason = "aborted";
+        replyChunks = [`${slowReplyTag}:已中止`];
+      } else {
+        replyChunks = [`${slowReplyTag}:完成`];
+      }
+    } else if (wantsApproval || wantsHighApproval || wantsHookTool) {
+      const isApprovalFlow = wantsApproval || wantsHighApproval;
       const toolCallId = `tc-e2e-${crypto.randomUUID().slice(0, 8)}`;
       const toolName = "bash";
-      const commandText = wantsApproval
-        ? "rm -rf ./tmp-e2e-artifact"
-        : "echo e2e-hook-check";
+      const commandText = wantsHighApproval
+        ? "rm -rf /tmp/e2e-high-risk-target"
+        : wantsApproval
+          ? "rm -rf ./tmp-e2e-artifact"
+          : "echo e2e-hook-check";
 
       writeJsonLine({
         type: "tool_execution_start",
@@ -175,7 +310,7 @@ function runRpcServer() {
             toolName,
             target: toolName,
             toolInput: { command: commandText },
-            risk: wantsApproval ? "high" : "low"
+            risk: isApprovalFlow ? "high" : "low"
           },
           { cwd }
         )
@@ -192,7 +327,7 @@ function runRpcServer() {
           durationMs: 12
         });
         replyChunks = [`[HOOK_BLOCKED] `, blockText];
-      } else if (wantsApproval) {
+      } else if (isApprovalFlow) {
         const approvalId = `apr-e2e-${crypto.randomUUID().slice(0, 8)}`;
         const uiReqId = `ui-${crypto.randomUUID().slice(0, 8)}`;
         const structuredEvent = createApprovalRequestEvent({
@@ -255,9 +390,15 @@ function runRpcServer() {
           durationMs: 18
         });
 
-        replyChunks = approved
-          ? ["[APPROVAL_APPROVED] ", "工具审批已批准，命令执行成功。"]
-          : ["[APPROVAL_DENIED] ", "工具审批已被拒绝，已安全拦截执行。"];
+        if (wantsHighApproval) {
+          replyChunks = approved
+            ? ["[APPROVAL_APPROVED] ", `[mode:${currentPermissionMode}] 高危工具审批已批准。`]
+            : ["[APPROVAL_DENIED] ", `[mode:${currentPermissionMode}] 高危工具调用已被拦截拒绝。`];
+        } else {
+          replyChunks = approved
+            ? ["[APPROVAL_APPROVED] ", "工具审批已批准，命令执行成功。"]
+            : ["[APPROVAL_DENIED] ", "工具审批已被拒绝，已安全拦截执行。"];
+        }
       } else {
         await hooksBridge
           .runEvent(
@@ -295,22 +436,31 @@ function runRpcServer() {
         `// E2E generated file for ${writeRelPath}\nexport const e2eGenerated = true;\n`
       );
       replyChunks = [`[FILE_WRITTEN] `, `已写入工作区文件：${path.basename(target)}`];
+    } else if (wantsEchoPid) {
+      replyChunks = [
+        `[MOCK_PID:${process.pid}] `,
+        `Mock 助手已收到：${cleanPrompt || "(空消息)"}`
+      ];
     } else {
       replyChunks = ["Mock 助手已收到：", cleanPrompt || "(空消息)"];
     }
 
-    await emitTextChunks(replyChunks);
+    if (replyChunks.length > 0) {
+      await emitTextChunks(replyChunks);
+    }
 
     writeJsonLine({
       type: "message_end",
       message: {
         role: "assistant",
-        stopReason: "stop"
+        stopReason
       }
     });
     writeJsonLine({ type: "agent_end" });
     isStreaming = false;
-    writeJsonLine({ type: "agent_settled" });
+    if (!skipSettledEmit) {
+      writeJsonLine({ type: "agent_settled" });
+    }
   };
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -347,6 +497,15 @@ function runRpcServer() {
     };
 
     if (type === "prompt") {
+      const modeMatch = /^\/mode\s+(\S+)/i.exec(String(msg.message ?? "").trim());
+      if (modeMatch) {
+        currentPermissionMode = modeMatch[1].trim() || currentPermissionMode;
+        respond({ disposition: "handled" });
+        return;
+      }
+      if (activeWaiter && activeWaiter.mode === "abort_fail" && !activeWaiter.abortFailArmed) {
+        activeWaiter.finish("preempted");
+      }
       respond({ disposition: "started" });
       activePromptChain = activePromptChain.then(() => executePromptTurn(msg.message));
     } else if (type === "get_state") {
@@ -374,11 +533,29 @@ function runRpcServer() {
         ]
       });
     } else if (type === "get_commands") {
-      respond({ commands: [] });
+      respond({
+        commands: [
+          {
+            name: "mode",
+            description: "Switch session permission mode",
+            source: "extension"
+          }
+        ]
+      });
     } else if (type === "abort") {
+      turnAbortRequested = true;
       for (const [reqId, resolver] of pendingUiResponses.entries()) {
         pendingUiResponses.delete(reqId);
         resolver({ cancelled: true });
+      }
+      if (activeWaiter && activeWaiter.mode === "abort_fail" && activeWaiter.abortFailArmed) {
+        activeWaiter.abortFailArmed = false;
+        respond({}, false, "simulated abort failure");
+        activeWaiter.scheduleFinish("abort_fail_done", 80);
+        return;
+      }
+      if (activeWaiter) {
+        activeWaiter.finish("aborted");
       }
       isStreaming = false;
       respond({});
@@ -412,7 +589,16 @@ function runAcpServer() {
       .filter((b) => b && b.type === "text" && typeof b.text === "string")
       .map((b) => b.text)
       .join("\n");
-    const { cleanPrompt, wantsApproval, wantsHookTool } = extractPromptDirectives(promptText);
+    const {
+      cleanPrompt,
+      wantsApproval,
+      wantsHighApproval,
+      wantsHookTool,
+      slowReplyTag,
+      slowReplyDelayMs,
+      wantsCrashExit,
+      wantsEchoPid
+    } = extractPromptDirectives(promptText);
 
     await hooksBridge
       .runEvent(
@@ -426,9 +612,39 @@ function runAcpServer() {
       )
       .catch(() => {});
 
-    let replyText = `Mock ACP 回复：${cleanPrompt}`;
+    if (wantsCrashExit) {
+      process.stderr.write(
+        "FATAL_MOCK_CRASH: simulated worker panic line 1\nFATAL_MOCK_CRASH_CODE_17\n"
+      );
+      setTimeout(() => process.exit(17), 40);
+      return;
+    }
 
-    if (wantsApproval || wantsHookTool) {
+    let replyText = wantsEchoPid
+      ? `[MOCK_PID:${process.pid}] Mock ACP 回复：${cleanPrompt}`
+      : `Mock ACP 回复：${cleanPrompt}`;
+
+    if (slowReplyTag) {
+      writeJsonLine({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: remoteSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `${slowReplyTag}:开始 ` }
+          }
+        }
+      });
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, slowReplyDelayMs)));
+      replyText = `${slowReplyTag}:完成`;
+    } else if (wantsApproval || wantsHighApproval || wantsHookTool) {
+      const isApprovalFlow = wantsApproval || wantsHighApproval;
+      const commandText = wantsHighApproval
+        ? "rm -rf /tmp/e2e-high-risk-target"
+        : wantsApproval
+          ? "rm -rf ./tmp-e2e-artifact"
+          : "echo hook";
       const toolCallId = `acp-tc-${crypto.randomUUID().slice(0, 8)}`;
       writeJsonLine({
         jsonrpc: "2.0",
@@ -441,7 +657,7 @@ function runAcpServer() {
             title: "bash",
             kind: "execute",
             status: "in_progress",
-            rawInput: { command: wantsApproval ? "rm -rf ./tmp-e2e-artifact" : "echo hook" }
+            rawInput: { command: commandText }
           }
         }
       });
@@ -455,22 +671,22 @@ function runAcpServer() {
             toolCallId,
             toolName: "bash",
             target: "bash",
-            toolInput: { command: wantsApproval ? "rm -rf ./tmp-e2e-artifact" : "echo hook" },
-            risk: wantsApproval ? "high" : "low"
+            toolInput: { command: commandText },
+            risk: isApprovalFlow ? "high" : "low"
           },
           { cwd }
         )
         .catch(() => {});
 
       let approved = true;
-      if (wantsApproval) {
+      if (isApprovalFlow) {
         const permResp = await sendRequest("session/request_permission", {
           sessionId: remoteSessionId,
           toolCall: {
             toolCallId,
             title: "bash",
             kind: "execute",
-            rawInput: { command: "rm -rf ./tmp-e2e-artifact" }
+            rawInput: { command: commandText }
           },
           options: [
             { optionId: "allow", name: "Approve", kind: "allow_once" },
@@ -494,10 +710,10 @@ function runAcpServer() {
         }
       });
 
-      replyText = wantsApproval
+      replyText = isApprovalFlow
         ? approved
-          ? "[APPROVAL_APPROVED] ACP 审批已通过"
-          : "[APPROVAL_DENIED] ACP 审批已拒绝"
+          ? `[APPROVAL_APPROVED] ACP 审批已通过 (mode:${currentMode})`
+          : `[APPROVAL_DENIED] ACP 审批已拒绝 (mode:${currentMode})`
         : "[HOOK_TOOL_DONE] ACP Hook 工具执行完成";
     }
 

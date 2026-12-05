@@ -549,7 +549,7 @@ function tryLoadApprovalProtocolSync(explicitRepoRoot?: string): ApprovalEventsP
       return loaded;
     }
   } catch {
-    // 脱离根仓或运行环境不支持同步 require(esm) 时由异步预热或安全兜底接管
+    // catch-ok: packaged runtime or environments without sync require(esm) fall back to async preload or offline parser
   }
   return null;
 }
@@ -579,8 +579,14 @@ export async function preloadApprovalEventsProtocol(repoRoot?: string): Promise<
       approvalProtocolCache.set(effectiveRoot, loaded);
       return true;
     }
-  } catch {
-    // 脱离根仓或加载失败时安全降级为离线兜底实现
+  } catch (err) {
+    console.warn(
+      `[pi-rpc-adapter] failed to preload approval-events protocol; falling back offline: ${fallbackRedactText(
+        err instanceof Error ? err.message : String(err),
+        240,
+        true
+      )}`
+    );
   }
   return false;
 }
@@ -652,7 +658,7 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
       try {
         entry?.reject?.(stopErr);
       } catch {
-        // 忽略关闭过程中的清理异常
+        // catch-ok: ignore pending request rejection callback failure while stopping RPC client
       }
     }
   }
@@ -677,7 +683,7 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
     proc?.stdout?.destroy?.();
     proc?.stderr?.destroy?.();
   } catch {
-    // ignore
+    // catch-ok: ignore stream destroy race while stopping RPC client
   }
   await closePromise;
   if (pid) {
@@ -835,8 +841,14 @@ export class PiRpcAdapter implements AgentBackend {
     for (const listener of [...this.eventListeners]) {
       try {
         listener(event);
-      } catch {
-        // 单个订阅方异常不影响其他监听者
+      } catch (err) {
+        console.warn(
+          `[pi-rpc-adapter] event listener error isolated: ${fallbackRedactText(
+            err instanceof Error ? err.message : String(err),
+            240,
+            true
+          )}`
+        );
       }
     }
   }
@@ -845,8 +857,14 @@ export class PiRpcAdapter implements AgentBackend {
     for (const listener of [...this.exitListeners]) {
       try {
         listener(info);
-      } catch {
-        // 忽略退出监听器异常
+      } catch (err) {
+        console.warn(
+          `[pi-rpc-adapter] exit listener error isolated: ${fallbackRedactText(
+            err instanceof Error ? err.message : String(err),
+            240,
+            true
+          )}`
+        );
       }
     }
   }
@@ -1278,8 +1296,14 @@ export class PiRpcAdapter implements AgentBackend {
         if (hasCmd) {
           await this.rpc.prompt(target ? `/approval-rules revoke ${target}` : "/approval-rules clear");
         }
-      } catch {
-        // ignore RPC sync error during revoke
+      } catch (err) {
+        console.warn(
+          `[pi-rpc-adapter] failed to sync approval-rules revoke via RPC: ${fallbackRedactText(
+            err instanceof Error ? err.message : String(err),
+            240,
+            true
+          )}`
+        );
       }
     }
     return removed;
@@ -1388,8 +1412,14 @@ export class PiRpcAdapter implements AgentBackend {
     if (!stdin || !stdin.writable || stdin.destroyed) return;
     try {
       stdin.write(JSON.stringify({ type: "extension_ui_response", id, ...payload }) + "\n");
-    } catch {
-      // 忽略关闭过程中的写入竞态
+    } catch (err) {
+      console.warn(
+        `[pi-rpc-adapter] extension_ui_response write failed (${id}): ${fallbackRedactText(
+          err instanceof Error ? err.message : String(err),
+          200,
+          true
+        )}`
+      );
     }
   }
 

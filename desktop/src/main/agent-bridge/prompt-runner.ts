@@ -1,0 +1,372 @@
+import path from "node:path";
+import type {
+  AgentStreamEvent,
+  ApprovalItem,
+  ExecutionEnv,
+  InlineReviewComment,
+  PermissionMode,
+  PromptImageAttachment,
+  SessionApprovalRuleItem
+} from "../../shared/protocol.js";
+import type { AgentBackendKind } from "../agent-backend.js";
+import { readDesktopSettings } from "../desktop-settings.js";
+import type { EquaxisServices } from "../equaxis-services.js";
+import type { NativeClient } from "../native-client.js";
+import { validatePermissionModeChange } from "../permission-modes.js";
+import {
+  buildRuntimeSnapshotForCwd,
+  validateExecutionEnv,
+  validateSshHost
+} from "./config-signature.js";
+import { sanitizePromptImages } from "./message-mapper.js";
+import {
+  ensureRuntimeOperation,
+  schedulePendingRestartTeardown,
+  type RuntimeCoordinatorContext
+} from "./runtime-coordinator.js";
+import { composeAgentPromptMessage } from "./session-helpers.js";
+import type { InMemorySessionRecord, ManagedSessionRuntime } from "./types.js";
+
+export async function setPermissionModeOperation(
+  ctx: {
+    repoRoot: string;
+    settingsFile: string;
+    services: EquaxisServices;
+    runtimes: Map<string, ManagedSessionRuntime>;
+    inMemorySessions: Map<string, InMemorySessionRecord>;
+    sessionModes: Map<string, PermissionMode>;
+    getSessionPermissionMode: (sessionId: string) => PermissionMode;
+  },
+  params: { sessionId: string; cwd: string; mode: PermissionMode }
+) {
+  const config = await ctx.services.loadConfigSafe(params.cwd);
+  const result = await validatePermissionModeChange({
+    requestedMode: params.mode,
+    currentMode: ctx.getSessionPermissionMode(params.sessionId),
+    reliabilityConfig: config?.reliability ?? {},
+    sandboxed: ctx.services.isSandboxed(),
+    repoRoot: ctx.repoRoot
+  });
+
+  if (result.ok && result.mode === "bypass") {
+    const settings = readDesktopSettings(ctx.settingsFile);
+    if (!settings.code.allowBypassInSandbox) {
+      const currentSafe = ctx.getSessionPermissionMode(params.sessionId);
+      return {
+        ok: false,
+        mode: currentSafe !== "bypass" ? currentSafe : ("default" as PermissionMode),
+        reason:
+          "Bypass permissions mode is disabled in Code Settings (allowBypassInSandbox = false).",
+        policyRuleVersion: result.policyRuleVersion,
+        sandboxed: result.sandboxed
+      };
+    }
+  }
+
+  if (result.ok) {
+    ctx.sessionModes.set(params.sessionId, result.mode);
+    const mem = ctx.inMemorySessions.get(params.sessionId);
+    if (mem) mem.permissionMode = result.mode;
+    const runtime = ctx.runtimes.get(params.sessionId);
+    if (runtime) {
+      if (runtime.permissionMode === result.mode && runtime.permissionModeSynced) {
+        // 运行时已热同步到目标权限模式，无需重复触发 /mode
+      } else if (runtime.backend.setMode) {
+        let synced = false;
+        try {
+          const setModeRes = await runtime.backend.setMode(result.mode);
+          if (typeof setModeRes === "boolean") {
+            synced = setModeRes;
+          } else if (typeof runtime.backend.isPermissionModeSynced === "function") {
+            synced = runtime.backend.isPermissionModeSynced();
+          } else {
+            synced = true;
+          }
+        } catch {
+          synced = false;
+        }
+        runtime.permissionModeSynced = synced;
+        if (synced) {
+          runtime.permissionMode = result.mode;
+        }
+      } else {
+        runtime.permissionModeSynced = false;
+      }
+    }
+  }
+  return result;
+}
+
+export async function agentSendOperation(
+  ctx: {
+    nativeClient: NativeClient;
+    runtimes: Map<string, ManagedSessionRuntime>;
+    sessionModels: Map<string, { provider: string; modelId: string }>;
+    sessionThinkingLevels: Map<string, string>;
+    sessionExecutionEnvs: Map<string, ExecutionEnv>;
+    sessionSshHosts: Map<string, string | undefined>;
+    sessionBackendKinds: Map<string, string>;
+    connectorPoliciesFile: string;
+    settingsFile: string;
+    mcpServersFile: string;
+    hooksGlobalFile: string;
+    userSkillsDir: string;
+    getSessionBackendKind: (sessionId: string) => string;
+    setPermissionMode: (params: {
+      sessionId: string;
+      cwd: string;
+      mode: PermissionMode;
+    }) => Promise<{ ok: boolean; mode: PermissionMode; reason?: string }>;
+    emit: (event: AgentStreamEvent) => void;
+    getRuntimeCoordinatorContext: () => RuntimeCoordinatorContext;
+  },
+  params: {
+    sessionId: string;
+    cwd: string;
+    sessionFile?: string;
+    message: string;
+    permissionMode: PermissionMode;
+    reviewComments?: InlineReviewComment[];
+    images?: PromptImageAttachment[];
+    model?: { provider: string; modelId: string };
+    thinkingLevel?: string;
+    executionEnv?: ExecutionEnv;
+    sshHost?: string;
+    backendKind?: AgentBackendKind | string;
+  }
+): Promise<{ accepted: boolean; disposition?: string }> {
+  const executionEnv =
+    params.executionEnv !== undefined
+      ? validateExecutionEnv(params.executionEnv)
+      : (ctx.sessionExecutionEnvs.get(params.sessionId) ?? "local");
+  const sshHost =
+    params.sshHost !== undefined
+      ? validateSshHost(params.sshHost)
+      : ctx.sessionSshHosts.get(params.sessionId);
+
+  const modeCheck = await ctx.setPermissionMode({
+    sessionId: params.sessionId,
+    cwd: params.cwd,
+    mode: params.permissionMode
+  });
+  if (!modeCheck.ok) {
+    throw new Error(modeCheck.reason ?? `Permission mode "${params.permissionMode}" is denied`);
+  }
+
+  if (params.backendKind) {
+    ctx.sessionBackendKinds.set(params.sessionId, params.backendKind);
+  }
+  const backendKind = params.backendKind ?? ctx.getSessionBackendKind(params.sessionId);
+
+  ctx.sessionExecutionEnvs.set(params.sessionId, executionEnv);
+  if (sshHost !== undefined || params.sshHost !== undefined) {
+    ctx.sessionSshHosts.set(params.sessionId, sshHost);
+  }
+
+  const prevSessionModel = ctx.sessionModels.get(params.sessionId);
+  const prevSessionThinking = ctx.sessionThinkingLevels.get(params.sessionId);
+  if (params.model?.provider && params.model?.modelId) {
+    ctx.sessionModels.set(params.sessionId, params.model);
+  }
+  if (params.thinkingLevel) {
+    ctx.sessionThinkingLevels.set(params.sessionId, params.thinkingLevel);
+  }
+
+  const {
+    policySnapshot,
+    projectOverrides,
+    desktopSettings,
+    proxySnapshot,
+    browserSnapshot,
+    runtimeConfigSignature
+  } = buildRuntimeSnapshotForCwd({
+    cwd: params.cwd,
+    connectorPoliciesFile: ctx.connectorPoliciesFile,
+    settingsFile: ctx.settingsFile,
+    mcpServersFile: ctx.mcpServersFile,
+    hooksGlobalFile: ctx.hooksGlobalFile,
+    userSkillsDir: ctx.userSkillsDir
+  });
+  const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
+  const prevRuntime = ctx.runtimes.get(params.sessionId) ?? null;
+  const coordinatorCtx = ctx.getRuntimeCoordinatorContext();
+  const runtime = await ensureRuntimeOperation(coordinatorCtx, {
+    sessionId: params.sessionId,
+    cwd: params.cwd,
+    sessionFile: params.sessionFile,
+    backendKind,
+    permissionMode: modeCheck.mode,
+    executionEnv,
+    sshHost: effectiveSshHost,
+    connectorPolicySignature: policySnapshot.signature,
+    connectorPoliciesJson: policySnapshot.json,
+    projectEnvSignature: projectOverrides.envSignature,
+    projectEnv: projectOverrides.env,
+    proxySignature: proxySnapshot.signature,
+    proxyConfig: proxySnapshot.config,
+    browserConfigSignature: browserSnapshot.signature,
+    browserConfigJson: browserSnapshot.json,
+    runtimeConfigSignature,
+    model: params.model,
+    thinkingLevel: params.thinkingLevel
+  });
+  const reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
+
+  if (reusedRuntime && params.model?.provider && params.model?.modelId && runtime.backend.setModel) {
+    const targetLabel = `${params.model.provider}/${params.model.modelId}`;
+    if (runtime.currentModelLabel !== targetLabel) {
+      try {
+        await runtime.backend.setModel(params.model.provider, params.model.modelId);
+        runtime.currentModelLabel = targetLabel;
+      } catch (err) {
+        if (prevSessionModel) {
+          ctx.sessionModels.set(params.sessionId, prevSessionModel);
+        } else {
+          ctx.sessionModels.delete(params.sessionId);
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        const retained = runtime.currentModelLabel ?? "current model";
+        ctx.emit({
+          sessionId: params.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Failed to switch model to "${targetLabel}" (${reason}); keeping ${retained}.`
+        });
+      }
+    }
+  }
+  if (
+    reusedRuntime &&
+    params.thinkingLevel &&
+    runtime.thinkingLevel !== params.thinkingLevel &&
+    runtime.backend.setThinkingLevel
+  ) {
+    try {
+      await runtime.backend.setThinkingLevel(params.thinkingLevel);
+      runtime.thinkingLevel = params.thinkingLevel;
+    } catch (err) {
+      if (prevSessionThinking !== undefined) {
+        ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
+      } else {
+        ctx.sessionThinkingLevels.delete(params.sessionId);
+      }
+      const reason = err instanceof Error ? err.message : String(err);
+      const retained = runtime.thinkingLevel ?? "current thinking level";
+      ctx.emit({
+        sessionId: params.sessionId,
+        type: "system_notice",
+        level: "warn",
+        message: `Failed to set thinking level to "${params.thinkingLevel}" (${reason}); keeping ${retained}.`
+      });
+    }
+  }
+
+  const outgoing = await composeAgentPromptMessage({
+    nativeClient: ctx.nativeClient,
+    cwd: params.cwd,
+    message: params.message,
+    permissionMode: modeCheck.mode,
+    reviewComments: params.reviewComments,
+    desktopSettings,
+    projectOverrides
+  });
+
+  const streamingBehavior = runtime.isRunning ? "steer" : undefined;
+  const rpcImages = sanitizePromptImages(params.images);
+  runtime.inFlightPrompts += 1;
+  try {
+    const result = await runtime.backend.prompt({
+      message: outgoing,
+      images: rpcImages.length > 0 ? rpcImages : undefined,
+      streamingBehavior
+    });
+    return {
+      accepted: true,
+      disposition: result.disposition ?? "started"
+    };
+  } finally {
+    runtime.inFlightPrompts = Math.max(0, runtime.inFlightPrompts - 1);
+    if (runtime.pendingRestart && !runtime.isRunning && runtime.inFlightPrompts === 0) {
+      schedulePendingRestartTeardown(coordinatorCtx, runtime);
+    }
+  }
+}
+
+export function getPendingApprovalsOperation(
+  runtimes: Map<string, ManagedSessionRuntime>,
+  cwd?: string
+): ApprovalItem[] {
+  const resolvedFilter = cwd ? path.resolve(cwd) : null;
+  const seen = new Set<string>();
+  const items: ApprovalItem[] = [];
+  for (const runtime of runtimes.values()) {
+    if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+    for (const item of runtime.backend.getPendingApprovals?.() ?? []) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+    }
+  }
+  return items;
+}
+
+export function listSessionApprovalRulesOperation(
+  runtimes: Map<string, ManagedSessionRuntime>,
+  sessionId?: string,
+  cwd?: string
+): SessionApprovalRuleItem[] {
+  const cleanSessionId = typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : "";
+  const resolvedFilter = !cleanSessionId && cwd && cwd.trim() ? path.resolve(cwd) : null;
+  const targets = cleanSessionId
+    ? [runtimes.get(cleanSessionId)].filter((r): r is ManagedSessionRuntime => Boolean(r))
+    : [...runtimes.values()];
+  const rules: SessionApprovalRuleItem[] = [];
+  const seen = new Set<string>();
+  for (const runtime of targets) {
+    if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+    for (const rule of runtime.backend.listSessionApprovalRules?.() ?? []) {
+      const key = `${runtime.sessionId}:${rule.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rules.push({ ...rule, sessionId: rule.sessionId ?? runtime.sessionId });
+    }
+  }
+  return rules;
+}
+
+export async function revokeSessionApprovalRuleOperation(
+  runtimes: Map<string, ManagedSessionRuntime>,
+  params: {
+    sessionId?: string;
+    cwd?: string;
+    id?: string;
+    signature?: string;
+  }
+): Promise<{ ok: boolean; removed: number; rules: SessionApprovalRuleItem[] }> {
+  const cleanSessionId =
+    typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : "";
+  const resolvedFilter =
+    !cleanSessionId && params.cwd && params.cwd.trim() ? path.resolve(params.cwd) : null;
+  const targetKey =
+    (typeof params.id === "string" && params.id.trim() ? params.id.trim() : "") ||
+    (typeof params.signature === "string" && params.signature.trim()
+      ? params.signature.trim()
+      : "") ||
+    undefined;
+  const targets = cleanSessionId
+    ? [runtimes.get(cleanSessionId)].filter((r): r is ManagedSessionRuntime => Boolean(r))
+    : [...runtimes.values()];
+
+  let removed = 0;
+  for (const runtime of targets) {
+    if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+    if (typeof runtime.backend.revokeSessionApprovalRule === "function") {
+      removed += Number(await runtime.backend.revokeSessionApprovalRule(targetKey)) || 0;
+    }
+  }
+  return {
+    ok: true,
+    removed,
+    rules: listSessionApprovalRulesOperation(runtimes, cleanSessionId || undefined, params.cwd)
+  };
+}

@@ -487,6 +487,18 @@ export async function waitForWebApproval(projectRoot, cfg, requestId, signal) {
 /**
  * 单次工具调用 HITL 审批流：支持会话记忆规则、本轮批量审批、TUI/RPC 交互（含真实风险等级与三态结束事件）及 headless Web 队列。
  */
+function syncWebApprovalDecisionSafe({ projectRoot, config, ctx, toolCallId, decision, trace }) {
+  try {
+    writeWebApprovalDecision(projectRoot, config, toolCallId, decision);
+  } catch (err) {
+    trace(ctx, "web_approval_sync_failed", {
+      toolCallId,
+      decision,
+      error: redactApprovalText(err instanceof Error ? err.message : String(err), 160)
+    });
+  }
+}
+
 export async function requestToolApproval({
   event,
   ctx,
@@ -673,8 +685,11 @@ export async function requestToolApproval({
             EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
             encodeStructuredApprovalStatus(resolvedEvent)
           );
-        } catch {
-          // best effort
+        } catch (err) {
+          trace(ctx, "approval_resolved_status_failed", {
+            toolCallId: event.toolCallId,
+            error: redactApprovalText(err instanceof Error ? err.message : String(err), 160)
+          });
         }
       }
       ctx.ui.setStatus?.(EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, undefined);
@@ -682,11 +697,14 @@ export async function requestToolApproval({
 
     if (rephrase) {
       if (webRequestId) {
-        try {
-          writeWebApprovalDecision(projectRoot, config, event.toolCallId, "deny");
-        } catch {
-          // best effort
-        }
+        syncWebApprovalDecisionSafe({
+          projectRoot,
+          config,
+          ctx,
+          toolCallId: event.toolCallId,
+          decision: "deny",
+          trace
+        });
       }
       state.blockedCalls += 1;
       state.phase = "planning";
@@ -741,11 +759,14 @@ export async function requestToolApproval({
   }
 
   if (webRequestId) {
-    try {
-      writeWebApprovalDecision(projectRoot, config, event.toolCallId, approved ? "approve" : "deny");
-    } catch {
-      // best effort
-    }
+    syncWebApprovalDecisionSafe({
+      projectRoot,
+      config,
+      ctx,
+      toolCallId: event.toolCallId,
+      decision: approved ? "approve" : "deny",
+      trace
+    });
   }
 
   if (!approved) {

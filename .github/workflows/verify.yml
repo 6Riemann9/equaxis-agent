@@ -306,6 +306,10 @@ jobs:
       - name: Desktop build
         run: npm --prefix desktop run build
 
+      - name: Desktop packaged layout smoke
+        if: runner.os == 'Windows'
+        run: node desktop/scripts/verify-packaged-layout.mjs --stage-check
+
       - name: Desktop smoke suite
         run: npm run smoke:desktop
 

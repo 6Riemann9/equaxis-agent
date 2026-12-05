@@ -353,7 +353,7 @@ export async function startDesktopBridgeServer(
       try {
         ws.close(1008, "Slow WebSocket consumer exceeded backpressure limit");
       } catch {
-        // ignore
+        // catch-ok: ignore ws.close error when dropping already-closing slow consumer socket
       }
       return false;
     }
@@ -479,8 +479,10 @@ export async function startDesktopBridgeServer(
           if (ws.readyState !== WebSocket.OPEN) break;
           sendFrameToSocket(ws, "agent.event", ev);
         }
-      } catch {
-        // 忽略单次增量游标补发异常
+      } catch (err) {
+        console.warn(
+          `[bridge-server] WS delta resume failed: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
     });
     ws.on("close", () => {
@@ -810,7 +812,7 @@ export async function startDesktopBridgeServer(
       try {
         ws.terminate();
       } catch {
-        // ignore
+        // catch-ok: ignore ws.terminate error when shutting down bridge server
       }
     }
     clients.clear();

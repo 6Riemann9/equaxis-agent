@@ -7,13 +7,14 @@
 // Usage: node scripts/smoke-desktop.mjs [--cwd <dir>] [--port <port>] [--timeout <ms>]
 // Defaults: cwd = repo root, port = free ephemeral port, timeout = 60s.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { killProcessTree } from "#sandbox/process-tree";
+import { assertProcessesExited } from "../desktop/scripts/verify-packaged-layout.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepoRoot = path.resolve(__dirname, "..");
@@ -64,10 +65,24 @@ export function parseDesktopSmokeArgs(argv = []) {
   return { cwd, port, timeoutMs };
 }
 
-function resolveNativeBinary(
+export function resolveNativeBinary(
   desktopDir,
-  { repoRoot = null, platform = process.platform, existsSyncImpl = existsSync } = {}
+  {
+    repoRoot = null,
+    platform = process.platform,
+    env = process.env,
+    existsSyncImpl = existsSync,
+  } = {}
 ) {
+  const override = typeof env?.EQUAXIS_NATIVE_BIN === "string" ? env.EQUAXIS_NATIVE_BIN.trim() : "";
+  if (override) {
+    const resolved = path.resolve(override);
+    if (existsSyncImpl(resolved)) {
+      return { binary: resolved, profile: "override" };
+    }
+    return { binary: null, profile: "missing", explicitMissing: resolved };
+  }
+
   const binName = platform === "win32" ? "equaxis-native.exe" : "equaxis-native";
   const roots = [
     path.join(path.dirname(desktopDir), "crates", "equaxis-native"),
@@ -132,11 +147,17 @@ export function resolveDesktopTarget({
     const bridgeBuilt = existsSyncImpl(bridgePath);
     const rendererBuilt = existsSyncImpl(rendererPath);
     const mainBuilt = existsSyncImpl(mainPath);
-    const native = resolveNativeBinary(desktopDir, { repoRoot, platform, existsSyncImpl });
+    const native = resolveNativeBinary(desktopDir, { repoRoot, platform, env, existsSyncImpl });
     const missing = [];
     if (!bridgeBuilt) missing.push("dist/main/bridge-server.mjs");
     if (!rendererBuilt) missing.push("dist/renderer/index.html");
-    if (!native.binary) missing.push(`crates/equaxis-native/target/release/${platform === "win32" ? "equaxis-native.exe" : "equaxis-native"}`);
+    if (!native.binary) {
+      missing.push(
+        native.explicitMissing
+          ? `EQUAXIS_NATIVE_BIN (${native.explicitMissing})`
+          : `crates/equaxis-native/target/release/${platform === "win32" ? "equaxis-native.exe" : "equaxis-native"}`
+      );
+    }
     return {
       desktopDir,
       bridgeEntry: bridgeBuilt && rendererBuilt ? bridgePath : null,
@@ -310,6 +331,126 @@ export async function cleanupChildProcess(
   return outcome;
 }
 
+export function parseWindowsProcessTable(stdout) {
+  const trimmed = String(stdout ?? "").trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed);
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    const entries = [];
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const pid = Number(row.ProcessId);
+      const ppid = Number(row.ParentProcessId);
+      if (Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) && ppid >= 0) {
+        entries.push({ pid, ppid });
+      }
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+export function parsePosixProcessTable(stdout) {
+  const entries = [];
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    if (Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) && ppid >= 0) {
+      entries.push({ pid, ppid });
+    }
+  }
+  return entries;
+}
+
+export function findDescendantPids(rootPid, entries) {
+  if (!Number.isInteger(rootPid) || rootPid <= 1 || !Array.isArray(entries)) {
+    return [];
+  }
+  const byParent = new Map();
+  for (const entry of entries) {
+    if (!entry || !Number.isInteger(entry.pid) || !Number.isInteger(entry.ppid)) continue;
+    let bucket = byParent.get(entry.ppid);
+    if (!bucket) {
+      bucket = [];
+      byParent.set(entry.ppid, bucket);
+    }
+    bucket.push(entry.pid);
+  }
+
+  const descendants = [];
+  const visited = new Set([rootPid]);
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const children = byParent.get(current) ?? [];
+    for (const childPid of children) {
+      if (childPid <= 1 || childPid === process.pid || visited.has(childPid)) {
+        continue;
+      }
+      visited.add(childPid);
+      descendants.push(childPid);
+      queue.push(childPid);
+    }
+  }
+  return descendants;
+}
+
+function execFileStdout(file, args, options, execFileImpl = execFile) {
+  return new Promise((resolve, reject) => {
+    execFileImpl(file, args, options, (err, stdout) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve(String(stdout ?? ""));
+    });
+  });
+}
+
+export async function collectDescendantPids(
+  rootPid,
+  { platform = process.platform, execFileImpl = execFile } = {},
+) {
+  if (!Number.isInteger(rootPid) || rootPid <= 1) return [];
+  try {
+    if (platform === "win32") {
+      const psScript =
+        "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress";
+      let stdout = "";
+      try {
+        stdout = await execFileStdout(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", psScript],
+          { windowsHide: true, timeout: 8000 },
+          execFileImpl,
+        );
+      } catch {
+        stdout = await execFileStdout(
+          "pwsh",
+          ["-NoProfile", "-NonInteractive", "-Command", psScript],
+          { windowsHide: true, timeout: 8000 },
+          execFileImpl,
+        );
+      }
+      return findDescendantPids(rootPid, parseWindowsProcessTable(stdout));
+    }
+
+    const stdout = await execFileStdout(
+      "ps",
+      ["-eo", "pid=,ppid="],
+      { windowsHide: true, timeout: 5000 },
+      execFileImpl,
+    );
+    return findDescendantPids(rootPid, parsePosixProcessTable(stdout));
+  } catch {
+    return [];
+  }
+}
+
 function findFreePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -394,6 +535,18 @@ export async function main(argv = process.argv.slice(2)) {
     console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
   };
 
+  const trackedPids = new Set();
+  if (Number.isInteger(child.pid) && child.pid > 1) {
+    trackedPids.add(child.pid);
+  }
+  const snapshotDescendants = async () => {
+    if (!Number.isInteger(child.pid) || child.pid <= 1) return;
+    const descendants = await collectDescendantPids(child.pid);
+    for (const pid of descendants) {
+      trackedPids.add(pid);
+    }
+  };
+
   try {
     const health = await waitForReady(base, Date.now() + timeoutMs);
     check(
@@ -401,110 +554,135 @@ export async function main(argv = process.argv.slice(2)) {
       Boolean(health),
       health ? "" : `last output: ${output.join("").slice(-500)}`,
     );
-    if (!health) process.exit(1);
 
-    const home = await request(`${base}/`, { timeoutMs: 10000 });
-    check("home page / responds 200 with desktop root shell", isDesktopHtmlResponse(home), `status ${home.status}`);
+    if (health) {
+      const home = await request(`${base}/`, { timeoutMs: 10000 });
+      check("home page / responds 200 with desktop root shell", isDesktopHtmlResponse(home), `status ${home.status}`);
 
-    const authToken = extractBridgeTokenFromHtml(home.text) || String(process.env.EQUAXIS_DESKTOP_TOKEN ?? "").trim();
-    check("home page embeds bridge auth token", Boolean(authToken));
-    const authHeaders = authToken ? { "X-Equaxis-Token": authToken } : {};
+      const authToken = extractBridgeTokenFromHtml(home.text) || String(process.env.EQUAXIS_DESKTOP_TOKEN ?? "").trim();
+      check("home page embeds bridge auth token", Boolean(authToken));
+      const authHeaders = authToken ? { "X-Equaxis-Token": authToken } : {};
 
-    const unauthBoot = await request(`${base}/api/bootstrap?cwd=${encodeURIComponent(cwd)}`, {
-      timeoutMs: 10000
-    });
-    check(
-      "unauthenticated /api/bootstrap rejected with 401",
-      unauthBoot.status === 401,
-      `status ${unauthBoot.status}`
-    );
-
-    const wrongCtRpc = await request(`${base}/api/rpc`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "text/plain" },
-      body: JSON.stringify({ method: "getBootstrap" }),
-      timeoutMs: 10000
-    });
-    check(
-      "POST /api/rpc rejects non-JSON Content-Type with 415",
-      wrongCtRpc.status === 415,
-      `status ${wrongCtRpc.status}`
-    );
-
-    const bootstrap = await request(`${base}/api/bootstrap?cwd=${encodeURIComponent(cwd)}`, {
-      headers: authHeaders,
-      timeoutMs: 15000
-    });
-    check(
-      "/api/bootstrap returns rust native engineHealth",
-      isBootstrapJsonResponse(bootstrap, { requireNative: true }),
-      `status ${bootstrap.status}`,
-    );
-
-    const rpcBoot = await request(`${base}/api/rpc`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ method: "getBootstrap" }),
-      timeoutMs: 15000
-    });
-    const rpcBootOk = rpcBoot.status === 200 && Boolean(parseJsonObject(rpcBoot)?.ok);
-    check("POST /api/rpc getBootstrap succeeds with bridge token", rpcBootOk, `status ${rpcBoot.status}`);
-
-    if (typeof globalThis.WebSocket === "function" && authToken) {
-      const wsConnected = await new Promise((resolve) => {
-        const ws = new globalThis.WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(authToken)}`);
-        const timer = setTimeout(() => {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          resolve(false);
-        }, 5000);
-        ws.addEventListener("open", () => {
-          clearTimeout(timer);
-          ws.close();
-          resolve(true);
-        });
-        ws.addEventListener("error", () => {
-          clearTimeout(timer);
-          resolve(false);
-        });
+      const unauthBoot = await request(`${base}/api/bootstrap?cwd=${encodeURIComponent(cwd)}`, {
+        timeoutMs: 10000
       });
-      check("WebSocket /ws?token=... connects cleanly", wsConnected);
+      check(
+        "unauthenticated /api/bootstrap rejected with 401",
+        unauthBoot.status === 401,
+        `status ${unauthBoot.status}`
+      );
+
+      const wrongCtRpc = await request(`${base}/api/rpc`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "text/plain" },
+        body: JSON.stringify({ method: "getBootstrap" }),
+        timeoutMs: 10000
+      });
+      check(
+        "POST /api/rpc rejects non-JSON Content-Type with 415",
+        wrongCtRpc.status === 415,
+        `status ${wrongCtRpc.status}`
+      );
+
+      const bootstrap = await request(`${base}/api/bootstrap?cwd=${encodeURIComponent(cwd)}`, {
+        headers: authHeaders,
+        timeoutMs: 15000
+      });
+      check(
+        "/api/bootstrap returns rust native engineHealth",
+        isBootstrapJsonResponse(bootstrap, { requireNative: true }),
+        `status ${bootstrap.status}`,
+      );
+      const bootstrapObj = parseJsonObject(bootstrap);
+      const reportedNativePid = Number(bootstrapObj?.engineHealth?.pid ?? bootstrapObj?.nativePid);
+      if (Number.isInteger(reportedNativePid) && reportedNativePid > 1) {
+        trackedPids.add(reportedNativePid);
+      }
+      await snapshotDescendants();
+
+      const rpcBoot = await request(`${base}/api/rpc`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "getBootstrap" }),
+        timeoutMs: 15000
+      });
+      const rpcBootOk = rpcBoot.status === 200 && Boolean(parseJsonObject(rpcBoot)?.ok);
+      check("POST /api/rpc getBootstrap succeeds with bridge token", rpcBootOk, `status ${rpcBoot.status}`);
+
+      if (typeof globalThis.WebSocket === "function" && authToken) {
+        const wsConnected = await new Promise((resolve) => {
+          const ws = new globalThis.WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(authToken)}`);
+          const timer = setTimeout(() => {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            resolve(false);
+          }, 5000);
+          ws.addEventListener("open", () => {
+            clearTimeout(timer);
+            ws.close();
+            resolve(true);
+          });
+          ws.addEventListener("error", () => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+        });
+        check("WebSocket /ws?token=... connects cleanly", wsConnected);
+      }
+
+      const gitStatus = await request(`${base}/api/git/status?cwd=${encodeURIComponent(cwd)}`, {
+        headers: authHeaders,
+        timeoutMs: 15000
+      });
+      check("/api/git/status returns repo status", isGitStatusJsonResponse(gitStatus), `status ${gitStatus.status}`);
+
+      const fsSearch = await request(
+        `${base}/api/fs/search?root=${encodeURIComponent(cwd)}&cwd=${encodeURIComponent(cwd)}&query=package&q=package`,
+        { headers: authHeaders, timeoutMs: 15000 },
+      );
+      check("/api/fs/search returns rust fuzzy matches", isFsSearchJsonResponse(fsSearch), `status ${fsSearch.status}`);
+
+      const sessions = await request(`${base}/api/sessions?cwd=${encodeURIComponent(cwd)}`, {
+        headers: authHeaders,
+        timeoutMs: 15000
+      });
+      check("/api/sessions returns valid JSON", isSessionsJsonResponse(sessions), `status ${sessions.status}`);
+
+      const harness = await request(`${base}/api/harness?cwd=${encodeURIComponent(cwd)}`, {
+        headers: authHeaders,
+        timeoutMs: 15000
+      });
+      check("/api/harness returns harness snapshot", isHarnessJsonResponse(harness), `status ${harness.status}`);
+
+      const memoryStats = await request(`${base}/api/memory/stats?cwd=${encodeURIComponent(cwd)}`, {
+        headers: authHeaders,
+        timeoutMs: 30000
+      });
+      check("/api/memory/stats returns memory stats", isMemoryStatsJsonResponse(memoryStats), `status ${memoryStats.status}`);
     }
-
-    const gitStatus = await request(`${base}/api/git/status?cwd=${encodeURIComponent(cwd)}`, {
-      headers: authHeaders,
-      timeoutMs: 15000
-    });
-    check("/api/git/status returns repo status", isGitStatusJsonResponse(gitStatus), `status ${gitStatus.status}`);
-
-    const fsSearch = await request(
-      `${base}/api/fs/search?root=${encodeURIComponent(cwd)}&cwd=${encodeURIComponent(cwd)}&query=package&q=package`,
-      { headers: authHeaders, timeoutMs: 15000 },
-    );
-    check("/api/fs/search returns rust fuzzy matches", isFsSearchJsonResponse(fsSearch), `status ${fsSearch.status}`);
-
-    const sessions = await request(`${base}/api/sessions?cwd=${encodeURIComponent(cwd)}`, {
-      headers: authHeaders,
-      timeoutMs: 15000
-    });
-    check("/api/sessions returns valid JSON", isSessionsJsonResponse(sessions), `status ${sessions.status}`);
-
-    const harness = await request(`${base}/api/harness?cwd=${encodeURIComponent(cwd)}`, {
-      headers: authHeaders,
-      timeoutMs: 15000
-    });
-    check("/api/harness returns harness snapshot", isHarnessJsonResponse(harness), `status ${harness.status}`);
-
-    const memoryStats = await request(`${base}/api/memory/stats?cwd=${encodeURIComponent(cwd)}`, {
-      headers: authHeaders,
-      timeoutMs: 30000
-    });
-    check("/api/memory/stats returns memory stats", isMemoryStatsJsonResponse(memoryStats), `status ${memoryStats.status}`);
   } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      await snapshotDescendants();
+    }
     await cleanupChildProcess(child);
+    try {
+      const exitReport = await assertProcessesExited([...trackedPids], {
+        timeoutMs: Math.min(timeoutMs, 10_000),
+        pollIntervalMs: 50,
+      });
+      check(
+        "bridge-server and spawned descendant processes exited cleanly",
+        true,
+        `pids=[${exitReport.checkedPids.join(", ")}]`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      check("bridge-server and spawned descendant processes exited cleanly", false, msg);
+      throw err;
+    }
   }
 
   const failed = results.filter((r) => !r.ok);

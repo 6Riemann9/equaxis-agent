@@ -172,6 +172,7 @@ function commitSessionCacheUpdate(params: {
   state: DesktopStoreState;
   sessionId: string;
   messages?: ChatMessage[];
+  preserveNonEmptyMemory?: boolean;
   touch?: boolean;
   prune?: boolean;
   activeSessionId?: string | null;
@@ -184,7 +185,16 @@ function commitSessionCacheUpdate(params: {
 } {
   let nextMessagesBySession = params.state.messagesBySession;
   if (params.messages !== undefined) {
-    const bounded = trimSessionToolCards(trimSessionMessages(params.messages));
+    const existingMessages = params.state.messagesBySession[params.sessionId];
+    const isSessionStreaming = params.state.streamingSessionIds.includes(params.sessionId);
+    const shouldKeepExisting =
+      params.preserveNonEmptyMemory === true &&
+      Array.isArray(existingMessages) &&
+      existingMessages.length > 0 &&
+      (params.messages.length === 0 ||
+        (isSessionStreaming && params.messages.length < existingMessages.length));
+    const effectiveMessages = shouldKeepExisting ? existingMessages : params.messages;
+    const bounded = trimSessionToolCards(trimSessionMessages(effectiveMessages));
     nextMessagesBySession = {
       ...params.state.messagesBySession,
       [params.sessionId]: bounded
@@ -798,6 +808,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
               state,
               sessionId: detail.session.id,
               messages: detail.messages,
+              preserveNonEmptyMemory: true,
               touch: true,
               prune: true
             });
@@ -910,6 +921,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             state,
             sessionId: detail.session.id,
             messages: detail.messages,
+            preserveNonEmptyMemory: true,
             touch: true,
             prune: true
           });
@@ -951,6 +963,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
               state,
               sessionId: detail.session.id,
               messages: detail.messages,
+              preserveNonEmptyMemory: true,
               touch: true,
               prune: true
             });
