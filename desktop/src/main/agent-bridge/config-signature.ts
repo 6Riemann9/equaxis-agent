@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { DesktopSettings, ExecutionEnv } from "../../shared/protocol.js";
 import { readConnectorPolicies } from "../desktop-extras.js";
@@ -179,7 +180,26 @@ function appendSkillsDirToHash(
 }
 
 /**
- * 计算工作区与全局运行时配置（MCP / Equaxis / Hooks / Skills）的确定性 SHA-256 签名，
+ * 根据 settingsFile 或环境变量解析全局 ~/.equaxis/config.json 路径，
+ * 优先复用调用方显式传入的覆盖路径以支持隔离测试。
+ */
+function resolveGlobalEquaxisConfigFile(
+  settingsFile: string | undefined,
+  explicitPath?: string
+): string {
+  if (explicitPath !== undefined) return explicitPath;
+  if (settingsFile && settingsFile.trim()) {
+    const resolvedSettings = path.resolve(settingsFile);
+    const parentDir = path.dirname(resolvedSettings);
+    if (path.basename(parentDir) === ".equaxis") {
+      return path.join(parentDir, "config.json");
+    }
+  }
+  return path.join(os.homedir(), ".equaxis", "config.json");
+}
+
+/**
+ * 计算工作区与全局运行时配置（MCP / Equaxis 全局与项目级 / Hooks / Skills）的确定性 SHA-256 签名，
  * 供 AgentBridge 在配置变更时感知并触发安全的按需热重启。
  */
 export function computeRuntimeConfigSignature(params: {
@@ -187,9 +207,11 @@ export function computeRuntimeConfigSignature(params: {
   mcpServersFile?: string;
   hooksGlobalFile?: string;
   userSkillsDir?: string;
+  globalEquaxisConfigFile?: string;
 }): string {
   const resolvedCwd = params.cwd ? path.resolve(params.cwd) : "";
   const hash = crypto.createHash("sha256");
+  const globalEquaxisPath = resolveGlobalEquaxisConfigFile(undefined, params.globalEquaxisConfigFile);
 
   appendConfigFileToHash(hash, "global_mcp", params.mcpServersFile);
   appendConfigFileToHash(
@@ -202,6 +224,7 @@ export function computeRuntimeConfigSignature(params: {
     "project_mcp_pi",
     resolvedCwd ? path.join(resolvedCwd, ".pi", "mcp.json") : undefined
   );
+  appendConfigFileToHash(hash, "global_equaxis", globalEquaxisPath);
   appendConfigFileToHash(
     hash,
     "project_equaxis",
@@ -230,6 +253,7 @@ export function buildRuntimeSnapshotForCwd(params: {
   mcpServersFile: string;
   hooksGlobalFile: string;
   userSkillsDir: string;
+  globalEquaxisConfigFile?: string;
 }): RuntimeConfigSnapshot {
   const policySnapshot = buildConnectorPolicySnapshot(params.connectorPoliciesFile);
   const projectOverrides = readProjectRuntimeOverrides(params.cwd);
@@ -240,7 +264,11 @@ export function buildRuntimeSnapshotForCwd(params: {
     cwd: params.cwd,
     mcpServersFile: params.mcpServersFile,
     hooksGlobalFile: params.hooksGlobalFile,
-    userSkillsDir: params.userSkillsDir
+    userSkillsDir: params.userSkillsDir,
+    globalEquaxisConfigFile: resolveGlobalEquaxisConfigFile(
+      params.settingsFile,
+      params.globalEquaxisConfigFile
+    )
   });
   return {
     policySnapshot,
