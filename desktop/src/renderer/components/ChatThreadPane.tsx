@@ -6,18 +6,12 @@ import {
   AlertCircle,
   ArrowDown,
   Check,
-  ChevronDown,
-  ChevronRight,
-  FileCode,
-  Globe,
   Loader2,
   Lock,
   Maximize2,
   MessageSquarePlus,
   Play,
   ShieldAlert,
-  ShieldCheck,
-  Wrench,
   X
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
@@ -36,6 +30,13 @@ import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
+import {
+  NerdChevronIcon,
+  NerdFileIcon,
+  NerdPreviewGlobeIcon,
+  NerdSandboxShieldIcon,
+  NerdToolIcon
+} from "./NerdIcons";
 
 // 仅在工具结果出现 ui:// 资源且卡片处于展开态时按需加载 MCP App 安全沙箱视图
 const McpAppSandboxView = React.lazy(() =>
@@ -84,12 +85,11 @@ const InlineToolMcpAppCard: React.FC<{
           }
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
         >
-          {collapsed ? (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          ) : (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          )}
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" />
+          <NerdChevronIcon
+            direction={collapsed ? "right" : "down"}
+            className="h-3.5 w-3.5 text-[var(--text-muted)]"
+          />
+          <NerdSandboxShieldIcon className="h-3.5 w-3.5 text-[var(--status-ok)]" />
           <span className="truncate font-medium text-[var(--text-primary)]">
             {displayTitle}
           </span>
@@ -210,15 +210,19 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
           onClick={() => setExpanded((v) => !v)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
-          <ChevronRight
-            className={`h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform duration-150 ${
+          <NerdChevronIcon
+            direction="right"
+            className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 ${
               expanded ? "rotate-90" : ""
             }`}
           />
           {tool.status === "running" ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--status-ok)]" />
           ) : (
-            <Wrench className="h-3 w-3 shrink-0 text-[var(--accent-primary)]/85" />
+            <NerdToolIcon
+              toolName={tool.name}
+              className="h-3.5 w-3.5 text-[var(--accent-primary)]/85"
+            />
           )}
           <span className="font-mono font-semibold text-[var(--text-primary)]">{tool.name}</span>
           {tool.argsSummary && (
@@ -252,9 +256,9 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-soft)]"
             >
               {toolFileTarget.isHtml ? (
-                <Globe className="h-3 w-3" />
+                <NerdPreviewGlobeIcon className="h-3 w-3" />
               ) : (
-                <FileCode className="h-3 w-3" />
+                <NerdFileIcon fileName={toolFileTarget.relPath} className="h-3 w-3" />
               )}
               <span>{toolFileTarget.isHtml ? (isZh ? "预览" : "Preview") : isZh ? "打开" : "Open"}</span>
             </button>
@@ -434,7 +438,8 @@ const ThinkingSection: React.FC<{
             <span>
               {thinking.length} {locale === "zh" ? "字" : "chars"}
             </span>
-            <ChevronDown
+            <NerdChevronIcon
+              direction="down"
               className={`h-3.5 w-3.5 transition-transform duration-150 ${
                 open ? "rotate-180" : ""
               }`}
@@ -580,7 +585,7 @@ const MessageRow: React.FC<{
                   key={rc.id}
                   className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)]"
                 >
-                  <FileCode className="h-3 w-3" />
+                  <NerdFileIcon fileName={rc.filePath} className="h-3 w-3" />
                   {rc.filePath}:{rc.line}
                 </span>
               ))}
@@ -653,7 +658,7 @@ const MessageRow: React.FC<{
           onClick={() => setSummaryExpanded(true)}
           className="mb-2.5 inline-flex items-center gap-2 rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          <ChevronRight className="h-3 w-3 text-[var(--accent-primary)]" />
+          <NerdChevronIcon direction="right" className="h-3 w-3 text-[var(--accent-primary)]" />
           <span>
             {locale === "zh"
               ? `精简视图：已折叠 ${hasThinking ? "推理过程" : ""}${
@@ -672,7 +677,7 @@ const MessageRow: React.FC<{
               onClick={() => setSummaryExpanded(false)}
               className="mb-2 inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
-              <ChevronDown className="h-3 w-3" />
+              <NerdChevronIcon direction="down" className="h-3 w-3" />
               {locale === "zh" ? "收起过程详情" : "Collapse details"}
             </button>
           )}
@@ -702,7 +707,7 @@ const MessageRow: React.FC<{
       {message.planPending && !message.streaming && (
         <div className="mt-4 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/75 p-3.5">
           <div className="flex items-start gap-2.5">
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
+            <NerdSandboxShieldIcon className="mt-0.5 h-4 w-4 text-[var(--status-warn)]" />
             <div className="flex-1">
               <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                 {translate(locale, "planConfirmTitle")}

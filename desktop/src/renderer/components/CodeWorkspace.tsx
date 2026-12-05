@@ -4,15 +4,10 @@ import {
   Bookmark,
   Check,
   Columns2,
-  FileCode2,
-  GitCompare,
-  Globe,
   GripVertical,
   LayoutGrid,
   LayoutTemplate,
-  Layers,
   Maximize2,
-  MessageSquare,
   Minimize2,
   Pencil,
   PictureInPicture2,
@@ -20,7 +15,6 @@ import {
   RotateCcw,
   ShieldAlert,
   StickyNote,
-  TerminalSquare,
   Trash2,
   X
 } from "lucide-react";
@@ -40,6 +34,14 @@ import {
 } from "../lib/split-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
+import {
+  NerdChatStreamIcon,
+  NerdCodeWorkspaceIcon,
+  NerdGitDiffIcon,
+  NerdInspectorLayersIcon,
+  NerdPreviewGlobeIcon,
+  NerdTerminalIcon
+} from "./NerdIcons";
 
 // 重型工作区子面板按需懒加载，避免在仅开启对话主面板时提前加载终端、预览与编辑器依赖
 const AppPreviewPane = React.lazy(() =>
@@ -127,22 +129,22 @@ function getPaneMeta(
     case "diff":
       return {
         title: "Changes",
-        icon: <GitCompare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdGitDiffIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "files":
       return {
         title: "Files",
-        icon: <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "terminal":
       return {
         title: "Terminal",
-        icon: <TerminalSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "preview":
       return {
         title: "Preview",
-        icon: <Globe className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "sidechat":
       return {
@@ -152,12 +154,12 @@ function getPaneMeta(
     case "inspector":
       return {
         title: "Context",
-        icon: <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "chat":
       return {
         title: "Chat",
-        icon: <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
   }
 }
@@ -642,22 +644,22 @@ export const CodeWorkspace: React.FC = () => {
     icon: React.ReactNode;
     shortcut?: string;
   }> = [
-    { id: "diff", label: "Changes", icon: <GitCompare className="h-3.5 w-3.5" /> },
-    { id: "files", label: "Files", icon: <FileCode2 className="h-3.5 w-3.5" /> },
+    { id: "diff", label: "Changes", icon: <NerdGitDiffIcon className="h-3.5 w-3.5" /> },
+    { id: "files", label: "Files", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
     {
       id: "terminal",
       label: "Terminal",
-      icon: <TerminalSquare className="h-3.5 w-3.5" />,
+      icon: <NerdTerminalIcon className="h-3.5 w-3.5" />,
       shortcut: "Ctrl+`"
     },
-    { id: "preview", label: "Preview", icon: <Globe className="h-3.5 w-3.5" /> },
+    { id: "preview", label: "Preview", icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> },
     {
       id: "sidechat",
       label: "Side chat",
       icon: <StickyNote className="h-3.5 w-3.5" />,
       shortcut: "Ctrl+;"
     },
-    { id: "inspector", label: "Context", icon: <Layers className="h-3.5 w-3.5" /> }
+    { id: "inspector", label: "Context", icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> }
   ];
 
   const renderPaneContent = (pane: WorkspacePaneId) => {

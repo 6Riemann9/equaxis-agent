@@ -2,13 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   Clock,
   ExternalLink,
   GitMerge,
-  GitPullRequest,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -30,6 +26,7 @@ import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
+import { NerdChevronIcon, NerdGitPrIcon } from "./NerdIcons";
 
 function renderCheckStatusIcon(status: PrCheckItem["status"], className = "h-3.5 w-3.5") {
   switch (status) {
@@ -368,7 +365,7 @@ export const TopNavBar: React.FC = () => {
             aria-label={translate(locale, "navBack")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96] disabled:pointer-events-none disabled:opacity-35"
           >
-            <ChevronLeft className="h-3.5 w-3.5" />
+            <NerdChevronIcon direction="left" className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
@@ -378,7 +375,7 @@ export const TopNavBar: React.FC = () => {
             aria-label={translate(locale, "navForward")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96] disabled:pointer-events-none disabled:opacity-35"
           >
-            <ChevronRight className="h-3.5 w-3.5" />
+            <NerdChevronIcon direction="right" className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
@@ -403,7 +400,7 @@ export const TopNavBar: React.FC = () => {
                   : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <GitPullRequest className={`h-3.5 w-3.5 shrink-0 ${ciToneClass(prStatus.ciStatus)}`} />
+              <NerdGitPrIcon className={`h-3.5 w-3.5 ${ciToneClass(prStatus.ciStatus)}`} />
               <span className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
                 #{prStatus.number}
               </span>
@@ -437,7 +434,8 @@ export const TopNavBar: React.FC = () => {
                 <MessageSquare className="h-3 w-3" />
                 {prStatus.unresolvedCommentCount}
               </span>
-              <ChevronDown
+              <NerdChevronIcon
+                direction="down"
                 className={`h-3 w-3 text-[var(--text-muted)] transition-transform ${
                   panelOpen ? "rotate-180" : ""
                 }`}

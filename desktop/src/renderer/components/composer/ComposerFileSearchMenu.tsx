@@ -1,7 +1,7 @@
 import React from "react";
-import { FileCode } from "lucide-react";
 import type { FileSearchMatch } from "@shared/protocol";
 import { type Locale, translate } from "../../lib/i18n";
+import { NerdFileIcon } from "../NerdIcons";
 
 export interface ComposerFileSearchMenuProps {
   open: boolean;
@@ -55,7 +55,7 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
               }`}
             >
               <span className="flex items-center gap-2 truncate">
-                <FileCode className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                <NerdFileIcon fileName={m.relPath} className="h-3.5 w-3.5" />
                 <span className="truncate">{m.relPath}</span>
               </span>
               <span className="tabular-nums ml-2 shrink-0 text-[10px] text-[var(--text-muted)]">
