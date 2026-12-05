@@ -546,7 +546,7 @@ export const ModelsTab: React.FC = () => {
           <button
             type="button"
             onClick={() => setErrorMsg(null)}
-            className="rounded p-0.5 hover:bg-black/10"
+            className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>

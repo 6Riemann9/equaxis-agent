@@ -25,7 +25,7 @@ import {
   resolveThemePreference,
   THEME_STORAGE_KEY
 } from "./slices/layout-slice";
-import { createSessionSlice } from "./slices/session-slice";
+import { createSessionSlice, commitSessionCacheUpdate } from "./slices/session-slice";
 import type {
   DesktopSliceCreator,
   DesktopState,
@@ -66,6 +66,7 @@ const initialDomVisuals = applySettingsToDom(DEFAULT_CLIENT_SETTINGS);
 let initializedOnce = false;
 let initInFlight: Promise<void> | null = null;
 let listenersBound = false;
+let detachSystemThemeListener: (() => void) | null = null;
 
 /** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session 与 Governance */
 export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => ({
@@ -148,28 +149,16 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
                   })
                   .then((detail) => {
                     if (get().activeSessionId !== detail.session.id) return;
-                    set((state) => {
-                      const bounded = trimSessionToolCards(trimSessionMessages(detail.messages));
-                      const nextOrder = touchSessionAccess(
-                        state.sessionAccessOrder,
-                        detail.session.id
-                      );
-                      const pruned = pruneSessionCaches({
-                        messagesBySession: {
-                          ...state.messagesBySession,
-                          [detail.session.id]: bounded
-                        },
-                        accessOrder: nextOrder,
-                        activeSessionId: state.activeSessionId,
-                        splitSessionId: state.splitSessionId,
-                        streamingSessionIds: state.streamingSessionIds,
-                        sessions: state.sessions
-                      });
-                      return {
-                        messagesBySession: pruned.messagesBySession,
-                        sessionAccessOrder: pruned.accessOrder
-                      };
-                    });
+                    set((state) =>
+                      commitSessionCacheUpdate({
+                        state,
+                        sessionId: detail.session.id,
+                        messages: detail.messages,
+                        preserveNonEmptyMemory: true,
+                        touch: true,
+                        prune: true
+                      })
+                    );
                   })
                   .catch(() => undefined);
               }
@@ -220,14 +209,18 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         }
 
         if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+          detachSystemThemeListener?.();
           const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-          mediaQuery.addEventListener?.("change", () => {
+          const onSystemThemeChange = () => {
             const cur = get().settings;
             if (cur.appearance.theme === "system") {
               const nextVisuals = applySettingsToDom(cur);
               set({ theme: nextVisuals.theme, brandTheme: nextVisuals.brandTheme });
             }
-          });
+          };
+          mediaQuery.addEventListener?.("change", onSystemThemeChange);
+          detachSystemThemeListener = () =>
+            mediaQuery.removeEventListener?.("change", onSystemThemeChange);
         }
 
         set({

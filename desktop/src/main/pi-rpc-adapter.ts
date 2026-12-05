@@ -1182,7 +1182,7 @@ export class PiRpcAdapter implements AgentBackend {
     });
   }
 
-  resolveApprovalDialog(approvalId: string, decision: ApprovalDecision): boolean {
+  resolveApprovalDialog(approvalId: string, decision: ApprovalDecision, responseValue?: string): boolean {
     let dialog = this.pendingApprovalDialogs.get(approvalId);
     let dialogKey = approvalId;
     if (!dialog) {
@@ -1215,7 +1215,7 @@ export class PiRpcAdapter implements AgentBackend {
           ? pickSelectOptionForDecision(dialog.options, decision)
           : decision === "deny"
             ? ({ cancelled: true } as const)
-            : { value: "" };
+            : { value: responseValue ?? "" };
 
     this.sendExtensionUiResponse(dialog.id, responsePayload);
     const outcome: ApprovalOutcome = decision === "deny" ? "denied" : "approved";

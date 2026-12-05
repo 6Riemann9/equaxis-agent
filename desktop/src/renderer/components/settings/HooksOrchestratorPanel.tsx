@@ -551,7 +551,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 {rpcConfigPath || "~/.equaxis/hooks.json"}
               </span>
               {rpcProjectHooksCount > 0 && (
-                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] text-[var(--text-secondary)]">
+                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                   {isZh
                     ? `另含项目级 .pi/hooks.json (${rpcProjectHooksCount})`
                     : `+${rpcProjectHooksCount} project rule(s)`}
@@ -720,7 +720,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
             }`}
           >
             <span>{isZh ? "全部生命周期" : "All Events"}</span>
-            <span className="rounded-full bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px]">
+            <span className="rounded-full bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px]">
               {lifecycleCounts.all}
             </span>
           </button>
@@ -745,7 +745,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 <span className="hidden text-[10.5px] opacity-80 sm:inline">
                   {isZh ? meta.labelZh : meta.labelEn}
                 </span>
-                <span className="rounded-full bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px]">
+                <span className="rounded-full bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px]">
                   {lifecycleCounts[ev]}
                 </span>
               </button>
@@ -914,7 +914,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                         key={chip}
                         type="button"
                         onClick={() => setDraft((prev) => ({ ...prev, matcher: chip }))}
-                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
                       >
                         {chip}
                       </button>
@@ -1138,26 +1138,26 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                         <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                           {rule.name}
                         </span>
-                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                           {rule.id}
                         </span>
-                        <span className="rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
+                        <span className="rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
                           {rule.event}
                         </span>
-                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]">
+                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                           matcher: {rule.matcher}
                         </span>
                         <span
-                          className={`rounded border px-1.5 py-0.2 font-mono text-[10px] ${failurePolicyBadgeClass(rule.onFailure)}`}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${failurePolicyBadgeClass(rule.onFailure)}`}
                         >
                           {rule.onFailure}
                         </span>
-                        <span className="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                        <span className="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                           <Clock className="h-2.5 w-2.5" />
                           {rule.timeoutMs}ms
                         </span>
                         {rule.scope && (
-                          <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                          <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                             {rule.scope}
                           </span>
                         )}
@@ -1331,16 +1331,16 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                         <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                           {entry.ruleName}
                         </span>
-                        <span className="rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--accent-primary)]">
+                        <span className="rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)]">
                           {entry.event}
                         </span>
                         {entry.target && (
-                          <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]">
+                          <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                             {entry.target}
                           </span>
                         )}
                         <span
-                          className={`rounded border px-1.5 py-0.2 font-mono text-[10px] ${logStatusBadgeClass(entry.status)}`}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${logStatusBadgeClass(entry.status)}`}
                         >
                           {logStatusLabel(entry.status, isZh)}
                         </span>

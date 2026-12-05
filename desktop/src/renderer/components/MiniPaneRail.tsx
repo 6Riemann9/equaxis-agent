@@ -322,7 +322,7 @@ const ContextMiniContent: React.FC<{
                   setCompacting(false);
                 }
               }}
-              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--accent-primary)] transition-colors hover:border-[var(--border-strong)] disabled:opacity-40"
+              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--accent-primary)] transition-colors hover:border-[var(--border-strong)] disabled:opacity-40"
             >
               {compacting ? "..." : isZh ? "压缩" : "Compact"}
             </button>
@@ -1046,7 +1046,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
             <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
           </span>
         ) : (
-          <span className="shrink-0 rounded bg-[var(--bg-hover)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+          <span className="shrink-0 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
             {isZh ? "干净" : "Clean"}
           </span>
         );
@@ -1059,7 +1059,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
               ? "bg-[var(--status-warn)]"
               : "bg-[var(--text-muted)]";
         return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
             <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
             <span>{activeTab ? activeTab.title : isZh ? "未开启" : "Idle"}</span>
           </span>
@@ -1069,7 +1069,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
         const starting = previewState?.status === "starting";
         const devCount = pickPreviewDevScripts(previewState?.scripts ?? []).length;
         return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 previewRunning
@@ -1101,13 +1101,13 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
       }
       case "inspector":
         return branchName ? (
-          <span className="max-w-[90px] truncate rounded bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+          <span className="max-w-[90px] truncate rounded bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
             {branchName}
           </span>
         ) : null;
       case "sidechat":
         return sideChatMessages.length > 0 ? (
-          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
+          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
             {sideChatMessages.length}
           </span>
         ) : null;
@@ -1118,7 +1118,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
             ? splitPathDisplay(activeEditorPath).name
             : null;
         return targetName ? (
-          <span className="max-w-[96px] truncate rounded bg-[var(--bg-hover)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+          <span className="max-w-[96px] truncate rounded bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
             {targetName}
           </span>
         ) : null;

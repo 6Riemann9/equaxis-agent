@@ -543,46 +543,31 @@ export const CodeWorkspace: React.FC = () => {
     };
   }, [commitPaneLayout, hasResizeSession, setSplitCompareRatio, setSplitRatio]);
 
-  // 窗格标题栏自由拖拽与停靠检测
-  useEffect(() => {
-    if (!paneDrag) return;
+  const paneDragRef = useRef(paneDrag);
+  paneDragRef.current = paneDrag;
+  const isPaneDragging = Boolean(paneDrag);
 
+  // 窗格标题栏自由拖拽与停靠检测（依赖布尔标志，避免每像素移动重复重绑监听器）
+  useEffect(() => {
+    if (!isPaneDragging) return;
     const onPointerMove = (e: PointerEvent) => {
       setPaneDrag((prev) => {
         if (!prev) return null;
         const moved = Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY);
-        const active = prev.active || moved >= 6;
-        return {
-          ...prev,
-          currentX: e.clientX,
-          currentY: e.clientY,
-          active
-        };
+        return { ...prev, currentX: e.clientX, currentY: e.clientY, active: prev.active || moved >= 6 };
       });
     };
-
     const onPointerUp = (e: PointerEvent) => {
-      if (paneDrag.active) {
-        const preview = computeDropTarget(
-          e.clientX,
-          e.clientY,
-          paneDrag.sourcePane,
-          containerRef.current,
-          paneElementRefs.current
-        );
-        if (preview) {
-          movePane(paneDrag.sourcePane, preview.targetPane, preview.zone);
-        }
+      const drag = paneDragRef.current;
+      if (drag?.active) {
+        const preview = computeDropTarget(e.clientX, e.clientY, drag.sourcePane, containerRef.current, paneElementRefs.current);
+        if (preview) movePane(drag.sourcePane, preview.targetPane, preview.zone);
       }
       setPaneDrag(null);
     };
-
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPaneDrag(null);
-      }
+      if (e.key === "Escape") setPaneDrag(null);
     };
-
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
@@ -593,7 +578,7 @@ export const CodeWorkspace: React.FC = () => {
       window.removeEventListener("pointercancel", onPointerUp);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [movePane, paneDrag]);
+  }, [isPaneDragging, movePane]);
 
   const dropTarget = useMemo(() => {
     if (!paneDrag?.active) return null;
@@ -1344,11 +1329,11 @@ export const CodeWorkspace: React.FC = () => {
                                   {isZh ? preset.nameZh ?? preset.name : preset.name}
                                 </span>
                                 {preset.builtin ? (
-                                  <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.2 text-[9.5px] text-[var(--text-muted)]">
+                                  <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.5 text-[9.5px] text-[var(--text-muted)]">
                                     {isZh ? "内置" : "Built-in"}
                                   </span>
                                 ) : (
-                                  <span className="rounded bg-[var(--accent-soft)] px-1 py-0.2 text-[9.5px] text-[var(--accent-primary)]">
+                                  <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9.5px] text-[var(--accent-primary)]">
                                     {isZh ? "自定义" : "Custom"}
                                   </span>
                                 )}
@@ -1549,7 +1534,7 @@ export const CodeWorkspace: React.FC = () => {
 
                     <span className="flex items-center gap-1.5">
                       {isMinimized && (
-                        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
+                        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
                           {isZh ? "悬浮中" : "Floating"}
                         </span>
                       )}

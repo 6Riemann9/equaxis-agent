@@ -382,7 +382,7 @@ export const ComposerEnvPopovers: React.FC<{
                         {wt.branch || wt.head.slice(0, 7)}
                       </span>
                       {wt.isMain && (
-                        <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.2 text-[9.5px] text-[var(--text-muted)]">
+                        <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-muted)]">
                           {translate(locale, "mainWorktree")}
                         </span>
                       )}

@@ -37,11 +37,8 @@ import {
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
-import {
-  buildTrayMenuTemplate,
-  buildTrayTooltip,
-  createTrayRefreshController
-} from "./tray-controller.js";
+import { buildTrayMenuTemplate, buildTrayTooltip, createTrayRefreshController } from "./tray-controller.js";
+import { handleTrayToggleWindow, runWithTimeout } from "./window-shell-helpers.js";
 import {
   attachWindowBoundsController,
   clampWindowBoundsToWorkArea,
@@ -222,7 +219,7 @@ export function registerIpcHandlers(
       throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
     }
     if (!fs.existsSync(target)) {
-      fs.mkdirSync(target, { recursive: true });
+      throw new Error(`Target path does not exist: ${raw}`);
     }
     const st = fs.statSync(target);
     if (st.isFile()) {
@@ -356,8 +353,7 @@ export function createQuitLifecycleState(
       state.cleanupStarted = true;
       state.allowWindowClose = true;
       event.preventDefault();
-      void handlers
-        .cleanup()
+      void runWithTimeout(handlers.cleanup(), 3_000)
         .catch(() => {
           // 退出清理异常不得阻断进程收尾退出
         })
@@ -757,11 +753,9 @@ export async function bootstrapElectronApp(): Promise<void> {
       tray = new Tray(createTrayIcon(currentDir));
       renderTray(lastTraySnapshot);
       tray.on("click", () => {
-        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
-          mainWindow.hide();
-        } else {
-          void showOrCreateWindow();
-        }
+        const res = handleTrayToggleWindow(mainWindow);
+        if (res === "noop") { void showOrCreateWindow(); return; }
+        if (res === "shown" && pendingMaximizeOnShow && mainWindow && !mainWindow.isDestroyed()) { pendingMaximizeOnShow = false; mainWindow.maximize(); }
       });
     } catch {
       // catch-ok: skip system tray cleanly in headless or unsupported desktop environments
@@ -910,7 +904,7 @@ export async function bootstrapElectronApp(): Promise<void> {
   });
 
   const emitToRenderer = (channel: string, payload: unknown): void => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
     mainWindow.webContents.send(channel, payload);
   };
 
@@ -1179,7 +1173,12 @@ export async function bootstrapElectronApp(): Promise<void> {
     void showOrCreateWindow();
   });
 
+  const onNativeThemeUpdated = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) applySystemSettings(currentSettings);
+  };
+  nativeTheme.on?.("updated", onNativeThemeUpdated);
   app.on("before-quit", (event) => {
+    nativeTheme.removeListener?.("updated", onNativeThemeUpdated);
     quitLifecycle.onBeforeQuit(event);
   });
 
