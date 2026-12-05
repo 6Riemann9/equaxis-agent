@@ -8,3 +8,4 @@ export * from "./prompt-injection.mjs";
 export * from "./teleport.mjs";
 export * from "./hooks-schema.mjs";
 export * from "./approval-events.mjs";
+export * from "./workspace-events.mjs";
