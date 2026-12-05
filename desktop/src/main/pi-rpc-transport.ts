@@ -80,6 +80,8 @@ export interface ManagedPiRpcModelInfo {
   name?: string;
   contextWindow?: number;
   reasoning?: boolean;
+  api?: string;
+  thinkingLevelMap?: Record<string, string | null>;
 }
 
 export interface ManagedPiRpcCommandInfo {

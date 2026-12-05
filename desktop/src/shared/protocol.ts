@@ -6,8 +6,9 @@
  */
 
 import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/registry.js";
+import type { ThinkingLevel } from "./thinking-levels.js";
 
-export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema };
+export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema, ThinkingLevel };
 
 export type PermissionMode =
   | "default"
@@ -496,6 +497,8 @@ export interface ModelDescriptor {
   name: string;
   contextWindow?: number;
   reasoning?: boolean;
+  thinkingLevels?: ThinkingLevel[];
+  api?: string;
 }
 
 export interface SlashCommandItem {
