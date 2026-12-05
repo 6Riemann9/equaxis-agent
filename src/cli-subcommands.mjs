@@ -540,6 +540,7 @@ export function checkProviderCredentials(provider, options = {}) {
  * 通用 CLI 凭据检测：
  * 1. 若配置了默认主模型 `defaultMain?.provider`，优先检测该服务商；
  * 2. 否则依次检查 local catalog + 内置常见服务商、`auth.json` 非空条目、`models.json`、`equaxis.json` 与常见 API Key 环境变量。
+ * @param {Record<string, any>} [options]
  */
 export function detectCliProviderCredentials({
   defaultMain = null,

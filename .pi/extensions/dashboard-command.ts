@@ -163,6 +163,7 @@ class DashboardViewer {
   private offset = 0;
   private cachedWidth = -1;
   private cachedHeight = -1;
+  private cachedOffset = -1;
   private cachedLines: string[] = [];
 
   constructor(
@@ -192,7 +193,12 @@ class DashboardViewer {
     const lines = renderRuntimeDashboardLines(this.dashboard, kit);
     const height = Math.min(32, Math.max(10, lines.length + 6));
 
-    if (this.cachedWidth === width && this.cachedHeight === height && this.cachedLines.length === lines.length) {
+    if (
+      this.cachedWidth === width &&
+      this.cachedHeight === height &&
+      this.cachedOffset === this.offset &&
+      this.cachedLines.length === lines.length
+    ) {
       return this.cachedLines;
     }
 
@@ -211,6 +217,7 @@ class DashboardViewer {
     const out = [top, kit.paint("borderMuted", "─".repeat(Math.max(1, width))), ...page, kit.paint("borderMuted", "─".repeat(Math.max(1, width))), bottom];
     this.cachedWidth = width;
     this.cachedHeight = height;
+    this.cachedOffset = this.offset;
     this.cachedLines = out.map((line) => truncateToWidth(line, Math.max(1, width)));
     return this.cachedLines;
   }
