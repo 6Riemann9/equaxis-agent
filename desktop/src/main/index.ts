@@ -29,7 +29,10 @@ import {
   resolveAppIconFilePath,
   resolveNotificationIconPath
 } from "./app-icons.js";
-import { registerWindowsAppUserModelMetadata } from "./windows-aumid.js";
+import {
+  registerWindowsAppUserModelMetadata,
+  resolveWindowsRelaunchCommand
+} from "./windows-aumid.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
@@ -645,10 +648,17 @@ async function bootstrapElectronApp(): Promise<void> {
       win.setIcon(appIcon);
     }
     if (process.platform === "win32" && !isE2e && icoFilePath) {
+      const relaunchCommand = resolveWindowsRelaunchCommand({
+        envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND,
+        isPackaged: app.isPackaged,
+        execPath: process.execPath,
+        mainEntryPath: path.resolve(currentDir, "index.mjs")
+      });
       win.setAppDetails({
         appId: winAppUserModelId,
         appIconPath: icoFilePath,
         appIconIndex: 0,
+        relaunchCommand,
         relaunchDisplayName: "Equaxis Desktop"
       });
     }

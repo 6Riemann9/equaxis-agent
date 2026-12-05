@@ -61,6 +61,26 @@ export function buildWindowsAumidRegistryCommands(params: {
 }
 
 /**
+ * 解析写入 Windows `win.setAppDetails({ relaunchCommand })` 的重启动指令，
+ * 使任务栏右键 Jump List 与「固定到任务栏」可靠绑定品牌图标与展示名称。
+ */
+export function resolveWindowsRelaunchCommand(params: {
+  envCommand?: string;
+  isPackaged: boolean;
+  execPath: string;
+  mainEntryPath: string;
+}): string {
+  const override = typeof params?.envCommand === "string" ? params.envCommand.trim() : "";
+  if (override) {
+    return override;
+  }
+  if (params.isPackaged) {
+    return `"${params.execPath}"`;
+  }
+  return `"${params.execPath}" "${params.mainEntryPath}"`;
+}
+
+/**
  * 在 Windows 当前用户注册表下幂等注册 AUMID 的显示名称与图标，
  * 让系统通知弹窗及操作中心正常显示应用名称与品牌图标（无需管理员权限）。
  */

@@ -178,9 +178,11 @@ test("buildWindowsAumidRegistryCommands 与 registerWindowsAppUserModelMetadata 
     logLevel: "silent"
   });
 
-  const { buildWindowsAumidRegistryCommands, registerWindowsAppUserModelMetadata } = await import(
-    pathToFileURL(path.join(outDir, "windows-aumid.mjs")).href
-  );
+  const {
+    buildWindowsAumidRegistryCommands,
+    registerWindowsAppUserModelMetadata,
+    resolveWindowsRelaunchCommand
+  } = await import(pathToFileURL(path.join(outDir, "windows-aumid.mjs")).href);
   const { resolveNotificationIconPath } = await import(
     pathToFileURL(path.join(outDir, "app-icons.mjs")).href
   );
@@ -283,4 +285,32 @@ test("buildWindowsAumidRegistryCommands 与 registerWindowsAppUserModelMetadata 
   const resolvedPng = resolveNotificationIconPath(path.join(desktopRoot, "src", "main"), outDir);
   assert.ok(resolvedPng && fs.existsSync(resolvedPng));
   assert.equal(path.basename(resolvedPng), "icon-256.png");
+
+  // 6. 验证 resolveWindowsRelaunchCommand 三种分支
+  assert.equal(
+    resolveWindowsRelaunchCommand({
+      envCommand: 'wscript.exe //Nologo "C:\\Users\\demo\\.equaxis\\launcher\\launch-equaxis-live.vbs"',
+      isPackaged: false,
+      execPath: "C:\\electron.exe",
+      mainEntryPath: "C:\\index.mjs"
+    }),
+    'wscript.exe //Nologo "C:\\Users\\demo\\.equaxis\\launcher\\launch-equaxis-live.vbs"'
+  );
+  assert.equal(
+    resolveWindowsRelaunchCommand({
+      isPackaged: true,
+      execPath: "C:\\Program Files\\Equaxis Desktop\\Equaxis Desktop.exe",
+      mainEntryPath: "C:\\resources\\app.asar\\dist\\main\\index.mjs"
+    }),
+    '"C:\\Program Files\\Equaxis Desktop\\Equaxis Desktop.exe"'
+  );
+  assert.equal(
+    resolveWindowsRelaunchCommand({
+      envCommand: "   ",
+      isPackaged: false,
+      execPath: "D:\\equaxis\\EquaxisDesktop.exe",
+      mainEntryPath: "D:\\equaxis\\dist\\main\\index.mjs"
+    }),
+    '"D:\\equaxis\\EquaxisDesktop.exe" "D:\\equaxis\\dist\\main\\index.mjs"'
+  );
 });
