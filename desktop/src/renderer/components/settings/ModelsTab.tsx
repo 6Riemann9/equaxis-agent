@@ -9,6 +9,9 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Search,
+  Star,
   Trash2,
   Wifi,
   X
@@ -22,7 +25,9 @@ import type {
   ModelSlotId
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { pickRecommendedDefaultModel } from "../../lib/provider-icons";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { ProviderIcon } from "../ProviderIcon";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { SelectControl, SettingRow, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
 
@@ -157,6 +162,7 @@ export const ModelsTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const refreshModels = useDesktopStore((s) => s.refreshModels);
+  const syncProjectDefaultModel = useDesktopStore((s) => s.syncProjectDefaultModel);
   const locale = settings.appearance.locale;
   const isZh = locale === "zh";
   const api = getDesktopClient();
@@ -169,6 +175,7 @@ export const ModelsTab: React.FC = () => {
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
 
   const [newModelId, setNewModelId] = useState("");
+  const [catalogQuery, setCatalogQuery] = useState("");
   const [savingProvider, setSavingProvider] = useState(false);
   const [savingSlotId, setSavingSlotId] = useState<ModelSlotId | null>(null);
   const [testingConn, setTestingConn] = useState(false);
@@ -222,6 +229,35 @@ export const ModelsTab: React.FC = () => {
     [snapshot, selectedId]
   );
 
+  const mainSlot = useMemo(
+    () => snapshot?.slots.find((s) => s.slot === "main") ?? null,
+    [snapshot]
+  );
+
+  const providerMap = useMemo(
+    () => new Map((snapshot?.providers ?? []).map((p) => [p.id, p])),
+    [snapshot]
+  );
+
+  const providerAvailableModels = useMemo(() => {
+    const id = draft?.id?.trim();
+    if (!id) return [];
+    return (snapshot?.availableModels ?? []).filter((m) => m.provider === id);
+  }, [snapshot?.availableModels, draft?.id]);
+
+  const filteredAvailableModels = useMemo(() => {
+    const q = catalogQuery.trim().toLowerCase();
+    if (!q) return providerAvailableModels;
+    return providerAvailableModels.filter(
+      (m) => m.id.toLowerCase().includes(q) || (m.name && m.name.toLowerCase().includes(q))
+    );
+  }, [providerAvailableModels, catalogQuery]);
+
+  const customModelIdSet = useMemo(
+    () => new Set((draft?.models ?? []).map((m) => m.id)),
+    [draft?.models]
+  );
+
   const availableOptionsByProvider = useMemo(() => {
     const groups = new Map<string, Array<{ value: string; label: string }>>();
     for (const m of snapshot?.availableModels ?? []) {
@@ -238,6 +274,7 @@ export const ModelsTab: React.FC = () => {
   const handleSelectProvider = (provider: ModelProviderSummary) => {
     setSelectedId(provider.id);
     setDraft(providerToDraft(provider));
+    setCatalogQuery("");
     setTestResult(null);
     setErrorMsg(null);
     setShowKey(false);
@@ -280,9 +317,17 @@ export const ModelsTab: React.FC = () => {
         }
       ]
     });
+    setCatalogQuery("");
     setTestResult(null);
     setErrorMsg(null);
     setPresetMenuOpen(false);
+  };
+
+  const handleSetProviderAsDefault = async () => {
+    if (!draft || providerAvailableModels.length === 0 || savingSlotId) return;
+    const recommended = pickRecommendedDefaultModel(draft.id, providerAvailableModels);
+    if (!recommended) return;
+    await handleSlotChange("main", `${draft.id}/${recommended}`);
   };
 
   const handleSlotChange = async (slotId: ModelSlotId, combinedValue: string) => {
@@ -301,7 +346,26 @@ export const ModelsTab: React.FC = () => {
       }
       setSnapshot(next);
       await refreshModels();
-      showToast(isZh ? "槽位已更新" : "Slot updated");
+      if (slotId === "main") {
+        const updatedMainSlot = next.slots.find((s) => s.slot === "main");
+        if (updatedMainSlot?.configured && updatedMainSlot.provider && updatedMainSlot.model) {
+          await syncProjectDefaultModel(
+            { provider: updatedMainSlot.provider, id: updatedMainSlot.model },
+            { applyToActive: true }
+          );
+        } else {
+          await syncProjectDefaultModel(null, { applyToActive: false });
+        }
+      }
+      showToast(
+        slotId === "main" && combinedValue
+          ? isZh
+            ? "默认模型已更新并同步到当前会话"
+            : "Default model updated & applied"
+          : isZh
+            ? "槽位已更新"
+            : "Slot updated"
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -519,6 +583,7 @@ export const ModelsTab: React.FC = () => {
       >
         {(snapshot?.slots ?? []).map((slot) => {
           const currentVal = slot.provider && slot.model ? `${slot.provider}/${slot.model}` : "";
+          const slotProv = slot.provider ? providerMap.get(slot.provider) : undefined;
           const hasMissingOption =
             currentVal &&
             !(snapshot?.availableModels ?? []).some((m) => `${m.provider}/${m.id}` === currentVal);
@@ -528,34 +593,52 @@ export const ModelsTab: React.FC = () => {
               data-testid={`model-slot-row-${slot.slot}`}
               className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
             >
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                    {getSlotTitle(slot.slot, isZh)}
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                {slot.configured && slot.provider ? (
+                  <ProviderIcon
+                    providerId={slot.provider}
+                    name={slotProv?.name}
+                    api={slotProv?.api}
+                    baseUrl={slotProv?.baseUrl}
+                    size="sm"
+                    showBadgeFrame
+                    className="mt-0.5"
+                  />
+                ) : (
+                  <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">
+                    <Cpu className="h-3 w-3" />
                   </span>
-                  {slot.error ? (
-                    <span className="rounded-md bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">
-                      {isZh ? "校验失败" : "Invalid"}
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {getSlotTitle(slot.slot, isZh)}
                     </span>
-                  ) : slot.configured ? (
-                    <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)]">
-                      {slot.resolved}
-                    </span>
-                  ) : (
-                    <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                      {slot.slot === "main"
-                        ? isZh
-                          ? "未显式指定"
-                          : "Unset"
-                        : isZh
-                          ? "跟随会话主模型"
-                          : "Follows session model"}
-                    </span>
-                  )}
+                    {slot.error ? (
+                      <span className="rounded-md bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">
+                        {isZh ? "校验失败" : "Invalid"}
+                      </span>
+                    ) : slot.configured ? (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)]">
+                        {slot.slot === "main" && <Star className="h-2.5 w-2.5 fill-current" />}
+                        <span>{slot.resolved}</span>
+                      </span>
+                    ) : (
+                      <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                        {slot.slot === "main"
+                          ? isZh
+                            ? "未显式指定"
+                            : "Unset"
+                          : isZh
+                            ? "跟随会话主模型"
+                            : "Follows session model"}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
+                    {slot.error ? slot.error : getSlotDesc(slot.slot, isZh)}
+                  </p>
                 </div>
-                <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                  {slot.error ? slot.error : getSlotDesc(slot.slot, isZh)}
-                </p>
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
@@ -622,6 +705,22 @@ export const ModelsTab: React.FC = () => {
         {settings.code.autoSwitchModels && (
           <SettingRow
             indented
+            icon={
+              settings.code.fallbackProvider ? (
+                <ProviderIcon
+                  providerId={settings.code.fallbackProvider}
+                  name={providerMap.get(settings.code.fallbackProvider)?.name}
+                  api={providerMap.get(settings.code.fallbackProvider)?.api}
+                  baseUrl={providerMap.get(settings.code.fallbackProvider)?.baseUrl}
+                  size="sm"
+                  showBadgeFrame
+                />
+              ) : (
+                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">
+                  <Cpu className="h-3 w-3" />
+                </span>
+              )
+            }
             title={isZh ? "备用模型目标" : "Fallback model"}
             control={
               <EquaxisSelect
@@ -680,10 +779,19 @@ export const ModelsTab: React.FC = () => {
                     key={preset.presetId}
                     type="button"
                     onClick={() => handleCreateFromPreset(preset)}
-                    className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
-                    <span>{preset.label}</span>
-                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <ProviderIcon
+                        providerId={preset.id}
+                        api={preset.api}
+                        baseUrl={preset.baseUrl}
+                        size="sm"
+                        showBadgeFrame
+                      />
+                      <span className="truncate">{preset.label}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                       {preset.api.split("-")[0]}
                     </span>
                   </button>
@@ -693,35 +801,46 @@ export const ModelsTab: React.FC = () => {
           </div>
         }
       >
-        <div className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] md:grid-cols-[210px_1fr] md:divide-x md:divide-y-0">
+        <div className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] md:grid-cols-[232px_1fr] md:divide-x md:divide-y-0">
           {/* 左侧服务商列表 */}
-          <div className="max-h-[460px] space-y-0.5 overflow-y-auto p-2">
+          <div className="max-h-[480px] space-y-0.5 overflow-y-auto p-2">
             {(snapshot?.providers ?? []).map((prov) => {
               const active = selectedId === prov.id && !draft?.isNewCustom;
+              const isDefaultProvider = Boolean(mainSlot?.configured && mainSlot.provider === prov.id);
               return (
                 <button
                   key={prov.id}
                   type="button"
                   data-testid={`provider-item-${prov.id}`}
                   onClick={() => handleSelectProvider(prov)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left transition-colors ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left transition-colors ${
                     active
                       ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        prov.hasApiKey
-                          ? "bg-[var(--status-ok)]"
-                          : prov.configured
-                            ? "bg-[var(--accent-primary)]"
-                            : "bg-[var(--text-muted)]/45"
-                      }`}
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <ProviderIcon
+                      providerId={prov.id}
+                      name={prov.name}
+                      api={prov.api}
+                      baseUrl={prov.baseUrl}
+                      size="md"
+                      showBadgeFrame
+                      statusDot={prov.hasApiKey ? "ok" : prov.configured ? "configured" : "idle"}
                     />
                     <div className="min-w-0">
-                      <div className="truncate text-[12px] font-medium">{prov.name}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[12px] font-medium">{prov.name}</span>
+                        {isDefaultProvider && (
+                          <span
+                            data-testid={`provider-default-badge-${prov.id}`}
+                            className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-[1px] text-[9.5px] font-semibold text-[var(--accent-primary)]"
+                          >
+                            {isZh ? "默认" : "Default"}
+                          </span>
+                        )}
+                      </div>
                       <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
                         {prov.id}
                         {prov.apiKeySource ? ` · ${prov.apiKeySource}` : ""}
@@ -742,8 +861,15 @@ export const ModelsTab: React.FC = () => {
           {draft ? (
             <div className="space-y-4 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
-                <div className="flex items-center gap-2">
-                  <Cpu className="h-4 w-4 text-[var(--accent-primary)]" />
+                <div className="flex items-center gap-2.5">
+                  <ProviderIcon
+                    providerId={draft.id || "custom"}
+                    name={draft.name}
+                    api={draft.api}
+                    baseUrl={draft.baseUrl}
+                    size="lg"
+                    showBadgeFrame
+                  />
                   <span className="text-[14px] font-semibold text-[var(--text-primary)]">
                     {draft.isNewCustom
                       ? isZh
@@ -756,17 +882,44 @@ export const ModelsTab: React.FC = () => {
                   </span>
                 </div>
 
-                {!draft.isNewCustom && selectedProvider?.configured && (
-                  <button
-                    type="button"
-                    disabled={savingProvider}
-                    onClick={() => void handleDeleteProvider()}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-muted)] hover:border-[var(--status-danger)] hover:text-[var(--status-danger)]"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    <span>{isZh ? "移除配置/凭据" : "Remove config"}</span>
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {!draft.isNewCustom && mainSlot?.configured && mainSlot.provider === draft.id ? (
+                    <span
+                      data-testid="provider-header-default-badge"
+                      className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]"
+                    >
+                      <Star className="h-3 w-3 fill-current" />
+                      <span>
+                        {isZh ? "默认" : "Default"} · {mainSlot.model}
+                      </span>
+                    </span>
+                  ) : (
+                    !draft.isNewCustom &&
+                    providerAvailableModels.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="provider-set-default-btn"
+                        disabled={savingSlotId === "main"}
+                        onClick={() => void handleSetProviderAsDefault()}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] disabled:opacity-45"
+                      >
+                        <Star className="h-3 w-3" />
+                        <span>{isZh ? "设为默认" : "Set default"}</span>
+                      </button>
+                    )
+                  )}
+                  {!draft.isNewCustom && selectedProvider?.configured && (
+                    <button
+                      type="button"
+                      disabled={savingProvider}
+                      onClick={() => void handleDeleteProvider()}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-muted)] hover:border-[var(--status-danger)] hover:text-[var(--status-danger)]"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>{isZh ? "移除配置/凭据" : "Remove config"}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -808,9 +961,29 @@ export const ModelsTab: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Base URL
-                  </label>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                      Base URL
+                    </label>
+                    {selectedProvider?.defaultBaseUrl && (
+                      draft.baseUrl.trim() === selectedProvider.defaultBaseUrl ? (
+                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-[1px] text-[10px] text-[var(--text-muted)]">
+                          {isZh ? "默认" : "Default"}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraft({ ...draft, baseUrl: selectedProvider.defaultBaseUrl ?? "" })
+                          }
+                          className="inline-flex items-center gap-1 text-[10.5px] text-[var(--accent-primary)] hover:underline"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          <span>{isZh ? "恢复默认" : "Reset default"}</span>
+                        </button>
+                      )
+                    )}
+                  </div>
                   <input
                     value={draft.baseUrl}
                     onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
@@ -986,6 +1159,89 @@ export const ModelsTab: React.FC = () => {
                           : `Import ${testResult.discoveredModels.length} discovered models`}
                       </span>
                     </button>
+                  )}
+                </div>
+              )}
+
+              {/* 可用与内置模型目录（支持一键设为默认） */}
+              {!draft.isNewCustom && providerAvailableModels.length > 0 && (
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                      {isZh
+                        ? `可用模型目录 (${providerAvailableModels.length})`
+                        : `Available models (${providerAvailableModels.length})`}
+                    </span>
+                    {providerAvailableModels.length > 6 && (
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
+                        <input
+                          value={catalogQuery}
+                          onChange={(e) => setCatalogQuery(e.target.value)}
+                          placeholder={isZh ? "筛选模型..." : "Filter models..."}
+                          className="h-6.5 w-44 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pl-6 pr-2 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {filteredAvailableModels.length === 0 ? (
+                    <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
+                      {isZh ? "未找到匹配的模型" : "No matching models"}
+                    </div>
+                  ) : (
+                    <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                      {filteredAvailableModels.map((m) => {
+                        const isMainDefault = Boolean(
+                          mainSlot?.configured &&
+                            mainSlot.provider === draft.id &&
+                            mainSlot.model === m.id
+                        );
+                        const isCustom = customModelIdSet.has(m.id);
+                        return (
+                          <div
+                            key={`${m.provider}/${m.id}`}
+                            data-testid={`catalog-model-row-${m.id}`}
+                            className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11.5px] ${
+                              isMainDefault
+                                ? "border-[var(--accent-primary)]/45 bg-[var(--accent-soft)]/50"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="truncate font-medium text-[var(--text-primary)]">
+                                {m.name && m.name !== m.id ? m.name : m.id}
+                              </span>
+                              {m.name && m.name !== m.id && (
+                                <span className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                                  {m.id}
+                                </span>
+                              )}
+                              <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-[1px] text-[9.5px] text-[var(--text-muted)]">
+                                {isCustom ? (isZh ? "自定义" : "Custom") : isZh ? "内置" : "Built-in"}
+                              </span>
+                            </div>
+
+                            {isMainDefault ? (
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-primary)]">
+                                <Check className="h-3 w-3" />
+                                <span>{isZh ? "默认" : "Default"}</span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={savingSlotId === "main"}
+                                onClick={() => void handleSlotChange("main", `${draft.id}/${m.id}`)}
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] disabled:opacity-45"
+                              >
+                                <Star className="h-2.5 w-2.5" />
+                                <span>{isZh ? "设为默认" : "Set default"}</span>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               )}

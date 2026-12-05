@@ -1,0 +1,913 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { loadMainModule, repoRoot } from "./load-main.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const cacheDir = fs.mkdtempSync(
+  path.join(cacheBaseDir, `equaxis-multi-project-sessions-${process.pid}-`)
+);
+const storeOutfile = path.join(cacheDir, "store-bundle.mjs");
+
+const { DesktopRuntime } = await loadMainModule("desktop-runtime");
+const { getPiEncodedSessionDir } = await loadMainModule("projects-service");
+
+let storeModPromise = null;
+async function loadStoreModule() {
+  if (!storeModPromise) {
+    storeModPromise = (async () => {
+      const zustandWrapperPlugin = {
+        name: "zustand-ssr-live-state",
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^zustand$/ }, (args) => {
+            if (args.namespace === "zustand-wrapper") {
+              return { path: "zustand", external: true };
+            }
+            return { path: "zustand", namespace: "zustand-wrapper" };
+          });
+          buildApi.onLoad({ filter: /.*/, namespace: "zustand-wrapper" }, () => ({
+            contents: `
+              import { create as realCreate } from "zustand";
+              export * from "zustand";
+              export const create = (fn) => {
+                if (typeof fn !== "function") {
+                  return (inner) => create(inner);
+                }
+                return realCreate((set, get, api) => {
+                  api.getInitialState = () => api.getState();
+                  return fn(set, get, api);
+                });
+              };
+            `,
+            loader: "js"
+          }));
+        }
+      };
+
+      const result = await build({
+        stdin: {
+          contents: [
+            'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
+            'export { normalizeClientPath, isSameOrSubClientPath, storeEpochs } from "./src/renderer/store/slices/types.ts";'
+          ].join("\n"),
+          resolveDir: desktopRoot,
+          loader: "ts"
+        },
+        outfile: storeOutfile,
+        bundle: true,
+        splitting: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        external: [
+          "react",
+          "react/*",
+          "react-dom",
+          "react-dom/*",
+          "lucide-react",
+          "zustand",
+          "zustand/*"
+        ],
+        plugins: [zustandWrapperPlugin],
+        logLevel: "silent"
+      });
+      assert.equal(result.errors.length, 0, "esbuild 编译 Store 应零错误");
+      assert.equal(result.warnings.length, 0, "esbuild 编译 Store 应零告警");
+
+      return await import(pathToFileURL(storeOutfile).href);
+    })();
+  }
+  return await storeModPromise;
+}
+
+after(() => {
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // 清理临时构建缓存失败时静默忽略
+  }
+});
+
+function createIsolatedRuntimeFixtures(t) {
+  const tmpBase = fs.realpathSync.native(os.tmpdir());
+  const root = fs.mkdtempSync(path.join(tmpBase, "equaxis-multi-proj-"));
+  const homeDir = path.join(root, "home");
+  const agentDir = path.join(homeDir, ".pi", "agent");
+  const equaxisDir = path.join(homeDir, ".equaxis");
+  const projectA = path.join(root, "project-alpha");
+  const projectB = path.join(root, "project-beta");
+
+  fs.mkdirSync(path.join(agentDir, "sessions"), { recursive: true });
+  fs.mkdirSync(equaxisDir, { recursive: true });
+  fs.mkdirSync(projectA, { recursive: true });
+  fs.mkdirSync(projectB, { recursive: true });
+
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  t.after(() => {
+    if (prevAgentDir === undefined) {
+      delete process.env.PI_CODING_AGENT_DIR;
+    } else {
+      process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const runtime = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: projectA,
+    piAgentHomeDir: homeDir,
+    projectsFile: path.join(equaxisDir, "desktop-projects.json"),
+    scratchSessionsDir: path.join(equaxisDir, "scratch-sessions"),
+    uiStateFile: path.join(equaxisDir, "ui-state.json"),
+    settingsFile: path.join(equaxisDir, "desktop-settings.json"),
+    schedulesFile: path.join(equaxisDir, "schedules.json"),
+    sshConfigFile: path.join(homeDir, ".ssh", "config"),
+    connectorPoliciesFile: path.join(equaxisDir, "connector-policies.json"),
+    mcpServersFile: path.join(homeDir, ".mcp.json"),
+    userSkillsDir: path.join(homeDir, ".agents", "skills"),
+    autoStartScheduleRunner: false
+  });
+
+  t.after(async () => {
+    await runtime.dispose();
+  });
+
+  return { root, homeDir, agentDir, equaxisDir, projectA, projectB, runtime };
+}
+
+function makeSessionInfo(id, cwd, overrides = {}) {
+  return {
+    id,
+    path: `/sessions/${id}.jsonl`,
+    cwd,
+    name: `Session ${id}`,
+    createdAt: "2026-12-05T08:00:00.000Z",
+    updatedAt: "2026-12-05T08:00:00.000Z",
+    messageCount: 1,
+    firstMessage: `Hello ${id}`,
+    isRunning: false,
+    permissionMode: "default",
+    ...overrides
+  };
+}
+
+function createStoreMockHarness(initial = {}) {
+  const calls = {
+    sessionsList: [],
+    sessionsRead: [],
+    sessionsCreate: [],
+    sessionsCreateUnassigned: [],
+    sessionsReassign: [],
+    switchWorkspace: [],
+    projectConfigGet: [],
+    modelsList: 0,
+    commandsList: [],
+    previewState: [],
+    gitStatus: [],
+    fsTree: [],
+    scheduledList: [],
+    harnessSnapshot: [],
+    projectsList: 0,
+    projectsRemove: [],
+    setPermissionMode: []
+  };
+
+  let allSessions = initial.allSessions ?? [];
+  let registeredProjects = initial.registeredProjects ?? [];
+  const projectConfigs = initial.projectConfigs ?? {};
+  const sessionDetails = initial.sessionDetails ?? {};
+  const models = initial.models ?? [
+    { provider: "openai", id: "gpt-4.1", name: "GPT-4.1" },
+    { provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }
+  ];
+
+  const api = {
+    isElectron: false,
+    platform: "win32",
+    getBootstrap: async () => ({
+      defaultCwd: initial.defaultCwd ?? "D:\\work\\proj-a",
+      equaxisVersion: "1.0.0",
+      piVersion: "1.0.0",
+      sandboxed: false,
+      engineHealth: { ok: true, engine: "rust" },
+      recentWorkspaces: initial.recentWorkspaces ?? []
+    }),
+    onAgentEvent: () => () => {},
+    onPreviewEvent: () => () => {},
+    sessionsList: async (params) => {
+      calls.sessionsList.push(params);
+      if (initial.sessionsListImpl) {
+        return await initial.sessionsListImpl(params, allSessions);
+      }
+      if (params?.cwd) {
+        return allSessions.filter((s) => s.cwd === params.cwd);
+      }
+      return allSessions;
+    },
+    sessionsRead: async ({ sessionPath, permissionMode }) => {
+      calls.sessionsRead.push({ sessionPath, permissionMode });
+      if (initial.sessionsReadImpl) {
+        return await initial.sessionsReadImpl({ sessionPath, permissionMode });
+      }
+      const found =
+        Object.values(sessionDetails).find((d) => d.session.path === sessionPath) ??
+        (() => {
+          const s = allSessions.find((item) => item.path === sessionPath);
+          return s ? { session: s, messages: [], thinkingLevel: "medium" } : null;
+        })();
+      assert.ok(found, `mock sessionsRead 应存在对应会话: ${sessionPath}`);
+      return found;
+    },
+    sessionsCreate: async (params) => {
+      calls.sessionsCreate.push(params);
+      if (initial.sessionsCreateImpl) {
+        return await initial.sessionsCreateImpl(params);
+      }
+      const id = `created-${calls.sessionsCreate.length}`;
+      const session = makeSessionInfo(id, params.cwd, {
+        path: `${params.cwd.replace(/[\\/]+$/, "")}/sessions/${id}.jsonl`,
+        permissionMode: params.permissionMode ?? "default"
+      });
+      allSessions = [session, ...allSessions];
+      return {
+        session,
+        messages: [],
+        thinkingLevel: "medium"
+      };
+    },
+    sessionsCreateUnassigned: async (params) => {
+      calls.sessionsCreateUnassigned.push(params);
+      const id = `scratch-${calls.sessionsCreateUnassigned.length}`;
+      const session = makeSessionInfo(id, "C:\\Users\\demo\\.equaxis\\scratch-sessions", {
+        path: `C:\\Users\\demo\\.equaxis\\scratch-sessions\\${id}.jsonl`,
+        permissionMode: params?.permissionMode ?? "default"
+      });
+      allSessions = [session, ...allSessions];
+      return {
+        session,
+        messages: [{ id: `msg-${id}`, role: "user", text: "scratch hi", timestamp: 1 }],
+        thinkingLevel: "medium"
+      };
+    },
+    sessionsReassign: async ({ sessionId, targetCwd }) => {
+      calls.sessionsReassign.push({ sessionId, targetCwd });
+      const prev = allSessions.find((s) => s.id === sessionId);
+      assert.ok(prev, `mock sessionsReassign 应存在会话 ${sessionId}`);
+      const nextPath = `${targetCwd.replace(/[\\/]+$/, "")}/sessions/${sessionId}.jsonl`;
+      const updated = {
+        ...prev,
+        cwd: targetCwd,
+        path: nextPath,
+        isUnassigned: false,
+        isScratchSession: false,
+        cwdExists: true,
+        fileSizeBytes: 128
+      };
+      allSessions = allSessions.map((s) => (s.id === sessionId ? updated : s));
+      return { ok: true, session: updated };
+    },
+    sessionsDelete: async ({ sessionIds }) => {
+      allSessions = allSessions.filter((s) => !sessionIds.includes(s.id));
+      return { ok: true, deletedIds: sessionIds, errors: [] };
+    },
+    sessionMetaList: async () => ({}),
+    sessionMetaUpdate: async ({ sessionId, patch }) => ({ [sessionId]: patch }),
+    switchWorkspace: async ({ cwd }) => {
+      calls.switchWorkspace.push(cwd);
+      return { ok: true, cwd };
+    },
+    projectConfigGet: async ({ projectPath }) => {
+      calls.projectConfigGet.push(projectPath);
+      const key = Object.keys(projectConfigs).find(
+        (k) => k.toLowerCase().replace(/\\/g, "/") === projectPath.toLowerCase().replace(/\\/g, "/")
+      );
+      return (
+        (key ? projectConfigs[key] : null) ?? {
+          projectPath,
+          exists: true,
+          equaxisConfigPath: "",
+          piSettingsPath: "",
+          hasEquaxisConfig: false,
+          hasPiSettings: false,
+          instructions: "",
+          defaultProvider: "",
+          defaultModel: "",
+          defaultPermissionMode: "",
+          runtimeProfile: "standard",
+          reliabilityMode: "enforce",
+          worktreeEnabled: true,
+          worktreeLocation: "project-local",
+          env: [],
+          availableModels: models
+        }
+      );
+    },
+    modelsList: async () => {
+      calls.modelsList += 1;
+      return models;
+    },
+    commandsList: async ({ cwd }) => {
+      calls.commandsList.push(cwd);
+      return [{ name: "test-cmd", description: cwd, source: "builtin" }];
+    },
+    previewState: async ({ cwd }) => {
+      calls.previewState.push(cwd);
+      return { running: false, url: null, port: null, cwd, logs: [], scripts: [] };
+    },
+    gitStatus: async ({ cwd }) => {
+      calls.gitStatus.push(cwd);
+      return {
+        isRepo: true,
+        branch: "main",
+        ahead: 0,
+        behind: 0,
+        added: 0,
+        removed: 0,
+        dirty: false,
+        files: [],
+        elapsedMs: 1
+      };
+    },
+    gitDiff: async ({ cwd }) => ({ cwd, files: [], added: 0, removed: 0, elapsedMs: 1 }),
+    gitWorktrees: async () => [],
+    fsTree: async ({ root }) => {
+      calls.fsTree.push(root);
+      return [];
+    },
+    scheduledList: async ({ cwd }) => {
+      calls.scheduledList.push(cwd);
+      return [];
+    },
+    harnessSnapshot: async ({ cwd }) => {
+      calls.harnessSnapshot.push(cwd);
+      return null;
+    },
+    memoryStats: async () => null,
+    memoryGraph: async () => null,
+    approvalsList: async () => [],
+    companionOverview: async () => null,
+    projectsList: async () => {
+      calls.projectsList += 1;
+      return registeredProjects;
+    },
+    projectsRemove: async ({ projectPath }) => {
+      calls.projectsRemove.push(projectPath);
+      const norm = (v) => v.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      registeredProjects = registeredProjects.filter((p) => norm(p.path) !== norm(projectPath));
+      return registeredProjects;
+    },
+    setPermissionMode: async ({ sessionId, cwd, mode }) => {
+      calls.setPermissionMode.push({ sessionId, cwd, mode });
+      return {
+        ok: true,
+        mode,
+        policyRuleVersion: "1",
+        sandboxed: false
+      };
+    },
+    sshHostsList: async () => [],
+    settingsGet: async () => null
+  };
+
+  return {
+    api,
+    calls,
+    setAllSessions: (next) => {
+      allSessions = next;
+    },
+    setRegisteredProjects: (next) => {
+      registeredProjects = next;
+    }
+  };
+}
+
+function resetStoreForTest(store, storeEpochs, patch = {}) {
+  storeEpochs.workspace += 1;
+  storeEpochs.gitRefresh += 1;
+  storeEpochs.fileTreeRefresh += 1;
+  storeEpochs.governanceRefresh += 1;
+  storeEpochs.sessionSelect += 1;
+  store.setState({
+    cwd: "D:\\work\\proj-a",
+    recentWorkspaces: ["D:\\work\\proj-a"],
+    sessions: [],
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: "D:\\work\\proj-a",
+    splitSessionId: null,
+    sessionMeta: {},
+    messagesBySession: {},
+    sessionAccessOrder: [],
+    streamingSessionIds: [],
+    registeredProjects: [],
+    models: [],
+    projectDefaultModel: null,
+    activeModel: { provider: "openai", id: "gpt-4.1" },
+    permissionMode: "default",
+    slashCommands: [],
+    previewState: null,
+    ...patch
+  });
+}
+
+test("a) DesktopRuntime.sessionsList() 无参返回全量跨项目会话且透传 includeBranch:false 避免阻塞", async (t) => {
+  const fx = createIsolatedRuntimeFixtures(t);
+  await fx.runtime.projectsAdd({ path: fx.projectB, name: "Beta" });
+
+  // 在隔离 Pi sessions 目录写入 projectA 与 projectB 的持久化会话文件
+  const dirA = getPiEncodedSessionDir(fx.projectA, fx.homeDir);
+  const dirB = getPiEncodedSessionDir(fx.projectB, fx.homeDir);
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const fileA = path.join(dirA, "2026-12-05T08-00-00Z_sess-disk-a.jsonl");
+  const fileB = path.join(dirB, "2026-12-05T08-05-00Z_sess-disk-b.jsonl");
+  fs.writeFileSync(
+    fileA,
+    `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "sess-disk-a",
+      timestamp: "2026-12-05T08:00:00.000Z",
+      cwd: fx.projectA
+    })}\n`,
+    "utf8"
+  );
+  fs.writeFileSync(
+    fileB,
+    `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "sess-disk-b",
+      timestamp: "2026-12-05T08:05:00.000Z",
+      cwd: fx.projectB
+    })}\n`,
+    "utf8"
+  );
+
+  // 同时创建一个未归属临时会话
+  const scratch = await fx.runtime.sessionsCreateUnassigned({ permissionMode: "default" });
+
+  // 监听 agentBridge.sessionsList 传参，确认无参时透传 includeBranch:false, includeHub:true
+  const bridgeCalls = [];
+  const origBridgeList = fx.runtime.agentBridge.sessionsList.bind(fx.runtime.agentBridge);
+  fx.runtime.agentBridge.sessionsList = async (params) => {
+    bridgeCalls.push(params);
+    return await origBridgeList(params);
+  };
+
+  const startedAt = Date.now();
+  const all = await fx.runtime.sessionsList();
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.deepEqual(bridgeCalls, [{ includeBranch: false, includeHub: true }]);
+  assert.ok(elapsedMs < 3000, `全量 sessionsList 不应阻塞，实际耗时 ${elapsedMs}ms`);
+  assert.equal(all.some((s) => s.id === "sess-disk-a"), true);
+  assert.equal(all.some((s) => s.id === "sess-disk-b"), true);
+  assert.equal(all.some((s) => s.id === scratch.session.id), true);
+  // 持久化会话未探测 git 分支，因此 branch 应保持 undefined
+  const diskB = all.find((s) => s.id === "sess-disk-b");
+  assert.equal(diskB?.branch, undefined);
+
+  // 传 cwd 时仍只返回该工作区的会话
+  const onlyA = await fx.runtime.sessionsList({ cwd: fx.projectA });
+  assert.equal(onlyA.some((s) => s.id === "sess-disk-a"), true);
+  assert.equal(onlyA.some((s) => s.id === "sess-disk-b"), false);
+});
+
+test("b) switchWorkspace 切往空白新项目时清空旧 activeSessionId、保留全部会话且不误选他项目会话", async () => {
+  const { useDesktopStore, normalizeClientPath, isSameOrSubClientPath, storeEpochs } =
+    await loadStoreModule();
+
+  // 顺带验证跨平台路径规范化辅助函数
+  assert.equal(normalizeClientPath("  D:\\Work\\App\\  "), "d:/work/app");
+  assert.equal(normalizeClientPath("d:/work/app"), "d:/work/app");
+  assert.equal(normalizeClientPath("C:\\"), "c:/");
+  assert.equal(normalizeClientPath("/Users/Dev/Repo/"), "/Users/Dev/Repo");
+  assert.equal(normalizeClientPath("/"), "/");
+  assert.equal(
+    isSameOrSubClientPath("D:\\Work\\App", "d:/work/app/.worktrees/feat-1"),
+    true
+  );
+  assert.equal(isSameOrSubClientPath("D:\\Work\\App", "D:\\Work\\App-2"), false);
+
+  const sA1 = makeSessionInfo("sA-1", "D:\\work\\proj-a", {
+    updatedAt: "2026-12-05T08:10:00.000Z"
+  });
+  const sB1 = makeSessionInfo("sB-1", "D:\\work\\proj-b", {
+    updatedAt: "2026-12-05T09:00:00.000Z"
+  });
+
+  const harness = createStoreMockHarness({
+    allSessions: [sB1, sA1],
+    registeredProjects: [
+      { id: "pa", name: "ProjA", path: "D:\\work\\proj-a", exists: true, pinned: false, lastOpenedAt: 1, addedAt: 1, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 1 },
+      { id: "pb", name: "ProjB", path: "D:\\work\\proj-b", exists: true, pinned: false, lastOpenedAt: 2, addedAt: 2, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 1 },
+      { id: "pc", name: "BlankC", path: "D:\\work\\proj-c", exists: true, pinned: false, lastOpenedAt: 3, addedAt: 3, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 0 }
+    ]
+  });
+
+  const prevWindow = globalThis.window;
+  globalThis.window = { equaxis: harness.api };
+
+  try {
+    resetStoreForTest(useDesktopStore, storeEpochs, {
+      cwd: "D:\\work\\proj-a",
+      activeSessionId: "sA-1",
+      activeSessionPath: sA1.path,
+      activeSessionCwd: sA1.cwd,
+      sessions: [sB1, sA1]
+    });
+
+    await useDesktopStore.getState().switchWorkspace("D:\\work\\proj-c");
+
+    const state = useDesktopStore.getState();
+    assert.equal(state.cwd, "D:\\work\\proj-c");
+    assert.equal(state.activeSessionId, null, "空白项目不得误选他项目会话");
+    assert.equal(state.activeSessionPath, null);
+    assert.equal(state.activeSessionCwd, "D:\\work\\proj-c");
+    assert.equal(state.sessions.length, 2, "切项目后必须保留全量跨项目 sessions");
+    assert.equal(state.sessions.some((s) => s.id === "sA-1"), true);
+    assert.equal(state.sessions.some((s) => s.id === "sB-1"), true);
+    assert.equal(state.recentWorkspaces[0], "D:\\work\\proj-c");
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("c) refreshWorkspace 拉取全量 sessionsList() 并自动选中本项目的最新非归档会话（支持 Worktree 子目录）", async () => {
+  const { useDesktopStore, storeEpochs } = await loadStoreModule();
+
+  const sOtherNewer = makeSessionInfo("s-other", "D:\\work\\proj-b", {
+    updatedAt: "2026-12-05T12:00:00.000Z"
+  });
+  const sProjAArchived = makeSessionInfo("s-a-archived", "D:\\work\\proj-a", {
+    updatedAt: "2026-12-05T11:30:00.000Z"
+  });
+  const sProjAWorktreeLatest = makeSessionInfo(
+    "s-a-wt-latest",
+    "d:/work/proj-a/.worktrees/feat-x/",
+    { updatedAt: "2026-12-05T11:00:00.000Z" }
+  );
+  const sProjAOlder = makeSessionInfo("s-a-older", "D:\\work\\proj-a", {
+    updatedAt: "2026-12-05T09:00:00.000Z"
+  });
+
+  const harness = createStoreMockHarness({
+    allSessions: [sOtherNewer, sProjAArchived, sProjAWorktreeLatest, sProjAOlder]
+  });
+
+  const prevWindow = globalThis.window;
+  globalThis.window = { equaxis: harness.api };
+
+  try {
+    resetStoreForTest(useDesktopStore, storeEpochs, {
+      cwd: "D:\\work\\proj-a",
+      activeSessionId: null,
+      sessionMeta: {
+        "s-a-archived": { archived: true }
+      }
+    });
+
+    await useDesktopStore.getState().refreshWorkspace("D:\\work\\proj-a");
+
+    // 确认是以不带 cwd 的全量方式调用 sessionsList()
+    assert.equal(harness.calls.sessionsList.length, 1);
+    assert.equal(harness.calls.sessionsList[0], undefined);
+
+    const state = useDesktopStore.getState();
+    assert.equal(state.sessions.length, 4, "Store 应保存全量跨项目会话");
+    assert.equal(
+      state.activeSessionId,
+      "s-a-wt-latest",
+      "应跳过他项目和已归档会话，自动选中本项目含 Worktree 的最新非归档会话"
+    );
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("d) selectSession 跨项目切换同步 cwd、recentWorkspaces、projectDefaultModel 并防止并发竞态", async () => {
+  const { useDesktopStore, storeEpochs } = await loadStoreModule();
+
+  const sA1 = makeSessionInfo("sA-1", "D:\\work\\proj-a");
+  const sB1 = makeSessionInfo("sB-1", "D:\\work\\proj-b");
+  const sC1 = makeSessionInfo("sC-1", "D:\\work\\proj-c");
+
+  const harness = createStoreMockHarness({
+    allSessions: [sA1, sB1, sC1],
+    projectConfigs: {
+      "D:\\work\\proj-b": {
+        projectPath: "D:\\work\\proj-b",
+        exists: true,
+        equaxisConfigPath: "",
+        piSettingsPath: "",
+        hasEquaxisConfig: true,
+        hasPiSettings: true,
+        instructions: "",
+        defaultProvider: "anthropic",
+        defaultModel: "claude-sonnet-4-5",
+        defaultPermissionMode: "acceptEdits",
+        runtimeProfile: "standard",
+        reliabilityMode: "enforce",
+        worktreeEnabled: true,
+        worktreeLocation: "project-local",
+        env: [],
+        availableModels: []
+      },
+      "D:\\work\\proj-c": {
+        projectPath: "D:\\work\\proj-c",
+        exists: true,
+        equaxisConfigPath: "",
+        piSettingsPath: "",
+        hasEquaxisConfig: true,
+        hasPiSettings: true,
+        instructions: "",
+        defaultProvider: "openai",
+        defaultModel: "gpt-4.1",
+        defaultPermissionMode: "plan",
+        runtimeProfile: "standard",
+        reliabilityMode: "enforce",
+        worktreeEnabled: true,
+        worktreeLocation: "project-local",
+        env: [],
+        availableModels: []
+      }
+    },
+    sessionsReadImpl: async ({ sessionPath, permissionMode }) => {
+      const target = [sA1, sB1, sC1].find((s) => s.path === sessionPath);
+      return {
+        session: {
+          ...target,
+          ...(permissionMode ? { permissionMode } : {})
+        },
+        messages: [
+          {
+            id: `msg-${target.id}`,
+            role: "assistant",
+            text: `loaded-${target.id}`,
+            timestamp: 100
+          }
+        ],
+        model: undefined,
+        thinkingLevel: "high"
+      };
+    }
+  });
+
+  const prevWindow = globalThis.window;
+  globalThis.window = { equaxis: harness.api };
+
+  try {
+    resetStoreForTest(useDesktopStore, storeEpochs, {
+      cwd: "D:\\work\\proj-a",
+      recentWorkspaces: ["D:\\work\\proj-a"],
+      sessions: [sA1, sB1, sC1],
+      activeSessionId: "sA-1",
+      projectDefaultModel: { provider: "openai", id: "gpt-4.1" },
+      activeModel: { provider: "openai", id: "gpt-4.1" }
+    });
+
+    // 1. 常规跨项目切换 sB1
+    await useDesktopStore.getState().selectSession(sB1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    let state = useDesktopStore.getState();
+    assert.equal(state.cwd, "D:\\work\\proj-b");
+    assert.equal(state.recentWorkspaces[0], "D:\\work\\proj-b");
+    assert.deepEqual(state.projectDefaultModel, {
+      provider: "anthropic",
+      id: "claude-sonnet-4-5"
+    });
+    assert.deepEqual(
+      state.activeModel,
+      { provider: "anthropic", id: "claude-sonnet-4-5" },
+      "detail.model 为空时应回退到目标项目的 projectDefaultModel"
+    );
+    assert.equal(state.permissionMode, "acceptEdits");
+    assert.equal(
+      harness.calls.sessionsRead[0]?.permissionMode,
+      "acceptEdits",
+      "sessionsRead 应透传同步后的目标项目默认权限模式"
+    );
+    assert.equal(state.activeSessionId, "sB-1");
+    assert.equal(harness.calls.sessionsList.length, 0, "selectSession 绝不能调用 refreshWorkspace");
+    assert.ok(harness.calls.switchWorkspace.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.commandsList.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.previewState.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.harnessSnapshot.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.gitStatus.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.fsTree.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.scheduledList.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.projectsList >= 1);
+
+    // 2. keepWorkspace: true 时不切换工作区 cwd
+    await useDesktopStore.getState().selectSession(sA1, { keepWorkspace: true });
+    assert.equal(useDesktopStore.getState().cwd, "D:\\work\\proj-b");
+    assert.equal(useDesktopStore.getState().activeSessionId, "sA-1");
+
+    // 3. 并发快速切换：先发起慢速 sB1，紧接着发起 sC1，旧的 sB1 返回不得覆盖 sC1 状态
+    let resolveRaceB;
+    const raceGateB = new Promise((resolve) => {
+      resolveRaceB = resolve;
+    });
+    const origRead = harness.api.sessionsRead;
+    harness.api.sessionsRead = async ({ sessionPath, permissionMode }) => {
+      if (sessionPath === sB1.path) {
+        await raceGateB;
+      }
+      return await origRead({ sessionPath, permissionMode });
+    };
+
+    const pB = useDesktopStore.getState().selectSession(sB1);
+    const pC = useDesktopStore.getState().selectSession(sC1);
+    await pC;
+    resolveRaceB();
+    await pB;
+
+    state = useDesktopStore.getState();
+    assert.equal(state.activeSessionId, "sC-1");
+    assert.equal(state.cwd, "D:\\work\\proj-c");
+    assert.deepEqual(state.projectDefaultModel, { provider: "openai", id: "gpt-4.1" });
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("e) createSession({ cwd: otherProject }) 跨项目新建保留现有全部会话并同步目标工作区配置", async () => {
+  const { useDesktopStore, storeEpochs } = await loadStoreModule();
+
+  const sA1 = makeSessionInfo("sA-1", "D:\\work\\proj-a");
+  const harness = createStoreMockHarness({
+    allSessions: [sA1],
+    projectConfigs: {
+      "D:\\work\\proj-b": {
+        projectPath: "D:\\work\\proj-b",
+        exists: true,
+        equaxisConfigPath: "",
+        piSettingsPath: "",
+        hasEquaxisConfig: true,
+        hasPiSettings: true,
+        instructions: "",
+        defaultProvider: "anthropic",
+        defaultModel: "claude-sonnet-4-5",
+        defaultPermissionMode: "acceptEdits",
+        runtimeProfile: "standard",
+        reliabilityMode: "enforce",
+        worktreeEnabled: true,
+        worktreeLocation: "project-local",
+        env: [],
+        availableModels: []
+      }
+    }
+  });
+
+  const prevWindow = globalThis.window;
+  globalThis.window = { equaxis: harness.api };
+
+  try {
+    resetStoreForTest(useDesktopStore, storeEpochs, {
+      cwd: "D:\\work\\proj-a",
+      recentWorkspaces: ["D:\\work\\proj-a"],
+      sessions: [sA1],
+      activeSessionId: "sA-1"
+    });
+
+    const created = await useDesktopStore.getState().createSession({ cwd: "D:\\work\\proj-b" });
+    assert.ok(created);
+
+    const state = useDesktopStore.getState();
+    assert.equal(state.cwd, "D:\\work\\proj-b");
+    assert.equal(state.activeSessionId, created.id);
+    assert.equal(state.recentWorkspaces[0], "D:\\work\\proj-b");
+    assert.equal(state.sessions.length, 2, "新建他项目会话时不得丢弃原项目会话");
+    assert.equal(state.sessions[0].id, created.id);
+    assert.equal(state.sessions.some((s) => s.id === "sA-1"), true);
+    assert.deepEqual(state.projectDefaultModel, {
+      provider: "anthropic",
+      id: "claude-sonnet-4-5"
+    });
+    assert.deepEqual(state.activeModel, {
+      provider: "anthropic",
+      id: "claude-sonnet-4-5"
+    });
+    assert.equal(state.permissionMode, "acceptEdits");
+    assert.equal(harness.calls.sessionsCreate[0]?.cwd, "D:\\work\\proj-b");
+    assert.deepEqual(harness.calls.switchWorkspace, ["D:\\work\\proj-b"]);
+    assert.ok(harness.calls.projectConfigGet.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.commandsList.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.previewState.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.gitStatus.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.fsTree.includes("D:\\work\\proj-b"));
+    assert.ok(harness.calls.harnessSnapshot.includes("D:\\work\\proj-b"));
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("f) reassignSession、createUnassignedSession、ws-reconnected 与 removeProject 删除当前项目自动切换", async () => {
+  const { useDesktopStore, storeEpochs } = await loadStoreModule();
+
+  const sScratch = makeSessionInfo("s-scratch-1", "C:\\Users\\demo\\.equaxis\\scratch-sessions", {
+    path: "C:\\Users\\demo\\.equaxis\\scratch-sessions\\s-scratch-1.jsonl"
+  });
+  const sB1 = makeSessionInfo("sB-1", "D:\\work\\proj-b");
+
+  const harness = createStoreMockHarness({
+    allSessions: [sScratch, sB1],
+    registeredProjects: [
+      { id: "pa", name: "ProjA", path: "D:\\work\\proj-a", exists: true, pinned: false, lastOpenedAt: 3, addedAt: 1, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 0 },
+      { id: "pmissing", name: "Gone", path: "D:\\work\\gone", exists: false, pinned: true, lastOpenedAt: 4, addedAt: 1, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 0 },
+      { id: "pb", name: "ProjB", path: "D:\\work\\proj-b", exists: true, pinned: false, lastOpenedAt: 2, addedAt: 2, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 1 }
+    ]
+  });
+
+  const listeners = {};
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    equaxis: harness.api,
+    addEventListener: (event, fn) => {
+      listeners[event] = fn;
+    },
+    matchMedia: () => ({ addEventListener: () => {} })
+  };
+
+  try {
+    // 触发 initDesktop 注册 ws-reconnected 监听（模拟重连）
+    await useDesktopStore.getState().initDesktop();
+    assert.equal(typeof listeners["equaxis:ws-reconnected"], "function");
+
+    resetStoreForTest(useDesktopStore, storeEpochs, {
+      cwd: "D:\\work\\proj-a",
+      recentWorkspaces: ["D:\\work\\proj-a", "D:\\work\\proj-b"],
+      registeredProjects: [
+        { id: "pa", name: "ProjA", path: "D:\\work\\proj-a", exists: true, pinned: false, lastOpenedAt: 3, addedAt: 1, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 0 },
+        { id: "pmissing", name: "Gone", path: "D:\\work\\gone", exists: false, pinned: true, lastOpenedAt: 4, addedAt: 1, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 0 },
+        { id: "pb", name: "ProjB", path: "D:\\work\\proj-b", exists: true, pinned: false, lastOpenedAt: 2, addedAt: 2, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 1 }
+      ],
+      sessions: [sScratch, sB1],
+      activeSessionId: "s-scratch-1",
+      activeSessionPath: sScratch.path,
+      activeSessionCwd: sScratch.cwd
+    });
+
+    // 1. reassignSession 立即更新本地 sessions 及当前活跃会话路径与 cwd
+    await useDesktopStore.getState().reassignSession("s-scratch-1", "D:\\work\\proj-b");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    let state = useDesktopStore.getState();
+    const moved = state.sessions.find((s) => s.id === "s-scratch-1");
+    assert.equal(moved?.cwd, "D:\\work\\proj-b");
+    assert.equal(state.activeSessionCwd, "D:\\work\\proj-b");
+    assert.equal(state.activeSessionPath, moved?.path);
+    assert.ok(harness.calls.sessionsReassign.length === 1);
+    assert.ok(harness.calls.projectsList >= 1);
+
+    // 2. createUnassignedSession 将新临时会话插入 sessions 头部并缓存消息
+    const createdUnassigned = await useDesktopStore.getState().createUnassignedSession();
+    assert.ok(createdUnassigned);
+    state = useDesktopStore.getState();
+    assert.equal(state.sessions[0].id, createdUnassigned.id);
+    assert.equal(state.activeSessionId, createdUnassigned.id);
+    assert.equal(state.messagesBySession[createdUnassigned.id]?.length, 1);
+
+    // 3. equaxis:ws-reconnected 全量刷新会话列表与项目列表
+    const listBeforeReconnect = harness.calls.sessionsList.length;
+    const projBeforeReconnect = harness.calls.projectsList;
+    listeners["equaxis:ws-reconnected"]();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(harness.calls.sessionsList.length > listBeforeReconnect);
+    assert.equal(harness.calls.sessionsList[harness.calls.sessionsList.length - 1], undefined);
+    assert.ok(harness.calls.projectsList > projBeforeReconnect);
+
+    // 4. deleteSession 秒删后触发 refreshProjects
+    const projBeforeDelete = harness.calls.projectsList;
+    await useDesktopStore.getState().deleteSession(createdUnassigned.id);
+    state = useDesktopStore.getState();
+    assert.equal(state.sessions.some((s) => s.id === createdUnassigned.id), false);
+    assert.equal(state.activeSessionId, null);
+    assert.ok(harness.calls.projectsList > projBeforeDelete);
+
+    // 5. removeProject 删除当前活跃项目（且大小写/斜杠不一致）时，跳过失效项目自动切往剩余首个存在项目 ProjB
+    await useDesktopStore.getState().removeProject("d:/work/proj-a/");
+    state = useDesktopStore.getState();
+    assert.equal(state.cwd, "D:\\work\\proj-b");
+    assert.equal(
+      state.registeredProjects.some((p) => p.path === "D:\\work\\proj-a"),
+      false
+    );
+    assert.equal(state.recentWorkspaces[0], "D:\\work\\proj-b");
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});

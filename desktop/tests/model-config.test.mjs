@@ -10,6 +10,8 @@ const {
   deleteModelProvider,
   getModelsConfigSnapshot,
   maskApiKey,
+  readConfiguredProviderIds,
+  readDefaultMainModel,
   readUserDefinedModels,
   testModelProviderConnection,
   updateModelSlot,
@@ -383,4 +385,130 @@ test("DesktopRuntime routes modelsConfigGet, modelsProviderUpsert, modelsSlotUpd
     deleted.providers.some((p) => p.id === "rpc-custom"),
     false
   );
+});
+
+test("readConfiguredProviderIds 与 readDefaultMainModel 正确识别已配置服务商及项目默认模型", (t) => {
+  const { homeDir, cwd } = makeFixtureDirs(t);
+  const modelsJsonPath = path.join(homeDir, ".pi", "agent", "models.json");
+  const authJsonPath = path.join(homeDir, ".pi", "agent", "auth.json");
+  const globalSettingsPath = path.join(homeDir, ".pi", "agent", "settings.json");
+  const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+
+  fs.writeFileSync(
+    modelsJsonPath,
+    JSON.stringify({
+      providers: {
+        magpie: {
+          api: "openai-completions",
+          baseUrl: "https://api.magpie.example/v1",
+          models: [{ id: "auto/deepseek-v4.1-flash" }]
+        }
+      }
+    })
+  );
+  fs.writeFileSync(
+    authJsonPath,
+    JSON.stringify({
+      deepseek: { type: "api_key", key: "sk-ds-123456" },
+      empty: { type: "api_key", key: "   " }
+    })
+  );
+
+  const configured = readConfiguredProviderIds(homeDir, {
+    OPENAI_API_KEY: "sk-openai-env-test"
+  });
+  assert.equal(configured.has("magpie"), true);
+  assert.equal(configured.has("deepseek"), true);
+  assert.equal(configured.has("openai"), true);
+  assert.equal(configured.has("empty"), false);
+
+  fs.writeFileSync(
+    globalSettingsPath,
+    JSON.stringify({ defaultProvider: "deepseek", defaultModel: "deepseek-chat" })
+  );
+  assert.deepEqual(readDefaultMainModel(cwd, homeDir), {
+    provider: "deepseek",
+    id: "deepseek-chat"
+  });
+
+  fs.mkdirSync(path.dirname(projectSettingsPath), { recursive: true });
+  fs.writeFileSync(
+    projectSettingsPath,
+    JSON.stringify({
+      defaultProvider: "magpie",
+      defaultModel: "auto/deepseek-v4.1-flash"
+    })
+  );
+  assert.deepEqual(readDefaultMainModel(cwd, homeDir), {
+    provider: "magpie",
+    id: "auto/deepseek-v4.1-flash"
+  });
+});
+
+test("DesktopRuntime.modelsList 优先保留自定义/默认模型且 sessionsCreate 注入 main 默认模型", async (t) => {
+  const { root, homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const runtime = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: cwd,
+    settingsFile,
+    uiStateFile: path.join(root, "ui-state.json"),
+    schedulesFile: path.join(root, "schedules.json"),
+    scheduleRunsFile: path.join(root, "schedule-runs.json"),
+    connectorPoliciesFile: path.join(root, "connector-policies.json"),
+    hooksGlobalFile: path.join(root, "hooks.json"),
+    mcpServersFile: path.join(root, "mcp.json"),
+    projectsFile: path.join(root, "projects.json"),
+    scratchSessionsDir: path.join(root, "scratch-sessions"),
+    teleportStateDir: path.join(root, "teleport"),
+    userSkillsDir: path.join(root, "skills"),
+    piAgentHomeDir: homeDir
+  });
+  t.after(async () => {
+    await runtime.dispose();
+  });
+
+  await runtime.invokeRpc("modelsProviderUpsert", {
+    cwd,
+    provider: {
+      id: "magpie",
+      name: "magpie",
+      api: "openai-completions",
+      baseUrl: "https://magpie.example/v1",
+      apiKey: "sk-magpie-test-1234",
+      models: [
+        {
+          id: "auto/deepseek-v4.1-flash",
+          name: "DeepSeek V4.1 Flash · routing",
+          reasoning: true,
+          input: ["text"]
+        }
+      ]
+    }
+  });
+
+  await runtime.invokeRpc("modelsSlotUpdate", {
+    cwd,
+    slotId: "main",
+    provider: "magpie",
+    model: "auto/deepseek-v4.1-flash"
+  });
+
+  const models = await runtime.invokeRpc("modelsList");
+  assert.ok(models.length > 0);
+  assert.equal(models[0].provider, "magpie");
+  assert.equal(models[0].id, "auto/deepseek-v4.1-flash");
+
+  const created = await runtime.invokeRpc("sessionsCreate", { cwd });
+  assert.deepEqual(created.model, {
+    provider: "magpie",
+    id: "auto/deepseek-v4.1-flash"
+  });
+
+  const readBack = await runtime.invokeRpc("sessionsRead", {
+    sessionPath: created.session.path
+  });
+  assert.deepEqual(readBack.model, {
+    provider: "magpie",
+    id: "auto/deepseek-v4.1-flash"
+  });
 });

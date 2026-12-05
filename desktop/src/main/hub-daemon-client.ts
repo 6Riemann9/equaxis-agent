@@ -392,7 +392,10 @@ export class HubDaemonClient {
       return null;
     }
 
-    const port = this.explicitPort ?? Number(diskState.port ?? 0);
+    const port =
+      this.explicitPort && this.explicitPort > 0
+        ? this.explicitPort
+        : Number(diskState.port ?? 0);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       return null;
     }

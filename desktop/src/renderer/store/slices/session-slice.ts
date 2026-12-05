@@ -23,6 +23,7 @@ import {
 import { persistPaneLayout } from "./layout-slice";
 import {
   makeLocalId,
+  normalizeClientPath,
   storeEpochs,
   type DesktopSliceCreator,
   type DesktopStoreState,
@@ -263,6 +264,84 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     });
   };
 
+  /**
+   * 跨项目切换或跨项目新建会话后同步拉取目标项目的配置、模型、命令、预览与治理快照，
+   * 通过工作区世代与活跃会话校验防止并发切换时的过期响应污染状态（且不调用 refreshWorkspace）。
+   */
+  const syncTargetWorkspaceContext = async (params: {
+    targetCwd: string;
+    swEpoch: number;
+    sEpoch?: number;
+    sessionId?: string;
+    overrideActiveModel?: boolean;
+  }): Promise<{ aborted: boolean; appliedPermissionMode: boolean }> => {
+    const { targetCwd, swEpoch, sEpoch, sessionId, overrideActiveModel } = params;
+    const api = getDesktopClient();
+    const isStale = () =>
+      storeEpochs.workspace !== swEpoch ||
+      (sEpoch !== undefined && storeEpochs.sessionSelect !== sEpoch) ||
+      (sessionId !== undefined && get().activeSessionId !== sessionId) ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(targetCwd);
+
+    const [projCfg] = await Promise.all([
+      typeof api.projectConfigGet === "function"
+        ? api.projectConfigGet({ projectPath: targetCwd }).catch(() => null)
+        : Promise.resolve(null),
+      get().refreshModels()
+    ]);
+    if (isStale()) {
+      return { aborted: true, appliedPermissionMode: false };
+    }
+
+    const nextDefault =
+      projCfg?.defaultProvider && projCfg?.defaultModel
+        ? { provider: projCfg.defaultProvider, id: projCfg.defaultModel }
+        : null;
+    set({
+      projectDefaultModel: nextDefault,
+      ...(nextDefault && overrideActiveModel ? { activeModel: nextDefault } : {})
+    });
+
+    let appliedPermissionMode = false;
+    if (projCfg?.defaultPermissionMode) {
+      const sandboxed = Boolean(get().bootstrap?.sandboxed);
+      if (projCfg.defaultPermissionMode !== "bypass" || sandboxed) {
+        await get().setPermissionMode(projCfg.defaultPermissionMode);
+        appliedPermissionMode = true;
+      }
+      if (isStale()) {
+        return { aborted: true, appliedPermissionMode };
+      }
+    }
+
+    void get().refreshGit(targetCwd);
+    void get().refreshFileTree(targetCwd);
+    void get().refreshScheduled(targetCwd);
+    void get().refreshGovernance(targetCwd);
+    void get().refreshProjects();
+    if (typeof api.commandsList === "function") {
+      void api
+        .commandsList({ cwd: targetCwd })
+        .then((slashCommands) => {
+          if (!isStale()) {
+            set({ slashCommands });
+          }
+        })
+        .catch(() => undefined);
+    }
+    if (typeof api.previewState === "function") {
+      void api
+        .previewState({ cwd: targetCwd })
+        .then((previewState) => {
+          if (!isStale()) {
+            set({ previewState });
+          }
+        })
+        .catch(() => undefined);
+    }
+    return { aborted: false, appliedPermissionMode };
+  };
+
   const enqueueDeltaEvent = (
     event: Extract<AgentStreamEvent, { type: "text_delta" | "thinking_delta" | "tool_update" }>
   ) => {
@@ -402,6 +481,60 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       }));
     },
 
+    /** 全量拉取跨项目会话与未归属会话列表 */
+    refreshSessions: async () => {
+      try {
+        const sessions = await getDesktopClient().sessionsList();
+        if (Array.isArray(sessions)) {
+          set({ sessions });
+        }
+      } catch {
+        // 后台刷新失败时保留已有会话缓存
+      }
+    },
+
+    /** 将指定会话重绑迁移到目标项目目录并即时同步本地 Store 与项目统计 */
+    reassignSession: async (sessionId, targetCwd) => {
+      const trimmedId = sessionId.trim();
+      const trimmedCwd = targetCwd.trim();
+      if (!trimmedId || !trimmedCwd) return;
+      const res = await getDesktopClient().sessionsReassign({
+        sessionId: trimmedId,
+        targetCwd: trimmedCwd
+      });
+      if (res?.session) {
+        set((state) => {
+          const exists = state.sessions.some((s) => s.id === trimmedId);
+          const nextSessions = exists
+            ? state.sessions.map((s) =>
+                s.id === trimmedId
+                  ? {
+                      ...s,
+                      cwd: res.session.cwd,
+                      path: res.session.path,
+                      name: res.session.name || s.name,
+                      branch: res.session.branch ?? s.branch,
+                      updatedAt: res.session.updatedAt || s.updatedAt
+                    }
+                  : s
+              )
+            : [res.session, ...state.sessions];
+          const isActive = state.activeSessionId === trimmedId;
+          return {
+            sessions: nextSessions,
+            ...(isActive
+              ? {
+                  activeSessionPath: res.session.path,
+                  activeSessionCwd: res.session.cwd
+                }
+              : {})
+          };
+        });
+      }
+      void get().refreshSessions();
+      void get().refreshProjects();
+    },
+
     selectSession: async (session, opts) => {
       flushPendingDeltas();
       const api = getDesktopClient();
@@ -458,6 +591,13 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
 
       const wEpoch = storeEpochs.workspace;
       const sEpoch = ++storeEpochs.sessionSelect;
+      const shouldSwitchWorkspace = Boolean(
+        !opts?.keepWorkspace &&
+          session.cwd &&
+          normalizeClientPath(session.cwd) !== normalizeClientPath(get().cwd)
+      );
+      let expectedWorkspaceEpoch = wEpoch;
+      let appliedWorkspacePermissionMode = false;
 
       set((state) => {
         const meta = state.sessionMeta[session.id];
@@ -484,13 +624,28 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         };
       });
 
-      if (!opts?.keepWorkspace && session.cwd && session.cwd !== get().cwd) {
+      if (shouldSwitchWorkspace && session.cwd) {
+        const targetCwd = session.cwd;
         const swEpoch = ++storeEpochs.workspace;
+        expectedWorkspaceEpoch = swEpoch;
         storeEpochs.gitRefresh += 1;
         storeEpochs.fileTreeRefresh += 1;
         storeEpochs.governanceRefresh += 1;
-        set({ cwd: session.cwd });
-        await api.switchWorkspace?.({ cwd: session.cwd }).catch(() => undefined);
+        set((state) => ({
+          cwd: targetCwd,
+          recentWorkspaces: [
+            targetCwd,
+            ...state.recentWorkspaces.filter(
+              (p) => normalizeClientPath(p) !== normalizeClientPath(targetCwd)
+            )
+          ].slice(0, 8),
+          previewFile: null,
+          activeEditorPath: null
+        }));
+
+        if (typeof api.switchWorkspace === "function") {
+          await api.switchWorkspace({ cwd: targetCwd }).catch(() => undefined);
+        }
         if (
           storeEpochs.workspace !== swEpoch ||
           storeEpochs.sessionSelect !== sEpoch ||
@@ -498,18 +653,30 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         ) {
           return;
         }
-        void get().refreshGit(session.cwd);
-        void get().refreshFileTree(session.cwd);
-        void get().refreshScheduled(session.cwd);
+
+        const syncRes = await syncTargetWorkspaceContext({
+          targetCwd,
+          swEpoch,
+          sEpoch,
+          sessionId: session.id,
+          overrideActiveModel: true
+        });
+        if (syncRes.aborted) {
+          return;
+        }
+        appliedWorkspacePermissionMode = syncRes.appliedPermissionMode;
       }
 
       try {
+        const readPermissionMode = appliedWorkspacePermissionMode
+          ? get().permissionMode
+          : session.permissionMode;
         const detail = await api.sessionsRead({
           sessionPath: session.path,
-          permissionMode: session.permissionMode
+          permissionMode: readPermissionMode
         });
         if (
-          (session.cwd === get().cwd ? false : storeEpochs.workspace !== wEpoch) ||
+          storeEpochs.workspace !== expectedWorkspaceEpoch ||
           storeEpochs.sessionSelect !== sEpoch ||
           get().activeSessionId !== session.id
         ) {
@@ -526,7 +693,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           return {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
-            activeModel: detail.model ?? state.activeModel,
+            activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
             thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
             permissionMode: detail.session.permissionMode ?? state.permissionMode
           };
@@ -647,6 +814,23 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       const cwd = opts?.cwd?.trim() || get().cwd;
       if (!cwd) return null;
       const api = getDesktopClient();
+      const isCrossProject = normalizeClientPath(cwd) !== normalizeClientPath(get().cwd);
+
+      // 跨项目新建会话前先更新最近工作区并在后端授权切换到目标项目
+      if (isCrossProject) {
+        set((state) => ({
+          recentWorkspaces: [
+            cwd,
+            ...state.recentWorkspaces.filter(
+              (p) => normalizeClientPath(p) !== normalizeClientPath(cwd)
+            )
+          ].slice(0, 8)
+        }));
+        if (typeof api.switchWorkspace === "function") {
+          await api.switchWorkspace({ cwd }).catch(() => undefined);
+        }
+      }
+
       const { executionEnv, selectedSshHost, permissionMode } = get();
       const detail = await api.sessionsCreate({
         cwd,
@@ -656,6 +840,15 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         executionEnv,
         ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
       });
+
+      const targetCwd = detail.session.cwd || cwd;
+      const swEpoch = isCrossProject ? ++storeEpochs.workspace : storeEpochs.workspace;
+      if (isCrossProject) {
+        storeEpochs.gitRefresh += 1;
+        storeEpochs.fileTreeRefresh += 1;
+        storeEpochs.governanceRefresh += 1;
+        storeEpochs.sessionSelect += 1;
+      }
 
       set((state) => {
         const nextSessions = [
@@ -675,18 +868,35 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           sessions: nextSessions,
           activeSessionId: detail.session.id,
           activeSessionPath: detail.session.path,
-          activeSessionCwd: detail.session.cwd || state.cwd,
+          activeSessionCwd: targetCwd || state.cwd,
           sidebarView: "sessions",
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
-          activeModel: detail.model ?? state.activeModel,
+          activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
           thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
-          cwd: detail.session.cwd || state.cwd
+          cwd: targetCwd || state.cwd,
+          ...(isCrossProject
+            ? {
+                previewFile: null,
+                activeEditorPath: null
+              }
+            : {})
         };
       });
 
+      if (isCrossProject && targetCwd) {
+        await syncTargetWorkspaceContext({
+          targetCwd,
+          swEpoch,
+          sessionId: detail.session.id,
+          overrideActiveModel: !detail.model
+        });
+      } else {
+        void get().refreshProjects();
+      }
+
       if (opts?.isolatedWorktree) {
-        await get().refreshWorkspace(detail.session.cwd || cwd);
+        await get().refreshWorkspace(targetCwd);
       }
 
       return detail.session;
@@ -714,6 +924,9 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
           activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
           activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
+          activeModel: isRemovingActive
+            ? state.projectDefaultModel ?? state.activeModel
+            : state.activeModel,
           splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId
         };
       });
@@ -730,15 +943,21 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
       });
       set((state) => {
+        const nextSessions = [
+          detail.session,
+          ...state.sessions.filter((s) => s.id !== detail.session.id)
+        ];
         const cache = commitSessionCacheUpdate({
           state,
           sessionId: detail.session.id,
           messages: detail.messages,
           touch: true,
           prune: true,
-          activeSessionId: detail.session.id
+          activeSessionId: detail.session.id,
+          sessions: nextSessions
         });
         return {
+          sessions: nextSessions,
           activeSessionId: detail.session.id,
           activeSessionPath: detail.session.path,
           activeSessionCwd: detail.session.cwd || state.cwd,
@@ -746,7 +965,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           settingsOpen: false,
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
-          activeModel: detail.model ?? state.activeModel,
+          activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
           thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel
         };
       });

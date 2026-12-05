@@ -97,15 +97,10 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         if (curCwd) {
           void get().refreshGovernance(curCwd);
           void get().refreshGit(curCwd);
-          void api
-            .sessionsList({ cwd: curCwd })
-            .then((sessions) => {
-              if (get().cwd === curCwd) {
-                set({ sessions });
-              }
-            })
-            .catch(() => undefined);
         }
+        // WS 重连后全量同步跨项目会话列表与各项目统计信息
+        void get().refreshSessions();
+        void get().refreshProjects();
         const activeId = get().activeSessionId;
         const activePath = get().activeSessionPath;
         if (activeId && activePath) {
@@ -153,8 +148,16 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         ]);
 
       const initialCwd = bootstrap.defaultCwd || "";
+      const projCfg = initialCwd
+        ? await api.projectConfigGet({ projectPath: initialCwd }).catch(() => null)
+        : null;
+      const projectDefaultModel =
+        projCfg?.defaultProvider && projCfg?.defaultModel
+          ? { provider: projCfg.defaultProvider, id: projCfg.defaultModel }
+          : null;
       const defaultModel =
-        models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null;
+        projectDefaultModel ??
+        (models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null);
 
       if (serverSettings) {
         const resolved = applySettingsToDom(serverSettings);
@@ -194,6 +197,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         registeredProjects,
         settingsSelectedProject: registeredProjects[0]?.path ?? (initialCwd || null),
         models,
+        projectDefaultModel,
         activeModel: defaultModel,
         sessionMeta: sessionMeta ?? {},
         sshHosts: sshHosts ?? [],

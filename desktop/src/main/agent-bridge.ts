@@ -40,7 +40,11 @@ import {
   type EventCursorQueryResult,
   type HubSessionSummary
 } from "./hub-daemon-client.js";
-import { readUserDefinedModels } from "./model-config-service.js";
+import {
+  readConfiguredProviderIds,
+  readDefaultMainModel,
+  readUserDefinedModels
+} from "./model-config-service.js";
 import type { NativeClient } from "./native-client.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import {
@@ -442,6 +446,7 @@ export interface AgentBridgeOptions {
   services: EquaxisServices;
   connectorPoliciesFile?: string;
   settingsFile?: string;
+  piAgentHomeDir?: string;
   cliPath?: string;
   defaultBackendKind?: AgentBackendKind | string;
   backendFactory?: AgentBackendFactory;
@@ -475,6 +480,7 @@ export class AgentBridge {
   private readonly sessionBackendKinds = new Map<string, string>();
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
+  private readonly piAgentHomeDir?: string;
   private readonly cliPathOverride?: string;
   private readonly defaultBackendKind: string;
   private readonly defaultBackendKindExplicit: boolean;
@@ -500,6 +506,7 @@ export class AgentBridge {
     this.services = options.services;
     this.connectorPoliciesFile = options.connectorPoliciesFile ?? defaultConnectorPoliciesPath();
     this.settingsFile = options.settingsFile ?? defaultSettingsPath();
+    this.piAgentHomeDir = options.piAgentHomeDir;
     this.cliPathOverride = options.cliPath;
     this.defaultBackendKindExplicit = options.defaultBackendKind !== undefined;
     this.defaultBackendKind = options.defaultBackendKind ?? "pi";
@@ -846,6 +853,7 @@ export class AgentBridge {
         });
       }
       const runtime = this.runtimes.get(inMem.id);
+      const rememberedModel = this.sessionModels.get(inMem.id);
       return {
         session: {
           id: inMem.id,
@@ -860,7 +868,10 @@ export class AgentBridge {
           isRunning: Boolean(runtime?.isRunning),
           permissionMode: this.getSessionPermissionMode(inMem.id)
         },
-        messages: []
+        messages: [],
+        ...(rememberedModel
+          ? { model: { provider: rememberedModel.provider, id: rememberedModel.modelId } }
+          : {})
       };
     }
 
@@ -889,6 +900,12 @@ export class AgentBridge {
 
     const runtime = this.runtimes.get(id);
     const branch = await this.resolveBranchSafe(cwd);
+    const rememberedModel = !projection.model ? this.sessionModels.get(id) : undefined;
+    const resolvedModel = projection.model
+      ? { provider: projection.model.provider, id: projection.model.modelId }
+      : rememberedModel
+        ? { provider: rememberedModel.provider, id: rememberedModel.modelId }
+        : undefined;
 
     return {
       session: {
@@ -905,9 +922,7 @@ export class AgentBridge {
         permissionMode: this.getSessionPermissionMode(id)
       },
       messages,
-      model: projection.model
-        ? { provider: projection.model.provider, id: projection.model.modelId }
-        : undefined,
+      model: resolvedModel,
       thinkingLevel: projection.thinkingLevel
     };
   }
@@ -987,6 +1002,14 @@ export class AgentBridge {
     this.authorizedSessionPaths.add(path.resolve(sessionPath));
     this.inMemorySessions.set(id, record);
 
+    const defaultMain = readDefaultMainModel(targetCwd, this.piAgentHomeDir);
+    if (defaultMain) {
+      this.sessionModels.set(id, {
+        provider: defaultMain.provider,
+        modelId: defaultMain.id
+      });
+    }
+
     return {
       session: {
         ...record,
@@ -994,7 +1017,8 @@ export class AgentBridge {
         firstMessage: "",
         isRunning: false
       },
-      messages: []
+      messages: [],
+      ...(defaultMain ? { model: { provider: defaultMain.provider, id: defaultMain.id } } : {})
     };
   }
 
@@ -1558,8 +1582,9 @@ export class AgentBridge {
     runtime.thinkingLevel = params.level;
   }
 
-  async modelsList(): Promise<ModelDescriptor[]> {
+  async modelsList(opts?: { cwd?: string }): Promise<ModelDescriptor[]> {
     const merged = new Map<string, ModelDescriptor>();
+    const homeDir = this.piAgentHomeDir ?? os.homedir();
     const addModel = (m: ModelDescriptor) => {
       const key = `${m.provider}::${m.id}`;
       const prev = merged.get(key);
@@ -1597,9 +1622,11 @@ export class AgentBridge {
     if (!loadedFromRuntime) {
       try {
         const modelSlots = await importRepoModule<{
-          loadModelCatalog: () => Map<string, Map<string, { name?: string | null }>>;
+          loadModelCatalog: (
+            homeDir?: string
+          ) => Map<string, Map<string, { name?: string | null }>>;
         }>("src/model-slots.mjs", this.repoRoot);
-        const catalog = modelSlots.loadModelCatalog();
+        const catalog = modelSlots.loadModelCatalog(homeDir);
         for (const [provider, models] of catalog.entries()) {
           for (const [id, info] of models.entries()) {
             addModel({
@@ -1615,11 +1642,53 @@ export class AgentBridge {
     }
 
     // 始终叠加用户最新在 ~/.pi/agent/models.json 新增/修改的自定义模型（无需重启运行中 Agent）
-    for (const userModel of readUserDefinedModels()) {
+    const userModels = readUserDefinedModels(homeDir);
+    const userDefinedKeys = new Set<string>();
+    for (const userModel of userModels) {
+      userDefinedKeys.add(`${userModel.provider}::${userModel.id}`);
       addModel(userModel);
     }
 
-    return [...merged.values()].slice(0, 260);
+    // 读取已完成配置的服务商与工作区默认主模型，确保默认模型与自定义模型永不被尾部截断丢弃
+    const configuredProviders = readConfiguredProviderIds(homeDir);
+    const defaultMain = readDefaultMainModel(opts?.cwd, homeDir);
+    if (defaultMain) {
+      const defaultKey = `${defaultMain.provider}::${defaultMain.id}`;
+      if (!merged.has(defaultKey)) {
+        addModel({
+          provider: defaultMain.provider,
+          id: defaultMain.id,
+          name: defaultMain.id
+        });
+      }
+    }
+
+    const defaultModels: ModelDescriptor[] = [];
+    const configuredCustomModels: ModelDescriptor[] = [];
+    const configuredBuiltinModels: ModelDescriptor[] = [];
+    const unconfiguredModels: ModelDescriptor[] = [];
+
+    for (const item of merged.values()) {
+      if (defaultMain && item.provider === defaultMain.provider && item.id === defaultMain.id) {
+        defaultModels.push(item);
+        continue;
+      }
+      const key = `${item.provider}::${item.id}`;
+      if (userDefinedKeys.has(key)) {
+        configuredCustomModels.push(item);
+      } else if (configuredProviders.has(item.provider)) {
+        configuredBuiltinModels.push(item);
+      } else {
+        unconfiguredModels.push(item);
+      }
+    }
+
+    return [
+      ...defaultModels,
+      ...configuredCustomModels,
+      ...configuredBuiltinModels,
+      ...unconfiguredModels.slice(0, 260)
+    ];
   }
 
   async commandsList(params: { cwd: string }): Promise<SlashCommandItem[]> {

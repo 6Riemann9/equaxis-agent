@@ -554,6 +554,109 @@ test("voice-stt: 安全校验、拒绝明文密钥、SSRF 防护、音频限制�
   assert.equal(voiceDictation.appendDictationTranscript("   ", "hello"), "hello");
   const encodedB64 = voiceDictation.arrayBufferToBase64(new Uint8Array([1, 2, 3, 4]).buffer);
   assert.equal(encodedB64, Buffer.from([1, 2, 3, 4]).toString("base64"));
+
+  // 8. 按引擎区分的 STT 语言/模型/CLI/云端服务预设与自动适配辅助函数
+  const browserLangOpts = voiceDictation.getVoiceLanguageOptions("browser-speech", true);
+  const whisperLangOpts = voiceDictation.getVoiceLanguageOptions("local-whisper", true);
+  const cloudLangOpts = voiceDictation.getVoiceLanguageOptions("openai-compatible", true);
+  assert.equal(
+    browserLangOpts.some((item) => item.value === "auto"),
+    false,
+    "浏览器语音下拉不应包含 auto"
+  );
+  assert.equal(
+    whisperLangOpts.some((item) => item.value === "auto"),
+    true,
+    "本地 Whisper 下拉应包含 auto"
+  );
+  assert.equal(
+    cloudLangOpts.some((item) => item.value === "auto"),
+    true,
+    "云端兼容下拉应包含 auto"
+  );
+  assert.equal(browserLangOpts.at(-1)?.value, voiceDictation.VOICE_CUSTOM_OPTION);
+  assert.equal(whisperLangOpts.at(-1)?.value, voiceDictation.VOICE_CUSTOM_OPTION);
+  assert.equal(cloudLangOpts.at(-1)?.value, voiceDictation.VOICE_CUSTOM_OPTION);
+
+  assert.equal(voiceDictation.resolveBrowserSpeechLang("auto"), "zh-CN");
+  assert.equal(voiceDictation.resolveBrowserSpeechLang("AUTO"), "zh-CN");
+  assert.equal(voiceDictation.resolveBrowserSpeechLang(""), "zh-CN");
+  assert.equal(voiceDictation.resolveBrowserSpeechLang("en-US"), "en-US");
+
+  assert.equal(
+    voiceDictation.detectCloudSttPresetId("https://api.openai.com/v1/audio/transcriptions/"),
+    "openai"
+  );
+  assert.equal(
+    voiceDictation.detectCloudSttPresetId("https://api.groq.com/openai/v1/audio/transcriptions"),
+    "groq"
+  );
+  assert.equal(
+    voiceDictation.detectCloudSttPresetId("https://api.siliconflow.cn/v1/audio/transcriptions"),
+    "siliconflow"
+  );
+  assert.equal(
+    voiceDictation.detectCloudSttPresetId("http://127.0.0.1:8000/v1/audio/transcriptions"),
+    "local-server"
+  );
+  assert.equal(
+    voiceDictation.detectCloudSttPresetId("https://stt.internal.example/v1/audio/transcriptions"),
+    voiceDictation.VOICE_CUSTOM_OPTION
+  );
+
+  assert.equal(
+    voiceDictation.resolveModelOnProviderSwitch(
+      "local-whisper",
+      "whisper-1",
+      "https://api.openai.com/v1/audio/transcriptions"
+    ),
+    "base"
+  );
+  assert.equal(
+    voiceDictation.resolveModelOnProviderSwitch(
+      "local-whisper",
+      "large-v3",
+      "https://api.openai.com/v1/audio/transcriptions"
+    ),
+    "large-v3"
+  );
+  assert.equal(
+    voiceDictation.resolveModelOnProviderSwitch(
+      "openai-compatible",
+      "base",
+      "https://api.openai.com/v1/audio/transcriptions"
+    ),
+    "gpt-4o-mini-transcribe"
+  );
+  assert.equal(
+    voiceDictation.resolveModelOnProviderSwitch(
+      "openai-compatible",
+      "base",
+      "https://custom-stt.example/v1/audio/transcriptions"
+    ),
+    "whisper-1"
+  );
+  assert.equal(
+    voiceDictation.getVoiceModelOptions("browser-speech", "openai", true).length,
+    0
+  );
+
+  const envPresetVals = voiceDictation
+    .getVoiceApiKeyEnvOptions(true)
+    .map((o) => o.value)
+    .filter((v) => v !== voiceDictation.VOICE_CUSTOM_OPTION);
+  assert.deepEqual(voiceDictation.resolveSelectOrCustomValue("OPENAI_API_KEY", envPresetVals), {
+    selectValue: "OPENAI_API_KEY",
+    isCustom: false
+  });
+  assert.deepEqual(voiceDictation.resolveSelectOrCustomValue("", envPresetVals), {
+    selectValue: "",
+    isCustom: false
+  });
+  assert.deepEqual(voiceDictation.resolveSelectOrCustomValue("MY_CUSTOM_STT_KEY", envPresetVals), {
+    selectValue: voiceDictation.VOICE_CUSTOM_OPTION,
+    isCustom: true
+  });
 });
 
 test("hooks & RPC: hooks.json 严格校验、日志读取、单源 RPC 注册与 DesktopRuntime 集成", async (t) => {

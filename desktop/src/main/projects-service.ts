@@ -939,7 +939,8 @@ export function deleteSessionFileSafe(
   sessionIndex?: SessionIndexStore
 ): void {
   const { realPath } = assertValidSessionFilePath(sessionPath, piAgentHomeDir);
-  fs.unlinkSync(realPath);
+  // Windows 下刚停止运行中的 Agent 子进程可能短暂占用文件句柄，使用有界重试避免删失败
+  fs.rmSync(realPath, { force: false, maxRetries: 5, retryDelay: 60 });
   if (sessionIndex && !sessionIndex.isClosed()) {
     sessionIndex.removePath(realPath);
   }

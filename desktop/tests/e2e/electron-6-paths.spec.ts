@@ -147,7 +147,7 @@ async function createSessionFromSidebar(window: Page): Promise<string> {
       .locator('[data-testid^="session-row-"]')
       .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid") || ""))
   );
-  await window.locator('aside button:has-text("New session")').first().click();
+  await window.getByTestId("sidebar-new-session-btn").click();
   await expect
     .poll(
       async () => {

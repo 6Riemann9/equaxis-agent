@@ -576,6 +576,77 @@ export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDesc
 }
 
 /**
+ * 读取当前环境与 `~/.pi/agent/` 中已完成配置的服务商 ID 集合（含自定义 `models.json`、
+ * `auth.json` 有效凭据以及内置服务商对应的 API Key 环境变量）。
+ */
+export function readConfiguredProviderIds(
+  homeDir: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
+): Set<string> {
+  const agentDir = path.join(path.resolve(homeDir), ".pi", "agent");
+  const modelsDoc = readUserModelsDoc(path.join(agentDir, "models.json"));
+  const authDoc = readAuthDoc(path.join(agentDir, "auth.json"));
+  const configured = new Set<string>();
+
+  for (const id of Object.keys(modelsDoc.providers)) {
+    if (id.trim()) {
+      configured.add(id.trim());
+    }
+  }
+
+  for (const id of Object.keys(authDoc)) {
+    if (
+      PROVIDER_ID_RE.test(id) &&
+      resolveProviderCredential(id, authDoc, modelsDoc.providers[id], env).hasApiKey
+    ) {
+      configured.add(id);
+    }
+  }
+
+  for (const meta of BUILTIN_PROVIDERS) {
+    const envVar = meta.envVarName;
+    if (envVar && typeof env[envVar] === "string" && env[envVar]!.trim()) {
+      configured.add(meta.id);
+    }
+  }
+
+  for (const [id, envVar] of Object.entries(ADDITIONAL_ENV_VARS)) {
+    if (envVar && typeof env[envVar] === "string" && env[envVar]!.trim()) {
+      configured.add(id);
+    }
+  }
+
+  return configured;
+}
+
+/**
+ * 读取主默认模型配置（优先读取项目 `.pi/settings.json`，缺失或未设置时回落 `~/.pi/agent/settings.json`）。
+ */
+export function readDefaultMainModel(
+  cwd?: string,
+  homeDir: string = os.homedir()
+): { provider: string; id: string } | null {
+  const candidates: string[] = [];
+  if (cwd && cwd.trim()) {
+    candidates.push(path.join(path.resolve(cwd), ".pi", "settings.json"));
+  }
+  candidates.push(path.join(path.resolve(homeDir), ".pi", "agent", "settings.json"));
+
+  for (const filePath of candidates) {
+    const settings = readJsonObjectSafe(filePath);
+    if (!settings) continue;
+    const provider =
+      typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+    const id = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+    if (provider && id) {
+      return { provider, id };
+    }
+  }
+
+  return null;
+}
+
+/**
  * 聚合内置目录、`models.json`、`auth.json`、环境变量与核心层模型槽位配置。
  */
 export async function getModelsConfigSnapshot(

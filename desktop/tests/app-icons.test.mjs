@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import {
   buildAppIconSvg,
   encodeIcns,
@@ -140,4 +142,175 @@ test("encodeIco / encodeIcns / buildAppIconSvg 纯函数行为与缺失图标门
   const noLinuxIconPkg = structuredClone(desktopPkg);
   delete noLinuxIconPkg.build.linux.icon;
   assert.throws(() => verifyDesktopBuildConfig(noLinuxIconPkg), /linux\.icon/);
+});
+
+test("buildWindowsAumidRegistryCommands 与 registerWindowsAppUserModelMetadata 正确校验参数并调用 reg.exe", async (t) => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-aumid-test-"));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+
+  const electronStubPlugin = {
+    name: "electron-stub",
+    setup(buildApi) {
+      buildApi.onResolve({ filter: /^electron$/ }, () => ({
+        path: "electron",
+        namespace: "electron-stub"
+      }));
+      buildApi.onLoad({ filter: /.*/, namespace: "electron-stub" }, () => ({
+        contents:
+          "export const nativeImage = { createEmpty: () => ({ isEmpty: () => true }), createFromPath: () => ({ isEmpty: () => true }), createFromBuffer: () => ({ isEmpty: () => true }) };",
+        loader: "js"
+      }));
+    }
+  };
+
+  await build({
+    entryPoints: {
+      "windows-aumid": path.join(desktopRoot, "src", "main", "windows-aumid.ts"),
+      "app-icons": path.join(desktopRoot, "src", "main", "app-icons.ts")
+    },
+    outdir: outDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    plugins: [electronStubPlugin],
+    logLevel: "silent"
+  });
+
+  const {
+    buildWindowsAumidRegistryCommands,
+    registerWindowsAppUserModelMetadata,
+    resolveWindowsRelaunchCommand
+  } = await import(pathToFileURL(path.join(outDir, "windows-aumid.mjs")).href);
+  const { resolveNotificationIconPath } = await import(
+    pathToFileURL(path.join(outDir, "app-icons.mjs")).href
+  );
+
+  // 1. 生成包含 DisplayName、IconUri、IconBackgroundColor 的命令参数
+  const withIconCmds = buildWindowsAumidRegistryCommands({
+    appUserModelId: "dev.equaxis.desktop.live",
+    displayName: "Equaxis Desktop",
+    iconPath: "D:\\test\\equaxis-agent\\desktop\\dist\\main\\assets\\icon-256.png"
+  });
+  assert.deepEqual(withIconCmds, [
+    [
+      "add",
+      "HKCU\\Software\\Classes\\AppUserModelId\\dev.equaxis.desktop.live",
+      "/v",
+      "DisplayName",
+      "/t",
+      "REG_SZ",
+      "/d",
+      "Equaxis Desktop",
+      "/f"
+    ],
+    [
+      "add",
+      "HKCU\\Software\\Classes\\AppUserModelId\\dev.equaxis.desktop.live",
+      "/v",
+      "IconUri",
+      "/t",
+      "REG_SZ",
+      "/d",
+      "D:\\test\\equaxis-agent\\desktop\\dist\\main\\assets\\icon-256.png",
+      "/f"
+    ],
+    [
+      "add",
+      "HKCU\\Software\\Classes\\AppUserModelId\\dev.equaxis.desktop.live",
+      "/v",
+      "IconBackgroundColor",
+      "/t",
+      "REG_SZ",
+      "/d",
+      "0",
+      "/f"
+    ]
+  ]);
+
+  // 2. 无 iconPath 时仅写入 DisplayName
+  const displayOnlyCmds = buildWindowsAumidRegistryCommands({
+    appUserModelId: "dev.equaxis.desktop",
+    displayName: "Equaxis Desktop"
+  });
+  assert.equal(displayOnlyCmds.length, 1);
+
+  // 3. 拒绝非法 AUMID 与空显示名称
+  for (const badId of ["", "bad id", "a\\b", "dev.equaxis&calc", "../foo"]) {
+    assert.throws(
+      () =>
+        buildWindowsAumidRegistryCommands({
+          appUserModelId: badId,
+          displayName: "Equaxis Desktop"
+        }),
+      /Invalid Windows AppUserModelId/
+    );
+  }
+  assert.throws(
+    () =>
+      buildWindowsAumidRegistryCommands({
+        appUserModelId: "dev.equaxis.desktop.live",
+        displayName: "   "
+      }),
+    /displayName/
+  );
+
+  // 4. mock execFileImpl 验证按序执行与异常安全降级
+  const recordedCalls = [];
+  const ok = await registerWindowsAppUserModelMetadata({
+    appUserModelId: "dev.equaxis.desktop.live",
+    displayName: "Equaxis Desktop",
+    iconPath: "C:\\Equaxis\\icon-256.png",
+    execFileImpl: async (file, args, options) => {
+      recordedCalls.push({ file, args, options });
+    }
+  });
+  assert.equal(ok, true);
+  assert.equal(recordedCalls.length, 3);
+  assert.equal(recordedCalls[0].file, "reg.exe");
+  assert.equal(recordedCalls[0].options.windowsHide, true);
+
+  const failed = await registerWindowsAppUserModelMetadata({
+    appUserModelId: "dev.equaxis.desktop.live",
+    displayName: "Equaxis Desktop",
+    iconPath: "C:\\Equaxis\\icon-256.png",
+    execFileImpl: async () => {
+      throw new Error("reg access denied");
+    }
+  });
+  assert.equal(failed, false);
+
+  // 5. 验证 resolveNotificationIconPath 在非 ASAR 源码目录返回实际存在的 icon-256.png
+  const resolvedPng = resolveNotificationIconPath(path.join(desktopRoot, "src", "main"), outDir);
+  assert.ok(resolvedPng && fs.existsSync(resolvedPng));
+  assert.equal(path.basename(resolvedPng), "icon-256.png");
+
+  // 6. 验证 resolveWindowsRelaunchCommand 三种分支
+  assert.equal(
+    resolveWindowsRelaunchCommand({
+      envCommand: 'wscript.exe //Nologo "C:\\Users\\demo\\.equaxis\\launcher\\launch-equaxis-live.vbs"',
+      isPackaged: false,
+      execPath: "C:\\electron.exe",
+      mainEntryPath: "C:\\index.mjs"
+    }),
+    'wscript.exe //Nologo "C:\\Users\\demo\\.equaxis\\launcher\\launch-equaxis-live.vbs"'
+  );
+  assert.equal(
+    resolveWindowsRelaunchCommand({
+      isPackaged: true,
+      execPath: "C:\\Program Files\\Equaxis Desktop\\Equaxis Desktop.exe",
+      mainEntryPath: "C:\\resources\\app.asar\\dist\\main\\index.mjs"
+    }),
+    '"C:\\Program Files\\Equaxis Desktop\\Equaxis Desktop.exe"'
+  );
+  assert.equal(
+    resolveWindowsRelaunchCommand({
+      envCommand: "   ",
+      isPackaged: false,
+      execPath: "D:\\equaxis\\EquaxisDesktop.exe",
+      mainEntryPath: "D:\\equaxis\\dist\\main\\index.mjs"
+    }),
+    '"D:\\equaxis\\EquaxisDesktop.exe" "D:\\equaxis\\dist\\main\\index.mjs"'
+  );
 });

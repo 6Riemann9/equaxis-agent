@@ -67,6 +67,16 @@ function decodeModelKey(key: string): { provider: string; model: string } {
   return { provider: key.slice(0, sep), model: key.slice(sep + 1) };
 }
 
+function normalizeWorkspacePathKey(p: string): string {
+  return p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function isSameWorkspacePath(a: string, b: string): boolean {
+  const ka = normalizeWorkspacePathKey(a);
+  const kb = normalizeWorkspacePathKey(b);
+  return Boolean(ka && kb && ka === kb);
+}
+
 function configToDraft(cfg: ProjectConfigData): ProjectDraft {
   return {
     instructions: cfg.instructions,
@@ -114,6 +124,25 @@ function triggerBrowserDownload(fileName: string, content: string, format: "json
   URL.revokeObjectURL(url);
 }
 
+/**
+ * 安全触发全局 Store 会话列表刷新（兼容并行阶段尚未合并 Store 扩展类型声明的场景）。
+ */
+async function triggerStoreSessionsRefresh(): Promise<void> {
+  try {
+    if (typeof useDesktopStore.getState !== "function") return;
+    const state = useDesktopStore.getState() as
+      | {
+          refreshSessions?: () => Promise<void>;
+        }
+      | undefined;
+    if (typeof state?.refreshSessions === "function") {
+      await state.refreshSessions();
+    }
+  } catch {
+    // 忽略后台刷新瞬态异常，避免阻断设置页反馈
+  }
+}
+
 export const ProjectDetailTab: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const isZh = locale === "zh";
@@ -123,6 +152,8 @@ export const ProjectDetailTab: React.FC = () => {
   const selectedPath = useDesktopStore((s) => s.settingsSelectedProject);
   const setSelectedPath = useDesktopStore((s) => s.setSettingsSelectedProject);
   const refreshProjects = useDesktopStore((s) => s.refreshProjects);
+  const refreshModels = useDesktopStore((s) => s.refreshModels);
+  const syncProjectDefaultModel = useDesktopStore((s) => s.syncProjectDefaultModel);
   const addProject = useDesktopStore((s) => s.addProject);
   const updateProject = useDesktopStore((s) => s.updateProject);
   const removeProject = useDesktopStore((s) => s.removeProject);
@@ -138,10 +169,11 @@ export const ProjectDetailTab: React.FC = () => {
     [registeredProjects, selectedPath]
   );
 
-  const missingProjectsCount = useMemo(
-    () => registeredProjects.filter((p) => !p.exists).length,
+  const missingProjects = useMemo(
+    () => registeredProjects.filter((p) => !p.exists),
     [registeredProjects]
   );
+  const missingProjectsCount = missingProjects.length;
 
   const [config, setConfig] = useState<ProjectConfigData | null>(null);
   const [draft, setDraft] = useState<ProjectDraft | null>(null);
@@ -214,7 +246,7 @@ export const ProjectDetailTab: React.FC = () => {
     setError(null);
     setAddingProject(true);
     try {
-      const created = await addProject(target);
+      const created = await addProject(target, undefined, { createIfMissing: true });
       if (created) {
         setSelectedPath(created.path);
       }
@@ -251,6 +283,17 @@ export const ProjectDetailTab: React.FC = () => {
       setConfig(updated);
       setDraft(configToDraft(updated));
       await refreshProjects();
+      if (isSameWorkspacePath(selectedProject.path, activeCwd)) {
+        await refreshModels();
+        if (updated.defaultProvider && updated.defaultModel) {
+          await syncProjectDefaultModel(
+            { provider: updated.defaultProvider, id: updated.defaultModel },
+            { applyToActive: true }
+          );
+        } else {
+          await syncProjectDefaultModel(null, { applyToActive: false });
+        }
+      }
       setSaveNotice(isZh ? "已保存并校验项目配置 (.pi/equaxis.json)" : "Project config validated & saved");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -299,7 +342,7 @@ export const ProjectDetailTab: React.FC = () => {
       await pruneMissingProjects();
       setSaveNotice(
         isZh
-          ? `已清理 ${count} 个磁盘不存在的项目记录`
+          ? `已清理 ${count} 个失效项目记录`
           : `Cleaned up ${count} missing project entries`
       );
     } catch (err) {
@@ -387,7 +430,11 @@ export const ProjectDetailTab: React.FC = () => {
             <input
               value={manualPathInput}
               onChange={(e) => setManualPathInput(e.target.value)}
-              placeholder={isZh ? "输入本地项目绝对路径..." : "Enter absolute project directory path..."}
+              placeholder={
+                isZh
+                  ? "输入项目路径（不存在将自动创建目录）"
+                  : "Enter project path (created automatically if missing)"
+              }
               className="h-8 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <button
@@ -412,6 +459,63 @@ export const ProjectDetailTab: React.FC = () => {
 
   return (
     <div className="space-y-5" data-testid="project-detail-panel">
+      {/* 失效项目（如已删除的 worktree 或移动后的本地目录）醒目提示条与一键清理 */}
+      {missingProjectsCount > 0 && (
+        <div
+          data-testid="project-missing-banner"
+          className="flex flex-col gap-3 rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex min-w-0 items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {isZh
+                  ? `检测到 ${missingProjectsCount} 个失效项目（磁盘目录已不存在）`
+                  : `${missingProjectsCount} missing project ${missingProjectsCount === 1 ? "entry" : "entries"} detected`}
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                {isZh
+                  ? "多由已清理的 git worktree 或移动/删除本地文件夹引起。一键清理仅从工作台列表移除失效项，不会删除历史会话记录。"
+                  : "Likely caused by removed git worktrees or moved folders. Cleanup only removes stale entries from the workspace list and preserves session history."}
+              </p>
+              <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                {missingProjects
+                  .slice(0, 3)
+                  .map((p) => p.name || p.path)
+                  .join(" · ")}
+                {missingProjectsCount > 3
+                  ? isZh
+                    ? ` 等共 ${missingProjectsCount} 项`
+                    : ` (+${missingProjectsCount - 3} more)`
+                  : ""}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="project-prune-missing-btn"
+            disabled={removing || pruningMissing}
+            onClick={() => void handlePruneMissingProjects()}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-lg bg-red-600 px-3 py-1.5 text-[12px] font-semibold text-white shadow-xs transition-colors hover:bg-red-500 disabled:cursor-wait disabled:opacity-50 sm:self-center"
+          >
+            {pruningMissing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Trash2 className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {pruningMissing
+                ? isZh
+                  ? "清理中..."
+                  : "Cleaning..."
+                : isZh
+                  ? `清理 ${missingProjectsCount} 个失效项目`
+                  : `Clean Up ${missingProjectsCount} Missing`}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Header summary card */}
       <SettingSection
         title={isZh ? `项目配置 · ${selectedProject.name}` : `Project · ${selectedProject.name}`}
@@ -469,30 +573,6 @@ export const ProjectDetailTab: React.FC = () => {
                     : "Remove"}
               </span>
             </button>
-            {missingProjectsCount > 0 && (
-              <button
-                type="button"
-                data-testid="project-prune-missing-btn"
-                disabled={removing || pruningMissing}
-                onClick={() => void handlePruneMissingProjects()}
-                className="inline-flex items-center gap-1 rounded-md border border-red-500/35 bg-red-500/10 px-2.5 py-1 text-[11.5px] font-medium text-red-500 hover:bg-red-500/18 disabled:cursor-wait disabled:opacity-50"
-              >
-                {pruningMissing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Trash2 className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {pruningMissing
-                    ? isZh
-                      ? "清理中..."
-                      : "Cleaning..."
-                    : isZh
-                      ? `清理缺失项 (${missingProjectsCount})`
-                      : `Prune Missing (${missingProjectsCount})`}
-                </span>
-              </button>
-            )}
           </div>
         }
       >
@@ -588,28 +668,9 @@ export const ProjectDetailTab: React.FC = () => {
         <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-4 text-[12.5px] text-[var(--text-secondary)]">
           <p>
             {isZh
-              ? "该目录在磁盘上已不存在，无法编辑 .pi/equaxis.json。您可以前往「未归属项目 → 会话列表」迁移或清理其历史会话，或点击上方「移出列表」。"
-              : "This project directory no longer exists on disk. Reassign or delete its orphaned sessions, or remove this entry from the list."}
+              ? "该目录在磁盘上已不存在，无法编辑 .pi/equaxis.json。您可以前往「未归属项目 → 会话列表」迁移或清理其历史会话，或使用上方提示条一键清理失效项目。"
+              : "This project directory no longer exists on disk. Reassign or delete its orphaned sessions in Unassigned → Sessions list, or clean up missing entries using the banner above."}
           </p>
-          {missingProjectsCount > 0 && (
-            <button
-              type="button"
-              disabled={removing || pruningMissing}
-              onClick={() => void handlePruneMissingProjects()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-500 hover:bg-red-500/18 disabled:cursor-wait disabled:opacity-50"
-            >
-              {pruningMissing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {isZh
-                  ? `一键清理全部缺失项 (${missingProjectsCount})`
-                  : `Clean Up All Missing Entries (${missingProjectsCount})`}
-              </span>
-            </button>
-          )}
         </div>
       ) : draft ? (
         <>
@@ -994,7 +1055,7 @@ export const SessionsGovernanceTab: React.FC = () => {
     try {
       const res = await getDesktopClient().sessionsDelete({ sessionIds: ids });
       setConfirmBatchDelete(false);
-      await Promise.all([loadAll(), refreshProjects()]);
+      await Promise.all([loadAll(), refreshProjects(), triggerStoreSessionsRefresh()]);
       if (res.errors.length > 0) {
         setError(res.errors.map((e) => `${e.sessionId}: ${e.error}`).join("; "));
       }
@@ -1044,7 +1105,7 @@ export const SessionsGovernanceTab: React.FC = () => {
         sessionId: entry.id,
         targetCwd
       });
-      await Promise.all([loadAll(), refreshProjects()]);
+      await Promise.all([loadAll(), refreshProjects(), triggerStoreSessionsRefresh()]);
       setNotice(
         isZh
           ? `已将会话迁移至 ${res.session.registeredProjectName || targetCwd}`

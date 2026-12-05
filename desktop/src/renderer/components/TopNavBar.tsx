@@ -1,12 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clock,
   ExternalLink,
+  FolderPlus,
   GitMerge,
   Loader2,
   MessageSquare,
+  Pin,
   RefreshCw,
   Search,
   Settings,
@@ -26,7 +29,37 @@ import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
-import { NerdChevronIcon, NerdGitPrIcon } from "./NerdIcons";
+import { NerdChevronIcon, NerdFolderIcon, NerdGitPrIcon } from "./NerdIcons";
+import { ProjectCreateModal } from "./ProjectCreateModal";
+
+/** 规范化工作区路径以便跨平台比对（处理斜杠方向、末尾分隔符与 Windows 盘符大小写） */
+function normalizeProjectPathKey(rawPath: string): string {
+  const normalized = rawPath.trim().replace(/\\/g, "/");
+  if (!normalized) return "";
+  const trimmed =
+    normalized === "/" || /^[A-Za-z]:\/$/.test(normalized)
+      ? normalized
+      : normalized.replace(/\/+$/, "");
+  if (/^[A-Za-z]:/.test(trimmed) || rawPath.includes("\\")) {
+    return trimmed.toLowerCase();
+  }
+  return trimmed;
+}
+
+/** 判断两个工作区路径是否指向同一项目目录 */
+function isSameProjectPath(a: string, b: string): boolean {
+  const ka = normalizeProjectPathKey(a);
+  const kb = normalizeProjectPathKey(b);
+  return Boolean(ka && kb && ka === kb);
+}
+
+/** 从完整工作区路径提取末端目录名作为项目回退展示名称 */
+function extractProjectBasename(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] ?? trimmed;
+}
 
 function renderCheckStatusIcon(status: PrCheckItem["status"], className = "h-3.5 w-3.5") {
   switch (status) {
@@ -75,12 +108,15 @@ export const TopNavBar: React.FC = () => {
   const navHistoryIndex = useDesktopStore((s) => s.navHistoryIndex);
   const permissionNotice = useDesktopStore((s) => s.permissionNotice);
   const cwd = useDesktopStore((s) => s.cwd);
+  const registeredProjects = useDesktopStore((s) => s.registeredProjects);
   const gitBranch = useDesktopStore((s) => s.gitStatus?.branch ?? "");
   const harnessSnapshot = useDesktopStore((s) => s.harnessSnapshot);
 
   const setSidebarOpen = useDesktopStore((s) => s.setSidebarOpen);
   const navigateBack = useDesktopStore((s) => s.navigateBack);
   const navigateForward = useDesktopStore((s) => s.navigateForward);
+  const switchWorkspace = useDesktopStore((s) => s.switchWorkspace);
+  const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
   const clearPermissionNotice = useDesktopStore((s) => s.clearPermissionNotice);
@@ -94,6 +130,11 @@ export const TopNavBar: React.FC = () => {
 
   const canGoBack = navHistoryIndex > 0;
   const canGoForward = navHistoryIndex < navHistory.length - 1;
+
+  // 顶栏当前项目快切浮层与新建/打开项目弹窗受控状态
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const projectSwitcherRef = useRef<HTMLDivElement>(null);
 
   const [prStatus, setPrStatus] = useState<PrStatusSnapshot | null>(null);
   const [prLoading, setPrLoading] = useState(false);
@@ -159,6 +200,53 @@ export const TopNavBar: React.FC = () => {
     setAutoMergeEnabled(false);
     setAutoMergeResult(null);
   }, [prStatus?.number]);
+
+  // 点击面板外部或按 Esc 收起项目快切菜单
+  useEffect(() => {
+    if (!projectMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        projectSwitcherRef.current &&
+        !projectSwitcherRef.current.contains(target)
+      ) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setProjectMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [projectMenuOpen]);
+
+  // 计算有效已注册项目列表（置顶优先 + 最近打开排序）与当前项目名称
+  const availableProjects = useMemo(() => {
+    return registeredProjects
+      .filter((p) => p.exists)
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (b.lastOpenedAt !== a.lastOpenedAt) return b.lastOpenedAt - a.lastOpenedAt;
+        return a.name.localeCompare(b.name);
+      });
+  }, [registeredProjects]);
+
+  const currentProjectLabel = useMemo(() => {
+    if (cwd) {
+      const matched = registeredProjects.find((p) => isSameProjectPath(p.path, cwd));
+      if (matched?.name?.trim()) return matched.name.trim();
+      const base = extractProjectBasename(cwd);
+      if (base) return base;
+    }
+    return isZh ? "选择项目" : "Select Project";
+  }, [cwd, registeredProjects, isZh]);
 
   // 点击面板外部或按 Esc 收起 PR 面板
   useEffect(() => {
@@ -294,10 +382,10 @@ export const TopNavBar: React.FC = () => {
         isMacElectron ? "pl-[78px]" : ""
       } ${isWinElectron ? "pr-[140px]" : ""}`}
     >
-      {/* Left: Brand mark + Sidebar toggle + Back/Forward navigation */}
-      <div className="app-no-drag flex items-center gap-1">
+      {/* Left: Brand mark + Sidebar toggle + Back/Forward navigation + Project quick switcher */}
+      <div className="app-no-drag flex min-w-0 items-center gap-1">
         <div
-          className="mr-0.5 flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-primary)]"
+          className="mr-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-primary)]"
           title="Equaxis Desktop"
         >
           <EquaxisMark className="h-[18px] w-[18px]" />
@@ -310,7 +398,7 @@ export const TopNavBar: React.FC = () => {
           title={translate(locale, "toggleSidebar")}
           aria-label={translate(locale, "toggleSidebar")}
           aria-pressed={sidebarOpen}
-          className={`flex h-7 w-7 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
             sidebarOpen
               ? "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -356,7 +444,7 @@ export const TopNavBar: React.FC = () => {
           </svg>
         </button>
 
-        <div className="flex items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             disabled={!canGoBack}
@@ -378,10 +466,163 @@ export const TopNavBar: React.FC = () => {
             <NerdChevronIcon direction="right" className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        {/* 当前项目快捷切换器 */}
+        <div ref={projectSwitcherRef} className="app-no-drag relative ml-0.5 flex min-w-0 items-center">
+          <button
+            type="button"
+            data-testid="topbar-project-switcher"
+            aria-expanded={projectMenuOpen}
+            aria-haspopup="menu"
+            title={cwd || currentProjectLabel}
+            aria-label={isZh ? `切换项目：${currentProjectLabel}` : `Switch project: ${currentProjectLabel}`}
+            onClick={() => {
+              setPanelOpen(false);
+              setProjectMenuOpen((prev) => !prev);
+            }}
+            className={`app-no-drag flex h-7 max-w-[180px] min-w-0 items-center gap-1.5 rounded-md border px-2 text-[11.5px] transition-all active:scale-[0.97] ${
+              projectMenuOpen
+                ? "border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <NerdFolderIcon open={projectMenuOpen} className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
+              {currentProjectLabel}
+            </span>
+            <NerdChevronIcon
+              direction="down"
+              className={`h-3 w-3 shrink-0 text-[var(--text-muted)] transition-transform ${
+                projectMenuOpen ? "rotate-180" : ""
+              }`}
+            />
+          </button>
+
+          {projectMenuOpen && (
+            <div
+              data-testid="topbar-project-menu"
+              role="menu"
+              aria-label={isZh ? "已注册项目切换列表" : "Registered projects switcher"}
+              className="app-no-drag eq-modal-enter absolute left-0 top-[34px] z-50 w-[308px] max-w-[calc(100vw-24px)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] text-[var(--text-primary)]"
+              style={{ boxShadow: "var(--shadow-popover)" }}
+            >
+              <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+                <span>{isZh ? "已注册项目" : "Registered Projects"}</span>
+                <span className="font-mono tabular-nums">{availableProjects.length}</span>
+              </div>
+
+              {availableProjects.length === 0 ? (
+                <div className="px-2.5 py-3 text-center text-[11.5px] text-[var(--text-muted)]">
+                  {isZh ? "暂无可用的已注册项目" : "No available registered projects"}
+                </div>
+              ) : (
+                <div className="max-h-[260px] space-y-0.5 overflow-y-auto">
+                  {availableProjects.map((project) => {
+                    const isCurrent = Boolean(cwd && isSameProjectPath(project.path, cwd));
+                    return (
+                      <button
+                        key={project.id}
+                        type="button"
+                        role="menuitem"
+                        data-testid={`topbar-project-item-${project.id}`}
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          void switchWorkspace(project.path);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                          isCurrent
+                            ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {project.pinned && (
+                              <Pin
+                                className="h-3 w-3 shrink-0 text-[var(--accent-primary)]"
+                                aria-label={isZh ? "已置顶" : "Pinned"}
+                              />
+                            )}
+                            <span
+                              className={`truncate text-[12px] ${
+                                isCurrent
+                                  ? "font-semibold text-[var(--text-primary)]"
+                                  : "font-medium text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {project.name}
+                            </span>
+                            {isCurrent && (
+                              <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                                {isZh ? "当前" : "Active"}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--text-muted)]"
+                            title={project.path}
+                          >
+                            {project.path}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span
+                            className="rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]"
+                            title={
+                              isZh
+                                ? `${project.sessionCount} 个会话`
+                                : `${project.sessionCount} sessions`
+                            }
+                          >
+                            {project.sessionCount}
+                          </span>
+                          {isCurrent && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="topbar-new-or-open-project-btn"
+                onClick={() => {
+                  setProjectMenuOpen(false);
+                  setProjectModalOpen(true);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                <span>{isZh ? "新建或打开项目…" : "New or Open Project…"}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="topbar-manage-projects-btn"
+                onClick={() => {
+                  setProjectMenuOpen(false);
+                  openSettingsAt("projects");
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                <span>{isZh ? "管理所有项目…" : "Manage All Projects…"}</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Right: Optional PR lifecycle badge + Restrained Search & Settings icons */}
-      <div className="app-no-drag flex items-center gap-1">
+      <div className="app-no-drag flex shrink-0 items-center gap-1">
         {showPrBadge && prStatus && (
           <div ref={prContainerRef} className="relative flex items-center">
             <button
@@ -393,7 +634,10 @@ export const TopNavBar: React.FC = () => {
                   ? `PR #${prStatus.number} 生命周期面板`
                   : `PR #${prStatus.number} lifecycle panel`
               }
-              onClick={() => setPanelOpen((prev) => !prev)}
+              onClick={() => {
+                setProjectMenuOpen(false);
+                setPanelOpen((prev) => !prev);
+              }}
               className={`flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-[11.5px] transition-all active:scale-[0.97] ${
                 panelOpen
                   ? "border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
@@ -839,6 +1083,14 @@ export const TopNavBar: React.FC = () => {
           </button>
         </div>
       )}
+
+      {/* 受控新建或打开项目弹窗 */}
+      <ProjectCreateModal
+        open={projectModalOpen}
+        initialMode="create"
+        switchOnSuccess
+        onClose={() => setProjectModalOpen(false)}
+      />
     </header>
   );
 };

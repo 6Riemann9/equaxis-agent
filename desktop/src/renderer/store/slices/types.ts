@@ -88,6 +88,39 @@ export function makeLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/**
+ * 规范化客户端路径字符串：去除首尾空白、反斜杠转 `/`、非根路径移除末尾 `/`、
+ * Windows 盘符或 UNC 路径统一小写，用于跨平台精准比对两个工作区或会话 cwd 是否一致。
+ */
+export function normalizeClientPath(p: string): string {
+  const trimmed = typeof p === "string" ? p.trim() : "";
+  if (!trimmed) return "";
+  const hadBackslash = trimmed.includes("\\");
+  let normalized = trimmed.replace(/\\/g, "/");
+  normalized = normalized.startsWith("//")
+    ? `//${normalized.slice(2).replace(/\/+/g, "/")}`
+    : normalized.replace(/\/+/g, "/");
+  if (normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, "");
+  }
+  if (/^[a-zA-Z]:(?:$|\/)/.test(normalized) || hadBackslash || normalized.startsWith("//")) {
+    normalized = normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+/**
+ * 判断目标路径是否与基准工作区路径相同，或位于其子目录下（例如 Worktree 目录）。
+ */
+export function isSameOrSubClientPath(basePath: string, targetPath: string): boolean {
+  const base = normalizeClientPath(basePath);
+  const target = normalizeClientPath(targetPath);
+  if (!base || !target) return false;
+  if (target === base) return true;
+  const prefix = base.endsWith("/") ? base : `${base}/`;
+  return target.startsWith(prefix);
+}
+
 /** 布局、外观主题、导航历史与弹窗 UI 状态 Slice */
 export interface LayoutSlice {
   // Shell & navigation
@@ -298,6 +331,10 @@ export interface SessionSlice {
   setSelectedSshHost: (alias: string | null) => void;
   refreshSshHosts: () => Promise<void>;
 
+  /** 全量刷新跨项目及未归属会话列表 */
+  refreshSessions: () => Promise<void>;
+  /** 将指定会话迁移绑定到目标项目目录并同步刷新状态 */
+  reassignSession: (sessionId: string, targetCwd: string) => Promise<void>;
   selectSession: (
     session: DesktopSessionInfo,
     opts?: { split?: boolean; keepWorkspace?: boolean }
@@ -358,6 +395,7 @@ export interface GovernanceSlice {
   updateStatus: UpdateCheckResult | null;
   checkingUpdates: boolean;
   models: ModelDescriptor[];
+  projectDefaultModel: { provider: string; id: string } | null;
   registeredProjects: RegisteredProjectItem[];
   harnessSnapshot: HarnessSnapshotData | null;
   memoryStats: MemoryStatsData | null;
@@ -373,8 +411,16 @@ export interface GovernanceSlice {
     opts?: { throwOnError?: boolean }
   ) => Promise<void>;
   refreshModels: () => Promise<void>;
+  syncProjectDefaultModel: (
+    model: { provider: string; id: string } | null,
+    opts?: { applyToActive?: boolean }
+  ) => Promise<void>;
   refreshProjects: () => Promise<void>;
-  addProject: (path?: string, name?: string) => Promise<RegisteredProjectItem | null>;
+  addProject: (
+    path?: string,
+    name?: string,
+    opts?: { createIfMissing?: boolean; switchToProject?: boolean }
+  ) => Promise<RegisteredProjectItem | null>;
   updateProject: (projectPath: string, patch: { name?: string; pinned?: boolean }) => Promise<void>;
   removeProject: (projectPath: string) => Promise<void>;
   pruneMissingProjects: () => Promise<void>;

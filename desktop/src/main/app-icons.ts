@@ -31,10 +31,10 @@ function readIconBufferSafe(filename: string, mainDir: string): Buffer | null {
 }
 
 /**
- * 在 Windows 非 ASAR 路径下优先读取多帧原生 `.ico`，确保任务栏与 150%/175% DPI 托盘清晰显示。
- * ASAR 包内文件因 Win32 LoadImageW 无法直接穿透虚拟路径而跳过，交由缓冲 PNG 兜底。
+ * 解析 Windows 非 ASAR 路径下的多帧 `.ico` 绝对路径，供 BrowserWindow 与任务栏 AppDetails 直接加载。
+ * ASAR 包内文件因 Win32 API 无法穿透虚拟文件系统而返回 null，改由缓冲 PNG 兜底。
  */
-function loadNativeIcoIfUnpacked(mainDir: string): NativeImage | null {
+export function resolveAppIconFilePath(mainDir: string): string | null {
   if (process.platform !== "win32") {
     return null;
   }
@@ -43,6 +43,57 @@ function loadNativeIcoIfUnpacked(mainDir: string): NativeImage | null {
     if (icoPath.toLowerCase().includes(".asar") || !fs.existsSync(icoPath)) {
       return null;
     }
+    return icoPath;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 解析物理磁盘上的高分辨率 PNG 通知图标路径，供系统 Toast 通知与 AUMID 元数据使用。
+ * ASAR 包内虚拟路径无法被系统通知服务直接读取，此时幂等提取至 fallbackExtractDir。
+ */
+export function resolveNotificationIconPath(
+  mainDir: string,
+  fallbackExtractDir?: string
+): string | null {
+  try {
+    const pngPath = resolveDesktopIconPath("icon-256.png", mainDir);
+    if (fs.existsSync(pngPath) && !pngPath.toLowerCase().includes(".asar")) {
+      return pngPath;
+    }
+    if (!fallbackExtractDir) {
+      return null;
+    }
+    const buf = readIconBufferSafe("icon-256.png", mainDir);
+    if (!buf) {
+      return null;
+    }
+    const extractedPath = path.join(fallbackExtractDir, "equaxis-notification-icon.png");
+    let needsWrite = true;
+    try {
+      if (fs.existsSync(extractedPath) && fs.statSync(extractedPath).size === buf.length) {
+        needsWrite = false;
+      }
+    } catch {
+      needsWrite = true;
+    }
+    if (needsWrite) {
+      fs.mkdirSync(fallbackExtractDir, { recursive: true });
+      fs.writeFileSync(extractedPath, buf);
+    }
+    return extractedPath;
+  } catch {
+    return null;
+  }
+}
+
+function loadNativeIcoIfUnpacked(mainDir: string): NativeImage | null {
+  const icoPath = resolveAppIconFilePath(mainDir);
+  if (!icoPath) {
+    return null;
+  }
+  try {
     const image = nativeImage.createFromPath(icoPath);
     return image.isEmpty() ? null : image;
   } catch {

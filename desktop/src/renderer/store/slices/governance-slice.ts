@@ -16,7 +16,7 @@ import {
   readInitialThemePreference,
   THEME_STORAGE_KEY
 } from "./layout-slice";
-import { storeEpochs, type DesktopSliceCreator, type GovernanceSlice } from "./types";
+import { normalizeClientPath, storeEpochs, type DesktopSliceCreator, type GovernanceSlice } from "./types";
 
 export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
   version: 1,
@@ -166,6 +166,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   updateStatus: null,
   checkingUpdates: false,
   models: [],
+  projectDefaultModel: null,
   registeredProjects: [],
   harnessSnapshot: null,
   memoryStats: null,
@@ -254,10 +255,24 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
         models,
         activeModel:
           state.activeModel ??
+          state.projectDefaultModel ??
           (models[0] ? { provider: models[0].provider, id: models[0].id } : null)
       }));
     } catch {
       // 忽略刷新失败
+    }
+  },
+
+  /** 同步工作区默认模型并在指定时应用到当前活跃会话 */
+  syncProjectDefaultModel: async (model, opts) => {
+    const provider = model?.provider?.trim() ?? "";
+    const id = model?.id?.trim() ?? "";
+    const normalized = provider && id ? { provider, id } : null;
+    set({ projectDefaultModel: normalized });
+    if (opts?.applyToActive && normalized) {
+      await get().setModel(normalized.provider, normalized.id);
+    } else if (!opts?.applyToActive && normalized && !get().activeModel) {
+      set({ activeModel: normalized });
     }
   },
 
@@ -278,15 +293,19 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     });
   },
 
-  addProject: async (projectPath, name) => {
+  addProject: async (projectPath, name, opts) => {
     const res = await getDesktopClient().projectsAdd({
       ...(projectPath ? { path: projectPath } : {}),
-      ...(name ? { name } : {})
+      ...(name ? { name } : {}),
+      ...(opts?.createIfMissing ? { createIfMissing: true } : {})
     });
     set((state) => ({
       registeredProjects: res.projects,
       settingsSelectedProject: res.project?.path ?? state.settingsSelectedProject
     }));
+    if (opts?.switchToProject && res.project?.path) {
+      await get().switchWorkspace(res.project.path);
+    }
     return res.project;
   },
 
@@ -300,23 +319,39 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
 
   removeProject: async (projectPath) => {
     const prevProjects = get().registeredProjects;
-    const removedIndex = prevProjects.findIndex((p) => p.path === projectPath);
+    const targetNorm = normalizeClientPath(projectPath);
+    const removedIndex = prevProjects.findIndex(
+      (p) => normalizeClientPath(p.path) === targetNorm
+    );
     const registeredProjects = await getDesktopClient().projectsRemove({ projectPath });
     set((state) => {
       const stillSelected =
         state.settingsSelectedProject &&
-        registeredProjects.some((p) => p.path === state.settingsSelectedProject);
+        registeredProjects.some(
+          (p) => normalizeClientPath(p.path) === normalizeClientPath(state.settingsSelectedProject!)
+        );
       const fallbackIdx =
         removedIndex >= 0
           ? Math.min(removedIndex, Math.max(0, registeredProjects.length - 1))
           : 0;
       return {
         registeredProjects,
+        recentWorkspaces: state.recentWorkspaces.filter(
+          (p) => normalizeClientPath(p) !== targetNorm
+        ),
         settingsSelectedProject: stillSelected
           ? state.settingsSelectedProject
           : registeredProjects[fallbackIdx]?.path ?? null
       };
     });
+
+    // 若移除的是当前活跃项目，自动平滑切换至第一个仍存在的已注册项目
+    if (normalizeClientPath(get().cwd) === targetNorm) {
+      const nextProject = registeredProjects.find((p) => p.exists);
+      if (nextProject) {
+        await get().switchWorkspace(nextProject.path);
+      }
+    }
   },
 
   pruneMissingProjects: async () => {

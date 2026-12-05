@@ -23,7 +23,16 @@ import type {
   DesktopSettings
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
-import { createAppIcon, createTrayIcon } from "./app-icons.js";
+import {
+  createAppIcon,
+  createTrayIcon,
+  resolveAppIconFilePath,
+  resolveNotificationIconPath
+} from "./app-icons.js";
+import {
+  registerWindowsAppUserModelMetadata,
+  resolveWindowsRelaunchCommand
+} from "./windows-aumid.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
@@ -292,11 +301,32 @@ function resolveE2eIsolationConfig(): E2eIsolationConfig {
   return { disableTray, userDataDir, runtimeOptions };
 }
 
-async function bootstrapElectronApp(): Promise<void> {
-  if (process.platform === "win32") {
-    app.setAppUserModelId("dev.equaxis.desktop");
+function bringWindowToFront(win: BrowserWindow, isE2e: boolean): void {
+  if (win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.moveTop();
+  if (process.platform === "win32" && !isE2e) {
+    // 穿透 Windows 11 后台进程聚焦保护，瞬间置顶聚焦后立刻恢复普通层级
+    win.setAlwaysOnTop(true);
+    win.focus();
+    win.setAlwaysOnTop(false);
+  } else {
+    win.focus();
   }
+}
+
+async function bootstrapElectronApp(): Promise<void> {
   const e2eConfig = resolveE2eIsolationConfig();
+  const isE2e = Boolean(e2eConfig.userDataDir);
+  const winAppUserModelId = app.isPackaged ? "dev.equaxis.desktop" : "dev.equaxis.desktop.live";
+  if (process.platform === "win32") {
+    app.setAppUserModelId(winAppUserModelId);
+  }
+  if (!isE2e && !app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
   if (e2eConfig.userDataDir) {
     app.setPath("userData", e2eConfig.userDataDir);
   }
@@ -317,6 +347,21 @@ async function bootstrapElectronApp(): Promise<void> {
   let isQuitting = false;
   let electronReady = false;
   let lastTraySnapshot: BackgroundTasksSnapshot | null = null;
+  let cachedNotificationIconPath: string | null = null;
+
+  const resolveCachedNotificationIconPath = (): string | null => {
+    if (cachedNotificationIconPath && fs.existsSync(cachedNotificationIconPath)) {
+      return cachedNotificationIconPath;
+    }
+    let userDataDir: string | undefined;
+    try {
+      userDataDir = app.getPath("userData");
+    } catch {
+      userDataDir = undefined;
+    }
+    cachedNotificationIconPath = resolveNotificationIconPath(currentDir, userDataDir);
+    return cachedNotificationIconPath;
+  };
 
   const renderTray = (snapshot: BackgroundTasksSnapshot | null): void => {
     lastTraySnapshot = snapshot;
@@ -495,7 +540,15 @@ async function bootstrapElectronApp(): Promise<void> {
       Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
     showNativeNotification: ({ title, body }) => {
       if (!Notification.isSupported()) return false;
-      const n = new Notification({ title, body, silent: true });
+      const iconPath = resolveCachedNotificationIconPath();
+      const fallbackIcon = !iconPath ? createAppIcon(currentDir) : null;
+      const icon = iconPath ?? (fallbackIcon && !fallbackIcon.isEmpty() ? fallbackIcon : undefined);
+      const n = new Notification({
+        title,
+        body,
+        ...(icon ? { icon } : {}),
+        silent: true
+      });
       n.on("click", () => {
         void showOrCreateWindow();
       });
@@ -554,6 +607,7 @@ async function bootstrapElectronApp(): Promise<void> {
 
   const createMainWindow = async (): Promise<BrowserWindow> => {
     const initialChrome = resolveWindowChrome(currentSettings);
+    const icoFilePath = resolveAppIconFilePath(currentDir);
     const appIcon = createAppIcon(currentDir);
     const win = new BrowserWindow({
       width: 1440,
@@ -561,7 +615,7 @@ async function bootstrapElectronApp(): Promise<void> {
       minWidth: 1024,
       minHeight: 680,
       show: false,
-      ...(!appIcon.isEmpty() ? { icon: appIcon } : {}),
+      ...(icoFilePath ? { icon: icoFilePath } : !appIcon.isEmpty() ? { icon: appIcon } : {}),
       backgroundColor: initialChrome.bg,
       titleBarStyle: "hidden",
       ...(process.platform === "win32" || process.platform === "linux"
@@ -593,9 +647,24 @@ async function bootstrapElectronApp(): Promise<void> {
     if (!appIcon.isEmpty()) {
       win.setIcon(appIcon);
     }
+    if (process.platform === "win32" && !isE2e && icoFilePath) {
+      const relaunchCommand = resolveWindowsRelaunchCommand({
+        envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND,
+        isPackaged: app.isPackaged,
+        execPath: process.execPath,
+        mainEntryPath: path.resolve(currentDir, "index.mjs")
+      });
+      win.setAppDetails({
+        appId: winAppUserModelId,
+        appIconPath: icoFilePath,
+        appIconIndex: 0,
+        relaunchCommand,
+        relaunchDisplayName: "Equaxis Desktop"
+      });
+    }
 
     win.once("ready-to-show", () => {
-      win.show();
+      bringWindowToFront(win, isE2e);
     });
 
     win.on("focus", () => {
@@ -628,18 +697,28 @@ async function bootstrapElectronApp(): Promise<void> {
       await win.loadURL(`${APP_SCHEME}://app/index.html`);
     }
 
+    if (!win.isDestroyed() && !win.isVisible()) {
+      bringWindowToFront(win, isE2e);
+    }
+
     return win;
   };
 
   const showOrCreateWindow = async (): Promise<void> => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
+      bringWindowToFront(mainWindow, isE2e);
       return;
     }
     await createMainWindow();
   };
+
+  if (!isE2e) {
+    app.on("second-instance", () => {
+      if (electronReady) {
+        void showOrCreateWindow();
+      }
+    });
+  }
 
   let cleanupPromise: Promise<void> | null = null;
   const cleanup = (): Promise<void> => {
@@ -676,6 +755,13 @@ async function bootstrapElectronApp(): Promise<void> {
 
   await app.whenReady();
   electronReady = true;
+  if (process.platform === "win32" && !isE2e) {
+    void registerWindowsAppUserModelMetadata({
+      appUserModelId: winAppUserModelId,
+      displayName: "Equaxis Desktop",
+      iconPath: resolveCachedNotificationIconPath()
+    });
+  }
   if (process.platform === "darwin" && app.dock) {
     const dockIcon = createAppIcon(currentDir);
     if (!dockIcon.isEmpty()) {

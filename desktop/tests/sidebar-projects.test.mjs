@@ -1,0 +1,649 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sidebar-projects-test-"));
+const uiCacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+let uiCacheDir = null;
+
+let libCompiledPromise = null;
+let menusCompiledPromise = null;
+
+/**
+ * 使用 esbuild 编译侧边栏纯逻辑模块与 i18n 词典（零 React/DOM 依赖，可在 os.tmpdir() 独立执行）。
+ */
+async function loadLibModules() {
+  if (!libCompiledPromise) {
+    libCompiledPromise = (async () => {
+      const libOutDir = path.join(tmpOutDir, "lib");
+      fs.mkdirSync(libOutDir, { recursive: true });
+
+      await build({
+        entryPoints: [
+          path.join(desktopRoot, "src", "renderer", "lib", "sidebar-projects.ts"),
+          path.join(desktopRoot, "src", "renderer", "lib", "i18n.ts")
+        ],
+        outdir: libOutDir,
+        outExtension: { ".js": ".mjs" },
+        bundle: true,
+        splitting: false,
+        platform: "neutral",
+        format: "esm",
+        target: "node22",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        logLevel: "silent"
+      });
+
+      const [sidebarProjects, i18n] = await Promise.all([
+        import(pathToFileURL(path.join(libOutDir, "sidebar-projects.mjs")).href),
+        import(pathToFileURL(path.join(libOutDir, "i18n.mjs")).href)
+      ]);
+
+      return { sidebarProjects, i18n };
+    })();
+  }
+  return await libCompiledPromise;
+}
+
+/**
+ * 使用 esbuild 编译侧边栏菜单 TSX 组件并在 Node SSR 下验证渲染输出。
+ */
+async function loadMenuModules() {
+  if (!menusCompiledPromise) {
+    menusCompiledPromise = (async () => {
+      fs.mkdirSync(uiCacheBaseDir, { recursive: true });
+      uiCacheDir = fs.mkdtempSync(path.join(uiCacheBaseDir, `equaxis-sidebar-ui-${process.pid}-`));
+      const uiOutFile = path.join(uiCacheDir, "menus.mjs");
+
+      // 为 SSR 渲染测试将 createPortal 直通返回节点，避免引入重型 DOM 模拟依赖
+      const portalPassthroughPlugin = {
+        name: "portal-passthrough",
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^react-dom$/ }, () => ({
+            path: "react-dom",
+            namespace: "portal-passthrough"
+          }));
+          buildApi.onLoad({ filter: /.*/, namespace: "portal-passthrough" }, () => ({
+            contents: "export function createPortal(node) { return node; }",
+            loader: "js"
+          }));
+        }
+      };
+
+      const uiResult = await build({
+        stdin: {
+          contents: [
+            'export * from "./src/renderer/components/sidebar/ProjectGroupMenu.tsx";',
+            'export * from "./src/renderer/components/sidebar/SessionRowMenus.tsx";'
+          ].join("\n"),
+          resolveDir: desktopRoot,
+          loader: "ts"
+        },
+        outfile: uiOutFile,
+        bundle: true,
+        splitting: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        external: ["react", "react/*", "lucide-react"],
+        plugins: [portalPassthroughPlugin],
+        logLevel: "silent"
+      });
+
+      assert.equal(uiResult.errors.length, 0, "侧边栏菜单组件应编译无报错");
+      return await import(pathToFileURL(uiOutFile).href);
+    })();
+  }
+  return await menusCompiledPromise;
+}
+
+after(() => {
+  try {
+    fs.rmSync(tmpOutDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // 清理临时构建目录失败时静默忽略
+  }
+  if (uiCacheDir) {
+    try {
+      fs.rmSync(uiCacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {
+      // 清理临时构建目录失败时静默忽略
+    }
+  }
+});
+
+function makeProject(overrides = {}) {
+  return {
+    id: overrides.id ?? "proj-id",
+    name: overrides.name ?? "Project",
+    path: overrides.path ?? "D:\\test\\project",
+    pinned: overrides.pinned ?? false,
+    lastOpenedAt: overrides.lastOpenedAt ?? 1000,
+    addedAt: overrides.addedAt ?? 1000,
+    exists: overrides.exists ?? true,
+    hasEquaxisConfig: overrides.hasEquaxisConfig ?? false,
+    hasPiSettings: overrides.hasPiSettings ?? false,
+    sessionCount: overrides.sessionCount ?? 0
+  };
+}
+
+function makeSession(overrides = {}) {
+  return {
+    id: overrides.id ?? "sess-1",
+    path: overrides.path ?? "C:\\sessions\\sess-1.jsonl",
+    cwd: overrides.cwd ?? "D:\\test\\project",
+    name: overrides.name ?? "Session 1",
+    branch: overrides.branch ?? "main",
+    createdAt: overrides.createdAt ?? "2026-12-05T08:00:00.000Z",
+    updatedAt: overrides.updatedAt ?? "2026-12-05T09:00:00.000Z",
+    messageCount: overrides.messageCount ?? 2,
+    firstMessage: overrides.firstMessage ?? "hello",
+    isRunning: overrides.isRunning ?? false,
+    permissionMode: overrides.permissionMode ?? "default"
+  };
+}
+
+test("normalizeProjectPathKey 跨平台规范化 Windows 盘符大小写、反斜杠与 POSIX 尾部斜杠", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const { normalizeProjectPathKey } = sidebarProjects;
+
+  assert.equal(
+    normalizeProjectPathKey("  D:\\Test\\Equaxis-Agent\\  "),
+    "d:/test/equaxis-agent"
+  );
+  assert.equal(normalizeProjectPathKey("d:/test/equaxis-agent"), "d:/test/equaxis-agent");
+  assert.equal(normalizeProjectPathKey("D:\\"), "d:/");
+  assert.equal(normalizeProjectPathKey("d:/"), "d:/");
+  assert.equal(normalizeProjectPathKey("/srv/equaxis/app///"), "/srv/equaxis/app");
+  assert.equal(normalizeProjectPathKey("/"), "/");
+  assert.equal(normalizeProjectPathKey("   "), "");
+  assert.equal(normalizeProjectPathKey("D:\\bad\0path"), "");
+});
+
+test("buildSidebarProjectGroups 展示 0 会话空白新项目、过滤失效项目、归并 Worktree 与未归属会话", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const { buildSidebarProjectGroups } = sidebarProjects;
+
+  const registeredProjects = [
+    makeProject({
+      id: "proj-equaxis",
+      name: "equaxis-agent",
+      path: "D:\\test\\equaxis-agent",
+      pinned: false,
+      lastOpenedAt: 2000
+    }),
+    makeProject({
+      id: "proj-blank",
+      name: "blank-new-app",
+      path: "D:\\test\\blank-new-app",
+      pinned: false,
+      lastOpenedAt: 3000
+    }),
+    makeProject({
+      id: "proj-sibling",
+      name: "equaxis-agent-docs",
+      path: "D:\\test\\equaxis-agent-docs",
+      pinned: false,
+      lastOpenedAt: 1500
+    }),
+    makeProject({
+      id: "proj-missing",
+      name: "deleted-repo",
+      path: "D:\\test\\deleted-repo",
+      exists: false,
+      lastOpenedAt: 9999
+    })
+  ];
+
+  const sessions = [
+    makeSession({
+      id: "s-main",
+      cwd: "d:/test/equaxis-agent/",
+      name: "主项目对话",
+      isRunning: true
+    }),
+    makeSession({
+      id: "s-wt",
+      cwd: "D:\\test\\equaxis-agent\\.worktrees\\feat-1",
+      name: "Worktree 隔离开发",
+      isRunning: false
+    }),
+    makeSession({
+      id: "s-sibling",
+      cwd: "D:\\test\\equaxis-agent-docs",
+      name: "兄弟仓库文档"
+    }),
+    makeSession({
+      id: "s-scratch",
+      cwd: "C:\\Users\\demo\\.equaxis\\scratch-sessions",
+      name: "临时调试"
+    })
+  ];
+
+  const groups = buildSidebarProjectGroups({
+    registeredProjects,
+    sessions,
+    activeCwd: "D:\\test\\equaxis-agent",
+    sessionGroupBy: "project",
+    isZh: true
+  });
+
+  // 失效项目 deleted-repo 已被过滤，共 3 个真实项目 + 1 个底部未归属分组
+  assert.equal(groups.length, 4);
+  assert.equal(
+    groups.some((g) => g.label === "deleted-repo"),
+    false
+  );
+
+  // 0 会话空白新项目 blank-new-app 正常出现且 lastOpenedAt=3000 排第一
+  assert.equal(groups[0].label, "blank-new-app");
+  assert.equal(groups[0].totalCount, 0);
+  assert.deepEqual(groups[0].items, []);
+
+  // equaxis-agent 同时吸纳精确匹配会话与 .worktrees/feat-1 子目录会话，且不误吸 equaxis-agent-docs
+  const equaxisGroup = groups.find((g) => g.key === "proj-equaxis");
+  assert.ok(equaxisGroup);
+  assert.equal(equaxisGroup.isActiveProject, true);
+  assert.equal(equaxisGroup.totalCount, 2);
+  assert.equal(equaxisGroup.runningCount, 1);
+  assert.deepEqual(
+    equaxisGroup.items.map((s) => s.id),
+    ["s-main", "s-wt"]
+  );
+
+  const siblingGroup = groups.find((g) => g.key === "proj-sibling");
+  assert.ok(siblingGroup);
+  assert.deepEqual(
+    siblingGroup.items.map((s) => s.id),
+    ["s-sibling"]
+  );
+
+  // 未命中前缀的会话归入底部 __unassigned__
+  const lastGroup = groups[groups.length - 1];
+  assert.equal(lastGroup.key, "__unassigned__");
+  assert.equal(lastGroup.kind, "unassigned");
+  assert.equal(lastGroup.label, "临时 / 其他会话");
+  assert.deepEqual(
+    lastGroup.items.map((s) => s.id),
+    ["s-scratch"]
+  );
+});
+
+test("buildSidebarProjectGroups 排序规则（pinned -> lastOpenedAt -> label -> __unassigned__）、最长前缀与 recent 模式", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const { buildSidebarProjectGroups } = sidebarProjects;
+
+  const projects = [
+    makeProject({ id: "p-z", name: "Zeta", path: "D:\\work\\zeta", pinned: false, lastOpenedAt: 5000 }),
+    makeProject({ id: "p-b", name: "Beta", path: "D:\\work\\beta", pinned: false, lastOpenedAt: 5000 }),
+    makeProject({ id: "p-a", name: "Alpha", path: "D:\\work\\alpha", pinned: true, lastOpenedAt: 1000 }),
+    makeProject({ id: "p-p", name: "PinnedTop", path: "D:\\work\\pinned", pinned: true, lastOpenedAt: 8000 }),
+    makeProject({ id: "p-parent", name: "MonoRepo", path: "D:\\mono", pinned: false, lastOpenedAt: 2000 }),
+    makeProject({ id: "p-child", name: "SubApp", path: "D:\\mono\\apps\\sub", pinned: false, lastOpenedAt: 2000 })
+  ];
+
+  const sessions = [
+    makeSession({ id: "s-sub-wt", cwd: "D:\\mono\\apps\\sub\\.worktrees\\fix-1", name: "子项目 Worktree" }),
+    makeSession({ id: "s-orphan", cwd: "D:\\unregistered-temp", name: "未注册会话" })
+  ];
+
+  const groups = buildSidebarProjectGroups({
+    registeredProjects: projects,
+    sessions,
+    activeCwd: "D:\\work\\unlisted-active",
+    sessionGroupBy: "project",
+    isZh: false
+  });
+
+  // 排序：PinnedTop (pinned,8000) -> Alpha (pinned,1000) -> unlisted-active (active,Date.now) -> Beta (5000) -> Zeta (5000) -> MonoRepo (2000) -> SubApp (2000) -> __unassigned__
+  assert.equal(groups[0].label, "PinnedTop");
+  assert.equal(groups[1].label, "Alpha");
+  assert.equal(groups[2].label, "unlisted-active");
+  assert.equal(groups[2].isActiveProject, true);
+  assert.equal(groups[3].label, "Beta");
+  assert.equal(groups[4].label, "Zeta");
+  assert.equal(groups[groups.length - 1].key, "__unassigned__");
+  assert.equal(groups[groups.length - 1].label, "Other / Scratch");
+
+  // 最长前缀匹配：D:\mono\apps\sub\.worktrees\fix-1 必须归入 SubApp 而非 MonoRepo
+  const subGroup = groups.find((g) => g.key === "p-child");
+  const monoGroup = groups.find((g) => g.key === "p-parent");
+  assert.deepEqual(subGroup?.items.map((s) => s.id), ["s-sub-wt"]);
+  assert.deepEqual(monoGroup?.items, []);
+
+  // recent 模式返回单一 __all__ 组
+  const recentGroups = buildSidebarProjectGroups({
+    registeredProjects: projects,
+    sessions,
+    activeCwd: "D:\\work\\alpha",
+    sessionGroupBy: "recent",
+    isZh: true
+  });
+  assert.equal(recentGroups.length, 1);
+  assert.equal(recentGroups[0].key, "__all__");
+  assert.equal(recentGroups[0].kind, "all");
+  assert.equal(recentGroups[0].label, "全部会话");
+  assert.equal(recentGroups[0].totalCount, 2);
+});
+
+test("buildSidebarProjectGroups 搜索过滤精准匹配项目名与会话名", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const { buildSidebarProjectGroups } = sidebarProjects;
+
+  const projects = [
+    makeProject({ id: "p-core", name: "Equaxis Core", path: "D:\\code\\equaxis-core", lastOpenedAt: 3000 }),
+    makeProject({ id: "p-docs", name: "Empty Docs", path: "D:\\code\\empty-docs", lastOpenedAt: 2000 }),
+    makeProject({ id: "p-web", name: "Web Portal", path: "D:\\code\\web-portal", lastOpenedAt: 1000 })
+  ];
+  const sessions = [
+    makeSession({ id: "s1", cwd: "D:\\code\\equaxis-core", name: "Fix RPC timeout" }),
+    makeSession({ id: "s2", cwd: "D:\\code\\web-portal", name: "Refactor sidebar auth" }),
+    makeSession({ id: "s3", cwd: "D:\\code\\web-portal", name: "Update CSS colors" }),
+    makeSession({ id: "s4", cwd: "D:\\scratch", name: "Auth scratchpad" })
+  ];
+
+  // 按项目名搜索空项目名
+  const byProjectName = buildSidebarProjectGroups({
+    registeredProjects: projects,
+    sessions,
+    activeCwd: "D:\\code\\equaxis-core",
+    sessionGroupBy: "project",
+    isZh: true,
+    searchQuery: "empty docs"
+  });
+  assert.deepEqual(
+    byProjectName.map((g) => g.key),
+    ["p-docs"]
+  );
+
+  // 按会话名搜索：仅保留命中的项目与命中的会话，__unassigned__ 也同步过滤
+  const bySessionTitle = buildSidebarProjectGroups({
+    registeredProjects: projects,
+    sessions,
+    activeCwd: "D:\\code\\equaxis-core",
+    sessionGroupBy: "project",
+    isZh: true,
+    searchQuery: "auth"
+  });
+  assert.deepEqual(
+    bySessionTitle.map((g) => g.key),
+    ["p-web", "__unassigned__"]
+  );
+  assert.deepEqual(
+    bySessionTitle[0].items.map((s) => s.id),
+    ["s2"]
+  );
+  assert.deepEqual(
+    bySessionTitle[1].items.map((s) => s.id),
+    ["s4"]
+  );
+});
+
+test("resolveGroupVisibleItems 在多项目未展开时默认截断 6 条并对第 8 条活跃会话保底可见", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const { SIDEBAR_DEFAULT_VISIBLE_SESSIONS, resolveGroupVisibleItems } = sidebarProjects;
+
+  assert.equal(SIDEBAR_DEFAULT_VISIBLE_SESSIONS, 6);
+
+  const tenSessions = Array.from({ length: 10 }, (_, idx) =>
+    makeSession({ id: `s-${idx + 1}`, name: `Session ${idx + 1}` })
+  );
+  const group = {
+    key: "proj-1",
+    kind: "project",
+    label: "Proj 1",
+    path: "D:\\proj-1",
+    exists: true,
+    isActiveProject: true,
+    pinned: false,
+    lastOpenedAt: 1000,
+    totalCount: tenSessions.length,
+    runningCount: 0,
+    items: tenSessions
+  };
+
+  // 未展开且活跃会话在前 6 条内 -> 仅展示 6 条，隐藏 4 条
+  const defaultSlice = resolveGroupVisibleItems(group, false, false, 3, "s-2");
+  assert.equal(defaultSlice.visibleItems.length, 6);
+  assert.equal(defaultSlice.hiddenCount, 4);
+
+  // 活跃会话位于第 8 条（索引 7） -> 保底包含 s-8，共 7 条可见，隐藏 3 条
+  const withActive8 = resolveGroupVisibleItems(group, false, false, 3, "s-8");
+  assert.equal(withActive8.visibleItems.length, 7);
+  assert.equal(withActive8.hiddenCount, 3);
+  assert.equal(
+    withActive8.visibleItems.some((s) => s.id === "s-8"),
+    true
+  );
+
+  // 展开、搜索中、或仅单个项目时 -> 全量展示，hiddenCount 为 0
+  assert.equal(resolveGroupVisibleItems(group, true, false, 3, "s-8").hiddenCount, 0);
+  assert.equal(resolveGroupVisibleItems(group, false, true, 3, "s-8").hiddenCount, 0);
+  assert.equal(resolveGroupVisibleItems(group, false, false, 1, "s-8").hiddenCount, 0);
+});
+
+test("readCollapsedGroups / writeCollapsedGroups 在 Node SSR 与 localStorage 下均安全稳定", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const {
+    SIDEBAR_COLLAPSED_STORAGE_KEY,
+    readCollapsedGroups,
+    writeCollapsedGroups
+  } = sidebarProjects;
+
+  assert.equal(SIDEBAR_COLLAPSED_STORAGE_KEY, "equaxis.sidebar.collapsedGroups.v1");
+
+  const prevStorage = globalThis.localStorage;
+  try {
+    // 无 localStorage 时安全返回空对象且写入不抛错
+    delete globalThis.localStorage;
+    assert.deepEqual(readCollapsedGroups(), {});
+    assert.doesNotThrow(() => writeCollapsedGroups({ p1: true }));
+
+    // 模拟可用 localStorage
+    const store = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => {
+        store.set(k, String(v));
+      }
+    };
+    writeCollapsedGroups({ p1: true, p2: false });
+    assert.deepEqual(readCollapsedGroups(), { p1: true, p2: false });
+
+    // 损坏 JSON 兜底返回空对象
+    store.set(SIDEBAR_COLLAPSED_STORAGE_KEY, "{broken-json");
+    assert.deepEqual(readCollapsedGroups(), {});
+  } finally {
+    if (prevStorage === undefined) {
+      delete globalThis.localStorage;
+    } else {
+      globalThis.localStorage = prevStorage;
+    }
+  }
+});
+
+test("i18n.ts MESSAGES.zh 侧边栏与顶部导航 10 个核心词条已中文化且 MESSAGES.en 保持不变", async () => {
+  const { i18n } = await loadLibModules();
+  const { translate } = i18n;
+
+  const expectedZh = {
+    navChat: "对话",
+    navCode: "代码",
+    newSession: "新建会话",
+    navScheduled: "定时任务",
+    navCustomize: "自定义",
+    filterActive: "活跃",
+    filterArchived: "已归档",
+    groupRecent: "最近",
+    groupProject: "按项目",
+    settingsLabel: "设置"
+  };
+
+  const expectedEn = {
+    navChat: "Chat",
+    navCode: "Code",
+    newSession: "New session",
+    navScheduled: "Scheduled",
+    navCustomize: "Customize",
+    filterActive: "Active",
+    filterArchived: "Archived",
+    groupRecent: "Recent",
+    groupProject: "Project",
+    settingsLabel: "Settings"
+  };
+
+  for (const [key, zhVal] of Object.entries(expectedZh)) {
+    assert.equal(translate("zh", key), zhVal, `MESSAGES.zh.${key} 应为 "${zhVal}"`);
+  }
+  for (const [key, enVal] of Object.entries(expectedEn)) {
+    assert.equal(translate("en", key), enVal, `MESSAGES.en.${key} 应保持 "${enVal}"`);
+  }
+});
+
+test("ProjectGroupMenu 与 SessionRowMenus 可正常编译渲染并保留全部关键 data-testid", async () => {
+  const menus = await loadMenuModules();
+  const {
+    ProjectGroupMenu,
+    SessionViewMenu,
+    SessionRowActionMenu,
+    SessionTeleportPopover
+  } = menus;
+
+  const prevDocument = globalThis.document;
+  try {
+    globalThis.document = { body: {} };
+    const noopRef = { current: null };
+    const noop = () => {};
+
+    const projA = makeProject({ id: "p1", name: "Alpha", path: "D:\\work\\alpha" });
+    const projB = makeProject({ id: "p2", name: "Beta", path: "D:\\work\\beta" });
+    const session = makeSession({ id: "sess-99", cwd: "D:\\work\\alpha" });
+    const group = {
+      key: "p1",
+      kind: "project",
+      label: "Alpha",
+      path: "D:\\work\\alpha",
+      exists: true,
+      isActiveProject: false,
+      pinned: false,
+      lastOpenedAt: 1000,
+      totalCount: 1,
+      runningCount: 0,
+      items: [session],
+      registeredProject: projA
+    };
+
+    const groupMenuHtml = renderToStaticMarkup(
+      React.createElement(ProjectGroupMenu, {
+        group,
+        pos: { top: 20, left: 20 },
+        isZh: true,
+        menuRef: noopRef,
+        onSwitchProject: noop,
+        onNewSession: noop,
+        onStartRename: noop,
+        onTogglePin: noop,
+        onOpenProjectSettings: noop,
+        onRemoveProject: noop,
+        onClose: noop
+      })
+    );
+    for (const tid of [
+      "project-group-menu",
+      "project-menu-switch-btn",
+      "project-menu-new-session-btn",
+      "project-menu-rename-btn",
+      "project-menu-pin-btn",
+      "project-menu-settings-btn",
+      "project-menu-remove-btn"
+    ]) {
+      assert.ok(groupMenuHtml.includes(`data-testid="${tid}"`), `ProjectGroupMenu 应包含 ${tid}`);
+    }
+
+    const viewMenuHtml = renderToStaticMarkup(
+      React.createElement(SessionViewMenu, {
+        pos: { top: 20, left: 20 },
+        isZh: true,
+        menuRef: noopRef,
+        sessionGroupBy: "project",
+        onChangeGroupBy: noop,
+        sortBy: "updated",
+        onChangeSortBy: noop,
+        sessionFilter: "active",
+        onChangeFilter: noop,
+        showSearch: false,
+        onToggleSearch: noop,
+        isDefaultView: true,
+        onResetDefaults: noop,
+        onViewAll: noop,
+        onClose: noop
+      })
+    );
+    assert.ok(viewMenuHtml.includes('data-testid="session-view-menu"'));
+
+    const rowMenuHtml = renderToStaticMarkup(
+      React.createElement(SessionRowActionMenu, {
+        session,
+        pos: { top: 40, left: 40 },
+        locale: "zh",
+        isPinned: false,
+        isArchived: false,
+        availableProjects: [projA, projB],
+        menuRef: noopRef,
+        onRename: noop,
+        onTogglePin: noop,
+        onCompareSplit: noop,
+        onOpenTeleport: noop,
+        onMoveToProject: noop,
+        onToggleArchive: noop,
+        onDelete: noop,
+        onClose: noop
+      })
+    );
+    for (const tid of [
+      "session-row-menu",
+      "row-menu-teleport-btn",
+      "row-menu-move-project-btn",
+      "delete-session-btn"
+    ]) {
+      assert.ok(rowMenuHtml.includes(`data-testid="${tid}"`), `SessionRowActionMenu 应包含 ${tid}`);
+    }
+
+    const teleportHtml = renderToStaticMarkup(
+      React.createElement(SessionTeleportPopover, {
+        session,
+        pos: { top: 60, left: 60 },
+        cwd: "D:\\work\\alpha",
+        isZh: true,
+        menuRef: noopRef,
+        onClose: noop
+      })
+    );
+    for (const tid of [
+      "session-teleport-panel",
+      "teleport-refresh-btn",
+      "teleport-seq-badge",
+      "teleport-to-cli-btn",
+      "teleport-to-companion-btn",
+      "teleport-to-pwa-btn",
+      "teleport-release-btn"
+    ]) {
+      assert.ok(teleportHtml.includes(`data-testid="${tid}"`), `SessionTeleportPopover 应包含 ${tid}`);
+    }
+  } finally {
+    if (prevDocument === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = prevDocument;
+    }
+  }
+});

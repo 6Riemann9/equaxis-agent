@@ -24,6 +24,7 @@ export interface ProjectsRpcSchema {
     params?: {
       path?: string;
       name?: string;
+      createIfMissing?: boolean;
     };
     result: {
       project: RegisteredProjectItem | null;

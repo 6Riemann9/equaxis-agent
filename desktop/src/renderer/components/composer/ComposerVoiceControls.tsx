@@ -8,6 +8,7 @@ import {
   getSpeechRecognitionCtor,
   normalizeVoiceSettings,
   pickSupportedRecordingMimeType,
+  resolveBrowserSpeechLang,
   resolveDictationStrategy,
   type SpeechRecognitionLike
 } from "../../lib/voice-dictation";
@@ -124,7 +125,7 @@ export function useVoiceDictation({
         return;
       }
       const recognition = new Ctor();
-      recognition.lang = voiceSettings.language || "zh-CN";
+      recognition.lang = resolveBrowserSpeechLang(voiceSettings.language);
       recognition.continuous = true;
       recognition.interimResults = false;
       recognition.onresult = (event) => {
