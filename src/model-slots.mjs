@@ -109,7 +109,7 @@ export function loadBuiltinCatalog() {
   if (!dataDir) return catalog;
   let files = [];
   try {
-    files = fs.readdirSync(dataDir).filter((file) => file.endsWith(".json"));
+    files = fs.readdirSync(dataDir).filter((file) => !file.startsWith(".") && file.endsWith(".json"));
   } catch {
     return catalog;
   }
@@ -125,8 +125,14 @@ export function loadBuiltinCatalog() {
     for (const apiEntry of Object.values(parsed ?? {})) {
       if (typeof apiEntry !== "object" || apiEntry === null) continue;
       for (const [key, value] of Object.entries(apiEntry)) {
-        if (typeof value === "object" && value !== null && value.id === key) {
-          models.set(key, { name: typeof value.name === "string" ? value.name : null });
+        if (
+          typeof value === "object" &&
+          value !== null &&
+          typeof value.id === "string" &&
+          value.id &&
+          (value.id === key || key.endsWith(`:${value.id}`))
+        ) {
+          models.set(value.id, { name: typeof value.name === "string" ? value.name : null });
         }
       }
     }

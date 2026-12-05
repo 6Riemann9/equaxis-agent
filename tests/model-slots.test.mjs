@@ -53,7 +53,7 @@ function fixtureHome() {
   return home;
 }
 
-function fixtureProject(dream = { provider: "deepseek", model: "deepseek-v4-flash" }) {
+function fixtureProject(dream = { provider: "deepseek", model: "deepseek-flash" }) {
   const root = tmpDir();
   fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
   fs.writeFileSync(
@@ -78,15 +78,12 @@ test("user catalog: missing files yield an empty catalog, never a throw", () => 
   assert.equal(loadUserCatalog(tmpDir()).size, 0);
 });
 
-test("builtin catalog: pi-ai providers are loadable (deepseek/deepseek-v4-flash is a real model)", () => {
+test("builtin catalog: pi-ai providers are loadable (deepseek/deepseek-flash is a real model)", () => {
   const catalog = loadBuiltinCatalog();
-  if (catalog.size === 0) {
-    // Stripped install without a resolvable pi-ai — the documented degrade path.
-    return;
-  }
+  assert.ok(catalog.size > 0, "bundled pi-ai catalog must not be empty");
   assert.ok(catalog.has("deepseek"), "deepseek is a bundled pi-ai provider");
   assert.ok(catalog.has("anthropic"), "anthropic is a bundled pi-ai provider");
-  assert.ok(catalog.get("deepseek").has("deepseek-v4-flash"));
+  assert.ok(catalog.get("deepseek").has("deepseek-flash"));
 });
 
 test("full catalog: user providers overlay the bundled ones", () => {
@@ -94,7 +91,7 @@ test("full catalog: user providers overlay the bundled ones", () => {
   assert.ok(catalog.has("magpie"), "custom provider present");
   if (loadBuiltinCatalog().size > 0) {
     assert.ok(catalog.has("deepseek"), "bundled provider still present");
-    const pair = validateModelRef(catalog, "deepseek", "deepseek-v4-flash");
+    const pair = validateModelRef(catalog, "deepseek", "deepseek-flash");
     assert.equal(pair.ok, true);
     assert.equal(pair.known, true);
   }
@@ -133,7 +130,7 @@ test("validateModelRef: stripped installs accept unknown providers with an unver
 
 test("listModelSlots: valid pair reports known; broken pair reports the error; fallback semantics per slot", () => {
   const home = fixtureHome();
-  const root = fixtureProject(); // deepseek/deepseek-v4-flash — a real bundled pair
+  const root = fixtureProject(); // deepseek/deepseek-flash — a real bundled pair
   const layers = loadEquaxisConfigLayers(root);
   const slots = listModelSlots({ effective: layers.effective, piSettings: {}, catalog: loadModelCatalog(home) });
 
@@ -413,8 +410,8 @@ test("describeProviderModels: rows sorted by id with names; unknown provider is 
   const builtin = loadBuiltinCatalog();
   if (builtin.size > 0) {
     const deepseek = describeProviderModels(builtin, "deepseek");
-    const flash = deepseek.find((m) => m.id === "deepseek-v4-flash");
-    assert.equal(flash.name, "DeepSeek V4 Flash");
+    const flash = deepseek.find((m) => m.id === "deepseek-flash");
+    assert.equal(flash.name, "DeepSeek V4.1 Flash");
   }
 });
 

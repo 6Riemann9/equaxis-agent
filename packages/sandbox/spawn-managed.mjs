@@ -59,7 +59,11 @@ function findNpmFamilyCliScript(kind, { env, nodeExecPath, existsSyncImpl, check
     }
   }
 
-  const execDirs = [path.win32.dirname(nodeExecPath), path.dirname(nodeExecPath)];
+  const execDirs = [
+    path.win32.dirname(nodeExecPath),
+    path.dirname(nodeExecPath),
+    path.posix.dirname(nodeExecPath)
+  ];
   for (const dir of [...new Set(execDirs)]) {
     if (!dir) continue;
     const candidateWin = path.win32.join(dir, "node_modules", "npm", "bin", targetFile);
@@ -69,6 +73,22 @@ function findNpmFamilyCliScript(kind, { env, nodeExecPath, existsSyncImpl, check
     const candidatePosix = path.join(dir, "node_modules", "npm", "bin", targetFile);
     if (existsSyncImpl(candidatePosix)) {
       return candidatePosix;
+    }
+    const candidatePosixLib = path.join(dir, "..", "lib", "node_modules", "npm", "bin", targetFile);
+    if (existsSyncImpl(candidatePosixLib)) {
+      return candidatePosixLib;
+    }
+    const candidatePosixLibNative = path.posix.join(
+      dir,
+      "..",
+      "lib",
+      "node_modules",
+      "npm",
+      "bin",
+      targetFile
+    );
+    if (existsSyncImpl(candidatePosixLibNative)) {
+      return candidatePosixLibNative;
     }
   }
 

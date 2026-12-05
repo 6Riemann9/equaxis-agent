@@ -211,6 +211,9 @@ test("cancels a blocked subagent waiting on dependencies", async () => {
   assert.equal(runtime.cancel("blocked", "drop").status, "cancelled");
   assert.equal((await runtime.wait("blocked")).error, "drop");
   runtime.cancel("running", "stop");
+  assert.equal((await runtime.wait("running")).status, "cancelled");
+});
+
 test("TypeBox result schema validates nested arrays and enums", async () => {
   const runtime = new SubagentRuntime({ executor: async () => ({ ok: true, rows: [{ id: 1 }], mode: "x" }) });
   runtime.spawn({
@@ -250,8 +253,6 @@ test("timeout is terminal even with a retry budget", async () => {
   assert.equal(result.status, "failed");
   assert.equal(result.attempts, 1, "timeouts must not retry");
   assert.match(result.error, /timed out after 100ms/);
-});
-  assert.equal((await runtime.wait("running")).status, "cancelled");
 });
 
 test("failed tasks carry MARC-style failure attribution (phase + kind)", async () => {

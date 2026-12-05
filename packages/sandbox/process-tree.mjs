@@ -88,7 +88,6 @@ export async function killProcessTree(pid, options = {}) {
       const timer = setTimeout(() => {
         done({ pid, killed: false, timedOut: true, reason: `taskkill timed out after ${timeoutMs}ms` });
       }, timeoutMs);
-      timer.unref?.();
 
       try {
         execFileImpl(
@@ -192,7 +191,6 @@ export async function sweepRegisteredChildren(options = {}) {
             timer = setTimeout(() => {
               resolve({ pid: entry.pid, killed: false, timedOut: true, reason: `sweep timed out after ${timeoutMs}ms` });
             }, timeoutMs);
-            timer.unref?.();
           })
         ]);
       } finally {

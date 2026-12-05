@@ -123,6 +123,20 @@ test("escapeWindowsCmdArg 与 resolveWindowsCmdInvocation 正确处理 npm/npx/.
   assert.equal(customBat.windowsHide, true);
   assert.equal(customBat.args[3], '""C:\\My Tools\\run-step.bat" "hello world" "a&b""');
 
+  // POSIX Node 目录布局（<prefix>/bin/node -> <prefix>/lib/node_modules/npm/bin/npm-cli.js）
+  const posixPrefixLayout = resolveWindowsCmdInvocation("npm.cmd", ["install"], {
+    platform: "win32",
+    nodeExecPath: "/opt/node/bin/node",
+    env: {},
+    existsSyncImpl: (p) => p === "/opt/node/lib/node_modules/npm/bin/npm-cli.js"
+  });
+  assert.equal(posixPrefixLayout.kind, "node-cli");
+  assert.equal(posixPrefixLayout.command, "/opt/node/bin/node");
+  assert.deepEqual(posixPrefixLayout.args, [
+    "/opt/node/lib/node_modules/npm/bin/npm-cli.js",
+    "install"
+  ]);
+
   // 4. POSIX 平台直通原命令并仍保持 windowsHide: true
   const posix = resolveWindowsCmdInvocation("npm", ["test"], { platform: "linux", env: {} });
   assert.equal(posix.kind, "direct");

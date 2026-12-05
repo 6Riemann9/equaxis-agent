@@ -459,7 +459,6 @@ export async function waitForWebApproval(projectRoot, cfg, requestId, signal) {
 
   const sleep = (ms) => new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
-    timer.unref?.();
     wake = () => { clearTimeout(timer); resolve(); };
   });
   try {
@@ -479,6 +478,7 @@ export async function waitForWebApproval(projectRoot, cfg, requestId, signal) {
     }
     return null;
   } finally {
+    wake?.();
     signal?.removeEventListener?.("abort", onAbort);
     watcher?.close();
   }
@@ -604,7 +604,6 @@ export async function requestToolApproval({
             controller.abort();
             resolve(undefined);
           }, dialogTimeout);
-          timeoutTimer.unref?.();
         });
         choice = await Promise.race([selectPromise, timeoutPromise]);
       } else {
