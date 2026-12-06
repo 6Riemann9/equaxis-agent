@@ -6,6 +6,8 @@
  */
 
 import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/registry.js";
+import type { SwarmBoardMessage, SwarmOverviewSnapshot } from "./protocol/swarm.js";
+import type { SessionTaskGraph } from "./protocol/todos.js";
 import type { ThinkingLevel } from "./thinking-levels.js";
 
 export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema, ThinkingLevel };
@@ -531,6 +533,15 @@ export type AgentStreamEvent =
       outcome?: ApprovalOutcome;
       reason?: string;
       cursor?: number;
+    }
+  | { sessionId: string; type: "todo_updated"; graph: SessionTaskGraph; cursor?: number }
+  | { sessionId: string; type: "swarm_updated"; overview: SwarmOverviewSnapshot; cursor?: number }
+  | {
+      sessionId: string;
+      type: "swarm_board_message";
+      swarmId: string;
+      message: SwarmBoardMessage;
+      cursor?: number;
     };
 
 export type CursoredAgentStreamEvent = AgentStreamEvent & {
@@ -734,7 +745,8 @@ export type WorkspacePaneId =
   | "terminal"
   | "preview"
   | "sidechat"
-  | "inspector";
+  | "inspector"
+  | "swarm";
 
 export type VerbosityMode = "normal" | "verbose" | "summary";
 
@@ -744,88 +756,9 @@ export type ToolPolicyDecision = "allow" | "ask" | "block";
 
 export type ConnectorPolicyMap = Record<string, ToolPolicyDecision>;
 
-export interface CompanionTeammateSummary {
-  id: string;
-  name: string;
-  persona: string;
-  workspace: string;
-  model: string | null;
-  budgetUsd: number | null;
-  hiredBy: string | null;
-  sessionId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  stats: {
-    completed: number;
-    failed: number;
-    totalTokens: number;
-    totalCostUsd: number;
-  };
-}
-
-export interface CompanionTaskSummary {
-  id: string;
-  teammateId: string;
-  teammateName?: string;
-  instruction: string;
-  status: "pending" | "running" | "cancelling" | "done" | "failed" | "cancelled";
-  priority: number;
-  createdAt: string;
-  startedAt: string | null;
-  finishedAt: string | null;
-  result: string | null;
-  error: string | null;
-  attempts: number;
-  runSource: string;
-}
-
-export interface CompanionFeedEntry {
-  kind?: string;
-  from?: string;
-  to?: string;
-  teammate?: string;
-  message?: string;
-  text?: string;
-  at?: string;
-  timestamp?: string;
-  [key: string]: unknown;
-}
-
-export interface CompanionRoutineSummary {
-  id: string;
-  teammate: string;
-  instruction: string;
-  everyMs: number;
-  enabled: boolean;
-  lastRunAt: string | null;
-  lastTaskId: string | null;
-  createdAt: string;
-}
-
-export interface CompanionBudgetSummary {
-  teamBudgetUsd: number | null;
-  teamSpendUsd: number;
-  teamRemainingUsd: number | null;
-  teamExceeded: boolean;
-  updatedAt: string | null;
-  teammates: Array<{
-    name: string;
-    budgetUsd: number | null;
-    spendUsd: number;
-    remainingUsd: number | null;
-    exceeded: boolean;
-  }>;
-}
-
-export interface CompanionOverviewData {
-  available: boolean;
-  dir: string;
-  teammates: CompanionTeammateSummary[];
-  tasks: CompanionTaskSummary[];
-  feed: CompanionFeedEntry[];
-  routines: CompanionRoutineSummary[];
-  budget: CompanionBudgetSummary;
-}
+export * from "./protocol/companion.js";
+export * from "./protocol/swarm.js";
+export * from "./protocol/todos.js";
 
 export interface FileWriteResult {
   ok: boolean;
@@ -947,6 +880,7 @@ export type CodeThemeDark =
   | "catppuccin-mocha";
 export type TranscriptWidthOption = "narrow" | "wide" | "full";
 export type DefaultTranscriptView = "normal" | "thinking" | "verbose";
+export type MidTurnSendMode = "queue" | "steer";
 export type InactiveArchivePolicy = "never" | "7d" | "14d" | "30d";
 export type WorktreeLocationOption = "inside-project" | "global-equaxis";
 export type OutputStyleOption = "default" | "concise" | "detailed" | "technical";
@@ -982,6 +916,8 @@ export interface DesktopCodeSettings {
   codeFontSize: number;
   transcriptWidth: TranscriptWidthOption;
   defaultTranscriptView: DefaultTranscriptView;
+  midTurnSendMode: MidTurnSendMode;
+  defaultPermissionMode: PermissionMode;
   allowBypassInSandbox: boolean;
   parallelWorkflows: boolean;
   notifyAttention: boolean;
@@ -1416,7 +1352,7 @@ export interface ModelProviderSummary {
   builtinModelCount: number;
 }
 
-export type ModelSlotId = "main" | "dream" | "advisor";
+export type ModelSlotId = "main" | "dream" | "advisor" | "planner" | "worker";
 
 export interface ModelSlotSummary {
   slot: ModelSlotId;

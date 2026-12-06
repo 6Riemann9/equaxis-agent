@@ -1,13 +1,12 @@
-// Runtime profile selection per docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md.
-// Profiles decide WHICH extensions load; they never reimplement policy.
+// 运行时 Profile 扩展选择策略（遵循 docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md）。
+// Profile 仅决定加载哪些扩展，不重复实现治理策略：
 //
-//   raw      - no Equaxis extensions (Pi baseline)
-//   minimal  - governance core only: policy, approval, trace, budgets
-//   standard - minimal + local in-process engineering tools (protocol/AST/catalog/scheduler)
-//   full     - everything explicitly enabled in the manifest
+//   raw      - 0 个 Equaxis 扩展（纯 Pi 基线）
+//   minimal  - 仅治理核心（policy/approval/trace/budgets 位于 fatal 扩展）
+//   standard - 开箱满血核心编码集（沙箱/记忆/技能/AST/目录/代码图谱/Todos/代码智能/上下文卫生/Swarm）
+//   full     - 加载契约清单内全部扩展（含 tool-scheduler、protocol-tools 等可选扩展）
 //
-// A profile is a selection policy, not a feature flag: users can still
-// add/remove individual extensions via the extensions.enabled/disabled lists.
+// 用户仍可通过 extensions.enabled / extensions.disabled 精确覆盖增删扩展。
 
 export const RUNTIME_PROFILES = Object.freeze({
   raw: { label: "raw", extensionIds: [] },
@@ -21,13 +20,18 @@ export const RUNTIME_PROFILES = Object.freeze({
       "sandbox",
       "harness-panel",
       "dashboard-command",
-      "protocol-tools",
       "ast-tools",
       "tool-catalog",
-      "tool-scheduler"
+      "memory",
+      "skills",
+      "code-graph",
+      "task-todos",
+      "code-intelligence",
+      "context-hygiene",
+      "swarm"
     ]
   },
-  // null means "load every contract in the manifest" (subject to enabled/disabled).
+  // null 表示加载 manifest 中声明的全部契约扩展（仍受 enabled/disabled 控制）。
   full: { label: "full", extensionIds: null }
 });
 

@@ -32,7 +32,7 @@ export function createManagedSessionRegistry({
   eventBuffer,
   runtimeState,
   storage,
-  token
+  token, onSessionEvent, onSessionExit
 }) {
   const managedSessions = new Map();
   const startingSessions = new Map();
@@ -150,6 +150,7 @@ export function createManagedSessionRegistry({
 
     const recorded = eventBuffer.push(ev);
     entry.lastCursor = recorded.cursor;
+    onSessionEvent?.(recorded);
   };
 
   const handleSessionExit = (entry, info = {}) => {
@@ -189,6 +190,7 @@ export function createManagedSessionRegistry({
       });
       entry.lastCursor = statusRec.cursor;
     }
+    onSessionExit?.(entry.sessionId, info);
   };
 
   const stopManagedSessionEntry = async (entry, { forget = true } = {}) => {
@@ -548,12 +550,14 @@ export function createManagedSessionRegistry({
     if (!entry.isRunning) {
       entry.runStartedAtMs = Date.now();
     }
+    const streamingBehavior =
+      rawParams.streamingBehavior || (entry.isRunning ? "steer" : undefined);
     const promptResult = await entry.backend.prompt({
       message: rawParams.message,
       ...(Array.isArray(rawParams.images) && rawParams.images.length > 0
         ? { images: rawParams.images }
         : {}),
-      ...(rawParams.streamingBehavior ? { streamingBehavior: rawParams.streamingBehavior } : {})
+      ...(streamingBehavior ? { streamingBehavior } : {})
     });
     const disposition =
       typeof promptResult === "string"

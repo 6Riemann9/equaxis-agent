@@ -113,6 +113,8 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     "extensions",
     "reliability",
     "advisor",
+    "plan",
+    "swarm",
     "protocols",
     "memory",
     "skills",
@@ -136,6 +138,7 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     ["reliability", "trace"], ["reliability", "approval"], ["reliability", "limits"], ["reliability", "toolRouting"], ["reliability", "eval"],
     ["reliability", "costBrake"], ["reliability", "commandAllowlist"], ["reliability", "checkpoints"],
     ["protocols", "lsp"], ["protocols", "dap"],
+    ["plan", "planner"], ["swarm", "worker"],
     ["memory", "governance"], ["memory", "dream"], ["memory", "segmentation"],
     ["goalState", "defaultQuota"], ["goalState", "autoWake"],
     ["subagents", "budgets"], ["subagents", "persistence"], ["subagents", "isolation"], ["subagents", "evidence"],
@@ -211,6 +214,22 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       }
     },
     advisor: { ...base.advisor, ...(normalizedCustom.advisor ?? {}) },
+    plan: {
+      ...(base.plan ?? { planner: { provider: "", model: "" } }),
+      ...(normalizedCustom.plan ?? {}),
+      planner: {
+        ...(base.plan?.planner ?? { provider: "", model: "" }),
+        ...(normalizedCustom.plan?.planner ?? {})
+      }
+    },
+    swarm: {
+      ...(base.swarm ?? { worker: { provider: "", model: "" } }),
+      ...(normalizedCustom.swarm ?? {}),
+      worker: {
+        ...(base.swarm?.worker ?? { provider: "", model: "" }),
+        ...(normalizedCustom.swarm?.worker ?? {})
+      }
+    },
     protocols: {
       lsp: { ...base.protocols.lsp, ...(normalizedCustom.protocols?.lsp ?? {}) },
       dap: { ...base.protocols.dap, ...(normalizedCustom.protocols?.dap ?? {}) }

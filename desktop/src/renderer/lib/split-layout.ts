@@ -37,7 +37,8 @@ const VALID_PANES: ReadonlySet<string> = new Set<WorkspacePaneId>([
   "terminal",
   "preview",
   "sidechat",
-  "inspector"
+  "inspector",
+  "swarm"
 ]);
 
 const CANONICAL_PANE_ORDER: readonly WorkspacePaneId[] = [
@@ -47,7 +48,8 @@ const CANONICAL_PANE_ORDER: readonly WorkspacePaneId[] = [
   "terminal",
   "preview",
   "sidechat",
-  "inspector"
+  "inspector",
+  "swarm"
 ];
 
 export function clampRatio(ratio: number, min = 0.12, max = 0.88): number {

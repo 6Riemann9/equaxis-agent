@@ -23,7 +23,8 @@ const VALID_SECONDARY_PANES = new Set<string>([
   "terminal",
   "preview",
   "sidechat",
-  "inspector"
+  "inspector",
+  "swarm"
 ]);
 
 /** 内置多项目工作区布局预设集合 */

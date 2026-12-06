@@ -1,35 +1,28 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
-  Bookmark,
-  Check,
   Columns2,
   GripVertical,
-  LayoutGrid,
-  LayoutTemplate,
   Maximize2,
   Minimize2,
-  Pencil,
+  MoreHorizontal,
   PictureInPicture2,
-  Plus,
   RotateCcw,
   ShieldAlert,
   StickyNote,
-  Trash2,
   X
 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
 import {
-  BUILTIN_LAYOUT_PRESETS,
-  getPresetPaneSummary,
-  normalizeProjectPathKey
-} from "../lib/layout-presets";
+  computeDropTarget,
+  getZoneLabel,
+  type PaneDragState,
+  type ResizeDragState
+} from "../lib/pane-drop-target";
 import {
   clampRatio,
   getPaneDockSide,
   type DockSide,
-  type PaneDropZone,
-  type SplitDirection,
   type SplitLayoutNode
 } from "../lib/split-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
@@ -42,6 +35,8 @@ import {
   NerdPreviewGlobeIcon,
   NerdTerminalIcon
 } from "./NerdIcons";
+import { PixelBeeAvatar } from "./swarm/PixelBeeAvatar";
+import { WorkspaceRightMenu } from "./workspace/WorkspaceRightMenu";
 
 // 重型工作区子面板按需懒加载，避免在仅开启对话主面板时提前加载终端、预览与编辑器依赖
 const AppPreviewPane = React.lazy(() =>
@@ -61,6 +56,9 @@ const MiniPaneRail = React.lazy(() =>
 );
 const SideChatPane = React.lazy(() =>
   import("./SideChatPane").then((m) => ({ default: m.SideChatPane }))
+);
+const SwarmOverviewPane = React.lazy(() =>
+  import("./SwarmOverviewPane").then((m) => ({ default: m.SwarmOverviewPane }))
 );
 const TerminalPane = React.lazy(() =>
   import("./TerminalPane").then((m) => ({ default: m.TerminalPane }))
@@ -91,35 +89,6 @@ const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
     </svg>
   );
 };
-
-interface ResizeDragState {
-  kind: "tree" | "compare";
-  splitId: string;
-  direction: SplitDirection;
-  containerEl: HTMLElement;
-  currentRatio: number;
-  startClientX: number;
-  startClientY: number;
-  active: boolean;
-}
-
-interface PaneDragState {
-  sourcePane: WorkspacePaneId;
-  startX: number;
-  startY: number;
-  currentX: number;
-  currentY: number;
-  active: boolean;
-}
-
-interface DropTargetPreview {
-  targetPane: WorkspacePaneId | null;
-  zone: PaneDropZone;
-  rect: { left: number; top: number; width: number; height: number };
-}
-
-const ROOT_EDGE_THRESHOLD_PX = 28;
-const PANE_EDGE_RATIO = 0.28;
 
 function getPaneMeta(
   pane: WorkspacePaneId,
@@ -156,183 +125,17 @@ function getPaneMeta(
         title: "Context",
         icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
+    case "swarm":
+      return {
+        title: "Swarm",
+        icon: <PixelBeeAvatar name="coordinator" size={14} />
+      };
     case "chat":
       return {
         title: "Chat",
         icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
   }
-}
-
-function getZoneLabel(zone: PaneDropZone, locale: "zh" | "en"): string {
-  const isZh = locale === "zh";
-  switch (zone) {
-    case "left":
-      return isZh ? "停靠到该区域左侧" : "Split left";
-    case "right":
-      return isZh ? "停靠到该区域右侧" : "Split right";
-    case "top":
-      return isZh ? "停靠到该区域上方" : "Split top";
-    case "bottom":
-      return isZh ? "停靠到该区域下方" : "Split bottom";
-    case "center":
-      return isZh ? "交换两个面板位置" : "Swap positions";
-    case "root-left":
-      return isZh ? "停靠到工作区最左侧" : "Dock workspace left";
-    case "root-right":
-      return isZh ? "停靠到工作区最右侧" : "Dock workspace right";
-    case "root-top":
-      return isZh ? "停靠到工作区顶部" : "Dock workspace top";
-    case "root-bottom":
-      return isZh ? "停靠到工作区底部" : "Dock workspace bottom";
-  }
-}
-
-function computeDropTarget(
-  clientX: number,
-  clientY: number,
-  sourcePane: WorkspacePaneId,
-  containerEl: HTMLElement | null,
-  paneEls: Map<WorkspacePaneId, HTMLElement>
-): DropTargetPreview | null {
-  if (!containerEl) return null;
-  const rootRect = containerEl.getBoundingClientRect();
-  if (
-    clientX < rootRect.left ||
-    clientX > rootRect.right ||
-    clientY < rootRect.top ||
-    clientY > rootRect.bottom
-  ) {
-    return null;
-  }
-
-  const distLeft = clientX - rootRect.left;
-  const distRight = rootRect.right - clientX;
-  const distTop = clientY - rootRect.top;
-  const distBottom = rootRect.bottom - clientY;
-
-  const rootEdgeCandidates: Array<{ zone: PaneDropZone; d: number }> = [
-    { zone: "root-left", d: distLeft },
-    { zone: "root-right", d: distRight },
-    { zone: "root-top", d: distTop },
-    { zone: "root-bottom", d: distBottom }
-  ];
-  rootEdgeCandidates.sort((a, b) => a.d - b.d);
-  const nearestRoot = rootEdgeCandidates[0];
-  if (nearestRoot.d <= ROOT_EDGE_THRESHOLD_PX) {
-    const w = rootRect.width;
-    const h = rootRect.height;
-    switch (nearestRoot.zone) {
-      case "root-left":
-        return {
-          targetPane: null,
-          zone: "root-left",
-          rect: { left: 0, top: 0, width: Math.round(w * 0.36), height: h }
-        };
-      case "root-right":
-        return {
-          targetPane: null,
-          zone: "root-right",
-          rect: {
-            left: Math.round(w * 0.64),
-            top: 0,
-            width: Math.round(w * 0.36),
-            height: h
-          }
-        };
-      case "root-top":
-        return {
-          targetPane: null,
-          zone: "root-top",
-          rect: { left: 0, top: 0, width: w, height: Math.round(h * 0.34) }
-        };
-      case "root-bottom":
-        return {
-          targetPane: null,
-          zone: "root-bottom",
-          rect: {
-            left: 0,
-            top: Math.round(h * 0.66),
-            width: w,
-            height: Math.round(h * 0.34)
-          }
-        };
-    }
-  }
-
-  for (const [paneId, el] of paneEls.entries()) {
-    if (paneId === sourcePane) continue;
-    const r = el.getBoundingClientRect();
-    if (
-      clientX < r.left ||
-      clientX > r.right ||
-      clientY < r.top ||
-      clientY > r.bottom ||
-      r.width <= 0 ||
-      r.height <= 0
-    ) {
-      continue;
-    }
-
-    const relX = (clientX - r.left) / r.width;
-    const relY = (clientY - r.top) / r.height;
-    const edges: Array<{ zone: "left" | "right" | "top" | "bottom"; d: number }> = [
-      { zone: "left", d: relX },
-      { zone: "right", d: 1 - relX },
-      { zone: "top", d: relY },
-      { zone: "bottom", d: 1 - relY }
-    ];
-    edges.sort((a, b) => a.d - b.d);
-    const closest = edges[0];
-    const zone: PaneDropZone = closest.d < PANE_EDGE_RATIO ? closest.zone : "center";
-
-    const baseLeft = r.left - rootRect.left;
-    const baseTop = r.top - rootRect.top;
-    switch (zone) {
-      case "left":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: { left: baseLeft, top: baseTop, width: r.width * 0.5, height: r.height }
-        };
-      case "right":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: {
-            left: baseLeft + r.width * 0.5,
-            top: baseTop,
-            width: r.width * 0.5,
-            height: r.height
-          }
-        };
-      case "top":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: { left: baseLeft, top: baseTop, width: r.width, height: r.height * 0.5 }
-        };
-      case "bottom":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: {
-            left: baseLeft,
-            top: baseTop + r.height * 0.5,
-            width: r.width,
-            height: r.height * 0.5
-          }
-        };
-      case "center":
-        return {
-          targetPane: paneId,
-          zone,
-          rect: { left: baseLeft, top: baseTop, width: r.width, height: r.height }
-        };
-    }
-  }
-
-  return null;
 }
 
 export const CodeWorkspace: React.FC = () => {
@@ -351,9 +154,8 @@ export const CodeWorkspace: React.FC = () => {
   const maximizedPane = useDesktopStore((s) => s.maximizedPane);
   const splitCompareRatio = useDesktopStore((s) => s.splitCompareRatio);
   const approvals = useDesktopStore((s) => s.approvals);
-  const customLayoutPresets = useDesktopStore((s) => s.customLayoutPresets);
-  const projectLayoutBindings = useDesktopStore((s) => s.projectLayoutBindings);
-  const activeLayoutPresetId = useDesktopStore((s) => s.activeLayoutPresetId);
+  const swarmsById = useDesktopStore((s) => s.swarmsById);
+  const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
 
   const togglePane = useDesktopStore((s) => s.togglePane);
   const closePane = useDesktopStore((s) => s.closePane);
@@ -366,24 +168,11 @@ export const CodeWorkspace: React.FC = () => {
   const setSplitCompareRatio = useDesktopStore((s) => s.setSplitCompareRatio);
   const setMaximizedPane = useDesktopStore((s) => s.setMaximizedPane);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
-  const applyLayoutPreset = useDesktopStore((s) => s.applyLayoutPreset);
-  const saveLayoutPreset = useDesktopStore((s) => s.saveLayoutPreset);
-  const renameLayoutPreset = useDesktopStore((s) => s.renameLayoutPreset);
-  const deleteLayoutPreset = useDesktopStore((s) => s.deleteLayoutPreset);
-  const bindProjectLayoutPreset = useDesktopStore((s) => s.bindProjectLayoutPreset);
-  const resetWorkspaceLayoutPresets = useDesktopStore((s) => s.resetWorkspaceLayoutPresets);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const paneMenuRef = useRef<HTMLDivElement>(null);
-  const presetMenuRef = useRef<HTMLDivElement>(null);
   const dockMenuRef = useRef<HTMLDivElement>(null);
   const paneElementRefs = useRef<Map<WorkspacePaneId, HTMLElement>>(new Map());
 
-  const [paneMenuOpen, setPaneMenuOpen] = useState(false);
-  const [presetMenuOpen, setPresetMenuOpen] = useState(false);
-  const [newPresetName, setNewPresetName] = useState("");
-  const [renamingPresetId, setRenamingPresetId] = useState<string | null>(null);
-  const [renamePresetDraft, setRenamePresetDraft] = useState("");
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
@@ -419,50 +208,6 @@ export const CodeWorkspace: React.FC = () => {
     },
     []
   );
-
-  // 关闭顶部工作区面板下拉菜单
-  useEffect(() => {
-    if (!paneMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (paneMenuRef.current && !paneMenuRef.current.contains(e.target as Node)) {
-        setPaneMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPaneMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [paneMenuOpen]);
-
-  // 关闭顶部布局预设下拉菜单
-  useEffect(() => {
-    if (!presetMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (presetMenuRef.current && !presetMenuRef.current.contains(e.target as Node)) {
-        setPresetMenuOpen(false);
-        setRenamingPresetId(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPresetMenuOpen(false);
-        setRenamingPresetId(null);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [presetMenuOpen]);
 
   // 关闭单个窗格停靠位置菜单
   useEffect(() => {
@@ -638,29 +383,6 @@ export const CodeWorkspace: React.FC = () => {
 
   const hasSecondaryOpen = openPanes.some((p) => p !== "chat") || minimizedPanes.length > 0;
   const isMultiPane = openPanes.length > 1;
-  const paneMenuItems: Array<{
-    id: Exclude<WorkspacePaneId, "chat">;
-    label: string;
-    icon: React.ReactNode;
-    shortcut?: string;
-  }> = [
-    { id: "diff", label: "Changes", icon: <NerdGitDiffIcon className="h-3.5 w-3.5" /> },
-    { id: "files", label: "Files", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
-    {
-      id: "terminal",
-      label: "Terminal",
-      icon: <NerdTerminalIcon className="h-3.5 w-3.5" />,
-      shortcut: "Ctrl+`"
-    },
-    { id: "preview", label: "Preview", icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> },
-    {
-      id: "sidechat",
-      label: "Side chat",
-      icon: <StickyNote className="h-3.5 w-3.5" />,
-      shortcut: "Ctrl+;"
-    },
-    { id: "inspector", label: "Context", icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> }
-  ];
 
   const renderPaneContent = (pane: WorkspacePaneId) => {
     switch (pane) {
@@ -743,6 +465,8 @@ export const CodeWorkspace: React.FC = () => {
         return <SideChatPane />;
       case "inspector":
         return <ContextInspectorPane />;
+      case "swarm":
+        return <SwarmOverviewPane />;
     }
   };
 
@@ -805,19 +529,7 @@ export const CodeWorkspace: React.FC = () => {
             </div>
 
             <div className="relative flex shrink-0 items-center gap-0.5">
-              {paneId !== "chat" && !isMax && (
-                <button
-                  type="button"
-                  data-testid={`pane-minimize-btn-${paneId}`}
-                  onClick={() => handleMinimizePane(paneId as SecondaryPaneId)}
-                  title={isZh ? "缩小为悬浮预览" : "Minimize to floating preview"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <PictureInPicture2 className="h-3.5 w-3.5" />
-                </button>
-              )}
-
-              {isMultiPane && !isMax && (
+              {(isMultiPane || isMax) && (
                 <div ref={isDockMenuOpen ? dockMenuRef : undefined} className="relative">
                   <button
                     type="button"
@@ -825,104 +537,84 @@ export const CodeWorkspace: React.FC = () => {
                     onClick={() => setDockMenuPane(isDockMenuOpen ? null : paneId)}
                     aria-haspopup="menu"
                     aria-expanded={isDockMenuOpen}
-                    title={isZh ? "停靠位置与布局" : "Move to & layout"}
+                    title={isZh ? "停靠位置、悬浮与布局操作" : "Pane layout & actions"}
                     className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                       isDockMenuOpen
                         ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
                         : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    <LayoutGrid className="h-3.5 w-3.5" />
+                    <MoreHorizontal className="h-3.5 w-3.5" />
                   </button>
 
                   {isDockMenuOpen && (
                     <div
                       role="menu"
-                      aria-label={isZh ? "移动到" : "Move to"}
+                      aria-label={isZh ? "窗格操作" : "Pane actions"}
                       className="absolute right-0 top-full z-50 mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
                       style={{ boxShadow: "var(--shadow-popover)" }}
                     >
-                      <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                        {isZh ? "移动到" : "Move to"}
-                      </div>
-
-                      {/* 四向可视化停靠缩略图栏 */}
-                      <div className="grid grid-cols-4 gap-1 pb-1">
-                        {(
-                          [
-                            {
-                              side: "left" as const,
-                              zone: "root-left" as const,
-                              tip: isZh ? "移动到左侧" : "Move to left"
-                            },
-                            {
-                              side: "right" as const,
-                              zone: "root-right" as const,
-                              tip: isZh ? "移动到右侧" : "Move to right"
-                            },
-                            {
-                              side: "top" as const,
-                              zone: "root-top" as const,
-                              tip: isZh ? "移动到顶部" : "Move to top"
-                            },
-                            {
-                              side: "bottom" as const,
-                              zone: "root-bottom" as const,
-                              tip: isZh ? "移动到底部" : "Move to bottom"
-                            }
-                          ] as const
-                        ).map((opt) => {
-                          const isActiveSide = activeDockSide === opt.side;
-                          return (
-                            <button
-                              key={opt.side}
-                              type="button"
-                              role="menuitem"
-                              data-testid={`pane-dock-side-${opt.side}`}
-                              aria-label={opt.tip}
-                              aria-current={isActiveSide ? "true" : undefined}
-                              onClick={() => {
-                                movePane(paneId, null, opt.zone);
-                                setDockMenuPane(null);
-                              }}
-                              className={`group relative flex h-8 items-center justify-center rounded-lg transition-colors ${
-                                isActiveSide
-                                  ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40"
-                                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                              }`}
-                            >
-                              <DockPositionIcon side={opt.side} />
-                              <span
-                                style={{ boxShadow: "var(--shadow-popover)" }}
-                                className="pointer-events-none absolute -top-7 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-                              >
-                                {opt.tip}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+                      {isMultiPane && !isMax && (
+                        <>
+                          <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                            {isZh ? "移动到" : "Move to"}
+                          </div>
+                          <div className="grid grid-cols-4 gap-1 pb-1">
+                            {(
+                              [
+                                { side: "left" as const, zone: "root-left" as const, tip: isZh ? "移动到左侧" : "Move to left" },
+                                { side: "right" as const, zone: "root-right" as const, tip: isZh ? "移动到右侧" : "Move to right" },
+                                { side: "top" as const, zone: "root-top" as const, tip: isZh ? "移动到顶部" : "Move to top" },
+                                { side: "bottom" as const, zone: "root-bottom" as const, tip: isZh ? "移动到底部" : "Move to bottom" }
+                              ] as const
+                            ).map((opt) => {
+                              const isActiveSide = activeDockSide === opt.side;
+                              return (
+                                <button
+                                  key={opt.side}
+                                  type="button"
+                                  role="menuitem"
+                                  data-testid={`pane-dock-side-${opt.side}`}
+                                  aria-label={opt.tip}
+                                  aria-current={isActiveSide ? "true" : undefined}
+                                  onClick={() => {
+                                    movePane(paneId, null, opt.zone);
+                                    setDockMenuPane(null);
+                                  }}
+                                  className={`group relative flex h-8 items-center justify-center rounded-lg transition-colors ${
+                                    isActiveSide
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40"
+                                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  }`}
+                                >
+                                  <DockPositionIcon side={opt.side} />
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+                        </>
+                      )}
 
                       <div className="space-y-0.5">
                         <button
                           type="button"
                           role="menuitem"
                           onClick={() => {
-                            setMaximizedPane(paneId);
+                            setMaximizedPane(isMax ? null : paneId);
                             setDockMenuPane(null);
                           }}
                           className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
-                          <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                          <span>{isZh ? "展开窗格" : "Expand"}</span>
+                          {isMax ? <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
+                          <span>{isMax ? (isZh ? "还原窗格" : "Restore") : isZh ? "最大化窗格" : "Maximize"}</span>
                         </button>
 
-                        {paneId !== "chat" && (
+                        {paneId !== "chat" && !isMax && (
                           <button
                             type="button"
                             role="menuitem"
+                            data-testid={`pane-minimize-btn-${paneId}`}
                             onClick={() => {
                               handleMinimizePane(paneId as SecondaryPaneId);
                               setDockMenuPane(null);
@@ -934,53 +626,51 @@ export const CodeWorkspace: React.FC = () => {
                           </button>
                         )}
 
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            togglePaneSplitDirection(paneId);
-                            setDockMenuPane(null);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                          <span>{isZh ? "切换横/竖分屏" : "Toggle split axis"}</span>
-                        </button>
+                        {isMultiPane && !isMax && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              togglePaneSplitDirection(paneId);
+                              setDockMenuPane(null);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                            <span>{isZh ? "切换横/竖分屏" : "Toggle split axis"}</span>
+                          </button>
+                        )}
 
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            resetPaneLayout();
-                            setDockMenuPane(null);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                          <span>{isZh ? "重置分屏布局" : "Reset layout"}</span>
-                        </button>
+                        {isMultiPane && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              resetPaneLayout();
+                              setDockMenuPane(null);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                            <span>{isZh ? "重置分屏布局" : "Reset layout"}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={() => setMaximizedPane(isMax ? null : paneId)}
-                title={
-                  isMax
-                    ? isZh
-                      ? "还原窗格"
-                      : "Restore pane"
-                    : isZh
-                      ? "最大化窗格"
-                      : "Maximize pane"
-                }
-                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-              </button>
+              {isMax && (
+                <button
+                  type="button"
+                  onClick={() => setMaximizedPane(null)}
+                  title={isZh ? "还原窗格" : "Restore pane"}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Minimize2 className="h-3.5 w-3.5" />
+                </button>
+              )}
 
               {isMultiPane && (
                 <button
@@ -1124,14 +814,11 @@ export const CodeWorkspace: React.FC = () => {
   };
 
   const draggingMeta = paneDrag?.active ? getPaneMeta(paneDrag.sourcePane, locale) : null;
-  const rightPanelActive = paneMenuOpen || hasSecondaryOpen;
-  const projectPathKey = normalizeProjectPathKey(cwd);
-  const boundPresetId = projectPathKey ? projectLayoutBindings[projectPathKey] ?? "" : "";
-  const allPresets = useMemo(
-    () => [...BUILTIN_LAYOUT_PRESETS, ...customLayoutPresets],
-    [customLayoutPresets]
-  );
-  const activePresetObj = allPresets.find((p) => p.id === activeLayoutPresetId) ?? null;
+  const activeSwarmObj =
+    (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? Object.values(swarmsById)[0] ?? null;
+  const swarmTotalCount = activeSwarmObj?.workers.length ?? 0;
+  const swarmWorkingCount =
+    activeSwarmObj?.workers.filter((w) => w.state === "working").length ?? 0;
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -1163,23 +850,17 @@ export const CodeWorkspace: React.FC = () => {
           )}
         </div>
 
-        {/* Right: Diff indicator + Pending Approvals + Layout Presets + Workspace Panes Popover */}
+        {/* Right: 精简状态徽章（仅活跃时出现）+ 统一二级工作区菜单 */}
         <div className="relative flex shrink-0 items-center gap-1">
           {approvals.length > 0 && (
             <button
               type="button"
               onClick={() => togglePane("chat")}
-              title={
-                isZh
-                  ? `存在 ${approvals.length} 项高危/沙箱提权待审批`
-                  : `${approvals.length} pending approval(s)`
-              }
+              title={isZh ? `存在 ${approvals.length} 项高危/沙箱提权待审批` : `${approvals.length} pending approval(s)`}
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2 text-[11px] font-medium text-[var(--status-warn)] hover:bg-[var(--status-warn)]/15"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
-              <span className="tabular-nums">
-                {isZh ? `${approvals.length} 待审批` : `${approvals.length} pending`}
-              </span>
+              <span className="tabular-nums">{isZh ? `${approvals.length} 待审批` : `${approvals.length} pending`}</span>
             </button>
           )}
           {hasDiffChanges && (
@@ -1188,9 +869,7 @@ export const CodeWorkspace: React.FC = () => {
               onClick={() => togglePane("diff")}
               title={isZh ? "查看代码变更 Diff" : "View Changes Diff"}
               className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[11.5px] tabular-nums transition-all duration-150 active:scale-[0.95] ${
-                openPanes.includes("diff")
-                  ? "bg-[var(--bg-active)]"
-                  : "hover:bg-[var(--bg-hover)]"
+                openPanes.includes("diff") ? "bg-[var(--bg-active)]" : "hover:bg-[var(--bg-hover)]"
               }`}
             >
               <span className="text-[var(--diff-add-text)]">+{addedCount}</span>
@@ -1198,400 +877,45 @@ export const CodeWorkspace: React.FC = () => {
             </button>
           )}
 
-          {/* Layout Presets Popover */}
-          <div ref={presetMenuRef} className="relative flex items-center">
+          {(swarmTotalCount > 0 || openPanes.includes("swarm")) && (
             <button
               type="button"
-              data-testid="workspace-layout-presets-btn"
-              onClick={() => {
-                setPaneMenuOpen(false);
-                setPresetMenuOpen((v) => !v);
-              }}
-              aria-haspopup="menu"
-              aria-expanded={presetMenuOpen}
-              title={isZh ? "多项目工作区布局预设" : "Workspace layout presets"}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all duration-150 active:scale-[0.96] ${
-                presetMenuOpen || boundPresetId
-                  ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+              data-testid="workspace-swarm-toggle-btn"
+              onClick={() => togglePane("swarm")}
+              title={isZh ? "切换 Swarm 蜂巢看板" : "Toggle Swarm Hive UI"}
+              className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all duration-150 active:scale-[0.95] ${
+                openPanes.includes("swarm")
+                  ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <LayoutTemplate className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span className="hidden max-w-[116px] truncate md:inline">
-                {activePresetObj
-                  ? isZh
-                    ? activePresetObj.nameZh ?? activePresetObj.name
-                    : activePresetObj.name
-                  : isZh
-                    ? "布局预设"
-                    : "Presets"}
-              </span>
-              {boundPresetId && (
-                <Bookmark className="h-2.5 w-2.5 shrink-0 fill-current text-[var(--accent-primary)]" />
+              <PixelBeeAvatar name="coordinator" state={swarmWorkingCount > 0 ? "active" : "waiting"} size={14} />
+              <span className="hidden sm:inline">Swarm</span>
+              {swarmTotalCount > 0 && (
+                <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-[var(--accent-primary)]">
+                  {swarmWorkingCount}/{swarmTotalCount}
+                </span>
               )}
             </button>
+          )}
 
-            {presetMenuOpen && (
-              <div
-                role="menu"
-                data-testid="workspace-layout-presets-menu"
-                aria-label={isZh ? "工作区布局预设" : "Workspace layout presets"}
-                className="eq-modal-enter absolute right-0 top-full z-40 mt-1.5 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-[12px]"
-                style={{ boxShadow: "var(--shadow-popover)" }}
-              >
-                <div className="mb-1.5 flex items-center justify-between px-1">
-                  <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "工作区布局预设" : "Layout Presets"}
-                  </span>
-                  {cwd && (
-                    <span className="max-w-[165px] truncate font-mono text-[10px] text-[var(--text-muted)]">
-                      {projectName}
-                    </span>
-                  )}
-                </div>
-
-                {/* Save Current Layout as Custom Preset */}
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!newPresetName.trim()) return;
-                    const created = saveLayoutPreset(newPresetName);
-                    if (created) {
-                      setNewPresetName("");
-                    }
-                  }}
-                  className="mb-2 flex items-center gap-1.5"
-                >
-                  <input
-                    data-testid="layout-preset-name-input"
-                    value={newPresetName}
-                    onChange={(e) => setNewPresetName(e.target.value)}
-                    placeholder={isZh ? "将当前分屏存为预设..." : "Save current layout as..."}
-                    className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-[11.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
-                  />
-                  <button
-                    type="submit"
-                    data-testid="layout-preset-save-btn"
-                    disabled={!newPresetName.trim()}
-                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
-                  >
-                    <Plus className="h-3 w-3" />
-                    <span>{isZh ? "保存" : "Save"}</span>
-                  </button>
-                </form>
-
-                {/* Built-in + Custom Preset List */}
-                <div className="max-h-64 space-y-1 overflow-y-auto pr-0.5">
-                  {allPresets.map((preset) => {
-                    const isActive = activeLayoutPresetId === preset.id;
-                    const isBound = boundPresetId === preset.id;
-                    const panes = getPresetPaneSummary(preset);
-                    const isRenaming = renamingPresetId === preset.id;
-
-                    return (
-                      <div
-                        key={preset.id}
-                        className={`rounded-lg border px-2 py-1.5 transition-colors ${
-                          isActive
-                            ? "border-[var(--accent-primary)]/45 bg-[var(--bg-active)]"
-                            : "border-transparent bg-[var(--bg-elevated)]/50 hover:bg-[var(--bg-hover)]"
-                        }`}
-                      >
-                        {isRenaming ? (
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              if (renamePresetDraft.trim()) {
-                                renameLayoutPreset(preset.id, renamePresetDraft);
-                                setRenamingPresetId(null);
-                              }
-                            }}
-                            className="flex items-center gap-1"
-                          >
-                            <input
-                              autoFocus
-                              value={renamePresetDraft}
-                              onChange={(e) => setRenamePresetDraft(e.target.value)}
-                              className="h-6 min-w-0 flex-1 rounded border border-[var(--accent-primary)] bg-[var(--bg-input)] px-1.5 text-[11px] text-[var(--text-primary)] outline-none"
-                            />
-                            <button
-                              type="submit"
-                              className="rounded bg-[var(--accent-primary)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-ink)]"
-                            >
-                              {isZh ? "确定" : "OK"}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setRenamingPresetId(null)}
-                              className="rounded px-1 py-0.5 text-[10px] text-[var(--text-muted)]"
-                            >
-                              {isZh ? "取消" : "Cancel"}
-                            </button>
-                          </form>
-                        ) : (
-                          <div className="flex items-start justify-between gap-2">
-                            <button
-                              type="button"
-                              data-testid={`layout-preset-apply-${preset.id}`}
-                              onClick={() => {
-                                applyLayoutPreset(preset.id);
-                                setPresetMenuOpen(false);
-                              }}
-                              className="min-w-0 flex-1 text-left"
-                            >
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate font-medium text-[var(--text-primary)]">
-                                  {isZh ? preset.nameZh ?? preset.name : preset.name}
-                                </span>
-                                {preset.builtin ? (
-                                  <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.2 text-[9.5px] text-[var(--text-muted)]">
-                                    {isZh ? "内置" : "Built-in"}
-                                  </span>
-                                ) : (
-                                  <span className="rounded bg-[var(--accent-soft)] px-1 py-0.2 text-[9.5px] text-[var(--accent-primary)]">
-                                    {isZh ? "自定义" : "Custom"}
-                                  </span>
-                                )}
-                                {isActive && (
-                                  <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
-                                )}
-                              </div>
-                              <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
-                                {panes.join(" · ")}
-                              </div>
-                            </button>
-
-                            <div className="flex shrink-0 items-center gap-0.5">
-                              {cwd && (
-                                <button
-                                  type="button"
-                                  data-testid={`layout-preset-bind-${preset.id}`}
-                                  onClick={() =>
-                                    bindProjectLayoutPreset(cwd, isBound ? null : preset.id)
-                                  }
-                                  title={
-                                    isBound
-                                      ? isZh
-                                        ? "取消绑定该项目默认预设"
-                                        : "Unbind project default"
-                                      : isZh
-                                        ? "设为当前项目默认预设"
-                                        : "Set as default for this project"
-                                  }
-                                  className={`rounded p-1 transition-colors ${
-                                    isBound
-                                      ? "text-[var(--accent-primary)]"
-                                      : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                                  }`}
-                                >
-                                  <Bookmark
-                                    className={`h-3 w-3 ${isBound ? "fill-current" : ""}`}
-                                  />
-                                </button>
-                              )}
-                              {!preset.builtin && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setRenamingPresetId(preset.id);
-                                      setRenamePresetDraft(preset.name);
-                                    }}
-                                    title={isZh ? "重命名预设" : "Rename preset"}
-                                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                                  >
-                                    <Pencil className="h-3 w-3" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => deleteLayoutPreset(preset.id)}
-                                    title={isZh ? "删除预设" : "Delete preset"}
-                                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
-                                  >
-                                    <Trash2 className="h-3 w-3" />
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
-                  <button
-                    type="button"
-                    data-testid="layout-preset-reset-btn"
-                    onClick={() => {
-                      resetWorkspaceLayoutPresets(cwd ? { projectPath: cwd } : undefined);
-                      setPresetMenuOpen(false);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    <span>{isZh ? "重置当前项目布局" : "Reset project layout"}</span>
-                  </button>
-                  {boundPresetId && (
-                    <span className="text-[10px] text-[var(--accent-primary)]">
-                      {isZh ? "已绑定项目默认" : "Project bound"}
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div ref={paneMenuRef} className="relative flex items-center">
-
-          <button
-            type="button"
-            data-testid="workspace-panes-menu-btn"
-            onClick={() => setPaneMenuOpen((v) => !v)}
-            aria-haspopup="menu"
-            aria-expanded={paneMenuOpen}
-            title={isZh ? "工作区面板" : "Workspace panes"}
-            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
-              rightPanelActive
-                ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-              className="h-3.5 w-3.5"
-            >
-              <rect width="18" height="18" x="3" y="3" rx="2" />
-              <rect
-                x="15"
-                y="4"
-                width="5"
-                height="16"
-                rx="1"
-                fill="currentColor"
-                stroke="none"
-                className="transition-[transform,opacity] duration-[220ms] ease-[var(--ease-out-quint)]"
-                style={{
-                  transformOrigin: "20px 12px",
-                  transform: rightPanelActive ? "scaleX(1)" : "scaleX(0)",
-                  opacity: rightPanelActive ? 0.22 : 0
-                }}
-              />
-              <line
-                x1="15"
-                y1="3"
-                x2="15"
-                y2="21"
-                data-testid="panes-icon-divider"
-                className="transition-transform duration-[220ms] ease-[var(--ease-out-quint)]"
-                style={{
-                  transform: rightPanelActive ? "translateX(0px)" : "translateX(2.5px)"
-                }}
-              />
-            </svg>
-            <span
-              className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)] transition-[transform,opacity] duration-[200ms] ease-[var(--ease-out-quint)] ${
-                hasSecondaryOpen ? "scale-100 opacity-100" : "scale-0 opacity-0"
-              }`}
-            />
-          </button>
-
-          <div
-            role="menu"
-            data-testid="workspace-panes-menu"
-            data-state={paneMenuOpen ? "open" : "closed"}
-            aria-hidden={!paneMenuOpen}
-            inert={!paneMenuOpen || undefined}
-            aria-label={isZh ? "工作区面板" : "Workspace panes"}
-            className="eq-popover-panel absolute right-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-            style={{ boxShadow: "var(--shadow-popover)" }}
-          >
-            <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-              {isZh ? "工作区面板" : "Workspace panes"}
-            </div>
-
-            <div className="space-y-0.5">
-              {paneMenuItems.map((item) => {
-                const active = openPanes.includes(item.id);
-                const isMinimized = minimizedPanes.includes(item.id as SecondaryPaneId);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={active}
-                    onClick={() => {
-                      togglePane(item.id);
-                      setPaneMenuOpen(false);
-                    }}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-all duration-150 active:scale-[0.98] ${
-                      active
-                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <span className="flex items-center gap-2">
-                      <span className={active || isMinimized ? "text-[var(--accent-primary)]" : ""}>
-                        {item.icon}
-                      </span>
-                      <span className="font-medium">{item.label}</span>
-                      {item.id === "preview" && previewState?.status === "running" && (
-                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                      )}
-                    </span>
-
-                    <span className="flex items-center gap-1.5">
-                      {isMinimized && (
-                        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
-                          {isZh ? "悬浮中" : "Floating"}
-                        </span>
-                      )}
-                      {item.id === "diff" && hasDiffChanges && (
-                        <span className="font-mono text-[10.5px] tabular-nums">
-                          <span className="text-[var(--diff-add-text)]">+{addedCount}</span>{" "}
-                          <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
-                        </span>
-                      )}
-                      {item.shortcut && !isMinimized && (
-                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                          {item.shortcut}
-                        </span>
-                      )}
-                      {active && (
-                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {isMultiPane && (
-              <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
-                <button
-                  type="button"
-                  data-testid="reset-pane-layout-btn"
-                  role="menuitem"
-                  onClick={() => {
-                    resetPaneLayout();
-                    setPaneMenuOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.98]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>{isZh ? "重置分屏布局" : "Reset split layout"}</span>
-                </button>
-              </div>
-            )}
-          </div>
-          </div>
+          <WorkspaceRightMenu
+            cwd={cwd}
+            projectName={projectName}
+            isZh={isZh}
+            openPanes={openPanes}
+            minimizedPanes={minimizedPanes}
+            hasSecondaryOpen={hasSecondaryOpen}
+            isMultiPane={isMultiPane}
+            hasDiffChanges={hasDiffChanges}
+            addedCount={addedCount}
+            removedCount={removedCount}
+            previewRunning={previewState?.status === "running"}
+            swarmWorkingCount={swarmWorkingCount}
+            swarmTotalCount={swarmTotalCount}
+            togglePane={togglePane}
+            resetPaneLayout={resetPaneLayout}
+          />
         </div>
       </header>
 

@@ -558,7 +558,30 @@ if (cliArgsWithoutProfile.includes("--diagnostics")) {
   process.exit(bundle.doctor?.ok ? 0 : 1);
 }
 
-const hasOption = (name) => cliArgsWithoutProfile.some((arg) => arg === name || arg.startsWith(`${name}=`));
+const hasOption = (name) => {
+  for (const arg of cliArgsWithoutProfile) {
+    if (arg === "--") break;
+    if (arg === name || arg.startsWith(`${name}=`)) return true;
+  }
+  return false;
+};
+const hasExplicitToolsOption = (args) => {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (
+      arg === "--tools" ||
+      arg.startsWith("--tools=") ||
+      arg === "-t" ||
+      arg === "--no-tools" ||
+      arg === "-nt" ||
+      arg === "--no-builtin-tools" ||
+      arg === "-nbt"
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
 // 按「当前工作区 <cwd>/.pi/settings.json 优先、用户级 Pi settings.json 兜底」同源解析主默认模型；
 // 完全移除 runtimeRoot/.pi/settings.json 回退，防止跨工作区启动误继承运行时目录默认模型。
 const defaultMain = resolveDefaultMainModel({ cwd: process.cwd(), env: process.env });
@@ -600,17 +623,23 @@ try {
   process.exit(1);
 }
 
+const defaultToolArgs = hasExplicitToolsOption(forwardedCliArgs)
+  ? []
+  : ["--tools", "+grep,+find,+ls"];
+
+const resolvedPiEntry = process.env.EQUAXIS_PI_ENTRY?.trim() || piEntry;
 const result = spawnSync(
   process.execPath,
   // --no-extensions disables Pi's auto-discovery of .pi/extensions/*.ts
   // so that only the explicit --extension paths from the manifest filter
   // are loaded. Without this, runtime.profile and extensions.disabled
   // have no effect on direct-mount extensions.
-  [piEntry, "--no-extensions", ...extensionArgs, ...modelArgs, ...forwardedCliArgs],
+  [resolvedPiEntry, "--no-extensions", ...extensionArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs],
   {
     cwd: process.cwd(),
     env: process.env,
-    stdio: "inherit"
+    stdio: "inherit",
+    windowsHide: true
   }
 );
 

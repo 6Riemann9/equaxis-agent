@@ -1,0 +1,448 @@
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
+import { resolveWindowsCmdInvocation } from "#sandbox/spawn-managed";
+import { LspClient } from "./lsp-client.mjs";
+import { ownPackageRoot } from "./runtime-root.mjs";
+
+const requireFromHere = createRequire(import.meta.url);
+const DEFAULT_IDLE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_DIAGNOSTIC_WAIT_MS = 1200;
+const MAX_DIAGNOSTIC_WAIT_MS = 1500;
+
+const LANGUAGE_SPECS = Object.freeze({
+  typescript: {
+    group: "typescript",
+    command: "typescript-language-server",
+    args: ["--stdio"],
+    extensions: {
+      ".ts": "typescript", ".tsx": "typescriptreact", ".mts": "typescript", ".cts": "typescript",
+      ".js": "javascript", ".jsx": "javascriptreact", ".mjs": "javascript", ".cjs": "javascript"
+    }
+  },
+  rust: { group: "rust", command: "rust-analyzer", args: [], extensions: { ".rs": "rust" } },
+  python: { group: "python", command: "pyright-langserver", args: ["--stdio"], extensions: { ".py": "python", ".pyi": "python" } }
+});
+
+/** 依据文件扩展名解析所属 LSP 语言组及标准 languageId。 */
+export function resolveLspLanguageForFile(filePath) {
+  const ext = path.extname(String(filePath ?? "")).toLowerCase();
+  for (const spec of Object.values(LANGUAGE_SPECS)) {
+    if (Object.prototype.hasOwnProperty.call(spec.extensions, ext)) {
+      return { language: spec.group, languageId: spec.extensions[ext], spec };
+    }
+  }
+  return null;
+}
+
+const toFileUri = (filePath) => (/^file:\/\//i.test(String(filePath)) ? String(filePath) : pathToFileURL(path.resolve(String(filePath))).href);
+
+function findExecutableOnPath(command, workspaceRoot) {
+  if (path.isAbsolute(command) || command.includes("/") || command.includes("\\")) {
+    return fs.existsSync(command) ? command : null;
+  }
+  const searchDirs = [
+    path.join(workspaceRoot, "node_modules", ".bin"),
+    path.join(ownPackageRoot(import.meta.url), "node_modules", ".bin"),
+    ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean)
+  ];
+  const candidates = process.platform === "win32" ? [command, `${command}.exe`, `${command}.cmd`, `${command}.bat`] : [command];
+  for (const dir of searchDirs) {
+    for (const name of candidates) {
+      const full = path.join(dir, name);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      } catch {
+        // catch-ok: 忽略单个 PATH 条目的文件系统权限或失效目录访问异常
+      }
+    }
+  }
+  return null;
+}
+
+/** 解析本地 LSP 启动命令，TS/JS 优先直走 process.execPath + ELECTRON_RUN_AS_NODE=1 执行 cli.mjs。 */
+function resolveDefaultServerSpec(language, workspaceRoot) {
+  const spec = LANGUAGE_SPECS[language];
+  if (!spec) return null;
+
+  if (language === "typescript") {
+    const cliCandidates = [path.join(workspaceRoot, "node_modules", "typescript-language-server", "lib", "cli.mjs")];
+    try {
+      cliCandidates.push(path.join(path.dirname(requireFromHere.resolve("typescript-language-server/package.json")), "lib", "cli.mjs"));
+    } catch {
+      // catch-ok: 未安装内置 typescript-language-server 时回退到 PATH 检索
+    }
+    for (const cliPath of cliCandidates) {
+      if (fs.existsSync(cliPath)) {
+        return { command: process.execPath, args: [cliPath, "--stdio"], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } };
+      }
+    }
+  }
+
+  const found = findExecutableOnPath(spec.command, workspaceRoot);
+  return found ? { command: found, args: [...spec.args], env: { ...process.env } } : null;
+}
+
+/** 创建基于 stdio 的 JSON-RPC 传输适配器（按 UTF-8 字节长度解析 Content-Length 帧）。 */
+function createStdioTransport(serverSpec, { workspaceRoot, language, onClose, spawnImpl }) {
+  const rawOptions = { cwd: workspaceRoot, env: serverSpec.env ?? process.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true };
+  const invocation = process.platform === "win32" && /\.(cmd|bat)$/i.test(serverSpec.command)
+    ? resolveWindowsCmdInvocation(serverSpec.command, serverSpec.args ?? [], rawOptions)
+    : { command: serverSpec.command, args: serverSpec.args ?? [], options: rawOptions };
+
+  const child = spawnTracked({
+    command: invocation.command,
+    args: invocation.args,
+    options: { ...invocation.options, windowsHide: true },
+    label: `lsp-${language}`,
+    ...(spawnImpl ? { spawnImpl } : {})
+  });
+
+  let messageHandler = null;
+  let buffer = Buffer.alloc(0);
+  let closed = false;
+  const stderrChunks = [];
+
+  const pumpFrames = () => {
+    while (true) {
+      let headerEnd = buffer.indexOf("\r\n\r\n");
+      let sepLen = 4;
+      if (headerEnd === -1) { headerEnd = buffer.indexOf("\n\n"); sepLen = 2; }
+      if (headerEnd === -1) return;
+
+      const match = /content-length:\s*(\d+)/i.exec(buffer.subarray(0, headerEnd).toString("ascii"));
+      if (!match) { buffer = buffer.subarray(headerEnd + sepLen); continue; }
+      const contentLength = Number.parseInt(match[1], 10);
+      const bodyStart = headerEnd + sepLen;
+      if (buffer.length < bodyStart + contentLength) return;
+
+      const bodyBuf = buffer.subarray(bodyStart, bodyStart + contentLength);
+      buffer = buffer.subarray(bodyStart + contentLength);
+      try {
+        messageHandler?.(JSON.parse(bodyBuf.toString("utf8")));
+      } catch {
+        // catch-ok: 忽略残缺或非 JSON 的单帧输出，避免中断后续 LSP 流解析
+      }
+    }
+  };
+
+  child.stdout?.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    pumpFrames();
+  });
+  child.stderr?.on("data", (chunk) => {
+    stderrChunks.push(String(chunk));
+    if (stderrChunks.length > 20) stderrChunks.shift();
+  });
+
+  const handleTerminate = () => {
+    if (closed) return;
+    closed = true;
+    onClose?.({ stderr: stderrChunks.join("") });
+  };
+  child.once("exit", handleTerminate);
+  child.once("error", handleTerminate);
+
+  return {
+    child,
+    send: (frame) => { if (!closed && child.stdin && !child.stdin.destroyed) child.stdin.write(frame, "utf8"); },
+    onMessage: (handler) => { messageHandler = handler; },
+    async close() {
+      if (closed) return;
+      closed = true;
+      try { child.stdin?.end(); } catch { /* catch-ok: 进程关闭清理阶段 stdin 可能已被对端关闭 */ }
+      if (child.pid) await killProcessTree(child.pid, { timeoutMs: 1500 });
+    }
+  };
+}
+
+/** 创建工作区 + 语言级惰性常驻 LSP 会话池（含单次缺失缓存、10 分钟空闲回收与进程树销毁）。 */
+export function createLspSessionPool(options = {}) {
+  const idleTtlMs = Math.max(100, Number(options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS));
+  const requestTimeoutMs = Math.max(200, Number(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+  const resolveServerSpec = options.resolveServerSpec ?? resolveDefaultServerSpec;
+  const transportFactory = options.transportFactory ?? null;
+  const spawnImpl = options.spawnImpl ?? null;
+  const onUnavailable = options.onUnavailable ?? null;
+  const nowFn = options.now ?? (() => Date.now());
+
+  const sessions = new Map();
+  const pendingStarts = new Map();
+  const unavailableCache = new Map();
+  let disposed = false;
+
+  const reaperTimer = setInterval(() => { void reapIdle(); }, Math.min(Math.max(500, Math.floor(idleTtlMs / 4)), 60_000));
+  reaperTimer.unref?.();
+
+  function markUnavailable(poolKey, language, workspaceRoot, reason) {
+    if (!unavailableCache.has(poolKey)) {
+      const entry = { key: poolKey, language, workspaceRoot, reason, recordedAt: nowFn() };
+      unavailableCache.set(poolKey, entry);
+      onUnavailable?.(entry);
+    }
+    return unavailableCache.get(poolKey);
+  }
+
+  async function destroySession(poolKey, reason = "disposed") {
+    const session = sessions.get(poolKey);
+    if (!session) return false;
+    sessions.delete(poolKey);
+    for (const waiters of session.diagWaiters.values()) {
+      for (const wake of waiters) wake();
+      waiters.clear();
+    }
+    try {
+      await session.client.request("shutdown", {}).catch(() => null);
+      session.client.notify("exit", {});
+    } catch {
+      // catch-ok: shutdown/exit 为优雅退出尝试，失败后直接由传输层强杀进程树
+    }
+    await session.transport.close?.();
+    session.closedReason = reason;
+    return true;
+  }
+
+  async function startSession(poolKey, language, workspaceRoot) {
+    const serverSpec = transportFactory ? null : resolveServerSpec(language, workspaceRoot);
+    if (!transportFactory && !serverSpec) {
+      markUnavailable(poolKey, language, workspaceRoot, `LSP server binary not found for ${language}`);
+      return null;
+    }
+
+    let transport;
+    try {
+      transport = transportFactory
+        ? await transportFactory({ language, workspaceRoot, poolKey })
+        : createStdioTransport(serverSpec, { workspaceRoot, language, spawnImpl, onClose: () => sessions.delete(poolKey) });
+      if (!transport) {
+        markUnavailable(poolKey, language, workspaceRoot, `LSP transport unavailable for ${language}`);
+        return null;
+      }
+
+      const client = new LspClient(transport, { rootPath: workspaceRoot, requestTimeoutMs, name: "equaxis-code-intelligence" });
+      const session = {
+        key: poolKey, language, workspaceRoot, client, transport,
+        documents: new Map(), diagSeqByUri: new Map(), diagWaiters: new Map(),
+        lastUsedAt: nowFn(), closedReason: null
+      };
+
+      const origHandle = client.handleMessage.bind(client);
+      client.handleMessage = (message) => {
+        origHandle(message);
+        if (message?.method === "textDocument/publishDiagnostics" && message.params?.uri) {
+          const uri = message.params.uri;
+          session.diagSeqByUri.set(uri, (session.diagSeqByUri.get(uri) ?? 0) + 1);
+          const waiters = session.diagWaiters.get(uri);
+          if (waiters) for (const wake of [...waiters]) wake();
+        }
+      };
+
+      await client.initialize({
+        capabilities: {
+          textDocument: {
+            synchronization: { didSave: true, didOpen: true, didChange: true },
+            publishDiagnostics: { relatedInformation: true }
+          }
+        }
+      });
+
+      if (disposed) { await transport.close?.(); return null; }
+      sessions.set(poolKey, session);
+      return session;
+    } catch (err) {
+      await transport?.close?.();
+      markUnavailable(poolKey, language, workspaceRoot, `LSP initialization failed (${err instanceof Error ? err.message : String(err)})`);
+      return null;
+    }
+  }
+
+  async function ensureSessionForFile(filePath, explicitRoot) {
+    if (disposed) return null;
+    const langInfo = resolveLspLanguageForFile(filePath);
+    if (!langInfo) return null;
+    const workspaceRoot = path.resolve(explicitRoot ?? process.cwd());
+    const poolKey = `${workspaceRoot}::${langInfo.language}`;
+    if (unavailableCache.has(poolKey)) return null;
+
+    const existing = sessions.get(poolKey);
+    if (existing) { existing.lastUsedAt = nowFn(); return { session: existing, ...langInfo }; }
+
+    let pending = pendingStarts.get(poolKey);
+    if (!pending) {
+      pending = startSession(poolKey, langInfo.language, workspaceRoot).finally(() => pendingStarts.delete(poolKey));
+      pendingStarts.set(poolKey, pending);
+    }
+    const session = await pending;
+    if (!session) return null;
+    session.lastUsedAt = nowFn();
+    return { session, ...langInfo };
+  }
+
+  const resolveDiskText = (filePath, providedText) => {
+    if (typeof providedText === "string") return providedText;
+    const absPath = path.resolve(filePath);
+    return fs.existsSync(absPath) ? fs.readFileSync(absPath, "utf8") : "";
+  };
+
+  async function ensureDocumentOpened(ctx, filePath) {
+    const absPath = path.resolve(filePath);
+    const uri = toFileUri(absPath);
+    if (!ctx.session.documents.has(uri)) {
+      const docText = resolveDiskText(absPath);
+      ctx.session.client.openDocument(absPath, docText, ctx.languageId, 1);
+      ctx.session.documents.set(uri, { version: 1, languageId: ctx.languageId, text: docText });
+    }
+    return { absPath, uri };
+  }
+
+  async function didOpen({ filePath, workspaceRoot, text, languageId } = {}) {
+    const ctx = await ensureSessionForFile(filePath, workspaceRoot);
+    if (!ctx) return { available: false, reason: "lsp_unavailable" };
+    const absPath = path.resolve(filePath);
+    const uri = toFileUri(absPath);
+    const docText = resolveDiskText(absPath, text);
+    const version = (ctx.session.documents.get(uri)?.version ?? 0) + 1;
+    const effectiveLangId = languageId ?? ctx.languageId;
+    ctx.session.client.openDocument(absPath, docText, effectiveLangId, version);
+    ctx.session.documents.set(uri, { version, languageId: effectiveLangId, text: docText });
+    return { available: true, uri, version, language: ctx.language };
+  }
+
+  async function didChange({ filePath, workspaceRoot, text, version } = {}) {
+    const ctx = await ensureSessionForFile(filePath, workspaceRoot);
+    if (!ctx) return { available: false, reason: "lsp_unavailable" };
+    const absPath = path.resolve(filePath);
+    const uri = toFileUri(absPath);
+    const docText = resolveDiskText(absPath, text);
+    const prev = ctx.session.documents.get(uri);
+    if (!prev) return await didOpen({ filePath: absPath, workspaceRoot, text: docText, languageId: ctx.languageId });
+    const nextVersion = Number.isInteger(version) ? version : prev.version + 1;
+    ctx.session.client.notify("textDocument/didChange", { textDocument: { uri, version: nextVersion }, contentChanges: [{ text: docText }] });
+    ctx.session.documents.set(uri, { ...prev, version: nextVersion, text: docText });
+    return { available: true, uri, version: nextVersion, language: ctx.language };
+  }
+
+  async function didSave({ filePath, workspaceRoot, text } = {}) {
+    const ctx = await ensureSessionForFile(filePath, workspaceRoot);
+    if (!ctx) return { available: false, reason: "lsp_unavailable" };
+    const absPath = path.resolve(filePath);
+    const uri = toFileUri(absPath);
+    if (!ctx.session.documents.has(uri)) await didOpen({ filePath: absPath, workspaceRoot, text });
+    ctx.session.client.notify("textDocument/didSave", { textDocument: { uri }, ...(typeof text === "string" ? { text } : {}) });
+    return { available: true, uri };
+  }
+
+  async function runPositionQuery(method, { filePath, workspaceRoot, line = 0, character = 0, extra = {}, emptyResult = null } = {}) {
+    const ctx = await ensureSessionForFile(filePath, workspaceRoot);
+    if (!ctx) return { available: false, result: emptyResult };
+    const { uri } = await ensureDocumentOpened(ctx, filePath);
+    const result = await ctx.session.client.request(method, {
+      textDocument: { uri },
+      position: { line: Math.max(0, Number(line ?? 0)), character: Math.max(0, Number(character ?? 0)) },
+      ...extra
+    });
+    return { available: true, result: Array.isArray(emptyResult) ? (Array.isArray(result) ? result : []) : (result ?? null) };
+  }
+
+  const definition = (opts = {}) => runPositionQuery("textDocument/definition", opts);
+  const references = ({ includeDeclaration = true, ...opts } = {}) =>
+    runPositionQuery("textDocument/references", { ...opts, extra: { context: { includeDeclaration: Boolean(includeDeclaration) } }, emptyResult: [] });
+  const hover = (opts = {}) => runPositionQuery("textDocument/hover", opts);
+
+  async function symbols({ filePath, workspaceRoot, query } = {}) {
+    const ctx = await ensureSessionForFile(filePath, workspaceRoot);
+    if (!ctx) return { available: false, result: [] };
+    if (typeof query === "string" && query.trim()) {
+      const res = await ctx.session.client.request("workspace/symbol", { query: query.trim() });
+      return { available: true, result: Array.isArray(res) ? res : [] };
+    }
+    const { uri } = await ensureDocumentOpened(ctx, filePath);
+    const res = await ctx.session.client.request("textDocument/documentSymbol", { textDocument: { uri } });
+    return { available: true, result: Array.isArray(res) ? res : [] };
+  }
+
+  async function waitForDiagnosticPulse(session, uri, sinceSeq, timeoutMs) {
+    if ((session.diagSeqByUri.get(uri) ?? 0) > sinceSeq) return true;
+    return await new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const onUpdate = () => { if ((session.diagSeqByUri.get(uri) ?? 0) > sinceSeq) done(true); };
+      const done = (arrived) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        session.diagWaiters.get(uri)?.delete(onUpdate);
+        resolve(arrived);
+      };
+      let set = session.diagWaiters.get(uri);
+      if (!set) { set = new Set(); session.diagWaiters.set(uri, set); }
+      set.add(onUpdate);
+      timer = setTimeout(() => done(false), timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  async function diagnostics({ filePath, workspaceRoot, waitMs = DEFAULT_DIAGNOSTIC_WAIT_MS } = {}) {
+    const ctx = await ensureSessionForFile(filePath, workspaceRoot);
+    if (!ctx) return { available: false, diagnostics: [], timedOut: false };
+    const { absPath, uri } = await ensureDocumentOpened(ctx, filePath);
+    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)), MAX_DIAGNOSTIC_WAIT_MS);
+    const timedOut = (ctx.session.diagSeqByUri.get(uri) ?? 0) === 0
+      ? !(await waitForDiagnosticPulse(ctx.session, uri, 0, boundedWait))
+      : false;
+    return { available: true, diagnostics: ctx.session.client.getDiagnostics(absPath), timedOut };
+  }
+
+  function getCachedDiagnostics({ filePath, workspaceRoot } = {}) {
+    const langInfo = resolveLspLanguageForFile(filePath);
+    if (!langInfo) return [];
+    const session = sessions.get(`${path.resolve(workspaceRoot ?? process.cwd())}::${langInfo.language}`);
+    return session ? session.client.getDiagnostics(path.resolve(filePath)) : [];
+  }
+
+  /** 推送磁盘最新文本到常驻 LSP 并限时等待该文件的最新诊断更新（<=1500ms）。 */
+  async function pushDocumentUpdateAndCollectDiagnostics({ filePath, workspaceRoot, text, waitMs = DEFAULT_DIAGNOSTIC_WAIT_MS } = {}) {
+    const ctx = await ensureSessionForFile(filePath, workspaceRoot);
+    if (!ctx) return { available: false, diagnostics: [], timedOut: false };
+    const absPath = path.resolve(filePath);
+    const uri = toFileUri(absPath);
+    const prevSeq = ctx.session.diagSeqByUri.get(uri) ?? 0;
+    const nextText = resolveDiskText(absPath, text);
+    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)), MAX_DIAGNOSTIC_WAIT_MS);
+
+    await didChange({ filePath: absPath, workspaceRoot, text: nextText });
+    await didSave({ filePath: absPath, workspaceRoot, text: nextText });
+    const arrived = await waitForDiagnosticPulse(ctx.session, uri, prevSeq, boundedWait);
+    return { available: true, diagnostics: ctx.session.client.getDiagnostics(absPath), timedOut: !arrived };
+  }
+
+  async function reapIdle(now = nowFn()) {
+    const evicted = [];
+    for (const [key, session] of [...sessions.entries()]) {
+      if (now - session.lastUsedAt >= idleTtlMs) {
+        await destroySession(key, "idle_reaped");
+        evicted.push(key);
+      }
+    }
+    return evicted;
+  }
+
+  async function disposeAll() {
+    disposed = true;
+    clearInterval(reaperTimer);
+    await Promise.all([...sessions.keys()].map((key) => destroySession(key, "disposeAll")));
+  }
+
+  return {
+    didOpen, didChange, didSave, definition, references, hover, symbols,
+    diagnostics, getCachedDiagnostics, pushDocumentUpdateAndCollectDiagnostics, reapIdle, disposeAll,
+    isUnavailable: (workspaceRoot, language) => unavailableCache.has(`${path.resolve(workspaceRoot)}::${language}`),
+    listSessions: () => [...sessions.values()].map((s) => ({
+      key: s.key, language: s.language, workspaceRoot: s.workspaceRoot,
+      openDocuments: s.documents.size, lastUsedAt: s.lastUsedAt
+    }))
+  };
+}

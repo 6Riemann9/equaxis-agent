@@ -636,7 +636,12 @@ export class HubDaemonClient {
   }
 
   async abortSession(sessionId: string): Promise<void> {
-    await this.requestAuthenticated("POST", "/sessions/abort", { sessionId });
+    await this.requestAuthenticated(
+      "POST",
+      "/sessions/abort",
+      { sessionId },
+      Math.max(this.requestTimeoutMs, 12_000)
+    );
   }
 
   async setSessionMode(sessionId: string, mode: PermissionMode): Promise<void> {
@@ -1098,12 +1103,29 @@ export class HubDaemonBackend implements AgentBackend {
     if (!this.alive || this.detached) {
       throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
     }
-    const res = await this.client.promptSession({
-      sessionId: this.sessionId,
-      message: params.message,
-      images: params.images,
-      streamingBehavior: params.streamingBehavior
-    });
+    const initialBehavior = params.streamingBehavior ?? (this.isRunning ? "steer" : undefined);
+    let res: { ok: boolean; accepted?: boolean; disposition?: string; stopReason?: string };
+    try {
+      res = await this.client.promptSession({
+        sessionId: this.sessionId,
+        message: params.message,
+        images: params.images,
+        streamingBehavior: initialBehavior
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!initialBehavior && /already processing|specify streamingBehavior/i.test(msg)) {
+        this.isRunning = true;
+        res = await this.client.promptSession({
+          sessionId: this.sessionId,
+          message: params.message,
+          images: params.images,
+          streamingBehavior: "steer"
+        });
+      } else {
+        throw err;
+      }
+    }
     if (res.disposition === "started") {
       this.isRunning = true;
     }

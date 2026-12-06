@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type {
   AgentStreamEvent,
@@ -63,7 +64,7 @@ import type {
   PiCodingAgentWithSessions
 } from "./agent-bridge/types.js";
 import { defaultConnectorPoliciesPath } from "./desktop-extras.js";
-import { defaultSettingsPath } from "./desktop-settings.js";
+import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import type { EquaxisServices } from "./equaxis-services.js";
 import {
   EventCursorRingBuffer,
@@ -100,6 +101,15 @@ export {
   type CursoredAgentEvent,
   type EventCursorQueryResult
 };
+
+const VALID_PERMISSION_MODES = new Set<PermissionMode>([
+  "default",
+  "acceptEdits",
+  "plan",
+  "auto",
+  "dontAsk",
+  "bypass"
+]);
 
 /**
  * 桌面端 Agent 会话桥接层：基于 `AgentBackend` 统一边界，默认经 `PiRpcAdapter`
@@ -325,8 +335,44 @@ export class AgentBridge {
     }
   }
 
-  getSessionPermissionMode(sessionId: string): PermissionMode {
-    return this.sessionModes.get(sessionId) ?? "default";
+  resolveDefaultPermissionMode(cwd?: string, cache?: Map<string, PermissionMode>): PermissionMode {
+    const cacheKey = cwd ? path.resolve(cwd) : undefined;
+    if (cacheKey && cache?.has(cacheKey)) {
+      return cache.get(cacheKey)!;
+    }
+    const settings = readDesktopSettings(this.settingsFile);
+    const allowBypass = this.services.isSandboxed() && Boolean(settings.code.allowBypassInSandbox);
+    const isAllowed = (val: unknown): val is PermissionMode =>
+      typeof val === "string" &&
+      VALID_PERMISSION_MODES.has(val as PermissionMode) &&
+      (val !== "bypass" || allowBypass);
+
+    let resolved: PermissionMode | undefined;
+    if (cacheKey) {
+      const cfgPath = path.join(cacheKey, ".pi", "equaxis.json");
+      if (fs.existsSync(cfgPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { desktop?: { defaultPermissionMode?: unknown } };
+          const projMode = parsed?.desktop?.defaultPermissionMode;
+          if (isAllowed(projMode)) resolved = projMode;
+        } catch (err) {
+          console.warn("[agent-bridge] invalid .pi/equaxis.json permission config:", err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+    if (!resolved && isAllowed(settings.code.defaultPermissionMode)) {
+      resolved = settings.code.defaultPermissionMode;
+    }
+    const finalMode = resolved ?? "default";
+    if (cacheKey && cache) cache.set(cacheKey, finalMode);
+    return finalMode;
+  }
+
+  getSessionPermissionMode(sessionId: string, cwd?: string, cache?: Map<string, PermissionMode>): PermissionMode {
+    if (sessionId && this.sessionModes.has(sessionId)) {
+      return this.sessionModes.get(sessionId)!;
+    }
+    return this.resolveDefaultPermissionMode(cwd, cache);
   }
 
   async setPermissionMode(params: { sessionId: string; cwd: string; mode: PermissionMode }) {
@@ -356,7 +402,7 @@ export class AgentBridge {
         runtimes: this.runtimes,
         inMemorySessions: this.inMemorySessions,
         authorizedSessionPaths: this.authorizedSessionPaths,
-        getSessionPermissionMode: (id) => this.getSessionPermissionMode(id),
+        getSessionPermissionMode: (id, cwd, cache) => this.getSessionPermissionMode(id, cwd, cache),
         resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
         hasHubClient: () => Boolean(this.hubClientInstance),
         getOrCreateHubClient: () => this.getOrCreateHubClient()
@@ -377,7 +423,7 @@ export class AgentBridge {
         inMemorySessions: this.inMemorySessions,
         authorizedSessionPaths: this.authorizedSessionPaths,
         sessionModels: this.sessionModels,
-        getSessionPermissionMode: (id) => this.getSessionPermissionMode(id),
+        getSessionPermissionMode: (id, cwd, cache) => this.getSessionPermissionMode(id, cwd, cache),
         setPermissionMode: (p) => this.setPermissionMode(p)
       },
       params
@@ -406,7 +452,8 @@ export class AgentBridge {
         sessionModels: this.sessionModels,
         sessionExecutionEnvs: this.sessionExecutionEnvs,
         sessionSshHosts: this.sessionSshHosts,
-        sessionBackendKinds: this.sessionBackendKinds
+        sessionBackendKinds: this.sessionBackendKinds,
+        resolveDefaultPermissionMode: (cwd) => this.resolveDefaultPermissionMode(cwd)
       },
       params
     );
@@ -437,6 +484,7 @@ export class AgentBridge {
     permissionMode: PermissionMode;
     reviewComments?: InlineReviewComment[];
     images?: PromptImageAttachment[];
+    streamingBehavior?: "steer" | "followUp";
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
     executionEnv?: ExecutionEnv;
@@ -486,7 +534,7 @@ export class AgentBridge {
         ? validateSshHost(params.sshHost)
         : this.sessionSshHosts.get(params.sessionId);
     const permissionMode =
-      params.permissionMode ?? this.getSessionPermissionMode(params.sessionId);
+      params.permissionMode ?? this.getSessionPermissionMode(params.sessionId, params.cwd);
 
     const {
       policySnapshot,

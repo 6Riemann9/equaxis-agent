@@ -16,6 +16,8 @@ import type {
   DesktopSessionInfo,
   DesktopSettings,
   DesktopSettingsPatch,
+  EquaxisTaskItem,
+  EquaxisTaskStatus,
   ExecutionEnv,
   FileReadResult,
   FileTreeNode,
@@ -35,10 +37,16 @@ import type {
   ScheduledTaskItem,
   SessionApprovalRuleItem,
   SessionMetaOverride,
+  SessionTaskGraph,
   SideChatMessage,
   SidebarView,
   SlashCommandItem,
   SshHostEntry,
+  SwarmBoardMessage,
+  SwarmOverviewSnapshot,
+  SwarmWorktreeDiffResult,
+  SwarmWorktreeMergeResult,
+  TaskItemUpdatePatch,
   ThemePreference,
   TopNavMode,
   UpdateCheckResult,
@@ -49,6 +57,7 @@ import type {
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import type { Locale } from "../../lib/i18n";
 import type { McpAppResourceInput } from "../../lib/mcp-apps";
+import type { QueuedPromptItem } from "../../lib/prompt-queue";
 import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/split-layout";
 
 export type RightTab = "diff" | "preview" | "governance" | "file";
@@ -310,6 +319,8 @@ export interface SessionSlice {
   sessionAccessOrder: string[];
   /** 当前处于流式执行中的会话 ID 列表 */
   streamingSessionIds: string[];
+  /** 每个会话待发送的消息队列（回答中排队模式使用） */
+  queuedPromptsBySession: Record<string, QueuedPromptItem[]>;
   /** 后台运行会话与跨会话待审批聚合快照 */
   backgroundTasks: BackgroundTasksSnapshot | null;
 
@@ -352,7 +363,7 @@ export interface SessionSlice {
     isolatedWorktree?: boolean;
     branchName?: string;
   }) => Promise<DesktopSessionInfo | null>;
-  setPermissionMode: (mode: PermissionMode) => Promise<void>;
+  setPermissionMode: (mode: PermissionMode, opts?: { markExplicit?: boolean }) => Promise<void>;
   cyclePermissionMode: () => Promise<void>;
   clearPermissionNotice: () => void;
 
@@ -368,8 +379,17 @@ export interface SessionSlice {
       images?: PromptImageAttachment[];
       displayAttachments?: ChatMessageAttachment[];
       promptPrefix?: string;
+      streamingBehavior?: "steer" | "followUp";
+      targetSessionId?: string;
     }
   ) => Promise<boolean | void>;
+  enqueuePrompt: (
+    params: Omit<QueuedPromptItem, "id" | "createdAt" | "sessionId"> & { sessionId?: string }
+  ) => QueuedPromptItem | null;
+  updateQueuedPrompt: (sessionId: string, itemId: string, text: string) => void;
+  removeQueuedPrompt: (sessionId: string, itemId: string) => void;
+  steerQueuedPrompt: (sessionId: string, itemId: string) => Promise<boolean>;
+  flushNextQueuedPrompt: (sessionId: string) => Promise<boolean>;
   abortAgent: () => Promise<void>;
   compactSession: () => Promise<boolean | void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
@@ -398,6 +418,7 @@ export interface GovernanceSlice {
   checkingUpdates: boolean;
   models: ModelDescriptor[];
   projectDefaultModel: { provider: string; id: string } | null;
+  projectDefaultPermissionMode: PermissionMode | null;
   registeredProjects: RegisteredProjectItem[];
   harnessSnapshot: HarnessSnapshotData | null;
   memoryStats: MemoryStatsData | null;
@@ -416,6 +437,10 @@ export interface GovernanceSlice {
   refreshModels: () => Promise<void>;
   syncProjectDefaultModel: (
     model: { provider: string; id: string } | null,
+    opts?: { applyToActive?: boolean }
+  ) => Promise<void>;
+  syncProjectDefaultPermissionMode: (
+    mode: PermissionMode | "" | null,
     opts?: { applyToActive?: boolean }
   ) => Promise<void>;
   refreshProjects: () => Promise<void>;
@@ -451,6 +476,75 @@ export interface GovernanceSlice {
   ) => Promise<{ ok: boolean; task: ScheduledTaskItem; tasks: ScheduledTaskItem[] } | null>;
 }
 
+/** 会话结构化任务图（Todos / Task Graph）状态与操作接口 */
+export interface UpdateSessionTaskInput {
+  sessionId: string;
+  cwd?: string;
+  objective?: string;
+  focus?: string;
+  taskId?: string;
+  patch?: TaskItemUpdatePatch;
+  items?: Array<Partial<EquaxisTaskItem> & { id: string; title: string }>;
+}
+
+/** 会话结构化任务图状态 Slice */
+export interface TodosSlice {
+  taskGraphsBySession: Record<string, SessionTaskGraph>;
+  applyTodoGraph: (sessionId: string, graph: SessionTaskGraph | null) => void;
+  loadSessionTasks: (
+    sessionId: string,
+    cwdOverride?: string,
+    opts?: { status?: EquaxisTaskStatus; owner?: string; readyOnly?: boolean }
+  ) => Promise<SessionTaskGraph | null>;
+  updateSessionTask: (input: UpdateSessionTaskInput) => Promise<SessionTaskGraph | null>;
+  clearSessionTasks: (sessionId: string, cwdOverride?: string) => Promise<boolean>;
+}
+
+/** Swarm 多智能体协同状态切片 */
+export interface SwarmSlice {
+  swarmsById: Record<string, SwarmOverviewSnapshot>;
+  activeSwarmId: string | null;
+  selectedWorkerDiff: SwarmWorktreeDiffResult | null;
+  swarmLoading: boolean;
+  swarmError: string | null;
+  setActiveSwarmId: (swarmId: string | null) => void;
+  clearSelectedWorkerDiff: () => void;
+  applySwarmUpdate: (overview: SwarmOverviewSnapshot) => void;
+  appendSwarmBoardMessage: (swarmId: string, message: SwarmBoardMessage) => void;
+  loadSwarmsList: (cwdOverride?: string) => Promise<SwarmOverviewSnapshot[]>;
+  loadSwarmOverview: (swarmId: string, cwdOverride?: string) => Promise<SwarmOverviewSnapshot | null>;
+  postSwarmMessage: (input: {
+    swarmId: string;
+    text: string;
+    agent?: string;
+    cwd?: string;
+  }) => Promise<SwarmBoardMessage | null>;
+  switchSwarmWorkerModel: (input: {
+    swarmId: string;
+    workerName: string;
+    model: string;
+    cwd?: string;
+  }) => Promise<SwarmOverviewSnapshot | null>;
+  killSwarmWorker: (input: {
+    swarmId: string;
+    workerName: string;
+    force?: boolean;
+    cwd?: string;
+  }) => Promise<{ ok: boolean; error?: string; blockedByDirty?: boolean }>;
+  loadSwarmWorktreeDiff: (input: {
+    swarmId: string;
+    workerName: string;
+    cwd?: string;
+  }) => Promise<SwarmWorktreeDiffResult | null>;
+  mergeSwarmWorktree: (input: {
+    swarmId: string;
+    workerName: string;
+    targetBranch?: string;
+    dryRun?: boolean;
+    cwd?: string;
+  }) => Promise<SwarmWorktreeMergeResult | null>;
+}
+
 /** 顶层应用启动与跨 Slice 初始化接口 */
 export interface AppBootstrapSlice {
   bootstrapping: boolean;
@@ -467,6 +561,8 @@ export type DesktopStoreState = LayoutSlice &
   WorkspaceSlice &
   SessionSlice &
   GovernanceSlice &
+  TodosSlice &
+  SwarmSlice &
   AppBootstrapSlice;
 
 export type DesktopState = DesktopStoreState;

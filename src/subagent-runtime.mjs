@@ -309,6 +309,11 @@ export class SubagentRuntime {
       label: request.label ?? id,
       prompt,
       category: request.category ?? null,
+      role: request.role ?? null,
+      model: request.model ?? this.categoryRoutes[request.category]?.model ?? null,
+      provider: request.provider ?? null,
+      workspace: request.workspace ?? null,
+      worktree: null,
       reviewPrompt: request.reviewPrompt ?? null,
       review: null,
       modelKey: request.model ?? this.categoryRoutes[request.category]?.model ?? this.defaultModelKey,
@@ -351,8 +356,12 @@ export class SubagentRuntime {
     return {
       id: task.id,
       label: task.label,
+      role: task.role ?? null,
+      model: task.model ?? null,
       modelKey: task.modelKey ?? null,
       category: task.category ?? null,
+      workspace: task.workspace ?? null,
+      worktree: task.worktree ?? null,
       status: task.status,
       dependencies: [...(task.dependencies ?? [])],
       traceId: task.traceId,
@@ -444,7 +453,10 @@ export class SubagentRuntime {
         prompt,
         schema: node.schema,
         model: node.model,
+        provider: node.provider,
         category: node.category,
+        role: node.role,
+        workspace: node.workspace,
         allowedTools: node.allowedTools,
         timeoutMs: node.timeoutMs,
         maxRetries: node.maxRetries,
@@ -700,6 +712,10 @@ export class SubagentRuntime {
         label: task.label,
         prompt: task.prompt,
         schema: task.schema,
+        role: task.role ?? null,
+        model: task.model ?? null,
+        provider: task.provider ?? null,
+        workspace: task.workspace ?? null,
         allowedTools: task.allowedTools ?? null,
         traceId: task.traceId,
         attempt: task.attempts,
@@ -707,6 +723,9 @@ export class SubagentRuntime {
       }, { signal: attemptController.signal });
       })
       .then((value) => {
+        if (value && typeof value === "object" && value.worktree) {
+          task.worktree = value.worktree;
+        }
         // Unwrap the transport envelope: production executors resolve
         // { ok, id, label, output, stderr } where output is the subagent's
         // JSON reply text. Downstream consumers (schema validation, evidence
@@ -723,6 +742,9 @@ export class SubagentRuntime {
         return value;
       })
       .catch((error) => {
+        if (error && typeof error === "object" && error.worktree) {
+          task.worktree = error.worktree;
+        }
         if (timedOut) throw timeoutError(task.timeoutMs);
         throw error;
       })

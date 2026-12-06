@@ -1,34 +1,27 @@
-import React, { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   ArrowDown,
-  Check,
   Loader2,
   Lock,
   Maximize2,
-  MessageSquarePlus,
-  Play,
-  ShieldAlert,
-  ShieldCheck,
   X
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { resolveChatFileTarget } from "../lib/chat-file-links";
-import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import {
   extractMcpAppResourcesFromToolOutput,
   type McpAppResourceInput
 } from "../lib/mcp-apps";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
+import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } from "../lib/swarm-sessions";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
-import { ChatFileLinkPill } from "./ChatFileLinkPill";
-import { CodeBlock } from "./CodeBlock";
+import { ChatApprovalsBar } from "./ChatApprovalsBar";
+import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import {
@@ -38,7 +31,17 @@ import {
   NerdSandboxShieldIcon,
   NerdToolIcon
 } from "./NerdIcons";
+import { PlanConfirmationCard } from "./PlanConfirmationCard";
+import {
+  isSwarmToolName,
+  SwarmMessageActionBanner,
+  SwarmToolOpenPill,
+  SwarmWorkerSessionBanner
+} from "./swarm/SwarmLaunchCard";
+import { TodoProgressDock } from "./TodoProgressDock";
 import { UserAvatar } from "./UserAvatar";
+
+let lastVisitedMainSessionId: string | null = null;
 
 // 仅在工具结果出现 ui:// 资源且卡片处于展开态时按需加载 MCP App 安全沙箱视图
 const McpAppSandboxView = React.lazy(() =>
@@ -235,6 +238,7 @@ const ToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> 
         </button>
 
         <div className="flex shrink-0 items-center gap-2.5">
+          {isSwarmToolName(tool.name) && <SwarmToolOpenPill tool={tool} isZh={isZh} />}
           {toolFileTarget ? (
             <button
               type="button"
@@ -471,73 +475,6 @@ const ThinkingSection: React.FC<{
   );
 };
 
-const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
-  const cwd = useDesktopStore((s) => s.cwd);
-  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
-  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
-
-  return (
-    <div className="equaxis-markdown">
-      <Markdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code(props) {
-            const { className, children, ...rest } = props;
-            const raw = String(children ?? "").replace(/\n$/, "");
-            const match = /language-([^\s]+)/.exec(className || "");
-            const isBlock = Boolean(match) || raw.includes("\n");
-            if (!isBlock) {
-              const fileTarget = resolveChatFileTarget(raw, cwd);
-              if (fileTarget) {
-                return <ChatFileLinkPill target={fileTarget} label={children} />;
-              }
-              return (
-                <code
-                  {...rest}
-                  className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--accent-primary)]"
-                >
-                  {children}
-                </code>
-              );
-            }
-            return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
-          },
-          a(props) {
-            const { href = "", children, ...rest } = props;
-            const fileTarget = resolveChatFileTarget(href, cwd);
-            return (
-              <a
-                {...rest}
-                href={href}
-                onClick={(e) => {
-                  if (fileTarget) {
-                    e.preventDefault();
-                    if (fileTarget.isHtml) {
-                      void openPreviewTarget(fileTarget.relPath).catch(() => undefined);
-                    } else {
-                      void openFileEditor(fileTarget.relPath);
-                    }
-                  } else if (/^https?:\/\//i.test(href)) {
-                    e.preventDefault();
-                    void getDesktopClient().openExternal?.(href);
-                  }
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-          pre({ children }) {
-            return <>{children}</>;
-          }
-        }}
-      >
-        {text}
-      </Markdown>
-    </div>
-  );
-};
-
 const MessageRow: React.FC<{
   message: ChatMessage;
   verbosity: VerbosityMode;
@@ -546,8 +483,9 @@ const MessageRow: React.FC<{
   userAvatar: string;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
+  onExecuteSwarm: () => void;
   onRefinePlan: () => void;
-}> = ({
+}> = React.memo(({
   message,
   verbosity,
   widthClass,
@@ -555,6 +493,7 @@ const MessageRow: React.FC<{
   userAvatar,
   onExecuteAuto,
   onExecuteStep,
+  onExecuteSwarm,
   onRefinePlan
 }) => {
   const locale = useDesktopStore((s) => s.locale);
@@ -696,79 +635,25 @@ const MessageRow: React.FC<{
         </>
       )}
 
-      {message.text && <MarkdownContent text={message.text} />}
+      {message.text && <ChatMarkdownContent text={message.text} />}
+
+      {message.tools?.some((t) => isSwarmToolName(t.name)) && (
+        <SwarmMessageActionBanner tools={message.tools} isZh={locale === "zh"} />
+      )}
 
       {/* Interactive Plan Confirmation Card */}
       {message.planPending && !message.streaming && (
-        <div className="mt-4 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/75 p-3.5">
-          <div className="flex items-start gap-2.5">
-            <NerdSandboxShieldIcon className="mt-0.5 h-4 w-4 text-[var(--status-warn)]" />
-            <div className="flex-1">
-              <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                {translate(locale, "planConfirmTitle")}
-              </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {translate(locale, "planConfirmDesc")}
-              </p>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onExecuteAuto}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
-                >
-                  <Play className="h-3 w-3" />
-                  {translate(locale, "planExecAuto")}
-                </button>
-                <button
-                  type="button"
-                  onClick={onExecuteStep}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  {translate(locale, "planExecStep")}
-                </button>
-                <button
-                  type="button"
-                  onClick={onRefinePlan}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-transparent px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <MessageSquarePlus className="h-3 w-3" />
-                  {translate(locale, "planAddFeedback")}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <PlanConfirmationCard
+          locale={locale}
+          onExecuteAuto={onExecuteAuto}
+          onExecuteStep={onExecuteStep}
+          onExecuteSwarm={onExecuteSwarm}
+          onRefinePlan={onRefinePlan}
+        />
       )}
     </div>
   );
-};
-
-function formatApprovalRiskBadge(risk: string | undefined, locale: string) {
-  const normalized = String(risk ?? "high").toLowerCase();
-  const isZh = locale === "zh";
-  switch (normalized) {
-    case "blocked":
-      return {
-        label: isZh ? "已阻断" : "BLOCKED",
-        cls: "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
-      };
-    case "low":
-      return {
-        label: isZh ? "低风险" : "LOW",
-        cls: "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-      };
-    case "medium":
-      return {
-        label: isZh ? "中风险" : "MEDIUM",
-        cls: "border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
-      };
-    default:
-      return {
-        label: isZh ? "高风险" : "HIGH",
-        cls: "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
-      };
-  }
-}
+});
 
 export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   sessionId: sessionIdProp,
@@ -789,16 +674,26 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
   const widthClass = getTranscriptWidthClass(transcriptWidth);
 
-  const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
-  const sendPrompt = useDesktopStore((s) => s.sendPrompt);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
+  const selectSession = useDesktopStore((s) => s.selectSession);
   const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
 
   const targetSessionId = sessionIdProp ?? activeSessionId;
   const targetSession = sessions.find((s) => s.id === targetSessionId) ?? null;
+  const parsedSwarmWorker = useMemo(() => parseSwarmWorkerSession(targetSession), [targetSession]);
+  if (!isSplitCompare && targetSession && !isSwarmWorkerSession(targetSession)) {
+    lastVisitedMainSessionId = targetSession.id;
+  }
+  const returnMainSession = useMemo(
+    () =>
+      parsedSwarmWorker
+        ? findReturnMainSession(sessions, targetSession, lastVisitedMainSessionId)
+        : null,
+    [parsedSwarmWorker, sessions, targetSession]
+  );
   const messages = useMemo(
     () => (targetSessionId ? messagesBySession[targetSessionId] ?? [] : []),
     [targetSessionId, messagesBySession]
@@ -807,6 +702,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
+  const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const outerStickRef = useRef(true);
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
@@ -814,12 +710,22 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => scrollParentRef.current,
+    getItemKey: (index) => messages[index]?.id ?? index,
     estimateSize: () => 148,
+    paddingStart: 16,
+    paddingEnd: 16,
     overscan: 6
   });
 
   useEffect(() => {
-    if (!outerStickRef.current || !stickToBottom || messages.length === 0) return;
+    outerStickRef.current = true;
+    outerProgrammaticRef.current = false;
+    setStickToBottom(true);
+    setScrollBottomTick((n) => n + 1);
+  }, [targetSessionId]);
+
+  useEffect(() => {
+    if (!outerStickRef.current || messages.length === 0) return;
     const raf = window.requestAnimationFrame(() => {
       const el = scrollParentRef.current;
       if (!el || !outerStickRef.current) return;
@@ -838,7 +744,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [messages, stickToBottom, virtualizer]);
+  }, [messages, scrollBottomTick, virtualizer]);
 
   const handleScroll = () => {
     const el = scrollParentRef.current;
@@ -876,11 +782,52 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     outerProgrammaticRef.current = false;
   };
 
-  const enableOuterStick = () => {
+  const enableOuterStick = useCallback(() => {
     outerStickRef.current = true;
     outerProgrammaticRef.current = true;
     setStickToBottom(true);
-  };
+    setScrollBottomTick((n) => n + 1);
+  }, []);
+
+  const handleExecuteAuto = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    await st.setPermissionMode("auto");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请按照以上确认的计划，在 Auto 模式下开始执行。"
+        : "Proceed with executing the confirmed plan under Auto mode."
+    );
+  }, []);
+
+  const handleExecuteStep = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    await st.setPermissionMode("default");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
+        : "Proceed step-by-step under Default approval mode."
+    );
+  }, []);
+
+  const handleExecuteSwarm = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    st.setTopMode("code");
+    st.openPane("swarm");
+    await st.setPermissionMode("acceptEdits");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请将以上已确认的计划拆分为互不冲突的任务，使用 Equaxis Swarm（`swarm` / `post_message` / `swarm_wait`）拉起多智能体并行协同执行；代码写者 Worker 请强制使用 `workspace: \"worktree\"` 隔离并在完成后通知审阅与合并。"
+        : "Execute the confirmed plan concurrently using Equaxis Swarm (`swarm` / `post_message` / `swarm_wait`): decompose into non-overlapping tasks, isolate code writers with `workspace: \"worktree\"`, and notify when ready for diff review and merge."
+    );
+  }, []);
+
+  const handleRefinePlan = useCallback(() => {
+    const st = useDesktopStore.getState();
+    st.setComposerDraft(
+      st.locale === "zh" ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n"
+    );
+    composerTextareaRef.current?.focus();
+  }, []);
 
   const splitTitle = targetSession
     ? sessionMeta[targetSession.id]?.customName ||
@@ -918,6 +865,16 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         </div>
       )}
 
+      {/* Swarm Worker 子会话防迷路返回条 */}
+      {!isSplitCompare && parsedSwarmWorker && (
+        <SwarmWorkerSessionBanner
+          parsed={parsedSwarmWorker}
+          returnTarget={returnMainSession}
+          isZh={locale === "zh"}
+          onReturnMain={(s) => void selectSession(s)}
+        />
+      )}
+
       {/* Plan Mode Sticky Amber Guardrail Banner */}
       {!isSplitCompare && permissionMode === "plan" && (
         <div className="flex items-center justify-between gap-3 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-4 py-2 text-[12px]">
@@ -944,7 +901,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         onScroll={handleScroll}
         onWheel={handleOuterWheel}
         onPointerDown={handleOuterPointerDown}
-        className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]"
+        className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none]"
       >
         {messages.length === 0 ? (
           isSplitCompare ? (
@@ -962,6 +919,11 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               </h1>
 
               {/* Centered Equaxis Workbench Composer */}
+              <TodoProgressDock
+                sessionId={targetSessionId}
+                widthClass="w-full"
+                className="mb-2"
+              />
               <ComposerBox
                 textareaRef={composerTextareaRef}
                 onSubmitted={enableOuterStick}
@@ -997,30 +959,10 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                     widthClass={widthClass}
                     defaultView={defaultTranscriptView}
                     userAvatar={userAvatar}
-                    onExecuteAuto={async () => {
-                      await setPermissionMode("auto");
-                      await sendPrompt(
-                        locale === "zh"
-                          ? "请按照以上确认的计划，在 Auto 模式下开始执行。"
-                          : "Proceed with executing the confirmed plan under Auto mode."
-                      );
-                    }}
-                    onExecuteStep={async () => {
-                      await setPermissionMode("default");
-                      await sendPrompt(
-                        locale === "zh"
-                          ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
-                          : "Proceed step-by-step under Default approval mode."
-                      );
-                    }}
-                    onRefinePlan={() => {
-                      setComposerDraft(
-                        locale === "zh"
-                          ? "关于以上计划的修改意见：\n"
-                          : "Plan refinement feedback:\n"
-                      );
-                      composerTextareaRef.current?.focus();
-                    }}
+                    onExecuteAuto={handleExecuteAuto}
+                    onExecuteStep={handleExecuteStep}
+                    onExecuteSwarm={handleExecuteSwarm}
+                    onRefinePlan={handleRefinePlan}
                   />
                 </div>
               );
@@ -1065,141 +1007,25 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       )}
 
       {/* Inline Pending Approvals & Active Session Rules Bar */}
-      {!isSplitCompare && (approvals.length > 0 || sessionApprovalRules.length > 0) && (
-        <div
-          data-testid="inline-approvals-bar"
-          className="shrink-0 space-y-2 border-t border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-4 py-2.5"
-        >
-          {approvals.map((item) => {
-            const riskBadge = formatApprovalRiskBadge(item.risk, locale);
-            const canRememberSession =
-              !item.isEscalation && String(item.risk).toLowerCase() !== "blocked";
-            return (
-              <div
-                key={item.id}
-                className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] ring-1 ring-[var(--status-warn)]/35`}
-              >
-                <div className="flex min-w-0 flex-1 items-start gap-2">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                      <span className="font-mono text-[11.5px] text-[var(--status-warn)]">
-                        {item.toolName}
-                      </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.2 font-mono text-[10px] font-semibold uppercase ${riskBadge.cls}`}
-                      >
-                        {riskBadge.label}
-                      </span>
-                      {item.isEscalation && (
-                        <span className="rounded border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--status-danger)]">
-                          {locale === "zh" ? "沙箱提权" : "ESCALATION"}
-                        </span>
-                      )}
-                      {item.ruleId && (
-                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
-                          {item.ruleId}
-                        </span>
-                      )}
-                      {item.timeoutMs !== undefined && (
-                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                          {item.timeoutMs === 0
-                            ? locale === "zh"
-                              ? "不超时"
-                              : "No timeout"
-                            : `${Math.max(1, Math.round(item.timeoutMs / 1000))}s`}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
-                      {item.summary}
-                    </div>
-                    {item.reason && item.reason !== item.summary && (
-                      <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                        {item.reason}
-                      </div>
-                    )}
-                    {item.allowHint && (
-                      <div className="mt-1 rounded bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                        {locale === "zh" ? "放行建议：" : "Allow hint: "}
-                        {item.allowHint}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void resolveApproval(item.id, "approve")}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18"
-                  >
-                    <Check className="h-3 w-3" />
-                    {locale === "zh" ? "批准" : "Approve"}
-                  </button>
-                  {canRememberSession && (
-                    <button
-                      type="button"
-                      onClick={() => void resolveApproval(item.id, "approve_session")}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
-                    >
-                      <ShieldCheck className="h-3 w-3" />
-                      {locale === "zh" ? "允许本会话" : "Allow Session"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void resolveApproval(item.id, "deny")}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15"
-                  >
-                    <X className="h-3 w-3" />
-                    {locale === "zh" ? "拒绝" : "Deny"}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-          {sessionApprovalRules.length > 0 && (
-            <div
-              data-testid="session-approval-rules-bar"
-              className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px]`}
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)]">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  {locale === "zh" ? "本会话已放行规则" : "Session Allow Rules"}
-                </span>
-                {sessionApprovalRules.map((rule) => (
-                  <span
-                    key={rule.id}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]"
-                  >
-                    <span>{rule.signature}</span>
-                    <button
-                      type="button"
-                      title={locale === "zh" ? "撤销该会话放行规则" : "Revoke rule"}
-                      onClick={() => void revokeSessionApprovalRule({ id: rule.id })}
-                      className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={() => void revokeSessionApprovalRule({})}
-                className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-              >
-                {locale === "zh" ? "全部撤销" : "Clear all"}
-              </button>
-            </div>
-          )}
-        </div>
+      {!isSplitCompare && (
+        <ChatApprovalsBar
+          approvals={approvals}
+          sessionApprovalRules={sessionApprovalRules}
+          locale={locale}
+          widthClass={widthClass}
+          onResolveApproval={resolveApproval}
+          onRevokeSessionRule={revokeSessionApprovalRule}
+        />
       )}
 
       {/* Docked Bottom Composer when Conversation is Active */}
       {!isSplitCompare && messages.length > 0 && (
         <div className="shrink-0 bg-[var(--bg-canvas)] px-4 pb-3 pt-2">
+          <TodoProgressDock
+            sessionId={targetSessionId}
+            widthClass={widthClass}
+            className="mb-2"
+          />
           <ComposerBox
             textareaRef={composerTextareaRef}
             onSubmitted={enableOuterStick}

@@ -1,20 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertCircle, ArrowLeftRight, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock,
-  FolderPlus, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
-  SplitSquareHorizontal, X
-} from "lucide-react";
+import { AlertCircle, ArrowLeftRight, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock, FolderPlus, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal, SplitSquareHorizontal, X } from "lucide-react";
 import type { BackgroundApprovalItem, BackgroundSessionTaskItem, DesktopSessionInfo, GitWorktreeInfo, RegisteredProjectItem } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
+import { isSwarmWorkerSession } from "../lib/swarm-sessions";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import { orderQuickSwitchSessions, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, type SessionSortBy } from "../lib/session-order";
-import {
-  buildSidebarProjectGroups, normalizeProjectPathKey, readCollapsedGroups, resolveGroupVisibleItems,
-  SIDEBAR_DEFAULT_VISIBLE_SESSIONS, writeCollapsedGroups, type SidebarProjectGroup
-} from "../lib/sidebar-projects";
+import { buildSidebarProjectGroups, normalizeProjectPathKey, readCollapsedGroups, resolveGroupVisibleItems, SIDEBAR_DEFAULT_VISIBLE_SESSIONS, writeCollapsedGroups, type SidebarProjectGroup } from "../lib/sidebar-projects";
 import { BRAND_THEME_META, createSpring, isReducedMotionActive, useSpringIndicator, type SpringController } from "../lib/spring";
 import { findMainWorktree, findSessionWorktree, normalizeWorktreePath, resolveMainBranch, resolveWorktreeExitPlan, type WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -23,6 +17,7 @@ import { ProjectCreateModal } from "./ProjectCreateModal";
 import { WorktreeExitModal } from "./WorktreeExitModal";
 import { ProjectGroupMenu } from "./sidebar/ProjectGroupMenu";
 import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
+import { SidebarSwarmBucket } from "./sidebar/SidebarSwarmBucket";
 
 type ActiveMenuState =
   | { kind: "view"; top: number; left: number }
@@ -244,15 +239,13 @@ export const SessionSidebar: React.FC = () => {
 
   const quickSlotBySessionId = useMemo(() => {
     const map = new Map<string, number>();
-    orderQuickSwitchSessions(sessions, sessionMeta, sortBy).slice(0, 9).forEach((s, i) => map.set(s.id, i + 1));
+    const normalSessions = sessions.filter((s) => !isSwarmWorkerSession(s));
+    orderQuickSwitchSessions(normalSessions, sessionMeta, sortBy).slice(0, 9).forEach((s, i) => map.set(s.id, i + 1));
     return map;
   }, [sessionMeta, sessions, sortBy]);
 
   const projectGroups = useMemo(
-    () => buildSidebarProjectGroups({
-      registeredProjects, sessions: filteredSessions, activeCwd: cwd,
-      sessionGroupBy, isZh, searchQuery: query, sessionMeta
-    }),
+    () => buildSidebarProjectGroups({ registeredProjects, sessions: filteredSessions, activeCwd: cwd, sessionGroupBy, isZh, searchQuery: query, sessionMeta }),
     [registeredProjects, filteredSessions, cwd, sessionGroupBy, isZh, query, sessionMeta]
   );
 
@@ -326,23 +319,10 @@ export const SessionSidebar: React.FC = () => {
   };
 
   const inlineImeHandlers = useImeSafeEnter<HTMLInputElement>({
-    allowShiftEnter: false,
-    stopPropagation: true,
-    onEnter: () => {
-      const current = inlineEditRef.current;
-      if (current) {
-        void commitInlineEdit(current.kind, current.key);
-      }
-    },
-    onEscape: () => {
-      cancelInlineEdit();
-    },
-    onBlur: () => {
-      const current = inlineEditRef.current;
-      if (current) {
-        void commitInlineEdit(current.kind, current.key);
-      }
-    }
+    allowShiftEnter: false, stopPropagation: true,
+    onEnter: () => { const cur = inlineEditRef.current; if (cur) void commitInlineEdit(cur.kind, cur.key); },
+    onEscape: cancelInlineEdit,
+    onBlur: () => { const cur = inlineEditRef.current; if (cur) void commitInlineEdit(cur.kind, cur.key); }
   });
 
   const executeSessionExitAction = async (action: WorktreeExitAction, sessionId: string) => {
@@ -704,29 +684,42 @@ export const SessionSidebar: React.FC = () => {
                       </div>
                     )}
 
-                    {(!isCollapsed || isAllMode) &&
-                      (group.items.length === 0 ? (
-                        isProject ? (
-                          <button type="button" data-testid={`project-empty-new-btn-${group.key}`} disabled={creating} onClick={() => void handleNewSession(group.path)} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-3 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-50">
-                            <Plus className="h-3 w-3 shrink-0" />
-                            <span>{isZh ? "暂无会话 · 点击新建" : "No sessions · Click to create"}</span>
-                          </button>
-                        ) : (
-                          <div className="relative z-10 px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
-                            {sessions.length === 0 ? translate(locale, "noSessions") : translate(locale, "noSessionsFiltered")}
-                          </div>
-                        )
-                      ) : (
-                        <>
-                          {visibleItems.map(renderSessionRow)}
-                          {showExpandToggle && (
-                            <button type="button" data-testid={`project-expand-btn-${group.key}`} onClick={() => setExpandedLongGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
-                              <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${isLongExpanded ? "rotate-180" : ""}`} />
-                              <span>{hiddenCount > 0 ? (isZh ? `展开其余 ${hiddenCount} 条会话` : `Show ${hiddenCount} more sessions`) : isZh ? "收起会话" : "Show fewer"}</span>
+                    {(!isCollapsed || isAllMode) && (
+                      <>
+                        {group.items.length === 0 ? (
+                          isProject ? (
+                            <button type="button" data-testid={`project-empty-new-btn-${group.key}`} disabled={creating} onClick={() => void handleNewSession(group.path)} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-3 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-50">
+                              <Plus className="h-3 w-3 shrink-0" />
+                              <span>{isZh ? "暂无会话 · 点击新建" : "No sessions · Click to create"}</span>
                             </button>
-                          )}
-                        </>
-                      ))}
+                          ) : (group.swarmItems?.length ?? 0) === 0 ? (
+                            <div className="relative z-10 px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+                              {sessions.length === 0 ? translate(locale, "noSessions") : translate(locale, "noSessionsFiltered")}
+                            </div>
+                          ) : null
+                        ) : (
+                          <>
+                            {visibleItems.map(renderSessionRow)}
+                            {showExpandToggle && (
+                              <button type="button" data-testid={`project-expand-btn-${group.key}`} onClick={() => setExpandedLongGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+                                <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${isLongExpanded ? "rotate-180" : ""}`} />
+                                <span>{hiddenCount > 0 ? (isZh ? `展开其余 ${hiddenCount} 条会话` : `Show ${hiddenCount} more sessions`) : isZh ? "收起会话" : "Show fewer"}</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                        {(group.swarmItems?.length ?? 0) > 0 && (
+                          <SidebarSwarmBucket
+                            groupKey={group.key}
+                            swarmItems={group.swarmItems!}
+                            activeSessionId={activeSessionId}
+                            isZh={isZh}
+                            autoExpand={Boolean(query.trim())}
+                            onSelectSession={(s) => void useDesktopStore.getState().selectSession(s).catch(reportActionError)}
+                          />
+                        )}
+                      </>
+                    )}
                   </div>
                 );
               })}

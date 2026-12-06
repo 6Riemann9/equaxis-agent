@@ -512,5 +512,29 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     }
   }
 
+  // 校验 plan.planner 与 swarm.worker 模型槽位配置
+  if (config.plan !== undefined) {
+    assertRecord(config.plan, configPath, "plan");
+    if (config.plan.planner !== undefined) {
+      assertRecord(config.plan.planner, configPath, "plan.planner");
+      for (const field of ["provider", "model"]) {
+        if (config.plan.planner[field] !== undefined && (typeof config.plan.planner[field] !== "string" || config.plan.planner[field].includes("\0"))) {
+          throw configError(configPath, `plan.planner.${field}`, "must be a string");
+        }
+      }
+    }
+  }
+  if (config.swarm !== undefined) {
+    assertRecord(config.swarm, configPath, "swarm");
+    if (config.swarm.worker !== undefined) {
+      assertRecord(config.swarm.worker, configPath, "swarm.worker");
+      for (const field of ["provider", "model"]) {
+        if (config.swarm.worker[field] !== undefined && (typeof config.swarm.worker[field] !== "string" || config.swarm.worker[field].includes("\0"))) {
+          throw configError(configPath, `swarm.worker.${field}`, "must be a string");
+        }
+      }
+    }
+  }
+
   return config;
 }
