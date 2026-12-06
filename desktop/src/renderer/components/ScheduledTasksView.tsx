@@ -26,7 +26,7 @@ import type {
   ScheduledTaskRunRecord
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
-import { translate } from "../lib/i18n";
+import { selectByLocale, useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 const CRON_PRESETS = [
@@ -127,8 +127,7 @@ export const ScheduledTasksView: React.FC = () => {
   const upsertScheduledTask = useDesktopStore((s) => s.upsertScheduledTask);
   const deleteScheduledTask = useDesktopStore((s) => s.deleteScheduledTask);
   const runScheduledNow = useDesktopStore((s) => s.runScheduledNow);
-
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -245,11 +244,7 @@ export const ScheduledTasksView: React.FC = () => {
     const trimmedCwd = (targetCwd || cwd).trim();
 
     if (!trimmedName || !trimmedSchedule || !trimmedPrompt || !trimmedCwd) {
-      setErrorMsg(
-        isZh
-          ? "请完整填写任务名称、Cron/间隔、目标仓库路径与执行 Prompt。"
-          : "Please fill in task name, cron/interval, target repository, and prompt."
-      );
+      setErrorMsg(t("vm.scheduled.missingFields"));
       return;
     }
 
@@ -258,11 +253,7 @@ export const ScheduledTasksView: React.FC = () => {
     if (trimmedBudget !== "") {
       const numericBudget = Number(trimmedBudget);
       if (!Number.isFinite(numericBudget) || numericBudget < 0) {
-        setErrorMsg(
-          isZh
-            ? "单次预算上限 (USD) 必须为非负有限数字。"
-            : "Per-run budget limit (USD) must be a non-negative finite number."
-        );
+        setErrorMsg(t("vm.scheduled.invalidBudget"));
         return;
       }
       parsedBudget = Number(numericBudget.toFixed(6));
@@ -403,7 +394,7 @@ export const ScheduledTasksView: React.FC = () => {
                 <CalendarClock className="h-4.5 w-4.5" />
               </span>
               <h1 className="font-display-equaxis text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
-                {isZh ? "定时任务" : "Scheduled"}
+                {t("vm.scheduled.title")}
               </h1>
             </div>
           </div>
@@ -416,7 +407,7 @@ export const ScheduledTasksView: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              <span>{isZh ? "刷新" : "Refresh"}</span>
+              <span>{t("vm.scheduled.refresh")}</span>
             </button>
 
             <button
@@ -425,7 +416,7 @@ export const ScheduledTasksView: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-4 w-4" />
-              <span>{isZh ? "新建定时任务" : "New task"}</span>
+              <span>{t("vm.scheduled.newTask")}</span>
             </button>
           </div>
         </div>
@@ -435,7 +426,7 @@ export const ScheduledTasksView: React.FC = () => {
             <span>{errorMsg}</span>
             <button
               type="button"
-              aria-label={translate(locale, "a11y.dismissError")}
+              aria-label={t("a11y.dismissError")}
               onClick={() => setErrorMsg(null)}
               className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
@@ -453,16 +444,12 @@ export const ScheduledTasksView: React.FC = () => {
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
                 {editingId
-                  ? isZh
-                    ? "编辑定时任务"
-                    : "Edit Scheduled Task"
-                  : isZh
-                    ? "新建定时任务"
-                    : "Create Scheduled Task"}
+                  ? t("vm.scheduled.editTaskTitle")
+                  : t("vm.scheduled.createTaskTitle")}
               </h2>
               <button
                 type="button"
-                aria-label={translate(locale, "a11y.closeForm")}
+                aria-label={t("a11y.closeForm")}
                 onClick={() => {
                   resetForm();
                   setFormOpen(false);
@@ -477,12 +464,12 @@ export const ScheduledTasksView: React.FC = () => {
               {/* 名称 */}
               <div>
                 <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                  {isZh ? "任务名称" : "Task Name"}
+                  {t("vm.scheduled.taskNameLabel")}
                 </label>
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={isZh ? "例如：工作日早间 Diff 审查" : "e.g. Morning Diff & Test Audit"}
+                  placeholder={t("vm.scheduled.taskNamePlaceholder")}
                   className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-[13px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                 />
               </div>
@@ -490,7 +477,7 @@ export const ScheduledTasksView: React.FC = () => {
               {/* Cron / 间隔 */}
               <div>
                 <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                  {isZh ? "Cron 表达式 / 间隔" : "Cron Schedule / Interval"}
+                  {t("vm.scheduled.cronLabel")}
                 </label>
                 <input
                   value={schedule}
@@ -510,7 +497,7 @@ export const ScheduledTasksView: React.FC = () => {
                           : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      {isZh ? preset.labelZh : preset.labelEn}
+                      {selectByLocale(locale, preset.labelZh, preset.labelEn)}
                     </button>
                   ))}
                 </div>
@@ -519,7 +506,7 @@ export const ScheduledTasksView: React.FC = () => {
               {/* 目标仓库 */}
               <div className="md:col-span-2">
                 <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                  {isZh ? "目标仓库目录" : "Target Repository"}
+                  {t("vm.scheduled.targetRepoLabel")}
                 </label>
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1">
@@ -537,7 +524,7 @@ export const ScheduledTasksView: React.FC = () => {
                     className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
-                    <span>{isZh ? "选择目录" : "Browse"}</span>
+                    <span>{t("vm.scheduled.browse")}</span>
                   </button>
                 </div>
                 {recentWorkspaces.length > 1 && (
@@ -564,17 +551,17 @@ export const ScheduledTasksView: React.FC = () => {
               <div className="md:col-span-2">
                 <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                   <label className="text-[12px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "执行指令 (Prompt)" : "Prompt"}
+                    {t("vm.scheduled.promptLabel")}
                   </label>
                   <div className="flex flex-wrap gap-1.5">
                     {PROMPT_TEMPLATES.map((tpl) => (
                       <button
                         key={tpl.labelEn}
                         type="button"
-                        onClick={() => setPrompt(isZh ? tpl.promptZh : tpl.promptEn)}
+                        onClick={() => setPrompt(selectByLocale(locale, tpl.promptZh, tpl.promptEn))}
                         className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                       >
-                        + {isZh ? tpl.labelZh : tpl.labelEn}
+                        + {selectByLocale(locale, tpl.labelZh, tpl.labelEn)}
                       </button>
                     ))}
                   </div>
@@ -583,11 +570,7 @@ export const ScheduledTasksView: React.FC = () => {
                   rows={3}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
-                  placeholder={
-                    isZh
-                      ? "输入定期触发时发送给 Equaxis 的指令..."
-                      : "Enter the prompt to execute when this schedule triggers..."
-                  }
+                  placeholder={t("vm.scheduled.promptPlaceholder")}
                   className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                 />
               </div>
@@ -600,7 +583,7 @@ export const ScheduledTasksView: React.FC = () => {
                       type="button"
                       role="switch"
                       aria-checked={isolatedWorktree}
-                      aria-label={translate(locale, "a11y.runIsolatedWorktree")}
+                      aria-label={t("a11y.runIsolatedWorktree")}
                       onClick={() => {
                         setIsolatedWorktree((prev) => {
                           const next = !prev;
@@ -624,7 +607,7 @@ export const ScheduledTasksView: React.FC = () => {
                     </button>
                     <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
                       <GitFork className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                      <span>{isZh ? "隔离 Worktree 运行" : "Run in isolated worktree"}</span>
+                      <span>{t("vm.scheduled.runIsolatedWorktree")}</span>
                     </div>
                   </div>
 
@@ -633,7 +616,7 @@ export const ScheduledTasksView: React.FC = () => {
                       type="button"
                       role="switch"
                       aria-checked={enforceIsolatedWorktree}
-                      aria-label={translate(locale, "a11y.enforceIsolatedWorktree")}
+                      aria-label={t("a11y.enforceIsolatedWorktree")}
                       onClick={() => {
                         setEnforceIsolatedWorktree((prev) => {
                           const next = !prev;
@@ -659,13 +642,11 @@ export const ScheduledTasksView: React.FC = () => {
                       <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
                         <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-ok)]" />
                         <span>
-                          {isZh ? "强制独立 Worktree 隔离" : "Enforce isolated worktree"}
+                          {t("vm.scheduled.enforceIsolatedWorktree")}
                         </span>
                       </div>
                       <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                        {isZh
-                          ? "Fail-Closed：创建独立 Worktree 失败时拒绝回退至主工作区执行。"
-                          : "Fail-closed: refuse execution in main workspace if worktree creation fails."}
+                        {t("vm.scheduled.enforceFailClosedHint")}
                       </p>
                     </div>
                   </div>
@@ -678,7 +659,7 @@ export const ScheduledTasksView: React.FC = () => {
                       className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
                     >
                       <DollarSign className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                      <span>{isZh ? "单次预算上限 (USD)" : "Per-Run Budget Limit (USD)"}</span>
+                      <span>{t("vm.scheduled.budgetLimitLabel")}</span>
                     </label>
                     <input
                       id="scheduled-max-budget-usd"
@@ -687,7 +668,7 @@ export const ScheduledTasksView: React.FC = () => {
                       step="0.0001"
                       value={maxBudgetUsdInput}
                       onChange={(e) => setMaxBudgetUsdInput(e.target.value)}
-                      placeholder={isZh ? "留空不限（例如 0.25）" : "Leave blank for unlimited (e.g. 0.25)"}
+                      placeholder={t("vm.scheduled.budgetLimitPlaceholder")}
                       className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                     />
                   </div>
@@ -699,7 +680,7 @@ export const ScheduledTasksView: React.FC = () => {
                       onChange={(e) => setEnabled(e.target.checked)}
                       className="h-3.5 w-3.5 accent-[var(--accent-primary)]"
                     />
-                    <span>{isZh ? "创建后立即启用" : "Enabled immediately"}</span>
+                    <span>{t("vm.scheduled.enabledImmediately")}</span>
                   </label>
                 </div>
               </div>
@@ -714,7 +695,7 @@ export const ScheduledTasksView: React.FC = () => {
                 }}
                 className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                {isZh ? "取消" : "Cancel"}
+                {t("vm.scheduled.cancel")}
               </button>
               <button
                 type="submit"
@@ -728,12 +709,8 @@ export const ScheduledTasksView: React.FC = () => {
                 )}
                 <span>
                   {editingId
-                    ? isZh
-                      ? "保存修改"
-                      : "Save changes"
-                    : isZh
-                      ? "保存定时任务"
-                      : "Save schedule"}
+                    ? t("vm.scheduled.saveChanges")
+                    : t("vm.scheduled.saveSchedule")}
                 </span>
               </button>
             </div>
@@ -745,12 +722,11 @@ export const ScheduledTasksView: React.FC = () => {
           <div className="flex items-center gap-1.5">
             {(
               [
-                { id: "all", labelZh: "全部", labelEn: "All", count: scheduledTasks.length },
-                { id: "enabled", labelZh: "已启用", labelEn: "Enabled", count: enabledCount },
+                { id: "all", labelKey: "vm.scheduled.filterAll" as const, count: scheduledTasks.length },
+                { id: "enabled", labelKey: "vm.scheduled.filterEnabled" as const, count: enabledCount },
                 {
                   id: "paused",
-                  labelZh: "已暂停",
-                  labelEn: "Paused",
+                  labelKey: "vm.scheduled.filterPaused" as const,
                   count: scheduledTasks.length - enabledCount
                 }
               ] as const
@@ -765,7 +741,7 @@ export const ScheduledTasksView: React.FC = () => {
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                <span>{isZh ? tab.labelZh : tab.labelEn}</span>
+                <span>{t(tab.labelKey)}</span>
                 <span className="tabular-nums font-mono text-[10.5px] opacity-80">
                   {tab.count}
                 </span>
@@ -780,12 +756,8 @@ export const ScheduledTasksView: React.FC = () => {
             <Clock className="mb-3 h-9 w-9 text-[var(--text-muted)]" />
             <h3 className="text-[14.5px] font-medium text-[var(--text-primary)]">
               {scheduledTasks.length === 0
-                ? isZh
-                  ? "暂无定时任务"
-                  : "No scheduled tasks"
-                : isZh
-                  ? "无匹配任务"
-                  : "No matching tasks"}
+                ? t("vm.scheduled.emptyTasks")
+                : t("vm.scheduled.emptyFiltered")}
             </h3>
             {scheduledTasks.length === 0 && !formOpen && (
               <button
@@ -794,7 +766,7 @@ export const ScheduledTasksView: React.FC = () => {
                 className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 <Plus className="h-4 w-4" />
-                <span>{isZh ? "新建定时任务" : "New task"}</span>
+                <span>{t("vm.scheduled.newTask")}</span>
               </button>
             )}
           </div>
@@ -835,24 +807,22 @@ export const ScheduledTasksView: React.FC = () => {
                         {task.enforceIsolatedWorktree ? (
                           <span className="inline-flex items-center gap-1 rounded-md border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
                             <ShieldCheck className="h-3 w-3" />
-                            {isZh ? "强制隔离 Worktree" : "Enforced Worktree"}
+                            {t("vm.scheduled.badgeEnforcedWorktree")}
                           </span>
                         ) : task.isolatedWorktree ? (
                           <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                             <GitFork className="h-3 w-3 text-[var(--accent-primary)]" />
-                            {isZh ? "隔离 Worktree" : "Worktree"}
+                            {t("vm.scheduled.badgeWorktree")}
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                            {isZh ? "主工作区" : "Main Workspace"}
+                            {t("vm.scheduled.badgeMainWorkspace")}
                           </span>
                         )}
                         {typeof task.maxBudgetUsd === "number" && (
                           <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
                             <DollarSign className="h-3 w-3 text-[var(--accent-primary)]" />
-                            {isZh
-                              ? `预算 ${formatUsd(task.maxBudgetUsd)}`
-                              : `Cap ${formatUsd(task.maxBudgetUsd)}`}
+                            {t("vm.scheduled.budgetCap", { amount: formatUsd(task.maxBudgetUsd) })}
                           </span>
                         )}
                         {task.lastStatus && (
@@ -866,16 +836,10 @@ export const ScheduledTasksView: React.FC = () => {
                             }`}
                           >
                             {task.lastStatus === "ok"
-                              ? isZh
-                                ? "最近成功"
-                                : "ok"
+                              ? t("vm.scheduled.statusOk")
                               : task.lastStatus === "error"
-                                ? isZh
-                                  ? "执行失败"
-                                  : "error"
-                                : isZh
-                                  ? "执行中"
-                                  : "running"}
+                                ? t("vm.scheduled.statusError")
+                                : t("vm.scheduled.statusRunning")}
                           </span>
                         )}
                       </div>
@@ -898,19 +862,17 @@ export const ScheduledTasksView: React.FC = () => {
                         <span className="inline-flex items-center gap-1">
                           <Clock className="h-3.5 w-3.5 shrink-0" />
                           <span>
-                            {isZh ? "上次执行：" : "Last run: "}
+                            {t("vm.scheduled.lastRunPrefix")}
                             {task.lastRunAt
                               ? new Date(task.lastRunAt).toLocaleString()
-                              : isZh
-                                ? "尚未执行"
-                                : "Never"}
+                              : t("vm.scheduled.neverRun")}
                           </span>
                         </span>
                         {task.nextRunAt && (
                           <span className="inline-flex items-center gap-1">
                             <CalendarClock className="h-3.5 w-3.5 shrink-0" />
                             <span>
-                              {isZh ? "下次预计：" : "Next run: "}
+                              {t("vm.scheduled.nextRunPrefix")}
                               {new Date(task.nextRunAt).toLocaleString()}
                             </span>
                           </span>
@@ -918,17 +880,13 @@ export const ScheduledTasksView: React.FC = () => {
                         <span className="inline-flex items-center gap-1 tabular-nums text-[var(--text-secondary)]">
                           <History className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                           <span>
-                            {isZh
-                              ? `累计执行 ${task.runCount ?? 0} 次`
-                              : `${task.runCount ?? 0} runs`}
+                            {t("vm.scheduled.runsCount", { count: task.runCount ?? 0 })}
                           </span>
                         </span>
                         <span className="inline-flex items-center gap-1 tabular-nums text-[var(--text-secondary)]">
                           <DollarSign className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                           <span>
-                            {isZh
-                              ? `累计花费 ${formatUsd(task.totalCostUsd)}`
-                              : `Total ${formatUsd(task.totalCostUsd)}`}
+                            {t("vm.scheduled.totalCost", { amount: formatUsd(task.totalCostUsd) })}
                           </span>
                         </span>
                         {task.lastWorktreeBranch && (
@@ -946,8 +904,8 @@ export const ScheduledTasksView: React.FC = () => {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleToggleEnabled(task)}
-                        aria-label={task.enabled ? translate(locale, "a11y.pauseTask") : translate(locale, "a11y.enableTask")}
-                        title={task.enabled ? (isZh ? "点击暂停" : "Pause") : isZh ? "点击启用" : "Enable"}
+                        aria-label={task.enabled ? t("a11y.pauseTask") : t("a11y.enableTask")}
+                        title={task.enabled ? t("vm.scheduled.pauseTitle") : t("vm.scheduled.enableTitle")}
                         role="switch"
                         aria-checked={task.enabled}
                         className={`relative h-5 w-9 rounded-full transition-colors ${
@@ -969,7 +927,7 @@ export const ScheduledTasksView: React.FC = () => {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleRunNow(task)}
-                        title={isZh ? "立即执行" : "Run now"}
+                        title={t("vm.scheduled.runNowTitle")}
                         className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
                       >
                         {isBusy ? (
@@ -977,7 +935,7 @@ export const ScheduledTasksView: React.FC = () => {
                         ) : (
                           <Play className="h-3 w-3 text-[var(--accent-primary)]" />
                         )}
-                        <span>{isZh ? "立即执行" : "Run Now"}</span>
+                        <span>{t("vm.scheduled.runNow")}</span>
                       </button>
 
                       <button
@@ -991,7 +949,7 @@ export const ScheduledTasksView: React.FC = () => {
                         }`}
                       >
                         <History className="h-3 w-3" />
-                        <span>{isZh ? "历史记录与 Patch" : "History & Patch"}</span>
+                        <span>{t("vm.scheduled.historyAndPatch")}</span>
                         {historyOpen ? (
                           <ChevronUp className="h-3 w-3" />
                         ) : (
@@ -1002,8 +960,8 @@ export const ScheduledTasksView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => openEditForm(task)}
-                        aria-label={translate(locale, "a11y.editTask")}
-                        title={isZh ? "编辑任务" : "Edit"}
+                        aria-label={t("a11y.editTask")}
+                        title={t("vm.scheduled.editTitle")}
                         className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         <Pencil className="h-3.5 w-3.5" />
@@ -1017,22 +975,22 @@ export const ScheduledTasksView: React.FC = () => {
                             onClick={() => void handleDelete(task.id)}
                             className="rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2 py-1 text-[11px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20"
                           >
-                            {isZh ? "确认删除" : "Delete"}
+                            {t("vm.scheduled.confirmDelete")}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
                             className="rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                           >
-                            {isZh ? "取消" : "Cancel"}
+                            {t("vm.scheduled.cancel")}
                           </button>
                         </div>
                       ) : (
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(task.id)}
-                          aria-label={translate(locale, "a11y.deleteTask")}
-                          title={isZh ? "删除定时任务" : "Delete"}
+                          aria-label={t("a11y.deleteTask")}
+                          title={t("vm.scheduled.deleteTitle")}
                           className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -1047,12 +1005,13 @@ export const ScheduledTasksView: React.FC = () => {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-primary)]">
                           <History className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                          <span>{isZh ? "历史执行账单与代码变更" : "Run Ledger & Patch Trace"}</span>
+                          <span>{t("vm.scheduled.runLedgerTitle")}</span>
                           {historyData && (
                             <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                              {isZh
-                                ? `（共 ${historyData.totalRuns} 次 · 累计 ${formatUsd(historyData.totalCostUsd)}）`
-                                : `(${historyData.totalRuns} runs · ${formatUsd(historyData.totalCostUsd)})`}
+                              {t("vm.scheduled.historyTotals", {
+                                runs: historyData.totalRuns,
+                                cost: formatUsd(historyData.totalCostUsd)
+                              })}
                             </span>
                           )}
                         </div>
@@ -1063,7 +1022,7 @@ export const ScheduledTasksView: React.FC = () => {
                           className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
                         >
                           <RefreshCw className={`h-3 w-3 ${historyLoading ? "animate-spin" : ""}`} />
-                          <span>{isZh ? "刷新" : "Reload"}</span>
+                          <span>{t("vm.scheduled.reloadHistory")}</span>
                         </button>
                       </div>
 
@@ -1076,11 +1035,11 @@ export const ScheduledTasksView: React.FC = () => {
                       {historyLoading && !historyData ? (
                         <div className="flex items-center gap-2 py-3 text-[12px] text-[var(--text-muted)]">
                           <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)]" />
-                          <span>{isZh ? "正在加载执行历史..." : "Loading run history..."}</span>
+                          <span>{t("vm.scheduled.loadingHistory")}</span>
                         </div>
                       ) : !historyData || historyData.runs.length === 0 ? (
                         <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-5 text-center text-[12px] text-[var(--text-muted)]">
-                          {isZh ? "暂无执行历史记录" : "No run records yet"}
+                          {t("vm.scheduled.noHistory")}
                         </div>
                       ) : (
                         <div className="space-y-2.5">
@@ -1099,16 +1058,10 @@ export const ScheduledTasksView: React.FC = () => {
                                       )}`}
                                     >
                                       {run.status === "ok"
-                                        ? isZh
-                                          ? "成功"
-                                          : "ok"
+                                        ? t("vm.scheduled.runStatusOk")
                                         : run.status === "budget_exceeded"
-                                          ? isZh
-                                            ? "预算超限"
-                                            : "budget_exceeded"
-                                          : isZh
-                                            ? "失败"
-                                            : "error"}
+                                          ? t("vm.scheduled.runStatusBudgetExceeded")
+                                          : t("vm.scheduled.runStatusError")}
                                     </span>
                                     <span className="font-mono text-[11px] text-[var(--text-secondary)]">
                                       {new Date(run.startedAt).toLocaleString()}
@@ -1141,9 +1094,9 @@ export const ScheduledTasksView: React.FC = () => {
                                       <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
                                         <FileCode2 className="h-3 w-3 text-[var(--accent-primary)]" />
                                         <span>
-                                          {isZh
-                                            ? `${run.changedFilesCount} 个变更`
-                                            : `${run.changedFilesCount} changed`}
+                                          {t("vm.scheduled.changedFilesCount", {
+                                            count: run.changedFilesCount
+                                          })}
                                         </span>
                                       </span>
                                     )}
@@ -1159,12 +1112,8 @@ export const ScheduledTasksView: React.FC = () => {
                                         className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)] hover:border-[var(--border-strong)]"
                                       >
                                         {patchOpen
-                                          ? isZh
-                                            ? "收起 Patch"
-                                            : "Hide Patch"
-                                          : isZh
-                                            ? "查看 Patch"
-                                            : "View Patch"}
+                                          ? t("vm.scheduled.hidePatch")
+                                          : t("vm.scheduled.viewPatch")}
                                       </button>
                                     )}
                                   </div>

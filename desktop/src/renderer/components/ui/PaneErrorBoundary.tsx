@@ -1,5 +1,6 @@
 import React from "react";
 import { AlertTriangle, Check, Copy, RotateCcw } from "lucide-react";
+import { createTranslator, type Locale } from "../../lib/i18n";
 
 /** 对窗格错误消息进行敏感凭据脱敏与长度收敛，避免泄露密钥或超长堆栈 */
 export function sanitizePaneErrorMessage(err: unknown): string {
@@ -19,10 +20,10 @@ export function sanitizePaneErrorMessage(err: unknown): string {
   return safe.length > 240 ? `${safe.slice(0, 237)}...` : safe;
 }
 
-export interface PaneErrorBoundaryProps {
+export interface PaneErrorBoundaryProps extends Partial<{ isZh: boolean }> {
   paneId: string;
   paneTitle?: string;
-  isZh?: boolean;
+  locale?: Locale;
   resetKey?: string;
   compact?: boolean;
   children: React.ReactNode;
@@ -118,14 +119,14 @@ export class PaneErrorBoundary extends React.Component<
       return <React.Fragment key={this.state.retryNonce}>{this.props.children}</React.Fragment>;
     }
 
-    const { paneId, paneTitle, isZh = true, compact = false } = this.props;
+    const { paneId, paneTitle, isZh = true, locale: localeProp, compact = false } = this.props;
+    let locale: Locale = "zh";
+    if (localeProp) locale = localeProp;
+    else if (!isZh) locale = "en";
+    const t = createTranslator(locale);
     const title = paneTitle
-      ? isZh
-        ? `${paneTitle} 渲染异常`
-        : `${paneTitle} failed to render`
-      : isZh
-        ? "当前窗格渲染异常"
-        : "Pane failed to render";
+      ? t("vm.paneError.titleWithPane", { paneTitle })
+      : t("vm.paneError.titleGeneric");
 
     return (
       <div
@@ -159,7 +160,7 @@ export class PaneErrorBoundary extends React.Component<
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated,var(--bg-canvas))] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span>{isZh ? "重试加载" : "Retry"}</span>
+            <span>{t("vm.paneError.retry")}</span>
           </button>
 
           <button
@@ -173,7 +174,7 @@ export class PaneErrorBoundary extends React.Component<
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}
-            <span>{this.state.copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制报错" : "Copy error"}</span>
+            <span>{this.state.copied ? t("vm.paneError.copied") : t("vm.paneError.copyError")}</span>
           </button>
         </div>
       </div>

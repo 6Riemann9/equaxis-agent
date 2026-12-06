@@ -9,7 +9,7 @@ import {
   encodeUtf8ToBase64,
   getDesktopClient
 } from "../lib/client";
-import { translate, useT } from "../lib/i18n";
+import { selectByLocale, useT, type Locale } from "../lib/i18n";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import {
   TERMINAL_SHELL_OPTIONS,
@@ -478,12 +478,12 @@ const TerminalCompactPreview: React.FC<{
   cwd: string;
   tabs: TerminalTabItem[];
   activeTab: TerminalTabItem | null;
-  isZh: boolean;
+  locale: Locale;
   onAddTab: () => void;
   onSendToAgent: () => void;
   onRestore?: () => void;
-}> = ({ cwd, tabs, activeTab, isZh, onAddTab, onSendToAgent, onRestore }) => {
-  const t = useT();
+}> = ({ cwd, tabs, activeTab, locale, onAddTab, onSendToAgent, onRestore }) => {
+  const t = useT(locale);
   const appendTerminalOutput = useDesktopStore((s) => s.appendTerminalOutput);
   const markTerminalTabExited = useDesktopStore((s) => s.markTerminalTabExited);
   const outputRef = useRef<HTMLDivElement>(null);
@@ -575,7 +575,7 @@ const TerminalCompactPreview: React.FC<{
             $ {dirName}
           </div>
           <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-muted)]">
-            {isZh ? "尚未打开终端标签" : "No active terminal"}
+            {t("vm.terminal.noActiveTerminal")}
           </div>
         </div>
         <button
@@ -587,7 +587,7 @@ const TerminalCompactPreview: React.FC<{
           className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/60"
         >
           <Plus className="h-3 w-3 text-[var(--accent-primary)]" />
-          <span>{isZh ? "新建终端" : "New"}</span>
+          <span>{t("vm.terminal.newTabShort")}</span>
         </button>
       </div>
     );
@@ -635,7 +635,7 @@ const TerminalCompactPreview: React.FC<{
               onClick={onRestore}
               className="shrink-0 text-[10.5px] text-[var(--accent-primary)] hover:underline"
             >
-              {isZh ? "展开" : "Expand"}
+              {t("vm.terminal.expand")}
             </button>
           )}
         </div>
@@ -657,12 +657,8 @@ const TerminalCompactPreview: React.FC<{
             </div>
             <div className="text-[var(--text-muted)]">
               {activeTab.status === "exited"
-                ? isZh
-                  ? `进程已退出 (${activeTab.exitCode ?? 0})`
-                  : `Process exited (${activeTab.exitCode ?? 0})`
-                : isZh
-                  ? "终端运行中，等待命令输出"
-                  : "Terminal ready · awaiting output"}
+                ? t("vm.terminal.processExited", { code: activeTab.exitCode ?? 0 })
+                : t("vm.terminal.readyAwaiting")}
             </div>
           </div>
         )}
@@ -676,7 +672,7 @@ const TerminalCompactPreview: React.FC<{
             value={cmdDraft}
             onChange={(e) => setCmdDraft(e.target.value)}
             onKeyDown={cmdIme.onKeyDown}
-            placeholder={isZh ? "输入命令按 Enter 执行..." : "Run command..."}
+            placeholder={t("vm.terminal.runCommandPlaceholder")}
             className="min-w-0 flex-1 bg-transparent font-mono text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
         </div>
@@ -706,7 +702,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
   const menuRef = useRef<HTMLDivElement>(null);
   const clearHandlersRef = useRef<Record<string, () => void>>({});
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const activeTab = terminalTabs.find((t) => t.id === activeTerminalTabId) ?? null;
   const paneVisible = compact
     ? minimizedPanes.includes("terminal")
@@ -752,11 +748,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
     if (!activeTab || !activeTab.recentOutput.trim()) return;
     const tail = activeTab.recentOutput.trim().slice(-2400);
     appendToComposer(
-      `${
-        isZh
-          ? "以下是我集成终端的近期输出，请帮我分析："
-          : "Recent output from my integrated terminal:"
-      }\n\`\`\`terminal\n${tail}\n\`\`\``
+      `${t("vm.terminal.sendOutputPromptPrefix")}\n\`\`\`terminal\n${tail}\n\`\`\``
     );
   };
 
@@ -766,7 +758,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
         cwd={cwd}
         tabs={terminalTabs}
         activeTab={activeTab}
-        isZh={isZh}
+        locale={locale}
         onAddTab={addTerminalTab}
         onSendToAgent={handleSendOutputToAgent}
         onRestore={onRestore}
@@ -810,14 +802,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                   <button
                     type="button"
                     onClick={() => void restartTerminalTab(tab.id)}
-                    aria-label={translate(locale, "a11y.restartTerminal")}
-                    title={translate(locale, "a11y.restartTerminal")}
+                    aria-label={t("a11y.restartTerminal")}
+                    title={t("a11y.restartTerminal")}
                     className="rounded p-0.5 text-[var(--status-warn)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
                   ><RotateCcw className="h-2.5 w-2.5" /></button>
                 )}
                 <button
                   type="button"
-                  aria-label={translate(locale, "a11y.closeTerminalTab")}
+                  aria-label={t("a11y.closeTerminalTab")}
                   onClick={() => void closeTerminalTab(tab.id)}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                 >
@@ -830,8 +822,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
           <button
             type="button"
             onClick={() => addTerminalTab(cwd)}
-            aria-label={translate(locale, "terminalNewTab")}
-            title={translate(locale, "terminalNewTab")}
+            aria-label={t("terminalNewTab")}
+            title={t("terminalNewTab")}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           >
             <Plus className="h-3 w-3" />
@@ -849,11 +841,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             size="sm"
             mono
             dataTestId="terminal-shell-select"
-            ariaLabel={isZh ? "默认终端 Shell" : "Default terminal shell"}
+            ariaLabel={t("vm.terminal.defaultShellAria")}
             value={prefs.defaultShell}
             options={TERMINAL_SHELL_OPTIONS.map((opt) => ({
               value: opt.value,
-              label: isZh ? opt.labelZh : opt.label
+              label: selectByLocale(locale, opt.labelZh, opt.label)
             }))}
             onChange={(nextShell) => updatePrefs({ defaultShell: nextShell })}
             className="h-6! max-w-[144px] px-2 text-[10.5px]"
@@ -863,11 +855,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             type="button"
             onClick={handleClear}
             disabled={!activeTab}
-            title={translate(locale, "terminalClear")}
+            title={t("terminalClear")}
             className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             <Eraser className="h-3 w-3" />
-            <span className="hidden md:inline">{translate(locale, "terminalClear")}</span>
+            <span className="hidden md:inline">{t("terminalClear")}</span>
           </button>
 
           <button
@@ -877,7 +869,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40"
           >
             <Send className="h-3 w-3 text-[var(--accent-primary)]" />
-            <span>{translate(locale, "terminalSendOutput")}</span>
+            <span>{t("terminalSendOutput")}</span>
           </button>
 
           <button
@@ -886,8 +878,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            aria-label={translate(locale, "a11y.terminalOptions")}
-            title={translate(locale, "a11y.terminalOptions")}
+            aria-label={t("a11y.terminalOptions")}
+            title={t("a11y.terminalOptions")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -900,7 +892,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
           {menuOpen && (
             <div
               role="menu"
-              aria-label={isZh ? "终端选项" : "Terminal options"}
+              aria-label={t("vm.terminal.optionsAria")}
               className="absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
               style={{ boxShadow: "var(--shadow-popover)" }}
             >
@@ -911,7 +903,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                 onClick={() => setSubMenu(subMenu === "cursor" ? null : "cursor")}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "光标样式" : "Cursor style"}</span>
+                <span>{t("vm.terminal.cursorStyle")}</span>
                 <span className="flex items-center gap-1 font-mono text-[11px] capitalize text-[var(--text-muted)]">
                   {prefs.cursorStyle}
                   <ChevronRight
@@ -949,7 +941,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                 onClick={() => updatePrefs({ cursorBlink: !prefs.cursorBlink })}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "光标闪烁" : "Blink cursor"}</span>
+                <span>{t("vm.terminal.blinkCursor")}</span>
                 {prefs.cursorBlink && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
@@ -961,7 +953,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                 onClick={() => updatePrefs({ copyOnSelect: !prefs.copyOnSelect })}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "选中即复制" : "Copy on select"}</span>
+                <span>{t("vm.terminal.copyOnSelect")}</span>
                 {prefs.copyOnSelect && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
@@ -972,9 +964,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                 onClick={() => setSubMenu(subMenu === "scrollback" ? null : "scrollback")}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "回滚行数" : "Scrollback"}</span>
+                <span>{t("vm.terminal.scrollback")}</span>
                 <span className="flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)]">
-                  {prefs.scrollback.toLocaleString()} {isZh ? "行" : "lines"}
+                  {prefs.scrollback.toLocaleString()} {t("vm.terminal.linesUnit")}
                   <ChevronRight
                     className={`h-3 w-3 transition-transform ${
                       subMenu === "scrollback" ? "rotate-90" : ""
@@ -1012,14 +1004,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
       <div className="min-h-0 flex-1 bg-[var(--bg-canvas)] p-1.5">
         {terminalTabs.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
-            <p>{translate(locale, "terminalNoTabs")}</p>
+            <p>{t("terminalNoTabs")}</p>
             <button
               type="button"
               onClick={() => addTerminalTab(cwd)}
               className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{translate(locale, "terminalNewTab")}</span>
+              <span>{t("terminalNewTab")}</span>
             </button>
           </div>
         ) : (

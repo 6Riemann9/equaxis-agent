@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import type { ApprovalDecision, ApprovalItem, ScheduledTaskItem } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
-import { translate } from "../lib/i18n";
+import { translate, useT, type Locale } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisSelect } from "./ui/EquaxisSelect";
 
@@ -43,18 +43,18 @@ function coworkRiskBadgeClass(risk: string | undefined): string {
   }
 }
 
-function formatRelativeTime(iso: string | undefined, isZh: boolean): string {
-  if (!iso) return isZh ? "刚刚" : "just now";
+function formatRelativeTime(iso: string | undefined, locale: Locale): string {
+  if (!iso) return translate(locale, "vm.cowork.timeJustNow");
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return iso;
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return isZh ? `${diffSec}秒前` : `${diffSec}s ago`;
+  if (diffSec < 60) return translate(locale, "vm.cowork.timeSecAgo", { n: diffSec });
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return isZh ? `${diffMin}分钟前` : `${diffMin}m ago`;
+  if (diffMin < 60) return translate(locale, "vm.cowork.timeMinAgo", { n: diffMin });
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return isZh ? `${diffHr}小时前` : `${diffHr}h ago`;
+  if (diffHr < 24) return translate(locale, "vm.cowork.timeHrAgo", { n: diffHr });
   const diffDay = Math.floor(diffHr / 24);
-  return isZh ? `${diffDay}天前` : `${diffDay}d ago`;
+  return translate(locale, "vm.cowork.timeDayAgo", { n: diffDay });
 }
 
 export const CoworkModeView: React.FC = () => {
@@ -82,7 +82,7 @@ export const CoworkModeView: React.FC = () => {
   const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarView = useDesktopStore((s) => s.setSidebarView);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [refreshing, setRefreshing] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [togglingTaskId, setTogglingTaskId] = useState<string | null>(null);
@@ -257,12 +257,8 @@ export const CoworkModeView: React.FC = () => {
           <div className="flex items-center gap-2">
             <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
               {bootstrap?.sandboxed
-                ? isZh
-                  ? "隔离沙箱已就绪"
-                  : "Sandboxed"
-                : isZh
-                  ? "宿主机守卫模式"
-                  : "Host Guarded"}
+                ? t("vm.cowork.sandboxed")
+                : t("vm.cowork.hostGuarded")}
             </span>
             <button
               type="button"
@@ -270,7 +266,7 @@ export const CoworkModeView: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{isZh ? "新建隔离协同任务" : "New Isolated Task"}</span>
+              <span>{t("vm.cowork.newIsolatedTask")}</span>
             </button>
             <button
               type="button"
@@ -279,7 +275,7 @@ export const CoworkModeView: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              <span>{isZh ? "刷新状态" : "Refresh"}</span>
+              <span>{t("vm.cowork.refresh")}</span>
             </button>
           </div>
         </div>
@@ -289,7 +285,7 @@ export const CoworkModeView: React.FC = () => {
             <span>{actionError}</span>
             <button
               type="button"
-              aria-label={translate(locale, "a11y.dismissError")}
+              aria-label={t("a11y.dismissError")}
               onClick={() => setActionError(null)}
               className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
@@ -302,7 +298,7 @@ export const CoworkModeView: React.FC = () => {
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-              <span>{isZh ? "待处理审批队列" : "Approval Queue"}</span>
+              <span>{t("vm.cowork.approvalQueueTitle")}</span>
               <ShieldAlert
                 className={`h-4 w-4 ${
                   approvals.length > 0 ? "text-[var(--accent-primary)]" : "text-[var(--status-ok)]"
@@ -314,41 +310,37 @@ export const CoworkModeView: React.FC = () => {
             </div>
             <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">
               {approvals.length > 0
-                ? isZh
-                  ? "需要人工确认高风险动作"
-                  : "Awaiting operator decision"
-                : isZh
-                  ? "当前无挂起阻断操作"
-                  : "Queue clear"}
+                ? t("vm.cowork.awaitingDecision")
+                : t("vm.cowork.queueClear")}
             </div>
           </div>
 
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-              <span>{isZh ? "后台与并行会话" : "Background Sessions"}</span>
+              <span>{t("vm.cowork.bgSessionsCardTitle")}</span>
               <Activity className="h-4 w-4 text-[var(--accent-primary)]" />
             </div>
             <div className="tabular-nums mt-2 flex items-baseline gap-2 text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
               <span>{runningSessionsCount}</span>
               <span className="text-[13px] font-normal text-[var(--text-muted)]">
-                / {sessions.length} {isZh ? "会话" : "total"}
+                / {sessions.length} {t("vm.cowork.sessionsTotalSuffix")}
               </span>
             </div>
             <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">
               {isolatedWorktreeCount}{" "}
-              {isZh ? "个隔离 Git Worktree 活跃" : "isolated git worktrees"}
+              {t("vm.cowork.isolatedWorktreesSuffix")}
             </div>
           </div>
 
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-              <span>{isZh ? "定时守护任务" : "Scheduled Daemons"}</span>
+              <span>{t("vm.cowork.scheduledDaemonsTitle")}</span>
               <Clock className="h-4 w-4 text-[var(--accent-primary)]" />
             </div>
             <div className="tabular-nums mt-2 flex items-baseline gap-2 text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
               <span>{enabledScheduledCount}</span>
               <span className="text-[13px] font-normal text-[var(--text-muted)]">
-                / {scheduledTasks.length} {isZh ? "已启用" : "enabled"}
+                / {scheduledTasks.length} {t("vm.cowork.enabledSuffix")}
               </span>
             </div>
             <button
@@ -356,14 +348,14 @@ export const CoworkModeView: React.FC = () => {
               onClick={() => setSidebarView("scheduled")}
               className="mt-1 inline-flex items-center gap-1 text-[11.5px] text-[var(--accent-primary)] hover:underline"
             >
-              <span>{isZh ? "前往定时任务管理" : "Manage schedules"}</span>
+              <span>{t("vm.cowork.manageSchedules")}</span>
               <ArrowUpRight className="h-3 w-3" />
             </button>
           </div>
 
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-              <span>{isZh ? "成本守卫与策略" : "Cost & Policy Guard"}</span>
+              <span>{t("vm.cowork.costPolicyGuard")}</span>
               <DollarSign className="h-4 w-4 text-[var(--status-ok)]" />
             </div>
             <div className="tabular-nums mt-2 text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -388,11 +380,11 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2.5">
                   <ShieldAlert className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "待审批" : "Pending Approvals"}
+                    {t("vm.cowork.pendingApprovals")}
                   </h2>
                 </div>
                 <span className="tabular-nums rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                  {approvals.length} {isZh ? "待审" : "pending"}
+                  {approvals.length} {t("vm.cowork.pendingSuffix")}
                 </span>
               </div>
 
@@ -400,7 +392,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-10 text-center">
                   <ShieldCheck className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/90" />
                   <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                    {isZh ? "暂无待审批项" : "No pending requests"}
+                    {t("vm.cowork.noPendingRequests")}
                   </p>
                 </div>
               ) : (
@@ -424,7 +416,7 @@ export const CoworkModeView: React.FC = () => {
                             </span>
                             {item.isEscalation && (
                               <span className="rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
-                                {isZh ? "沙箱提权" : "ESCALATION"}
+                                {t("vm.cowork.escalation")}
                               </span>
                             )}
                             {item.ruleId && (
@@ -434,7 +426,7 @@ export const CoworkModeView: React.FC = () => {
                             )}
                           </div>
                           <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
-                            {formatRelativeTime(item.createdAt, isZh)}
+                            {formatRelativeTime(item.createdAt, locale)}
                           </span>
                         </div>
 
@@ -448,7 +440,7 @@ export const CoworkModeView: React.FC = () => {
                         )}
                         {item.allowHint && (
                           <div className="mt-1.5 rounded-md bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
-                            {isZh ? "放行指引：" : "Allow hint: "}
+                            {t("vm.cowork.allowHintPrefix")}
                             {item.allowHint}
                           </div>
                         )}
@@ -465,7 +457,7 @@ export const CoworkModeView: React.FC = () => {
                               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/18 disabled:opacity-50"
                             >
                               <X className="h-3.5 w-3.5" />
-                              <span>{isZh ? "拒绝" : "Deny"}</span>
+                              <span>{t("vm.cowork.deny")}</span>
                             </button>
                             {!item.isEscalation && String(item.risk).toLowerCase() !== "blocked" && (
                               <button
@@ -475,7 +467,7 @@ export const CoworkModeView: React.FC = () => {
                                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18 disabled:opacity-50"
                               >
                                 <ShieldCheck className="h-3.5 w-3.5" />
-                                <span>{isZh ? "本会话允许" : "Allow Session"}</span>
+                                <span>{t("vm.cowork.allowSession")}</span>
                               </button>
                             )}
                             <button
@@ -489,7 +481,7 @@ export const CoworkModeView: React.FC = () => {
                               ) : (
                                 <Check className="h-3.5 w-3.5" />
                               )}
-                              <span>{isZh ? "一键批准" : "Approve"}</span>
+                              <span>{t("vm.cowork.approve")}</span>
                             </button>
                           </div>
                         </div>
@@ -504,14 +496,14 @@ export const CoworkModeView: React.FC = () => {
                 <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
                   <div className="mb-2 flex items-center justify-between gap-2">
                     <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                      {isZh ? "本会话已允许规则" : "Session Approval Rules"}
+                      {t("vm.cowork.sessionRulesTitle")}
                     </span>
                     <button
                       type="button"
                       onClick={() => void revokeSessionApprovalRule({})}
                       className="text-[11px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                     >
-                      {isZh ? "全部撤销" : "Clear all"}
+                      {t("vm.cowork.clearAllRules")}
                     </button>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -525,8 +517,8 @@ export const CoworkModeView: React.FC = () => {
                           type="button"
                           onClick={() => void revokeSessionApprovalRule({ id: rule.id })}
                           className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-                          aria-label={translate(locale, "a11y.revoke")}
-                          title={translate(locale, "a11y.revoke")}
+                          aria-label={t("a11y.revoke")}
+                          title={t("a11y.revoke")}
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -540,7 +532,7 @@ export const CoworkModeView: React.FC = () => {
               {resolvedLog.length > 0 && (
                 <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
                   <div className="mb-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "近期审批操作记录" : "Recent Decisions"}
+                    {t("vm.cowork.recentDecisions")}
                   </div>
                   <div className="space-y-1.5">
                     {resolvedLog.map((entry) => (
@@ -559,16 +551,10 @@ export const CoworkModeView: React.FC = () => {
                             }`}
                           >
                             {entry.decision === "approve"
-                              ? isZh
-                                ? "已批准"
-                                : "APPROVED"
+                              ? t("vm.cowork.decisionApproved")
                               : entry.decision === "approve_session"
-                                ? isZh
-                                  ? "本会话已允许"
-                                  : "SESSION ALLOW"
-                                : isZh
-                                  ? "已拒绝"
-                                  : "DENIED"}
+                                ? t("vm.cowork.decisionSessionAllow")
+                                : t("vm.cowork.decisionDenied")}
                           </span>
                           <span className="shrink-0 font-mono text-[var(--text-primary)]">
                             {entry.toolName}
@@ -593,7 +579,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <Layers className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "运行状态" : "Runtime & Harness"}
+                    {t("vm.cowork.runtimeHarness")}
                   </h2>
                 </div>
                 <button
@@ -601,7 +587,7 @@ export const CoworkModeView: React.FC = () => {
                   onClick={() => setSidebarView("customize")}
                   className="inline-flex items-center gap-1 text-[12px] text-[var(--accent-primary)] hover:underline"
                 >
-                  <span>{isZh ? "查看详情" : "Details"}</span>
+                  <span>{t("vm.cowork.details")}</span>
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -621,7 +607,7 @@ export const CoworkModeView: React.FC = () => {
                 </div>
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">
-                    {isZh ? "Doctor 健康度" : "Doctor Health"}
+                    {t("vm.cowork.doctorHealth")}
                   </div>
                   <div className="tabular-nums mt-1 font-mono text-[13px] font-semibold text-[var(--status-ok)]">
                     {doctorPassed.passed}/{doctorPassed.total || 23} PASS
@@ -629,7 +615,7 @@ export const CoworkModeView: React.FC = () => {
                 </div>
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">
-                    {isZh ? "Eval 通过率" : "Eval Pass Rate"}
+                    {t("vm.cowork.evalPassRate")}
                   </div>
                   <div className="tabular-nums mt-1 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
                     {typeof harnessSnapshot?.eval?.successRate === "number"
@@ -646,7 +632,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <Users className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "队友与队列" : "Teammates & Queue"}
+                    {t("vm.cowork.teammatesQueue")}
                   </h2>
                 </div>
                 <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
@@ -654,17 +640,13 @@ export const CoworkModeView: React.FC = () => {
                     ? `${companionOverview.teammates.length} teammates · $${(
                         companionOverview.budget?.teamSpendUsd ?? 0
                       ).toFixed(3)}`
-                    : isZh
-                      ? "未启用"
-                      : "Inactive"}
+                    : t("vm.cowork.inactive")}
                 </span>
               </div>
 
               {!companionOverview?.available || companionOverview.teammates.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-6 text-center text-[12px] text-[var(--text-muted)]">
-                  {isZh
-                    ? "暂无队友，可通过 /companion 创建"
-                    : "No teammates yet. Use /companion to create one."}
+                  {t("vm.cowork.noTeammates")}
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -701,7 +683,7 @@ export const CoworkModeView: React.FC = () => {
                       mono
                       value={selectedTeammate}
                       onChange={setSelectedTeammate}
-                      ariaLabel={isZh ? "选择 Companion 队友" : "Select companion teammate"}
+                      ariaLabel={t("vm.cowork.selectTeammateAria")}
                       className="min-w-[144px]"
                       options={companionOverview.teammates.map((tm) => ({
                         value: tm.name,
@@ -711,11 +693,7 @@ export const CoworkModeView: React.FC = () => {
                     <input
                       value={companionInstruction}
                       onChange={(e) => setCompanionInstruction(e.target.value)}
-                      placeholder={
-                        isZh
-                          ? "输入派发给 Companion 队友的任务指令..."
-                          : "Dispatch instruction to companion teammate..."
-                      }
+                      placeholder={t("vm.cowork.instructionPlaceholder")}
                       className="h-8 min-w-[200px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                     />
                     <button
@@ -728,7 +706,7 @@ export const CoworkModeView: React.FC = () => {
                       ) : (
                         <Play className="h-3.5 w-3.5" />
                       )}
-                      <span>{isZh ? "派发任务" : "Dispatch"}</span>
+                      <span>{t("vm.cowork.dispatch")}</span>
                     </button>
                   </form>
 
@@ -736,11 +714,11 @@ export const CoworkModeView: React.FC = () => {
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                     <div className="space-y-1.5">
                       <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        {isZh ? "任务队列" : "Task Queue"} ({companionOverview.tasks.length})
+                        {t("vm.cowork.taskQueue")} ({companionOverview.tasks.length})
                       </div>
                       {companionOverview.tasks.length === 0 ? (
                         <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
-                          {isZh ? "队列为空" : "No queued tasks"}
+                          {t("vm.cowork.noQueuedTasks")}
                         </div>
                       ) : (
                         <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
@@ -773,11 +751,11 @@ export const CoworkModeView: React.FC = () => {
 
                     <div className="space-y-1.5">
                       <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        {isZh ? "通知动态" : "Notification Feed"} ({companionOverview.feed.length})
+                        {t("vm.cowork.notificationFeed")} ({companionOverview.feed.length})
                       </div>
                       {companionOverview.feed.length === 0 ? (
                         <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
-                          {isZh ? "暂无队友广播动态" : "No feed events yet"}
+                          {t("vm.cowork.noFeedEvents")}
                         </div>
                       ) : (
                         <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
@@ -788,7 +766,7 @@ export const CoworkModeView: React.FC = () => {
                             >
                               <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
                                 <span>{entry.teammate ?? entry.from ?? entry.kind ?? "companion"}</span>
-                                <span>{formatRelativeTime(entry.at ?? entry.timestamp, isZh)}</span>
+                                <span>{formatRelativeTime(entry.at ?? entry.timestamp, locale)}</span>
                               </div>
                               <div className="mt-0.5 line-clamp-2 text-[var(--text-secondary)]">
                                 {String(entry.message ?? entry.text ?? JSON.stringify(entry))}
@@ -812,17 +790,17 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <Activity className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "后台并行会话" : "Background Sessions"}
+                    {t("vm.cowork.bgSessionsListTitle")}
                   </h2>
                 </div>
                 <span className="tabular-nums text-[11.5px] text-[var(--text-muted)]">
-                  {runningSessionsCount} {isZh ? "运行中" : "active"}
+                  {runningSessionsCount} {t("vm.cowork.activeSuffix")}
                 </span>
               </div>
 
               {sortedSessions.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-6 text-center text-[12px] text-[var(--text-muted)]">
-                  {isZh ? "暂无后台会话" : "No sessions yet"}
+                  {t("vm.cowork.noSessions")}
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -841,19 +819,19 @@ export const CoworkModeView: React.FC = () => {
                             }`}
                           />
                           <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                            {s.name || s.firstMessage || (isZh ? "未命名会话" : "Untitled session")}
+                            {s.name || s.firstMessage || t("vm.cowork.untitledSession")}
                           </span>
                         </div>
                         <div className="mt-1 flex items-center gap-2 pl-4 text-[11px] text-[var(--text-muted)]">
                           <span className="truncate font-mono">
-                            {s.branch || (isZh ? "默认分支" : "default")}
+                            {s.branch || t("vm.cowork.defaultBranch")}
                           </span>
                           <span>·</span>
                           <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
                             {s.permissionMode}
                           </span>
                           <span>·</span>
-                          <span>{formatRelativeTime(s.updatedAt, isZh)}</span>
+                          <span>{formatRelativeTime(s.updatedAt, locale)}</span>
                         </div>
                       </div>
 
@@ -862,8 +840,8 @@ export const CoworkModeView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => void handleAbortSession(s.id)}
-                            aria-label={translate(locale, "a11y.abort")}
-                            title={translate(locale, "a11y.abort")}
+                            aria-label={t("a11y.abort")}
+                            title={t("a11y.abort")}
                             className="rounded-lg border border-[var(--status-danger)]/30 p-1.5 text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
                           >
                             <Square className="h-3 w-3 fill-current" />
@@ -876,10 +854,10 @@ export const CoworkModeView: React.FC = () => {
                             setSidebarView("sessions");
                             setTopMode("code");
                           }}
-                          title={isZh ? "切换到 Code 查看详情" : "Inspect in Code"}
+                          title={t("vm.cowork.inspectInCodeTitle")}
                           className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                         >
-                          {isZh ? "查看" : "Open"}
+                          {t("vm.cowork.open")}
                         </button>
                       </div>
                     </div>
@@ -892,7 +870,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="mt-4 border-t border-[var(--border-subtle)] pt-3.5">
                   <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
                     <GitBranch className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    <span>{isZh ? "工作树状态" : "Git Worktrees"}</span>
+                    <span>{t("vm.cowork.gitWorktrees")}</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {worktrees.slice(0, 6).map((wt) => (
@@ -922,7 +900,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <Clock className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
                   <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "守护例程与定时任务" : "Scheduled & Daemon Tasks"}
+                    {t("vm.cowork.scheduledTasksTitle")}
                   </h2>
                 </div>
                 <button
@@ -930,7 +908,7 @@ export const CoworkModeView: React.FC = () => {
                   onClick={() => setSidebarView("scheduled")}
                   className="inline-flex items-center gap-1 text-[12px] text-[var(--accent-primary)] hover:underline"
                 >
-                  <span>{isZh ? "管理全部" : "Manage"}</span>
+                  <span>{t("vm.cowork.manageAll")}</span>
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -938,7 +916,7 @@ export const CoworkModeView: React.FC = () => {
               {scheduledTasks.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-6 text-center">
                   <p className="text-[12px] text-[var(--text-muted)]">
-                    {isZh ? "尚未配置定时或守护任务" : "No scheduled tasks configured"}
+                    {t("vm.cowork.noScheduledTasks")}
                   </p>
                   <button
                     type="button"
@@ -946,7 +924,7 @@ export const CoworkModeView: React.FC = () => {
                     className="mt-2 inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] px-3 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
                     <Play className="h-3 w-3 text-[var(--accent-primary)]" />
-                    <span>{isZh ? "创建第一条定时任务" : "Create scheduled task"}</span>
+                    <span>{t("vm.cowork.createFirstSchedule")}</span>
                   </button>
                 </div>
               ) : (
@@ -980,7 +958,7 @@ export const CoworkModeView: React.FC = () => {
                         type="button"
                         disabled={togglingTaskId === task.id}
                         onClick={() => void handleToggleScheduled(task)}
-                        aria-label={task.enabled ? "Pause task" : "Enable task"}
+                        aria-label={task.enabled ? t("a11y.pauseTask") : t("a11y.enableTask")}
                         className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
                           task.enabled ? "bg-[var(--accent-primary)]" : "bg-[var(--bg-elevated)] border border-[var(--border-strong)]"
                         }`}

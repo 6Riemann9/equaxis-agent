@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { EquaxisDesktopApi } from "@shared/protocol";
-import { useT } from "../lib/i18n";
+import { createTranslator, useT, type Locale } from "../lib/i18n";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -27,11 +27,9 @@ import {
   type McpAppResourceInput
 } from "../lib/mcp-apps";
 
-export interface McpAppSandboxViewProps {
+export interface McpAppSandboxViewProps extends Partial<{ isZh: boolean }> {
   /** 待隔离渲染的 MCP App（ui://）资源 */
   resource: McpAppResourceInput;
-  /** 是否使用简体中文界面文案 */
-  isZh?: boolean;
   /** 外部强制重载计数 */
   reloadEpoch?: number;
   /** 宿主当前主题 */
@@ -74,7 +72,7 @@ function getNoticeToneClass(level: McpAppNotifyLevel): string {
 
 export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
   resource,
-  isZh = true,
+  isZh,
   reloadEpoch = 0,
   theme = "dark",
   minHeight = MCP_APP_MIN_HEIGHT,
@@ -84,7 +82,11 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
   onValidationError,
   className = ""
 }) => {
-  const t = useT();
+  const storeT = useT();
+  let effectiveLocale: Locale = storeT.locale;
+  if (isZh === true) effectiveLocale = "zh";
+  else if (isZh === false) effectiveLocale = "en";
+  const t = createTranslator(effectiveLocale);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const onBridgeMessageRef = useRef(onBridgeMessage);
   const onValidationErrorRef = useRef(onValidationError);
@@ -212,7 +214,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
         <div className="flex items-center gap-2 font-semibold">
           <ShieldAlert className="h-4 w-4 shrink-0" />
           <span>
-            {isZh ? "MCP App 资源未通过安全校验，已拦截渲染" : "MCP App resource blocked by security guard"}
+            {t("vm.mcpApp.blocked")}
           </span>
         </div>
         <ul className="list-disc space-y-1 pl-5 text-[11px] leading-relaxed">
@@ -261,9 +263,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
           >
             <ShieldCheck className="h-3 w-3 shrink-0" />
             <span>
-              {isZh
-                ? `已隔离 · ${MCP_APP_IFRAME_SANDBOX}`
-                : `Sandboxed · ${MCP_APP_IFRAME_SANDBOX}`}
+              {t("vm.mcpApp.sandboxedBadge", { sandbox: MCP_APP_IFRAME_SANDBOX })}
             </span>
           </span>
 
@@ -271,12 +271,8 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
             <>
               <span className="hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] sm:inline-flex">
                 {bridgeReady
-                  ? isZh
-                    ? `就绪 · ${frameHeight}px`
-                    : `Ready · ${frameHeight}px`
-                  : isZh
-                    ? `加载中 · ${frameHeight}px`
-                    : `Loading · ${frameHeight}px`}
+                  ? t("vm.mcpApp.readyHeight", { height: frameHeight })
+                  : t("vm.mcpApp.loadingHeight", { height: frameHeight })}
               </span>
               <button
                 type="button"
@@ -284,7 +280,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
                 onClick={() => setShowSecurityDetails((prev) => !prev)}
                 className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "安全策略" : "Policy"}</span>
+                <span>{t("vm.mcpApp.policy")}</span>
                 {showSecurityDetails ? (
                   <ChevronUp className="h-3 w-3" />
                 ) : (
@@ -305,9 +301,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="font-medium text-[var(--text-primary)]">{displayTitle}</span>
             <span>
-              {isZh
-                ? "隔离边界：不透明源（无 allow-same-origin）、禁止弹窗与顶层导航、禁止表单提交、postMessage 绑定随机 nonce 与 source 引用校验。"
-                : "Isolation: opaque origin (no allow-same-origin), no popups/top-navigation/forms, nonce + event.source verified postMessage bridge."}
+              {t("vm.mcpApp.isolationDesc")}
             </span>
           </div>
           <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[10px] text-[var(--text-muted)] break-all">
@@ -364,7 +358,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
               style={{ height: `${frameHeight}px` }}
               className="flex w-full items-center justify-center bg-white text-xs text-slate-400"
             >
-              {isZh ? "正在初始化隔离沙箱…" : "Initializing isolated sandbox…"}
+              {t("vm.mcpApp.initializing")}
             </div>
           )
         ) : (

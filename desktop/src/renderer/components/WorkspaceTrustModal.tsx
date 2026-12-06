@@ -1,6 +1,7 @@
 import React from "react";
 import { ShieldAlert, ShieldCheck, X } from "lucide-react";
 import type { WorkspaceTrustStatus } from "@shared/protocol";
+import { createTranslator } from "../lib/i18n";
 
 export interface WorkspaceTrustModalProps {
   locale: "zh" | "en";
@@ -21,7 +22,7 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
   onTrust,
   onKeepRestricted
 }) => {
-  const isZh = locale === "zh";
+  const t = createTranslator(locale);
   const fingerprintChanged = status.reason === "git_fingerprint_changed";
 
   return (
@@ -36,20 +37,16 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
           <div className="flex items-center gap-2.5 text-[var(--status-warn)]">
             <ShieldAlert className="h-5 w-5 shrink-0" />
             <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-              {isZh
-                ? fingerprintChanged
-                  ? "检测到工作区仓库来源变更，需重新确认信任"
-                  : "工作区包含可执行项目配置，需确认是否信任"
-                : fingerprintChanged
-                  ? "Workspace Git Origin Changed — Re-confirm Trust"
-                  : "Trust This Workspace?"}
+              {fingerprintChanged
+                ? t("vm.trustModal.titleOriginChanged")
+                : t("vm.trustModal.titleExecutable")}
             </h2>
           </div>
           <button
             type="button"
             disabled={submitting}
             onClick={onKeepRestricted}
-            aria-label={isZh ? "保持受限并关闭" : "Keep restricted and close"}
+            aria-label={t("vm.trustModal.closeAria")}
             className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
@@ -57,9 +54,7 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
         </div>
 
         <p className="mt-2.5 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-          {isZh
-            ? "Equaxis 在当前工作区检测到可自动执行外部命令或工具的项目级配置文件。在您显式信任前，项目级 Hooks 将保持拦截跳过；若来源可疑，请保持受限。"
-            : "Equaxis detected executable project-level configuration in this workspace. Project hooks remain blocked until you explicitly trust this folder."}
+          {t("vm.trustModal.body")}
         </p>
 
         <div className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3 text-[11.5px]">
@@ -88,7 +83,7 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
             onClick={onKeepRestricted}
             className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
           >
-            {isZh ? "保持受限（跳过项目钩子）" : "Keep restricted (skip hooks)"}
+            {t("vm.trustModal.keepRestrictedBtn")}
           </button>
           <button
             type="button"
@@ -98,7 +93,7 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             <ShieldCheck className="h-3.5 w-3.5" />
-            <span>{isZh ? "信任此工作区" : "Trust workspace"}</span>
+            <span>{t("vm.trustModal.trustBtn")}</span>
           </button>
         </div>
       </div>
