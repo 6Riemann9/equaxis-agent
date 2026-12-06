@@ -46,7 +46,7 @@ jobs:
           python-version: "3.12"
 
       - name: Cache pip packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-debugpy-${{ hashFiles('.github/workflows/release.yml') }}
@@ -373,7 +373,7 @@ jobs:
 
       - name: Cache Electron & electron-builder
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ matrix.electronCache }}

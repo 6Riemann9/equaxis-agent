@@ -79,7 +79,7 @@ jobs:
 
       - name: Cache debugpy site packages
         id: debugpy-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.equaxis-ci/debugpy-site
           key: ${{ runner.os }}-py312-debugpy-site-v1
@@ -196,7 +196,7 @@ jobs:
 
       - name: Cache compiled native binary
         id: native-bin-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.equaxis-ci/native-bin
           key: equaxis-native-bin-${{ runner.os }}-${{ hashFiles('crates/equaxis-native/**') }}
@@ -275,7 +275,7 @@ jobs:
         run: chmod +x crates/equaxis-native/target/release/equaxis-native
 
       - name: Cache Electron binary
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.os == 'Windows' && '~/AppData/Local/electron/Cache' || '~/.cache/electron' }}
           key: ${{ runner.os }}-electron-${{ hashFiles('desktop/package-lock.json') }}
