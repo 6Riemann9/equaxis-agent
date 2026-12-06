@@ -1,40 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { FileCode2, History, Play, Plus, RefreshCw, Search, Shield, ShieldCheck, Terminal } from "lucide-react";
 import {
-  Activity,
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Copy,
-  Download,
-  FileCode2,
-  History,
-  Pencil,
-  Play,
-  Plus,
-  RefreshCw,
-  Search,
-  Shield,
-  ShieldCheck,
-  Sparkles,
-  Terminal,
-  Trash2,
-  Upload,
-  X
-} from "lucide-react";
-import {
-  DEFAULT_HOOK_TIMEOUT_MS,
-  HOOK_FAILURE_POLICIES,
   HOOK_LIFECYCLE_EVENTS,
   HOOK_LIFECYCLE_META,
   HOOK_STARTER_PRESETS,
-  MAX_HOOK_TIMEOUT_MS,
-  MIN_HOOK_TIMEOUT_MS,
-  clampHookTimeout,
   countHooksByLifecycle,
   createEmptyHookDraft,
   createHookRule,
@@ -50,16 +19,20 @@ import {
   updateHookRule,
   validateHookRuleInput,
   type HookExecutionLogEntry,
-  type HookFailurePolicy,
   type HookFormDraft,
   type HookLifecycleEvent,
   type HookRule,
   type HookRuleStatus
 } from "../../lib/hooks-model";
 import { getDesktopClient } from "../../lib/client";
-import { selectByLocale, useT, type TranslatorFn } from "../../lib/i18n";
+import { selectByLocale, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
-import { SegmentedControl, SelectControl, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
+import { SegmentedControl, ToggleSwitch } from "./SettingsPrimitives";
+import { HookRuleForm } from "./hooks/HookRuleForm";
+import { HooksJsonDrawer } from "./hooks/HooksJsonDrawer";
+import { HooksLogTimeline } from "./hooks/HooksLogTimeline";
+import { HooksRuleList } from "./hooks/HooksRuleList";
+import type { PanelMode } from "./hooks/hooks-panel-helpers";
 
 export interface HooksOrchestratorPanelProps {
   /** 可选受控 Hook 规则列表；未传入时使用组件内部持久化演示态 */
@@ -83,71 +56,6 @@ export interface HooksOrchestratorPanelProps {
   localeOverride?: "zh" | "en";
   /** 是否接入桌面端单源 RPC（governance.hooksGet / hooksSave）持久化至 ~/.equaxis/hooks.json */
   connectRpc?: boolean;
-}
-
-type PanelMode = "rules" | "logs";
-
-function failurePolicyBadgeClass(policy: HookFailurePolicy): string {
-  switch (policy) {
-    case "block":
-      return "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]";
-    case "warn":
-      return "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
-    case "ignore":
-    default:
-      return "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]";
-  }
-}
-
-function logStatusBadgeClass(status: HookRuleStatus): string {
-  switch (status) {
-    case "ok":
-      return "border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] text-[var(--status-ok)]";
-    case "warn":
-      return "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
-    case "blocked":
-    case "timeout":
-    case "error":
-    default:
-      return "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]";
-  }
-}
-
-function logStatusLabel(status: HookRuleStatus, t: TranslatorFn): string {
-  switch (status) {
-    case "ok":
-      return t("hooks.status.ok");
-    case "blocked":
-      return t("hooks.status.blocked");
-    case "warn":
-      return t("hooks.status.warn");
-    case "timeout":
-      return t("hooks.status.timeout");
-    case "error":
-    default:
-      return t("hooks.status.error");
-  }
-}
-
-function policyLabel(policy: HookFailurePolicy, t: TranslatorFn): string {
-  switch (policy) {
-    case "block":
-      return t("hooks.policy.block");
-    case "warn":
-      return t("hooks.policy.warn");
-    case "ignore":
-      return t("hooks.policy.ignore");
-  }
-}
-
-function formatLogTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit"
-  });
 }
 
 export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
@@ -580,110 +488,22 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
         </div>
       )}
 
-      {/* JSON 导入 / 导出抽屉 */}
       {jsonDrawerOpen && (
-        <SettingSection
-          title={t("hooks.jsonDrawerTitle")}
-          description={t("hooks.jsonDrawerDesc")}
-          action={
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void handleCopyExportJson()}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              >
-                {copiedJson ? <Check className="h-3 w-3 text-[var(--status-ok)]" /> : <Copy className="h-3 w-3" />}
-                <span>{copiedJson ? t("common.copied") : t("hooks.copyJson")}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadJson}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              >
-                <Download className="h-3 w-3" />
-                <span>{t("hooks.downloadJson")}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              >
-                <Upload className="h-3 w-3" />
-                <span>{t("hooks.loadFile")}</span>
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => void handleImportFile(e)}
-                className="hidden"
-              />
-            </div>
-          }
-        >
-          <div className="space-y-3 p-4">
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-medium text-[var(--text-secondary)]">
-                  {t("hooks.exportedPreview")}
-                </div>
-                <pre className="max-h-48 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                  {exportedJson}
-                </pre>
-              </div>
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-                  <span>{t("hooks.pasteImportLabel")}</span>
-                  <button
-                    type="button"
-                    onClick={() => setImportText(exportedJson)}
-                    className="text-[10.5px] text-[var(--accent-primary)] hover:underline"
-                  >
-                    {t("hooks.useCurrentTemplate")}
-                  </button>
-                </div>
-                <textarea
-                  rows={8}
-                  value={importText}
-                  onChange={(e) => setImportText(e.target.value)}
-                  placeholder='{"version": 1, "hooks": [...]}'
-                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
-                />
-              </div>
-            </div>
-
-            {importErrors.length > 0 && (
-              <div className="space-y-1 rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--status-danger)]">
-                {importErrors.map((err, idx) => (
-                  <div key={idx}>• {err}</div>
-                ))}
-              </div>
-            )}
-            {importNotice && (
-              <div className="rounded-lg border border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] px-3 py-2 text-[11.5px] text-[var(--status-ok)]">
-                {importNotice}
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setJsonDrawerOpen(false)}
-                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
-              >
-                {t("hooks.collapse")}
-              </button>
-              <button
-                type="button"
-                disabled={!importText.trim()}
-                onClick={handleApplyImport}
-                className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
-              >
-                {t("hooks.validateAndImport")}
-              </button>
-            </div>
-          </div>
-        </SettingSection>
+        <HooksJsonDrawer
+          localeOverride={localeOverride}
+          exportedJson={exportedJson}
+          importText={importText}
+          importErrors={importErrors}
+          importNotice={importNotice}
+          copiedJson={copiedJson}
+          fileInputRef={fileInputRef}
+          onCopyExportJson={() => void handleCopyExportJson()}
+          onDownloadJson={handleDownloadJson}
+          onChangeImportText={setImportText}
+          onImportFile={(e) => void handleImportFile(e)}
+          onApplyImport={handleApplyImport}
+          onClose={() => setJsonDrawerOpen(false)}
+        />
       )}
 
       {/* 五大生命周期筛选标签 */}
@@ -768,7 +588,6 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       {/* 规则编排视图 */}
       {panelMode === "rules" && (
         <div className="space-y-4">
-          {/* 搜索与过滤工具栏 */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="relative min-w-[210px] flex-1">
               <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -790,597 +609,58 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
             </div>
           </div>
 
-          {/* 新建 / 编辑 Hook CRUD 表单 */}
           {formOpen && (
-            <form
+            <HookRuleForm
+              localeOverride={localeOverride}
+              editingRuleId={editingRuleId}
+              draft={draft}
+              formErrors={formErrors}
+              fieldErrors={fieldErrors}
+              eventOptions={eventOptions}
+              previewValidationOk={previewValidation.ok}
+              previewValidationErrorCount={previewValidation.errors.length}
+              onChangeDraft={setDraft}
               onSubmit={handleSubmitForm}
-              className="space-y-3.5 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-4"
-            >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />
-                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                    {editingRuleId
-                      ? t("hooks.formEditTitle", { id: editingRuleId })
-                      : t("hooks.formCreateTitle")}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFormOpen(false);
-                    setEditingRuleId(null);
-                  }}
-                  aria-label={t("hooks.closeForm")}
-                  className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldName")}
-                  </span>
-                  <input
-                    required
-                    value={draft.name}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
-                    placeholder={t("hooks.fieldNamePlaceholder")}
-                    className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                  />
-                  {fieldErrors.name && (
-                    <span className="block text-[10.5px] text-[var(--status-danger)]">{fieldErrors.name}</span>
-                  )}
-                </label>
-
-                <label className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldId")}
-                  </span>
-                  <input
-                    value={draft.id ?? ""}
-                    disabled={Boolean(editingRuleId)}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, id: e.target.value }))}
-                    placeholder="pre-bash-guard"
-                    className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-60"
-                  />
-                  {fieldErrors.id && (
-                    <span className="block text-[10.5px] text-[var(--status-danger)]">{fieldErrors.id}</span>
-                  )}
-                </label>
-
-                <div className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldEvent")}
-                  </span>
-                  <SelectControl<HookLifecycleEvent>
-                    value={draft.event}
-                    options={eventOptions}
-                    className="w-full"
-                    onChange={(ev) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        event: ev,
-                        matcher:
-                          prev.matcher === "*" || prev.matcher === "bash"
-                            ? ev === "PreToolUse" || ev === "PostToolUse"
-                              ? "bash"
-                              : "*"
-                            : prev.matcher
-                      }))
-                    }
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldMatcher")}
-                  </span>
-                  <input
-                    required
-                    value={draft.matcher}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, matcher: e.target.value }))}
-                    placeholder="* / bash / mcp__*"
-                    className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                  />
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {["*", "bash", "write", "mcp__*"].map((chip) => (
-                      <button
-                        key={chip}
-                        type="button"
-                        onClick={() => setDraft((prev) => ({ ...prev, matcher: chip }))}
-                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
-                      >
-                        {chip}
-                      </button>
-                    ))}
-                  </div>
-                  {fieldErrors.matcher && (
-                    <span className="block text-[10.5px] text-[var(--status-danger)]">{fieldErrors.matcher}</span>
-                  )}
-                </label>
-
-                <label className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldCommand")}
-                  </span>
-                  <input
-                    required
-                    value={draft.command}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, command: e.target.value }))}
-                    placeholder="node / python3 / ./scripts/hook.mjs"
-                    className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                  />
-                  {fieldErrors.command && (
-                    <span className="block text-[10.5px] text-[var(--status-danger)]">{fieldErrors.command}</span>
-                  )}
-                </label>
-
-                <label className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldArgs")}
-                  </span>
-                  <input
-                    value={draft.argsText ?? ""}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, argsText: e.target.value }))}
-                    placeholder='.pi/hooks/check.mjs --strict'
-                    className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                  />
-                  {fieldErrors.argsText && (
-                    <span className="block text-[10.5px] text-[var(--status-danger)]">{fieldErrors.argsText}</span>
-                  )}
-                </label>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldTimeout", { min: MIN_HOOK_TIMEOUT_MS, max: MAX_HOOK_TIMEOUT_MS })}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={MIN_HOOK_TIMEOUT_MS}
-                      max={MAX_HOOK_TIMEOUT_MS}
-                      step={100}
-                      value={draft.timeoutMs}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          timeoutMs: e.target.value === "" ? "" : Number(e.target.value)
-                        }))
-                      }
-                      className="h-8 w-28 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                    />
-                    <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                      → {clampHookTimeout(draft.timeoutMs || DEFAULT_HOOK_TIMEOUT_MS)}ms
-                    </span>
-                  </div>
-                  {fieldErrors.timeoutMs && (
-                    <span className="block text-[10.5px] text-[var(--status-danger)]">{fieldErrors.timeoutMs}</span>
-                  )}
-                </label>
-
-                <div className="space-y-1">
-                  <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {t("hooks.fieldOnFailure")}
-                  </span>
-                  <SegmentedControl<HookFailurePolicy>
-                    value={draft.onFailure}
-                    onChange={(next) => setDraft((prev) => ({ ...prev, onFailure: next }))}
-                    options={HOOK_FAILURE_POLICIES.map((p) => ({
-                      value: p,
-                      label: policyLabel(p, t)
-                    }))}
-                  />
-                  {draft.onFailure === "block" && draft.event !== "PreToolUse" && (
-                    <span className="block text-[10.5px] text-[var(--status-warn)]">
-                      {t("hooks.preToolBlockOnlyNote")}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-end justify-between gap-2 pb-1">
-                  <div className="space-y-0.5">
-                    <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                      {t("hooks.fieldEnableRule")}
-                    </span>
-                    <span className="block text-[10.5px] text-[var(--text-muted)]">
-                      {draft.enabled ? t("hooks.ruleEnabled") : t("hooks.rulePaused")}
-                    </span>
-                  </div>
-                  <ToggleSwitch
-                    checked={draft.enabled}
-                    label={t("hooks.toggleRuleAria")}
-                    onChange={(checked) => setDraft((prev) => ({ ...prev, enabled: checked }))}
-                  />
-                </div>
-              </div>
-
-              <label className="block space-y-1">
-                <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                  {t("hooks.fieldDescription")}
-                </span>
-                <input
-                  value={draft.description ?? ""}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
-                  placeholder={t("hooks.fieldDescriptionPlaceholder")}
-                  className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                />
-              </label>
-
-              {formErrors.length > 0 && (
-                <div className="space-y-0.5 rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--status-danger)]">
-                  {formErrors.map((err, idx) => (
-                    <div key={idx}>• {err}</div>
-                  ))}
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  {previewValidation.ok
-                    ? t("hooks.validationPassed")
-                    : t("hooks.validationErrorsRemaining", { count: previewValidation.errors.length })}
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFormOpen(false);
-                      setEditingRuleId(null);
-                    }}
-                    className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
-                  >
-                    {t("common.cancel")}
-                  </button>
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
-                  >
-                    {editingRuleId ? t("hooks.saveChanges") : t("hooks.addRule")}
-                  </button>
-                </div>
-              </div>
-            </form>
+              onCancel={() => {
+                setFormOpen(false);
+                setEditingRuleId(null);
+              }}
+            />
           )}
 
-          {/* 快捷模板条 */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] text-[var(--text-muted)]">
-              {t("hooks.quickPresets")}
-            </span>
-            {HOOK_STARTER_PRESETS.map((preset, idx) => (
-              <button
-                key={preset.key}
-                type="button"
-                onClick={() => handleQuickAddPreset(idx)}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)]/55 hover:text-[var(--accent-primary)]"
-              >
-                <Plus className="h-3 w-3" />
-                <span>{selectByLocale(locale, preset.labelZh, preset.labelEn)}</span>
-              </button>
-            ))}
-          </div>
-
-          {/* Hook 规则列表 */}
-          {filteredHooks.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
-              <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-                {hooks.length === 0 ? t("hooks.emptyNoHooks") : t("hooks.emptyNoMatch")}
-              </p>
-              <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
-                {t("hooks.emptyHint")}
-              </p>
-            </div>
-          ) : (
-            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
-              {filteredHooks.map((rule) => {
-                const fullIndex = hooks.findIndex((item) => item.id === rule.id);
-                const confirming = confirmDeleteId === rule.id;
-                const cmdLine = [rule.command, ...rule.args].join(" ");
-                return (
-                  <div
-                    key={rule.id}
-                    className={`flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-start sm:justify-between ${
-                      rule.enabled ? "" : "opacity-65"
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                          {rule.name}
-                        </span>
-                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                          {rule.id}
-                        </span>
-                        <span className="rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
-                          {rule.event}
-                        </span>
-                        <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                          matcher: {rule.matcher}
-                        </span>
-                        <span
-                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${failurePolicyBadgeClass(rule.onFailure)}`}
-                        >
-                          {rule.onFailure}
-                        </span>
-                        <span className="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                          <Clock className="h-2.5 w-2.5" />
-                          {rule.timeoutMs}ms
-                        </span>
-                        {rule.scope && (
-                          <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                            {rule.scope}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
-                        {cmdLine}
-                      </div>
-
-                      {rule.description && (
-                        <p className="text-[11.5px] text-[var(--text-muted)]">{rule.description}</p>
-                      )}
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1 self-end sm:self-center">
-                      <ToggleSwitch
-                        checked={rule.enabled}
-                        label={t("hooks.toggleNamedRule", { name: rule.name })}
-                        onChange={(next) => handleToggleRule(rule.id, next)}
-                      />
-                      <button
-                        type="button"
-                        disabled={fullIndex <= 0}
-                        onClick={() => handleReorderRule(rule.id, "up")}
-                        title={t("hooks.moveUp")}
-                        aria-label={t("hooks.moveUp")}
-                        className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
-                      >
-                        <ArrowUp className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={fullIndex === -1 || fullIndex >= hooks.length - 1}
-                        onClick={() => handleReorderRule(rule.id, "down")}
-                        title={t("hooks.moveDown")}
-                        aria-label={t("hooks.moveDown")}
-                        className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
-                      >
-                        <ArrowDown className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditForm(rule)}
-                        title={t("hooks.edit")}
-                        aria-label={t("hooks.edit")}
-                        className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-
-                      {confirming ? (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteRule(rule.id)}
-                            className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-danger)]"
-                          >
-                            {t("hooks.confirmDelete")}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
-                          >
-                            {t("common.cancel")}
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(rule.id)}
-                          title={t("hooks.delete")}
-                          aria-label={t("hooks.delete")}
-                          className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <HooksRuleList
+            localeOverride={localeOverride}
+            hooks={hooks}
+            filteredHooks={filteredHooks}
+            confirmDeleteId={confirmDeleteId}
+            onQuickAddPreset={handleQuickAddPreset}
+            onToggleRule={handleToggleRule}
+            onReorderRule={handleReorderRule}
+            onEditRule={openEditForm}
+            onRequestDeleteRule={setConfirmDeleteId}
+            onConfirmDeleteRule={handleDeleteRule}
+          />
         </div>
       )}
 
       {/* 执行日志时间线视图 */}
       {panelMode === "logs" && (
-        <div className="space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-secondary)]">
-                <Activity className="h-3 w-3 text-[var(--accent-primary)]" />
-                {t("hooks.totalLogs", { count: logSummary.total })}
-              </span>
-              <span className="rounded-md border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-2 py-1 font-mono text-[var(--status-ok)]">
-                ok: {logSummary.ok}
-              </span>
-              <span className="rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2 py-1 font-mono text-[var(--status-danger)]">
-                blocked: {logSummary.blocked}
-              </span>
-              <span className="rounded-md border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-2 py-1 font-mono text-[var(--status-warn)]">
-                warn: {logSummary.warn}
-              </span>
-              <span className="rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2 py-1 font-mono text-[var(--status-danger)]">
-                timeout: {logSummary.timeout}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <SelectControl<HookRuleStatus | "all">
-                value={logStatusFilter}
-                onChange={setLogStatusFilter}
-                className="min-w-[138px]"
-                options={[
-                  { value: "all", label: t("hooks.filterAllStatuses") },
-                  { value: "ok", label: t("hooks.filterOk") },
-                  { value: "blocked", label: t("hooks.filterBlocked") },
-                  { value: "warn", label: t("hooks.filterWarn") },
-                  { value: "timeout", label: t("hooks.filterTimeout") },
-                  { value: "error", label: t("hooks.filterError") }
-                ]}
-              />
-              {logs.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleClearLogs}
-                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--status-danger)]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>{t("hooks.clearLogs")}</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {filteredLogs.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
-              {t("hooks.emptyLogs")}
-            </div>
-          ) : (
-            <div className="relative space-y-2.5 pl-4 before:absolute before:top-2 before:bottom-2 before:left-1.5 before:w-px before:bg-[var(--border-subtle)]">
-              {filteredLogs.map((entry) => {
-                const expanded = Boolean(expandedLogIds[entry.runId]);
-                const hasOutput = Boolean(entry.stdout || entry.stderr || entry.reason || entry.error);
-                return (
-                  <div
-                    key={entry.runId}
-                    className="relative rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-3"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`absolute top-4 -left-[14px] h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-surface)] ${
-                        entry.status === "ok"
-                          ? "bg-[var(--status-ok)]"
-                          : entry.status === "warn"
-                            ? "bg-[var(--status-warn)]"
-                            : "bg-[var(--status-danger)]"
-                      }`}
-                    />
-
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        {entry.status === "ok" ? (
-                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" />
-                        ) : (
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-danger)]" />
-                        )}
-                        <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                          {formatLogTime(entry.timestamp)}
-                        </span>
-                        <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                          {entry.ruleName}
-                        </span>
-                        <span className="rounded border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)]">
-                          {entry.event}
-                        </span>
-                        {entry.target && (
-                          <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                            {entry.target}
-                          </span>
-                        )}
-                        <span
-                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${logStatusBadgeClass(entry.status)}`}
-                        >
-                          {logStatusLabel(entry.status, t)}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
-                        <span>{entry.durationMs}ms</span>
-                        <span>exit={entry.exitCode ?? "—"}</span>
-                        {hasOutput && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedLogIds((prev) => ({
-                                ...prev,
-                                [entry.runId]: !prev[entry.runId]
-                              }))
-                            }
-                            className="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                          >
-                            {expanded ? (
-                              <ChevronDown className="h-3 w-3" />
-                            ) : (
-                              <ChevronRight className="h-3 w-3" />
-                            )}
-                            <span>{t("hooks.details")}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {entry.reason && !expanded && (
-                      <p className="mt-1 truncate text-[11.5px] text-[var(--status-danger)]">
-                        {entry.reason}
-                      </p>
-                    )}
-
-                    {expanded && (
-                      <div className="mt-2.5 space-y-2 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
-                        {(entry.reason || entry.error) && (
-                          <div className="rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 py-1.5 font-mono text-[var(--status-danger)]">
-                            {entry.reason || entry.error}
-                          </div>
-                        )}
-                        {entry.stdout && (
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
-                              <span>stdout</span>
-                              {entry.stdoutTruncated && (
-                                <span className="text-[var(--status-warn)]">
-                                  {t("hooks.truncated")}
-                                </span>
-                              )}
-                            </div>
-                            <pre className="max-h-36 overflow-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11px] text-[var(--text-secondary)]">
-                              {entry.stdout}
-                            </pre>
-                          </div>
-                        )}
-                        {entry.stderr && (
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
-                              <span>stderr</span>
-                              {entry.stderrTruncated && (
-                                <span className="text-[var(--status-warn)]">
-                                  {t("hooks.truncated")}
-                                </span>
-                              )}
-                            </div>
-                            <pre className="max-h-36 overflow-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11px] text-[var(--status-danger)]">
-                              {entry.stderr}
-                            </pre>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <HooksLogTimeline
+          localeOverride={localeOverride}
+          logsCount={logs.length}
+          filteredLogs={filteredLogs}
+          logSummary={logSummary}
+          logStatusFilter={logStatusFilter}
+          expandedLogIds={expandedLogIds}
+          onChangeStatusFilter={setLogStatusFilter}
+          onToggleExpandLog={(runId) =>
+            setExpandedLogIds((prev) => ({
+              ...prev,
+              [runId]: !prev[runId]
+            }))
+          }
+          onClearLogs={handleClearLogs}
+        />
       )}
     </div>
   );
