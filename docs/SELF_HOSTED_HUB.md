@@ -1,6 +1,6 @@
 # Equaxis 自托管 Hub Daemon 部署与使用指南
 
-> 关联文档：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SANDBOX.md](./SANDBOX.md) · [COMPANION.md](./COMPANION.md)
+> 关联文档：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SANDBOX.md](./SANDBOX.md) · [COMPANION.md](./COMPANION.md) · [SWARM_AND_TODOS.md](./SWARM_AND_TODOS.md) · [CLI_REFERENCE.md](./CLI_REFERENCE.md)
 
 Equaxis Hub Daemon（`src/hub-daemon.mjs` + `scripts/hub-daemon.mjs`，并已拆分为 `src/hub-daemon/` 内聚子模块）是一个可选的轻量级本地常驻控制面守护进程。它不仅支持在桌面客户端关窗/合盖或 CLI 会话断开后保留后台会话与待处理状态（`Detach / Reattach`），还提供面向托管会话（`/sessions*`）、统一审批（`/approvals*`）、事件游标缓冲（`/events`）与 Multi-Agent Swarm 编排（`/swarms*`）的控制面 API，并附带面向 Docker Compose 与 systemd 的持久化自托管部署模板。
 

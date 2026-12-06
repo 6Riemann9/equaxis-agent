@@ -48,9 +48,9 @@ Equaxis turns a probabilistic coding agent into an **auditable, kernel-isolated,
 |---|---|---|
 | **M14 Session & Search Engine** | `node:sqlite` **FTS5 trigram** full-text index across 64 KB bodies (10,000-row gate `p95 < 30 ms`, measured `14.24 ms`); `worker_threads` + debounced `fs.watch` offloads 5,000 `.jsonl` scans (`p99 < 50 ms` gate, measured `11.02 ms`); gap-free `sessionsReadRange` pagination & `sessionRewind` (active-stop, `.bak`, paired `toolCall`/`toolResult`, orphan `parentId` repair). | `Verified` |
 | **CLI / TUI 2.0** | Rounded dual-column welcome/editor frames, clean borderless tool cards, **6 built-in themes** (`twilight`, `obsidian`, `tokyo`, `nord`, `celadon`, `paper`) with live preview & plugin yielding, Windows Terminal title guard, and direct subcommands (`doctor`, `setup`, `diagnostics`, `model`, `hub`, `teleport`) with Levenshtein `<= 2` typo protection. | `Shipped` |
-| **Desktop Workbench** | **Electron 45.6.1 + React 19 + Shiki + Rust Native** (`@equaxis/desktop`): 13-domain single-source typed RPC, `equaxis-sandbox://` CSP-hardened MCP App protocol, Worktree exit wizard, auto-folded `>400`-line diffs, persistent Todos dock, Swarm Hive visualizer, and `.blockmap` + `SHA-512`/`SHA-256` auto-updater. | `Shipped` |
+| **Desktop Workbench** | **Electron 45.6.1 + React 19 + Shiki + Rust Native** (`@equaxis/desktop`): 13-domain typed RPC, M17 multi-window & `equaxis://` deep links, `Ctrl+F` in-chat search, Image Lightbox & `gitImageDiff`, redacted HTML export & PKZIP diagnostic bundle, Multi-Model Compare & Eval Bench panel, Worktree exit wizard, and `.blockmap` + `SHA-512`/`SHA-256` downgrade-proof auto-updater. | `Shipped` |
 | **5-Layer OS Sandbox** | Orthogonal `#sandbox` tiers (`host`, `worktree`, `os-sandbox`, `container`, `ssh`). On Windows with `network = "none"`, prioritizes **zero-network AppContainer** (`CreateAppContainerProfile`, `CapabilityCount = 0`, kernel-enforced socket block) with honest Restricted Token + NTFS ACL + Job Object fallback; Linux `bwrap` (`--unshare-net`); macOS `seatbelt`; DNS-pinning SSRF filter proxy. | `Kernel Enforced` |
-| **Swarm & Companion** | Native multi-agent **Swarm** board (`swarm`, `post_message`, `read_board`, `swarm_wait`) with `n`-worker pools, sliced `tasks`, session `fork`, hot model switching, worktree `diff`/conflict-prechecked `merge`, and USD cost brake; plus **Companion (M0–M20+)** persistent teammates (`DELEGATE`/`MESSAGE`/`HIRE`, SSE + PWA) and DAG **Subagents**. | `Multi-Agent` |
+| **Swarm, Companion & Todos** | Native **Swarm** board (`swarm`, `post_message`, `read_board`, `swarm_wait`) with `n`-pools, `tasks`, `fork`, hot model switch, worktree `diff`/`merge`, USD cost brake + unified **Task Graph** (`todo_write`, `task_update`, `task_list`, `/tasks`, `blockedBy` DAG check, `<equaxis_active_tasks>` recitation); plus **Companion** (`DELEGATE`/`MESSAGE`/`HIRE`, SSE + PWA) and **Subagents**. | `Multi-Agent` |
 | **Pure-Node 4L Memory & CodeGraph** | Zero-Python Markdown memory stack (`MEMORY.md` ≤200 lines / 25 KB, `notes/`, `wiki/`, `transcripts/*.jsonl`), `memory_20250818` 6-command tool, bilingual lexical/BM25 recall, and 3-gate 4-phase offline Dreaming; paired with TS AST `CodeGraph`, deterministic `DocWiki`, and resident LSP `multi_edit`. | `Zero-Python` |
 | **Deterministic Governance** | AST shell classifier (`policy.mjs` / `shell-ast.mjs`), 6 permission modes (`default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypass`), single-use HITL approvals, Prompt Injection guard (`13/13` detection, `0/7` false positives), 4-tier MCP tool policy matrix, and `TelemetryHub` JSONL + GenAI OTLP/HTTP export. | `Fail-Closed` |
 | **Verification & Gates** | **1,310 automated tests** (`967` core [Windows run: `963 pass / 4 Linux-only skipped`] + `343` desktop) + **Eval Benchmark** (`8` suites, `40/40` checks, `score = 1`) + `npm run check` (TS dual-project, AST dependency DAG, spawn hygiene, `--strict-lockfile`, empty-`catch` & file-size ratchets). | `40/40 Eval` |
@@ -131,19 +131,24 @@ npm run setup                          # Toolchain check + root/desktop deps + c
 npm run equaxis -- --approve           # approve high-risk actions for this run
 
 # Local diagnostics & subcommands (no `--` needed; typo distance <= 2 guarded)
-equaxis doctor                         # Runtime, contracts, sandbox & provider health check
-equaxis model list                     # Inspect main / dream / advisor model slots
+equaxis doctor                         # Runtime, contracts, extension-trust, sandbox & provider health check
+equaxis model list                     # Inspect main / dream / advisor / planner / worker model slots
+equaxis ext init my-tool               # Scaffold, AST-audit (`validate`) & pack Pi/Equaxis extensions
 equaxis --profile full                 # Launch with full extension suite
 ```
 
-**Equaxis Desktop (`Electron 45.6.1` + `React 19` + Rust `equaxis-native`)**:
+**Equaxis Desktop (`Electron 45.6.1` + `React 19` + Rust `equaxis-native`) & Installer Verification**:
 
 ```powershell
 npm run desktop:build                  # Compiles crates/equaxis-native (release) + builds Electron/Vite
 npm run desktop                        # Launches Equaxis Desktop workbench
+
+# Prebuilt GitHub Release installer verification (SHA-256 + SLSA provenance):
+# sha256sum --ignore-missing -c SHA256SUMS.txt
+# gh attestation verify ./Equaxis-Desktop-1.5.0-win-x64-setup.exe --repo 6Riemann9/equaxis-agent
 ```
 
-**Detached Self-Hosted Hub Daemon (`127.0.0.1:30142` loopback-only by default)**:
+**Detached Self-Hosted Hub Daemon (`127.0.0.1:30143` local / `30142` container)**:
 
 ```bash
 node scripts/hub-daemon.mjs start      # Start detached background daemon (SHA-256 timingSafeEqual auth)
@@ -175,7 +180,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # Or run via hardene
 
 - **13-Domain Single-Source Typed RPC** (`desktop/src/shared/rpc/registry.ts`): Compile-time 1:1 verified contract spanning `system`, `fs`, `git`, `pty`, `session`, `governance`, `preview`, `settings`, `models`, `projects`, `browser`, `tasks`, and `swarm` — synchronizing Electron IPC, Preload, HTTP/WebSocket Bridge, and `DesktopRuntime`.
 - **Rust `equaxis-native` v1.5.0 Sidecar**: Speaks NDJSON-RPC over stdio (`--stdio`) for high-throughput directory indexing (`fs_engine.rs`), concurrency-serialized Git status/diff/worktree operations (`git_engine.rs`), multi-terminal ConPTY (`pty_engine.rs`), Shadow Git atomic repository snapshots (`checkpoint_engine.rs`), path guardrails (`path_guard.rs`), and Win32 AppContainer / Restricted Token execution (`windows_sandbox.rs`).
-- **Workbench Productivity**: Chat / Cowork / Code modes, Shiki code viewer, `>400`-line auto-collapsed Changes diffs, `WorktreeExitModal` merge/PR/cleanup wizard, `equaxis-sandbox://` isolated MCP App protocol (strict CSP, 512 KB cap, nonce `postMessage`), 5 workspace layout presets, 3-mode voice STT, and `.blockmap` + `SHA-512`/`SHA-256` downgrade-proof auto-updater.
+- **Workbench Productivity & M17 Capabilities**: Chat / Cowork / Code modes, M17 multi-window (`windowList`, sidebar "Open in new window", Swarm window) & `equaxis://` deep links (`open`, `project`, `teleport`), `Ctrl+F` / `Cmd+F` in-chat search, Image Lightbox & `gitImageDiff` slider diff, redacted `html`/`md`/`json` session export (`/export`) & pure-Node PKZIP diagnostic bundle (`diagnosticsExportBundle`), Multi-Model Compare (`modelsCompare` TTFT/cost/Jaccard diff) & Eval Bench (`evalBenchSnapshot`), Shiki viewer, `>400`-line collapsed diffs, `WorktreeExitModal`, and `.blockmap` + `SHA-512`/`SHA-256` downgrade-proof auto-updater.
 
 </details>
 
@@ -217,7 +222,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # Or run via hardene
 
 | Command | Scope & Observed Baseline |
 |---|---|
-| `npm run check` | TypeScript dual-project checks (`tsconfig.json` & `tsconfig.extensions.json`), AST architecture dependency gate, Windows `spawn` hygiene gate, strict Pi `1.8.0` lockfile check, TypeScript AST empty-`catch` ratchet (`check-error-visibility.mjs`), and file-size ratchet (`check-file-size.mjs`) |
+| `npm run check` | TypeScript dual-project checks (`tsconfig.json` & `tsconfig.extensions.json`), AST architecture dependency gate, Windows `spawn` hygiene gate, strict Pi `1.8.0` lockfile check, TypeScript AST empty-`catch` ratchet (`check-error-visibility.mjs`), file-size ratchet (`check-file-size.mjs`), command collision & docs-drift gate (`check-docs-drift.mjs`) |
 | `npm test` | Core Node.js test runner: **967 tests** across 139 test files (Windows run: `963 pass / 0 fail / 4 Linux-only skipped`) |
 | `npm run desktop:test` | Rust `cargo test` (`equaxis-native`) + Desktop `tsc --noEmit` + Desktop suite (**343 tests** across 73 test files, including M14 Wave 1–3 & 5-way worktree stress test) |
 | `npm run eval:bench -- --json` | Offline benchmark across **8 suites / 40 checks** (`policy-allowlist`, `sandbox-path-safety`, `memory-stack`, `prefix-stability`, `observability-metrics`, `prompt-injection-detection`, `mcp-tool-policy-matrix`, `schedule-approval-safety`): **40/40 pass (`score = 1`)** in ~347 ms |
@@ -234,11 +239,11 @@ docker compose -f deploy/docker-compose.yml up -d --build   # Or run via hardene
 
 | Area | Guide |
 |---|---|
-| **Core Architecture** | [Architecture](docs/ARCHITECTURE.md) · [Provider & Model Slots](docs/PROVIDER.md) · [Extension Interop](docs/EXTENSION_PACKAGING.md) |
-| **Security & Isolation** | [5-Layer Sandbox & AppContainer](docs/SANDBOX.md) · [Governance & Policy](docs/POLICY.md) · [Security Reporting](SECURITY.md) |
-| **Memory & Multi-Agent** | [Pure-Node 4-Layer Memory](docs/MEMORY.md) · [Companion Teammates](docs/COMPANION.md) · [Self-Hosted Hub Daemon](docs/SELF_HOSTED_HUB.md) |
-| **Release & Platform QA** | [Release Engineering, Signing & SBOM](docs/RELEASE_ENGINEERING.md) · [Windows Regression Matrix](docs/WINDOWS_REGRESSION_MATRIX.md) · [Changelog](CHANGELOG.md) |
-| **Community** | [Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [中文文档](README.zh-CN.md) |
+| **Getting Started** | [Installation & Integrity Verification](docs/INSTALL.md) · [30-Second Quick Start](docs/QUICKSTART.md) · [Desktop Workbench Guide](docs/DESKTOP_GUIDE.md) · [Upgrading & Migration](docs/UPGRADING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) |
+| **CLI, Config & Architecture** | [Architecture](docs/ARCHITECTURE.md) · [CLI Reference](docs/CLI_REFERENCE.md) · [Config Reference](docs/CONFIG_REFERENCE.md) · [Provider & Model Slots](docs/PROVIDER.md) · [Hooks & MCP](docs/HOOKS_AND_MCP.md) |
+| **Agents, Memory & Extensions** | [Swarm & Unified Todos](docs/SWARM_AND_TODOS.md) · [Companion Teammates](docs/COMPANION.md) · [Pure-Node 4-Layer Memory](docs/MEMORY.md) · [Extension Compatibility](docs/EXTENSION_COMPATIBILITY.md) · [Extension Dev Guide](docs/EXTENSION_DEV_GUIDE.md) · [Extension Packaging](docs/EXTENSION_PACKAGING.md) |
+| **Security, Hub & Release** | [5-Layer Sandbox & AppContainer](docs/SANDBOX.md) · [Governance & Policy](docs/POLICY.md) · [Self-Hosted Hub Daemon](docs/SELF_HOSTED_HUB.md) · [Release Engineering, Signing & SBOM](docs/RELEASE_ENGINEERING.md) · [Windows Regression Matrix](docs/WINDOWS_REGRESSION_MATRIX.md) · [Security Reporting](SECURITY.md) · [Changelog](CHANGELOG.md) |
+| **Community & Archive** | [Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Historical Docs Archive](docs/history/README.md) · [中文文档](README.zh-CN.md) |
 
 ---
 

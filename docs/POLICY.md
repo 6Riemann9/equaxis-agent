@@ -67,7 +67,7 @@ Equaxis 不依赖脆弱的单层正则匹配命令字符串，而是通过 [src/
 
 ### 3.2 `validateToolInput` 与 `connectorPolicies`
 
-在进入执行前，`validateToolInput`（`src/policy.mjs`）检查参数结构与路径合法性；对于外部连接器及扩展工具，`resolveConnectorToolPolicy` 支持按工具/连接器维度配置 `connectorPolicies`，并按照策略优先级裁决覆盖默认风险标签，确保第三方或外部连接器无法借模糊命名冒充只读工具。
+在进入执行前，`validateToolInput`（`src/policy.mjs`）检查参数结构与路径合法性；对于外部连接器及扩展工具，`resolveConnectorToolPolicy`（[src/policy/connector.mjs](../src/policy/connector.mjs)）支持按工具、服务或分类配置 `connectorPolicies`，并严格遵循四级优先级 **`tool` > `server` > `wildcard` > `category`**（裁决结果 `allow` / `ask` / `block`），同时识别 `mcp__<server>__<tool>`、`mcp_<server>_<tool>`、`<server>:<tool>` 与 `<server>/<tool>` 等多种连接器命名规范，确保第三方连接器无法借模糊命名冒充只读工具。连接器与 Hook 策略完整配置见 [HOOKS_AND_MCP.md](HOOKS_AND_MCP.md)。
 
 ---
 
@@ -115,3 +115,5 @@ Equaxis 不依赖脆弱的单层正则匹配命令字符串，而是通过 [src/
 | `off` | 停用 | 不做策略拦截（保留底层沙箱基础边界） | 最小化状态记录 |
 
 **真实安全边界说明**：当操作者在交互式终端内亲自输入 `! <命令>` 或 `!! <命令>` 直接调用本地 Shell 时，该操作属于用户本人在本地终端的主动执行，而非智能体模型发起的工具调用，因此不经过 Equaxis 策略与审批闭环。
+
+如需查阅全量 CLI 控制指令与 `.pi/equaxis.json` 策略配置键值，请参阅 [CLI_REFERENCE.md](CLI_REFERENCE.md) 与 [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md)。
