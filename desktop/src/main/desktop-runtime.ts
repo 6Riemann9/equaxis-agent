@@ -26,6 +26,7 @@ import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-ru
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
 import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
 import { EquaxisServices } from "./equaxis-services.js";
+import { readGitImageDiff } from "./git-image-diff.js";
 import { getDesktopWorkspaceTrustStatus, setDesktopWorkspaceTrust } from "./workspace-trust-service.js";
 import { NativeClient } from "./native-client.js";
 import type { NotificationTestTarget } from "./notifications-service.js";
@@ -252,6 +253,9 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async gitDiff(params: { cwd: string; filePath?: string; staged?: boolean }): Promise<P.GitDiffResult> {
     return await this.nativeClient.gitDiff({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
+  }
+  async gitImageDiff(params: { cwd: string; filePath: string; oldPath?: string }): Promise<P.GitImageDiffResult> {
+    return readGitImageDiff({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
   }
 
   async gitWorktrees(params: { cwd: string }): Promise<P.GitWorktreeInfo[]> {
@@ -690,7 +694,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await projectOps.sessionsReassignOperation(this.contexts.getProjectSessionContext(), params);
   }
 
-  async sessionsExport(params: { sessionId: string; format: "json" | "markdown"; saveToDisk?: boolean }): Promise<P.SessionExportResult> {
+  async sessionsExport(params: { sessionId: string; format: "json" | "markdown" | "html"; saveToDisk?: boolean }): Promise<P.SessionExportResult> {
     return await projectOps.sessionsExportOperation(this.contexts.getProjectSessionContext(), params);
   }
 
@@ -778,17 +782,10 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.browserManager.clearProfile();
 
   async tasksGet(params: P.TaskGraphSnapshotResult extends never ? never : Parameters<DesktopRpcApi["tasksGet"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksGetOperation(
-      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
-      params
-    );
+    return await tasksOps.tasksGetOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
   }
-
   async tasksUpdate(params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksUpdateOperation(
-      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
-      params
-    );
+    return await tasksOps.tasksUpdateOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
   }
 
   async tasksClear(params: Parameters<DesktopRpcApi["tasksClear"]>[0]): Promise<P.TaskGraphSnapshotResult> {

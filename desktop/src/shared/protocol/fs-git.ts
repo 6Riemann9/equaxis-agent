@@ -94,6 +94,25 @@ export interface GitDiffResult {
   elapsedMs: number;
 }
 
+export interface GitImageDiffSide {
+  dataUri: string;
+  mimeType: string;
+  bytes: number;
+  width?: number;
+  height?: number;
+  tooLarge?: boolean;
+}
+
+export interface GitImageDiffResult {
+  filePath: string;
+  oldPath?: string;
+  supported: boolean;
+  tooLarge?: boolean;
+  before: GitImageDiffSide | null;
+  after: GitImageDiffSide | null;
+  error?: string;
+}
+
 export interface GitWorktreeInfo {
   path: string;
   branch: string;

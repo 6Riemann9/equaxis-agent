@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { AlertCircle, ArrowDown, Lock, X } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
+import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
 import { translate } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
@@ -15,7 +16,13 @@ import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 import { PlanConfirmationCard } from "./PlanConfirmationCard";
-import { CopyMessageButton, SharedToolCard } from "./chat/ChatMessageShared";
+import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
+import {
+  CopyMessageButton,
+  HighlightedText,
+  SharedThinkingFold,
+  SharedToolCard
+} from "./chat/ChatMessageShared";
 import {
   computeAnchoredScrollTop,
   LoadOlderMessagesBanner
@@ -35,166 +42,15 @@ export interface ChatThreadPaneProps {
   isSplitCompare?: boolean;
   onCloseSplit?: () => void;
 }
-const ThinkingSection: React.FC<{
-  thinking: string;
-  streaming?: boolean;
-  verbosity: VerbosityMode;
-  defaultView: DefaultTranscriptView;
-}> = ({ thinking, streaming, verbosity, defaultView }) => {
-  const locale = useDesktopStore((s) => s.locale);
-  const preferExpanded =
-    Boolean(streaming) || verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose";
-  const [open, setOpen] = useState(preferExpanded);
-  const [autoFollow, setAutoFollow] = useState(true);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
-  const programmaticRef = useRef(false);
-  const lastScrollTopRef = useRef(0);
-
-  useEffect(() => {
-    if (verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose") {
-      setOpen(true);
-    } else if (!streaming) {
-      setOpen(false);
-    }
-  }, [verbosity, defaultView, streaming]);
-
-  useEffect(() => {
-    if (open && streaming) {
-      stickRef.current = true;
-      setAutoFollow(true);
-    }
-  }, [open, streaming]);
-
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (!el || !open || !streaming || !stickRef.current) return;
-    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (Math.abs(el.scrollTop - targetTop) > 1) {
-      programmaticRef.current = true;
-      el.scrollTop = targetTop;
-      lastScrollTopRef.current = el.scrollTop;
-    }
-  }, [thinking, open, streaming]);
-
-  const handleBodyWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const el = bodyRef.current;
-    if (!el) return;
-    if (el.scrollHeight > el.clientHeight + 1) {
-      e.stopPropagation();
-      programmaticRef.current = false;
-      if (e.deltaY < 0 && stickRef.current) {
-        stickRef.current = false;
-        setAutoFollow(false);
-      }
-    }
-  };
-
-  const handleBodyScroll = () => {
-    const el = bodyRef.current;
-    if (!el) return;
-    const nextFollow = computeNextAutoFollowState({
-      scrollHeight: el.scrollHeight,
-      scrollTop: el.scrollTop,
-      clientHeight: el.clientHeight,
-      currentFollow: stickRef.current,
-      prevScrollTop: lastScrollTopRef.current,
-      thresholdPx: 24,
-      isProgrammatic: programmaticRef.current
-    });
-    programmaticRef.current = false;
-    lastScrollTopRef.current = el.scrollTop;
-    if (nextFollow !== stickRef.current) {
-      stickRef.current = nextFollow;
-      setAutoFollow(nextFollow);
-    }
-  };
-
-  const handleResumeFollow = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    stickRef.current = true;
-    setAutoFollow(true);
-    const el = bodyRef.current;
-    if (el) {
-      programmaticRef.current = true;
-      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      lastScrollTopRef.current = el.scrollTop;
-    }
-  };
-
-  return (
-    <div className="mb-3">
-      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/75">
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium"
-        >
-          <EquaxisMark
-            className="h-4 w-4 shrink-0"
-            thinking={Boolean(streaming)}
-          />
-          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>
-            {translate(locale, "thinkingLabel")}
-          </span>
-        </button>
-
-        <div className="flex shrink-0 items-center gap-2">
-          {open && streaming && !autoFollow && (
-            <button
-              type="button"
-              data-testid="thinking-follow-btn"
-              onClick={handleResumeFollow}
-              className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
-            >
-              {locale === "zh" ? "跟随最新" : "Follow"}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            className="inline-flex items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
-          >
-            <span>
-              {thinking.length} {locale === "zh" ? "字" : "chars"}
-            </span>
-            <NerdChevronIcon
-              direction="down"
-              className={`h-3.5 w-3.5 transition-transform duration-150 ${
-                open ? "rotate-180" : ""
-              }`}
-            />
-          </button>
-        </div>
-      </div>
-      {open && (
-        <div
-          ref={bodyRef}
-          onWheel={handleBodyWheel}
-          onPointerDown={() => {
-            programmaticRef.current = false;
-          }}
-          onScroll={handleBodyScroll}
-          className={`mt-1 ml-2 max-h-60 overflow-y-auto overscroll-contain border-l-2 pl-3.5 py-1 text-[12.5px] leading-[1.72] whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none] ${
-            streaming
-              ? "border-[var(--accent-primary)]/45"
-              : "border-[var(--border-subtle)]/85"
-          }`}
-          style={{ fontFamily: "var(--font-response)" }}
-        >
-          {thinking}
-        </div>
-      )}
-    </div>
-  );
-};
-
 const MessageRow: React.FC<{
   message: ChatMessage;
   verbosity: VerbosityMode;
   widthClass: string;
   defaultView: DefaultTranscriptView;
   userAvatar: string;
+  highlightQuery?: string;
+  isActiveFindMatch?: boolean;
+  activeFindSection?: ChatFindSection | null;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onExecuteSwarm: () => void;
@@ -205,6 +61,9 @@ const MessageRow: React.FC<{
   widthClass,
   defaultView,
   userAvatar,
+  highlightQuery = "",
+  isActiveFindMatch = false,
+  activeFindSection = null,
   onExecuteAuto,
   onExecuteStep,
   onExecuteSwarm,
@@ -215,10 +74,15 @@ const MessageRow: React.FC<{
 
   if (message.role === "system") {
     return (
-      <div className={`mx-auto w-full ${widthClass} py-2`}>
+      <div
+        data-find-active={isActiveFindMatch ? "true" : undefined}
+        className={`mx-auto w-full ${widthClass} py-2 ${isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/45" : ""}`}
+      >
         <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
-          <div className="whitespace-pre-wrap leading-relaxed">{message.text}</div>
+          <div className="whitespace-pre-wrap leading-relaxed">
+            <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />
+          </div>
         </div>
       </div>
     );
@@ -226,12 +90,19 @@ const MessageRow: React.FC<{
 
   if (message.role === "user") {
     return (
-      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2.5 py-3`}>
+      <div
+        data-find-active={isActiveFindMatch ? "true" : undefined}
+        className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2.5 py-1`}
+      >
         <div
-          className="max-w-[85%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)]"
+          className={`max-w-[85%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] ${
+            isActiveFindMatch ? "ring-1 ring-[var(--accent-primary)]/60" : ""
+          }`}
           style={{ fontFamily: "var(--font-response)" }}
         >
-          <div className="whitespace-pre-wrap">{message.text}</div>
+          <div className="whitespace-pre-wrap">
+            <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />
+          </div>
           <MessageAttachmentsList attachments={message.attachments} />
           {message.reviewComments && message.reviewComments.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1.5 pt-1.5">
@@ -258,7 +129,12 @@ const MessageRow: React.FC<{
   const collapseDetails = verbosity === "summary" && !summaryExpanded && !hasErrorTool;
 
   return (
-    <div className={`group mx-auto w-full ${widthClass} py-3.5`}>
+    <div
+      data-find-active={isActiveFindMatch ? "true" : undefined}
+      className={`group mx-auto w-full ${widthClass} py-3.5 ${
+        isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
+      }`}
+    >
       {/* 无外框直接排印在画布上的助手回复流 */}
       <div className="mb-2.5 flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
@@ -334,25 +210,39 @@ const MessageRow: React.FC<{
           )}
 
           {message.thinking && (
-            <ThinkingSection
+            <SharedThinkingFold
               thinking={message.thinking}
               streaming={message.streaming}
               verbosity={verbosity}
               defaultView={defaultView}
+              highlightQuery={highlightQuery}
+              isActiveFindHit={isActiveFindMatch && activeFindSection === "thinking"}
             />
           )}
 
           {message.tools && message.tools.length > 0 && (
             <div className="mb-3 space-y-0.5">
               {message.tools.map((tool) => (
-                <SharedToolCard key={tool.id} tool={tool} verbosity={verbosity} />
+                <SharedToolCard
+                  key={tool.id}
+                  tool={tool}
+                  verbosity={verbosity}
+                  highlightQuery={highlightQuery}
+                  activeFindSection={isActiveFindMatch ? activeFindSection : null}
+                />
               ))}
             </div>
           )}
         </>
       )}
 
-      {message.text && <ChatMarkdownContent text={message.text} />}
+      {message.text && (
+        <ChatMarkdownContent
+          text={message.text}
+          highlightQuery={highlightQuery}
+          isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
+        />
+      )}
 
       {message.tools?.some((t) => isSwarmToolName(t.name)) && (
         <SwarmMessageActionBanner tools={message.tools} isZh={locale === "zh"} />
@@ -424,6 +314,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     [targetSessionId, messagesBySession]
   );
 
+  const paneRootRef = useRef<HTMLElement>(null);
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -459,6 +350,20 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     paddingStart: 16,
     paddingEnd: 16,
     overscan: 6
+  });
+
+  const find = useChatFindController({
+    scopeId: isSplitCompare ? "code-split" : "code-primary",
+    isPrimaryPane: !isSplitCompare,
+    sessionId: targetSessionId,
+    messages,
+    paneRootRef,
+    virtualizer,
+    onBeforeProgrammaticScroll: () => {
+      outerStickRef.current = false;
+      outerProgrammaticRef.current = true;
+      setStickToBottom(false);
+    }
   });
 
   useEffect(() => {
@@ -670,7 +575,14 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       : "Compare session";
 
   return (
-    <section className="relative flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+    <section
+      ref={paneRootRef}
+      data-chat-find-scope="true"
+      onFocusCapture={find.markScopeActive}
+      onPointerDownCapture={find.markScopeActive}
+      className="relative flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]"
+    >
+      <ChatFindBar {...find.barProps} />
       {/* Split Compare Header Bar */}
       {isSplitCompare && (
         <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3">
@@ -779,6 +691,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             >
               {virtualizer.getVirtualItems().map((vRow) => {
                 const msg = messages[vRow.index];
+                const hasHit = Boolean(find.highlightQuery && findMatchesInMessages([msg], find.highlightQuery).length > 0);
+                const isActiveHit = Boolean(find.activeHit && find.activeHit.messageId === msg.id);
                 return (
                   <div
                     key={msg.id}
@@ -798,6 +712,9 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                       widthClass={widthClass}
                       defaultView={defaultTranscriptView}
                       userAvatar={userAvatar}
+                      highlightQuery={hasHit ? find.highlightQuery : ""}
+                      isActiveFindMatch={isActiveHit}
+                      activeFindSection={isActiveHit ? find.activeHit?.section ?? null : null}
                       onExecuteAuto={handleExecuteAuto}
                       onExecuteStep={handleExecuteStep}
                       onExecuteSwarm={handleExecuteSwarm}

@@ -1,5 +1,6 @@
 import type {
   GitDiffResult,
+  GitImageDiffResult,
   GitStatusResult,
   GitWorktreeCreateResult,
   GitWorktreeInfo,
@@ -14,6 +15,7 @@ import type {
 export const GIT_RPC_METHODS = [
   "gitStatus",
   "gitDiff",
+  "gitImageDiff",
   "gitWorktrees",
   "gitWorktreeCreate",
   "gitWorktreeRemove",
@@ -36,6 +38,10 @@ export interface GitRpcSchema extends CheckpointRpcSchema {
   gitDiff: {
     params: { cwd: string; filePath?: string; staged?: boolean };
     result: GitDiffResult;
+  };
+  gitImageDiff: {
+    params: { cwd: string; filePath: string; oldPath?: string };
+    result: GitImageDiffResult;
   };
   gitWorktrees: {
     params: { cwd: string };

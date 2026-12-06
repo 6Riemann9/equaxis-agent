@@ -441,3 +441,40 @@ declare module "#protocol/secrets" {
     options?: { structuralKey?: boolean }
   ): boolean;
 }
+
+declare module "#protocol/path-safety" {
+  export function isSameOrInside(rootDir: string, targetPath: string): boolean;
+  export function assertSafePathSegments(
+    rawPath: string,
+    options?: {
+      allowEmpty?: boolean;
+      allowAbsolute?: boolean;
+      allowDrivePrefix?: boolean;
+      rejectUnc?: boolean;
+      rejectTraversal?: boolean;
+    }
+  ): string[];
+  export function resolveSafeRealPath(
+    targetAbs: string,
+    rootAbs: string,
+    options?: { maxSymlinkDepth?: number }
+  ): string;
+  export function assertPathInsideBase(
+    targetPath: string,
+    rootDir: string,
+    options?: {
+      allowEmpty?: boolean;
+      allowAbsolute?: boolean;
+      allowDrivePrefix?: boolean;
+      rejectUnc?: boolean;
+      rejectTraversal?: boolean;
+      maxSymlinkDepth?: number;
+      rootRelPath?: string;
+    }
+  ): {
+    root: string;
+    absPath: string;
+    realPath: string;
+    relPath: string;
+  };
+}

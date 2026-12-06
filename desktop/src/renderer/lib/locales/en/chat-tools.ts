@@ -1,0 +1,45 @@
+import type { zhChatTools } from "../zh/chat-tools";
+
+/** Redacted HTML export, in-chat find, image diff, and lightbox English dictionary */
+export const enChatTools = {
+  // Session export
+  "chatTools.exportHtml": "Export HTML (Redacted)",
+  "chatTools.exportHtmlDone": "Exported redacted HTML",
+  "chatTools.exportHtmlError": "HTML export failed",
+
+  // In-chat Ctrl+F find
+  "chatTools.findPlaceholder": "Find in messages, thinking, and tool output…",
+  "chatTools.findCount": "{current} / {total}",
+  "chatTools.findNoResults": "No results",
+  "chatTools.findPrev": "Previous match",
+  "chatTools.findNext": "Next match",
+  "chatTools.findClose": "Close conversation search",
+  "chatTools.findOpenLabel": "Find in conversation",
+  "chatTools.thinkingFollow": "Follow",
+  "chatTools.thinkingChars": "{count} chars",
+
+  // Image Lightbox
+  "chatTools.lightboxTitle": "Image Preview",
+  "chatTools.lightboxZoomIn": "Zoom in",
+  "chatTools.lightboxZoomOut": "Zoom out",
+  "chatTools.lightboxZoomReset": "Reset zoom",
+  "chatTools.lightboxClose": "Close image preview",
+  "chatTools.openImageLightbox": "Inspect image: {name}",
+
+  // Image Diff
+  "chatTools.imageSideBySide": "Side-by-side",
+  "chatTools.imageSlider": "Slider",
+  "chatTools.imageSliderRange": "Drag slider to compare before and after images",
+  "chatTools.imageBefore": "Before (HEAD)",
+  "chatTools.imageAfter": "Working tree",
+  "chatTools.imageAdded": "Added image",
+  "chatTools.imageDeleted": "Deleted image",
+  "chatTools.imageModified": "Modified image",
+  "chatTools.imageRenamed": "Renamed image",
+  "chatTools.imageLoading": "Loading image diff…",
+  "chatTools.imageUnavailable": "Preview unavailable",
+  "chatTools.imageTooLarge": "Image exceeds 5 MB inline limit ({size})",
+  "chatTools.imageLoadFailed": "Failed to load image diff: {error}",
+  "chatTools.imageDimensions": "{width} × {height}",
+  "chatTools.imageClickToInspect": "Click to inspect: {label}"
+} as const satisfies Record<keyof typeof zhChatTools, string>;

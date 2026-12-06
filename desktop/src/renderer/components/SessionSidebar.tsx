@@ -20,6 +20,7 @@ import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from ".
 import { ProjectCreateModal } from "./ProjectCreateModal";
 import { WorktreeExitModal } from "./WorktreeExitModal";
 import { ProjectGroupMenu } from "./sidebar/ProjectGroupMenu";
+import { exportSessionHtmlAndDownload } from "./sidebar/SessionExportItem";
 import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
 import { SidebarSwarmBucket } from "./sidebar/SidebarSwarmBucket";
 
@@ -761,6 +762,7 @@ export const SessionSidebar: React.FC = () => {
           onCompareSplit={(t) => void runAction(() => useDesktopStore.getState().selectSession(t, { split: true }))}
           onOpenTeleport={(t, rect) => setActiveMenu({ kind: "teleport", session: t, ...clampPopoverPosition(rect, 304, 480, true) })}
           onMoveToProject={(t, targetPath) => void runAction(() => useDesktopStore.getState().reassignSession(t.id, targetPath))}
+          onExportHtml={(t) => void runAction(() => exportSessionHtmlAndDownload(t.id))}
           onToggleArchive={(t) => { if (sessionMeta[t.id]?.archived) void runAction(() => useDesktopStore.getState().archiveSession(t.id, false)); else void handleSessionExit("archive", t); }}
           onDelete={(t) => void handleSessionExit("delete", t)} onClose={() => setActiveMenu(null)}
         />
