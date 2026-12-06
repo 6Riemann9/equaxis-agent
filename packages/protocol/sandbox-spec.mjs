@@ -7,6 +7,7 @@ export const NETWORK_ISOLATION_MODES = Object.freeze([
   "kernel-none",
   "kernel-allowlist",
   "kernel-loopback",
+  "kernel-wfp",
   "proxy-env",
   "unrestricted"
 ]);
@@ -24,7 +25,7 @@ export function isValidNetworkIsolationMode(mode) {
 /**
  * 规范化网络隔离状态元数据，保留可选诊断说明字段。
  * @param {{ networkEnforcedByKernel?: boolean; networkIsolationMode?: string; networkIsolationReason?: string }} [input]
- * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
+ * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "kernel-wfp" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
  */
 export function normalizeNetworkIsolationMetadata(input = {}) {
   const mode = String(input?.networkIsolationMode ?? "unrestricted").trim();
@@ -37,7 +38,7 @@ export function normalizeNetworkIsolationMetadata(input = {}) {
       : undefined;
   return {
     networkEnforcedByKernel: Boolean(input?.networkEnforcedByKernel),
-    networkIsolationMode: /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"} */ (mode),
+    networkIsolationMode: /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "kernel-wfp" | "proxy-env" | "unrestricted"} */ (mode),
     ...(reason ? { networkIsolationReason: reason } : {})
   };
 }

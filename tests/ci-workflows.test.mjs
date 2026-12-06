@@ -344,6 +344,7 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
   assert.deepEqual(Object.keys(workflows), [
     "bump-pi.yml",
     "codeql.yml",
+    "docker-hub.yml",
     "pr.yml",
     "release.yml",
     "security.yml",
@@ -389,8 +390,14 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
           if (access === "write") {
             if (fileName === "release.yml") {
               assert.ok(
-                job.id === "publish-release" || job.id === "publish-npm",
+                job.id === "publish-release" || job.id === "publish-npm" || job.id === "publish-docker-hub",
                 `unexpected write permission on ${fileName}:${job.id}.${scope}`
+              );
+            } else if (fileName === "docker-hub.yml") {
+              assert.equal(job.id, "build-and-push", `unexpected write permission on ${fileName}:${job.id}.${scope}`);
+              assert.ok(
+                scope === "packages" || scope === "id-token" || scope === "attestations",
+                `unexpected write permission scope on ${fileName}:${job.id}.${scope}`
               );
             } else if (fileName === "bump-pi.yml") {
               assert.equal(job.id, "bump-pi", `unexpected write permission on ${fileName}:${job.id}.${scope}`);
@@ -426,7 +433,12 @@ test("all GitHub Actions uses references are pinned to 40-char commit SHAs with 
     ["github/codeql-action/init", "74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6"],
     ["github/codeql-action/analyze", "74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6"],
     ["actions/create-github-app-token", "fee1f7d63c2ff003460e3d139729b119787bc349"],
-    ["taiki-e/install-action", "ba5e746c23a7afe3397118297613968c6e2d46e6"]
+    ["taiki-e/install-action", "ba5e746c23a7afe3397118297613968c6e2d46e6"],
+    ["docker/setup-qemu-action", "c7c53464625b32c7a7e944ae62b3e17d2b600130"],
+    ["docker/setup-buildx-action", "8d2750c68a42422c14e847fe6c8ac0403b4cbd6f"],
+    ["docker/login-action", "c94ce9fb468520275223c153574b00df6fe4bcc9"],
+    ["docker/metadata-action", "c299e40c65443455700f0fdfc63efafe5b349051"],
+    ["docker/build-push-action", "10e90e3645eae34f1e60eeb005ba3a3d33f178e8"]
   ]);
 
   const workflows = loadAllWorkflows();
@@ -766,10 +778,11 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
     "build-native": buildNative,
     "build-desktop": buildDesktop,
     "publish-release": publishRelease,
-    "publish-npm": publishNpm
+    "publish-npm": publishNpm,
+    "publish-docker-hub": publishDockerHub
   } = release.jobs;
 
-  assert.ok(verifyPack && buildNative && buildDesktop && publishRelease && publishNpm);
+  assert.ok(verifyPack && buildNative && buildDesktop && publishRelease && publishNpm && publishDockerHub);
 
   // 所有 upload-artifact 均设置 retention-days: 7
   const allUploads = Object.values(release.jobs).flatMap((job) =>
@@ -777,17 +790,18 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
       .filter((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"))
       .map((s) => ({ job: job.id, step: s }))
   );
-  assert.equal(allUploads.length, 3);
+  assert.equal(allUploads.length, 4);
   for (const { job, step } of allUploads) {
     assert.equal(step.with["retention-days"], "7", `release.yml:${job} upload-artifact must set retention-days: 7`);
   }
 
-  // 四路原生二进制（Linux x64、Windows x64/arm64、macOS universal）upload / download 命名精确配对
+  // 五路原生二进制（Linux x64/arm64、Windows x64/arm64、macOS universal）upload / download 命名精确配对
   const nativeAssets = new Set(buildNative.matrixInclude.map((item) => item.asset));
   const desktopNativeAssets = new Set(buildDesktop.matrixInclude.map((item) => item.nativeAsset));
   assert.deepEqual(
     [...nativeAssets].sort(),
     [
+      "equaxis-native-linux-arm64",
       "equaxis-native-linux-x64",
       "equaxis-native-macos-universal",
       "equaxis-native-windows-arm64.exe",
@@ -796,12 +810,19 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   );
   assert.deepEqual([...desktopNativeAssets].sort(), [...nativeAssets].sort());
 
+  const linuxArm64Native = buildNative.matrixInclude.find(
+    (item) => item.asset === "equaxis-native-linux-arm64"
+  );
+  assert.equal(linuxArm64Native?.os, "ubuntu-24.04-arm");
+  assert.equal(linuxArm64Native?.rustTarget, "aarch64-unknown-linux-gnu");
+  assert.equal(linuxArm64Native?.crossCompile, "false");
+
   const winArm64Native = buildNative.matrixInclude.find(
     (item) => item.asset === "equaxis-native-windows-arm64.exe"
   );
-  assert.equal(winArm64Native?.os, "windows-latest");
+  assert.equal(winArm64Native?.os, "windows-11-arm");
   assert.equal(winArm64Native?.rustTarget, "aarch64-pc-windows-msvc");
-  assert.equal(winArm64Native?.crossCompile, "true");
+  assert.equal(winArm64Native?.crossCompile, "false");
 
   const macUniversalNative = buildNative.matrixInclude.find(
     (item) => item.asset === "equaxis-native-macos-universal"
@@ -820,11 +841,12 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   assert.equal(packUpload?.with.name, "release-npm-tarball");
   assert.equal(npmDownload?.with.name, "release-npm-tarball");
 
-  // build-desktop 矩阵覆盖 Win x64/arm64、macOS universal、Linux x64 且收集 latest*.yml 与 blockmap
+  // build-desktop 矩阵覆盖 Win x64/arm64、macOS universal、Linux x64/arm64 且收集 latest*.yml 与 blockmap
   assert.deepEqual(
     buildDesktop.matrixInclude.map((m) => m.artifactName).sort(),
     [
       "release-desktop-linux",
+      "release-desktop-linux-arm64",
       "release-desktop-macos",
       "release-desktop-windows-arm64",
       "release-desktop-windows-x64"
@@ -834,7 +856,11 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
     assert.ok(m.electronCache && m.electronBuilderCache, `${m.artifactName} must define Electron caches`);
     assert.ok(m.targetArch, `${m.artifactName} must define targetArch`);
     assert.ok((m.artifactGlob ?? "").includes("latest*.yml"), `${m.artifactName} must upload latest*.yml`);
-    if (m.os !== "ubuntu-latest") {
+    if (m.os.startsWith("ubuntu-")) {
+      assert.ok((m.artifactGlob ?? "").includes("*.AppImage"));
+      assert.ok((m.artifactGlob ?? "").includes("*.deb"));
+      assert.ok((m.artifactGlob ?? "").includes("*.rpm"));
+    } else {
       assert.ok((m.artifactGlob ?? "").includes("*.blockmap"), `${m.artifactName} must upload *.blockmap`);
     }
     if (m.os === "macos-latest") {
@@ -933,7 +959,8 @@ test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and
     "verify-and-pack": verifyPack,
     "build-desktop": buildDesktop,
     "publish-release": publishRelease,
-    "publish-npm": publishNpm
+    "publish-npm": publishNpm,
+    "publish-docker-hub": publishDockerHub
   } = release.jobs;
 
   // 1. 顶层权限严格保持 contents: read（不可提升至 write）
@@ -998,12 +1025,21 @@ test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and
     "release-assets/*.zip",
     "release-assets/*.dmg",
     "release-assets/*.AppImage",
+    "release-assets/*.deb",
+    "release-assets/*.rpm",
     "release-assets/equaxis-native-*",
     "release-assets/*.tgz",
     "release-assets/*.cdx.json"
   ]) {
     assert.ok(subjectPath.includes(requiredPattern), `attest subject-path missing ${requiredPattern}`);
   }
+
+  assert.deepEqual(publishDockerHub.permissions, {
+    contents: "read",
+    packages: "write",
+    "id-token": "write",
+    attestations: "write"
+  });
 
   // 5. publish-npm 在 job 级声明 id-token: write 且使用 npm publish --provenance（支持 OIDC，禁止静默 exit 0）
   assert.deepEqual(publishNpm.permissions, {

@@ -50,11 +50,12 @@ function makeMockSpawn(exitCode = 0, stdoutText = "ok\n", stderrText = "") {
   return { spawnImpl, calls };
 }
 
-test("protocol: NETWORK_ISOLATION_MODES supports 5 modes and optional networkIsolationReason with backward compatibility", () => {
+test("protocol: NETWORK_ISOLATION_MODES supports 6 modes including kernel-wfp and optional networkIsolationReason with backward compatibility", () => {
   assert.deepEqual(NETWORK_ISOLATION_MODES, [
     "kernel-none",
     "kernel-allowlist",
     "kernel-loopback",
+    "kernel-wfp",
     "proxy-env",
     "unrestricted"
   ]);

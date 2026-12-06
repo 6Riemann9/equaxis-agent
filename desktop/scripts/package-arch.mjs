@@ -9,8 +9,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultDesktopRoot = path.resolve(__dirname, "..");
 
-const SUPPORTED_PLATFORMS = new Set(["win"]);
-const SUPPORTED_WIN_ARCHES = new Set(["x64", "arm64"]);
+const SUPPORTED_PLATFORMS = new Set(["win", "linux"]);
+const SUPPORTED_TARGET_ARCHES = new Set(["x64", "arm64"]);
 
 /**
  * 解析并校验单架构 electron-builder 打包脚本的命令行参数。
@@ -49,9 +49,9 @@ export function parsePackageArchArgs(argv = []) {
   }
 
   if (!SUPPORTED_PLATFORMS.has(platform)) {
-    throw new Error(`Unsupported --platform "${platform}" (expected win)`);
+    throw new Error(`Unsupported --platform "${platform}" (expected win | linux)`);
   }
-  if (!arch || !SUPPORTED_WIN_ARCHES.has(arch)) {
+  if (!arch || !SUPPORTED_TARGET_ARCHES.has(arch)) {
     throw new Error(`Unsupported or missing --arch "${arch ?? ""}" (expected x64 | arm64)`);
   }
 
@@ -71,11 +71,24 @@ export function buildSingleArchElectronConfig(desktopPkg, { platform = "win", ar
   if (!SUPPORTED_PLATFORMS.has(platform)) {
     throw new Error(`Unsupported platform "${platform}"`);
   }
-  if (!SUPPORTED_WIN_ARCHES.has(arch)) {
-    throw new Error(`Unsupported Windows arch "${arch}"`);
+  if (!SUPPORTED_TARGET_ARCHES.has(arch)) {
+    throw new Error(`Unsupported ${platform} arch "${arch}"`);
   }
 
   const config = structuredClone(desktopPkg.build);
+  if (platform === "linux") {
+    const rawTargets = Array.isArray(config.linux?.target) ? config.linux.target : ["AppImage", "deb", "rpm"];
+    const targetNames = rawTargets
+      .map((entry) => (typeof entry === "string" ? entry : entry?.target))
+      .filter((name) => typeof name === "string" && name.trim().length > 0);
+    const resolvedTargets = targetNames.length > 0 ? [...new Set(targetNames)] : ["AppImage", "deb", "rpm"];
+    config.linux = {
+      ...(config.linux || {}),
+      target: resolvedTargets.map((target) => ({ target, arch: [arch] }))
+    };
+    return config;
+  }
+
   config.win = {
     ...(config.win || {}),
     target: [
@@ -113,10 +126,12 @@ export function runPackageArch({
 
   try {
     fs.writeFileSync(tmpConfigPath, JSON.stringify(singleConfig, null, 2), "utf8");
-    const ebArgs = [cliPath, "--win", `--${arch}`, "--publish", "never", "--config", tmpConfigPath];
+    const platformFlag = platform === "linux" ? "--linux" : "--win";
+    const ebArgs = [cliPath, platformFlag, `--${arch}`, "--publish", "never", "--config", tmpConfigPath];
     const result = spawnSync(process.execPath, ebArgs, {
       cwd: desktopRoot,
-      stdio: "inherit"
+      stdio: "inherit",
+      windowsHide: true
     });
     if (result.error) {
       throw result.error;
