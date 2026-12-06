@@ -5,6 +5,7 @@ import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { ToggleSwitch } from "../SettingsPrimitives";
+import { MarketplacePanel } from "./MarketplacePanel";
 import { getCustomizeNextMessageNotice, SavedNoticeBanner } from "./SavedNoticeBanner";
 
 export const PluginsTab: React.FC = () => {
@@ -172,6 +173,8 @@ export const PluginsTab: React.FC = () => {
           );
         })}
       </div>
+
+      <MarketplacePanel />
     </div>
   );
 };

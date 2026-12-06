@@ -8,6 +8,7 @@ import { zhDiagnostics } from "./diagnostics";
 import { zhEvalBench } from "./eval-bench";
 import { zhHooks } from "./hooks";
 import { zhM18NetworkSsh } from "./m18-network-ssh";
+import { zhM19Ecosystem } from "./m19-ecosystem";
 import { zhPreview } from "./preview";
 import { zhProjects } from "./projects";
 import { zhSettings } from "./settings";
@@ -29,6 +30,7 @@ export const zhMessages = {
   ...zhPreview,
   ...zhHooks,
   ...zhM18NetworkSsh,
+  ...zhM19Ecosystem,
   ...zhSettings,
   ...zhSxSettings,
   ...zhSxSidebar,
@@ -49,6 +51,7 @@ export {
   zhEvalBench,
   zhHooks,
   zhM18NetworkSsh,
+  zhM19Ecosystem,
   zhPreview,
   zhProjects,
   zhSettings,

@@ -2,6 +2,14 @@ import type {
   DesktopSettings,
   DesktopSettingsPatch,
   ExtensionsListData,
+  MarketplaceCatalogParams,
+  MarketplaceCatalogResult,
+  MarketplaceInstallParams,
+  MarketplaceInstallResult,
+  MarketplaceReviewParams,
+  MarketplaceReviewResult,
+  MarketplaceRollbackParams,
+  MarketplaceRollbackResult,
   McpConfigData,
   McpServerEntry,
   PrivacyOverviewData,
@@ -30,6 +38,10 @@ export const SETTINGS_RPC_METHODS = [
   "skillsDelete",
   "extensionsList",
   "extensionsUpdate",
+  "marketplaceCatalog",
+  "marketplaceReview",
+  "marketplaceInstall",
+  "marketplaceRollback",
   "settingsExport",
   "settingsImport",
   "settingsVoiceTranscribe"
@@ -93,6 +105,22 @@ export interface SettingsRpcSchema {
       enabled?: boolean;
     };
     result: ExtensionsListData;
+  };
+  marketplaceCatalog: {
+    params: MarketplaceCatalogParams;
+    result: MarketplaceCatalogResult;
+  };
+  marketplaceReview: {
+    params: MarketplaceReviewParams;
+    result: MarketplaceReviewResult;
+  };
+  marketplaceInstall: {
+    params: MarketplaceInstallParams;
+    result: MarketplaceInstallResult;
+  };
+  marketplaceRollback: {
+    params: MarketplaceRollbackParams;
+    result: MarketplaceRollbackResult;
   };
   settingsExport: {
     params: { cwd: string; includeSessions?: boolean };

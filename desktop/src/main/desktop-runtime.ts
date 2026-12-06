@@ -8,6 +8,7 @@ import { AgentBridge } from "./agent-bridge.js";
 import { BrowserManager } from "./browser-manager.js";
 import * as backgroundOps from "./desktop-runtime/background-tasks.js";
 import * as checkpointOps from "./desktop-runtime/checkpoint-ops.js";
+import * as marketplaceOps from "./desktop-runtime/marketplace-ops.js";
 import { AgentNotificationDispatcher } from "./desktop-runtime/notification-helpers.js";
 import * as projectOps from "./desktop-runtime/project-session-handlers.js";
 import { createDesktopRpcHandlers } from "./desktop-runtime/rpc-handlers.js";
@@ -796,6 +797,10 @@ export class DesktopRuntime implements DesktopRpcApi {
   tasksGet = (params: Parameters<DesktopRpcApi["tasksGet"]>[0]) => tasksOps.tasksGetOperation(this.getTasksOpsContext(), params);
   tasksUpdate = (params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]) => tasksOps.tasksUpdateOperation(this.getTasksOpsContext(), params);
   tasksClear = (params: Parameters<DesktopRpcApi["tasksClear"]>[0]) => tasksOps.tasksClearOperation(this.getTasksOpsContext(), params);
+  marketplaceCatalog = (params: Parameters<DesktopRpcApi["marketplaceCatalog"]>[0]) => marketplaceOps.marketplaceCatalogOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
+  marketplaceReview = (params: Parameters<DesktopRpcApi["marketplaceReview"]>[0]) => marketplaceOps.marketplaceReviewOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
+  marketplaceInstall = (params: Parameters<DesktopRpcApi["marketplaceInstall"]>[0]) => marketplaceOps.marketplaceInstallOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
+  marketplaceRollback = (params: Parameters<DesktopRpcApi["marketplaceRollback"]>[0]) => marketplaceOps.marketplaceRollbackOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
 
   private getCheckpointOpsContext(): checkpointOps.CheckpointOpsContext {
     return { repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth };
