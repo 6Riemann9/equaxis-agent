@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { listPendingApprovals } from "../approval-queue.mjs";
+import { evaluateSubscriptionRoute, inferEventSeverity, normalizeSeverity } from "../companion-notify/audit.mjs";
 
 export const DEFAULT_MAX_SSE_CLIENTS = 32;
 export const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
@@ -69,10 +70,14 @@ export function createSseHub({
     };
   }
 
-  function broadcastGlobal(event, data) {
+  function broadcastGlobal(event, data, severity = null) {
     if (closed || globalClients.size === 0) return;
     const frame = formatSseFrame(event, data);
     for (const client of [...globalClients]) {
+      if (client.subscription && severity) {
+        const verdict = evaluateSubscriptionRoute(severity, client.subscription, data);
+        if (!verdict.deliver) continue;
+      }
       client.write(frame);
     }
   }
@@ -94,15 +99,21 @@ export function createSseHub({
     for (const [taskId, info] of next.taskMap) {
       const prev = globalSnapshot.taskMap.get(taskId);
       if (!prev || prev.signature !== info.signature) {
+        const severity = info.task.status === "failed"
+          ? "critical"
+          : info.task.status === "done" || info.task.status === "cancelled"
+            ? "info"
+            : "debug";
         broadcastGlobal("task", {
           id: info.task.id,
           teammateId: info.task.teammateId,
           teammate: teammateById.get(info.task.teammateId) ?? null,
           status: info.task.status,
+          severity,
           instruction: info.task.instruction,
           error: info.task.error ?? null,
           finishedAt: info.task.finishedAt ?? null
-        });
+        }, severity);
       }
     }
 
@@ -110,19 +121,22 @@ export function createSseHub({
       const delta = Math.min(50, next.feedCount - globalSnapshot.feedCount);
       const fresh = store.readFeed(delta);
       for (const entry of fresh) {
-        broadcastGlobal("feed", entry);
+        const sev = inferEventSeverity(entry);
+        broadcastGlobal("feed", entry, sev);
         if (entry?.kind === "budget_exceeded") {
-          broadcastGlobal("budget", entry);
+          broadcastGlobal("budget", entry, "critical");
         }
       }
     }
 
     if (next.approvalKey !== globalSnapshot.approvalKey) {
-      broadcastGlobal("approvals", { pending: next.pendingApprovals });
+      const sev = next.pendingApprovals.length > 0 ? "action_required" : "info";
+      broadcastGlobal("approvals", { pending: next.pendingApprovals, severity: sev }, sev);
     }
 
     if (next.budgetKey !== globalSnapshot.budgetKey && next.budget) {
-      broadcastGlobal("budget", next.budget);
+      const exceeded = next.budget.teamExceeded || (next.budget.teammates ?? []).some((t) => t.exceeded);
+      broadcastGlobal("budget", next.budget, exceeded ? "critical" : "info");
     }
 
     globalSnapshot = next;
@@ -143,7 +157,7 @@ export function createSseHub({
     }
   }
 
-  function openSseConnection(req, res, { isGlobal = false, onClose = null } = {}) {
+  function openSseConnection(req, res, { isGlobal = false, onClose = null, subscription = null } = {}) {
     if (closed || sseClients.size >= sseLimit) return null;
     req.socket?.setKeepAlive?.(true);
     req.socket?.setTimeout?.(0);
@@ -168,6 +182,14 @@ export function createSseHub({
     heartbeat.unref?.();
 
     const client = {
+      subscription: subscription && typeof subscription === "object"
+        ? {
+            minSeverity: normalizeSeverity(subscription.minSeverity, "debug"),
+            quiet: Boolean(subscription.quiet),
+            severities: Array.isArray(subscription.severities) && subscription.severities.length ? subscription.severities : null,
+            bypassSeverities: Array.isArray(subscription.bypassSeverities) ? subscription.bypassSeverities : ["critical"]
+          }
+        : null,
       isClosed() {
         return cleaned || closed || res.destroyed || res.writableEnded;
       },

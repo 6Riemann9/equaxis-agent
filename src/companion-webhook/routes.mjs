@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { listApprovalHistory, listPendingApprovals, writeApprovalDecision } from "../approval-queue.mjs";
+import { listApprovalHistory, listPendingApprovals, readApprovalDecision, writeApprovalDecision } from "../approval-queue.mjs";
 import { artifactDiff, buildTaskPatch, readManifest, resolveArtifactFile, revertTask } from "../companion-artifacts.mjs";
+import { EVENT_SEVERITIES, normalizeSeverity } from "../companion-notify.mjs";
 import { readStreamState } from "../companion-stream.mjs";
 import { parseDurationMs } from "../duration.mjs";
 import { readBody, sendJson } from "./http-helpers.mjs";
@@ -150,7 +151,26 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
   if (req.method === "GET" && url.pathname === "/events") {
     const denied = requireAdmin();
     if (denied) return denied;
-    const client = sseHub.openSseConnection(req, res, { isGlobal: true });
+    const minSevParam = url.searchParams.get("minSeverity");
+    const sevsParam = url.searchParams.get("severities");
+    const quietParam = url.searchParams.get("quiet");
+    const bypassParam = url.searchParams.get("bypass");
+    const hasFilter = Boolean(minSevParam || sevsParam || quietParam || bypassParam);
+    const subscription = hasFilter
+      ? {
+          minSeverity: normalizeSeverity(minSevParam, "info"),
+          quiet: quietParam === "1" || quietParam === "true",
+          severities: sevsParam
+            ? sevsParam.split(",").map((s) => normalizeSeverity(s, "")).filter(Boolean)
+            : null,
+          bypassSeverities: bypassParam !== null
+            ? (bypassParam === "none" || bypassParam === "off"
+              ? []
+              : bypassParam.split(",").map((s) => normalizeSeverity(s, "")).filter(Boolean))
+            : ["critical"]
+        }
+      : null;
+    const client = sseHub.openSseConnection(req, res, { isGlobal: true, subscription });
     if (!client) return sendJson(res, 503, { error: "too many active SSE connections" });
     client.write(formatSseFrame("connected", { at: new Date().toISOString() }));
     return res;
@@ -260,13 +280,44 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
     if (decision !== "approve" && decision !== "deny") {
       return sendJson(res, 400, { error: 'decision must be "approve" or "deny"' });
     }
-    const known = listPendingApprovals(projectRoot, traceDir).some((entry) => entry.requestId === approvalMatch[1])
-      || listApprovalHistory(projectRoot, traceDir, 200).some((entry) => entry.requestId === approvalMatch[1]);
+    const requestId = approvalMatch[1];
+    const clientDecisionId = typeof payload?.clientDecisionId === "string" && payload.clientDecisionId.trim()
+      ? payload.clientDecisionId.trim().slice(0, 128)
+      : null;
+    const existing = readApprovalDecision(projectRoot, traceDir, requestId);
+    if (existing) {
+      if (clientDecisionId && existing.clientDecisionId === clientDecisionId) {
+        return sendJson(res, 200, {
+          decided: true,
+          idempotent: true,
+          requestId,
+          decision: existing.decision,
+          clientDecisionId
+        });
+      }
+      return sendJson(res, 409, {
+        error: "approval already decided by another client",
+        conflict: true,
+        requestId,
+        decision: existing.decision,
+        existingDecision: existing.decision,
+        decidedAt: existing.decidedAt ?? null
+      });
+    }
+    const known = listPendingApprovals(projectRoot, traceDir).some((entry) => entry.requestId === requestId);
     if (!known) return sendJson(res, 404, { error: "unknown or expired approval request" });
-    writeApprovalDecision(projectRoot, traceDir, approvalMatch[1], decision);
-    log?.(`companion webhook: ${decision} decision for ${approvalMatch[1]}`);
+    writeApprovalDecision(projectRoot, traceDir, requestId, decision, {
+      clientDecisionId,
+      note: typeof payload?.note === "string" ? payload.note : undefined
+    });
+    log?.(`companion webhook: ${decision} decision for ${requestId}`);
     sseHub.pollGlobalEvents();
-    return sendJson(res, 200, { decided: true, requestId: approvalMatch[1], decision });
+    return sendJson(res, 200, {
+      decided: true,
+      requestId,
+      decision,
+      ...(clientDecisionId ? { clientDecisionId } : {})
+    });
   }
 
   const progressStreamMatch = req.method === "GET" && url.pathname.match(/^\/progress\/([A-Za-z0-9-]{1,64})\/stream$/);
@@ -391,6 +442,67 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
     const requested = Number(url.searchParams.get("n") ?? 50);
     const limit = Number.isFinite(requested) ? Math.min(200, Math.max(1, Math.floor(requested))) : 50;
     return sendJson(res, 200, { entries: store.readFeed(limit) });
+  }
+
+  if (req.method === "GET" && url.pathname === "/notifications/audit") {
+    const denied = requireAdmin();
+    if (denied) return denied;
+    const filter = {};
+    for (const key of [
+      "severity", "minSeverity", "channel", "outcome", "kind", "eventKind",
+      "teammate", "taskId", "auditId", "bypassed", "since", "until", "limit", "order"
+    ]) {
+      const val = url.searchParams.get(key);
+      if (val !== null && val !== "") filter[key] = val;
+    }
+    const entries = ctx.queryAudit ? ctx.queryAudit(filter) : [];
+    const chain = ctx.verifyAuditChain ? ctx.verifyAuditChain() : { valid: true };
+    return sendJson(res, 200, {
+      entries,
+      count: entries.length,
+      chainValid: Boolean(chain.valid)
+    });
+  }
+
+  if (req.method === "GET" && url.pathname === "/notifications/routing") {
+    const denied = requireAdmin();
+    if (denied) return denied;
+    return sendJson(res, 200, {
+      routing: ctx.getRouting ? ctx.getRouting() : null,
+      severities: EVENT_SEVERITIES
+    });
+  }
+
+  if (req.method === "POST" && url.pathname === "/notifications/routing") {
+    const denied = requireAdmin();
+    if (denied) return denied;
+    const raw = await readBody(req);
+    let payload;
+    try {
+      payload = JSON.parse(raw || "{}");
+    } catch {
+      return sendJson(res, 400, { error: "request body must be JSON" });
+    }
+    const routing = ctx.setRouting ? ctx.setRouting(payload, { persist: true }) : null;
+    return sendJson(res, 200, { ok: true, routing });
+  }
+
+  if (req.method === "POST" && url.pathname === "/notifications/dispatch") {
+    const denied = requireAdmin();
+    if (denied) return denied;
+    const raw = await readBody(req);
+    let payload;
+    try {
+      payload = JSON.parse(raw || "{}");
+    } catch {
+      return sendJson(res, 400, { error: "request body must be JSON" });
+    }
+    if (!payload?.kind || typeof payload.kind !== "string") {
+      return sendJson(res, 400, { error: "kind is required" });
+    }
+    const report = await ctx.notifier(payload);
+    sseHub.pollGlobalEvents();
+    return sendJson(res, 200, { ok: true, report });
   }
 
   if (req.method === "POST" && url.pathname === "/routine") {

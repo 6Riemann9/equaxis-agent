@@ -27,30 +27,60 @@ function closePanel() {
 }
 
 async function loadApprovals() {
-  try { renderApprovals(await api("/approvals")); }
-  catch (error) { $("panel-body").innerHTML = '<p class="muted">' + esc(error.message) + "</p>"; }
+  try {
+    const payload = await api("/approvals");
+    saveApprovalsCache(payload);
+    renderApprovals(payload);
+  } catch (error) {
+    const cached = readApprovalsCache();
+    if ((cached.pending || []).length || getOfflineQueue().list().length) {
+      renderApprovals(cached);
+    } else {
+      $("panel-body").innerHTML = buildOfflineApprovalHtml({ pending: [], queueState: getOfflineQueue().getState(), online: state.online })
+        + '<p class="muted">' + esc(error.message) + "</p>";
+    }
+  }
 }
 
 function renderApprovals(payload) {
   const pending = (payload && payload.pending) || [];
   const history = (payload && payload.history) || [];
+  const oq = getOfflineQueue();
+  const qState = oq.getState();
+  const queuedByReq = new Map((qState.items || []).map((item) => [item.requestId, item]));
   const body = $("panel-body");
+  const queueBox = buildOfflineApprovalHtml({ pending, queueState: qState, online: oq.isOnline() });
   if (!pending.length) {
-    body.innerHTML = '<p class="muted">Nothing waiting. High-risk teammate actions park here until you decide.</p>'
+    body.innerHTML = queueBox
+      + '<p class="muted">Nothing waiting. High-risk teammate actions park here until you decide.</p>'
       + (history.length ? '<h4 class="muted">recent decisions</h4>' + history.slice(0, 8).map((entry) =>
-        '<div class="card"><div class="row2"><span>' + esc(entry.requestId.slice(0, 8)) + "</span><span class=\\"muted\\" style=\\"margin-left:auto\\">" + esc(entry.decision) + "</span></div></div>").join("") : "");
+        '<div class="card"><div class="row2"><span>' + esc(entry.requestId.slice(0, 8)) + '</span><span class="muted" style="margin-left:auto">' + esc(entry.decision) + "</span></div></div>").join("") : "");
     return;
   }
-  body.innerHTML = pending.map((request) =>
-    '<div class="card"><div class="row2"><strong>' + esc(request.toolName) + "</strong>"
-    + '<span class="muted" style="margin-left:auto">' + esc(Math.round((request.ageMs || 0) / 1000)) + "s ago</span></div>"
-    + '<div class="reason">' + esc(request.reason) + "</div>"
-    + (request.summary ? "<pre>" + esc(String(request.summary).slice(0, 1200)) + "</pre>" : "")
-    + '<div class="actions">'
-    + '<button class="approve primary" data-id="' + esc(request.requestId) + '">Approve</button>'
-    + '<button class="deny danger" data-id="' + esc(request.requestId) + '">Deny</button>'
-    + "</div></div>"
-  ).join("");
+  body.innerHTML = queueBox + pending.map((request) => {
+    const staged = queuedByReq.get(request.requestId);
+    const diffText = request.diff || request.patch || "";
+    const diffKey = "apr-" + request.requestId;
+    if (diffText && !state.diffViews[diffKey]) {
+      const parsed = __companionHunkDiff.parseUnifiedDiff(diffText);
+      state.diffViews[diffKey] = { parsed, state: __companionHunkDiff.createHunkDiffState(parsed) };
+    }
+    const diffHtml = diffText && state.diffViews[diffKey]
+      ? '<div class="diff-host" data-diff-key="' + esc(diffKey) + '" style="margin-top:8px">'
+        + __companionHunkDiff.renderHunkDiffHtml(state.diffViews[diffKey].parsed, { state: state.diffViews[diffKey].state })
+        + "</div>"
+      : "";
+    return '<div class="card"><div class="row2"><strong>' + esc(request.toolName) + "</strong>"
+      + (staged ? '<span class="hdiff-badge warn">' + esc("queued: " + staged.decision) + "</span>" : "")
+      + '<span class="muted" style="margin-left:auto">' + esc(Math.round((request.ageMs || 0) / 1000)) + "s ago</span></div>"
+      + '<div class="reason">' + esc(request.reason) + "</div>"
+      + (request.summary ? "<pre>" + esc(String(request.summary).slice(0, 1200)) + "</pre>" : "")
+      + diffHtml
+      + '<div class="actions">'
+      + '<button class="approve primary" data-id="' + esc(request.requestId) + '">Approve</button>'
+      + '<button class="deny danger" data-id="' + esc(request.requestId) + '">Deny</button>'
+      + "</div></div>";
+  }).join("");
 }
 
 async function loadRoutines() {
@@ -255,12 +285,20 @@ async function showFiles(taskId) {
     host.innerHTML = '<div class="card" style="padding:8px 10px">' + (rows.join("") || '<span class="muted">no file changes</span>') + "</div>"
       + '<div class="actions" style="display:flex;gap:8px;margin-top:8px">'
       + '<a class="chip" href="/patch/' + encodeURIComponent(taskId) + '">patch</a>'
+      + '<button class="ghost patch-diff-btn" data-id="' + esc(taskId) + '">review diff</button>'
       + '<button class="ghost danger revert-task" data-id="' + esc(taskId) + '">revert task</button>'
       + "</div>"
       + '<div class="diff" id="diff-' + esc(taskId) + '" hidden></div>';
   } catch (error) {
     host.innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
   }
+}
+
+function renderDiffViewIntoBox(box, diffKey, parsed) {
+  const diffState = __companionHunkDiff.createHunkDiffState(parsed);
+  state.diffViews[diffKey] = { parsed, state: diffState };
+  box.innerHTML = '<div class="diff-host" data-diff-key="' + esc(diffKey) + '">'
+    + __companionHunkDiff.renderHunkDiffHtml(parsed, { state: diffState }) + "</div>";
 }
 
 async function showDiff(taskId, relPath) {
@@ -270,11 +308,24 @@ async function showDiff(taskId, relPath) {
   box.textContent = "loading…";
   try {
     const diff = await api("/artifact/" + encodeURIComponent(taskId) + "/diff?path=" + encodeURIComponent(relPath));
-    box.innerHTML = (diff.hunks || []).map((hunk) => {
-      const cls = hunk.type === "added" ? "a" : hunk.type === "removed" ? "r" : "c";
-      const sign = hunk.type === "added" ? "+" : hunk.type === "removed" ? "-" : " ";
-      return '<span class="' + cls + '">' + esc(sign + " " + hunk.text) + "</span>";
-    }).join(NL);
+    const parsed = __companionHunkDiff.fromArtifactDiff(diff);
+    renderDiffViewIntoBox(box, "diff-" + taskId + "-" + relPath, parsed);
+  } catch (error) {
+    box.textContent = error.message;
+  }
+}
+
+async function showTaskPatchDiff(taskId) {
+  const box = document.getElementById("diff-" + taskId);
+  if (!box) return;
+  box.hidden = false;
+  box.textContent = "loading…";
+  try {
+    const res = await fetch("/patch/" + encodeURIComponent(taskId), { headers: { authorization: "Bearer " + token() } });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const patchText = await res.text();
+    const parsed = __companionHunkDiff.parseUnifiedDiff(patchText);
+    renderDiffViewIntoBox(box, "patch-" + taskId, parsed);
   } catch (error) {
     box.textContent = error.message;
   }
