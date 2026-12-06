@@ -434,15 +434,6 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     }
   }
 
-  if (config.reliability.eval !== undefined) {
-    assertRecord(config.reliability.eval, configPath, "reliability.eval");
-    for (const field of ["cohort", "versionId"]) {
-      if (config.reliability.eval[field] !== undefined && (typeof config.reliability.eval[field] !== "string" || config.reliability.eval[field].includes("\0"))) {
-        throw configError(configPath, `reliability.eval.${field}`, "must be a string");
-      }
-    }
-  }
-
   if (config.reliability.promptInjection !== undefined) {
     const piCfg = config.reliability.promptInjection;
     assertRecord(piCfg, configPath, "reliability.promptInjection");

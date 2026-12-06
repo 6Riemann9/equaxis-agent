@@ -11,9 +11,11 @@ const PROTOCOL_SUBPATH_FILES = Object.freeze({
   "#protocol/memory-port": "memory-port.mjs",
   "#protocol/path-safety": "path-safety.mjs",
   "#protocol/permission": "permission.mjs",
+  "#protocol/pr-core": "pr-core.mjs",
   "#protocol/prompt-injection": "prompt-injection.mjs",
   "#protocol/sandbox-spec": "sandbox-spec.mjs",
   "#protocol/secrets": "secrets.mjs",
+  "#protocol/ssh-core": "ssh-core.mjs",
   "#protocol/telemetry": "telemetry.mjs",
   "#protocol/teleport": "teleport.mjs"
 });

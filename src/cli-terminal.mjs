@@ -318,3 +318,70 @@ export function renderErrorBox(title, detail, nextSteps = [], caps = detectTermi
     caps
   });
 }
+
+export const STATUS_SYMBOLS = Object.freeze({ ok: "✓", warn: "!", error: "✗", info: "›" });
+
+/** 终端与 Pi TUI 共用的语义色名称表。 */
+export const SEMANTIC_COLORS = Object.freeze([
+  "accent", "success", "warning", "error", "info", "dim", "borderMuted"
+]);
+
+const PI_VALID_FG_TOKENS = new Set([
+  "accent", "border", "borderAccent", "borderMuted", "success", "error", "warning",
+  "muted", "dim", "text", "thinkingText", "toolTitle", "toolOutput",
+  "mdHeading", "mdLink", "mdLinkUrl", "mdCode", "mdCodeBlock", "mdQuote",
+  "toolDiffAdded", "toolDiffRemoved", "toolDiffContext", "bashMode"
+]);
+const PI_FG_TOKEN_ALIAS = Object.freeze({ info: "mdLink", brand: "accent" });
+
+function resolveSafeThemeToken(name) {
+  const key = String(name ?? "");
+  const mapped = PI_FG_TOKEN_ALIAS[key] ?? key;
+  return PI_VALID_FG_TOKENS.has(mapped) ? mapped : "text";
+}
+
+function uiSymbolFor(level) {
+  return STATUS_SYMBOLS[String(level ?? "")] ?? STATUS_SYMBOLS.info;
+}
+
+function uiColorFor(level) {
+  return level === "ok" ? "success" : level === "warn" ? "warning" : level === "error" ? "error" : "info";
+}
+
+/**
+ * 构建统一终端 UI 样式工具包（同时兼容 ANSI-256 彩色输出与 Pi TUI Theme）。
+ */
+export function makeUiKit({ color = true, theme = null } = {}) {
+  const ansi = (name, text) => `\x1b[38;5;${TWILIGHT_PALETTE[name]?.ansi256 ?? TWILIGHT_PALETTE.info.ansi256}m${text}\x1b[0m`;
+  const paint = (name, text) => {
+    if (theme) {
+      const safeToken = resolveSafeThemeToken(name);
+      try {
+        return theme.fg(safeToken, String(text ?? ""));
+      } catch {
+        // catch-ok: 当上游 Pi Theme 缺少或拒绝某语义色令牌时降级输出纯文本，防止整屏崩溃
+        return String(text ?? "");
+      }
+    }
+    return color ? ansi(name, text) : String(text);
+  };
+  return {
+    colored: color,
+    theme: theme ?? null,
+    paint,
+    bold: (text) => (theme ? theme.bold(text) : color ? `\x1b[1m${text}\x1b[0m` : String(text)),
+    section: (title) => paint("accent", `── ${title}`),
+    badge: (label, level) => paint(uiColorFor(level), `[ ${label} ]`),
+    status: (level, text) => `${paint(uiColorFor(level), uiSymbolFor(level))} ${text}`,
+    symbol: uiSymbolFor,
+    kv: (key, value) => `${String(key).padEnd(12)}${value}`,
+    rule: (char, width) => String(char).repeat(Math.max(0, Number(width) || 0)),
+    onOff: (enabled) => `[ ${enabled ? "ON" : "OFF"} ]`,
+    healthBadge: (ok) => `[ ${ok ? "READY" : "FAIL"} ]`
+  };
+}
+
+/** 快捷构造 ANSI 终端 UI 工具包。 */
+export function ansiKit(colored) {
+  return makeUiKit({ color: Boolean(colored) });
+}

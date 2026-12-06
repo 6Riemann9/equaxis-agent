@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createResultMiddleware, validateToolResult } from "../src/result-middleware.mjs";
-import { CONTRACT_PIPELINE_SYMBOL } from "../src/tool-contract.mjs";
+import {
+  CONTRACT_PIPELINE_SYMBOL,
+  createResultMiddleware,
+  validateToolResult
+} from "../src/tool-contract.mjs";
 
 test("distinguishes transport success from semantically complete result", () => {
   const contract = { required: ["ok", "data.findings"], nonEmptyArrays: ["data.findings"] };
