@@ -1,6 +1,7 @@
 import { enA11y } from "./a11y";
 import { enChat } from "./chat";
 import { enCommon } from "./common";
+import { enEvalBench } from "./eval-bench";
 import { enHooks } from "./hooks";
 import { enPreview } from "./preview";
 import { enProjects } from "./projects";
@@ -16,13 +17,15 @@ export const enMessages = {
   ...enPreview,
   ...enHooks,
   ...enSettings,
-  ...enProjects
+  ...enProjects,
+  ...enEvalBench
 } as const satisfies Record<keyof typeof zhMessages, string>;
 
 export {
   enA11y,
   enChat,
   enCommon,
+  enEvalBench,
   enHooks,
   enPreview,
   enProjects,

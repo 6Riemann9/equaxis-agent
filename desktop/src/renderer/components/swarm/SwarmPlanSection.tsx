@@ -5,7 +5,7 @@ import { translate, type Locale } from "../../lib/i18n";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
-export type SwarmViewTab = "overview" | "board" | "members" | "graph";
+export type SwarmViewTab = "overview" | "board" | "members" | "graph" | "timeline";
 
 /** Swarm 看板顶部状态总览栏与四视图导航 Tab */
 export const SwarmOverviewHeader: React.FC<{
@@ -28,7 +28,8 @@ export const SwarmOverviewHeader: React.FC<{
     { id: "overview", label: isZh ? "概览" : "Overview" },
     { id: "board", label: isZh ? "消息板" : "Board", count: boardCount },
     { id: "members", label: isZh ? "成员" : "Members", count: totalCount + 1 },
-    { id: "graph", label: isZh ? "关系图" : "Graph" }
+    { id: "graph", label: isZh ? "关系图" : "Graph" },
+    { id: "timeline", label: translate(locale, "evalBench.tabTimeline") }
   ];
 
   return (
