@@ -34,6 +34,7 @@ export * from "./protocol/projects.js";
 export * from "./protocol/pty.js";
 export * from "./protocol/session.js";
 export * from "./protocol/settings.js";
+export * from "./protocol/ssh-workspace.js";
 export * from "./protocol/swarm.js";
 export * from "./protocol/todos.js";
 export * from "./protocol/updates-browser.js";

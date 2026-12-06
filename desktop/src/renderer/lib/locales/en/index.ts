@@ -7,6 +7,7 @@ import { enCommon } from "./common";
 import { enDiagnostics } from "./diagnostics";
 import { enEvalBench } from "./eval-bench";
 import { enHooks } from "./hooks";
+import { enM18NetworkSsh } from "./m18-network-ssh";
 import { enPreview } from "./preview";
 import { enProjects } from "./projects";
 import { enSettings } from "./settings";
@@ -28,6 +29,7 @@ export const enMessages = {
   ...enChatTools,
   ...enPreview,
   ...enHooks,
+  ...enM18NetworkSsh,
   ...enSettings,
   ...enSxSettings,
   ...enSxSidebar,
@@ -47,6 +49,7 @@ export {
   enDiagnostics,
   enEvalBench,
   enHooks,
+  enM18NetworkSsh,
   enPreview,
   enProjects,
   enSettings,

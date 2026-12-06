@@ -36,6 +36,7 @@ import type { PrService } from "./pr-service.js";
 import type { DesktopScheduleRunner } from "./schedule-runner.js";
 import { SessionIndexService } from "./session-index-service.js";
 import { defaultStartupTracer, type StartupTracer } from "./startup-trace.js";
+import { SshWorkspaceManager } from "./ssh-workspace-manager.js";
 import { TeleportService } from "./teleport-service.js";
 
 export type { DesktopRpcMethod, DesktopRuntimeOptions, EquaxisAutoUpdaterOptions };
@@ -57,6 +58,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   readonly scheduleRunner: DesktopScheduleRunner;
   readonly prService: PrService;
   readonly teleportService: TeleportService;
+  readonly sshWorkspaceManager: SshWorkspaceManager;
 
   private readonly paths: ResolvedRuntimePaths;
   private readonly workspaceAuth: WorkspaceAuthManager;
@@ -108,6 +110,7 @@ export class DesktopRuntime implements DesktopRpcApi {
       legacyFetchImpl: options.notificationFetchImpl,
       updaterInstallDeps: options.updaterInstallDeps
     });
+    this.sshWorkspaceManager = new SshWorkspaceManager({ sshConfigFile: this.paths.sshConfigFile, transport: options.sshWorkspaceTransport, repoRoot: this.repoRoot });
 
     this.nativeClient = new NativeClient({ desktopRoot: this.desktopRoot, repoRoot: this.repoRoot });
     this.services = new EquaxisServices({ repoRoot: this.repoRoot });
@@ -526,6 +529,10 @@ export class DesktopRuntime implements DesktopRpcApi {
   async sshHostsList(): Promise<P.SshHostEntry[]> {
     return workspaceOps.sshHostsListOperation(this.contexts.getWorkspaceOpsContext());
   }
+  sshWorkspaceConnect = (params: P.SshWorkspaceConnectParams) => this.sshWorkspaceManager.connect(params);
+  sshWorkspaceDisconnect = (params?: { reason?: string }) => this.sshWorkspaceManager.disconnect(params);
+  sshWorkspaceStatus = (params?: { checkHealth?: boolean }) => this.sshWorkspaceManager.getStatus(params);
+  sshWorkspaceListFiles = (params?: P.SshWorkspaceListFilesParams) => this.sshWorkspaceManager.listRemoteFiles(params);
 
   async scheduledList(params: { cwd: string }): Promise<P.ScheduledTaskItem[]> {
     return await workspaceOps.scheduledListOperation(this.contexts.getWorkspaceOpsContext(), params);
@@ -831,6 +838,7 @@ export class DesktopRuntime implements DesktopRpcApi {
       this.agentBridge.dispose({ detachOnly }),
       this.previewManager.dispose(),
       this.browserManager.dispose(),
+      this.sshWorkspaceManager.dispose(),
       this.sessionIndexService.dispose(),
       this.nativeClient.dispose()
     ]);
