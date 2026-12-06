@@ -488,6 +488,24 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮�
     "settings",
     "SystemAndDevTabs.tsx"
   );
+  const sysTabPath = path.join(
+    desktopRoot,
+    "src",
+    "renderer",
+    "components",
+    "settings",
+    "system",
+    "SystemTab.tsx"
+  );
+  const devTabPath = path.join(
+    desktopRoot,
+    "src",
+    "renderer",
+    "components",
+    "settings",
+    "system",
+    "DeveloperTab.tsx"
+  );
   const sysUpdatePath = path.join(
     desktopRoot,
     "src",
@@ -504,6 +522,15 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮�
     "settings",
     "CustomizeTabs.tsx"
   );
+  const customizeNoticePath = path.join(
+    desktopRoot,
+    "src",
+    "renderer",
+    "components",
+    "settings",
+    "customize",
+    "SavedNoticeBanner.tsx"
+  );
   const hooksPanelPath = path.join(
     desktopRoot,
     "src",
@@ -513,10 +540,13 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮�
     "HooksOrchestratorPanel.tsx"
   );
 
-  const sysDevSrc = fs.readFileSync(sysDevPath, "utf8");
+  const sysDevBarrelSrc = fs.readFileSync(sysDevPath, "utf8");
+  const sysTabSrc = fs.readFileSync(sysTabPath, "utf8");
+  const devTabSrc = fs.readFileSync(devTabPath, "utf8");
+  const sysDevSrc = `${sysDevBarrelSrc}\n${sysTabSrc}\n${devTabSrc}`;
   const sysUpdateSrc = fs.readFileSync(sysUpdatePath, "utf8");
   const combinedSysSrc = `${sysDevSrc}\n${sysUpdateSrc}`;
-  const customizeSrc = fs.readFileSync(customizePath, "utf8");
+  const customizeSrc = `${fs.readFileSync(customizePath, "utf8")}\n${fs.readFileSync(customizeNoticePath, "utf8")}`;
   const hooksSrc = fs.readFileSync(hooksPanelPath, "utf8");
 
   assert.match(sysDevSrc, /systemCheckUpdates\(\{\s*channel:\s*updateChannel\s*\}\)/);
