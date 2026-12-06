@@ -10,6 +10,8 @@ import { enProjects } from "./projects";
 import { enSettings } from "./settings";
 import { enSxSettings } from "./sx-settings";
 import { enSxSidebar } from "./sx-sidebar";
+import { enVmModals } from "./vm-modals";
+import { enVmViews } from "./vm-views";
 import { enWorkspace } from "./workspace";
 import type { zhMessages } from "../zh";
 
@@ -26,7 +28,9 @@ export const enMessages = {
   ...enSxSettings,
   ...enSxSidebar,
   ...enProjects,
-  ...enEvalBench
+  ...enEvalBench,
+  ...enVmViews,
+  ...enVmModals
 } as const satisfies Record<keyof typeof zhMessages, string>;
 
 export {
@@ -42,5 +46,7 @@ export {
   enSettings,
   enSxSettings,
   enSxSidebar,
+  enVmModals,
+  enVmViews,
   enWorkspace
 };

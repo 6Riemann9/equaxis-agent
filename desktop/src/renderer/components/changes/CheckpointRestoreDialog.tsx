@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, FileCode2, History, MessageSquareWarning, RotateCcw, Trash2, Undo2, X } from "lucide-react";
-import { useT } from "../../lib/i18n";
+import { createTranslator, useT, type Locale } from "../../lib/i18n";
 import { formatCheckpointTime, type CheckpointRestorePreview } from "./ChangesDiffHelpers";
 
 const DEFAULT_VISIBLE_FILE_LIMIT = 12;
 
-export interface CheckpointRestoreDialogProps {
+export interface CheckpointRestoreDialogProps extends Partial<{ isZh: boolean }> {
   preview: CheckpointRestorePreview | null;
-  isZh: boolean;
+  locale?: Locale;
   restoring: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -18,7 +18,7 @@ interface PreviewFileListProps {
   emptyText: string;
   expanded: boolean;
   onToggleExpand: () => void;
-  isZh: boolean;
+  locale: Locale;
   dangerTone?: boolean;
 }
 
@@ -28,10 +28,10 @@ const PreviewFileList: React.FC<PreviewFileListProps> = ({
   emptyText,
   expanded,
   onToggleExpand,
-  isZh,
+  locale,
   dangerTone = false
 }) => {
-  const t = useT(isZh ? "zh" : "en");
+  const t = createTranslator(locale);
   if (files.length === 0) {
     return <p className="mt-1 text-[11px] text-[var(--text-muted)]">{emptyText}</p>;
   }
@@ -76,11 +76,17 @@ const PreviewFileList: React.FC<PreviewFileListProps> = ({
 export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = ({
   preview,
   isZh,
+  locale,
   restoring,
   onCancel,
   onConfirm
 }) => {
-  const t = useT(isZh ? "zh" : "en");
+  const storeT = useT();
+  let resolvedLocale: Locale = storeT.locale;
+  if (locale) resolvedLocale = locale;
+  else if (isZh === true) resolvedLocale = "zh";
+  else if (isZh === false) resolvedLocale = "en";
+  const t = createTranslator(resolvedLocale);
   const [showAllRestored, setShowAllRestored] = useState(false);
   const [showAllDeleted, setShowAllDeleted] = useState(false);
 
@@ -177,7 +183,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
               emptyText={t("checkpoint.noFilesToRestore")}
               expanded={showAllRestored}
               onToggleExpand={() => setShowAllRestored(true)}
-              isZh={isZh}
+              locale={t.locale}
             />
           </div>
 
@@ -214,7 +220,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
               emptyText={t("checkpoint.noFilesToDelete")}
               expanded={showAllDeleted}
               onToggleExpand={() => setShowAllDeleted(true)}
-              isZh={isZh}
+              locale={t.locale}
               dangerTone={deletedFiles.length > 0}
             />
           </div>

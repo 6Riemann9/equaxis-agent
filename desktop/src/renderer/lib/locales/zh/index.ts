@@ -10,6 +10,8 @@ import { zhProjects } from "./projects";
 import { zhSettings } from "./settings";
 import { zhSxSettings } from "./sx-settings";
 import { zhSxSidebar } from "./sx-sidebar";
+import { zhVmModals } from "./vm-modals";
+import { zhVmViews } from "./vm-views";
 import { zhWorkspace } from "./workspace";
 
 export const zhMessages = {
@@ -25,7 +27,9 @@ export const zhMessages = {
   ...zhSxSettings,
   ...zhSxSidebar,
   ...zhProjects,
-  ...zhEvalBench
+  ...zhEvalBench,
+  ...zhVmViews,
+  ...zhVmModals
 } as const;
 
 export {
@@ -41,5 +45,7 @@ export {
   zhSettings,
   zhSxSettings,
   zhSxSidebar,
+  zhVmModals,
+  zhVmViews,
   zhWorkspace
 };

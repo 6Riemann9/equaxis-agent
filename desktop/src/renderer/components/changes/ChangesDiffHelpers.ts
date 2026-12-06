@@ -14,6 +14,7 @@ import type {
 } from "@shared/rpc/domains/git";
 import { getDesktopClient } from "../../lib/client";
 import { shouldAutoCollapseDiffFile } from "../../lib/diff-limits";
+import { translate, type Locale } from "../../lib/i18n";
 import { commitSessionCacheUpdate } from "../../store/slices/session-cache-helpers";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
@@ -343,7 +344,9 @@ export function resolveEffectiveFileListPosition(
 
 /** 格式化文件列表位置标签文本 */
 export function formatFileListPosLabel(fileListPos: FileListPosition, isZh: boolean): string {
-  if (fileListPos === "auto") return isZh ? "自动" : "Automatic";
-  if (fileListPos === "left") return isZh ? "左侧" : "Left";
-  return isZh ? "右侧" : "Right";
+  let locale: Locale = "en";
+  if (isZh) locale = "zh";
+  if (fileListPos === "auto") return translate(locale, "vm.diffHelper.posAuto");
+  if (fileListPos === "left") return translate(locale, "vm.diffHelper.posLeft");
+  return translate(locale, "vm.diffHelper.posRight");
 }
