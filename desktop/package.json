@@ -166,7 +166,7 @@
     "@types/react-dom": "^19.1.0",
     "@types/ws": "^8.18.0",
     "@vitejs/plugin-react": "^4.4.0",
-    "electron": "^37.6.0",
+    "electron": "^42.11.16",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "lxgw-wenkai-screen-webfont": "^1.7.0",
