@@ -111,7 +111,7 @@ export interface GlobalSessionEntry extends DesktopSessionInfo {
 }
 
 export interface SessionExportResult {
-  format: "json" | "markdown";
+  format: "json" | "markdown" | "html";
   fileName: string;
   content: string;
   savedPath?: string;

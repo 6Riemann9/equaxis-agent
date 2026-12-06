@@ -20,6 +20,7 @@ import type {
 } from "../shared/protocol.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import { formatSessionHtmlExport, sanitizeExportFileSlug } from "./session-export-html.js";
 import {
   assertResolvableProjectProvider,
   readDefaultMainModel,
@@ -1019,21 +1020,13 @@ export function reassignSessionFileSafe(params: {
   return { newPath: destPath, newCwd: targetResolved };
 }
 
-function sanitizeExportFileSlug(raw: string): string {
-  const slug = raw
-    .trim()
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "-")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 64);
-  return slug || "session";
-}
-
 export function formatSessionExport(
   detail: SessionDetailPayload,
-  format: "json" | "markdown"
+  format: "json" | "markdown" | "html"
 ): SessionExportResult {
+  if (format === "html") {
+    return formatSessionHtmlExport(detail);
+  }
   const title = detail.session.name || detail.session.firstMessage || detail.session.id;
   const slug = sanitizeExportFileSlug(title);
   if (format === "json") {

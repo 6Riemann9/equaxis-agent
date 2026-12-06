@@ -1,5 +1,6 @@
 import { enA11y } from "./a11y";
 import { enChat } from "./chat";
+import { enChatTools } from "./chat-tools";
 import { enCommon } from "./common";
 import { enHooks } from "./hooks";
 import { enPreview } from "./preview";
@@ -13,6 +14,7 @@ export const enMessages = {
   ...enA11y,
   ...enWorkspace,
   ...enChat,
+  ...enChatTools,
   ...enPreview,
   ...enHooks,
   ...enSettings,
@@ -22,6 +24,7 @@ export const enMessages = {
 export {
   enA11y,
   enChat,
+  enChatTools,
   enCommon,
   enHooks,
   enPreview,
