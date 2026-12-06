@@ -255,8 +255,18 @@ test("security-utils 环回校验、头部防御、PID、脱敏与原子写读",
     false
   );
 
-  assert.equal(normalizeFsPathForCompare("C:\\Temp\\A/", "win32"), "c:\\temp\\a");
-  assert.equal(normalizeFsPathForCompare("/tmp/A", "linux"), path.resolve("/tmp/A"));
+  if (process.platform === "win32") {
+    assert.equal(normalizeFsPathForCompare("C:\\Temp\\A/", "win32"), "c:\\temp\\a");
+  } else {
+    assert.equal(
+      normalizeFsPathForCompare("/tmp/NonExistent-CaseMix/A", "win32"),
+      path.resolve("/tmp/NonExistent-CaseMix/A").toLowerCase()
+    );
+  }
+  assert.equal(
+    normalizeFsPathForCompare("/tmp/NonExistent-Sub/A", "linux"),
+    path.resolve("/tmp/NonExistent-Sub/A")
+  );
 
   assert.equal(
     detectContainerEnvironment({ platform: "linux", fileExists: (p) => p === "/.dockerenv" }),

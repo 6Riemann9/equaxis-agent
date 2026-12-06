@@ -477,10 +477,9 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, eval-
   assert.deepEqual(actionlint.needs, []);
   assert.equal(actionlint.runsOn, "ubuntu-latest");
   assert.equal(actionlint.timeoutMinutes, 5);
-  const actionlintInstall = actionlint.steps.find((s) => (s.uses ?? "").startsWith("taiki-e/install-action@"));
-  assert.ok(actionlintInstall, "verify.yml actionlint must install actionlint via taiki-e/install-action");
-  assert.equal(actionlintInstall.with.tool, "actionlint");
-  assert.ok(actionlint.steps.some((s) => (s.run ?? "").trim() === "actionlint"), "verify.yml actionlint must run actionlint");
+  const actionlintRunStep = actionlint.steps.find((s) => (s.run ?? "").includes("actionlint"));
+  assert.ok(actionlintRunStep, "verify.yml actionlint must install with checksum verification and run actionlint");
+  assert.ok(actionlintRunStep.run.includes("sha256sum -c"), "verify.yml actionlint download must verify SHA256 checksum");
 
   // 2. 拓扑依赖与条件门槛
   assert.deepEqual(core.needs, ["changes"]);
