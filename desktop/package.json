@@ -172,7 +172,7 @@
     "esbuild": "^0.25.0",
     "lxgw-wenkai-screen-webfont": "^1.7.0",
     "tailwindcss": "^4.1.0",
-    "typescript": "^5.8.0",
+    "typescript": "^7.0.2",
     "vite": "^6.2.0"
   },
   "overrides": {
