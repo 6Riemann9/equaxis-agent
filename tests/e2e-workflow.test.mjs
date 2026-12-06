@@ -25,7 +25,9 @@ test("desktop/package.json 与 playwright.config.ts 正确配置 Electron E2E �
   const pwConfig = readUtf8("desktop/playwright.config.ts");
   assert.match(pwConfig, /testDir\s*:\s*["']\.\/tests\/e2e["']/);
   assert.match(pwConfig, /workers\s*:\s*1\b/);
-  assert.match(pwConfig, /retries\s*:\s*process\.env\.CI\s*\?\s*1\s*:\s*0/);
+  assert.match(pwConfig, /retries\s*:\s*0\b/);
+  assert.match(pwConfig, /trace\s*:\s*["']retain-on-failure["']/);
+  assert.match(pwConfig, /screenshot\s*:\s*["']only-on-failure["']/);
   assert.match(pwConfig, /timeout\s*:/);
 });
 

@@ -7,10 +7,14 @@ export default defineConfig({
   testMatch: /.*\.spec\.(ts|mts|js|mjs)/,
   fullyParallel: false,
   workers: 1,
-  retries: process.env.CI ? 1 : 0,
+  retries: 0,
   timeout: process.env.CI ? 90_000 : 60_000,
   expect: {
     timeout: 15_000
+  },
+  use: {
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure"
   },
   reporter: "list",
   // 将 Playwright 临时产物写入系统临时目录，避免污染仓库工作树
