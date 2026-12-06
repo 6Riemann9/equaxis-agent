@@ -1635,5 +1635,5 @@ export interface BrowserConnectionTestResult {
   error?: string;
 }
 
-export type { BrowserNavigateResult, BrowserScreenshotResult } from "./browser-protocol.js";
+export type { BrowserNavigateResult, BrowserScreenshotResult } from "./browser-protocol.js"; export type { StartupTraceSnapshot, StartupTraceStageName, StartupTraceStageRecord, SystemDiagnosticsSnapshot } from "./protocol/diagnostics.js";
 export type { SessionForkParams, SessionForkResult, SessionReadRangeParams, SessionReadRangeResult, SessionRewindParams, SessionRewindResult, SessionSearchHit, SessionSearchMatchedField, SessionSearchParams, SessionSearchResult } from "./protocol/session-ops.js";

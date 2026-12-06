@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
+import { installStartupWarningFilter } from "./startup-trace.js";
 import { SessionIndexStore, type SessionIndexSyncResult } from "./session-index.js";
+
+installStartupWarningFilter();
 
 interface WorkerInitData {
   dbPath?: string;

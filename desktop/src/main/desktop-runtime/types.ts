@@ -15,6 +15,7 @@ import type {
   ScheduleExecutionResult
 } from "../schedule-runner.js";
 import type { TeleportService } from "../teleport-service.js";
+import type { StartupTracer } from "../startup-trace.js";
 import type { VoiceSttDeps } from "../voice-stt-service.js";
 import type { NodeSqliteModule } from "../session-index.js";
 
@@ -68,4 +69,5 @@ export interface DesktopRuntimeOptions {
   sessionIndexSqliteLoader?: () => NodeSqliteModule | null;
   sessionIndexWorkerPath?: string;
   autoStartSessionIndexWatcher?: boolean;
+  startupTracer?: StartupTracer;
 }

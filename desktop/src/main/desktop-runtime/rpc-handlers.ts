@@ -117,6 +117,8 @@ export function createDesktopRpcHandlers(
     backgroundTasksSnapshot: (params) => runtime.backgroundTasksSnapshot(params),
     backgroundApprovalResolve: (params) => runtime.backgroundApprovalResolve(params),
     agentEventsDelta: (params) => runtime.agentEventsDelta(params),
+    systemDiagnostics: () => runtime.systemDiagnostics(),
+    startupMarkRendererFirstPaint: (params) => runtime.startupMarkRendererFirstPaint(params),
     browserStatus: () => runtime.browserStatus(),
     browserDetect: () => runtime.browserDetect(),
     browserTestConnection: (params) => runtime.browserTestConnection(params),

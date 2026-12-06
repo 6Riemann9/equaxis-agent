@@ -26,23 +26,19 @@ function resolveManualChunk(id: string): string | undefined {
     return undefined;
   }
 
-  // Shiki 语法高亮：核心引擎归入 shiki chunk，语言/主题与内联 wasm 各自保持独立惰性 chunk
+  // Shiki 语法高亮：核心引擎与纯 JS 正则引擎归入 shiki chunk，收敛后的语言与主题各自按需拆分为惰性 chunk
   if (
     normalized.includes("/node_modules/@shikijs/langs/") ||
-    normalized.includes("/node_modules/@shikijs/themes/")
+    normalized.includes("/node_modules/@shikijs/themes/") ||
+    normalized.includes("/node_modules/shiki/dist/langs/") ||
+    normalized.includes("/node_modules/shiki/dist/themes/")
   ) {
     return undefined;
   }
   if (
-    normalized.includes("/node_modules/@shikijs/engine-oniguruma/dist/wasm-inlined") ||
-    normalized.includes("/node_modules/shiki/dist/wasm")
-  ) {
-    return "shiki-wasm";
-  }
-  if (
     normalized.includes("/node_modules/shiki/") ||
     normalized.includes("/node_modules/@shikijs/") ||
-    normalized.includes("/node_modules/vscode-oniguruma/")
+    normalized.includes("/node_modules/oniguruma-to-es/")
   ) {
     return "shiki";
   }
