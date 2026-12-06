@@ -6,7 +6,7 @@ import {
   AlertCircle,
   ArrowDown
 } from "lucide-react";
-import type { ChatMessage, DefaultTranscriptView } from "@shared/protocol";
+import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { resolveChatFileTarget } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
@@ -18,6 +18,12 @@ import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon } from "./NerdIcons";
 import { UserAvatar } from "./UserAvatar";
+import {
+  CopyMessageButton,
+  InlineApprovalsBar,
+  PlanConfirmCard,
+  SharedToolCard
+} from "./chat/ChatMessageShared";
 
 const ChatMarkdown: React.FC<{ text: string }> = ({ text }) => {
   const cwd = useDesktopStore((s) => s.cwd);
@@ -100,6 +106,14 @@ const ThinkingFold: React.FC<{
   const stickRef = useRef(true);
   const programmaticRef = useRef(false);
   const lastScrollTopRef = useRef(0);
+
+  useEffect(() => {
+    if (defaultView === "thinking" || defaultView === "verbose") {
+      setOpen(true);
+    } else if (!streaming) {
+      setOpen(false);
+    }
+  }, [defaultView, streaming]);
 
   useEffect(() => {
     if (open && streaming) {
@@ -236,8 +250,23 @@ const ChatMessageItem: React.FC<{
   isZh: boolean;
   widthClass: string;
   defaultView: DefaultTranscriptView;
+  verbosity: VerbosityMode;
   userAvatar: string;
-}> = ({ message, isZh, widthClass, defaultView, userAvatar }) => {
+  onExecuteAuto: () => void;
+  onExecuteStep: () => void;
+  onRefinePlan: () => void;
+}> = ({
+  message,
+  isZh,
+  widthClass,
+  defaultView,
+  verbosity,
+  userAvatar,
+  onExecuteAuto,
+  onExecuteStep,
+  onRefinePlan
+}) => {
+  const locale = isZh ? "zh" : "en";
   if (message.role === "system") {
     return (
       <div className={`mx-auto w-full ${widthClass}`}>
@@ -265,25 +294,28 @@ const ChatMessageItem: React.FC<{
   }
 
   return (
-    <div className={`mx-auto w-full ${widthClass}`}>
+    <div className={`group mx-auto w-full ${widthClass}`}>
       <div className="flex items-start gap-3">
         <div className="mt-0.5 shrink-0 text-[var(--text-primary)]">
           <EquaxisMark className="h-4.5 w-4.5" thinking={Boolean(message.streaming)} />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="mb-1.5 flex items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
-            <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
-            {message.modelLabel && (
-              <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                · {message.modelLabel}
-              </span>
-            )}
-            {message.streaming && (
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--status-ok)]">
-                <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                {isZh ? "生成中" : "Writing"}
-              </span>
-            )}
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
+              {message.modelLabel && (
+                <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                  · {message.modelLabel}
+                </span>
+              )}
+              {message.streaming && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--status-ok)]">
+                  <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+                  {isZh ? "生成中" : "Writing"}
+                </span>
+              )}
+            </div>
+            <CopyMessageButton text={message.text} isZh={isZh} />
           </div>
 
           {message.thinking && (
@@ -295,6 +327,14 @@ const ChatMessageItem: React.FC<{
             />
           )}
 
+          {message.tools && message.tools.length > 0 && (
+            <div className="mb-3 space-y-0.5">
+              {message.tools.map((t) => (
+                <SharedToolCard key={t.id} tool={t} verbosity={verbosity} />
+              ))}
+            </div>
+          )}
+
           {message.text ? (
             <ChatMarkdown text={message.text} />
           ) : (
@@ -303,6 +343,15 @@ const ChatMessageItem: React.FC<{
                 {isZh ? "正在组织回复…" : "Thinking…"}
               </div>
             )
+          )}
+
+          {message.planPending && !message.streaming && (
+            <PlanConfirmCard
+              locale={locale}
+              onExecuteAuto={onExecuteAuto}
+              onExecuteStep={onExecuteStep}
+              onRefinePlan={onRefinePlan}
+            />
           )}
         </div>
       </div>
@@ -315,6 +364,14 @@ export const ChatModeView: React.FC = () => {
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
+  const verbosity = useDesktopStore((s) => s.verbosity);
+  const approvals = useDesktopStore((s) => s.approvals);
+  const sessionApprovalRules = useDesktopStore((s) => s.sessionApprovalRules);
+  const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
+  const sendPrompt = useDesktopStore((s) => s.sendPrompt);
+  const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
+  const resolveApproval = useDesktopStore((s) => s.resolveApproval);
+  const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
   const transcriptWidth = useDesktopStore((s) => s.settings.code.transcriptWidth);
   const defaultTranscriptView = useDesktopStore((s) => s.settings.code.defaultTranscriptView);
@@ -325,6 +382,7 @@ export const ChatModeView: React.FC = () => {
   const isZh = locale === "zh";
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const outerStickRef = useRef(true);
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
@@ -413,6 +471,7 @@ export const ChatModeView: React.FC = () => {
     <ComposerBox
       mode="chat"
       showEnvBar={false}
+      textareaRef={composerTextareaRef}
       placeholder={isZh ? "输入问题..." : "Ask anything..."}
       onSubmitted={() => {
         outerStickRef.current = true;
@@ -483,7 +542,30 @@ export const ChatModeView: React.FC = () => {
                   isZh={isZh}
                   widthClass={widthClass}
                   defaultView={defaultTranscriptView}
+                  verbosity={verbosity}
                   userAvatar={userAvatar}
+                  onExecuteAuto={async () => {
+                    await setPermissionMode("acceptEdits");
+                    await sendPrompt(
+                      isZh
+                        ? "请按照以上计划自动应用全部变更。"
+                        : "Proceed with the plan and auto-accept edits."
+                    );
+                  }}
+                  onExecuteStep={async () => {
+                    await setPermissionMode("default");
+                    await sendPrompt(
+                      isZh
+                        ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
+                        : "Proceed step-by-step under Default approval mode."
+                    );
+                  }}
+                  onRefinePlan={() => {
+                    setComposerDraft(
+                      isZh ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n"
+                    );
+                    composerTextareaRef.current?.focus();
+                  }}
                 />
               </div>
             );
@@ -491,17 +573,29 @@ export const ChatModeView: React.FC = () => {
         </div>
       </div>
 
-      {showScrollBottom && (
-        <button
-          type="button"
-          onClick={scrollToBottom}
-          style={{ boxShadow: "var(--shadow-popover)" }}
-          className="absolute bottom-36 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface)]"
-        >
-          <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span>{isZh ? "回到底部" : "Jump to latest"}</span>
-        </button>
-      )}
+      {showScrollBottom && (() => {
+        const hasApprovalsBanner = approvals.length > 0 || sessionApprovalRules.length > 0;
+        const hasRunningBar = Boolean(activeSession?.isRunning);
+        const bottomClass =
+          hasApprovalsBanner && hasRunningBar
+            ? "bottom-64"
+            : hasApprovalsBanner
+              ? "bottom-56"
+              : hasRunningBar
+                ? "bottom-48"
+                : "bottom-36";
+        return (
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            style={{ boxShadow: "var(--shadow-popover)" }}
+            className={`absolute ${bottomClass} left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface)]`}
+          >
+            <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span>{isZh ? "回到底部" : "Jump to latest"}</span>
+          </button>
+        );
+      })()}
 
       {Boolean(activeSession?.isRunning) && (
         <div className="shrink-0 px-6 pb-2">
@@ -514,6 +608,15 @@ export const ChatModeView: React.FC = () => {
           />
         </div>
       )}
+
+      <InlineApprovalsBar
+        approvals={approvals}
+        sessionApprovalRules={sessionApprovalRules}
+        locale={locale}
+        widthClass={widthClass}
+        onResolveApproval={resolveApproval}
+        onRevokeSessionRule={revokeSessionApprovalRule}
+      />
 
       <div className="shrink-0 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)] to-transparent px-6 pt-2 pb-5">
         {composerNode}

@@ -661,15 +661,15 @@ const ConnectorServerPolicyCard: React.FC<{
               </span>
             </button>
             {item.id !== item.name && (
-              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                 {item.id}
               </span>
             )}
-            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
               {item.status}
             </span>
             {toolOverrides.length > 0 && (
-              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
+              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
                 {toolOverrides.length} {isZh ? "条工具规则" : "overrides"}
               </span>
             )}
@@ -688,7 +688,7 @@ const ConnectorServerPolicyCard: React.FC<{
                 return (
                   <span
                     key={t}
-                    className={`rounded border px-1.5 py-0.2 font-mono text-[10px] ${
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
                       rule
                         ? rule.decision === "block"
                           ? "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
@@ -759,7 +759,7 @@ const ConnectorServerPolicyCard: React.FC<{
                     <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
                       {rule.key}
                     </span>
-                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                       {rule.isWildcard
                         ? isZh
                           ? "通配"
@@ -1415,7 +1415,7 @@ export const PluginsTab: React.FC = () => {
                     ({ext.entry})
                   </span>
                   <span
-                    className={`rounded-full px-2 py-0.2 font-mono text-[10px] font-medium ${
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ${
                       ext.active
                         ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                         : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
@@ -1440,7 +1440,7 @@ export const PluginsTab: React.FC = () => {
                     {ext.provides.slice(0, 6).map((cap) => (
                       <span
                         key={cap}
-                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]"
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
                       >
                         {cap}
                       </span>

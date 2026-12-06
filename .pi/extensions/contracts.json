@@ -670,6 +670,33 @@
         "tools": 0,
         "notes": "置于全部注入扩展之后做只读观测，零注入；prompt 指纹/稳定比 trace"
       }
+    },
+    {
+      "id": "equaxis-tui",
+      "entry": "equaxis-tui.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "status"
+      ],
+      "requires": [],
+      "provides": [
+        "event:resources_discover",
+        "event:session_start",
+        "event:model_select",
+        "event:agent_start",
+        "event:agent_end",
+        "event:session_shutdown",
+        "command:equaxis-theme",
+        "command:equaxis-help"
+      ],
+      "promptImpact": {
+        "systemPromptChars": 0,
+        "tools": 0,
+        "notes": "Equaxis TUI 品牌视觉、Twilight/Celadon 双主题发现、状态栏与快捷键速查扩展；RPC 与无头模式静默零开销"
+      }
     }
   ]
 }

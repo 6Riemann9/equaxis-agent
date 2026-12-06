@@ -46,9 +46,9 @@ export interface DisplayLike {
 export interface ScreenLike {
   getPrimaryDisplay: () => DisplayLike;
   getDisplayMatching?: (rect: { x: number; y: number; width: number; height: number }) => DisplayLike;
-  on?: (event: "display-metrics-changed", listener: () => void) => unknown;
-  off?: (event: "display-metrics-changed", listener: () => void) => unknown;
-  removeListener?: (event: "display-metrics-changed", listener: () => void) => unknown;
+  on?: (event: "display-metrics-changed" | "display-removed", listener: () => void) => unknown;
+  off?: (event: "display-metrics-changed" | "display-removed", listener: () => void) => unknown;
+  removeListener?: (event: "display-metrics-changed" | "display-removed", listener: () => void) => unknown;
 }
 
 export interface WindowBoundsHostLike {
@@ -448,8 +448,10 @@ export function attachWindowBoundsController(
     if (screenApi) {
       if (typeof screenApi.removeListener === "function") {
         screenApi.removeListener("display-metrics-changed", onDisplayMetricsChanged);
+        screenApi.removeListener("display-removed", onDisplayMetricsChanged);
       } else if (typeof screenApi.off === "function") {
         screenApi.off("display-metrics-changed", onDisplayMetricsChanged);
+        screenApi.off("display-removed", onDisplayMetricsChanged);
       }
     }
   };
@@ -467,6 +469,7 @@ export function attachWindowBoundsController(
   }
 
   screenApi?.on?.("display-metrics-changed", onDisplayMetricsChanged);
+  screenApi?.on?.("display-removed", onDisplayMetricsChanged);
 
   return {
     flushSave,

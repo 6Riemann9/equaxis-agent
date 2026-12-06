@@ -1,0 +1,533 @@
+/**
+ * 共享对话消息卡片组件：供 `ChatThreadPane`（Code 分屏工作台）与 `ChatModeView`（纯净对话视图）复用。
+ * 包含：
+ * - 助手消息悬浮一键复制按钮 `CopyMessageButton`
+ * - 工具调用卡片 `ToolCard`（含内联 `ui://` MCP App 沙箱展开/收起）
+ * - Plan 模式交互确认卡片 `PlanConfirmCard`
+ * - 可展开全文摘要与实时 1s 倒计时的审批队列栏 `InlineApprovalsBar`
+ */
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  Copy,
+  Loader2,
+  Maximize2,
+  MessageSquarePlus,
+  Play,
+  ShieldAlert,
+  ShieldCheck,
+  X
+} from "lucide-react";
+import type {
+  ApprovalDecision,
+  ApprovalItem,
+  SessionApprovalRuleItem,
+  ToolExecutionCard,
+  VerbosityMode
+} from "@shared/protocol";
+import { formatElapsedCompact } from "../../lib/agent-activity";
+import { resolveChatFileTarget } from "../../lib/chat-file-links";
+import { translate, type Locale } from "../../lib/i18n";
+import { extractMcpAppResourcesFromToolOutput, type McpAppResourceInput } from "../../lib/mcp-apps";
+import { useDesktopStore } from "../../store/useDesktopStore";
+import {
+  NerdChevronIcon,
+  NerdFileIcon,
+  NerdPreviewGlobeIcon,
+  NerdSandboxShieldIcon,
+  NerdToolIcon
+} from "../NerdIcons";
+
+const McpAppSandboxView = React.lazy(() =>
+  import("../McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
+);
+
+export const CopyMessageButton: React.FC<{ text: string; isZh: boolean }> = ({ text, isZh }) => {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+
+  if (!text.trim()) return null;
+
+  const handleCopy = () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+      })
+      .catch(() => undefined);
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleCopy}
+      title={copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制消息内容" : "Copy response"}
+      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+    >
+      {copied ? (
+        <>
+          <Check className="h-3 w-3 text-[var(--status-ok)]" />
+          <span className="text-[var(--status-ok)]">{isZh ? "已复制" : "Copied"}</span>
+        </>
+      ) : (
+        <>
+          <Copy className="h-3 w-3" />
+          <span>{isZh ? "复制" : "Copy"}</span>
+        </>
+      )}
+    </button>
+  );
+};
+
+const InlineToolMcpAppCard: React.FC<{
+  resource: McpAppResourceInput;
+  isZh: boolean;
+  theme: "dark" | "light";
+  onOpenInPreview: (resource: McpAppResourceInput) => void;
+}> = ({ resource, isZh, theme, onOpenInPreview }) => {
+  const [collapsed, setCollapsed] = useState(false);
+  const cleanTitle = resource.title?.trim();
+  const displayTitle = cleanTitle || resource.uri;
+
+  return (
+    <div
+      data-testid="chat-inline-mcp-app"
+      className="ml-3 mt-1.5 border-l-2 border-[var(--accent-primary)]/35 pl-3 py-1"
+    >
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <button
+          type="button"
+          data-testid="chat-inline-mcp-app-toggle"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed((v) => !v)}
+          title={
+            collapsed
+              ? isZh ? "展开内联 MCP App" : "Expand inline MCP App"
+              : isZh ? "收起内联 MCP App" : "Collapse inline MCP App"
+          }
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+        >
+          <NerdChevronIcon
+            direction={collapsed ? "right" : "down"}
+            className="h-3.5 w-3.5 text-[var(--text-muted)]"
+          />
+          <NerdSandboxShieldIcon className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+          <span className="truncate font-medium text-[var(--text-primary)]">{displayTitle}</span>
+          {cleanTitle && cleanTitle !== resource.uri ? (
+            <span className="hidden truncate font-mono text-[10px] text-[var(--text-muted)] sm:inline">
+              {resource.uri}
+            </span>
+          ) : null}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {collapsed ? (isZh ? "展开" : "Show") : isZh ? "收起" : "Hide"}
+          </button>
+          <button
+            type="button"
+            data-testid="chat-inline-mcp-app-expand-preview"
+            onClick={() => onOpenInPreview(resource)}
+            className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+          >
+            <Maximize2 className="h-2.5 w-2.5 shrink-0" />
+            <span>{isZh ? "在预览窗格中展开" : "Expand in Preview"}</span>
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <Suspense fallback={null}>
+          <McpAppSandboxView resource={resource} isZh={isZh} theme={theme} compact maxHeight={420} />
+        </Suspense>
+      )}
+    </div>
+  );
+};
+
+export const SharedToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> = ({
+  tool,
+  verbosity
+}) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const theme = useDesktopStore((s) => s.theme);
+  const cwd = useDesktopStore((s) => s.cwd);
+  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
+  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const openMcpAppInPreview = useDesktopStore((s) => s.openMcpAppInPreview);
+  const isZh = locale === "zh";
+  const [expanded, setExpanded] = useState(tool.status === "error" || verbosity === "verbose");
+  const mountTimeRef = useRef<number>(Date.now());
+  const [now, setNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (verbosity === "verbose") setExpanded(true);
+    else if (tool.status !== "error") setExpanded(false);
+  }, [verbosity, tool.status]);
+
+  const toolFileTarget = useMemo(
+    () => (tool.status === "done" && tool.argsSummary ? resolveChatFileTarget(tool.argsSummary, cwd) : null),
+    [tool.status, tool.argsSummary, cwd]
+  );
+
+  const mcpAppResources = useMemo(
+    () => (tool.status !== "running" && tool.output ? extractMcpAppResourcesFromToolOutput(tool.output) : []),
+    [tool.status, tool.output]
+  );
+
+  useEffect(() => {
+    if (tool.status !== "running") return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [tool.status, tool.startedAt]);
+
+  const runningElapsedMs = Math.max(0, now - (tool.startedAt ?? mountTimeRef.current));
+  const statusColor =
+    tool.status === "running"
+      ? "text-[var(--status-ok)]"
+      : tool.status === "error"
+        ? "text-[var(--status-danger)]"
+        : "text-[var(--text-muted)]";
+  const statusText =
+    tool.status === "running"
+      ? translate(locale, "toolRunning")
+      : tool.status === "error"
+        ? translate(locale, "toolError")
+        : translate(locale, "toolDone");
+
+  return (
+    <div className="py-0.5">
+      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]/80">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          <NerdChevronIcon
+            direction="right"
+            className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 ${expanded ? "rotate-90" : ""}`}
+          />
+          {tool.status === "running" ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--status-ok)]" />
+          ) : (
+            <NerdToolIcon toolName={tool.name} className="h-3.5 w-3.5 text-[var(--accent-primary)]/85" />
+          )}
+          <span className="font-mono font-semibold text-[var(--text-primary)]">{tool.name}</span>
+          {tool.argsSummary && (
+            <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">{tool.argsSummary}</span>
+          )}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-2.5">
+          {toolFileTarget ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (toolFileTarget.isHtml) void openPreviewTarget(toolFileTarget.relPath).catch(() => undefined);
+                else void openFileEditor(toolFileTarget.relPath);
+              }}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-soft)]"
+            >
+              {toolFileTarget.isHtml ? (
+                <NerdPreviewGlobeIcon className="h-3 w-3" />
+              ) : (
+                <NerdFileIcon fileName={toolFileTarget.relPath} className="h-3 w-3" />
+              )}
+              <span>{toolFileTarget.isHtml ? (isZh ? "预览" : "Preview") : isZh ? "打开" : "Open"}</span>
+            </button>
+          ) : null}
+          {tool.status === "running" ? (
+            <span className="tabular-nums font-mono text-[10.5px] text-[var(--status-ok)]">
+              {formatElapsedCompact(runningElapsedMs)}
+            </span>
+          ) : (
+            typeof tool.durationMs === "number" && (
+              <span className="tabular-nums font-mono text-[10.5px] text-[var(--text-muted)]">
+                {tool.durationMs}ms
+              </span>
+            )
+          )}
+          <span className={`inline-flex items-center gap-1.5 text-[10.5px] font-medium ${statusColor}`}>
+            {tool.status === "running" && (
+              <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+            )}
+            {statusText}
+          </span>
+        </div>
+      </div>
+
+      {mcpAppResources.map((res, idx) => (
+        <InlineToolMcpAppCard
+          key={`${res.uri}-${idx}`}
+          resource={res}
+          isZh={isZh}
+          theme={theme}
+          onOpenInPreview={openMcpAppInPreview}
+        />
+      ))}
+
+      {expanded && tool.output && (
+        <div className="ml-3 mt-1 border-l-2 border-[var(--border-subtle)]/80 pl-3">
+          <pre className="max-h-60 overflow-auto rounded-lg bg-[var(--bg-input)]/75 px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+            {tool.output}
+          </pre>
+        </div>
+      )}
+      {expanded && !tool.output && tool.status === "running" && (
+        <div className="ml-3 mt-1 border-l-2 border-[var(--status-ok)]/40 pl-3">
+          <div className="flex items-center gap-2 rounded-lg bg-[var(--bg-input)]/70 px-3 py-2 font-mono text-[11px] text-[var(--text-muted)]">
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--status-ok)]" />
+            <span>{isZh ? "等待命令输出…" : "Waiting for command output…"}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const PlanConfirmCard: React.FC<{
+  locale: Locale;
+  onExecuteAuto: () => void;
+  onExecuteStep: () => void;
+  onRefinePlan: () => void;
+}> = ({ locale, onExecuteAuto, onExecuteStep, onRefinePlan }) => (
+  <div className="mt-4 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/75 p-3.5">
+    <div className="flex items-start gap-2.5">
+      <NerdSandboxShieldIcon className="mt-0.5 h-4 w-4 text-[var(--status-warn)]" />
+      <div className="flex-1">
+        <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+          {translate(locale, "planConfirmTitle")}
+        </div>
+        <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
+          {translate(locale, "planConfirmDesc")}
+        </p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onExecuteAuto}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+          >
+            <Play className="h-3 w-3" />
+            {translate(locale, "planExecAuto")}
+          </button>
+          <button
+            type="button"
+            onClick={onExecuteStep}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            {translate(locale, "planExecStep")}
+          </button>
+          <button
+            type="button"
+            onClick={onRefinePlan}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-transparent px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <MessageSquarePlus className="h-3 w-3" />
+            {translate(locale, "planAddFeedback")}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+);
+
+function formatApprovalRiskBadge(risk: string | undefined, locale: string) {
+  const normalized = String(risk ?? "high").toLowerCase();
+  const isZh = locale === "zh";
+  switch (normalized) {
+    case "blocked":
+      return { label: isZh ? "已阻断" : "BLOCKED", cls: "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]" };
+    case "low":
+      return { label: isZh ? "低风险" : "LOW", cls: "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]" };
+    case "medium":
+      return { label: isZh ? "中风险" : "MEDIUM", cls: "border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] text-[var(--status-warn)]" };
+    default:
+      return { label: isZh ? "高风险" : "HIGH", cls: "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]" };
+  }
+}
+
+export const InlineApprovalsBar: React.FC<{
+  approvals: readonly ApprovalItem[];
+  sessionApprovalRules: readonly SessionApprovalRuleItem[];
+  locale: Locale;
+  widthClass: string;
+  onResolveApproval: (id: string, decision: ApprovalDecision) => Promise<void> | void;
+  onRevokeSessionRule: (params: { id?: string }) => Promise<void> | void;
+}> = ({
+  approvals,
+  sessionApprovalRules,
+  locale,
+  widthClass,
+  onResolveApproval,
+  onRevokeSessionRule
+}) => {
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const isZh = locale === "zh";
+
+  const hasTimedApprovals = approvals.some((a) => (a.timeoutMs ?? 0) > 0);
+  useEffect(() => {
+    if (!hasTimedApprovals) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasTimedApprovals]);
+
+  if (approvals.length === 0 && sessionApprovalRules.length === 0) return null;
+
+  return (
+    <div
+      data-testid="inline-approvals-bar"
+      className="shrink-0 space-y-2 border-t border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-4 py-2.5"
+    >
+      {approvals.map((item) => {
+        const riskBadge = formatApprovalRiskBadge(item.risk, locale);
+        const canRememberSession =
+          item.rememberForSession !== false &&
+          !item.isEscalation &&
+          String(item.risk).toLowerCase() !== "blocked";
+        const isExpanded = Boolean(expandedIds[item.id]);
+        const createdMs = item.createdAt ? Date.parse(item.createdAt) : NaN;
+        const remainingSec =
+          item.timeoutMs && item.timeoutMs > 0
+            ? Number.isFinite(createdMs)
+              ? Math.max(0, Math.ceil((createdMs + item.timeoutMs - nowMs) / 1000))
+              : Math.max(1, Math.round(item.timeoutMs / 1000))
+            : null;
+
+        return (
+          <div
+            key={item.id}
+            className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] ring-1 ring-[var(--status-warn)]/35`}
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                  <span className="font-mono text-[11.5px] text-[var(--status-warn)]">{item.toolName}</span>
+                  <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${riskBadge.cls}`}>
+                    {riskBadge.label}
+                  </span>
+                  {item.isEscalation && (
+                    <span className="rounded border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
+                      {isZh ? "沙箱提权" : "ESCALATION"}
+                    </span>
+                  )}
+                  {item.ruleId && (
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                      {item.ruleId}
+                    </span>
+                  )}
+                  {item.timeoutMs !== undefined && (
+                    <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
+                      {item.timeoutMs === 0 ? (isZh ? "不超时" : "No timeout") : `${remainingSec ?? 0}s`}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                  title={isExpanded ? (isZh ? "收起完整摘要" : "Collapse summary") : (isZh ? "展开完整摘要" : "Expand summary")}
+                  className={`mt-0.5 block w-full text-left font-mono text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] ${
+                    isExpanded ? "whitespace-pre-wrap break-all" : "truncate"
+                  }`}
+                >
+                  {item.summary}
+                </button>
+                {item.reason && item.reason !== item.summary && (
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{item.reason}</div>
+                )}
+                {item.allowHint && (
+                  <div className="mt-1 rounded bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                    {isZh ? "放行建议：" : "Allow hint: "}
+                    {item.allowHint}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void onResolveApproval(item.id, "approve")}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18"
+              >
+                <Check className="h-3 w-3" />
+                {isZh ? "批准" : "Approve"}
+              </button>
+              {canRememberSession && (
+                <button
+                  type="button"
+                  onClick={() => void onResolveApproval(item.id, "approve_session")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
+                >
+                  <ShieldCheck className="h-3 w-3" />
+                  {isZh ? "允许本会话" : "Allow Session"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void onResolveApproval(item.id, "deny")}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15"
+              >
+                <X className="h-3 w-3" />
+                {isZh ? "拒绝" : "Deny"}
+              </button>
+            </div>
+          </div>
+        );
+      })}
+
+      {sessionApprovalRules.length > 0 && (
+        <div
+          data-testid="session-approval-rules-bar"
+          className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px]`}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)]">
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              {isZh ? "本会话已放行规则" : "Session Allow Rules"}
+            </span>
+            {sessionApprovalRules.map((rule) => (
+              <span
+                key={rule.id}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]"
+              >
+                <span>{rule.signature}</span>
+                <button
+                  type="button"
+                  title={isZh ? "撤销该会话放行规则" : "Revoke rule"}
+                  onClick={() => void onRevokeSessionRule({ id: rule.id })}
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => void onRevokeSessionRule({})}
+            className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+          >
+            {isZh ? "全部撤销" : "Clear all"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

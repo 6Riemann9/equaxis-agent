@@ -413,7 +413,7 @@ test("6 档权限策略端到端联动（reliability-harness + 策略规则 + �
     tuiCtx
   );
   assert.equal(defaultApprovedWrite, undefined);
-  assert.ok(selectPrompts.some((p) => p.includes("[approval:tc-m-def-ok]")));
+  assert.ok(selectPrompts.some((p) => !p.includes("[approval:") && p.includes("write")));
 
   const defaultProtectedEnv = await toolCall(
     { toolCallId: "tc-m-def-env", toolName: "write", input: { path: ".env", content: "SECRET=1" } },
@@ -449,7 +449,7 @@ test("6 档权限策略端到端联动（reliability-harness + 策略规则 + �
     tuiCtx
   );
   assert.equal(acceptHighBashDenied?.block, true);
-  assert.ok(selectPrompts.some((p) => p.includes("[approval:tc-m-ae-bash]")));
+  assert.ok(selectPrompts.some((p) => !p.includes("[approval:") && p.includes("bash")));
 
   // 3. plan 模式：只读探索放行、写与变更命令拦截、systemPrompt 前缀保持逐字节稳定
   const baseSysPrompt = "Base Equaxis system prompt.";
@@ -483,7 +483,7 @@ test("6 档权限策略端到端联动（reliability-harness + 策略规则 + �
     tuiCtx
   );
   assert.equal(autoMcpAsk?.block, true);
-  assert.ok(selectPrompts.some((p) => p.includes("[approval:tc-m-auto-mcp]")));
+  assert.ok(selectPrompts.some((p) => !p.includes("[approval:") && p.includes("mcp__github__create_issue")));
 
   // 5. dontAsk 模式：所有需审批高风险动作直接拒绝且不弹 select
   await modeCmd.handler("dontAsk", tuiCtx);

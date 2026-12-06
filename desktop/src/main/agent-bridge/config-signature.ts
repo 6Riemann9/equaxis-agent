@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { DesktopSettings, ExecutionEnv } from "../../shared/protocol.js";
 import { readConnectorPolicies } from "../desktop-extras.js";
@@ -187,10 +188,22 @@ export function computeRuntimeConfigSignature(params: {
   mcpServersFile?: string;
   hooksGlobalFile?: string;
   userSkillsDir?: string;
+  piAgentHomeDir?: string;
 }): string {
   const resolvedCwd = params.cwd ? path.resolve(params.cwd) : "";
+  const resolvedAgentDir =
+    (params.piAgentHomeDir && params.piAgentHomeDir.trim()) ||
+    (typeof process.env.PI_CODING_AGENT_DIR === "string" ? process.env.PI_CODING_AGENT_DIR.trim() : "") ||
+    path.join(os.homedir(), ".pi", "agent");
   const hash = crypto.createHash("sha256");
 
+  appendConfigFileToHash(hash, "user_pi_auth", path.join(resolvedAgentDir, "auth.json"));
+  appendConfigFileToHash(hash, "user_pi_models", path.join(resolvedAgentDir, "models.json"));
+  appendConfigFileToHash(
+    hash,
+    "project_pi_auth",
+    resolvedCwd ? path.join(resolvedCwd, ".pi", "auth.json") : undefined
+  );
   appendConfigFileToHash(hash, "global_mcp", params.mcpServersFile);
   appendConfigFileToHash(
     hash,
@@ -230,6 +243,7 @@ export function buildRuntimeSnapshotForCwd(params: {
   mcpServersFile: string;
   hooksGlobalFile: string;
   userSkillsDir: string;
+  piAgentHomeDir?: string;
 }): RuntimeConfigSnapshot {
   const policySnapshot = buildConnectorPolicySnapshot(params.connectorPoliciesFile);
   const projectOverrides = readProjectRuntimeOverrides(params.cwd);
@@ -240,7 +254,8 @@ export function buildRuntimeSnapshotForCwd(params: {
     cwd: params.cwd,
     mcpServersFile: params.mcpServersFile,
     hooksGlobalFile: params.hooksGlobalFile,
-    userSkillsDir: params.userSkillsDir
+    userSkillsDir: params.userSkillsDir,
+    piAgentHomeDir: params.piAgentHomeDir
   });
   return {
     policySnapshot,

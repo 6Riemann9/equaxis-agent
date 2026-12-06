@@ -6,10 +6,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDiagnosticBundle, openProjectTelemetryReadOnly } from "#observability";
-import { formatDoctorReport, runDoctor, runStartupPreflight } from "../src/runtime-doctor.mjs";
+import { runDoctor, runStartupPreflight } from "../src/runtime-doctor.mjs";
 import { loadEquaxisConfig, loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
 import { applyModelSlot, describeProviderModels, listModelSlots, resolveDefaultMainModel } from "../src/model-slots.mjs";
 import {
+  KNOWN_SUBCOMMANDS,
   checkProviderCredentials,
   detectCliProviderCredentials,
   inspectCliSubcommandArgv,
@@ -24,26 +25,35 @@ import { formatProtocolRegressionReport, runProtocolRegression } from "../src/pr
 import { VersionStore } from "../src/version-store.mjs";
 import { formatConfigMigrationReport, runConfigMigration } from "../src/config-migration.mjs";
 import { createDefaultResourceProviderRegistry } from "../src/resource-provider-registry.mjs";
-import { checkExtensionContracts, extensionPaths, formatExtensionContractReport } from "../src/extension-compat.mjs";
+import {
+  checkExtensionContracts,
+  extensionPaths,
+  formatExtensionContractReport,
+  readInstalledPiVersion
+} from "../src/extension-compat.mjs";
 import { formatEquaxisBanner, shouldShowBanner } from "../src/cli-banner.mjs";
+import { detectTerminalCapabilities, renderCallout, renderErrorBox } from "../src/cli-terminal.mjs";
+import { HELP_TOPICS, renderCliHelp, renderCliVersion, renderSubcommandUsageError } from "../src/cli-help.mjs";
+import {
+  formatPrettyConfigView,
+  formatPrettyDiagnosticSummary,
+  formatPrettyDoctorReport,
+  formatPrettyModelCatalog,
+  formatPrettyModelList,
+  formatPrettyProviderModels,
+  formatPrettyStatusReport
+} from "../src/cli-formatters.mjs";
 import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
 import { runTeleportCli } from "../src/session-teleport.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const KNOWN_SUBCOMMAND_SET = new Set(KNOWN_SUBCOMMANDS);
+const FLAGS_WITH_VALUE = new Set(["-p", "--prompt", "--mode", "--provider", "--model", "--thinking"]);
 
 function computeRuntimeRoot() {
-  // The project root is the nearest config carrier; the runtime root must
-  // also carry .pi/extensions + scripts (repo checkout). Otherwise the
-  // runtime comes from this installed package.
   return resolveRuntimeRoot(findProjectRoot(process.cwd()), packageRoot);
 }
 
-/**
- * The active Equaxis root: the nearest ancestor of the working directory with
- * a .pi/equaxis.json (a project configured to use Equaxis), falling back to
- * the package's own bundled template config. This lets a globally installed
- * `equaxis` command serve any project from anywhere.
- */
 function findProjectRoot(start) {
   let current = path.resolve(start);
   while (true) {
@@ -54,16 +64,30 @@ function findProjectRoot(start) {
   }
 }
 
+function isInsideDirectory(child, parent) {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function readPackageVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")).version ?? "1.0.0";
+  } catch {
+    // catch-ok: package.json 异常时安全回退默认版本号，避免帮助与诊断崩盘。
+    return "1.0.0";
+  }
+}
+
 const projectRoot = findProjectRoot(process.cwd());
 const piEntry = (() => {
   try {
-    // Resolves through the package's own dependency graph (works for global
-    // installs where deps live in the global node_modules, not under the package).
     return createRequire(import.meta.url).resolve("@earendil-works/pi-coding-agent/dist/cli.js");
   } catch {
+    // catch-ok: 若模块解析受限，回退至本地 node_modules 目录路径并由 doctor 检查其存在性。
     return path.join(packageRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
   }
 })();
+
 let unifiedConfig;
 try {
   unifiedConfig = loadEquaxisConfig(projectRoot);
@@ -71,14 +95,12 @@ try {
   console.error(`Failed to load unified Equaxis config: ${error.message}`);
   process.exit(1);
 }
+
 const cliArgs = process.argv.slice(2);
 if (!String(process.env.PI_CODING_AGENT_DIR ?? "").trim()) {
   process.env.PI_CODING_AGENT_DIR = resolveCliPiAgentDir(process.env);
 }
 
-/**
- * 解析 --profile <raw|minimal|standard|full> 与 --profile=<name> 参数，并在参数缺失或非法时 fail-closed 报错退出。
- */
 function parseProfileCliOption(args) {
   let cliProfile;
   const restArgs = [];
@@ -102,9 +124,7 @@ function parseProfileCliOption(args) {
     }
     if (arg.startsWith("--profile=")) {
       const value = arg.slice("--profile=".length);
-      if (!value) {
-        throw new Error("Equaxis: --profile requires a value (raw | minimal | standard | full)");
-      }
+      if (!value) throw new Error("Equaxis: --profile requires a value (raw | minimal | standard | full)");
       if (!isRuntimeProfile(value)) {
         throw new Error(`Equaxis: invalid --profile "${value}" (expected raw | minimal | standard | full)`);
       }
@@ -116,13 +136,8 @@ function parseProfileCliOption(args) {
   return { cliProfile, restArgs };
 }
 
-/**
- * 按 --profile CLI > EQUAXIS_PROFILE 环境变量 > runtime.profile 配置优先级确定当前生效 profile。
- */
 function resolveEffectiveProfile({ cliProfile, env = process.env, configProfile }) {
-  if (cliProfile !== undefined) {
-    return { profile: cliProfile, source: "cli" };
-  }
+  if (cliProfile !== undefined) return { profile: cliProfile, source: "cli" };
   const envProfile = typeof env.EQUAXIS_PROFILE === "string" ? env.EQUAXIS_PROFILE.trim() : "";
   if (envProfile) {
     if (!isRuntimeProfile(envProfile)) {
@@ -145,31 +160,19 @@ function applyEffectiveProfileToDoctorReport(report, profile, source, config) {
           return { ...check, ok: true, detail: `${profileDetail}${sourceNote}` };
         }
         if (check.id === "unified-config" && typeof check.detail === "string") {
-          return {
-            ...check,
-            detail: check.detail.replace(/profile=[^;]+/, `profile=${profile}`)
-          };
+          return { ...check, detail: check.detail.replace(/profile=[^;]+/, `profile=${profile}`) };
         }
         return check;
       })
     : report.checks;
   const nextUnifiedConfig = report.unifiedConfig
-    ? {
-        ...report.unifiedConfig,
-        runtime: {
-          ...report.unifiedConfig.runtime,
-          profile
-        }
-      }
+    ? { ...report.unifiedConfig, runtime: { ...report.unifiedConfig.runtime, profile } }
     : report.unifiedConfig;
-  return {
-    ...report,
-    runtimeProfile: profile,
-    profileSource: source,
-    checks,
-    unifiedConfig: nextUnifiedConfig
-  };
+  return { ...report, runtimeProfile: profile, profileSource: source, checks, unifiedConfig: nextUnifiedConfig };
 }
+
+const caps = detectTerminalCapabilities({ env: process.env, stream: process.stdout });
+const errCaps = detectTerminalCapabilities({ env: process.env, stream: process.stderr });
 
 let cliProfile;
 let cliArgsWithoutProfile = cliArgs;
@@ -179,16 +182,68 @@ try {
   const parsed = parseProfileCliOption(cliArgs);
   cliProfile = parsed.cliProfile;
   cliArgsWithoutProfile = parsed.restArgs;
-  const resolved = resolveEffectiveProfile({
-    cliProfile,
-    env: process.env,
-    configProfile: unifiedConfig.runtime.profile
-  });
+  const resolved = resolveEffectiveProfile({ cliProfile, env: process.env, configProfile: unifiedConfig.runtime.profile });
   runtimeProfile = resolved.profile;
   profileSource = resolved.source;
 } catch (error) {
-  console.error(error.message);
+  process.stderr.write(`${renderErrorBox("Configuration Error", error.message, ["equaxis --help"], errCaps)}\n`);
   process.exit(1);
+}
+
+function extractLeadingMetaCommand(args) {
+  let firstPositional = null;
+  let wantsHelp = false;
+  let wantsVersion = false;
+  let wantsJson = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === "--") break;
+    if (FLAGS_WITH_VALUE.has(token)) {
+      i += 1;
+      continue;
+    }
+    if (token === "--json") { wantsJson = true; continue; }
+    if (token === "--help" || token === "-h") { wantsHelp = true; continue; }
+    if (token === "--version" || token === "-v") { wantsVersion = true; continue; }
+    if (!token.startsWith("-") && firstPositional === null) firstPositional = token;
+  }
+  if (firstPositional === "help") {
+    const topicArg = args.slice(1).find((a) => !a.startsWith("-")) ?? null;
+    return { kind: "help", topic: topicArg };
+  }
+  if (wantsHelp) {
+    return {
+      kind: "help",
+      topic: firstPositional && KNOWN_SUBCOMMAND_SET.has(firstPositional) ? firstPositional : null
+    };
+  }
+  if (wantsVersion && (!firstPositional || !KNOWN_SUBCOMMAND_SET.has(firstPositional))) {
+    return { kind: "version", json: wantsJson };
+  }
+  return null;
+}
+
+const metaCommand = extractLeadingMetaCommand(cliArgsWithoutProfile);
+if (metaCommand?.kind === "version") {
+  process.stdout.write(
+    renderCliVersion({
+      version: readPackageVersion(),
+      piVersion: readInstalledPiVersion(computeRuntimeRoot()),
+      nodeVersion: process.versions.node,
+      json: metaCommand.json,
+      caps
+    })
+  );
+  process.exit(0);
+}
+if (metaCommand?.kind === "help") {
+  const topic = metaCommand.topic;
+  if (topic && !HELP_TOPICS[String(topic).toLowerCase()]) {
+    process.stderr.write(renderCliHelp(topic, { caps: errCaps }));
+    process.exit(2);
+  }
+  process.stdout.write(renderCliHelp(topic, { version: readPackageVersion(), profile: runtimeProfile, caps }));
+  process.exit(0);
 }
 
 function parseJsonArg(value, fallback = {}) {
@@ -207,212 +262,21 @@ function printJson(value) {
   console.log(JSON.stringify(value, null, 2));
 }
 
-async function handleLocalCommand(args) {
-  const [group, command, payload] = args;
-  if (group === "doctor") {
-    const rawReport = runDoctor({ projectRoot, runtimeRoot: computeRuntimeRoot(), cwd: process.cwd(), env: process.env, piEntry });
-    const report = applyEffectiveProfileToDoctorReport(rawReport, runtimeProfile, profileSource, unifiedConfig);
-    if (args.includes("--json")) printJson(report);
-    else console.log(formatDoctorReport(report));
-    process.exit(report.ok ? 0 : 1);
-  }
-  if (group === "setup") {
-    const setupResult = runSetup({ projectRoot: packageRoot, json: args.includes("--json"), env: process.env });
-    process.exit(setupResult.ok ? 0 : 1);
-  }
-  if (group === "teleport") {
-    const wantsJson = args.includes("--json");
-    try {
-      const result = await runTeleportCli(args.slice(1));
-      if (result.json) printJson(result.payload);
-      else console.log(result.text);
-      return true;
-    } catch (error) {
-      if (wantsJson) {
-        printJson({
-          ok: false,
-          code: error?.code ?? "TELEPORT_ERROR",
-          error: error instanceof Error ? error.message : String(error),
-          ...(error?.expectedSeq !== undefined ? { expectedSeq: error.expectedSeq } : {}),
-          ...(error?.actualSeq !== undefined ? { actualSeq: error.actualSeq } : {}),
-          ...(error?.lock ? { lock: error.lock } : {})
-        });
-        process.exit(1);
-      }
-      throw error;
-    }
-  }
-  if (group === "model") {
-    const configLayers = loadEquaxisConfigLayers(projectRoot);
-    let piSettings = {};
-    const piSettingsPath = path.join(projectRoot, ".pi", "settings.json");
-    try {
-      piSettings = JSON.parse(fs.readFileSync(piSettingsPath, "utf8"));
-    } catch (err) {
-      if (err?.code !== "ENOENT") {
-        console.warn(
-          `[equaxis] ignoring unreadable ${piSettingsPath}: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-    const homeDir = resolveCliHomeDir(process.env);
-    const agentDir = resolveCliPiAgentDir(process.env);
-    const catalog = loadCliModelCatalog({ homeDir, agentDir, env: process.env });
-    const asJson = args.includes("--json");
-    if (command === "list" || !command) {
-      const slots = listModelSlots({
-        effective: configLayers.effective,
-        piSettings,
-        cwd: projectRoot,
-        homeDir,
-        env: process.env,
-        catalog
-      });
-      if (asJson) { printJson(slots); return true; }
-      const fallbackNote = {
-        true: "falls back to the main model",
-        false: "no fallback (this IS the main model)"
-      };
-      for (const slot of slots) {
-        const status = !slot.configured
-          ? "not configured — uses the session model"
-          : slot.error
-            ? `BROKEN: ${slot.error}`
-            : slot.unverified
-              ? "set (not in local catalog — built-in or remote?)"
-              : "ok";
-        console.log(`${slot.slot.padEnd(8)} ${String(slot.resolved ?? "-").padEnd(42)} ${status}`);
-        console.log(`         ${slot.label}; ${fallbackNote[String(slot.fallback !== "none")]}`);
-      }
-      console.log(`\ncatalog: ${catalog.size} provider(s) from ${agentDir} (models.json + models-store.json)`);
-      return true;
-    }
-    if (command === "set" || command === "main") {
-      // `model main <provider> <model>` is shorthand for `model set main …`
-      const [slotId, provider, model] = command === "main"
-        ? ["main", args[2], args[3]]
-        : [args[2], args[3], args[4]];
-      if (!slotId || !provider || !model) {
-        throw new Error("usage: equaxis model set <slot> <provider> <model> | main <provider> <model>  (slots: main, dream, advisor)");
-      }
-      const result = applyModelSlot({ slotId, provider, model, cwd: projectRoot, layers: configLayers, homeDir, env: process.env });
-      if (asJson) { printJson(result); return true; }
-      const relTarget = path.relative(projectRoot, result.file);
-      const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
-      console.log(`${result.slot}: ${provider}/${model} → ${displayTarget}`);
-      if (result.unverified) console.log("  (not in the local catalog — accepted as a built-in/provider; verify the id)");
-      return true;
-    }
-    if (command === "unset") {
-      const slotId = args[2];
-      if (!slotId) throw new Error("usage: equaxis model unset <slot>");
-      const result = applyModelSlot({ slotId, clear: true, cwd: projectRoot, layers: configLayers, homeDir, env: process.env });
-      if (asJson) { printJson(result); return true; }
-      const relTarget = path.relative(projectRoot, result.file);
-      const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
-      console.log(`${result.slot}: cleared → falls back to the session model (${displayTarget})`);
-      return true;
-    }
-    if (command === "catalog") {
-      const credOpts = {
-        homeDir,
-        agentDir,
-        cwd: process.cwd(),
-        projectRoot,
-        env: process.env,
-        unifiedConfig
-      };
-      const providerName = args[2];
-      if (!providerName) {
-        const providers = [...catalog.entries()]
-          .map(([name, models]) => ({ name, count: models.size, creds: checkProviderCredentials(name, credOpts) }))
-          .sort((a, b) => (b.creds.ok - a.creds.ok) || a.name.localeCompare(b.name));
-        if (asJson) { printJson(providers); return true; }
-        console.log("providers (usable first — \u2713 = local key found):\n");
-        for (const p of providers) {
-          console.log(`  ${p.name.padEnd(24)} ${String(p.count).padStart(3)} models  ${p.creds.ok ? "\u2713 " + p.creds.source : "no local key"}`);
-        }
-        console.log("\npick with: equaxis model catalog <provider>   then: equaxis model set <slot> <provider> <model>");
-        return true;
-      }
-      const models = describeProviderModels(catalog, providerName);
-      if (!models) {
-        throw new Error(`unknown provider "${providerName}" — try: equaxis model catalog`);
-      }
-      const creds = checkProviderCredentials(providerName, credOpts);
-      if (asJson) { printJson({ provider: providerName, creds, models }); return true; }
-      console.log(`${providerName} — ${models.length} models  ${creds.ok ? "\u2713 key via " + creds.source : "no local key (env vars may still apply)"}\n`);
-      for (const model of models) {
-        console.log(`  ${model.id.padEnd(36)} ${model.name ?? ""}`);
-      }
-      console.log(`\nset with: equaxis model set <slot> ${providerName} <model-id>`);
-      return true;
-    }
-    throw new Error("usage: equaxis model [list|set|main|unset|catalog] [--json]");
-  }
-  if (group === "protocols" && command === "verify") {
-    const report = runProtocolRegression({ projectRoot, config: unifiedConfig });
-    console.log(formatProtocolRegressionReport(report));
-    process.exit(report.ok ? 0 : report.status || 1);
-  }
-  if (group === "eval" || (group === "gates" && command === "check") || (group === "memory" && (command === "audit" || command === "apply"))) {
-    const notice = {
-      ok: true,
-      status: "rebuilding",
-      subsystem: group,
-      message: `Subsystem "${group}" is undergoing clean-room kernel rebuild; legacy offline ledger removed.`
-    };
-    if (args.includes("--json")) printJson(notice);
-    else console.log(`[equaxis] ${notice.message}`);
-    return true;
-  }
-  if (group === "config" && command === "migrate") {
-    const report = runConfigMigration({ projectRoot, dryRun: !args.includes("--write") });
-    if (args.includes("--json")) { printJson(report); return true; }
-    console.log(formatConfigMigrationReport(report));
-    return true;
-  }
-  if (group === "resources" && command === "read") {
-    const registry = createDefaultResourceProviderRegistry({ projectRoot });
-    const result = await registry.read(payload);
-    if (args.includes("--json")) { printJson(result); return true; }
-    console.log(result.text);
-    return true;
-  }
-  if (group === "runtime" && (command === "dashboard" || command === "status")) {
-    const rawReport = runDoctor({ projectRoot, runtimeRoot: computeRuntimeRoot(), cwd: process.cwd(), env: process.env, piEntry });
-    const report = applyEffectiveProfileToDoctorReport(rawReport, runtimeProfile, profileSource, unifiedConfig);
-    if (args.includes("--json")) { printJson(report); return true; }
-    console.log(formatDoctorReport(report));
-    return true;
-  }
-  if (group === "diagnostics") {
-    const bundle = buildDiagnosticReport();
-    if (args.includes("--json")) { printJson(bundle); return true; }
-    console.log(formatDiagnosticSummary(bundle));
-    return true;
-  }
-  if (group === "versions") {
-    const store = new VersionStore({ projectRoot });
-    if (command === "add") { printJson(store.writeCandidate(parseJsonArg(payload))); return true; }
-    if (command === "list") { printJson(store.list(payload)); return true; }
-  }
-  return false;
-}
-
-function readPackageVersion() {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")).version ?? "1.0.0";
-  } catch {
-    return "1.0.0";
-  }
+function buildDoctorReportNow() {
+  const rawReport = runDoctor({
+    projectRoot,
+    runtimeRoot: computeRuntimeRoot(),
+    cwd: process.cwd(),
+    env: process.env,
+    piEntry,
+    unifiedConfig
+  });
+  return applyEffectiveProfileToDoctorReport(rawReport, runtimeProfile, profileSource, unifiedConfig);
 }
 
 function buildDiagnosticReport() {
   const cwd = process.cwd();
-  const rRoot = computeRuntimeRoot();
-  const rawDoctor = runDoctor({ projectRoot, runtimeRoot: rRoot, cwd, env: process.env, piEntry });
-  const doctor = applyEffectiveProfileToDoctorReport(rawDoctor, runtimeProfile, profileSource, unifiedConfig);
+  const doctor = buildDoctorReportNow();
   const obs = unifiedConfig.observability ?? {};
   const telemetry = openProjectTelemetryReadOnly({
     cwd: projectRoot,
@@ -433,31 +297,269 @@ function buildDiagnosticReport() {
   });
 }
 
-function formatDiagnosticSummary(bundle) {
-  const m = bundle.metrics;
-  return [
-    `Equaxis Diagnostics Bundle (${bundle.generatedAt})`,
-    `Project: ${bundle.projectRoot}`,
-    `Doctor: ${bundle.doctor?.ok ? "READY" : "NOT READY"} (${bundle.doctor?.checks?.length ?? 0} checks)`,
-    `Telemetry: ${m.totalEvents} events · errors=${m.errorCount} · blocked=${m.blockedCount} · tools=${m.toolCalls} · cost=$${m.costUsd.toFixed(4)}`,
-    `Redactions applied: ${bundle.redactions?.total ?? 0}`,
-    "Use --json to export the full redacted JSON diagnostic bundle."
-  ].join("\n");
+function resolveModelScopeRoot() {
+  if (projectRoot === packageRoot && !isInsideDirectory(process.cwd(), packageRoot)) {
+    return process.cwd();
+  }
+  return projectRoot;
+}
+
+function resolveSetupScopeRoot() {
+  if (fs.existsSync(path.join(projectRoot, "package.json")) && fs.existsSync(path.join(projectRoot, "scripts", "setup.mjs"))) {
+    return projectRoot;
+  }
+  return packageRoot;
+}
+
+function failSubcommandUsage(topic, detail, wantsJson = false) {
+  if (wantsJson) {
+    printJson({ ok: false, code: "INVALID_USAGE", topic, error: detail });
+  } else {
+    process.stderr.write(renderSubcommandUsageError(topic, detail, { caps: errCaps }));
+  }
+  process.exit(2);
+}
+
+async function handleModelCommand(args) {
+  const asJson = args.includes("--json");
+  const pos = args.slice(1).filter((a) => !a.startsWith("-"));
+  const command = pos[0] ?? "list";
+  const modelRoot = resolveModelScopeRoot();
+  const configLayers = loadEquaxisConfigLayers(modelRoot);
+  let piSettings = {};
+  const piSettingsPath = path.join(modelRoot, ".pi", "settings.json");
+  try {
+    piSettings = JSON.parse(fs.readFileSync(piSettingsPath, "utf8"));
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      console.warn(`[equaxis] ignoring unreadable ${piSettingsPath}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const homeDir = resolveCliHomeDir(process.env);
+  const agentDir = resolveCliPiAgentDir(process.env);
+  const catalog = loadCliModelCatalog({ homeDir, agentDir, env: process.env });
+  const credOpts = { homeDir, agentDir, cwd: process.cwd(), projectRoot: modelRoot, env: process.env, unifiedConfig };
+
+  if (command === "list") {
+    const slots = listModelSlots({ effective: configLayers.effective, piSettings, cwd: modelRoot, homeDir, env: process.env, catalog });
+    if (asJson) { printJson(slots); return true; }
+    const credsByProvider = new Map();
+    for (const s of slots) {
+      if (s.provider && !credsByProvider.has(s.provider)) {
+        credsByProvider.set(s.provider, checkProviderCredentials(s.provider, credOpts));
+      }
+    }
+    process.stdout.write(formatPrettyModelList({ slots, catalogSize: catalog.size, agentDir, credsByProvider, caps }));
+    return true;
+  }
+  if (command === "set" || command === "main") {
+    const [slotId, provider, model] = command === "main" ? ["main", pos[1], pos[2]] : [pos[1], pos[2], pos[3]];
+    if (!slotId || !provider || !model) {
+      failSubcommandUsage("model", "Missing <slot>, <provider>, or <model>.", asJson);
+    }
+    const result = applyModelSlot({
+      slotId,
+      provider,
+      model,
+      cwd: modelRoot,
+      layers: configLayers,
+      homeDir,
+      env: process.env,
+      scope: args.includes("--project") ? "project" : undefined
+    });
+    if (asJson) { printJson(result); return true; }
+    const relTarget = path.relative(modelRoot, result.file);
+    const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
+    console.log(`${result.slot}: ${provider}/${model} → ${displayTarget}`);
+    if (result.unverified) console.log("  (not in local catalog — accepted as built-in/custom id)");
+    return true;
+  }
+  if (command === "unset") {
+    const slotId = pos[1];
+    if (!slotId) failSubcommandUsage("model", "Missing <slot> to clear.", asJson);
+    const result = applyModelSlot({ slotId, clear: true, cwd: modelRoot, layers: configLayers, homeDir, env: process.env });
+    if (asJson) { printJson(result); return true; }
+    const relTarget = path.relative(modelRoot, result.file);
+    const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
+    console.log(`${result.slot}: cleared → falls back to session model (${displayTarget})`);
+    return true;
+  }
+  if (command === "catalog") {
+    const providerName = pos[1];
+    if (!providerName) {
+      const providers = [...catalog.entries()]
+        .map(([name, models]) => ({ name, count: models.size, creds: checkProviderCredentials(name, credOpts) }))
+        .sort((a, b) => (Number(b.creds.ok) - Number(a.creds.ok)) || a.name.localeCompare(b.name));
+      if (asJson) { printJson(providers); return true; }
+      process.stdout.write(formatPrettyModelCatalog(providers, { caps }));
+      return true;
+    }
+    const models = describeProviderModels(catalog, providerName);
+    if (!models) throw new Error(`Unknown provider "${providerName}" — run: equaxis model catalog`);
+    const creds = checkProviderCredentials(providerName, credOpts);
+    if (asJson) { printJson({ provider: providerName, creds, models }); return true; }
+    process.stdout.write(formatPrettyProviderModels(providerName, creds, models, { caps }));
+    return true;
+  }
+  failSubcommandUsage("model", `Unknown model action "${command}".`, asJson);
+}
+
+async function handleStatusCommand(args) {
+  const asJson = args.includes("--json");
+  const doctor = buildDoctorReportNow();
+  let hub = { running: false };
+  try {
+    const { createHubDaemonManager, resolveDefaultHubStateDir } = await import("../src/hub-daemon.mjs");
+    hub = await createHubDaemonManager({ stateDir: resolveDefaultHubStateDir(process.env) }).status();
+  } catch (error) {
+    hub = { running: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  const homeDir = resolveCliHomeDir(process.env);
+  const agentDir = resolveCliPiAgentDir(process.env);
+  const catalog = loadCliModelCatalog({ homeDir, agentDir, env: process.env });
+  const configLayers = loadEquaxisConfigLayers(resolveModelScopeRoot());
+  const modelSlots = listModelSlots({ effective: configLayers.effective, cwd: process.cwd(), homeDir, env: process.env, catalog });
+  const defaultMain = resolveDefaultMainModel({ cwd: process.cwd(), env: process.env });
+  const credCheck = detectCliProviderCredentials({
+    defaultMain,
+    cwd: process.cwd(),
+    projectRoot,
+    env: process.env,
+    homeDir,
+    agentDir,
+    unifiedConfig
+  });
+  const payload = {
+    ok: doctor.ok,
+    version: readPackageVersion(),
+    profile: runtimeProfile,
+    profileSource,
+    projectRoot,
+    runtimeRoot: computeRuntimeRoot(),
+    doctor,
+    hub,
+    modelSlots,
+    credCheck,
+    agentDir
+  };
+  if (asJson) printJson(payload);
+  else process.stdout.write(formatPrettyStatusReport(payload, { caps }));
+  return true;
+}
+
+async function handleLocalCommand(args) {
+  const [group, command, payload] = args;
+  const wantsJson = args.includes("--json");
+  if (!group) return false;
+
+  if (group === "doctor") {
+    const report = buildDoctorReportNow();
+    if (wantsJson) printJson(report);
+    else process.stdout.write(formatPrettyDoctorReport(report, { caps }));
+    process.exit(report.ok ? 0 : 1);
+  }
+  if (group === "status") return handleStatusCommand(args);
+  if (group === "setup") {
+    const setupResult = runSetup({ projectRoot: resolveSetupScopeRoot(), json: wantsJson, env: process.env });
+    process.exit(setupResult.ok ? 0 : 1);
+  }
+  if (group === "model") return handleModelCommand(args);
+  if (group === "hub") {
+    try {
+      const { runHubDaemonCli } = await import("./hub-daemon.mjs");
+      await runHubDaemonCli(args.slice(1), process.env);
+      return true;
+    } catch (error) {
+      failSubcommandUsage("hub", error instanceof Error ? error.message : String(error), wantsJson);
+    }
+  }
+  if (group === "teleport") {
+    try {
+      const result = await runTeleportCli(args.slice(1));
+      if (result.json) printJson(result.payload);
+      else console.log(result.text);
+      return true;
+    } catch (error) {
+      if (wantsJson) {
+        printJson({
+          ok: false,
+          code: error?.code ?? "TELEPORT_ERROR",
+          error: error instanceof Error ? error.message : String(error),
+          ...(error?.expectedSeq !== undefined ? { expectedSeq: error.expectedSeq } : {}),
+          ...(error?.actualSeq !== undefined ? { actualSeq: error.actualSeq } : {}),
+          ...(error?.lock ? { lock: error.lock } : {})
+        });
+        process.exit(1);
+      }
+      throw error;
+    }
+  }
+  if (group === "config") {
+    if (command === "migrate") {
+      const report = runConfigMigration({ projectRoot, dryRun: !args.includes("--write") });
+      if (wantsJson) { printJson(report); return true; }
+      console.log(formatConfigMigrationReport(report));
+      return true;
+    }
+    if (command === "view") {
+      const layers = loadEquaxisConfigLayers(resolveModelScopeRoot());
+      const viewPayload = {
+        schemaVersion: layers.effective.schemaVersion,
+        paths: { bundled: layers.bundledPath, global: layers.globalPath, project: layers.projectPath },
+        effective: layers.effective
+      };
+      if (wantsJson) printJson(viewPayload);
+      else process.stdout.write(formatPrettyConfigView(viewPayload, { caps }));
+      return true;
+    }
+    failSubcommandUsage("config", command ? `Unknown config action "${command}".` : "Missing config action (view | migrate).", wantsJson);
+  }
+  if (group === "protocols") {
+    if (command === "verify") {
+      const report = runProtocolRegression({ projectRoot, config: unifiedConfig });
+      console.log(formatProtocolRegressionReport(report));
+      process.exit(report.ok ? 0 : report.status || 1);
+    }
+    failSubcommandUsage("protocols", command ? `Unknown protocols action "${command}".` : "Missing action: verify.", wantsJson);
+  }
+  if (group === "resources") {
+    if (command === "read" && payload && !payload.startsWith("-")) {
+      const result = await createDefaultResourceProviderRegistry({ projectRoot }).read(payload);
+      if (wantsJson) printJson(result);
+      else console.log(result.text);
+      return true;
+    }
+    failSubcommandUsage("resources", "Expected `equaxis resources read <uri>`.", wantsJson);
+  }
+  if (group === "runtime") {
+    if (command === "dashboard" || command === "status") {
+      const report = buildDoctorReportNow();
+      if (wantsJson) printJson(report);
+      else process.stdout.write(formatPrettyDoctorReport(report, { caps }));
+      return true;
+    }
+    failSubcommandUsage("runtime", command ? `Unknown runtime action "${command}".` : "Missing action (dashboard | status).", wantsJson);
+  }
+  if (group === "diagnostics") {
+    const bundle = buildDiagnosticReport();
+    if (wantsJson) printJson(bundle);
+    else process.stdout.write(formatPrettyDiagnosticSummary(bundle, { caps }));
+    return true;
+  }
+  if (group === "versions") {
+    const store = new VersionStore({ projectRoot });
+    if (command === "add" && payload) { printJson(store.writeCandidate(parseJsonArg(payload))); return true; }
+    if (command === "list") { printJson(store.list(payload)); return true; }
+    failSubcommandUsage("versions", "Expected `equaxis versions list` or `versions add <json|@file>`.", wantsJson);
+  }
+  return false;
 }
 
 function parseAcpCliFlag(args) {
   let enabled = false;
   const passthroughArgs = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--") {
-      passthroughArgs.push(...args.slice(i));
-      break;
-    }
-    if (arg === "--acp") {
-      enabled = true;
-      continue;
-    }
+  for (const arg of args) {
+    if (arg === "--acp") { enabled = true; continue; }
     if (arg.startsWith("--acp=")) {
       const transport = arg.slice("--acp=".length).trim().toLowerCase();
       if (transport && transport !== "stdio" && transport !== "true" && transport !== "1") {
@@ -466,9 +568,7 @@ function parseAcpCliFlag(args) {
       enabled = true;
       continue;
     }
-    if (arg !== "--no-banner") {
-      passthroughArgs.push(arg);
-    }
+    if (arg !== "--no-banner") passthroughArgs.push(arg);
   }
   return { enabled, passthroughArgs };
 }
@@ -489,13 +589,13 @@ try {
     process.exit(0);
   }
 } catch (error) {
-  console.error(error.message);
+  process.stderr.write(`${renderErrorBox("ACP Server Error", error.message, [], errCaps)}\n`);
   process.exit(1);
 }
 
 const subcommandCheck = inspectCliSubcommandArgv(cliArgsWithoutProfile);
 if (subcommandCheck.didYouMean) {
-  process.stderr.write(`${subcommandCheck.hint}\n`);
+  process.stderr.write(`${renderErrorBox(`Unknown subcommand "${subcommandCheck.input}"`, subcommandCheck.hint, [`equaxis ${subcommandCheck.didYouMean}`, `equaxis --prompt "${subcommandCheck.input}"`], errCaps)}\n`);
   process.exit(2);
 }
 
@@ -503,23 +603,21 @@ try {
   const handled = await handleLocalCommand(cliArgsWithoutProfile);
   if (handled !== false) process.exit(0);
 } catch (error) {
-  console.error(error.message);
+  const msg = error instanceof Error ? error.message : String(error);
+  if (cliArgsWithoutProfile.includes("--json")) printJson({ ok: false, error: msg });
+  else process.stderr.write(`${renderErrorBox("Command Failed", msg, ["equaxis --help"], errCaps)}\n`);
   process.exit(1);
 }
 
-// Data-only project roots (a workspace with just .pi/equaxis.json, e.g. the
-// user's home) borrow the runtime — extensions, scripts, settings template —
-// from the installed package; the project root still supplies config/state.
 const runtimeRoot = computeRuntimeRoot();
-
-const startup = runStartupPreflight({ projectRoot, runtimeRoot, cwd: process.cwd(), env: process.env, piEntry });
+const startup = runStartupPreflight({ projectRoot, runtimeRoot, cwd: process.cwd(), env: process.env, piEntry, unifiedConfig });
 if (!startup.ok) {
-  const rawReport = runDoctor({ projectRoot, runtimeRoot, cwd: process.cwd(), env: process.env, piEntry });
-  const report = applyEffectiveProfileToDoctorReport(rawReport, runtimeProfile, profileSource, unifiedConfig);
-  if (cliArgsWithoutProfile.includes("--json")) console.log(JSON.stringify(report, null, 2));
-  else console.error(formatDoctorReport(report));
+  const report = buildDoctorReportNow();
+  if (cliArgsWithoutProfile.includes("--json")) printJson(report);
+  else process.stderr.write(formatPrettyDoctorReport(report, { caps: errCaps }));
   process.exit(1);
 }
+
 const extensionContracts = startup.extensionContracts ?? checkExtensionContracts({
   projectRoot: runtimeRoot,
   manifestPath: path.resolve(runtimeRoot, unifiedConfig.extensions.manifest)
@@ -528,54 +626,52 @@ if (!extensionContracts.ok) {
   console.error(formatExtensionContractReport(extensionContracts));
   process.exit(1);
 }
+
 const profileSelection = profileExtensionSelection(runtimeProfile, unifiedConfig.extensions);
 const extensionArgs = profileSelection === null
   ? []
-  : extensionPaths(runtimeRoot, extensionContracts.manifest, profileSelection).flatMap((extensionPath) => [
-      "--extension",
-      extensionPath
-    ]);
+  : extensionPaths(runtimeRoot, extensionContracts.manifest, profileSelection).flatMap((extPath) => ["--extension", extPath]);
 
-if (shouldShowBanner({ args: cliArgsWithoutProfile })) {
-  process.stdout.write(formatEquaxisBanner({ color: !process.env.NO_COLOR }));
-  if (!cliArgsWithoutProfile.includes("--json")) {
-    process.stdout.write(`profile: ${runtimeProfile} (${profileSource})\n`);
-  }
+const hasOption = (name) => cliArgsWithoutProfile.some((arg) => arg === name || arg.startsWith(`${name}=`));
+const modeFlagIdx = cliArgsWithoutProfile.indexOf("--mode");
+const modeValue = hasOption("--mode")
+  ? (cliArgsWithoutProfile.find((a) => a.startsWith("--mode="))?.slice(7) ?? (modeFlagIdx !== -1 ? cliArgsWithoutProfile[modeFlagIdx + 1] : ""))
+  : "";
+const isStructuredLaunch =
+  ["json", "rpc", "acp", "print"].includes(String(modeValue).toLowerCase()) ||
+  cliArgsWithoutProfile.some((a) => ["-p", "--print", "--doctor", "--diagnostics", "--list-models", "--json"].includes(a));
+const loadsEquaxisTui = extensionArgs.some((p) => p.includes("equaxis-tui"));
+
+if (shouldShowBanner(cliArgsWithoutProfile, { suppressForTui: loadsEquaxisTui && !isStructuredLaunch })) {
+  process.stdout.write(formatEquaxisBanner({ caps, version: readPackageVersion(), profile: runtimeProfile }));
 }
 
 if (cliArgsWithoutProfile.includes("--doctor")) {
-  const rawReport = runDoctor({ projectRoot, runtimeRoot, cwd: process.cwd(), env: process.env, piEntry });
-  const report = applyEffectiveProfileToDoctorReport(rawReport, runtimeProfile, profileSource, unifiedConfig);
-  if (cliArgsWithoutProfile.includes("--json")) console.log(JSON.stringify(report, null, 2));
-  else console.log(formatDoctorReport(report));
+  const report = buildDoctorReportNow();
+  if (cliArgsWithoutProfile.includes("--json")) printJson(report);
+  else process.stdout.write(formatPrettyDoctorReport(report, { caps }));
   process.exit(report.ok ? 0 : 1);
 }
 
 if (cliArgsWithoutProfile.includes("--diagnostics")) {
   const bundle = buildDiagnosticReport();
-  if (cliArgsWithoutProfile.includes("--json")) console.log(JSON.stringify(bundle, null, 2));
-  else console.log(formatDiagnosticSummary(bundle));
+  if (cliArgsWithoutProfile.includes("--json")) printJson(bundle);
+  else process.stdout.write(formatPrettyDiagnosticSummary(bundle, { caps }));
   process.exit(bundle.doctor?.ok ? 0 : 1);
 }
 
-const hasOption = (name) => cliArgsWithoutProfile.some((arg) => arg === name || arg.startsWith(`${name}=`));
-// 按「当前工作区 <cwd>/.pi/settings.json 优先、用户级 Pi settings.json 兜底」同源解析主默认模型；
-// 完全移除 runtimeRoot/.pi/settings.json 回退，防止跨工作区启动误继承运行时目录默认模型。
 const defaultMain = resolveDefaultMainModel({ cwd: process.cwd(), env: process.env });
 const modelArgs = [];
-// 仅在明确配置了默认模型时注入参数；未配置时交由 Pi 展示完整模型选择器或引导 /login。
 if (!hasOption("--provider") && defaultMain?.provider) modelArgs.push("--provider", defaultMain.provider);
 if (!hasOption("--model") && defaultMain?.model) modelArgs.push("--model", defaultMain.model);
 if (!hasOption("--thinking") && defaultMain?.thinkingLevel) modelArgs.push("--thinking", defaultMain.thinkingLevel);
+
 if (
   !hasOption("--model") &&
   !hasOption("--provider") &&
   !cliArgsWithoutProfile.includes("--offline") &&
   !cliArgsWithoutProfile.includes("--list-models") &&
-  !cliArgsWithoutProfile.includes("--help") &&
-  !cliArgsWithoutProfile.includes("-h") &&
-  !cliArgsWithoutProfile.includes("--version") &&
-  !cliArgsWithoutProfile.includes("-v")
+  !cliArgsWithoutProfile.includes("--pi-help")
 ) {
   const credCheck = detectCliProviderCredentials({
     defaultMain,
@@ -587,36 +683,40 @@ if (
     unifiedConfig
   });
   if (!credCheck.ok) {
-    process.stderr.write("Equaxis: no provider key found — run /login inside the agent (or the Models picker in Equaxis Desktop) to pick a provider.\n");
+    if (process.stderr.isTTY && !isStructuredLaunch) {
+      process.stderr.write(
+        `${renderCallout({
+          tone: "warning",
+          title: "No provider key found",
+          lines: ["Run /login inside Equaxis or configure an API key before sending prompts."],
+          nextSteps: ["equaxis model catalog", "/login"],
+          caps: errCaps
+        })}\n`
+      );
+    } else {
+      process.stderr.write("Equaxis: no provider key found — run /login inside the agent (or the Models picker in Equaxis Desktop) to pick a provider.\n");
+    }
   }
 }
 
-// 过滤 Equaxis 私有 CLI 标志并展开 --prompt，避免透传给底层 Pi 触发 Unknown option 报错
 let forwardedCliArgs;
 try {
   forwardedCliArgs = translateEquaxisPromptArgs(cliArgsWithoutProfile);
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  process.stderr.write(`${renderErrorBox("Argument Error", error instanceof Error ? error.message : String(error), ["equaxis --help"], errCaps)}\n`);
   process.exit(1);
 }
 
 const result = spawnSync(
   process.execPath,
-  // --no-extensions disables Pi's auto-discovery of .pi/extensions/*.ts
-  // so that only the explicit --extension paths from the manifest filter
-  // are loaded. Without this, runtime.profile and extensions.disabled
-  // have no effect on direct-mount extensions.
   [piEntry, "--no-extensions", ...extensionArgs, ...modelArgs, ...forwardedCliArgs],
-  {
-    cwd: process.cwd(),
-    env: process.env,
-    stdio: "inherit"
-  }
+  { cwd: process.cwd(), env: process.env, stdio: "inherit" }
 );
 
 if (result.error) {
-  console.error(`Failed to start Equaxis: ${result.error.message}`);
+  process.stderr.write(`${renderErrorBox("Failed to start Equaxis", result.error.message, ["equaxis doctor"], errCaps)}\n`);
   process.exit(1);
 }
 
-process.exit(result.status ?? 1);
+const exitCode = result.signal === "SIGINT" ? 130 : result.signal === "SIGTERM" ? 143 : (result.status ?? 1);
+process.exit(exitCode);

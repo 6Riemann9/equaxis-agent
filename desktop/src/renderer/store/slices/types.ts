@@ -291,6 +291,7 @@ export interface WorkspaceSlice {
 
   addTerminalTab: (cwdOverride?: string) => void;
   closeTerminalTab: (tabId: string) => Promise<void>;
+  restartTerminalTab?: (tabId: string) => Promise<void>;
   setActiveTerminalTab: (tabId: string) => void;
   setTerminalTabPty: (tabId: string, ptyId: string, title?: string) => void;
   markTerminalTabExited: (ptyId: string, code: number | null) => void;

@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { relative } from "node:path";
+import path, { relative } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -154,8 +154,10 @@ function formatTokens(tokens: number) {
 
 function formatDirectory(cwd: string) {
   const home = homedir();
-  if (cwd === home) return "~";
-  const display = cwd.startsWith(`${home}/`) ? `~/${relative(home, cwd)}` : cwd;
+  const norm = (p: string) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
+  if (norm(cwd) === norm(home)) return "~";
+  const prefix = norm(home).endsWith(path.sep.toLowerCase()) ? norm(home) : `${norm(home)}${path.sep}`;
+  const display = norm(cwd).startsWith(prefix) ? `~/${relative(home, cwd).replace(/\\/g, "/")}` : cwd;
   return sanitizeTerminalLabel(display);
 }
 
@@ -219,6 +221,7 @@ export default function uiCustomization(pi: ExtensionAPI) {
 
   function install(ctx: ExtensionContext) {
     if (ctx.mode !== "tui") return;
+    if ((globalThis as { __equaxisTuiActive?: boolean }).__equaxisTuiActive) return;
 
     ctx.ui.setHeader((tui) => {
       activeTui = tui;

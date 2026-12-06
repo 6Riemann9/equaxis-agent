@@ -524,7 +524,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                           : "No dev script found"}
               </span>
               {!hasActiveMcpPreview && stderrCount > 0 && (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--status-danger)]">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--status-danger)]">
                   {stderrCount} err
                 </span>
               )}
@@ -1383,7 +1383,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                       ? `已校验桥接事件日志 (${mcpEvents.length})`
                       : `Verified Bridge Events (${mcpEvents.length})`}
                   </span>
-                  <span className="hidden rounded bg-[var(--status-ok-soft)] px-1.5 py-0.2 text-[10px] text-[var(--status-ok)] sm:inline">
+                  <span className="hidden rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-ok)] sm:inline">
                     {isZh ? "nonce + source 白名单校验" : "nonce + source allowlist"}
                   </span>
                 </div>
@@ -1423,7 +1423,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                         <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
                           {timeStr}
                         </span>
-                        <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] text-[var(--accent-primary)]">
+                        <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-primary)]">
                           {entry.message.type}
                         </span>
                         <span className="min-w-0 flex-1 break-all text-[10.5px] text-[var(--text-secondary)]">

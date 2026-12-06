@@ -35,7 +35,8 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 		pi,
 	});
 
-	let visible = true;
+	// 默认隐藏 14 行观测面板以释放对话视口；可通过 /harness-panel 或 /harness-flow 按需切换
+	let visible = false;
 	let seq = 0;
 	let events: FlowEvent[] = [];
 	let lastCtx: ExtensionContext | null = null;

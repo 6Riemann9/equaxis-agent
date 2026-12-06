@@ -551,7 +551,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
               onDelete(session);
               onClose?.();
             }}
-            className="flex-1 rounded-md bg-red-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
+            className="flex-1 rounded-md bg-[var(--status-danger)] px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90"
           >
             {translate(locale, "confirmDeleteSession")}
           </button>
@@ -571,7 +571,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
             setMoveSubmenuOpen(false);
             setConfirmDelete(true);
           }}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-red-500 hover:bg-red-500/10"
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
         >
           <Trash2 className="h-3.5 w-3.5" />
           <span>{translate(locale, "deleteSession")}</span>
@@ -1012,7 +1012,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
           data-testid="teleport-notice"
           className={`mt-2 rounded-md px-2 py-1.5 text-[11px] ${
             teleportNotice.kind === "error"
-              ? "bg-red-500/10 text-red-400"
+              ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
               : "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
           }`}
         >

@@ -86,6 +86,7 @@ function cleanProviderEnv(baseEnv = {}) {
 test("KNOWN_SUBCOMMANDS, levenshteinDistance, suggestSimilarSubcommand, inspectCliSubcommandArgv 精确识别子命令与拼写建议", () => {
   assert.deepEqual(KNOWN_SUBCOMMANDS, [
     "doctor",
+    "status",
     "setup",
     "model",
     "teleport",
@@ -94,7 +95,9 @@ test("KNOWN_SUBCOMMANDS, levenshteinDistance, suggestSimilarSubcommand, inspectC
     "resources",
     "runtime",
     "diagnostics",
-    "versions"
+    "versions",
+    "hub",
+    "help"
   ]);
 
   assert.equal(levenshteinDistance("doctor", "doctor"), 0);
@@ -108,7 +111,9 @@ test("KNOWN_SUBCOMMANDS, levenshteinDistance, suggestSimilarSubcommand, inspectC
     ["modle", "model"],
     ["setp", "setup"],
     ["teleprot", "teleport"],
-    ["diagnotics", "diagnostics"]
+    ["diagnotics", "diagnostics"],
+    ["hel", "help"],
+    ["hubs", "hub"]
   ];
   for (const [typo, expected] of typos) {
     assert.equal(suggestSimilarSubcommand(typo), expected, `typo ${typo} -> ${expected}`);
@@ -150,6 +155,7 @@ test("KNOWN_SUBCOMMANDS, levenshteinDistance, suggestSimilarSubcommand, inspectC
 
   assert.deepEqual(translateEquaxisPromptArgs(["--no-banner", "--prompt", "doctr"]), ["--", "doctr"]);
   assert.deepEqual(translateEquaxisPromptArgs(["-p", "--prompt=modle"]), ["-p", "--", "modle"]);
+  assert.deepEqual(translateEquaxisPromptArgs(["--pi-help"]), ["--help"]);
   assert.throws(() => translateEquaxisPromptArgs(["--prompt"]), /--prompt requires/);
 });
 

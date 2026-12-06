@@ -449,18 +449,24 @@ test("ChatThreadPane 与 AppPreviewPane 保持安全沙箱边界与预览联动�
     path.join(desktopRoot, "src", "renderer", "components", "ChatThreadPane.tsx"),
     "utf8"
   );
+  const sharedChatSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "chat", "ChatMessageShared.tsx"),
+    "utf8"
+  );
   const appPreviewSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "AppPreviewPane.tsx"),
     "utf8"
   );
 
-  // ChatThreadPane 必须调用纯函数提取器并复用安全沙箱视图（compact + maxHeight={420}）
-  assert.match(chatThreadSrc, /extractMcpAppResourcesFromToolOutput/);
-  assert.match(chatThreadSrc, /<McpAppSandboxView[\s\S]*compact[\s\S]*maxHeight=\{420\}/);
-  assert.match(chatThreadSrc, /openMcpAppInPreview/);
-  assert.match(chatThreadSrc, /data-testid="chat-inline-mcp-app-toggle"/);
-  assert.match(chatThreadSrc, /data-testid="chat-inline-mcp-app-expand-preview"/);
+  // ChatThreadPane 通过 SharedToolCard 复用共享安全沙箱卡片，且共享卡片必须调用纯函数提取器并复用紧凑沙箱视图
+  assert.match(chatThreadSrc, /<SharedToolCard\b/);
+  assert.match(sharedChatSrc, /extractMcpAppResourcesFromToolOutput/);
+  assert.match(sharedChatSrc, /<McpAppSandboxView[\s\S]*compact[\s\S]*maxHeight=\{420\}/);
+  assert.match(sharedChatSrc, /openMcpAppInPreview/);
+  assert.match(sharedChatSrc, /data-testid="chat-inline-mcp-app-toggle"/);
+  assert.match(sharedChatSrc, /data-testid="chat-inline-mcp-app-expand-preview"/);
   assert.equal(/dangerouslySetInnerHTML|allow-same-origin/i.test(chatThreadSrc), false);
+  assert.equal(/dangerouslySetInnerHTML|allow-same-origin/i.test(sharedChatSrc), false);
 
   // AppPreviewPane 必须监听 activePreviewMcpApp 并自动切入 McpAppSandboxView 自定义视图
   assert.match(appPreviewSrc, /activePreviewMcpApp/);

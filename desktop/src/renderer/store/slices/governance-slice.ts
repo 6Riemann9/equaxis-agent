@@ -157,7 +157,18 @@ function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch):
       ...(patch.browser ?? {}),
       allowedDomains: patch.browser?.allowedDomains ?? base.browser.allowedDomains,
       blockedDomains: patch.browser?.blockedDomains ?? base.browser.blockedDomains
-    }
+    },
+    ...(patch.voice !== undefined || base.voice !== undefined
+      ? { voice: { ...(base.voice ?? {}), ...(patch.voice ?? {}) } as DesktopSettings["voice"] }
+      : {}),
+    ...(patch.layoutPresets !== undefined || base.layoutPresets !== undefined
+      ? {
+          layoutPresets: {
+            ...(base.layoutPresets ?? {}),
+            ...(patch.layoutPresets ?? {})
+          } as DesktopSettings["layoutPresets"]
+        }
+      : {})
   };
 }
 

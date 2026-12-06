@@ -126,8 +126,21 @@ export const ComposerModelMenu: React.FC<{
         )}
         <div className="max-h-52 space-y-0.5 overflow-y-auto">
           {displayModels.length === 0 ? (
-            <div className="px-2 py-2 text-[11.5px] text-[var(--text-muted)]">
-              Default runtime model
+            <div className="space-y-2 px-2 py-2.5">
+              <div className="text-[11.5px] text-[var(--text-muted)]">
+                {isZh ? "尚未配置可用模型（使用默认运行时）" : "No models configured (default runtime)"}
+              </div>
+              <button
+                type="button"
+                data-testid="composer-empty-configure-model-btn"
+                onClick={() => {
+                  onClose();
+                  openSettingsAt("models");
+                }}
+                className="flex w-full items-center justify-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
+              >
+                <span>{isZh ? "去设置配置模型 →" : "Configure in Settings →"}</span>
+              </button>
             </div>
           ) : filteredModels.length === 0 ? (
             <div className="px-2 py-2 text-[11.5px] text-[var(--text-muted)]">
@@ -211,7 +224,7 @@ export const ComposerModelButton: React.FC<{
   const activeModelObj = models.find(
     (m) => activeModel && m.provider === activeModel.provider && m.id === activeModel.id
   );
-  const modelShortName = activeModelObj?.name || activeModel?.id || "Default";
+  const modelShortName = activeModelObj?.name || activeModel?.id || (isZh ? "默认模型" : "Default");
   const providerName = activeModelObj?.provider || activeModel?.provider || "";
   const modelLabel =
     providerName && !modelShortName.toLowerCase().includes(providerName.toLowerCase())
