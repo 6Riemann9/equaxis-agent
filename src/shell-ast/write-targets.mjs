@@ -1,0 +1,317 @@
+import {
+  MUTATING_FILE_COMMANDS,
+  POWERSHELL_WRITE_CMDLETS,
+  matchesPowerShellFlag
+} from "./constants.mjs";
+
+/** 若 Word 内含简单 `$VAR` / `${VAR}` / `%VAR%` 引用，按当前赋值表展开，以便追踪间接写路径。 */
+export function expandWordVariables(rawTarget, envMap) {
+  if (!rawTarget || envMap.size === 0) return [];
+  const results = [];
+  const replaced = rawTarget
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, k) => envMap.get(k) ?? envMap.get(k.toUpperCase()) ?? m)
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, k) => envMap.get(k) ?? envMap.get(k.toUpperCase()) ?? m)
+    .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => envMap.get(k.toUpperCase()) ?? envMap.get(k) ?? m);
+  if (replaced !== rawTarget) results.push(replaced);
+  return results;
+}
+
+/** 收集 Word 的所有写路径候选形态（标准文本、Windows 反斜杠保留文本及环境变量展开）。 */
+export function collectTargetCandidates(word, envMap) {
+  if (!word) return [];
+  const out = [];
+  const pushVal = (val) => {
+    if (!val || typeof val !== "string") return;
+    if (!out.includes(val)) out.push(val);
+    if (word.windowsText && word.windowsText !== val && !out.includes(word.windowsText)) {
+      out.push(word.windowsText);
+    }
+    for (const expanded of expandWordVariables(val, envMap)) {
+      if (!out.includes(expanded)) out.push(expanded);
+    }
+  };
+  pushVal(word.normalizedText || word.text);
+  return out;
+}
+
+/**
+ * 提取命令自身的写目标路径（涵盖 `tee`、`cp`/`mv`/`rm`、`sed -i`、`find -delete/-fprintf`、
+ * `curl -o`、`wget -O`、`tar -x`、`unzip`、`Set-Content`/`Add-Content`/`Out-File` 与 .NET I/O）。
+ */
+export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
+  const pushTarget = (wordOrText, source) => {
+    if (typeof wordOrText === "string") {
+      if (!wordOrText) return;
+      analysis.writeTargets.push({ path: wordOrText, source, command: cmdName });
+      for (const exp of expandWordVariables(wordOrText, envMap)) {
+        analysis.writeTargets.push({ path: exp, source: "var-resolved", command: cmdName });
+      }
+      return;
+    }
+    for (const cand of collectTargetCandidates(wordOrText, envMap)) {
+      analysis.writeTargets.push({ path: cand, source, command: cmdName });
+    }
+  };
+
+  const argTexts = args.map((w) => w.normalizedText || w.text);
+
+  if (cmdName === "tee") {
+    let stopOpts = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if (!stopOpts && a === "--") { stopOpts = true; continue; }
+      if (!stopOpts && a.startsWith("-") && a !== "-") {
+        if (a === "--output-error" && i + 1 < args.length) i += 1;
+        continue;
+      }
+      pushTarget(args[i], "command");
+    }
+    return;
+  }
+
+  if (MUTATING_FILE_COMMANDS.has(cmdName)) {
+    if (cmdName === "dd") {
+      for (const a of argTexts) {
+        if (a.toLowerCase().startsWith("of=")) pushTarget(a.slice(3), "command");
+      }
+      return;
+    }
+    let stopOpts = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if (!stopOpts && a === "--") { stopOpts = true; continue; }
+      if (!stopOpts && a.startsWith("-")) {
+        if ((a === "-t" || a === "--target-directory") && i + 1 < args.length) {
+          pushTarget(args[i + 1], "command");
+          i += 1;
+        } else if (a.startsWith("--target-directory=")) {
+          pushTarget(a.slice("--target-directory=".length), "command");
+        }
+        continue;
+      }
+      if ((cmdName === "del" || cmdName === "erase" || cmdName === "rd" || cmdName === "rmdir" || cmdName === "copy" || cmdName === "move") && /^\/[a-z]+$/i.test(a)) {
+        continue;
+      }
+      pushTarget(args[i], "command");
+    }
+    return;
+  }
+
+  if (cmdName === "sed") {
+    const hasInPlace = argTexts.some((a) => a === "--in-place" || a.startsWith("--in-place=") || /^-[a-zA-Z]*i/.test(a));
+    if (!hasInPlace) return;
+    let hasExplicitScript = false;
+    const positionals = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if (a === "-e" || a === "-f" || a === "--expression" || a === "--file") {
+        hasExplicitScript = true;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith("--expression=") || a.startsWith("--file=") || a.startsWith("-e") || a.startsWith("-f")) {
+        hasExplicitScript = true;
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      positionals.push(args[i]);
+    }
+    const files = hasExplicitScript ? positionals : positionals.slice(1);
+    for (const f of files) pushTarget(f, "command");
+    return;
+  }
+
+  if (cmdName === "find") {
+    let hasDelete = false;
+    const roots = [];
+    let inPredicates = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      const low = a.toLowerCase();
+      if (low === "-delete") hasDelete = true;
+      if ((low === "-fprint" || low === "-fprint0" || low === "-fprintf" || low === "-fls") && i + 1 < args.length) {
+        pushTarget(args[i + 1], "command");
+        i += 1;
+        continue;
+      }
+      if (a.startsWith("-") || a === "(" || a === "!") inPredicates = true;
+      else if (!inPredicates) roots.push(args[i]);
+    }
+    if (hasDelete) {
+      for (const r of roots) pushTarget(r, "command");
+    }
+    return;
+  }
+
+  if (cmdName === "sort" || cmdName === "git") {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if (a === "--") break;
+      if (a === "--output" && i + 1 < args.length) {
+        pushTarget(args[i + 1], "command");
+        i += 1;
+      } else if (a.startsWith("--output=")) {
+        pushTarget(a.slice("--output=".length), "command");
+      } else if (cmdName === "sort" && a === "-o" && i + 1 < args.length) {
+        pushTarget(args[i + 1], "command");
+        i += 1;
+      } else if (cmdName === "sort" && /^-[a-zA-Z]*o(.+)$/.test(a)) {
+        const m = /^-[a-zA-Z]*o(.+)$/.exec(a);
+        if (m) pushTarget(m[1], "command");
+      }
+    }
+    return;
+  }
+
+  if (cmdName === "curl" || cmdName === "wget") {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if ((a === "-o" || a === "-O" || a === "--output" || a === "--output-document" || a === "-T" || a === "--upload-file") && i + 1 < args.length) {
+        pushTarget(args[i + 1], "command");
+        i += 1;
+      } else if (a.startsWith("--output=") || a.startsWith("--output-document=")) {
+        pushTarget(a.slice(a.indexOf("=") + 1), "command");
+      } else if (cmdName === "curl" && /^-[a-zA-Z]*[oO](.+)$/.test(a)) {
+        const m = /^-[a-zA-Z]*[oO](.+)$/.exec(a);
+        if (m) pushTarget(m[1], "command");
+      } else if (cmdName === "wget" && /^-O(.+)$/.test(a)) {
+        pushTarget(a.slice(2), "command");
+      } else if (cmdName === "curl" && (a === "-O" || a === "--remote-name")) {
+        for (const u of argTexts) {
+          if (/^https?:\/\//i.test(u)) {
+            const base = u.split("?")[0].split("/").pop();
+            if (base) pushTarget(base, "command");
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (cmdName === "tar") {
+    const isMutate = argTexts.some((a) => a === "--extract" || a === "--create" || /^-[a-zA-Z]*[xc]/.test(a));
+    if (!isMutate) return;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if ((a === "-C" || a === "--directory") && i + 1 < args.length) {
+        pushTarget(args[i + 1], "command");
+        i += 1;
+      } else if ((a === "-f" || a === "--file") && i + 1 < args.length) {
+        i += 1;
+      } else if (!a.startsWith("-")) {
+        pushTarget(args[i], "command");
+      }
+    }
+    return;
+  }
+
+  if (cmdName === "unzip") {
+    if (argTexts.some((a) => a === "-l" || a === "-t" || a === "-Z")) return;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if (a === "-d" && i + 1 < args.length) {
+        pushTarget(args[i + 1], "command");
+        i += 1;
+      } else if (!a.startsWith("-") && i > 0) {
+        pushTarget(args[i], "command");
+      }
+    }
+    return;
+  }
+
+  if (cmdName === "awk" || cmdName === "gawk" || cmdName === "mawk") {
+    for (const a of argTexts) {
+      const m = /(?:>>?|print[^;>]*>)\s*["']([^"']+)["']/.exec(a);
+      if (m) pushTarget(m[1], "awk-redirect");
+    }
+    return;
+  }
+
+  if (POWERSHELL_WRITE_CMDLETS.has(cmdName)) {
+    const positionals = [];
+    let hasExplicitPathFlag = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if (
+        (matchesPowerShellFlag(a, "Path") ||
+          matchesPowerShellFlag(a, "LiteralPath") ||
+          matchesPowerShellFlag(a, "FilePath") ||
+          matchesPowerShellFlag(a, "Destination")) &&
+        !a.includes(":") &&
+        !a.includes("=") &&
+        i + 1 < args.length
+      ) {
+        hasExplicitPathFlag = true;
+        pushTarget(args[i + 1], "powershell-cmdlet");
+        i += 1;
+        continue;
+      }
+      if (a.startsWith("-") || a.startsWith("/")) {
+        if (a.includes(":") || a.includes("=")) {
+          if (
+            matchesPowerShellFlag(a, "Path") ||
+            matchesPowerShellFlag(a, "LiteralPath") ||
+            matchesPowerShellFlag(a, "FilePath") ||
+            matchesPowerShellFlag(a, "Destination")
+          ) {
+            hasExplicitPathFlag = true;
+          }
+          const val = a.slice(a.search(/[:=]/) + 1);
+          if (val) pushTarget(val, "powershell-cmdlet");
+        } else if (matchesPowerShellFlag(a, "Value") || matchesPowerShellFlag(a, "Encoding") || matchesPowerShellFlag(a, "InputObject")) {
+          i += 1;
+        }
+        continue;
+      }
+      positionals.push(args[i]);
+    }
+    const multiPathCmdlet =
+      cmdName === "copy-item" ||
+      cmdName === "cpi" ||
+      cmdName === "move-item" ||
+      cmdName === "mi" ||
+      cmdName === "rename-item" ||
+      cmdName === "rni" ||
+      cmdName === "remove-item" ||
+      cmdName === "ri" ||
+      cmdName === "clear-content" ||
+      cmdName === "clc";
+    const posTargets = multiPathCmdlet
+      ? positionals
+      : hasExplicitPathFlag
+        ? []
+        : positionals.slice(0, 1);
+    for (const p of posTargets) pushTarget(p, "powershell-cmdlet");
+    return;
+  }
+
+  if (cmdName === "iwr" || cmdName === "invoke-webrequest" || cmdName === "irm" || cmdName === "invoke-restmethod") {
+    for (let i = 0; i < args.length; i += 1) {
+      if (matchesPowerShellFlag(argTexts[i], "OutFile") && i + 1 < args.length) {
+        pushTarget(args[i + 1], "powershell-cmdlet");
+        i += 1;
+      }
+    }
+    return;
+  }
+
+  if (cmdName === "start-process" || cmdName === "saps") {
+    for (let i = 0; i < args.length; i += 1) {
+      if ((matchesPowerShellFlag(argTexts[i], "RedirectStandardOutput") || matchesPowerShellFlag(argTexts[i], "RedirectStandardError")) && i + 1 < args.length) {
+        pushTarget(args[i + 1], "start-process");
+        i += 1;
+      }
+    }
+    return;
+  }
+
+  const fullHead = args.length > 0 ? `${cmdName} ${argTexts.join(" ")}` : cmdName;
+  const dotnetMatch = /\[(?:system\.)?io\.file\]::(?:writeall|appendall|create|openwrite|copy|move|delete|replace)[a-z]*\(([^)]+)\)/i.exec(fullHead);
+  if (dotnetMatch) {
+    const argParts = dotnetMatch[1].split(",");
+    for (const rawPart of argParts) {
+      const cleaned = rawPart.trim().replace(/^["']|["']$/g, "");
+      if (cleaned) pushTarget(cleaned, "dotnet-io");
+    }
+  }
+}
