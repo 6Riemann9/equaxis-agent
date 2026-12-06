@@ -111,6 +111,7 @@ export async function agentSendOperation(
     mcpServersFile: string;
     hooksGlobalFile: string;
     userSkillsDir: string;
+    piAgentHomeDir?: string;
     getSessionBackendKind: (sessionId: string) => string;
     setPermissionMode: (params: {
       sessionId: string;
@@ -185,7 +186,8 @@ export async function agentSendOperation(
     settingsFile: ctx.settingsFile,
     mcpServersFile: ctx.mcpServersFile,
     hooksGlobalFile: ctx.hooksGlobalFile,
-    userSkillsDir: ctx.userSkillsDir
+    userSkillsDir: ctx.userSkillsDir,
+    piAgentHomeDir: ctx.piAgentHomeDir
   });
   const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
   const prevRuntime = ctx.runtimes.get(params.sessionId) ?? null;

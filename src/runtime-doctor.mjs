@@ -124,6 +124,7 @@ function buildContext(options = {}) {
     nodeVersion,
     piVersion,
     piEntryOverride: options.piEntry,
+    preloadedUnifiedConfig: options.unifiedConfig ?? null,
     unifiedConfig: null,
     extensionContracts: null
   };
@@ -159,7 +160,7 @@ function registerPreflightProbes(registry, ctx) {
     "unified-config",
     "Unified config",
     (c) => {
-      c.unifiedConfig = loadEquaxisConfig(c.projectRoot);
+      c.unifiedConfig = c.preloadedUnifiedConfig ?? loadEquaxisConfig(c.projectRoot);
       return {
         ok: true,
         detail: `schema=${c.unifiedConfig.schemaVersion}; profile=${c.unifiedConfig.runtime?.profile}; mode=${c.unifiedConfig.reliability?.mode}`

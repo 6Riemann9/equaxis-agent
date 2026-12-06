@@ -5,6 +5,7 @@ import type {
   NotificationEventType,
   UpdateCheckResult
 } from "../shared/protocol.js";
+import { encodeRfc2047Header } from "./window-shell-helpers.js";
 
 export type NotificationTestTarget = "all" | "native" | "webhook" | "ntfy" | "telegram";
 
@@ -92,7 +93,7 @@ async function sendNtfy(
   if (!/^https?:\/\//i.test(url)) {
     return { ok: false, error: "ntfy URL must use http:// or https://" };
   }
-  const safeTitleHeader = title.replace(/[\r\n\0]+/g, " ").slice(0, 120);
+  const safeTitleHeader = encodeRfc2047Header(title, 120);
   try {
     const res = await fetchWithTimeout(
       fetchImpl,

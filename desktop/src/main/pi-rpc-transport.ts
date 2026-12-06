@@ -202,6 +202,7 @@ export class ManagedPiRpcClient {
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     let stdoutLineBuffer = "";
+    const MAX_STDOUT_LINE_BUFFER_BYTES = 16 * 1024 * 1024;
 
     const emitParsedLine = (rawLine: string) => {
       const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
@@ -212,6 +213,14 @@ export class ManagedPiRpcClient {
     const onStdoutData = (chunk: unknown) => {
       if (this.process !== child) return;
       stdoutLineBuffer += decodeStreamChunk(stdoutDecoder, chunk);
+      if (stdoutLineBuffer.length > MAX_STDOUT_LINE_BUFFER_BYTES && !stdoutLineBuffer.includes("\n")) {
+        stdoutLineBuffer = "";
+        const overflowErr = new Error("Agent stdout line exceeded 16 MiB buffer limit");
+        this.exitError = overflowErr;
+        this.rejectPendingRequests(overflowErr);
+        void this.stop();
+        return;
+      }
       while (true) {
         const newlineIndex = stdoutLineBuffer.indexOf("\n");
         if (newlineIndex === -1) break;

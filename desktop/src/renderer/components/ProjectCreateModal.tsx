@@ -12,6 +12,7 @@ import {
   X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 const INVALID_FOLDER_CHARS_RE = /[:*?"<>|\u0000-\u001f]/;
@@ -76,23 +77,24 @@ export function deriveDefaultParentDir(cwd: string): string {
  * 校验并清洗用户输入的空白项目文件夹名称，拦截路径分隔符、相对跳转与非法文件系统字符。
  */
 export function sanitizeNewFolderName(
-  raw: string
+  raw: string,
+  isZh = true
 ): { ok: true; name: string } | { ok: false; error: string } {
   const name = typeof raw === "string" ? raw.trim() : "";
   if (!name) {
-    return { ok: false, error: "项目文件夹名称不能为空" };
+    return { ok: false, error: isZh ? "项目文件夹名称不能为空" : "Project folder name cannot be empty" };
   }
   if (name === "." || name === "..") {
-    return { ok: false, error: "项目名称不能为 . 或 .." };
+    return { ok: false, error: isZh ? "项目名称不能为 . 或 .." : "Project name cannot be . or .." };
   }
   if (name.includes("/") || name.includes("\\")) {
-    return { ok: false, error: "项目名称不能包含路径分隔符（/ 或 \\）" };
+    return { ok: false, error: isZh ? "项目名称不能包含路径分隔符（/ 或 \\）" : "Project name cannot contain path separators (/ or \\)" };
   }
   if (INVALID_FOLDER_CHARS_RE.test(name)) {
-    return { ok: false, error: "项目名称包含非法字符（: * ? \" < > |）" };
+    return { ok: false, error: isZh ? "项目名称包含非法字符（: * ? \" < > |）" : "Project name contains invalid characters (: * ? \" < > |)" };
   }
   if (name.endsWith(".")) {
-    return { ok: false, error: "项目名称不能以点号结尾" };
+    return { ok: false, error: isZh ? "项目名称不能以点号结尾" : "Project name cannot end with a dot" };
   }
   return { ok: true, name };
 }
@@ -170,12 +172,14 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape" && !submitting) {
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open, submitting, onClose]);
 
   // 仅保留磁盘存在的有效已注册项目，并按「置顶优先 → 最近打开时间倒序 → 名称」排序
@@ -226,7 +230,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
       setError(isZh ? "请选择或输入存放目录" : "Please specify a parent directory");
       return;
     }
-    const nameCheck = sanitizeNewFolderName(folderName);
+    const nameCheck = sanitizeNewFolderName(folderName, isZh);
     if (!nameCheck.ok) {
       setError(nameCheck.error);
       return;
@@ -373,7 +377,15 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
           {mode === "create" ? (
-            <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-3.5">
+            <form
+              onSubmit={(e) => void handleCreateSubmit(e)}
+              onKeyDown={(e) => {
+                if (isImeComposingKeyEvent(e) && e.key === "Enter") {
+                  e.preventDefault();
+                }
+              }}
+              className="space-y-3.5"
+            >
               <div>
                 <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
                   {isZh ? "项目文件夹名称" : "Project folder name"}
@@ -422,7 +434,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               </div>
 
               {error && (
-                <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-500">
+                <div className="flex items-start gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span className="flex-1 break-all">{error}</span>
                 </div>
@@ -625,7 +637,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               </div>
 
               {error && (
-                <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-500">
+                <div className="flex items-start gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span className="flex-1 break-all">{error}</span>
                 </div>

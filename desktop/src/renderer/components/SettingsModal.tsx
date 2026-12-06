@@ -288,24 +288,6 @@ export const SettingsModal: React.FC = () => {
     [registeredProjects, settingsSelectedProject]
   );
 
-  if (!open) return null;
-
-  const activeNavMeta =
-    activeTab === "projects"
-      ? {
-          id: "projects" as SettingsTabId,
-          labelKey: "settingsTabProjects" as const,
-          icon: <NerdFolderIcon open className="h-3.5 w-3.5" />
-        }
-      : activeTab === "unassigned"
-        ? {
-            id: "unassigned" as SettingsTabId,
-            labelKey: "settingsTabUnassigned" as const,
-            icon: <MessageSquare className="h-3.5 w-3.5" />
-          }
-        : navGroups.flatMap((g) => g.items).find((item) => item.id === activeTab) ??
-          navGroups[0].items[0];
-
   const tabLabelById = useMemo(() => {
     const map = new Map<SettingsTabId, string>();
     for (const group of navGroups) {
@@ -344,6 +326,24 @@ export const SettingsModal: React.FC = () => {
     const entry = map[activeTab] ?? map.general;
     return isZh ? entry[0] : entry[1];
   }, [activeTab, isZh]);
+
+  if (!open) return null;
+
+  const activeNavMeta =
+    activeTab === "projects"
+      ? {
+          id: "projects" as SettingsTabId,
+          labelKey: "settingsTabProjects" as const,
+          icon: <NerdFolderIcon open className="h-3.5 w-3.5" />
+        }
+      : activeTab === "unassigned"
+        ? {
+            id: "unassigned" as SettingsTabId,
+            labelKey: "settingsTabUnassigned" as const,
+            icon: <MessageSquare className="h-3.5 w-3.5" />
+          }
+        : navGroups.flatMap((g) => g.items).find((item) => item.id === activeTab) ??
+          navGroups[0].items[0];
 
   const renderTabContent = () => {
     switch (activeTab) {
@@ -495,7 +495,7 @@ export const SettingsModal: React.FC = () => {
                           <span className="truncate">{translate(locale, item.labelKey)}</span>
                         </span>
                         {hits > 0 && (
-                          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
+                          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
                             {hits}
                           </span>
                         )}
@@ -696,7 +696,7 @@ export const SettingsModal: React.FC = () => {
                     <span className="truncate">{isZh ? "会话列表" : "Sessions list"}</span>
                   </span>
                   {(matchCountByTab.unassigned ?? 0) > 0 && (
-                    <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
+                    <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
                       {matchCountByTab.unassigned}
                     </span>
                   )}

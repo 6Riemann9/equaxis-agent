@@ -20,6 +20,8 @@ export const RUNTIME_PROFILES = Object.freeze({
     extensionIds: [
       "sandbox",
       "harness-panel",
+      "equaxis-tui",
+      "settings-panel",
       "dashboard-command",
       "protocol-tools",
       "ast-tools",

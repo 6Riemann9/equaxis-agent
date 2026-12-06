@@ -9,6 +9,7 @@ import {
   removePane as removeSplitLayoutPane
 } from "../../lib/split-layout";
 import { persistPaneLayout } from "./layout-slice";
+import { emptyWorkspaceScopedCaches } from "./session-helpers";
 import {
   isSameOrSubClientPath,
   makeLocalId,
@@ -24,6 +25,9 @@ function stripAnsi(input: string): string {
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "");
 }
+
+// 记录 PTY 尚未返回前就已被用户关闭的终端 Tab ID，避免异步 spawn 完成后泄露孤儿 PTY 进程
+const pendingClosedTerminalIds = new Set<string>();
 
 /** 创建工作区、文件树/编辑器、Git、Worktree、终端与 Preview 状态 Slice */
 export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, get) => ({
@@ -61,19 +65,21 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const prevRecent = get().recentWorkspaces.filter(
       (p) => normalizeClientPath(p) !== normalizeClientPath(trimmed)
     );
-    // 切换不同项目时清空旧项目活跃会话指针并保留全量会话列表，避免误选中他项目会话
+    // 切换不同项目时立即清空旧项目瞬态缓存与活跃会话指针，避免编辑草稿、Git 差异与审批串入新项目
     set({
       cwd: trimmed,
       ...(isProjectChanged
         ? {
+            ...emptyWorkspaceScopedCaches(),
             activeSessionId: null,
             activeSessionPath: null,
             activeSessionCwd: trimmed
           }
-        : {}),
-      recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8),
-      previewFile: null,
-      activeEditorPath: null
+        : {
+            previewFile: null,
+            activeEditorPath: null
+          }),
+      recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8)
     });
 
     await getDesktopClient()
@@ -264,6 +270,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   openFileEditor: async (relPath) => {
     const cwd = get().cwd;
     if (!cwd || !relPath) return;
+    const wEpoch = storeEpochs.workspace;
     const api = getDesktopClient();
 
     if (get().sidebarView !== "sessions") {
@@ -282,6 +289,9 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
     try {
       const previewFile = await api.fsRead({ root: cwd, relPath, maxBytes: 512 * 1024 });
+      if (storeEpochs.workspace !== wEpoch || normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)) {
+        return;
+      }
       set((state) => {
         const keepDirty = Boolean(state.editorDirty[previewFile.relPath]);
         return {
@@ -297,7 +307,9 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         };
       });
     } catch {
-      set({ previewFileLoading: false });
+      if (storeEpochs.workspace === wEpoch) {
+        set({ previewFileLoading: false });
+      }
     }
   },
 
@@ -504,6 +516,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const tab = get().terminalTabs.find((t) => t.id === tabId);
     if (tab?.ptyId) {
       await getDesktopClient().ptyKill({ id: tab.ptyId }).catch(() => undefined);
+    } else if (tab) {
+      pendingClosedTerminalIds.add(tabId);
     }
     set((state) => {
       const remaining = state.terminalTabs.filter((t) => t.id !== tabId);
@@ -528,9 +542,26 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     });
   },
 
+  restartTerminalTab: async (tabId) => {
+    const tab = get().terminalTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (tab.ptyId) {
+      await getDesktopClient().ptyKill({ id: tab.ptyId }).catch(() => undefined);
+    }
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((t) =>
+        t.id === tabId ? { ...t, ptyId: null, status: "connecting", exitCode: null } : t
+      )
+    }));
+  },
+
   setActiveTerminalTab: (activeTerminalTabId) => set({ activeTerminalTabId }),
 
   setTerminalTabPty: (tabId, ptyId, title) => {
+    if (pendingClosedTerminalIds.delete(tabId) || !get().terminalTabs.some((t) => t.id === tabId)) {
+      void getDesktopClient().ptyKill?.({ id: ptyId }).catch(() => undefined);
+      return;
+    }
     set((state) => ({
       terminalTabs: state.terminalTabs.map((t) =>
         t.id === tabId ? { ...t, ptyId, title: title ?? t.title, status: "ready" } : t

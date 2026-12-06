@@ -590,7 +590,7 @@ export async function requestToolApproval({
           : { signal: controller.signal };
       const selectPromise = Promise.resolve(
         ctx.ui.select(
-          `[approval:${event.toolCallId}] ${riskLabel} ${event.toolName} action: ${classification.reason}`,
+          ctx.mode === "tui" ? `${riskLabel} ${event.toolName}: ${classification.reason}` : `[approval:${event.toolCallId}] ${riskLabel} ${event.toolName} action: ${classification.reason}`,
           options,
           selectOpts
         )

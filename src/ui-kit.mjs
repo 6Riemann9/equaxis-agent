@@ -14,9 +14,9 @@ export const SEMANTIC_COLORS = Object.freeze([
   "accent", "success", "warning", "error", "info", "dim", "borderMuted"
 ]);
 
-// ANSI 256-color palette for xterm-256color terminals.
+// ANSI 256-color palette aligned with Equaxis Twilight Ink.
 const ANSI_256 = Object.freeze({
-  accent: 39, success: 118, warning: 214, error: 196, info: 45, dim: 240, borderMuted: 245
+  accent: 115, success: 114, warning: 180, error: 174, info: 110, dim: 240, borderMuted: 239
 });
 
 function symbolFor(level) {
