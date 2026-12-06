@@ -741,11 +741,19 @@ export class DesktopRuntime implements DesktopRpcApi {
   async startupMarkRendererFirstPaint(
     _params?: { paintedAtMs?: number }
   ): Promise<{ recorded: boolean; startupTrace: P.StartupTraceSnapshot }> {
-    const recorded = this.startupTracer.mark("rendererFirstPaint");
-    return {
-      recorded,
+    return { recorded: this.startupTracer.mark("rendererFirstPaint"), startupTrace: this.startupTracer.snapshot() };
+  }
+
+  async diagnosticsExportBundle(
+    params?: P.DiagnosticBundleExportInput
+  ): Promise<P.DiagnosticBundleExportResult> {
+    const { exportDiagnosticBundle } = await import("./diagnostics-bundle.js");
+    return await exportDiagnosticBundle({
+      outputDir: params?.outputDir,
+      cwd: params?.cwd,
+      desktopRoot: this.desktopRoot,
       startupTrace: this.startupTracer.snapshot()
-    };
+    });
   }
 
   async invokeRpc(method: string, params: unknown): Promise<unknown> {
@@ -756,37 +764,18 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await this.rpcHandlers[method](normalizedParams);
   }
 
-  async browserStatus(): Promise<P.BrowserRuntimeStatus> {
-    return await this.browserManager.getStatus();
-  }
-
-  async browserDetect(): Promise<P.DetectedBrowserEntry[]> {
-    return await this.browserManager.detectBrowsers();
-  }
-
-  async browserTestConnection(params?: { override?: Partial<P.DesktopBrowserSettings> }): Promise<P.BrowserConnectionTestResult> {
-    return await this.browserManager.testConnection(params?.override);
-  }
-
-  async browserLaunch(): Promise<P.BrowserRuntimeStatus> {
-    return await this.browserManager.launch();
-  }
-
-  async browserStop(): Promise<P.BrowserRuntimeStatus> {
-    return await this.browserManager.stop();
-  }
-
-  async browserNavigate(params: { url: string }): Promise<P.BrowserNavigateResult> {
-    return await this.browserManager.navigate(String(params?.url ?? ""));
-  }
-
-  async browserScreenshot(params?: { fullPage?: boolean }): Promise<P.BrowserScreenshotResult> {
-    return await this.browserManager.screenshot(Boolean(params?.fullPage));
-  }
-
-  async browserClearProfile(): Promise<{ cleared: boolean; profileDir: string }> {
-    return await this.browserManager.clearProfile();
-  }
+  browserStatus = (): Promise<P.BrowserRuntimeStatus> => this.browserManager.getStatus();
+  browserDetect = (): Promise<P.DetectedBrowserEntry[]> => this.browserManager.detectBrowsers();
+  browserTestConnection = (params?: { override?: Partial<P.DesktopBrowserSettings> }): Promise<P.BrowserConnectionTestResult> =>
+    this.browserManager.testConnection(params?.override);
+  browserLaunch = (): Promise<P.BrowserRuntimeStatus> => this.browserManager.launch();
+  browserStop = (): Promise<P.BrowserRuntimeStatus> => this.browserManager.stop();
+  browserNavigate = (params: { url: string }): Promise<P.BrowserNavigateResult> =>
+    this.browserManager.navigate(String(params?.url ?? ""));
+  browserScreenshot = (params?: { fullPage?: boolean }): Promise<P.BrowserScreenshotResult> =>
+    this.browserManager.screenshot(Boolean(params?.fullPage));
+  browserClearProfile = (): Promise<{ cleared: boolean; profileDir: string }> =>
+    this.browserManager.clearProfile();
 
   async tasksGet(params: P.TaskGraphSnapshotResult extends never ? never : Parameters<DesktopRpcApi["tasksGet"]>[0]): Promise<P.TaskGraphSnapshotResult> {
     return await tasksOps.tasksGetOperation(

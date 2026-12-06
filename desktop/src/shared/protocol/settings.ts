@@ -482,10 +482,13 @@ export interface SettingsImportResult {
 }
 
 export type DesktopAppAction =
-  | { type: "new_session" | "open_command_palette" | "check_updates" }
+  | { type: "new_session" | "open_command_palette" | "check_updates" | "export_diagnostics" }
   | { type: "open_settings"; tab?: string }
   | { type: "switch_route"; route: "chat" | "code" | "cowork" | "scheduled" | "customize" }
-  | { type: "select_session"; sessionId: string; cwd?: string };
+  | { type: "select_session"; sessionId: string; cwd?: string }
+  | { type: "open-session"; sessionId: string; projectRoot?: string; compact?: boolean }
+  | { type: "open-project"; projectRoot: string }
+  | { type: "teleport-session"; sessionId: string; code?: string };
 
 export interface NotificationDispatchInput {
   event: NotificationEventType;

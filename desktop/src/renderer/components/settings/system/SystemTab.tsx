@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { FolderOpen, Globe, HardDrive, Loader2, RefreshCw, Server, Trash2 } from "lucide-react";
+import { FileArchive, FolderOpen, Globe, HardDrive, Loader2, RefreshCw, Server, Trash2 } from "lucide-react";
 import type {
+  DiagnosticBundleExportResult,
   ProxyMode,
   StorageStatsData,
   UpdateCheckResult,
@@ -43,6 +44,26 @@ export const SystemTab: React.FC = () => {
   const [downloadResult, setDownloadResult] = useState<UpdateDownloadResult | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [installResult, setInstallResult] = useState<UpdateInstallResult | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [diagResult, setDiagResult] = useState<DiagnosticBundleExportResult | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
+
+  const handleExportDiagnostics = async () => {
+    if (typeof api.diagnosticsExportBundle !== "function") {
+      setDiagError(t("diag.unsupported"));
+      return;
+    }
+    setExportingDiag(true);
+    setDiagError(null);
+    try {
+      const res = await api.diagnosticsExportBundle({ cwd });
+      setDiagResult(res);
+    } catch (err) {
+      setDiagError(t("diag.exportFailed", { error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setExportingDiag(false);
+    }
+  };
 
   const effectiveUpdateStatus = localUpdateStatus ?? storeUpdateStatus;
   const isCheckingUpdates = checkingUpdatesLocal || storeCheckingUpdates;
@@ -445,6 +466,51 @@ export const SystemTab: React.FC = () => {
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        <SettingRow
+          icon={<FileArchive className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={t("diag.exportTitle")}
+          description={t("diag.exportDesc")}
+          control={
+            <button
+              type="button"
+              data-testid="export-diagnostics-bundle-btn"
+              onClick={() => void handleExportDiagnostics()}
+              disabled={exportingDiag}
+              aria-label={t("diag.exportBtn")}
+              className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              {exportingDiag ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileArchive className="h-3.5 w-3.5" />}
+              <span>{exportingDiag ? t("diag.exportingBtn") : t("diag.exportBtn")}</span>
+            </button>
+          }
+        />
+
+        {(diagResult || diagError) && (
+          <div
+            data-testid="diagnostics-export-feedback"
+            className={`mt-2 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11.5px] ${
+              diagError
+                ? "border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+            }`}
+          >
+            <span className="min-w-0 flex-1 truncate font-mono">
+              {diagError || t("diag.exportSuccess", { path: diagResult!.filePath, size: formatBytes(diagResult!.byteLength), count: diagResult!.redactedCount })}
+            </span>
+            {diagResult && !diagError && api.isElectron && typeof api.openPath === "function" && (
+              <button
+                type="button"
+                onClick={() => void api.openPath?.(diagResult.filePath)}
+                title={t("diag.openFolder")}
+                aria-label={t("diag.openFolder")}
+                className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         )}
       </SettingSection>
