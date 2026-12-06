@@ -39,7 +39,7 @@ import {
 } from "@shared/protocol";
 import { compressAvatarFileToDataUrl, isAvatarImageDataUrl } from "../../lib/avatar";
 import { getDesktopClient } from "../../lib/client";
-import { translate } from "../../lib/i18n";
+import { selectByLocale, useT, type I18nKey } from "../../lib/i18n";
 import { highlightCodeToHtml } from "../../lib/shiki";
 import { BRAND_THEME_META, BRAND_THEME_ORDER } from "../../lib/spring";
 import { useDesktopStore } from "../../store/useDesktopStore";
@@ -55,14 +55,14 @@ import { MidTurnSendModeSetting } from "./MidTurnSendModeSetting";
 
 const ACCENT_PRESETS: Array<{
   id: AccentColorOption;
-  labelZh: string;
-  labelEn: string;
+  titleKey: I18nKey;
+  shortKey: I18nKey;
   swatch?: string;
 }> = [
-  { id: "teal", labelZh: "主题原色 (默认)", labelEn: "Theme Native" },
-  { id: "cobalt", labelZh: "钴蓝", labelEn: "Cobalt Blue", swatch: "#3B82F6" },
-  { id: "emerald", labelZh: "翡翠绿", labelEn: "Emerald", swatch: "#10B981" },
-  { id: "amber", labelZh: "琥珀金", labelEn: "Amber", swatch: "#F59E0B" }
+  { id: "teal", titleKey: "prefs.accent.tealFull", shortKey: "prefs.accent.tealShort" },
+  { id: "cobalt", titleKey: "prefs.accent.cobalt", shortKey: "prefs.accent.cobalt", swatch: "#3B82F6" },
+  { id: "emerald", titleKey: "prefs.accent.emerald", shortKey: "prefs.accent.emerald", swatch: "#10B981" },
+  { id: "amber", titleKey: "prefs.accent.amber", shortKey: "prefs.accent.amber", swatch: "#F59E0B" }
 ];
 
 const LIGHT_CODE_THEMES: Array<{ value: CodeThemeLight; label: string }> = [
@@ -109,7 +109,7 @@ function formatTokenCount(n: number): string {
 export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
+  const t = useT(settings.appearance.locale);
 
   const toAvatarTextInput = (raw: string): string => (isAvatarImageDataUrl(raw) ? "" : raw);
 
@@ -152,7 +152,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
       await commitProfilePatch({ avatar: dataUrl });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setAvatarError(isZh ? `头像上传失败：${msg}` : `Avatar upload failed: ${msg}`);
+      setAvatarError(t("prefs.general.avatarUploadFailed", { msg }));
     } finally {
       setAvatarUploading(false);
     }
@@ -163,23 +163,19 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   return (
     <div className="space-y-6">
       <SettingSection
-        title={isZh ? "个人资料与全局指令" : "Profile"}
+        title={t("prefs.general.profileSection")}
         action={
           savedFlag ? (
             <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--status-ok)]">
               <Check className="h-3.5 w-3.5" />
-              {isZh ? "已保存" : "Saved"}
+              {t("prefs.general.saved")}
             </span>
           ) : null
         }
       >
         <SettingRow
-          title={isZh ? "头像与昵称" : "Avatar & Display Name"}
-          description={
-            isZh
-              ? "点击头像上传本地图片（PNG/JPEG/WebP/GIF），或填写文字/Emoji 缩写"
-              : "Click to upload an image (PNG/JPEG/WebP/GIF) or enter short initials / emoji"
-          }
+          title={t("prefs.general.avatarTitle")}
+          description={t("prefs.general.avatarDesc")}
           control={
             <div className="flex flex-col items-end gap-1.5">
               <div className="flex flex-wrap items-center justify-end gap-2">
@@ -188,15 +184,15 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                   type="file"
                   accept="image/png,image/jpeg,image/webp,image/gif"
                   onChange={(e) => void handleAvatarFileChange(e)}
-                  aria-label={isZh ? "上传自定义头像" : "Upload custom avatar"}
+                  aria-label={t("prefs.general.uploadAvatarAria")}
                   className="hidden"
                 />
                 <button
                   type="button"
                   disabled={avatarUploading}
                   onClick={() => avatarFileInputRef.current?.click()}
-                  aria-label={isZh ? "点击更换头像" : "Click to change avatar"}
-                  title={isZh ? "点击上传本地图片作为头像" : "Upload a local image as avatar"}
+                  aria-label={t("prefs.general.clickChangeAvatarAria")}
+                  title={t("prefs.general.uploadAvatarTitle")}
                   className="group relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:cursor-wait disabled:opacity-60"
                 >
                   <UserAvatar
@@ -216,13 +212,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                   className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] hover:bg-[var(--bg-hover)] disabled:cursor-wait disabled:opacity-50"
                 >
                   <Upload className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                  {avatarUploading
-                    ? isZh
-                      ? "处理中..."
-                      : "Processing..."
-                    : isZh
-                      ? "更换头像"
-                      : "Upload"}
+                  {avatarUploading ? t("prefs.general.processing") : t("prefs.general.changeAvatar")}
                 </button>
                 {hasImageAvatar && (
                   <button
@@ -232,11 +222,11 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                       setAvatarError(null);
                       void commitProfilePatch({ avatar: "" });
                     }}
-                    title={isZh ? "移除自定义头像" : "Clear custom avatar"}
+                    title={t("prefs.general.clearAvatarTitle")}
                     className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-transparent px-2 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/50 hover:text-[var(--status-danger)] disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    {isZh ? "移除" : "Clear"}
+                    {t("prefs.general.removeAvatar")}
                   </button>
                 )}
                 <input
@@ -262,7 +252,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                       void commitProfilePatch({ displayName });
                     }
                   }}
-                  placeholder={isZh ? "显示名称" : "Display name"}
+                  placeholder={t("prefs.general.displayNamePlaceholder")}
                   aria-label="Display name"
                   className="h-8 w-36 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
@@ -277,20 +267,20 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
         />
 
         <SettingRow
-          title={isZh ? "工作角色" : "What best describes your work?"}
+          title={t("prefs.general.workRole")}
           control={
             <SelectControl
               value={settings.profile.workRole}
               onChange={(val) => void commitProfilePatch({ workRole: val })}
               options={[
-                { value: "", label: isZh ? "未指定" : "Select..." },
-                { value: "software-engineering", label: isZh ? "软件工程" : "Software Engineering" },
-                { value: "architecture", label: isZh ? "系统架构与平台" : "Architecture & Platform" },
-                { value: "ai-data", label: isZh ? "AI / 数据科学" : "AI & Data Science" },
-                { value: "product-design", label: isZh ? "产品与设计" : "Product & Design" },
-                { value: "devops-security", label: isZh ? "运维与安全工程" : "DevOps & Security" },
-                { value: "research", label: isZh ? "科研与学术" : "Research & Academia" },
-                { value: "other", label: isZh ? "其他" : "Other" }
+                { value: "", label: t("prefs.general.workRoleUnset") },
+                { value: "software-engineering", label: t("prefs.general.workRoleSoftware") },
+                { value: "architecture", label: t("prefs.general.workRoleArchitecture") },
+                { value: "ai-data", label: t("prefs.general.workRoleAiData") },
+                { value: "product-design", label: t("prefs.general.workRoleDesign") },
+                { value: "devops-security", label: t("prefs.general.workRoleDevops") },
+                { value: "research", label: t("prefs.general.workRoleResearch") },
+                { value: "other", label: t("prefs.general.workRoleOther") }
               ]}
             />
           }
@@ -299,7 +289,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
         <div className="space-y-2 px-4 py-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="text-[13px] font-medium text-[var(--text-primary)]">
-              {isZh ? "全局指令" : "Instructions for Equaxis"}
+              {t("prefs.general.globalInstructions")}
             </div>
             {globalInstructions !== settings.profile.globalInstructions && (
               <button
@@ -307,7 +297,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                 onClick={() => void commitProfilePatch({ globalInstructions })}
                 className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
-                {isZh ? "保存指令" : "Save"}
+                {t("prefs.general.saveInstructions")}
               </button>
             )}
           </div>
@@ -320,19 +310,15 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                 void commitProfilePatch({ globalInstructions });
               }
             }}
-            placeholder={
-              isZh
-                ? "例如：保持回答简洁直击要点..."
-                : "e.g. keep explanations brief and to the point"
-            }
+            placeholder={t("prefs.general.globalInstructionsPlaceholder")}
             className="w-full rounded-xl border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
           />
         </div>
       </SettingSection>
 
-      <SettingSection title={isZh ? "语言与区域" : "Language & Region"}>
+      <SettingSection title={t("prefs.general.languageRegion")}>
         <SettingRow
-          title={translate(settings.appearance.locale, "settingsLanguage")}
+          title={t("settingsLanguage")}
           control={
             <SegmentedControl<"zh" | "en">
               value={settings.appearance.locale}
@@ -358,15 +344,15 @@ export const AppearanceTab: React.FC = () => {
   const brandTheme = useDesktopStore((s) => s.brandTheme);
   const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
+  const t = useT(settings.appearance.locale);
 
   return (
     <div className="space-y-6">
-      <SettingSection title={isZh ? "外观与排版" : "Appearance"}>
+      <SettingSection title={t("prefs.appearance.section")}>
         <div className="space-y-3 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-[13px] font-medium text-[var(--text-primary)]">
-              {isZh ? "桌面主题气质" : "Theme"}
+              {t("prefs.appearance.themeMood")}
             </div>
             <button
               type="button"
@@ -389,7 +375,7 @@ export const AppearanceTab: React.FC = () => {
               }`}
             >
               <Monitor className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "跟随系统" : "Follow OS"}</span>
+              <span>{t("prefs.appearance.followOs")}</span>
             </button>
           </div>
 
@@ -456,10 +442,10 @@ export const AppearanceTab: React.FC = () => {
                   <div className="flex items-start justify-between gap-1.5">
                     <div className="min-w-0">
                       <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                        {isZh ? meta.nameZh : meta.nameEn}
+                        {selectByLocale(t.locale, meta.nameZh, meta.nameEn)}
                       </div>
                       <div className="mt-0.5 line-clamp-1 text-[10.5px] text-[var(--text-muted)]">
-                        {isZh ? meta.descZh : meta.descEn}
+                        {selectByLocale(t.locale, meta.descZh, meta.descEn)}
                       </div>
                     </div>
                     {active && (
@@ -473,7 +459,7 @@ export const AppearanceTab: React.FC = () => {
         </div>
 
         <SettingRow
-          title={isZh ? "强调色" : "Accent color"}
+          title={t("prefs.appearance.accentColor")}
           control={
             <div className="flex flex-wrap items-center gap-1.5">
               {ACCENT_PRESETS.map((preset) => {
@@ -483,7 +469,7 @@ export const AppearanceTab: React.FC = () => {
                   <button
                     key={preset.id}
                     type="button"
-                    title={isZh ? preset.labelZh : preset.labelEn}
+                    title={t(preset.titleKey)}
                     onClick={() => void updateSettings({ appearance: { accentColor: preset.id } })}
                     className={`flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-all ${
                       active
@@ -495,7 +481,7 @@ export const AppearanceTab: React.FC = () => {
                       className="h-2.5 w-2.5 rounded-full"
                       style={{ backgroundColor: swatchColor }}
                     />
-                    <span>{isZh ? preset.labelZh.split(" ")[0] : preset.labelEn}</span>
+                    <span>{t(preset.shortKey)}</span>
                   </button>
                 );
               })}
@@ -504,47 +490,39 @@ export const AppearanceTab: React.FC = () => {
         />
 
         <SettingRow
-          title={isZh ? "界面字体" : "Interface font"}
-          description={
-            isZh
-              ? "默认融合 Recursive Sans 可变西文与霞鹜文楷汉字"
-              : "Pairs Recursive Sans variable Latin with LXGW WenKai Chinese"
-          }
+          title={t("prefs.appearance.interfaceFont")}
+          description={t("prefs.appearance.interfaceFontDesc")}
           control={
             <SelectControl<InterfaceFontOption>
               value={settings.appearance.interfaceFont}
               onChange={(interfaceFont) => void updateSettings({ appearance: { interfaceFont } })}
               options={[
-                { value: "sans", label: isZh ? "Recursive + 霞鹜文楷 (默认)" : "Recursive + WenKai (Default)" },
-                { value: "system", label: isZh ? "系统默认字体" : "System UI" },
-                { value: "serif", label: isZh ? "霞鹜文楷 · 书卷衬线" : "LXGW WenKai / Serif" }
+                { value: "sans", label: t("prefs.appearance.fontSansDefault") },
+                { value: "system", label: t("prefs.appearance.fontSystem") },
+                { value: "serif", label: t("prefs.appearance.fontSerif") }
               ]}
             />
           }
         />
 
         <SettingRow
-          title={isZh ? "回复字体" : "Response font"}
-          description={
-            isZh
-              ? "长文阅读与推理过程的人文舒适行距排印"
-              : "Tuned line rhythm and humanist kerning for reading"
-          }
+          title={t("prefs.appearance.responseFont")}
+          description={t("prefs.appearance.responseFontDesc")}
           control={
             <SelectControl<ResponseFontOption>
               value={settings.appearance.responseFont}
               onChange={(responseFont) => void updateSettings({ appearance: { responseFont } })}
               options={[
-                { value: "sans", label: isZh ? "Recursive + 霞鹜文楷 (默认)" : "Recursive + WenKai (Default)" },
-                { value: "serif", label: isZh ? "霞鹜文楷 · 静读" : "LXGW WenKai / Serif" },
-                { value: "mono", label: isZh ? "Maple Mono + 霞鹜文楷" : "Maple Mono + WenKai" }
+                { value: "sans", label: t("prefs.appearance.fontSansDefault") },
+                { value: "serif", label: t("prefs.appearance.fontSerifQuiet") },
+                { value: "mono", label: t("prefs.appearance.fontMono") }
               ]}
             />
           }
         />
 
         <SettingRow
-          title={isZh ? "对话文本字号" : "Transcript text size"}
+          title={t("prefs.appearance.transcriptSize")}
           control={
             <SelectControl<TranscriptTextSize>
               value={settings.appearance.transcriptTextSize}
@@ -552,24 +530,24 @@ export const AppearanceTab: React.FC = () => {
                 void updateSettings({ appearance: { transcriptTextSize } })
               }
               options={[
-                { value: "small", label: isZh ? "紧凑 (13px)" : "Small (13px)" },
-                { value: "medium", label: isZh ? "人文适中 (14.5px)" : "Comfort (14.5px)" },
-                { value: "large", label: isZh ? "舒展宽松 (16px)" : "Relaxed (16px)" }
+                { value: "small", label: t("prefs.appearance.sizeSmall") },
+                { value: "medium", label: t("prefs.appearance.sizeMedium") },
+                { value: "large", label: t("prefs.appearance.sizeLarge") }
               ]}
             />
           }
         />
 
         <SettingRow
-          title={isZh ? "动效与过渡" : "Motion"}
+          title={t("prefs.appearance.motion")}
           control={
             <SelectControl<MotionPreference>
               value={settings.appearance.motion}
               onChange={(motion) => void updateSettings({ appearance: { motion } })}
               options={[
-                { value: "system", label: isZh ? "跟随系统" : "System" },
-                { value: "full", label: isZh ? "完整" : "Full" },
-                { value: "reduced", label: isZh ? "减弱" : "Reduced" }
+                { value: "system", label: t("prefs.appearance.motionSystem") },
+                { value: "full", label: t("prefs.appearance.motionFull") },
+                { value: "reduced", label: t("prefs.appearance.motionReduced") }
               ]}
             />
           }
@@ -578,12 +556,8 @@ export const AppearanceTab: React.FC = () => {
 
       {/* 实时人文排版预览（随字体、字号与暗亮色实时联动） */}
       <SettingSection
-        title={isZh ? "实时排版预览" : "Live Typography Specimen"}
-        description={
-          isZh
-            ? "西文采用 Recursive Sans，中文字体采用霞鹜文楷，行内与代码块采用 Maple Mono"
-            : "Latin in Recursive Sans, CJK in LXGW WenKai Screen, inline code in Maple Mono"
-        }
+        title={t("prefs.appearance.specimenTitle")}
+        description={t("prefs.appearance.specimenDesc")}
       >
         <div className="space-y-2.5 bg-[var(--bg-canvas)]/55 px-4 py-3.5">
           <div
@@ -594,23 +568,11 @@ export const AppearanceTab: React.FC = () => {
             }}
           >
             <p className="m-0">
-              {isZh ? (
-                <>
-                  好的工具应当让文字顺滑呼吸。当你连续阅读长段分析与{" "}
-                  <code className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[0.88em] text-[var(--accent-primary)]">
-                    async function renderThread()
-                  </code>{" "}
-                  源码推导时，暮墨层次与柔和字重能够减轻视觉疲劳，保留思考的安静质感。
-                </>
-              ) : (
-                <>
-                  Thoughtful typography lets complex engineering prose breathe. Reading design notes beside{" "}
-                  <code className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[0.88em] text-[var(--accent-primary)]">
-                    async function renderThread()
-                  </code>{" "}
-                  stays calm, legible, and gentle on the eyes even late at night.
-                </>
-              )}
+              {t("prefs.appearance.specimenBefore")}
+              <code className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[0.88em] text-[var(--accent-primary)]">
+                async function renderThread()
+              </code>
+              {t("prefs.appearance.specimenAfter")}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-[11px] text-[var(--text-muted)]">
@@ -636,7 +598,7 @@ export const PrivacyTab: React.FC = () => {
   const updateSettings = useDesktopStore((s) => s.updateSettings);
 
   const locale = settings.appearance.locale;
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const sandboxed = Boolean(bootstrap?.sandboxed);
 
   const [overview, setOverview] = useState<PrivacyOverviewData | null>(null);
@@ -666,7 +628,7 @@ export const PrivacyTab: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/82 px-4 py-3 text-[12px] ring-1 ring-[var(--border-subtle)]/75">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[var(--text-secondary)]">
           <span>
-            {isZh ? "端点" : "Endpoint"}:{" "}
+            {t("prefs.privacy.endpoint")}:{" "}
             <code className="font-mono text-[var(--accent-primary)]">
               {overview?.endpointHost ?? (loading ? "..." : "local")}
             </code>
@@ -680,11 +642,11 @@ export const PrivacyTab: React.FC = () => {
           <span>
             OTLP:{" "}
             <code className="font-mono text-[var(--text-primary)]">
-              {overview?.otlpEnabled ? overview.otlpEndpoint || "on" : isZh ? "仅本地" : "local"}
+              {overview?.otlpEnabled ? overview.otlpEndpoint || "on" : t("prefs.privacy.localOnly")}
             </code>
           </span>
           <span>
-            {isZh ? "脱敏" : "Redact"}:{" "}
+            {t("prefs.privacy.redact")}:{" "}
             <code className="font-mono text-[var(--text-primary)]">
               {settings.privacy.redactDiagnostics ? "full" : "minimal"}
             </code>
@@ -700,18 +662,16 @@ export const PrivacyTab: React.FC = () => {
           }`}
         >
           {sandboxed
-            ? translate(locale, "sandboxedBadge")
+            ? t("sandboxedBadge")
             : overview?.isLocalEndpoint
-              ? isZh
-                ? "本地推理"
-                : "Local"
-              : translate(locale, "hostBadge")}
+              ? t("prefs.privacy.localInference")
+              : t("hostBadge")}
         </span>
       </div>
 
-      <SettingSection title={isZh ? "隐私与诊断" : "Privacy"}>
+      <SettingSection title={t("prefs.privacy.section")}>
         <SettingRow
-          title={isZh ? "导出与诊断脱敏" : "Redact credentials in diagnostics"}
+          title={t("prefs.privacy.redactDiagnostics")}
           control={
             <ToggleSwitch
               checked={settings.privacy.redactDiagnostics}
@@ -723,7 +683,7 @@ export const PrivacyTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "记录本地用量与耗时" : "Record local usage telemetry"}
+          title={t("prefs.privacy.localTelemetry")}
           control={
             <ToggleSwitch
               checked={settings.privacy.localTelemetryEnabled}
@@ -735,7 +695,7 @@ export const PrivacyTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "启动时检查更新" : "Check for updates on startup"}
+          title={t("prefs.privacy.checkUpdatesOnStart")}
           control={
             <ToggleSwitch
               checked={settings.privacy.checkUpdatesOnStart}
@@ -752,8 +712,8 @@ export const PrivacyTab: React.FC = () => {
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">{isZh ? "默认权限模式" : "Default Permission Mode"}</h3>
-            <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">{isZh ? "作为全局默认权限并立即应用到当前会话；若项目单独配置则以项目设置为准" : "Saved as the global default and applied immediately; project overrides take precedence"}</p>
+            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">{t("prefs.privacy.defaultPermissionMode")}</h3>
+            <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">{t("prefs.privacy.defaultPermissionDesc")}</p>
           </div>
           <span
             className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
@@ -762,7 +722,7 @@ export const PrivacyTab: React.FC = () => {
                 : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
             }`}
           >
-            {sandboxed ? translate(locale, "sandboxedBadge") : translate(locale, "hostBadge")}
+            {sandboxed ? t("sandboxedBadge") : t("hostBadge")}
           </span>
         </div>
 
@@ -795,7 +755,7 @@ export const PrivacyTab: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                        {isZh ? meta.labelZh : meta.label}
+                        {selectByLocale(t.locale, meta.labelZh, meta.label)}
                       </span>
                       <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
                         {meta.id}
@@ -817,14 +777,10 @@ export const PrivacyTab: React.FC = () => {
                   </div>
                   <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
                     {!sandboxed && meta.requiresSandbox
-                      ? translate(locale, "sandboxOnlyBypass")
+                      ? t("sandboxOnlyBypass")
                       : bypassNeedsToggle && meta.requiresSandbox
-                        ? isZh
-                          ? "已在 Code 设置中关闭允许 Bypass 模式（allowBypassInSandbox = false）"
-                          : "Disabled in Code settings (allowBypassInSandbox = false)"
-                        : isZh
-                          ? meta.descriptionZh
-                          : meta.description}
+                        ? t("prefs.privacy.bypassDisabledInCode")
+                        : selectByLocale(t.locale, meta.descriptionZh, meta.description)}
                   </p>
                 </div>
               </button>
@@ -843,7 +799,7 @@ export const PrivacyTab: React.FC = () => {
 export const UsageTab: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [viewType, setViewType] = useState<"chart" | "table">("chart");
@@ -892,7 +848,7 @@ export const UsageTab: React.FC = () => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="font-mono text-[11px] text-[var(--text-muted)]">
-          {data?.sourceLabel ? `Source: ${data.sourceLabel}` : isZh ? "本地统计" : "Local metrics"}
+          {data?.sourceLabel ? `Source: ${data.sourceLabel}` : t("prefs.usage.localMetrics")}
         </div>
 
         <div className="flex items-center gap-2">
@@ -909,7 +865,8 @@ export const UsageTab: React.FC = () => {
             type="button"
             disabled={loading}
             onClick={() => void fetchUsage(days)}
-            title={isZh ? "刷新统计" : "Refresh"}
+            title={t("prefs.usage.refresh")}
+            aria-label={t("prefs.usage.refresh")}
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -937,7 +894,7 @@ export const UsageTab: React.FC = () => {
                   {formatTokenCount(st?.totalTokens ?? 0)}
                 </span>
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  {isZh ? "输入+输出 tokens" : "input + output tokens"}
+                  {t("prefs.usage.tokensSuffix")}
                 </span>
               </div>
 
@@ -970,7 +927,7 @@ export const UsageTab: React.FC = () => {
 
               <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--text-muted)]">
                 <span>
-                  {st?.webSearches ?? 0} {isZh ? "次网页检索" : "web searches"}
+                  {st?.webSearches ?? 0} {t("prefs.usage.webSearchesSuffix")}
                 </span>
                 {(st?.costUsd ?? 0) > 0 && (
                   <span className="tabular-nums font-mono text-[var(--text-secondary)]">
@@ -988,10 +945,10 @@ export const UsageTab: React.FC = () => {
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              {isZh ? "每日 Token 趋势" : "Tokens per day"}
+              {t("prefs.usage.tokensPerDay")}
             </div>
             <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-              {isZh ? `最近 ${days} 天按模式分布` : `Input and output tokens by mode, last ${days} days`}
+              {t("prefs.usage.tokensPerDayDesc", { days })}
             </div>
           </div>
 
@@ -1002,12 +959,12 @@ export const UsageTab: React.FC = () => {
               {
                 value: "chart",
                 label: <BarChart3 className="h-3.5 w-3.5" />,
-                title: isZh ? "柱状图" : "Chart view"
+                title: t("prefs.usage.chartView")
               },
               {
                 value: "table",
                 label: <Table2 className="h-3.5 w-3.5" />,
-                title: isZh ? "明细表" : "Table view"
+                title: t("prefs.usage.tableView")
               }
             ]}
           />
@@ -1040,7 +997,7 @@ export const UsageTab: React.FC = () => {
           (data?.totalTokens ?? 0) === 0 ? (
             <div className="flex h-44 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-center">
               <p className="text-[12.5px] text-[var(--text-secondary)]">
-                {isZh ? `最近 ${days} 天暂无已记录的 Token 消耗` : `No recorded token usage in the last ${days} days`}
+                {t("prefs.usage.noUsageInDays", { days })}
               </p>
             </div>
           ) : (
@@ -1168,18 +1125,18 @@ export const UsageTab: React.FC = () => {
           )
         ) : nonZeroDaily.length === 0 ? (
           <div className="py-8 text-center text-[12px] text-[var(--text-muted)]">
-            {isZh ? "暂无每日消费明细" : "No daily usage entries recorded yet"}
+            {t("prefs.usage.noDailyEntries")}
           </div>
         ) : (
           <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--border-subtle)]">
             <table className="w-full text-left text-[11.5px]">
               <thead className="sticky top-0 bg-[var(--bg-surface)] text-[var(--text-muted)]">
                 <tr>
-                  <th className="px-3 py-2 font-medium">{isZh ? "日期" : "Date"}</th>
+                  <th className="px-3 py-2 font-medium">{t("prefs.usage.dateCol")}</th>
                   <th className="px-3 py-2 text-right font-medium">Chat</th>
                   <th className="px-3 py-2 text-right font-medium">Cowork</th>
                   <th className="px-3 py-2 text-right font-medium">Code</th>
-                  <th className="px-3 py-2 text-right font-medium">{isZh ? "合计" : "Total"}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t("prefs.usage.totalCol")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
@@ -1317,7 +1274,7 @@ const CodeDiffPreview: React.FC<{
 export const CodeTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
+  const t = useT(settings.appearance.locale);
 
   const [codeFontInput, setCodeFontInput] = useState(settings.code.codeFont);
   useEffect(() => {
@@ -1328,12 +1285,8 @@ export const CodeTab: React.FC = () => {
     <div className="space-y-6">
       {/* Code appearance with live Shiki Light/Dark diff previews */}
       <SettingSection
-        title={isZh ? "代码外观与语法字体" : "Code appearance"}
-        description={
-          isZh
-            ? "独立定制明暗配色下的 Shiki 语法高亮主题与等宽字号"
-            : "Configure Shiki syntax highlighting themes and monospace scale"
-        }
+        title={t("prefs.code.appearance")}
+        description={t("prefs.code.appearanceDesc")}
       >
         <div className="grid grid-cols-1 gap-3.5 p-4 sm:grid-cols-2">
           <div className="space-y-2">
@@ -1367,7 +1320,7 @@ export const CodeTab: React.FC = () => {
         </div>
 
         <SettingRow
-          title={isZh ? "代码字体" : "Code font"}
+          title={t("prefs.code.codeFont")}
           control={
             <input
               value={codeFontInput}
@@ -1382,13 +1335,13 @@ export const CodeTab: React.FC = () => {
                   void updateSettings({ code: { codeFont: codeFontInput.trim() } });
                 }
               }}
-              placeholder={isZh ? "留空默认 Maple Mono" : "Default: Maple Mono"}
+              placeholder={t("prefs.code.codeFontPlaceholder")}
               className="h-8 w-44 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
             />
           }
         />
         <SettingRow
-          title={isZh ? "代码字号" : "Code font size"}
+          title={t("prefs.code.codeFontSize")}
           control={
             <SelectControl<string>
               value={String(settings.code.codeFontSize)}
@@ -1396,7 +1349,7 @@ export const CodeTab: React.FC = () => {
               options={[
                 { value: "11", label: "11 px" },
                 { value: "12", label: "12 px" },
-                { value: "13", label: isZh ? "默认 · 13 px" : "Default · 13 px" },
+                { value: "13", label: t("prefs.code.codeFontDefault13") },
                 { value: "14", label: "14 px" },
                 { value: "15", label: "15 px" },
                 { value: "16", label: "16 px" },
@@ -1407,23 +1360,23 @@ export const CodeTab: React.FC = () => {
         />
       </SettingSection>
 
-      <SettingSection title={isZh ? "对话视窗" : "Transcript layout"}>
+      <SettingSection title={t("prefs.code.transcriptLayout")}>
         <SettingRow
-          title={isZh ? "对话阅读宽度" : "Transcript width"}
+          title={t("prefs.code.transcriptWidth")}
           control={
             <SelectControl<TranscriptWidthOption>
               value={settings.code.transcriptWidth}
               onChange={(transcriptWidth) => void updateSettings({ code: { transcriptWidth } })}
               options={[
-                { value: "narrow", label: isZh ? "紧凑" : "Narrow" },
-                { value: "wide", label: isZh ? "宽幅" : "Wide" },
-                { value: "full", label: isZh ? "铺满" : "Full width" }
+                { value: "narrow", label: t("prefs.code.widthNarrow") },
+                { value: "wide", label: t("prefs.code.widthWide") },
+                { value: "full", label: t("prefs.code.widthFull") }
               ]}
             />
           }
         />
         <SettingRow
-          title={isZh ? "默认展开视图" : "Default transcript view"}
+          title={t("prefs.code.defaultTranscriptView")}
           control={
             <SegmentedControl<DefaultTranscriptView>
               value={settings.code.defaultTranscriptView}
@@ -1431,20 +1384,20 @@ export const CodeTab: React.FC = () => {
                 void updateSettings({ code: { defaultTranscriptView } })
               }
               options={[
-                { value: "normal", label: isZh ? "标准" : "Normal" },
-                { value: "thinking", label: isZh ? "含推理" : "Thinking" },
-                { value: "verbose", label: isZh ? "全展开" : "Verbose" }
+                { value: "normal", label: t("prefs.code.viewNormal") },
+                { value: "thinking", label: t("prefs.code.viewThinking") },
+                { value: "verbose", label: t("prefs.code.viewVerbose") }
               ]}
             />
           }
         />
       </SettingSection>
 
-      <SettingSection title={isZh ? "会话与运行策略" : "Sessions"}>
-        <MidTurnSendModeSetting isZh={isZh} value={settings.code.midTurnSendMode ?? "queue"} onChange={(midTurnSendMode) => void updateSettings({ code: { midTurnSendMode } })} />
+      <SettingSection title={t("prefs.code.sessions")}>
+        <MidTurnSendModeSetting isZh={t.locale === "zh"} value={settings.code.midTurnSendMode ?? "queue"} onChange={(midTurnSendMode) => void updateSettings({ code: { midTurnSendMode } })} />
         <SettingRow
-          title={isZh ? "允许沙箱内 Bypass 权限模式" : "Allow bypass permissions mode"}
-          description={isZh ? "仅在隔离沙箱内生效" : "Sandbox environments only"}
+          title={t("prefs.code.allowBypass")}
+          description={t("prefs.code.allowBypassDesc")}
           control={
             <ToggleSwitch
               checked={settings.code.allowBypassInSandbox}
@@ -1454,7 +1407,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "多智能体并行编排" : "Parallel multi-agent workflows"}
+          title={t("prefs.code.parallelWorkflows")}
           control={
             <ToggleSwitch
               checked={settings.code.parallelWorkflows}
@@ -1464,7 +1417,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "需要关注时任务栏闪烁" : "Draw attention on notifications"}
+          title={t("prefs.code.notifyAttention")}
           control={
             <ToggleSwitch
               checked={settings.code.notifyAttention}
@@ -1474,7 +1427,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "运行期间保持计算机唤醒" : "Keep computer awake while working"}
+          title={t("prefs.code.keepAwakeWorking")}
           control={
             <ToggleSwitch
               checked={settings.code.keepAwakeWhileWorking}
@@ -1485,7 +1438,7 @@ export const CodeTab: React.FC = () => {
         />
         <SettingRow
           indented
-          title={isZh ? "使用电池供电时保持唤醒" : "Keep awake on battery power"}
+          title={t("prefs.code.keepAwakeBattery")}
           control={
             <ToggleSwitch
               checked={settings.code.keepAwakeOnBattery}
@@ -1496,7 +1449,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "下一步指令建议" : "Prompt suggestions"}
+          title={t("prefs.code.promptSuggestions")}
           control={
             <ToggleSwitch
               checked={settings.code.promptSuggestions}
@@ -1506,7 +1459,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "生成总结与后续步骤" : "Summary and next steps"}
+          title={t("prefs.code.summaryNextSteps")}
           control={
             <ToggleSwitch
               checked={settings.code.summaryAndNextSteps}
@@ -1516,7 +1469,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "自动归档长期未活跃会话" : "Archive inactive sessions"}
+          title={t("prefs.code.archiveInactive")}
           control={
             <SelectControl<InactiveArchivePolicy>
               value={settings.code.archiveInactiveSessions}
@@ -1524,29 +1477,29 @@ export const CodeTab: React.FC = () => {
                 void updateSettings({ code: { archiveInactiveSessions } })
               }
               options={[
-                { value: "never", label: isZh ? "从不" : "Never" },
-                { value: "7d", label: isZh ? "7 天后" : "After 7 days" },
-                { value: "14d", label: isZh ? "14 天后" : "After 14 days" },
-                { value: "30d", label: isZh ? "30 天后" : "After 30 days" }
+                { value: "never", label: t("prefs.code.archiveNever") },
+                { value: "7d", label: t("prefs.code.archive7d") },
+                { value: "14d", label: t("prefs.code.archive14d") },
+                { value: "30d", label: t("prefs.code.archive30d") }
               ]}
             />
           }
         />
         <SettingRow
-          title={isZh ? "隔离 Worktree 位置" : "Worktree location"}
+          title={t("prefs.code.worktreeLocation")}
           control={
             <SelectControl<WorktreeLocationOption>
               value={settings.code.worktreeLocation}
               onChange={(worktreeLocation) => void updateSettings({ code: { worktreeLocation } })}
               options={[
-                { value: "inside-project", label: isZh ? "项目内部" : "Inside project" },
-                { value: "global-equaxis", label: isZh ? "全局目录 (~/.equaxis)" : "Global (~/.equaxis)" }
+                { value: "inside-project", label: t("prefs.code.worktreeInside") },
+                { value: "global-equaxis", label: t("prefs.code.worktreeGlobal") }
               ]}
             />
           }
         />
         <SettingRow
-          title={isZh ? "异常时自动切换备用模型" : "Auto switch fallback models"}
+          title={t("prefs.code.autoSwitchModels")}
           control={
             <ToggleSwitch
               checked={settings.code.autoSwitchModels}
@@ -1556,16 +1509,16 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "默认输出风格" : "Output style"}
+          title={t("prefs.code.outputStyle")}
           control={
             <SelectControl<OutputStyleOption>
               value={settings.code.outputStyle}
               onChange={(outputStyle) => void updateSettings({ code: { outputStyle } })}
               options={[
-                { value: "default", label: isZh ? "默认" : "Default" },
-                { value: "concise", label: isZh ? "精炼" : "Concise" },
-                { value: "detailed", label: isZh ? "详尽" : "Detailed" },
-                { value: "technical", label: isZh ? "工程" : "Technical" }
+                { value: "default", label: t("prefs.code.styleDefault") },
+                { value: "concise", label: t("prefs.code.styleConcise") },
+                { value: "detailed", label: t("prefs.code.styleDetailed") },
+                { value: "technical", label: t("prefs.code.styleTechnical") }
               ]}
             />
           }
@@ -1582,7 +1535,7 @@ export const CodeTab: React.FC = () => {
 export const CoworkTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
+  const t = useT(settings.appearance.locale);
 
   const [coworkInstr, setCoworkInstr] = useState(settings.cowork.globalInstructions);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -1636,21 +1589,21 @@ export const CoworkTab: React.FC = () => {
       )}
 
       <SettingSection
-        title={isZh ? "Cowork 文件与工作目录" : "Cowork workspace & artifacts"}
+        title={t("prefs.cowork.section")}
         action={
           savedFlag ? (
             <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--status-ok)]">
               <Check className="h-3.5 w-3.5" />
-              {isZh ? "已保存" : "Saved"}
+              {t("prefs.cowork.saved")}
             </span>
           ) : null
         }
       >
         <SettingRow
-          title={isZh ? "Cowork 产出与归档目录" : "Cowork files"}
+          title={t("prefs.cowork.filesTitle")}
           description={
             <span>
-              {isZh ? "持久化产物与调度结果存放路径：" : "Artifacts and scheduled task files stored at "}
+              {t("prefs.cowork.filesDescPrefix")}
               {api.isElectron && typeof api.openPath === "function" ? (
                 <button type="button" onClick={() => void api.openPath?.(settings.cowork.artifactsDir)} className="font-mono text-[var(--accent-primary)] underline underline-offset-2 hover:text-[var(--accent-hover)]">
                   {settings.cowork.artifactsDir || "~/.equaxis/cowork"}
@@ -1664,7 +1617,7 @@ export const CoworkTab: React.FC = () => {
             <div className="flex items-center gap-1.5">
               {api.isElectron && typeof api.openPath === "function" && (
                 <button type="button" onClick={() => void api.openPath?.(settings.cowork.artifactsDir)} className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-                  <FolderOpen className="h-3.5 w-3.5" /><span>{isZh ? "打开" : "Open"}</span>
+                  <FolderOpen className="h-3.5 w-3.5" /><span>{t("prefs.cowork.open")}</span>
                 </button>
               )}
               <button
@@ -1672,7 +1625,7 @@ export const CoworkTab: React.FC = () => {
                 onClick={() => void handleChangeArtifactsDir()}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
               >
-                <span>{isZh ? "更改..." : "Change..."}</span>
+                <span>{t("prefs.cowork.change")}</span>
               </button>
             </div>
           }
@@ -1681,7 +1634,7 @@ export const CoworkTab: React.FC = () => {
         <div className="space-y-3 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-[13px] font-medium text-[var(--text-primary)]">
-              {isZh ? "受信任的 Cowork 文件夹" : "Trusted Cowork folders"}
+              {t("prefs.cowork.trustedFolders")}
             </div>
             <button
               type="button"
@@ -1689,13 +1642,13 @@ export const CoworkTab: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >
               <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "添加文件夹" : "Add folder"}</span>
+              <span>{t("prefs.cowork.addFolder")}</span>
             </button>
           </div>
 
           {settings.cowork.trustedFolders.length === 0 ? (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/40 px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
-              {isZh ? "暂无额外受信任目录" : "No additional trusted folders configured"}
+              {t("prefs.cowork.noTrustedFolders")}
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -1710,14 +1663,15 @@ export const CoworkTab: React.FC = () => {
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     {api.isElectron && typeof api.openPath === "function" && (
-                      <button type="button" onClick={() => void api.openPath?.(folder)} title={isZh ? "打开目录" : "Open"} className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+                      <button type="button" onClick={() => void api.openPath?.(folder)} title={t("prefs.cowork.openFolder")} aria-label={t("prefs.cowork.openFolder")} className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
                         <FolderOpen className="h-3.5 w-3.5" />
                       </button>
                     )}
                     <button
                       type="button"
                       onClick={() => void handleRemoveTrustedFolder(folder)}
-                      title={isZh ? "移除" : "Remove"}
+                      title={t("prefs.cowork.removeFolder")}
+                      aria-label={t("prefs.cowork.removeFolder")}
                       className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -1732,7 +1686,7 @@ export const CoworkTab: React.FC = () => {
         <div className="space-y-2 px-4 py-3.5">
           <div className="flex items-center justify-between">
             <div className="text-[13px] font-medium text-[var(--text-primary)]">
-              {isZh ? "Cowork 全局指令" : "Global Cowork instructions"}
+              {t("prefs.cowork.globalInstructions")}
             </div>
             {coworkInstr !== settings.cowork.globalInstructions && (
               <button
@@ -1744,7 +1698,7 @@ export const CoworkTab: React.FC = () => {
                 }}
                 className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
-                {isZh ? "保存" : "Save"}
+                {t("prefs.cowork.save")}
               </button>
             )}
           </div>
@@ -1759,11 +1713,7 @@ export const CoworkTab: React.FC = () => {
                 window.setTimeout(() => setSavedFlag(false), 1500);
               }
             }}
-            placeholder={
-              isZh
-                ? "例如：所有长篇报告输出到 artifactsDir，高危变更必须先创建 checkpoint..."
-                : "e.g. Write research summaries to Cowork artifactsDir and require checkpoints before edits..."
-            }
+            placeholder={t("prefs.cowork.placeholder")}
             className="w-full rounded-xl border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
           />
         </div>
@@ -1780,7 +1730,7 @@ export const ImportExportTab: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const [includeSessions, setIncludeSessions] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1808,7 +1758,7 @@ export const ImportExportTab: React.FC = () => {
       URL.revokeObjectURL(url);
       setStatusMessage({
         kind: "ok",
-        text: isZh ? "已成功导出设置与连接器策略备份（不包含任何密钥）。" : "Settings bundle exported (API keys excluded)."
+        text: t("prefs.io.exportSuccess")
       });
     } catch (err) {
       setStatusMessage({
@@ -1829,7 +1779,7 @@ export const ImportExportTab: React.FC = () => {
       const text = await file.text();
       const parsed = JSON.parse(text) as SettingsExportBundle;
       if (!parsed || typeof parsed !== "object" || (!parsed.settings && !parsed.connectorPolicies)) {
-        throw new Error(isZh ? "JSON 格式不符合 Equaxis 备份结构" : "Invalid Equaxis settings bundle structure");
+        throw new Error(t("prefs.io.invalidBundle"));
       }
       setPendingBundle(parsed);
       setPendingFileName(file.name);
@@ -1854,9 +1804,10 @@ export const ImportExportTab: React.FC = () => {
       setPendingFileName("");
       setStatusMessage({
         kind: "ok",
-        text: isZh
-          ? `导入成功（设置: ${res.settingsUpdated ? "已更新" : "跳过"}，连接器策略: ${res.policiesUpdated ? "已合并" : "跳过"}）。`
-          : `Import completed (settings updated: ${res.settingsUpdated}, policies merged: ${res.policiesUpdated}).`
+        text: t("prefs.io.importSuccess", {
+          settings: res.settingsUpdated ? t("prefs.io.statusUpdated") : t("prefs.io.statusSkipped"),
+          policies: res.policiesUpdated ? t("prefs.io.statusMerged") : t("prefs.io.statusSkipped")
+        })
       });
     } catch (err) {
       setStatusMessage({
@@ -1882,9 +1833,9 @@ export const ImportExportTab: React.FC = () => {
         </div>
       )}
 
-      <SettingSection title={isZh ? "导出配置备份" : "Export"}>
+      <SettingSection title={t("prefs.io.exportSection")}>
         <SettingRow
-          title={isZh ? "附带会话摘要" : "Include session summaries"}
+          title={t("prefs.io.includeSessions")}
           control={
             <ToggleSwitch
               checked={includeSessions}
@@ -1894,7 +1845,7 @@ export const ImportExportTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "导出 JSON 备份文件" : "Export settings bundle"}
+          title={t("prefs.io.exportBundle")}
           control={
             <button
               type="button"
@@ -1903,15 +1854,15 @@ export const ImportExportTab: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>{isZh ? "导出 JSON..." : "Export..."}</span>
+              <span>{t("prefs.io.exportBtn")}</span>
             </button>
           }
         />
       </SettingSection>
 
-      <SettingSection title={isZh ? "导入配置" : "Import"}>
+      <SettingSection title={t("prefs.io.importSection")}>
         <SettingRow
-          title={isZh ? "从 JSON 文件恢复配置与连接器策略" : "Import from Equaxis JSON bundle"}
+          title={t("prefs.io.importTitle")}
           description={
             pendingBundle ? (
               <span className="font-mono text-[var(--accent-primary)]">
@@ -1923,7 +1874,7 @@ export const ImportExportTab: React.FC = () => {
             <div className="flex items-center gap-2">
               <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]">
                 <Upload className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                <span>{isZh ? "选择文件..." : "Import..."}</span>
+                <span>{t("prefs.io.chooseFile")}</span>
                 <input
                   type="file"
                   accept=".json,application/json"
@@ -1938,7 +1889,7 @@ export const ImportExportTab: React.FC = () => {
                   onClick={() => void handleConfirmImport()}
                   className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
                 >
-                  {isZh ? "确认应用" : "Apply"}
+                  {t("prefs.io.confirmApply")}
                 </button>
               )}
             </div>

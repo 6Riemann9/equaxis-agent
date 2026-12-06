@@ -13,6 +13,7 @@ import {
 import type { BrandThemeId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
+import { selectByLocale, useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 
@@ -69,7 +70,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
 
   const [open, setOpen] = useState(defaultOpen);
   const containerRef = useRef<HTMLDivElement>(null);
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const api = getDesktopClient();
 
   useEffect(() => {
@@ -117,8 +118,8 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
         data-testid="brand-app-menu-btn"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={isZh ? "Equaxis 应用菜单" : "Equaxis App Menu"}
-        title={isZh ? "Equaxis 应用菜单与快捷指令" : "Equaxis App Menu & Quick Actions"}
+        aria-label={t("brandMenu.ariaLabel")}
+        title={t("brandMenu.title")}
         onClick={() => setOpen((prev) => !prev)}
         className={`flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-primary)] transition-all duration-150 active:scale-[0.92] ${
           open ? "bg-[var(--bg-active)]" : "hover:bg-[var(--bg-hover)]"
@@ -131,7 +132,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
         <div
           data-testid="brand-app-menu"
           role="menu"
-          aria-label={isZh ? "Equaxis 应用指挥菜单" : "Equaxis Command Menu"}
+          aria-label={t("brandMenu.commandAria")}
           style={{ boxShadow: "var(--shadow-popover)" }}
           className="eq-modal-enter absolute left-0 top-[34px] z-50 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] text-[var(--text-primary)]"
         >
@@ -155,13 +156,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
                     }`}
                   />
                   <span>
-                    {engineOnline
-                      ? isZh
-                        ? "Rust Core 在线"
-                        : "Rust Core Ready"
-                      : isZh
-                        ? "Bridge / 待机模式"
-                        : "Bridge / Standby"}
+                    {engineOnline ? t("brandMenu.engineReady") : t("brandMenu.engineStandby")}
                   </span>
                 </div>
               </div>
@@ -182,7 +177,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           >
             <span className="flex items-center gap-2">
               <Plus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "新建会话" : "New Session"}</span>
+              <span>{t("brandMenu.newSession")}</span>
             </span>
             <kbd className="font-mono text-[10px] text-[var(--text-muted)]">
               {formatShortcutForDisplay(shortcuts.newSession)}
@@ -201,7 +196,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           >
             <span className="flex items-center gap-2">
               <Command className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-              <span>{isZh ? "命令面板" : "Command Palette"}</span>
+              <span>{t("brandMenu.commandPalette")}</span>
             </span>
             <kbd className="font-mono text-[10px] text-[var(--text-muted)]">
               {formatShortcutForDisplay(shortcuts.commandPalette)}
@@ -213,7 +208,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           {/* 3. 工作视图快切 */}
           <div className="px-2 py-1">
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              {isZh ? "工作视图" : "Workspace"}
+              {t("brandMenu.workspace")}
             </div>
             <div className="grid grid-cols-5 gap-1">
               {WORKSPACE_ROUTES.map((item) => {
@@ -230,7 +225,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
                         : "bg-[var(--bg-chrome)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {isZh ? item.zh : item.en}
+                    {selectByLocale(t.locale, item.zh, item.en)}
                   </button>
                 );
               })}
@@ -242,7 +237,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           {/* 4. 主题、语言与工作台动作 */}
           <div className="px-2 py-1">
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              {isZh ? "品牌主题" : "Theme"}
+              {t("brandMenu.theme")}
             </div>
             <div className="grid grid-cols-3 gap-1">
               {BRAND_THEME_CHOICES.map((theme) => {
@@ -263,7 +258,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
                       className="h-2 w-2 rounded-full"
                       style={{ backgroundColor: theme.swatch }}
                     />
-                    <span>{isZh ? theme.zh : theme.en}</span>
+                    <span>{selectByLocale(t.locale, theme.zh, theme.en)}</span>
                   </button>
                 );
               })}
@@ -282,10 +277,10 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           >
             <span className="flex items-center gap-2">
               <Languages className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-              <span>{isZh ? "切换界面语言" : "Switch Language"}</span>
+              <span>{t("brandMenu.switchLanguage")}</span>
             </span>
             <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-              {isZh ? "中 → EN" : "EN → 中"}
+              {t("brandMenu.langDirection")}
             </span>
           </button>
 
@@ -300,7 +295,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
           >
             <LayoutGrid className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{isZh ? "重置工作台布局" : "Reset Pane Layout"}</span>
+            <span>{t("brandMenu.resetLayout")}</span>
           </button>
 
           {cwd && api.isElectron && typeof api.openPath === "function" && (
@@ -316,7 +311,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
             >
               <FolderOpen className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
               <span className="truncate">
-                {isZh ? "在文件管理器中打开项目" : "Open Project Folder"}
+                {t("brandMenu.openProjectFolder")}
               </span>
             </button>
           )}
@@ -336,7 +331,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           >
             <span className="flex items-center gap-2">
               <Keyboard className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-              <span>{isZh ? "快捷键速查" : "Keyboard Shortcuts"}</span>
+              <span>{t("brandMenu.shortcuts")}</span>
             </span>
             <kbd className="font-mono text-[10px] text-[var(--text-muted)]">
               {formatShortcutForDisplay(shortcuts.openShortcutCheatsheet)}
@@ -355,7 +350,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           >
             <span className="flex items-center gap-2">
               <Settings className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-              <span>{isZh ? "偏好设置…" : "Settings…"}</span>
+              <span>{t("brandMenu.settings")}</span>
             </span>
             <kbd className="font-mono text-[10px] text-[var(--text-muted)]">
               {formatShortcutForDisplay(shortcuts.openSettings)}
@@ -383,13 +378,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
                 }`}
               />
               <span>
-                {checkingUpdates
-                  ? isZh
-                    ? "正在检查更新…"
-                    : "Checking…"
-                  : isZh
-                    ? "检查更新"
-                    : "Check for Updates"}
+                {checkingUpdates ? t("brandMenu.checkingUpdates") : t("brandMenu.checkUpdates")}
               </span>
             </span>
             {updateStatus?.hasUpdate && (
@@ -415,7 +404,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           >
             <span className="flex items-center gap-2">
               <ExternalLink className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-              <span>{isZh ? "GitHub 项目主页" : "GitHub Repository"}</span>
+              <span>{t("brandMenu.github")}</span>
             </span>
           </button>
         </div>

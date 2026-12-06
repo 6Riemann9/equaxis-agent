@@ -5,6 +5,7 @@ import {
   TerminalSquare, Trash2, X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import { selectByLocale, useT } from "../lib/i18n";
 import {
   BUILTIN_MCP_APP_SAMPLES, formatMcpAppBytes, MCP_APP_ALLOWED_MIME_TYPES, MCP_APP_MAX_HTML_BYTES,
   normalizeMcpAppResource, validateMcpAppResource, type McpAppBridgeMessage, type McpAppResourceInput
@@ -96,13 +97,14 @@ const VIEWPORT_WIDTHS: Record<ViewportKind, string> = {
 };
 
 const VIEWPORT_OPTIONS = [
-  { id: "desktop", icon: Monitor, labelZh: "桌面端", labelEn: "Desktop" },
-  { id: "tablet", icon: Tablet, labelZh: "平板", labelEn: "Tablet" },
-  { id: "mobile", icon: Smartphone, labelZh: "移动端", labelEn: "Mobile" }
+  { id: "desktop", icon: Monitor, labelKey: "preview.viewportDesktop" },
+  { id: "tablet", icon: Tablet, labelKey: "preview.viewportTablet" },
+  { id: "mobile", icon: Smartphone, labelKey: "preview.viewportMobile" }
 ] as const;
 
 export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false, onRestore }) => {
-  const locale = useDesktopStore((s) => s.locale);
+  const t = useT();
+  const locale = t.locale;
   const theme = useDesktopStore((s) => s.theme);
   const cwd = useDesktopStore((s) => s.cwd);
   const previewState = useDesktopStore((s) => s.previewState);
@@ -116,7 +118,6 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const browserMode = useDesktopStore((s) => s.settings.browser.mode);
 
-  const isZh = locale === "zh";
   const scripts = previewState?.scripts ?? [];
   const rawLogs = previewState?.logs ?? [];
 
@@ -271,11 +272,11 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         uri: activeSample.uri,
         mimeType: activeSample.mimeType,
         html: activeSample.html,
-        title: isZh ? activeSample.titleZh : activeSample.title
+        title: selectByLocale(locale, activeSample.titleZh, activeSample.title)
       };
     }
     return appliedCustomResource;
-  }, [mcpSourceKind, activeSample, appliedCustomResource, isZh]);
+  }, [mcpSourceKind, activeSample, appliedCustomResource, locale]);
 
   const handleMcpBridgeMessage = useCallback((message: McpAppBridgeMessage) => {
     mcpEventSeqRef.current += 1;
@@ -307,7 +308,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
       uri: activeSample.uri,
       mimeType: activeSample.mimeType,
       html: activeSample.html,
-      title: isZh ? activeSample.titleZh : activeSample.title
+      title: selectByLocale(locale, activeSample.titleZh, activeSample.title)
     });
     setMcpSourceKind("custom");
     setCustomEditorExpanded(true);
@@ -366,10 +367,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
     const recent = visibleLogs.slice(-25);
     if (recent.length === 0) return;
     const formatted = recent.map((entry) => `[${entry.stream}] ${entry.text}`).join("\n");
-    const prompt = isZh
-      ? `请结合以下本地预览服务的最近输出，诊断异常或确认运行状态：\n\n\`\`\`\n${formatted}\n\`\`\``
-      : `Review the recent preview server logs below and diagnose any issue or verify status:\n\n\`\`\`\n${formatted}\n\`\`\``;
-    await sendPrompt(prompt);
+    await sendPrompt(t("preview.feedLogsPrompt", { logs: formatted }));
   };
 
   const handleAgentInspect = async () => {
@@ -386,14 +384,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         .slice(-20);
       const recentLogs = errorLogs.length > 0 ? errorLogs : visibleLogs.slice(-15);
       const formatted = recentLogs.map((entry) => `[${entry.stream}] ${entry.text}`).join("\n");
-      const logsSection = formatted
-        ? isZh
-          ? `\n\n最近预览控制台/服务输出：\n\`\`\`\n${formatted}\n\`\`\``
-          : `\n\nRecent preview console/server logs:\n\`\`\`\n${formatted}\n\`\`\``
-        : "";
-      const prompt = isZh
-        ? `请对当前运行中的本地预览页面进行自检：调用 \`browser_action(action: "inspect_preview", url: ${JSON.stringify(url)}, includeScreenshot: true)\` 收集 DOM 快照、控制台报错、失败网络请求与页面截图，结合以下控制台日志分析问题根因并自动修复，修复后再次自检确认。${logsSection}`
-        : `Please run an automated preview self-check: call \`browser_action(action: "inspect_preview", url: ${JSON.stringify(url)}, includeScreenshot: true)\` to inspect DOM snapshot, console errors/warnings, failed network requests, and screenshot, correlate with the recent logs below, fix any root causes automatically, and re-verify.${logsSection}`;
+      const logsSection = formatted ? t("preview.inspectLogsSection", { logs: formatted }) : "";
+      const prompt = t("preview.inspectPrompt", { urlJson: JSON.stringify(url), logsSection });
       await sendPrompt(prompt);
     } finally {
       setInspecting(false);
@@ -415,7 +407,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               <button
                 type="button"
                 onClick={() => setReloadEpoch((v) => v + 1)}
-                title={isZh ? "刷新预览" : "Reload preview"}
+                title={t("preview.reloadPreview")}
+                aria-label={t("preview.reloadPreview")}
                 className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <RefreshCw className="h-3 w-3" />
@@ -423,7 +416,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               <button
                 type="button"
                 onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
-                title={isZh ? "浏览器打开" : "Open external"}
+                title={t("preview.openExternalCompact")}
+                aria-label={t("preview.openExternalCompact")}
                 className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <ExternalLink className="h-3 w-3" />
@@ -434,7 +428,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   onClick={onRestore}
                   className="pl-0.5 text-[10.5px] text-[var(--accent-primary)] hover:underline"
                 >
-                  {isZh ? "展开" : "Expand"}
+                  {t("preview.expand")}
                 </button>
               )}
             </div>
@@ -477,27 +471,19 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             <div className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
               {hasActiveMcpPreview
                 ? activePreviewMcpApp?.title || activePreviewMcpApp?.uri
-                : previewState?.targetPath || previewState?.url || (isZh ? "尚未启动预览服务" : "Preview idle")}
+                : previewState?.targetPath || previewState?.url || t("preview.idleTitle")}
             </div>
             <div className="mt-0.5 flex items-center gap-1.5 truncate text-[10.5px] text-[var(--text-muted)]">
               <span className="truncate">
                 {hasActiveMcpPreview
                   ? `MCP App · ${activePreviewMcpApp?.mimeType}`
                   : isStarting
-                    ? isZh
-                      ? "正在启动服务..."
-                      : "Starting server..."
+                    ? t("preview.startingServer")
                     : status === "error"
-                      ? isZh
-                        ? "服务启动失败"
-                        : "Server error"
+                      ? t("preview.serverError")
                       : primaryScript
-                        ? isZh
-                          ? `可执行 ${primaryScript.name}`
-                          : `Ready: ${primaryScript.name}`
-                        : isZh
-                          ? "未发现开发服务脚本"
-                          : "No dev script found"}
+                        ? t("preview.readyScript", { name: primaryScript.name })
+                        : t("preview.noDevScript")}
               </span>
               {!hasActiveMcpPreview && stderrCount > 0 && (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--status-danger)]">
@@ -515,14 +501,15 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2 py-1 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
             >
               <Play className="h-2.5 w-2.5 fill-current" />
-              <span>{isZh ? `启动 ${primaryScript.name}` : `Run ${primaryScript.name}`}</span>
+              <span>{t("preview.runScript", { name: primaryScript.name })}</span>
             </button>
           ) : !hasActiveMcpPreview ? (
             <button
               type="button"
               onClick={() => void handleDetectServer()}
               disabled={detecting || !cwd}
-              title={isZh ? "检测端口服务" : "Detect server"}
+              title={t("preview.detectServerCompact")}
+              aria-label={t("preview.detectServerCompact")}
               className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
             >
               <Radar className="h-3 w-3" />
@@ -534,7 +521,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               onClick={onRestore}
               className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             >
-              {isZh ? "展开" : "Open"}
+              {t("preview.openCompact")}
             </button>
           )}
         </div>
@@ -544,12 +531,13 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
 
   const viewportSwitcher = (
     <div className="flex h-7 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
-      {VIEWPORT_OPTIONS.map(({ id, icon: Icon, labelZh, labelEn }) => (
+      {VIEWPORT_OPTIONS.map(({ id, icon: Icon, labelKey }) => (
         <button
           key={id}
           type="button"
           onClick={() => setViewport(id)}
-          title={isZh ? labelZh : labelEn}
+          title={t(labelKey)}
+          aria-label={t(labelKey)}
           className={`rounded p-1 transition ${
             viewport === id
               ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
@@ -572,7 +560,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             type="button"
             data-testid="preview-globe-menu-btn"
             onClick={() => setMenuOpen((prev) => !prev)}
-            title={isZh ? "预览选项与服务脚本" : "Preview options and scripts"}
+            title={t("preview.globeMenuTitle")}
+            aria-label={t("preview.globeMenuTitle")}
             className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           >
             <Globe className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
@@ -588,7 +577,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               {scripts.length > 0 ? (
                 <>
                   <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                    {isZh ? "启动脚本" : "Dev script"}
+                    {t("preview.devScriptHeader")}
                   </div>
                   <div className="max-h-36 overflow-y-auto">
                     {scripts.map((item) => {
@@ -632,7 +621,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
               >
                 <Radar className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                <span>{isZh ? "检测开发服务器" : "Detect dev server"}</span>
+                <span>{t("preview.detectDevServer")}</span>
               </button>
 
               <button
@@ -645,7 +634,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               >
                 <span className="flex items-center gap-2">
                   <TerminalSquare className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                  <span>{isZh ? "显示输出日志" : "Show logs"}</span>
+                  <span>{t("preview.showLogs")}</span>
                 </span>
                 {showLogs ? <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" /> : null}
               </button>
@@ -660,7 +649,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 <Trash2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                <span>{isZh ? "清空日志视图" : "Clear visible logs"}</span>
+                <span>{t("preview.clearVisibleLogs")}</span>
               </button>
 
               <button
@@ -675,7 +664,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
                 <ExternalLink className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                <span>{isZh ? "在外部浏览器中打开" : "Open in external browser"}</span>
+                <span>{t("preview.openInExternalBrowser")}</span>
               </button>
 
               <div className="my-1 h-px bg-[var(--border-subtle)]" />
@@ -694,7 +683,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               >
                 <span className="flex items-center gap-2">
                   <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  <span>{isZh ? "MCP App 沙箱模式" : "MCP App Sandbox"}</span>
+                  <span>{t("preview.mcpAppSandboxMenu")}</span>
                 </span>
                 {surfaceMode === "mcp-app" ? (
                   <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
@@ -712,7 +701,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
               >
                 <Settings className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                <span>{isZh ? "更多设置..." : "More settings"}</span>
+                <span>{t("preview.moreSettings")}</span>
               </button>
             </div>
           ) : null}
@@ -721,7 +710,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         {/* 预览模式切换：网页/Dev Server 预览 vs MCP App (ui://) 安全沙箱 */}
         <div
           role="tablist"
-          aria-label={isZh ? "预览模式" : "Preview mode"}
+          aria-label={t("preview.modeTablistLabel")}
           className="order-1 flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
         >
           <button
@@ -740,8 +729,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             }`}
           >
             <Globe className="h-3 w-3 shrink-0" />
-            <span className="hidden @[500px]:inline">{isZh ? "网页预览" : "Web"}</span>
-            <span className="@[500px]:hidden">{isZh ? "网页" : "Web"}</span>
+            <span className="hidden @[500px]:inline">{t("preview.modeWebFull")}</span>
+            <span className="@[500px]:hidden">{t("preview.modeWebShort")}</span>
           </button>
           <button
             type="button"
@@ -756,7 +745,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             }`}
           >
             <ShieldCheck className="h-3 w-3 shrink-0" />
-            <span className="hidden @[500px]:inline">{isZh ? "MCP App 沙箱" : "MCP App"}</span>
+            <span className="hidden @[500px]:inline">{t("preview.modeMcpFull")}</span>
             <span className="@[500px]:hidden">MCP</span>
           </button>
         </div>
@@ -795,11 +784,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   }
                 }}
                 disabled={!cwd || navigating}
-                placeholder={
-                  isZh
-                    ? "输入 localhost 地址或本地 HTML 路径（如 snake.html）..."
-                    : "Enter localhost URL or local HTML path (e.g. snake.html)..."
-                }
+                placeholder={t("preview.addressPlaceholder")}
                 className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
               />
               {previewState?.mode === "static" && previewState?.targetPath ? (
@@ -814,7 +799,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 type="submit"
                 data-testid="preview-address-go-btn"
                 disabled={!addressInput.trim() || navigating || !cwd}
-                title={isZh ? "打开地址或本地文件" : "Open URL or local file"}
+                title={t("preview.addressGoTitle")}
+                aria-label={t("preview.addressGoTitle")}
                 className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-35"
               >
                 <CornerDownLeft className="h-3 w-3" />
@@ -823,7 +809,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 <button
                   type="button"
                   onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
-                  title={isZh ? "在系统浏览器中打开" : "Open externally"}
+                  title={t("preview.openExternally")}
+                  aria-label={t("preview.openExternally")}
                   className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <ExternalLink className="h-3 w-3" />
@@ -837,22 +824,24 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 <button
                   type="button"
                   onClick={() => void stopPreview()}
-                  title={isZh ? "停止预览服务" : "Stop dev server"}
+                  title={t("preview.stopTitle")}
+                  aria-label={t("preview.stopTitle")}
                   className="flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition hover:bg-[var(--status-danger)]/20"
                 >
                   <Square className="h-3 w-3 fill-current" />
-                  <span className="hidden @[560px]:inline">{isZh ? "停止" : "Stop"}</span>
+                  <span className="hidden @[560px]:inline">{t("preview.stop")}</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => void handleStart()}
                   disabled={scripts.length === 0}
-                  title={isZh ? "启动预览服务" : "Start dev server"}
+                  title={t("preview.startTitle")}
+                  aria-label={t("preview.startTitle")}
                   className="flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Play className="h-3 w-3 fill-current" />
-                  <span className="hidden @[560px]:inline">{isZh ? "启动" : "Start"}</span>
+                  <span className="hidden @[560px]:inline">{t("preview.start")}</span>
                 </button>
               )}
 
@@ -862,7 +851,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 type="button"
                 onClick={() => setReloadEpoch((v) => v + 1)}
                 disabled={!hasUrl}
-                title={isZh ? "刷新预览视图" : "Reload preview"}
+                title={t("preview.reloadViewTitle")}
+                aria-label={t("preview.reloadViewTitle")}
                 className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -872,7 +862,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 type="button"
                 onClick={() => void handleFeedLogs()}
                 disabled={visibleLogs.length === 0}
-                title={isZh ? "发送最近日志给 Agent 排查" : "Send logs to Agent"}
+                title={t("preview.sendLogsToAgent")}
+                aria-label={t("preview.sendLogsToAgent")}
                 className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)] disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
@@ -884,15 +875,12 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   data-testid="preview-agent-inspect-btn"
                   onClick={() => void handleAgentInspect()}
                   disabled={inspecting}
-                  title={
-                    isZh
-                      ? "引导 Agent 通过 CDP 观测预览页面并联合控制台报错自动修复"
-                      : "Ask Agent to inspect preview via CDP and auto-fix issues"
-                  }
+                  title={t("preview.agentInspectTitle")}
+                  aria-label={t("preview.agentInspect")}
                   className="flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:opacity-40"
                 >
                   <Sparkles className="h-3 w-3 shrink-0" />
-                  <span className="hidden @[640px]:inline">{isZh ? "Agent 自检" : "Agent Inspect"}</span>
+                  <span className="hidden @[640px]:inline">{t("preview.agentInspect")}</span>
                 </button>
               ) : null}
 
@@ -910,12 +898,13 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 }}
                 title={
                   hasUrl && browserMode !== "disabled"
-                    ? isZh
-                      ? "在 Equaxis 托管/CDP 浏览器中打开预览页"
-                      : "Open preview URL in Equaxis Browser"
-                    : isZh
-                      ? "配置托管浏览器与 CDP 设置"
-                      : "Configure Browser Settings"
+                    ? t("preview.browserOpenUrlTitle")
+                    : t("preview.browserSettingsTitle")
+                }
+                aria-label={
+                  hasUrl && browserMode !== "disabled"
+                    ? t("preview.browserOpenUrlTitle")
+                    : t("preview.browserSettingsTitle")
                 }
                 className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--accent-primary)]"
               >
@@ -931,7 +920,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 {activeMcpResource.uri || "ui://"}
               </span>
               <span className="hidden shrink-0 rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok)] @[420px]:inline">
-                {isZh ? "CSP + Nonce 隔离" : "CSP + Nonce"}
+                {t("preview.cspNonceBadge")}
               </span>
             </div>
 
@@ -942,7 +931,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 type="button"
                 data-testid="mcp-app-reload-btn"
                 onClick={() => setReloadEpoch((v) => v + 1)}
-                title={isZh ? "重新生成 nonce 并重载沙箱" : "Regenerate nonce and reload sandbox"}
+                title={t("preview.reloadSandboxTitle")}
+                aria-label={t("preview.reloadSandboxTitle")}
                 className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -952,7 +942,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 type="button"
                 data-testid="mcp-app-events-toggle-btn"
                 onClick={() => setShowMcpEvents((prev) => !prev)}
-                title={isZh ? "显示/隐藏动作事件日志" : "Toggle bridge event log"}
+                title={t("preview.toggleBridgeLogTitle")}
+                aria-label={t("preview.toggleBridgeLogTitle")}
                 className={`flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
                   showMcpEvents
                     ? "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)]"
@@ -961,7 +952,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               >
                 <Activity className="h-3 w-3 shrink-0" />
                 <span className="hidden @[540px]:inline">
-                  {isZh ? `事件 (${mcpEvents.length})` : `Events (${mcpEvents.length})`}
+                  {t("preview.eventsCount", { count: mcpEvents.length })}
                 </span>
               </button>
             </div>
@@ -983,6 +974,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               <button
                 type="button"
                 onClick={() => setAddressError(null)}
+                aria-label={t("preview.dismissAddressError")}
                 className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/20"
               >
                 <X className="h-3 w-3" />
@@ -1011,12 +1003,10 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   <Globe className="h-5 w-5" />
                 </div>
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  {isZh ? "预览你的应用" : "Preview your app"}
+                  {t("preview.emptyHeading")}
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-                  {isZh
-                    ? "启动开发服务器，或在上方地址栏输入 localhost 地址 / 本地 HTML 文件路径预览"
-                    : "Start a dev server, or enter a localhost URL / local HTML path above"}
+                  {t("preview.emptyDescription")}
                 </p>
 
                 {status === "error" && previewState?.error ? (
@@ -1028,7 +1018,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                         onClick={() => setShowLogs(true)}
                         className="mt-1 text-[var(--accent-primary)] underline underline-offset-2"
                       >
-                        {isZh ? "展开输出日志查看详情" : "Show logs"}
+                        {t("preview.expandErrorLogs")}
                       </button>
                     ) : null}
                   </div>
@@ -1042,7 +1032,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                       className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)]"
                     >
                       <Play className="h-3.5 w-3.5 fill-current" />
-                      <span>{isZh ? `启动 ${selectedScript}` : `Start ${selectedScript}`}</span>
+                      <span>{t("preview.startSelectedScript", { script: selectedScript })}</span>
                     </button>
                   ) : null}
                   <button
@@ -1053,15 +1043,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   >
                     <Radar className={`h-3.5 w-3.5 text-[var(--accent-primary)] ${detecting ? "animate-spin" : ""}`} />
-                    <span>
-                      {detecting
-                        ? isZh
-                          ? "正在检测..."
-                          : "Detecting..."
-                        : isZh
-                          ? "检测开发服务器"
-                          : "Detect dev server"}
-                    </span>
+                    <span>{detecting ? t("preview.detecting") : t("preview.detectDevServer")}</span>
                   </button>
                   <button
                     type="button"
@@ -1070,7 +1052,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                   >
                     <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    <span>{isZh ? "MCP App 沙箱" : "MCP App Sandbox"}</span>
+                    <span>{t("preview.mcpAppSandboxMenu")}</span>
                   </button>
                 </div>
               </div>
@@ -1085,7 +1067,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             >
               <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
                 <span className="font-medium text-[var(--text-secondary)]">
-                  {isZh ? `服务输出日志 (${visibleLogs.length})` : `Server logs (${visibleLogs.length})`}
+                  {t("preview.logsDrawerTitle", { count: visibleLogs.length })}
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -1093,21 +1075,21 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                     onClick={() => setClearedLogCount(rawLogs.length)}
                     className="hover:text-[var(--text-primary)]"
                   >
-                    {isZh ? "清空视图" : "Clear"}
+                    {t("preview.clearLogs")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowLogs(false)}
                     className="hover:text-[var(--text-primary)]"
                   >
-                    {isZh ? "收起" : "Hide"}
+                    {t("preview.hide")}
                   </button>
                 </div>
               </div>
               <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed">
                 {visibleLogs.length === 0 ? (
                   <div className="text-[var(--text-muted)]">
-                    {isZh ? "暂无预览服务日志输出" : "No server log output yet"}
+                    {t("preview.noLogsYet")}
                   </div>
                 ) : (
                   visibleLogs.map((entry) => (
@@ -1150,7 +1132,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                       : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  {isZh ? "内置安全示例" : "Built-in Samples"}
+                  {t("preview.mcpSourceSample")}
                 </button>
                 <button
                   type="button"
@@ -1163,7 +1145,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   }`}
                 >
                   <Code2 className="h-3 w-3" />
-                  <span>{isZh ? "自定义 ui:// 资源" : "Custom ui://"}</span>
+                  <span>{t("preview.mcpSourceCustom")}</span>
                 </button>
               </div>
 
@@ -1173,19 +1155,20 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   onClick={handleCloneSampleToCustom}
                   className="text-[11px] text-[var(--accent-primary)] hover:underline"
                 >
-                  {isZh ? "复制当前示例到自定义编辑器" : "Clone sample to custom"}
+                  {t("preview.cloneSampleToCustom")}
                 </button>
               ) : (
                 <div className="flex items-center gap-2">
                   {activePreviewMcpApp ? (
                     <span className="inline-flex items-center gap-1 rounded-md border border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--status-ok)]">
-                      <span>{isZh ? "来自会话工具" : "From Chat"}</span>
+                      <span>{t("preview.fromChat")}</span>
                       {clearPreviewMcpApp ? (
                         <button
                           type="button"
                           data-testid="mcp-app-clear-preview-btn"
                           onClick={() => clearPreviewMcpApp()}
-                          title={isZh ? "清除关联提示" : "Clear chat link"}
+                          title={t("preview.clearChatLink")}
+                          aria-label={t("preview.clearChatLink")}
                           className="rounded p-0.5 opacity-80 transition hover:opacity-100"
                         >
                           <X className="h-2.5 w-2.5" />
@@ -1199,12 +1182,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                     className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   >
                     {customEditorExpanded
-                      ? isZh
-                        ? "收起编辑区"
-                        : "Collapse editor"
-                      : isZh
-                        ? "展开编辑区"
-                        : "Expand editor"}
+                      ? t("preview.collapseEditor")
+                      : t("preview.expandEditor")}
                   </button>
                 </div>
               )}
@@ -1220,14 +1199,16 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                       type="button"
                       data-testid={`mcp-app-sample-${sample.id}`}
                       onClick={() => setSelectedSampleId(sample.id)}
-                      title={isZh ? sample.descriptionZh : sample.description}
+                      title={selectByLocale(locale, sample.descriptionZh, sample.description)}
                       className={`rounded-md border px-2.5 py-1 text-left text-[11px] transition ${
                         active
                           ? "border-[var(--accent-primary)]/50 bg-[var(--accent-soft)] text-[var(--text-primary)]"
                           : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      <span className="font-medium">{isZh ? sample.titleZh : sample.title}</span>
+                      <span className="font-medium">
+                        {selectByLocale(locale, sample.titleZh, sample.title)}
+                      </span>
                       <span className="ml-1.5 font-mono text-[10px] text-[var(--text-muted)]">
                         {sample.mimeType}
                       </span>
@@ -1264,7 +1245,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                         })),
                         {
                           value: "__custom__",
-                          label: isZh ? "自定义 MIME（校验测试）..." : "Custom MIME..."
+                          label: t("preview.customMimeOption")
                         }
                       ]}
                     />
@@ -1288,7 +1269,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   value={customHtml}
                   onChange={(e) => setCustomHtml(e.target.value)}
                   spellCheck={false}
-                  placeholder={isZh ? "输入要隔离渲染的 HTML 资源内容..." : "Enter HTML payload to sandbox..."}
+                  placeholder={t("preview.htmlPayloadPlaceholder")}
                   className="w-full resize-y rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]/60"
                 />
 
@@ -1302,12 +1283,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                       }`}
                     >
                       {draftCustomValidation.valid
-                        ? isZh
-                          ? "预检通过"
-                          : "Valid"
-                        : isZh
-                          ? "将被拦截"
-                          : "Blocked"}
+                        ? t("preview.validationPassed")
+                        : t("preview.validationBlocked")}
                     </span>
                     <span className="font-mono text-[10px] text-[var(--text-muted)]">
                       {formatMcpAppBytes(draftCustomValidation.byteLength)} /{" "}
@@ -1321,7 +1298,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                     className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)]"
                   >
                     <ShieldCheck className="h-3 w-3" />
-                    <span>{isZh ? "安全渲染到沙箱" : "Render in Sandbox"}</span>
+                    <span>{t("preview.renderInSandbox")}</span>
                   </button>
                 </div>
               </form>
@@ -1334,9 +1311,9 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}
               className="transition-all duration-200"
             >
-              <PaneErrorBoundary paneId="mcp-app-preview" isZh={isZh} resetKey={activeMcpResource?.uri}>
+              <PaneErrorBoundary paneId="mcp-app-preview" isZh={locale === "zh"} resetKey={activeMcpResource?.uri}>
                 <Suspense fallback={null}>
-                  <McpAppSandboxView resource={activeMcpResource} isZh={isZh} reloadEpoch={reloadEpoch} theme={theme} onBridgeMessage={handleMcpBridgeMessage} />
+                  <McpAppSandboxView resource={activeMcpResource} isZh={locale === "zh"} reloadEpoch={reloadEpoch} theme={theme} onBridgeMessage={handleMcpBridgeMessage} />
                 </Suspense>
               </PaneErrorBoundary>
             </div>
@@ -1351,12 +1328,10 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
                 <div className="flex items-center gap-2">
                   <span className="font-medium text-[var(--text-secondary)]">
-                    {isZh
-                      ? `已校验桥接事件日志 (${mcpEvents.length})`
-                      : `Verified Bridge Events (${mcpEvents.length})`}
+                    {t("preview.bridgeEventsTitle", { count: mcpEvents.length })}
                   </span>
                   <span className="hidden rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-ok)] sm:inline">
-                    {isZh ? "nonce + source 白名单校验" : "nonce + source allowlist"}
+                    {t("preview.nonceAllowlistBadge")}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1366,23 +1341,21 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                     disabled={mcpEvents.length === 0}
                     className="hover:text-[var(--text-primary)] disabled:opacity-40"
                   >
-                    {isZh ? "清空" : "Clear"}
+                    {t("preview.clearEvents")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowMcpEvents(false)}
                     className="hover:text-[var(--text-primary)]"
                   >
-                    {isZh ? "收起" : "Hide"}
+                    {t("preview.hide")}
                   </button>
                 </div>
               </div>
               <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed">
                 {mcpEvents.length === 0 ? (
                   <div className="text-[var(--text-muted)]">
-                    {isZh
-                      ? "暂无通过校验的桥接事件；与上方沙箱组件交互后将实时显示 mcp:ready / mcp:resize / mcp:action / mcp:notify。"
-                      : "No verified bridge events yet. Interact with the sandboxed MCP App above."}
+                    {t("preview.noBridgeEvents")}
                   </div>
                 ) : (
                   mcpEvents.map((entry) => {

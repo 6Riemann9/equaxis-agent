@@ -40,7 +40,7 @@ import {
   keyEventToShortcutCombo
 } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
-import { translate } from "../../lib/i18n";
+import { selectByLocale, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   SegmentedControl,
@@ -94,7 +94,7 @@ export const SystemTab: React.FC = () => {
   const storeCheckingUpdates = useDesktopStore((s) => s.checkingUpdates);
 
   const locale = settings.appearance.locale;
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const engineOk = Boolean(bootstrap?.engineHealth?.ok);
   const api = getDesktopClient();
 
@@ -175,7 +175,7 @@ export const SystemTab: React.FC = () => {
   const handleSaveCustomProxy = async () => {
     const trimmedUrl = proxyUrlDraft.trim();
     if (!trimmedUrl) {
-      setProxyError(isZh ? "自定义代理模式需填写有效的代理地址" : "Proxy URL is required in custom mode");
+      setProxyError(t("sys.proxyUrlRequired"));
       return;
     }
     setProxySaving(true);
@@ -279,15 +279,15 @@ export const SystemTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <SettingSection title={isZh ? "应用与系统集成" : "App settings"}>
+      <SettingSection title={t("sys.sectionTitle")}>
         <SettingRow
-          title={isZh ? "桌面端与核心引擎版本" : "Desktop app version"}
+          title={t("sys.appVersion")}
           description={
             <span className="font-mono text-[11px] text-[var(--text-muted)]">
               Pi {bootstrap?.piVersion ?? "—"} · Rust Native{" "}
               {engineOk
                 ? `${bootstrap?.engineHealth?.version ?? "ready"} (${bootstrap?.engineHealth?.latencyMs?.toFixed(1) ?? "<1"}ms)`
-                : translate(locale, "engineUnavailable")}
+                : t("engineUnavailable")}
             </span>
           }
           control={
@@ -304,8 +304,8 @@ export const SystemTab: React.FC = () => {
                   setInstallResult(null);
                 }}
                 options={[
-                  { value: "stable", label: isZh ? "稳定版 (stable)" : "Stable" },
-                  { value: "beta", label: isZh ? "抢先版 (beta)" : "Beta" }
+                  { value: "stable", label: t("sys.channelStable") },
+                  { value: "beta", label: t("sys.channelBeta") }
                 ]}
               />
               <button
@@ -320,14 +320,14 @@ export const SystemTab: React.FC = () => {
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
-                <span>{isZh ? "检查更新" : "Check updates"}</span>
+                <span>{t("sys.checkUpdates")}</span>
               </button>
             </div>
           }
         />
 
         <SystemUpdateSection
-          isZh={isZh}
+          isZh={t.locale === "zh"}
           updateStatus={effectiveUpdateStatus}
           downloadResult={downloadResult}
           installResult={installResult}
@@ -343,7 +343,7 @@ export const SystemTab: React.FC = () => {
         />
 
         <SettingRow
-          title={isZh ? "开机时自动启动" : "Run on startup"}
+          title={t("sys.runOnStartup")}
           control={
             <ToggleSwitch
               checked={settings.system.runOnStartup}
@@ -354,7 +354,7 @@ export const SystemTab: React.FC = () => {
         />
 
         <SettingRow
-          title={isZh ? "保留在系统托盘" : "System tray"}
+          title={t("sys.systemTray")}
           control={
             <ToggleSwitch
               checked={settings.system.systemTray}
@@ -365,30 +365,26 @@ export const SystemTab: React.FC = () => {
         />
 
         <SettingRow
-          title={isZh ? "点击窗口关闭按钮时" : "Close button behavior"}
+          title={t("sys.closeBehavior")}
           description={
             settings.system.closeBehavior === "tray" && !settings.system.systemTray
-              ? isZh
-                ? "需同时启用上方「保留在系统托盘」，关闭窗口才会隐藏而非退出"
-                : "Enable System tray above so closing hides the window instead of quitting"
-              : isZh
-                ? "选择隐藏到系统托盘后台待命，或直接终止应用进程"
-                : "Minimize window into system tray or quit the application directly"
+              ? t("sys.closeBehaviorNeedsTray")
+              : t("sys.closeBehaviorDesc")
           }
           control={
             <SegmentedControl<WindowCloseBehavior>
               value={settings.system.closeBehavior}
               onChange={(closeBehavior) => void updateSettings({ system: { closeBehavior } })}
               options={[
-                { value: "tray", label: isZh ? "最小化到托盘" : "Minimize to tray" },
-                { value: "quit", label: isZh ? "直接退出" : "Quit app" }
+                { value: "tray", label: t("sys.minimizeToTray") },
+                { value: "quit", label: t("sys.quitApp") }
               ]}
             />
           }
         />
 
         <SettingRow
-          title={isZh ? "阻止系统空闲休眠" : "Keep computer awake"}
+          title={t("sys.keepAwake")}
           control={
             <ToggleSwitch
               checked={settings.system.keepComputerAwake}
@@ -402,16 +398,12 @@ export const SystemTab: React.FC = () => {
 
         <SettingRow
           icon={<Server className="h-4 w-4 text-[var(--accent-primary)]" />}
-          title={isZh ? "Hub Daemon 常驻托管会话" : "Hub Daemon managed sessions"}
-          description={
-            isZh
-              ? "开启后由本地 Hub Daemon 托管 Agent 会话并启用单调游标增量重连；关闭可随时切回桌面端直管旧行为"
-              : "Host Agent sessions in local Hub Daemon with monotonic cursor resume; disable to return to direct child processes"
-          }
+          title={t("sys.hubManaged")}
+          description={t("sys.hubManagedDesc")}
           control={
             <ToggleSwitch
               checked={Boolean(settings.system.hubDaemonManaged)}
-              label={isZh ? "Hub Daemon 常驻托管会话" : "Hub Daemon managed sessions"}
+              label={t("sys.hubManaged")}
               onChange={(hubDaemonManaged) =>
                 void updateSettings({ system: { hubDaemonManaged } })
               }
@@ -420,35 +412,23 @@ export const SystemTab: React.FC = () => {
         />
 
         <SettingRow
-          title={
-            isZh
-              ? "退出时保留后台会话（Detach，不终止进程）"
-              : "Keep background sessions on quit (Detach)"
-          }
+          title={t("sys.detachOnQuit")}
           description={
             Boolean(settings.system.hubDaemonManaged)
-              ? isZh
-                ? "开启后退出桌面端仅 Detach 分离连接并保留后台运行；关闭则在退出时按旧行为终止全部托管会话"
-                : "Detach on exit without killing running Hub sessions; disable to terminate hosted sessions when quitting"
-              : isZh
-                ? "需开启上方「Hub Daemon 常驻托管会话」后生效；直管模式下退出仍直接终止本地子进程"
-                : "Requires Hub Daemon managed sessions above; direct mode still terminates local child processes on quit"
+              ? t("sys.detachOnQuitDescOn")
+              : t("sys.detachOnQuitDescOff")
           }
           control={
             <ToggleSwitch
               checked={settings.system.detachOnQuit !== false}
-              label={
-                isZh
-                  ? "退出时保留后台会话（Detach，不终止进程）"
-                  : "Keep background sessions on quit (Detach)"
-              }
+              label={t("sys.detachOnQuit")}
               onChange={(detachOnQuit) => void updateSettings({ system: { detachOnQuit } })}
             />
           }
         />
 
         <SettingRow
-          title={isZh ? "本机存储空间" : "Storage"}
+          title={t("sys.storage")}
           description={storage ? `${formatBytes(storage.totalBytes)} · ${storage.dataDir}` : undefined}
           control={
             <button
@@ -460,7 +440,7 @@ export const SystemTab: React.FC = () => {
               }}
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >
-              {manageStorage ? (isZh ? "收起" : "Hide") : isZh ? "管理..." : "Manage"}
+              {manageStorage ? t("sys.hide") : t("sys.manage")}
             </button>
           }
         />
@@ -471,7 +451,7 @@ export const SystemTab: React.FC = () => {
               <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-secondary)]">
                 <HardDrive className="h-4 w-4 text-[var(--accent-primary)]" />
                 <span>
-                  {isZh ? "总计" : "Total"}: {formatBytes(storage.totalBytes)}
+                  {t("sys.total")}: {formatBytes(storage.totalBytes)}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -482,7 +462,7 @@ export const SystemTab: React.FC = () => {
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--status-warn)] hover:text-[var(--text-primary)]"
                 >
                   <Trash2 className="h-3 w-3" />
-                  <span>{isZh ? "清理日志" : "Clear logs"}</span>
+                  <span>{t("sys.clearLogs")}</span>
                 </button>
                 <button
                   type="button"
@@ -491,7 +471,7 @@ export const SystemTab: React.FC = () => {
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--status-warn)] hover:text-[var(--text-primary)]"
                 >
                   <Trash2 className="h-3 w-3" />
-                  <span>{isZh ? "清理缓存" : "Clear cache"}</span>
+                  <span>{t("sys.clearCache")}</span>
                 </button>
               </div>
             </div>
@@ -516,7 +496,8 @@ export const SystemTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => void api.openPath?.(bucket.path)}
-                        title={isZh ? "打开位置" : "Open folder"}
+                        title={t("sys.openFolder")}
+                        aria-label={t("sys.openFolder")}
                         className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
@@ -531,29 +512,21 @@ export const SystemTab: React.FC = () => {
       </SettingSection>
 
       <SettingSection
-        title={isZh ? "网络与代理" : "Network proxy"}
-        description={
-          isZh
-            ? "同时作用于桌面端内置请求与 Pi Agent 子进程 HTTP_PROXY / HTTPS_PROXY 环境变量"
-            : "Applied to both Electron session network requests and Pi Agent child RPC env"
-        }
+        title={t("sys.networkProxy")}
+        description={t("sys.networkProxyDesc")}
       >
         <SettingRow
           icon={<Globe className="h-4 w-4 text-[var(--accent-primary)]" />}
-          title={isZh ? "代理模式" : "Proxy mode"}
-          description={
-            isZh
-              ? "系统默认继承 OS 代理；直连模式将清空子进程代理环境变量"
-              : "System follows OS defaults; Direct clears inherited HTTP_PROXY / HTTPS_PROXY env"
-          }
+          title={t("sys.proxyMode")}
+          description={t("sys.proxyModeDesc")}
           control={
             <SegmentedControl<ProxyMode>
               value={proxyModeDraft}
               onChange={(mode) => void handleProxyModeChange(mode)}
               options={[
-                { value: "system", label: isZh ? "跟随系统" : "System" },
-                { value: "direct", label: isZh ? "直连" : "Direct" },
-                { value: "custom", label: isZh ? "自定义" : "Custom" }
+                { value: "system", label: t("sys.proxySystem") },
+                { value: "direct", label: t("sys.proxyDirect") },
+                { value: "custom", label: t("sys.proxyCustom") }
               ]}
             />
           }
@@ -570,7 +543,7 @@ export const SystemTab: React.FC = () => {
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <label className="text-[12px] font-medium text-[var(--text-primary)]">
-                  {isZh ? "代理服务器地址" : "Proxy URL"}
+                  {t("sys.proxyUrlLabel")}
                 </label>
                 <input
                   type="text"
@@ -582,7 +555,7 @@ export const SystemTab: React.FC = () => {
               </div>
               <div className="space-y-1.5">
                 <label className="text-[12px] font-medium text-[var(--text-primary)]">
-                  {isZh ? "绕过规则 (Bypass)" : "Bypass rules"}
+                  {t("sys.proxyBypassLabel")}
                 </label>
                 <input
                   type="text"
@@ -595,11 +568,7 @@ export const SystemTab: React.FC = () => {
             </div>
 
             <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
-              <span>
-                {isZh
-                  ? "支持 http://、https://、socks:// 与 socks5://；修改将在下一轮 Agent 对话生效"
-                  : "Supports http://, https://, socks://, socks5://; child agents pick up changes on next run"}
-              </span>
+              <span>{t("sys.proxyHint")}</span>
               <button
                 type="button"
                 data-testid="system-proxy-save-btn"
@@ -609,13 +578,7 @@ export const SystemTab: React.FC = () => {
               >
                 {proxySaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>
-                  {proxySaved
-                    ? isZh
-                      ? "已应用"
-                      : "Applied"
-                    : isZh
-                      ? "保存代理配置"
-                      : "Save proxy"}
+                  {proxySaved ? t("sys.proxyApplied") : t("sys.proxySave")}
                 </span>
               </button>
             </div>
@@ -639,7 +602,7 @@ export const ShortcutsTab: React.FC = () => {
   const setShortcutCheatsheetOpen = useDesktopStore((s) => s.setShortcutCheatsheetOpen);
 
   const locale = settings.appearance.locale;
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [recordingShortcut, setRecordingShortcut] = useState(false);
   const [recordingActionId, setRecordingActionId] = useState<WorkbenchShortcutActionId | null>(null);
   const [recorderHint, setRecorderHint] = useState<string | null>(null);
@@ -647,36 +610,31 @@ export const ShortcutsTab: React.FC = () => {
   const conflicts = findShortcutConflicts(settings.shortcuts);
   const conflictEntries = Object.entries(conflicts);
   const actionLabelById = new Map(
-    ALL_WORKBENCH_SHORTCUT_ACTIONS.map((a) => [a.id, isZh ? a.labelZh : a.labelEn])
+    ALL_WORKBENCH_SHORTCUT_ACTIONS.map((a) => [a.id, selectByLocale(t.locale, a.labelZh, a.labelEn)])
   );
   const conflictingActionSet = new Set<WorkbenchShortcutActionId>(
     conflictEntries.flatMap(([, ids]) => ids)
   );
 
-  const builtinLocalShortcuts: Array<{ keys: string; descZh: string; descEn: string }> = [
+  const builtinLocalShortcuts: Array<{ keys: string; desc: string }> = [
     {
       keys: (formatShortcutForDisplay("Mod+Alt+1") || "Ctrl+Alt+1").replace(/1$/, "1–9"),
-      descZh: "快速切换到前 9 个活跃会话",
-      descEn: "Quick-switch to active sessions 1–9"
+      desc: t("shortcuts.builtin.quickSwitch")
     },
-    { keys: formatShortcutForDisplay("Mod+S") || "Ctrl+S", descZh: "保存当前编辑器打开的文件", descEn: "Save active file in editor" },
-    { keys: formatShortcutForDisplay("Mod+U") || "Ctrl+U", descZh: "添加图片或文件附件到输入框", descEn: "Attach files or images in composer" },
-    { keys: `${formatShortcutForDisplay("Mod") === "⌘" ? "⌘" : "Ctrl"}+Click`, descZh: "分屏对比所选会话", descEn: "Compare session side-by-side" },
-    { keys: "Enter / Shift+Enter", descZh: "发送消息 / 插入换行", descEn: "Send message / Insert newline" }
+    { keys: formatShortcutForDisplay("Mod+S") || "Ctrl+S", desc: t("shortcuts.builtin.saveFile") },
+    { keys: formatShortcutForDisplay("Mod+U") || "Ctrl+U", desc: t("shortcuts.builtin.attachFile") },
+    { keys: `${formatShortcutForDisplay("Mod") === "⌘" ? "⌘" : "Ctrl"}+Click`, desc: t("shortcuts.builtin.splitCompare") },
+    { keys: "Enter / Shift+Enter", desc: t("shortcuts.builtin.sendMessage") }
   ];
 
   return (
     <div className="space-y-6">
       <SettingSection
-        title={isZh ? "全局唤起键" : "Global trigger"}
-        description={
-          isZh
-            ? "绑定或清除系统级 Quick Entry 唤起组合键（需桌面客户端全局快捷键权限）"
-            : "Configure or clear the system-wide Quick Entry global hotkey"
-        }
+        title={t("shortcuts.globalTrigger")}
+        description={t("shortcuts.globalTriggerDesc")}
       >
         <SettingRow
-          title={isZh ? "Quick Entry 全局唤起快捷键" : "Quick Entry keyboard shortcut"}
+          title={t("shortcuts.quickEntry")}
           control={
             <div className="flex items-center gap-1.5">
               <button
@@ -706,15 +664,14 @@ export const ShortcutsTab: React.FC = () => {
                 }`}
               >
                 {recordingShortcut
-                  ? isZh
-                    ? "请按下组合键..."
-                    : "Press shortcut..."
-                  : settings.system.quickEntryShortcut || (isZh ? "点击录制快捷键" : "Record shortcut")}
+                  ? t("shortcuts.pressShortcut")
+                  : settings.system.quickEntryShortcut || t("shortcuts.recordShortcut")}
               </button>
               {settings.system.quickEntryShortcut && (
                 <button
                   type="button"
-                  title={isZh ? "清除快捷键" : "Clear shortcut"}
+                  title={t("shortcuts.clearShortcut")}
+                  aria-label={t("shortcuts.clearShortcut")}
                   onClick={() => void updateSettings({ system: { quickEntryShortcut: "" } })}
                   className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
@@ -727,12 +684,8 @@ export const ShortcutsTab: React.FC = () => {
       </SettingSection>
 
       <SettingSection
-        title={isZh ? "工作台快捷键（可自定义）" : "Workbench keyboard shortcuts"}
-        description={
-          isZh
-            ? "点击任意右侧按键即可重新录制；Esc 取消录制，点 × 可解绑动作"
-            : "Click any key pill to record a new combo, press Esc to cancel, or click × to unbind"
-        }
+        title={t("shortcuts.workbenchTitle")}
+        description={t("shortcuts.workbenchDesc")}
         action={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -745,7 +698,7 @@ export const ShortcutsTab: React.FC = () => {
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15"
             >
               <Keyboard className="h-3.5 w-3.5" />
-              <span>{isZh ? "完整快捷键速查" : "Open cheatsheet"}</span>
+              <span>{t("shortcuts.openCheatsheet")}</span>
             </button>
             <button
               type="button"
@@ -758,7 +711,7 @@ export const ShortcutsTab: React.FC = () => {
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span>{isZh ? "恢复全部默认" : "Reset all"}</span>
+              <span>{t("shortcuts.resetAll")}</span>
             </button>
           </div>
         }
@@ -771,7 +724,7 @@ export const ShortcutsTab: React.FC = () => {
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="space-y-0.5">
               <div className="font-medium">
-                {isZh ? "检测到快捷键绑定冲突" : "Shortcut binding conflict detected"}
+                {t("shortcuts.conflictDetected")}
               </div>
               {conflictEntries.map(([combo, ids]) => (
                 <div key={combo} className="text-[11.5px]">
@@ -807,15 +760,15 @@ export const ShortcutsTab: React.FC = () => {
             >
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                  <span>{isZh ? action.labelZh : action.labelEn}</span>
+                  <span>{selectByLocale(t.locale, action.labelZh, action.labelEn)}</span>
                   {hasConflict && (
                     <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]">
-                      {isZh ? "冲突" : "Conflict"}
+                      {t("shortcuts.conflictBadge")}
                     </span>
                   )}
                 </div>
                 <div className="text-[11px] text-[var(--text-secondary)]">
-                  {isZh ? action.descZh : action.descEn}
+                  {selectByLocale(t.locale, action.descZh, action.descEn)}
                 </div>
               </div>
 
@@ -852,11 +805,7 @@ export const ShortcutsTab: React.FC = () => {
                         e.key !== "Alt" &&
                         e.key !== "Meta"
                       ) {
-                        setRecorderHint(
-                          isZh
-                            ? "请使用 Ctrl/Cmd、Alt、功能键，或 Shift + 非字符键（如 Shift+Tab）"
-                            : "Use Ctrl/Cmd, Alt, a function key, or Shift with a non-printable key"
-                        );
+                        setRecorderHint(t("shortcuts.invalidComboHint"));
                       }
                       return;
                     }
@@ -873,17 +822,16 @@ export const ShortcutsTab: React.FC = () => {
                   }`}
                 >
                   {isRecording
-                    ? isZh
-                      ? "按下新快捷键..."
-                      : "Press keys..."
-                    : display || (isZh ? "未绑定" : "Unbound")}
+                    ? t("shortcuts.pressNewKeys")
+                    : display || t("shortcuts.unbound")}
                 </button>
 
                 {combo && (
                   <button
                     type="button"
                     data-testid={`shortcut-clear-${action.id}`}
-                    title={isZh ? "解绑快捷键" : "Unbind shortcut"}
+                    title={t("shortcuts.unbindShortcut")}
+                    aria-label={t("shortcuts.unbindShortcut")}
                     onClick={() => {
                       setRecordingActionId(null);
                       void updateSettings({ shortcuts: { [action.id]: "" } });
@@ -898,11 +846,8 @@ export const ShortcutsTab: React.FC = () => {
                   <button
                     type="button"
                     data-testid={`shortcut-reset-${action.id}`}
-                    title={
-                      isZh
-                        ? `恢复默认 (${formatShortcutForDisplay(action.defaultCombo)})`
-                        : `Reset to ${formatShortcutForDisplay(action.defaultCombo)}`
-                    }
+                    title={t("shortcuts.resetToDefault", { combo: formatShortcutForDisplay(action.defaultCombo) })}
+                    aria-label={t("shortcuts.resetToDefault", { combo: formatShortcutForDisplay(action.defaultCombo) })}
                     onClick={() => {
                       setRecordingActionId(null);
                       void updateSettings({
@@ -920,15 +865,13 @@ export const ShortcutsTab: React.FC = () => {
         })}
       </SettingSection>
 
-      <SettingSection title={isZh ? "编辑器与输入内置快捷键" : "Built-in local shortcuts"}>
+      <SettingSection title={t("shortcuts.builtinTitle")}>
         {builtinLocalShortcuts.map((item) => (
           <div
             key={item.keys}
             className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]"
           >
-            <span className="text-[var(--text-primary)]">
-              {isZh ? item.descZh : item.descEn}
-            </span>
+            <span className="text-[var(--text-primary)]">{item.desc}</span>
             <kbd className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
               {item.keys}
             </kbd>
@@ -953,14 +896,14 @@ export const SshRemoteTab: React.FC = () => {
   const setSelectedSshHost = useDesktopStore((s) => s.setSelectedSshHost);
   const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [refreshingSsh, setRefreshingSsh] = useState(false);
 
   return (
     <div className="space-y-6">
-      <SettingSection title={isZh ? "默认执行环境" : "Execution environment"}>
+      <SettingSection title={t("ssh.execEnvTitle")}>
         <SettingRow
-          title={isZh ? "当前执行目标" : "Active execution target"}
+          title={t("ssh.activeTarget")}
           control={
             <SegmentedControl<ExecutionEnv>
               value={executionEnv}
@@ -1002,7 +945,7 @@ export const SshRemoteTab: React.FC = () => {
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <p className="text-[12px] text-[var(--text-secondary)]">
-            {translate(locale, "settingsSshIntro")}
+            {t("settingsSshIntro")}
           </p>
           <button
             type="button"
@@ -1018,13 +961,13 @@ export const SshRemoteTab: React.FC = () => {
             className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingSsh ? "animate-spin" : ""}`} />
-            <span>{translate(locale, "settingsSshRefresh")}</span>
+            <span>{t("settingsSshRefresh")}</span>
           </button>
         </div>
 
         {sshHosts.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-10 text-center text-[12px] text-[var(--text-muted)]">
-            {translate(locale, "settingsSshEmpty")}
+            {t("settingsSshEmpty")}
           </div>
         ) : (
           <div className="space-y-2">
@@ -1069,7 +1012,7 @@ export const SshRemoteTab: React.FC = () => {
                         : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {active ? (isZh ? "当前使用" : "Active") : isZh ? "切换使用" : "Select"}
+                    {active ? t("ssh.active") : t("ssh.select")}
                   </button>
                 </div>
               );
@@ -1090,7 +1033,7 @@ export const DeveloperTab: React.FC = () => {
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
   const harnessSnapshot = useDesktopStore((s) => s.harnessSnapshot);
   const refreshGovernance = useDesktopStore((s) => s.refreshGovernance);
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const api = getDesktopClient();
 
   const [mcpData, setMcpData] = useState<McpConfigData | null>(null);
@@ -1102,9 +1045,7 @@ export const DeveloperTab: React.FC = () => {
   const [mcpSavedNotice, setMcpSavedNotice] = useState<string | null>(null);
   const [extSavedNotice, setExtSavedNotice] = useState<string | null>(null);
 
-  const nextMessageNotice = isZh
-    ? "配置已保存，运行中会话将在下一条消息自动应用新配置"
-    : "Saved. Active sessions will apply the new config on the next message.";
+  const nextMessageNotice = t("dev.nextMessageNotice");
 
   // Add MCP server form state
   const [newName, setNewName] = useState("");
@@ -1277,14 +1218,14 @@ export const DeveloperTab: React.FC = () => {
               className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{isZh ? "新增服务" : "Add server"}</span>
+              <span>{t("dev.addServer")}</span>
             </button>
             <button
               type="button"
               onClick={openJsonEditor}
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >
-              {isZh ? "编辑配置 JSON" : "Edit config"}
+              {t("dev.editConfigJson")}
             </button>
             <button
               type="button"
@@ -1309,7 +1250,7 @@ export const DeveloperTab: React.FC = () => {
                 required
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder={isZh ? "服务器名称 (如 github)" : "Server name (e.g. github)"}
+                placeholder={t("dev.serverNamePlaceholder")}
                 className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
               <SegmentedControl<"stdio" | "http">
@@ -1354,13 +1295,13 @@ export const DeveloperTab: React.FC = () => {
                 onClick={() => setAddingServer(false)}
                 className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
               >
-                {isZh ? "取消" : "Cancel"}
+                {t("dev.cancel")}
               </button>
               <button
                 type="submit"
                 className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
-                {isZh ? "添加并保存" : "Save server"}
+                {t("dev.saveServer")}
               </button>
             </div>
           </form>
@@ -1370,7 +1311,7 @@ export const DeveloperTab: React.FC = () => {
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-10 text-center">
             <Terminal className="mb-2 h-8 w-8 text-[var(--text-muted)]" />
             <div className="text-[12.5px] text-[var(--text-secondary)]">
-              {isZh ? "暂未添加本地 MCP 服务器" : "No servers added"}
+              {t("dev.noServers")}
             </div>
             <div className="mt-3 flex items-center gap-2">
               <button
@@ -1378,7 +1319,7 @@ export const DeveloperTab: React.FC = () => {
                 onClick={openJsonEditor}
                 className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
               >
-                {isZh ? "编辑配置" : "Edit config"}
+                {t("dev.editConfig")}
               </button>
               <button
                 type="button"
@@ -1430,7 +1371,8 @@ export const DeveloperTab: React.FC = () => {
                   />
                   <button
                     type="button"
-                    title={isZh ? "删除" : "Delete"}
+                    title={t("dev.deleteServer")}
+                    aria-label={t("dev.deleteServer")}
                     onClick={() =>
                       void saveUserServers(userServers.filter((item) => item.name !== srv.name))
                     }
@@ -1476,6 +1418,8 @@ export const DeveloperTab: React.FC = () => {
               </span>
               <button
                 type="button"
+                title={t("dev.closeJsonEditor")}
+                aria-label={t("dev.closeJsonEditor")}
                 onClick={() => setEditingJsonOpen(false)}
                 className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
@@ -1494,14 +1438,14 @@ export const DeveloperTab: React.FC = () => {
                 onClick={() => setEditingJsonOpen(false)}
                 className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
               >
-                {isZh ? "取消" : "Cancel"}
+                {t("dev.cancel")}
               </button>
               <button
                 type="button"
                 onClick={() => void handleSaveRawJson()}
                 className="rounded-lg bg-[var(--accent-primary)] px-3 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
-                {isZh ? "校验并保存" : "Validate & Save"}
+                {t("dev.validateAndSave")}
               </button>
             </div>
           </div>
@@ -1509,7 +1453,7 @@ export const DeveloperTab: React.FC = () => {
       </section>
 
       {/* Equaxis Runtime Profile & Diagnostics */}
-      <SettingSection title={isZh ? "Equaxis 运行时与诊断" : "Equaxis runtime & diagnostics"}>
+      <SettingSection title={t("dev.runtimeSection")}>
         {extSavedNotice && (
           <div
             data-testid="developer-extensions-saved-notice"
@@ -1520,7 +1464,7 @@ export const DeveloperTab: React.FC = () => {
           </div>
         )}
         <SettingRow
-          title={isZh ? "全局 Runtime Profile" : "Global Runtime Profile"}
+          title={t("dev.globalRuntimeProfile")}
           control={
             <SegmentedControl<ExtensionsListData["profile"]>
               value={extData?.profile ?? "standard"}
@@ -1537,13 +1481,11 @@ export const DeveloperTab: React.FC = () => {
 
         <SettingRow
           icon={<Activity className="h-4 w-4 text-[var(--status-ok)]" />}
-          title={isZh ? "Equaxis Doctor 运行时体检" : "Equaxis Doctor Diagnostics"}
+          title={t("dev.doctorTitle")}
           description={
             doctorChecks.length > 0
               ? `${doctorPassed}/${doctorChecks.length} checks passing · policy=${harnessSnapshot?.policyRuleVersion ?? "v1"}`
-              : isZh
-                ? "等待运行时加载体检快照"
-                : "Awaiting runtime health snapshot"
+              : t("dev.awaitingSnapshot")
           }
           control={
             <div className="flex items-center gap-2">
@@ -1552,7 +1494,7 @@ export const DeveloperTab: React.FC = () => {
                 onClick={() => void refreshGovernance(cwd)}
                 className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
-                {isZh ? "复检" : "Re-run"}
+                {t("dev.rerun")}
               </button>
               {api.isElectron && typeof api.openPath === "function" && (
                 <button

@@ -502,8 +502,14 @@ test("AppPreviewPane exposes Agent self-check button in full running view and tr
   );
   assert.match(source, /data-testid="preview-agent-inspect-btn"/);
   assert.match(source, /isRunning && previewState\?\.url/);
-  assert.match(source, /Agent 自检/);
-  assert.match(source, /browser_action\(action: "inspect_preview"/);
+  const previewZhLocale = fs.readFileSync(
+    path.join(repoRoot, "desktop/src/renderer/lib/locales/zh/preview.ts"),
+    "utf8"
+  );
+  assert.match(source, /preview\.agentInspect/);
+  assert.match(source, /preview\.inspectPrompt/);
+  assert.match(previewZhLocale, /Agent 自检/);
+  assert.match(previewZhLocale, /browser_action\(action: \\"inspect_preview\\"/);
   assert.match(source, /sendPrompt\(/);
 });
 

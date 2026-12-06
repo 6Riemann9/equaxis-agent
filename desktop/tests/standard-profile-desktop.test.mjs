@@ -150,6 +150,12 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
   const uiSource = fs.readFileSync(uiPath, "utf8");
   const lineCount = uiSource.split(/\r?\n/).length;
   assert.ok(lineCount <= 1430, `ProjectsAndSessionsTabs.tsx 行数 ${lineCount} 不得超过基线 1430`);
-  assert.ok(uiSource.includes("高级调试选项"));
-  assert.ok(uiSource.includes("开箱已全量智能按需启用"));
+  const projectsZhLocale = fs.readFileSync(
+    path.join(repoRoot, "desktop", "src", "renderer", "lib", "locales", "zh", "projects.ts"),
+    "utf8"
+  );
+  assert.ok(uiSource.includes("projects.advancedDebugOptions"));
+  assert.ok(uiSource.includes("projects.capabilitiesActiveHint"));
+  assert.ok(projectsZhLocale.includes("高级调试选项"));
+  assert.ok(projectsZhLocale.includes("开箱已全量智能按需启用"));
 });

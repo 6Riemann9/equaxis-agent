@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, CornerUpLeft, ListOrdered, Pencil, Trash2, X } from "lucide-react";
+import { useT, type TranslatorFn } from "../../lib/i18n";
 import type { QueuedPromptItem } from "../../lib/prompt-queue";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
@@ -13,12 +14,12 @@ export interface ComposerQueueDockProps {
   onRemove: (itemId: string) => void;
 }
 
-function summarizeItemExtras(item: QueuedPromptItem, isZh: boolean): string | null {
+function summarizeItemExtras(item: QueuedPromptItem, t: TranslatorFn): string | null {
   const attachCount = item.displayAttachments?.length ?? 0;
   const reviewCount = item.reviewComments?.length ?? 0;
   const parts: string[] = [];
-  if (attachCount > 0) parts.push(isZh ? `${attachCount} 个附件` : `${attachCount} file(s)`);
-  if (reviewCount > 0) parts.push(isZh ? `${reviewCount} 条批注` : `${reviewCount} comment(s)`);
+  if (attachCount > 0) parts.push(t("queue.attachmentsSuffix", { count: attachCount }));
+  if (reviewCount > 0) parts.push(t("queue.commentsSuffix", { count: reviewCount }));
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
@@ -32,6 +33,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   onUpdate,
   onRemove
 }) => {
+  const t = useT(isZh ? "zh" : "en");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const editInputRef = useRef<HTMLTextAreaElement>(null);
@@ -80,28 +82,20 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-elevated)]/45 px-3 py-1.5 text-[11px]">
         <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
           <ListOrdered className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span>{isZh ? `待发送队列 · ${items.length}` : `Queued · ${items.length}`}</span>
+          <span>{t("queue.title", { count: items.length })}</span>
         </div>
         <span className="truncate text-[10.5px] text-[var(--text-muted)]">
-          {isRunning
-            ? isZh
-              ? "当前回答完成后自动按序发送"
-              : "Auto-sends in order after reply finishes"
-            : isZh
-              ? "已暂停自动发送，可手动发送、修改或取消"
-              : "Paused — send, edit, or cancel manually"}
+          {isRunning ? t("queue.hintRunning") : t("queue.hintPaused")}
         </span>
       </div>
 
       <ul className="divide-y divide-[var(--border-subtle)]/60">
         {items.map((item, idx) => {
           const isEditing = editingId === item.id;
-          const extras = summarizeItemExtras(item, isZh);
+          const extras = summarizeItemExtras(item, t);
           const hasExtras = Boolean(extras || item.promptPrefix);
           const canSaveEdit = Boolean(editDraft.trim() || hasExtras);
-          const previewText =
-            item.text.trim() ||
-            (isZh ? "[仅附件 / 行内批注]" : "[Attachments / review comments]");
+          const previewText = item.text.trim() || t("queue.attachmentsOnly");
 
           return (
             <li
@@ -142,7 +136,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <Check className="h-3 w-3" />
-                      <span>{isZh ? "保存" : "Save"}</span>
+                      <span>{t("queue.save")}</span>
                     </button>
                     <button
                       type="button"
@@ -151,7 +145,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <X className="h-3 w-3" />
-                      <span>{isZh ? "放弃" : "Discard"}</span>
+                      <span>{t("queue.discard")}</span>
                     </button>
                   </div>
                 </div>
@@ -172,47 +166,31 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       type="button"
                       data-testid={`queue-edit-btn-${item.id}`}
                       onClick={() => beginEdit(item)}
-                      title={isZh ? "修改排队消息" : "Edit queued message"}
+                      title={t("queue.editTitle")}
                       className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <Pencil className="h-3 w-3" />
-                      <span>{isZh ? "修改" : "Edit"}</span>
+                      <span>{t("queue.edit")}</span>
                     </button>
                     <button
                       type="button"
                       data-testid={`queue-cancel-btn-${item.id}`}
                       onClick={() => onRemove(item.id)}
-                      title={isZh ? "取消发送并移出队列" : "Cancel and remove"}
+                      title={t("queue.cancelTitle")}
                       className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                     >
                       <Trash2 className="h-3 w-3" />
-                      <span>{isZh ? "取消" : "Cancel"}</span>
+                      <span>{t("queue.cancel")}</span>
                     </button>
                     <button
                       type="button"
                       data-testid={`queue-steer-btn-${item.id}`}
                       onClick={() => onSteer(item.id)}
-                      title={
-                        isRunning
-                          ? isZh
-                            ? "立即插队发送此消息"
-                            : "Steer current reply with this message"
-                          : isZh
-                            ? "立即发送此消息"
-                            : "Send this message now"
-                      }
+                      title={isRunning ? t("queue.steerTitle") : t("queue.sendTitle")}
                       className="inline-flex h-6.5 items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
                     >
                       <CornerUpLeft className="h-3 w-3" />
-                      <span>
-                        {isRunning
-                          ? isZh
-                            ? "插队"
-                            : "Steer"
-                          : isZh
-                            ? "立即发送"
-                            : "Send"}
-                      </span>
+                      <span>{isRunning ? t("queue.steer") : t("queue.send")}</span>
                     </button>
                   </div>
                 </>

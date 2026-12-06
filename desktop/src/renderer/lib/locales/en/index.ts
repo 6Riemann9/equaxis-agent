@@ -1,0 +1,28 @@
+import { enChat } from "./chat";
+import { enCommon } from "./common";
+import { enHooks } from "./hooks";
+import { enPreview } from "./preview";
+import { enProjects } from "./projects";
+import { enSettings } from "./settings";
+import { enWorkspace } from "./workspace";
+import type { zhMessages } from "../zh";
+
+export const enMessages = {
+  ...enCommon,
+  ...enWorkspace,
+  ...enChat,
+  ...enPreview,
+  ...enHooks,
+  ...enSettings,
+  ...enProjects
+} as const satisfies Record<keyof typeof zhMessages, string>;
+
+export {
+  enChat,
+  enCommon,
+  enHooks,
+  enPreview,
+  enProjects,
+  enSettings,
+  enWorkspace
+};
