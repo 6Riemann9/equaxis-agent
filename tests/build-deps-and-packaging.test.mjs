@@ -246,7 +246,7 @@ test("I2: buildNativeOptional 在有 Cargo 时编译、无 Cargo 时降级返回
   assert.equal(rootPkg.scripts?.["desktop:native"], "node scripts/build-native-optional.mjs");
 });
 
-test("I3: pi-* 三包精确锁定 1.3.0 且 assertPiPackageVersions 拦截范围前缀、错配与 strict lockfile 漂移", (t) => {
+test("I3: pi-* 三包精确锁定同一版本且 assertPiPackageVersions 拦截范围前缀、错配与 strict lockfile 漂移", (t) => {
   assert.equal(isExactSemver("1.3.0"), true);
   assert.equal(isExactSemver("^1.3.0"), false);
   assert.equal(isExactSemver("~1.3.0"), false);
@@ -256,9 +256,11 @@ test("I3: pi-* 三包精确锁定 1.3.0 且 assertPiPackageVersions 拦截范围
 
   // 1. 真实仓库校验通过并接入 npm run check
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
-  assert.equal(rootPkg.dependencies?.["@earendil-works/pi-coding-agent"], "1.3.0");
-  assert.equal(rootPkg.devDependencies?.["@earendil-works/pi-ai"], "1.3.0");
-  assert.equal(rootPkg.devDependencies?.["@earendil-works/pi-tui"], "1.3.0");
+  const pinnedPiVersion = rootPkg.dependencies?.["@earendil-works/pi-coding-agent"];
+  assert.equal(isExactSemver(pinnedPiVersion), true);
+  assert.equal(rootPkg.dependencies?.["@earendil-works/pi-coding-agent"], pinnedPiVersion);
+  assert.equal(rootPkg.devDependencies?.["@earendil-works/pi-ai"], pinnedPiVersion);
+  assert.equal(rootPkg.devDependencies?.["@earendil-works/pi-tui"], pinnedPiVersion);
   assert.match(
     rootPkg.scripts?.check ?? "",
     /&&\s*node scripts\/check-pi-versions\.mjs\s+--strict-lockfile(?:\s|$)/
@@ -266,7 +268,7 @@ test("I3: pi-* 三包精确锁定 1.3.0 且 assertPiPackageVersions 拦截范围
 
   const realResult = assertPiPackageVersions(repoRoot);
   assert.equal(realResult.ok, true);
-  assert.equal(realResult.version, "1.3.0");
+  assert.equal(realResult.version, pinnedPiVersion);
 
   const cliOut = execFileSync(
     process.execPath,
@@ -275,7 +277,7 @@ test("I3: pi-* 三包精确锁定 1.3.0 且 assertPiPackageVersions 拦截范围
   );
   const cliReport = JSON.parse(cliOut);
   assert.equal(cliReport.ok, true);
-  assert.equal(cliReport.version, "1.3.0");
+  assert.equal(cliReport.version, pinnedPiVersion);
 
   // 2. 拦截 ^ / ~ / >= 等范围前缀与版本错配
   const badRangeRoot = makeTempDir(t, "equaxis-pi-range-");

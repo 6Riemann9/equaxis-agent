@@ -67,8 +67,11 @@ test("EquaxisServices loads Harness snapshot, NativeMemoryCore stats/graph/entit
 
   const services = new EquaxisServices({ repoRoot });
   const versions = services.getVersions();
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const expectedPiVersion = rootPkg.dependencies?.["@earendil-works/pi-coding-agent"];
+  assert.ok(expectedPiVersion);
   assert.ok(versions.equaxisVersion.length > 0);
-  assert.equal(versions.piVersion, "1.3.0");
+  assert.equal(versions.piVersion, expectedPiVersion);
 
   // Harness snapshot against repoRoot
   const harness = await services.harnessSnapshot(repoRoot);

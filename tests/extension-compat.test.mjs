@@ -151,9 +151,13 @@ test("validates and loads the repository extension contracts against Pi", async 
   const report = checkExtensionContracts({ projectRoot });
   assert.equal(report.ok, true, report.errors.map((item) => item.message).join("; "));
   // The contracts accept a dual range (>=0.83 <0.84 || >=1.3 <2.0), so the
-  // reported version is whatever Pi is installed — assert it is one of the
-  // supported lines rather than a hardcoded single version.
-  assert.match(report.piVersion, /^(?:0\.83\.|1\.3\.)/, `unexpected Pi version: ${report.piVersion}`);
+  // reported version is whatever Pi is installed — assert it satisfies the
+  // manifest piRange rather than a hardcoded single version.
+  assert.equal(
+    satisfiesVersion(report.piVersion, report.manifest.piRange),
+    true,
+    `unexpected Pi version: ${report.piVersion} (expected ${report.manifest.piRange})`
+  );
 
   const loaded = await discoverAndLoadExtensions(
     extensionPaths(projectRoot, report.manifest),

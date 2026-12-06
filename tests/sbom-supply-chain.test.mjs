@@ -127,8 +127,11 @@ test("generate-sbom.mjs deterministically generates valid CycloneDX 1.5 npm and 
   // npm SBOM 校验
   assert.equal(npmBom.metadata.component.name, "equaxis-agent");
   assert.equal(npmBom.metadata.component.purl, `pkg:npm/equaxis-agent@${version}`);
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const piVersion = rootPkg.dependencies?.["@earendil-works/pi-coding-agent"];
+  assert.ok(piVersion, "package.json must declare @earendil-works/pi-coding-agent");
   assert.ok(
-    npmBom.components.some((c) => c.purl === "pkg:npm/%40earendil-works/pi-coding-agent@1.3.0"),
+    npmBom.components.some((c) => c.purl === `pkg:npm/%40earendil-works/pi-coding-agent@${piVersion}`),
     "npm SBOM must include scoped dependency @earendil-works/pi-coding-agent"
   );
   assert.ok(
