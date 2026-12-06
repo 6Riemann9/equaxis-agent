@@ -794,7 +794,7 @@ jobs:
 
       - name: Attest build provenance for installers, native binaries, tarball & SBOMs
         if: ${{ !inputs.skip_macos }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             release-assets/*.exe
@@ -807,7 +807,7 @@ jobs:
 
       - name: Attest build provenance for installers, native binaries, tarball & SBOMs (skip macOS)
         if: ${{ inputs.skip_macos }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             release-assets/*.exe
