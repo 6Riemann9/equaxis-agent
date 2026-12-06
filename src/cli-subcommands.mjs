@@ -16,6 +16,7 @@ export const KNOWN_SUBCOMMANDS = Object.freeze([
   "diagnostics",
   "versions",
   "hub",
+  "ext",
   "help"
 ]);
 
