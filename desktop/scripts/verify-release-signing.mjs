@@ -779,7 +779,7 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
     ["verify-release-signing.mjs", "缺少 verify-release-signing.mjs 门禁执行"],
     ["generate-sbom.mjs", "缺少 CycloneDX SBOM 生成与校验脚本 generate-sbom.mjs 调用"],
     [".cdx.json", "缺少 CycloneDX .cdx.json SBOM 产物收集与发布"],
-    ["actions/attest-build-provenance@v2", "缺少 actions/attest-build-provenance@v2 构建来源证明步骤"],
+    [/actions\/attest-build-provenance@(?:v2|[0-9a-f]{40})\b/, "缺少 actions/attest-build-provenance@v2 构建来源证明步骤"],
     ["--provenance", "缺少 npm publish --provenance 来源证明参数"],
     ["id-token: write", "缺少 job 级 OIDC id-token: write 权限"],
     ["attestations: write", "缺少 job 级 attestations: write 权限"]
@@ -790,7 +790,8 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
   }
 
   for (const [needle, msg] of requiredSnippets) {
-    if (!workflowYamlText.includes(needle)) {
+    const matched = needle instanceof RegExp ? needle.test(workflowYamlText) : workflowYamlText.includes(needle);
+    if (!matched) {
       errors.push(msg);
     }
   }
