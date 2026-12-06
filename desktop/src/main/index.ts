@@ -6,6 +6,7 @@ import {
   app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeTheme,
   Notification, powerSaveBlocker, protocol, session, shell, Tray
 } from "electron";
+import { resolveNetworkProfilePolicy } from "../shared/network-profile.js";
 import type {
   BackgroundApprovalItem,
   BackgroundTasksSnapshot,
@@ -1010,7 +1011,9 @@ export async function bootstrapElectronApp(): Promise<void> {
   trayRefreshController = createTrayRefreshController({
     fetchSnapshot: async () => await activeRuntime.backgroundTasksSnapshot(),
     onSnapshot: (snapshot) => { renderTray(snapshot); },
-    intervalMs: 3000
+    intervalMs: 3000,
+    resolveIntervalMs: () =>
+      resolveNetworkProfilePolicy(currentSettings.system.networkProfile).recommendedPollIntervalMs
   });
   unsubPtyData = activeRuntime.onPtyData((ev) =>
     windowManager.emitToRenderer("equaxis:event:pty.data", ev, extractPtyEventScope(ev))

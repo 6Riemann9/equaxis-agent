@@ -29,6 +29,7 @@ import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { BrandAppMenu } from "./BrandAppMenu";
+import { NetworkProfileBadge } from "./NetworkProfileBadge";
 import { NerdChevronIcon, NerdFolderIcon, NerdGitPrIcon } from "./NerdIcons";
 import { ProjectCreateModal } from "./ProjectCreateModal";
 
@@ -614,6 +615,7 @@ export const TopNavBar: React.FC = () => {
 
       {/* Right: Optional PR lifecycle badge + Restrained Search & Settings icons */}
       <div className="app-no-drag flex shrink-0 items-center gap-1">
+        <NetworkProfileBadge />
         {showPrBadge && prStatus && (
           <div ref={prContainerRef} className="relative flex items-center">
             <button

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { FileArchive, FolderOpen, Globe, HardDrive, Loader2, RefreshCw, Server, Trash2 } from "lucide-react";
+import { FileArchive, FolderOpen, Globe, HardDrive, Loader2, RefreshCw, Server, Trash2, Wifi } from "lucide-react";
 import type {
   DiagnosticBundleExportResult,
+  NetworkProfile,
   ProxyMode,
   StorageStatsData,
   UpdateCheckResult,
@@ -11,6 +12,7 @@ import type {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
+import { NETWORK_PROFILE_OPTIONS, normalizeNetworkProfile, resolveNetworkProfilePolicy } from "../../../lib/network-profile";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl, SettingRow, SettingSection, ToggleSwitch } from "../SettingsPrimitives";
 import { SystemUpdateSection } from "../SystemUpdateSection";
@@ -78,6 +80,18 @@ export const SystemTab: React.FC = () => {
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
   const [proxySaved, setProxySaved] = useState(false);
+  const [networkError, setNetworkError] = useState<string | null>(null);
+
+  const networkProfile = normalizeNetworkProfile(settings.system.networkProfile);
+  const networkPolicy = resolveNetworkProfilePolicy(networkProfile);
+  const handleNetworkProfileChange = async (profile: NetworkProfile) => {
+    setNetworkError(null);
+    try {
+      await updateSettings({ system: { networkProfile: profile } }, { throwOnError: true });
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : t("m18.net.saveFailed"));
+    }
+  };
 
   useEffect(() => {
     setProxyModeDraft(settings.system.proxyMode);
@@ -513,6 +527,61 @@ export const SystemTab: React.FC = () => {
             )}
           </div>
         )}
+      </SettingSection>
+
+      <SettingSection
+        title={t("m18.net.sectionTitle")}
+        description={t("m18.net.sectionDesc")}
+      >
+        <SettingRow
+          icon={<Wifi className="h-4 w-4 text-[var(--accent-primary)]" />}
+          title={t("m18.net.profileLabel")}
+          description={t("m18.net.profileDesc")}
+          control={
+            <SegmentedControl<NetworkProfile>
+              value={networkProfile}
+              onChange={(profile) => void handleNetworkProfileChange(profile)}
+              options={NETWORK_PROFILE_OPTIONS.map((opt) => ({
+                value: opt.value,
+                label: t(opt.labelKey)
+              }))}
+            />
+          }
+        />
+        <div
+          data-testid="network-profile-policy-summary"
+          className="space-y-1 border-t border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/35 px-4 py-2.5 text-[11.5px] text-[var(--text-secondary)]"
+        >
+          <div>
+            {t(
+              NETWORK_PROFILE_OPTIONS.find((item) => item.value === networkProfile)?.descKey ??
+                "m18.net.onlineDesc"
+            )}
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[var(--text-muted)]">
+            <span>
+              {networkPolicy.allowAutoUpdateCheck
+                ? t("m18.net.policyAutoUpdateAllowed")
+                : t("m18.net.policyAutoUpdateDisabled")}
+            </span>
+            <span>
+              {networkPolicy.allowRemoteMcpProbe
+                ? t("m18.net.policyMcpAllowed")
+                : t("m18.net.policyMcpDisabled")}
+            </span>
+            <span>
+              {networkPolicy.localModelsOnly
+                ? t("m18.net.policyModelsLocalOnly")
+                : t("m18.net.policyModelsAll")}
+            </span>
+            <span>
+              {t("m18.net.policyPollInterval", { ms: networkPolicy.recommendedPollIntervalMs })}
+            </span>
+          </div>
+          {networkError && (
+            <div className="text-[11px] text-[var(--status-danger)]">{networkError}</div>
+          )}
+        </div>
       </SettingSection>
 
       <SettingSection

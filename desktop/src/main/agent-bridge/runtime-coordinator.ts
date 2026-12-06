@@ -4,6 +4,7 @@ import { isSameFsPath } from "../../shared/path-utils.js";
 import type {
   AgentStreamEvent,
   ExecutionEnv,
+  NetworkProfile,
   PermissionMode
 } from "../../shared/protocol.js";
 import type { AgentBackend, AgentBackendFactoryContext } from "../agent-backend.js";
@@ -32,6 +33,7 @@ export interface EnsureRuntimeParams {
   browserConfigSignature: string;
   browserConfigJson: string;
   runtimeConfigSignature: string;
+  networkProfile?: NetworkProfile;
   model?: { provider: string; modelId: string };
   thinkingLevel?: string;
 }
@@ -70,6 +72,7 @@ export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, str
     ...params.projectEnv,
     EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
     EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,
+    EQUAXIS_NETWORK_PROFILE: params.networkProfile ?? "online",
     EQUAXIS_DESKTOP_CONNECTOR_POLICIES: params.connectorPoliciesJson,
     EQUAXIS_DESKTOP_BROWSER_CONFIG: params.browserConfigJson
   };
