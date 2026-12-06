@@ -3,6 +3,7 @@ import type {
   RegisteredProjectItem,
   SessionMetaOverride
 } from "@shared/protocol";
+import { createTranslator, type Locale } from "./i18n";
 import { isSwarmWorkerSession } from "./swarm-sessions";
 
 /** 侧边栏项目折叠状态持久化存储键 */
@@ -181,6 +182,11 @@ export function buildSidebarProjectGroups(
     sessionMeta
   } = params;
   const q = typeof searchQuery === "string" ? searchQuery.trim().toLowerCase() : "";
+  let locale: Locale = "en";
+  if (isZh) {
+    locale = "zh";
+  }
+  const t = createTranslator(locale);
 
   if (sessionGroupBy === "recent") {
     const matched = q
@@ -192,7 +198,7 @@ export function buildSidebarProjectGroups(
       {
         key: "__all__",
         kind: "all",
-        label: isZh ? "全部会话" : "All Sessions",
+        label: t("sx.sidebar.allSessions"),
         path: activeCwd,
         exists: true,
         isActiveProject: true,
@@ -386,7 +392,7 @@ export function buildSidebarProjectGroups(
     visibleProjectGroups.push({
       key: "__unassigned__",
       kind: "unassigned",
-      label: isZh ? "临时 / 其他会话" : "Other / Scratch",
+      label: t("sx.sidebar.otherScratch"),
       path: "",
       exists: false,
       isActiveProject: false,
