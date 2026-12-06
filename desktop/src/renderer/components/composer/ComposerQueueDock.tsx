@@ -1,14 +1,21 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, CornerUpLeft, ListOrdered, Pencil, Trash2, X } from "lucide-react";
-import { useT, type TranslatorFn } from "../../lib/i18n";
+import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
 import type { QueuedPromptItem } from "../../lib/prompt-queue";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
-export interface ComposerQueueDockProps {
+function resolveQueueLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
+  if (locale) return locale;
+  if (legacyIsZh === true) return "zh";
+  if (legacyIsZh === false) return "en";
+  return undefined;
+}
+
+export interface ComposerQueueDockProps extends Partial<{ isZh: boolean }> {
   sessionId: string | null;
   items: QueuedPromptItem[];
   isRunning: boolean;
-  isZh: boolean;
+  locale?: Locale;
   onSteer: (itemId: string) => void;
   onUpdate: (itemId: string, text: string) => void;
   onRemove: (itemId: string) => void;
@@ -29,11 +36,12 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   items,
   isRunning,
   isZh,
+  locale,
   onSteer,
   onUpdate,
   onRemove
 }) => {
-  const t = useT(isZh ? "zh" : "en");
+  const t = useT(resolveQueueLocale(locale, isZh));
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const editInputRef = useRef<HTMLTextAreaElement>(null);
