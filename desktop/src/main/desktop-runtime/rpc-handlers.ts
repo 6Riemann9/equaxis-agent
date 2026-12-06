@@ -17,6 +17,7 @@ export function createDesktopRpcHandlers(
     fsWrite: (params) => runtime.fsWrite(params),
     gitStatus: (params) => runtime.gitStatus(params),
     gitDiff: (params) => runtime.gitDiff(params),
+    gitImageDiff: (params) => runtime.gitImageDiff(params),
     gitWorktrees: (params) => runtime.gitWorktrees(params),
     gitWorktreeCreate: (params) => runtime.gitWorktreeCreate(params),
     gitWorktreeRemove: (params) => runtime.gitWorktreeRemove(params),
