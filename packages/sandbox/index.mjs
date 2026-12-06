@@ -6,6 +6,7 @@ export * from "./worktree.mjs";
 export * from "./native-accelerator.mjs";
 export * from "./network-proxy.mjs";
 export * from "./windows-sandbox.mjs";
+export * from "./windows-wfp-service.mjs";
 export * from "./ssh-backend.mjs";
 export * from "./container-session.mjs";
 export * from "./executor.mjs";

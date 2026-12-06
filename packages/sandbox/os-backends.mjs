@@ -181,7 +181,7 @@ const LINUX_NETNS_UDS_BRIDGE_SCRIPT = [
  *   reason?: string;
  *   includeReason?: boolean;
  * }} input
- * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
+ * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "kernel-wfp" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
  */
 export function resolveNetworkIsolationMetadata({
   spec,
@@ -222,7 +222,7 @@ export function resolveNetworkIsolationMetadata({
 
   const netPolicy = spec?.network;
   let networkEnforcedByKernel = false;
-  /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"} */
+  /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "kernel-wfp" | "proxy-env" | "unrestricted"} */
   let networkIsolationMode = "unrestricted";
   let computedReason = "";
 
@@ -250,6 +250,17 @@ export function resolveNetworkIsolationMetadata({
       networkEnforcedByKernel = true;
       networkIsolationMode = netPolicy === "loopback" ? "kernel-loopback" : "kernel-allowlist";
       computedReason = `Linux bwrap --unshare-net with 0o600 UDS filtering proxy bridge enforces ${networkIsolationMode}`;
+    } else if (
+      !fallbackUsed &&
+      isWindowsBackend &&
+      wfpEvaluation?.wfpRulesActive === true &&
+      !wfpEvaluation?.requiresElevation
+    ) {
+      networkEnforcedByKernel = true;
+      networkIsolationMode = "kernel-wfp";
+      computedReason = String(
+        wfpEvaluation?.reason || "Windows WFP AppContainer SID kernel allowlist service active and elevated"
+      );
     } else if (backend !== "ssh" && validProxyPort) {
       networkEnforcedByKernel = false;
       networkIsolationMode = "proxy-env";
@@ -288,7 +299,8 @@ export function resolveNetworkIsolationMetadata({
       kernelNetworkEnforced !== undefined ||
       (wfpEvaluation !== null && wfpEvaluation !== undefined) ||
       networkIsolationMode === "kernel-allowlist" ||
-      networkIsolationMode === "kernel-loopback"
+      networkIsolationMode === "kernel-loopback" ||
+      networkIsolationMode === "kernel-wfp"
   );
 
   return {
