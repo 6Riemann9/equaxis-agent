@@ -16,7 +16,7 @@ Follow these controls:
 `;
 
 const PI_PREAMBLE_RE =
-  /You are an expert coding assistant operating inside pi,\s*a coding agent harness\./i;
+  /You are (?:an expert |a )?coding assistant (?:operating|running) inside pi,\s*a coding agent harness\./i;
 const PI_DOCS_BLOCK_RE = /\n?<docs>\s*Pi documentation \([\s\S]*?<\/docs>\n?/g;
 
 /**
