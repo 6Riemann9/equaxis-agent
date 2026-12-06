@@ -131,6 +131,10 @@ export function createHubDaemonManager(options = {}) {
     Number.isInteger(options.maxEventBufferSize) && options.maxEventBufferSize >= 1
       ? options.maxEventBufferSize
       : DEFAULT_MAX_EVENT_BUFFER_SIZE;
+  const maxSyncBundleBytes =
+    Number.isInteger(options.maxSyncBundleBytes) && options.maxSyncBundleBytes > 0
+      ? options.maxSyncBundleBytes
+      : undefined;
   const version = String(options.version ?? HUB_DAEMON_VERSION);
   const daemonEntry = path.resolve(String(options.daemonEntry ?? DEFAULT_CLI_ENTRY));
   const spawnImpl = options.spawnImpl ?? spawn;
@@ -176,6 +180,7 @@ export function createHubDaemonManager(options = {}) {
         parsedPort,
         version,
         maxEventBufferSize,
+        maxSyncBundleBytes,
         cliPathOverride,
         platform,
         spawnImpl,
@@ -263,45 +268,87 @@ export function createHubDaemonManager(options = {}) {
     return await lifecycle.requestControl("POST", "/sessions/prompt", params, 30_000);
   }
 
-  async function abortSession(sessionId) {
-    if (ownedServer) return await ownedServer.abortManagedSession({ sessionId });
-    return await lifecycle.requestControl("POST", "/sessions/abort", { sessionId });
+  async function abortSession(sessionId, opts = {}) {
+    const payload = { sessionId, ...(opts?.clientId ? { clientId: opts.clientId } : {}) };
+    if (ownedServer) return await ownedServer.abortManagedSession(payload);
+    return await lifecycle.requestControl("POST", "/sessions/abort", payload);
   }
 
-  async function setSessionMode(sessionId, mode) {
-    if (ownedServer) return await ownedServer.setManagedSessionMode({ sessionId, mode });
-    return await lifecycle.requestControl("POST", "/sessions/mode", { sessionId, mode });
+  async function setSessionMode(sessionId, mode, opts = {}) {
+    const payload = { sessionId, mode, ...(opts?.clientId ? { clientId: opts.clientId } : {}) };
+    if (ownedServer) return await ownedServer.setManagedSessionMode(payload);
+    return await lifecycle.requestControl("POST", "/sessions/mode", payload);
   }
 
-  async function setSessionModel(sessionId, provider, modelId) {
-    if (ownedServer) return await ownedServer.setManagedSessionModel({ sessionId, provider, modelId });
-    return await lifecycle.requestControl("POST", "/sessions/model", {
-      sessionId,
-      provider,
-      modelId
-    });
+  async function setSessionModel(sessionId, provider, modelId, opts = {}) {
+    const payload = { sessionId, provider, modelId, ...(opts?.clientId ? { clientId: opts.clientId } : {}) };
+    if (ownedServer) return await ownedServer.setManagedSessionModel(payload);
+    return await lifecycle.requestControl("POST", "/sessions/model", payload);
   }
 
-  async function setSessionThinkingLevel(sessionId, level) {
-    if (ownedServer) return await ownedServer.setManagedSessionThinkingLevel({ sessionId, level });
-    return await lifecycle.requestControl("POST", "/sessions/thinking", { sessionId, level });
+  async function setSessionThinkingLevel(sessionId, level, opts = {}) {
+    const payload = { sessionId, level, ...(opts?.clientId ? { clientId: opts.clientId } : {}) };
+    if (ownedServer) return await ownedServer.setManagedSessionThinkingLevel(payload);
+    return await lifecycle.requestControl("POST", "/sessions/thinking", payload);
   }
 
-  async function compactSession(sessionId, customInstructions) {
-    if (ownedServer) {
-      return await ownedServer.compactManagedSession({ sessionId, customInstructions });
-    }
-    return await lifecycle.requestControl("POST", "/sessions/compact", {
+  async function compactSession(sessionId, customInstructions, opts = {}) {
+    const payload = {
       sessionId,
       ...(typeof customInstructions === "string" && customInstructions.trim()
         ? { customInstructions: customInstructions.trim() }
-        : {})
-    });
+        : {}),
+      ...(opts?.clientId ? { clientId: opts.clientId } : {})
+    };
+    if (ownedServer) return await ownedServer.compactManagedSession(payload);
+    return await lifecycle.requestControl("POST", "/sessions/compact", payload);
   }
 
-  async function stopSession(sessionId) {
-    if (ownedServer) return await ownedServer.stopManagedSession({ sessionId });
-    return await lifecycle.requestControl("POST", "/sessions/stop", { sessionId });
+  async function stopSession(sessionId, opts = {}) {
+    const payload = { sessionId, ...(opts?.clientId ? { clientId: opts.clientId } : {}) };
+    if (ownedServer) return await ownedServer.stopManagedSession(payload);
+    return await lifecycle.requestControl("POST", "/sessions/stop", payload);
+  }
+
+  async function listSessionSubscribers(sessionId = "") {
+    if (ownedServer) return ownedServer.listSessionSubscribers(sessionId);
+    const suffix = sessionId ? `?sessionId=${encodeURIComponent(String(sessionId))}` : "";
+    return await lifecycle.requestControl("GET", `/sessions/subscribers${suffix}`);
+  }
+
+  async function subscribeSession(params = {}) {
+    if (ownedServer) return ownedServer.subscribeSession(params);
+    return await lifecycle.requestControl("POST", "/sessions/subscribe", params);
+  }
+
+  async function unsubscribeSession(params = {}) {
+    if (ownedServer) return ownedServer.unsubscribeSession(params);
+    return await lifecycle.requestControl("POST", "/sessions/unsubscribe", params);
+  }
+
+  async function claimSessionWriteLock(params = {}) {
+    if (ownedServer) return ownedServer.claimSessionWriteLock(params);
+    return await lifecycle.requestControl("POST", "/sessions/lock/claim", params);
+  }
+
+  async function releaseSessionWriteLock(params = {}) {
+    if (ownedServer) return ownedServer.releaseSessionWriteLock(params);
+    return await lifecycle.requestControl("POST", "/sessions/lock/release", params);
+  }
+
+  async function handoverSessionWriteLock(params = {}) {
+    if (ownedServer) return ownedServer.handoverSessionWriteLock(params);
+    return await lifecycle.requestControl("POST", "/sessions/lock/handover", params);
+  }
+
+  async function getSyncBundle() {
+    if (ownedServer) return ownedServer.getSyncBundle();
+    return await lifecycle.requestControl("GET", "/sync/bundle");
+  }
+
+  async function putSyncBundle(bundle) {
+    if (ownedServer) return ownedServer.putSyncBundle(bundle);
+    return await lifecycle.requestControl("PUT", "/sync/bundle", { bundle });
   }
 
   async function getEvents({ sessionId = "", since = 0, limit = 200 } = {}) {
@@ -374,6 +421,14 @@ export function createHubDaemonManager(options = {}) {
     setSessionThinkingLevel,
     compactSession,
     stopSession,
+    listSessionSubscribers,
+    subscribeSession,
+    unsubscribeSession,
+    claimSessionWriteLock,
+    releaseSessionWriteLock,
+    handoverSessionWriteLock,
+    getSyncBundle,
+    putSyncBundle,
     getEvents,
     listApprovals,
     resolveApproval,

@@ -127,6 +127,7 @@ export function requestJson({
   method = "GET",
   reqPath = "/",
   token = null,
+  headers: extraHeaders = undefined,
   body = undefined,
   timeoutMs = 3000,
   signal = undefined
@@ -145,7 +146,8 @@ export function requestJson({
     const payload = body === undefined ? null : JSON.stringify(body);
     const headers = {
       Host: hostHeader,
-      Accept: "application/json"
+      Accept: "application/json",
+      ...(extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {})
     };
     if (token) {
       headers["X-Equaxis-Token"] = token;
