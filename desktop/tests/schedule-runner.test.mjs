@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -26,6 +27,7 @@ async function loadScheduleRunner() {
     platform: "node",
     format: "esm",
     target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
     external: ["electron", "ws", "@earendil-works/*", "fsevents"],
     logLevel: "silent"
   });

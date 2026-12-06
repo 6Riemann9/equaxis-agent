@@ -1,18 +1,5 @@
 {
   "version": 1,
   "maxLines": 1500,
-  "files": {
-    "desktop/src/main/auto-updater.ts": 1538,
-    "desktop/src/main/desktop-extras.ts": 1562,
-    "desktop/src/main/pi-rpc-adapter.ts": 1884,
-    "desktop/src/renderer/components/settings/PreferencesTabs.tsx": 1951,
-    "desktop/src/renderer/components/settings/SystemAndDevTabs.tsx": 1578,
-    "desktop/src/renderer/lib/mcp-apps.ts": 1634,
-    "desktop/src/renderer/store/slices/session-slice.ts": 2051,
-    "desktop/src/shared/protocol.ts": 1664,
-    "scripts/eval-benchmark.mjs": 1828,
-    "src/policy.mjs": 1522,
-    "src/shell-ast.mjs": 2807,
-    "src/ssh-remote-workspace.mjs": 1514
-  }
+  "files": {}
 }
