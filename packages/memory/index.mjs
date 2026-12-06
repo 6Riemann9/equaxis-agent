@@ -50,6 +50,30 @@ export {
   searchMemories
 };
 
+export {
+  cosineSimilarity,
+  createHybridMemoryIndex,
+  detectSqliteFts5Support,
+  embedTextLocal,
+  hybridSearchEntries
+} from "./hybrid-search.mjs";
+
+export {
+  CROSS_PROJECT_CATEGORIES,
+  CROSS_PROJECT_GRAPH_FILE,
+  CROSS_PROJECT_RELATIONS,
+  computeDecayedConfidence,
+  consolidateCrossProjectDream,
+  forgetEntity,
+  forgetSession,
+  isProjectAuthorized,
+  normalizeAuthorizedProjects,
+  readCrossProjectGraph,
+  searchCrossProjectMemory,
+  upsertCrossProjectEdge,
+  upsertCrossProjectNode
+} from "./cross-project-graph.mjs";
+
 function mapHallToMemoryType(rawType, rawHall) {
   const candidate = String(rawType ?? "").trim().toLowerCase();
   if (isValidMemoryType(candidate)) return candidate;
