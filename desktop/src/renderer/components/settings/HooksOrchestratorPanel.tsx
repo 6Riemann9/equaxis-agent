@@ -57,6 +57,7 @@ import {
   type HookRuleStatus
 } from "../../lib/hooks-model";
 import { getDesktopClient } from "../../lib/client";
+import { selectByLocale, useT, type TranslatorFn } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { SegmentedControl, SelectControl, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
 
@@ -112,30 +113,30 @@ function logStatusBadgeClass(status: HookRuleStatus): string {
   }
 }
 
-function logStatusLabel(status: HookRuleStatus, isZh: boolean): string {
+function logStatusLabel(status: HookRuleStatus, t: TranslatorFn): string {
   switch (status) {
     case "ok":
-      return isZh ? "通过" : "OK";
+      return t("hooks.status.ok");
     case "blocked":
-      return isZh ? "已阻断" : "Blocked";
+      return t("hooks.status.blocked");
     case "warn":
-      return isZh ? "告警" : "Warn";
+      return t("hooks.status.warn");
     case "timeout":
-      return isZh ? "超时强杀" : "Timeout";
+      return t("hooks.status.timeout");
     case "error":
     default:
-      return isZh ? "失败" : "Error";
+      return t("hooks.status.error");
   }
 }
 
-function policyLabel(policy: HookFailurePolicy, isZh: boolean): string {
+function policyLabel(policy: HookFailurePolicy, t: TranslatorFn): string {
   switch (policy) {
     case "block":
-      return isZh ? "block (阻断)" : "block";
+      return t("hooks.policy.block");
     case "warn":
-      return isZh ? "warn (告警)" : "warn";
+      return t("hooks.policy.warn");
     case "ignore":
-      return isZh ? "ignore (忽略)" : "ignore";
+      return t("hooks.policy.ignore");
   }
 }
 
@@ -160,10 +161,9 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
   localeOverride,
   connectRpc = false
 }) => {
-  const storeLocale = useDesktopStore((s) => s.locale);
+  const t = useT(localeOverride);
+  const locale = t.locale;
   const cwd = useDesktopStore((s) => s.cwd);
-  const locale = localeOverride ?? storeLocale;
-  const isZh = locale === "zh";
 
   const [internalHooks, setInternalHooks] = useState<HookRule[]>(() => initialHooks ?? []);
   const [internalLogs, setInternalLogs] = useState<HookExecutionLogEntry[]>(() => initialLogs ?? []);
@@ -263,9 +263,10 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
           }
           setRpcConfigPath(saved.globalConfigPath);
           setRpcNotice(
-            isZh
-              ? `已保存 ${saved.hooks.length} 条 Hook 规则至 ${saved.globalConfigPath}。配置已保存，运行中会话将在下一条消息自动应用新配置`
-              : `Saved ${saved.hooks.length} hook rule(s) to ${saved.globalConfigPath}. Saved. Active sessions will apply the new config on the next message.`
+            t("hooks.rpcSavedNotice", {
+              count: saved.hooks.length,
+              path: saved.globalConfigPath
+            })
           );
         })
         .catch((err) => {
@@ -379,11 +380,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       setCopiedJson(true);
     } catch {
       setImportText(exportedJson);
-      setImportNotice(
-        isZh
-          ? "已将当前配置填入下方文本框，可手动复制。"
-          : "Clipboard unavailable; placed exported JSON in the editor below."
-      );
+      setImportNotice(t("hooks.clipboardFallbackNotice"));
     }
   };
 
@@ -406,11 +403,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       return;
     }
     commitHooks(parsed.hooks);
-    setImportNotice(
-      isZh
-        ? `成功导入并应用 ${parsed.hooks.length} 条 Hook 规则。配置已保存，运行中会话将在下一条消息自动应用新配置`
-        : `Imported and applied ${parsed.hooks.length} hook rule(s). Saved. Active sessions will apply the new config on the next message.`
-    );
+    setImportNotice(t("hooks.importAppliedNotice", { count: parsed.hooks.length }));
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -461,9 +454,9 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
     () =>
       HOOK_LIFECYCLE_EVENTS.map((ev) => ({
         value: ev,
-        label: `${ev} · ${isZh ? HOOK_LIFECYCLE_META[ev].labelZh : HOOK_LIFECYCLE_META[ev].labelEn}`
+        label: `${ev} · ${selectByLocale(locale, HOOK_LIFECYCLE_META[ev].labelZh, HOOK_LIFECYCLE_META[ev].labelEn)}`
       })),
-    [isZh]
+    [locale]
   );
 
   return (
@@ -475,24 +468,22 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <Terminal className="h-4 w-4 text-[var(--accent-primary)]" />
               <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                {isZh ? "Hooks 生命周期编排器" : "Hooks Lifecycle Orchestrator"}
+                {t("hooks.title")}
               </h2>
               <span className="rounded-full bg-[var(--bg-input)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                 shell: false
               </span>
               <span className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--status-ok)]">
-                {enabledCount}/{hooks.length} {isZh ? "启用" : "active"}
+                {enabledCount}/{hooks.length} {t("hooks.activeCountSuffix")}
               </span>
               {blockingPreToolCount > 0 && (
                 <span className="rounded-full bg-[var(--status-danger-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
-                  {blockingPreToolCount} {isZh ? "前置阻断守卫" : "PreToolUse gates"}
+                  {blockingPreToolCount} {t("hooks.preToolGatesSuffix")}
                 </span>
               )}
             </div>
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              {isZh
-                ? "管理五大生命周期受控子进程 Hook（脱敏 stdin JSON 上下文、凭据隔离环境、超时进程树强杀与环形执行审计）。"
-                : "Configure controlled lifecycle hooks with redacted stdin JSON, credential-scrubbed env, process-tree timeout kills, and bounded audit logs."}
+              {t("hooks.subtitle")}
             </p>
           </div>
 
@@ -506,7 +497,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                   label: (
                     <span className="inline-flex items-center gap-1">
                       <Shield className="h-3 w-3" />
-                      <span>{isZh ? `规则 (${hooks.length})` : `Rules (${hooks.length})`}</span>
+                      <span>{t("hooks.tabRules", { count: hooks.length })}</span>
                     </span>
                   )
                 },
@@ -515,7 +506,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                   label: (
                     <span className="inline-flex items-center gap-1">
                       <History className="h-3 w-3" />
-                      <span>{isZh ? `执行日志 (${logs.length})` : `Logs (${logs.length})`}</span>
+                      <span>{t("hooks.tabLogs", { count: logs.length })}</span>
                     </span>
                   )
                 }
@@ -531,7 +522,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               }`}
             >
               <FileCode2 className="h-3.5 w-3.5" />
-              <span>{isZh ? "JSON 导入/导出" : "JSON I/O"}</span>
+              <span>{t("hooks.jsonIo")}</span>
             </button>
             <button
               type="button"
@@ -539,7 +530,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{isZh ? "新建 Hook" : "New Hook"}</span>
+              <span>{t("hooks.newHook")}</span>
             </button>
           </div>
         </div>
@@ -552,14 +543,12 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               </span>
               {rpcProjectHooksCount > 0 && (
                 <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                  {isZh
-                    ? `另含项目级 .pi/hooks.json (${rpcProjectHooksCount})`
-                    : `+${rpcProjectHooksCount} project rule(s)`}
+                  {t("hooks.projectRulesBadge", { count: rpcProjectHooksCount })}
                 </span>
               )}
               {rpcSaving && (
                 <span className="text-[var(--accent-primary)]">
-                  {isZh ? "正在保存..." : "Saving..."}
+                  {t("hooks.saving")}
                 </span>
               )}
               {rpcNotice && (
@@ -576,7 +565,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
             >
               <RefreshCw className={`h-3 w-3 ${rpcLoading ? "animate-spin" : ""}`} />
-              <span>{isZh ? "重新加载" : "Reload"}</span>
+              <span>{t("hooks.reload")}</span>
             </button>
           </div>
         )}
@@ -594,12 +583,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       {/* JSON 导入 / 导出抽屉 */}
       {jsonDrawerOpen && (
         <SettingSection
-          title={isZh ? "配置 JSON 序列化与校验导入 (.pi/hooks.json)" : "Hooks JSON Import / Export (.pi/hooks.json)"}
-          description={
-            isZh
-              ? "严格校验字段结构、合法生命周期、禁止空命令并自动将 timeoutMs 夹紧至 500..60000ms。"
-              : "Validates schema, lifecycle events, non-empty commands, and clamps timeoutMs to 500..60000ms."
-          }
+          title={t("hooks.jsonDrawerTitle")}
+          description={t("hooks.jsonDrawerDesc")}
           action={
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -608,7 +593,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 {copiedJson ? <Check className="h-3 w-3 text-[var(--status-ok)]" /> : <Copy className="h-3 w-3" />}
-                <span>{copiedJson ? (isZh ? "已复制" : "Copied") : (isZh ? "复制导出" : "Copy JSON")}</span>
+                <span>{copiedJson ? t("common.copied") : t("hooks.copyJson")}</span>
               </button>
               <button
                 type="button"
@@ -616,7 +601,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <Download className="h-3 w-3" />
-                <span>{isZh ? "下载 hooks.json" : "Download"}</span>
+                <span>{t("hooks.downloadJson")}</span>
               </button>
               <button
                 type="button"
@@ -624,7 +609,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <Upload className="h-3 w-3" />
-                <span>{isZh ? "选择文件" : "Load File"}</span>
+                <span>{t("hooks.loadFile")}</span>
               </button>
               <input
                 ref={fileInputRef}
@@ -640,7 +625,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium text-[var(--text-secondary)]">
-                  {isZh ? "当前导出预览" : "Current Exported JSON"}
+                  {t("hooks.exportedPreview")}
                 </div>
                 <pre className="max-h-48 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
                   {exportedJson}
@@ -648,13 +633,13 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               </div>
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-                  <span>{isZh ? "粘贴待导入 JSON" : "Paste JSON to Import"}</span>
+                  <span>{t("hooks.pasteImportLabel")}</span>
                   <button
                     type="button"
                     onClick={() => setImportText(exportedJson)}
                     className="text-[10.5px] text-[var(--accent-primary)] hover:underline"
                   >
-                    {isZh ? "载入当前配置作为模板" : "Use current as template"}
+                    {t("hooks.useCurrentTemplate")}
                   </button>
                 </div>
                 <textarea
@@ -686,7 +671,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 onClick={() => setJsonDrawerOpen(false)}
                 className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
               >
-                {isZh ? "收起" : "Close"}
+                {t("hooks.collapse")}
               </button>
               <button
                 type="button"
@@ -694,7 +679,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 onClick={handleApplyImport}
                 className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
-                {isZh ? "校验并导入覆盖" : "Validate & Import"}
+                {t("hooks.validateAndImport")}
               </button>
             </div>
           </div>
@@ -705,7 +690,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       <div className="space-y-2.5">
         <div
           role="tablist"
-          aria-label={isZh ? "Hooks 生命周期筛选" : "Hooks lifecycle filter"}
+          aria-label={t("hooks.lifecycleFilterLabel")}
           className="flex flex-wrap gap-1.5"
         >
           <button
@@ -719,7 +704,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
-            <span>{isZh ? "全部生命周期" : "All Events"}</span>
+            <span>{t("hooks.allEvents")}</span>
             <span className="rounded-full bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px]">
               {lifecycleCounts.all}
             </span>
@@ -743,7 +728,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               >
                 <span className="font-mono text-[11px]">{ev}</span>
                 <span className="hidden text-[10.5px] opacity-80 sm:inline">
-                  {isZh ? meta.labelZh : meta.labelEn}
+                  {selectByLocale(locale, meta.labelZh, meta.labelEn)}
                 </span>
                 <span className="rounded-full bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px]">
                   {lifecycleCounts[ev]}
@@ -758,9 +743,11 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
               <span>
-                {isZh
-                  ? HOOK_LIFECYCLE_META[activeEvent].descZh
-                  : HOOK_LIFECYCLE_META[activeEvent].descEn}
+                {selectByLocale(
+                  locale,
+                  HOOK_LIFECYCLE_META[activeEvent].descZh,
+                  HOOK_LIFECYCLE_META[activeEvent].descEn
+                )}
               </span>
             </div>
             {onRunTestEvent && (
@@ -771,7 +758,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50"
               >
                 <Play className="h-3 w-3 text-[var(--accent-primary)]" />
-                <span>{isZh ? `试触发 ${activeEvent}` : `Test ${activeEvent}`}</span>
+                <span>{t("hooks.testEvent", { event: activeEvent })}</span>
               </button>
             )}
           </div>
@@ -788,20 +775,16 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder={
-                  isZh
-                    ? "按名称、ID、Matcher 或命令搜索 Hook..."
-                    : "Search hooks by name, ID, matcher, or command..."
-                }
+                placeholder={t("hooks.searchPlaceholder")}
                 className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
 
             <div className="flex items-center gap-2 text-[11.5px] text-[var(--text-secondary)]">
-              <span>{isZh ? "仅看已启用" : "Enabled only"}</span>
+              <span>{t("hooks.enabledOnly")}</span>
               <ToggleSwitch
                 checked={enabledOnly}
-                label={isZh ? "仅显示已启用的 Hook" : "Enabled hooks only"}
+                label={t("hooks.enabledOnlyAria")}
                 onChange={setEnabledOnly}
               />
             </div>
@@ -818,12 +801,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                   <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />
                   <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                     {editingRuleId
-                      ? isZh
-                        ? `编辑 Hook 规则 · ${editingRuleId}`
-                        : `Edit Hook Rule · ${editingRuleId}`
-                      : isZh
-                        ? "新建 Hook 规则"
-                        : "Create Hook Rule"}
+                      ? t("hooks.formEditTitle", { id: editingRuleId })
+                      : t("hooks.formCreateTitle")}
                   </span>
                 </div>
                 <button
@@ -832,7 +811,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                     setFormOpen(false);
                     setEditingRuleId(null);
                   }}
-                  aria-label={isZh ? "关闭表单" : "Close form"}
+                  aria-label={t("hooks.closeForm")}
                   className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-4 w-4" />
@@ -842,13 +821,13 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <label className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "规则名称 *" : "Rule Name *"}
+                    {t("hooks.fieldName")}
                   </span>
                   <input
                     required
                     value={draft.name}
                     onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
-                    placeholder={isZh ? "如：Pre Bash Guard" : "e.g. Pre Bash Guard"}
+                    placeholder={t("hooks.fieldNamePlaceholder")}
                     className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                   />
                   {fieldErrors.name && (
@@ -858,7 +837,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
                 <label className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "规则 ID（留空自动生成）" : "Rule ID (auto if blank)"}
+                    {t("hooks.fieldId")}
                   </span>
                   <input
                     value={draft.id ?? ""}
@@ -874,7 +853,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
                 <div className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "触发时机 (Lifecycle Event)" : "Lifecycle Event"}
+                    {t("hooks.fieldEvent")}
                   </span>
                   <SelectControl<HookLifecycleEvent>
                     value={draft.event}
@@ -899,7 +878,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <label className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "Matcher（精确名 / * / 前缀 foo*）" : "Matcher (exact / * / prefix*)"}
+                    {t("hooks.fieldMatcher")}
                   </span>
                   <input
                     required
@@ -927,7 +906,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
                 <label className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "可执行命令 (command, shell: false) *" : "Command (shell: false) *"}
+                    {t("hooks.fieldCommand")}
                   </span>
                   <input
                     required
@@ -943,7 +922,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
                 <label className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "参数列表 (args，参数化防注入)" : "Args (parameterized array)"}
+                    {t("hooks.fieldArgs")}
                   </span>
                   <input
                     value={draft.argsText ?? ""}
@@ -960,9 +939,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <label className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh
-                      ? `超时上限 (${MIN_HOOK_TIMEOUT_MS}..${MAX_HOOK_TIMEOUT_MS}ms)`
-                      : `Timeout (${MIN_HOOK_TIMEOUT_MS}..${MAX_HOOK_TIMEOUT_MS}ms)`}
+                    {t("hooks.fieldTimeout", { min: MIN_HOOK_TIMEOUT_MS, max: MAX_HOOK_TIMEOUT_MS })}
                   </span>
                   <div className="flex items-center gap-2">
                     <input
@@ -990,21 +967,19 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
                 <div className="space-y-1">
                   <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "失败 / 超时策略 (onFailure)" : "Failure Policy (onFailure)"}
+                    {t("hooks.fieldOnFailure")}
                   </span>
                   <SegmentedControl<HookFailurePolicy>
                     value={draft.onFailure}
                     onChange={(next) => setDraft((prev) => ({ ...prev, onFailure: next }))}
                     options={HOOK_FAILURE_POLICIES.map((p) => ({
                       value: p,
-                      label: policyLabel(p, isZh)
+                      label: policyLabel(p, t)
                     }))}
                   />
                   {draft.onFailure === "block" && draft.event !== "PreToolUse" && (
                     <span className="block text-[10.5px] text-[var(--status-warn)]">
-                      {isZh
-                        ? "提示：仅 PreToolUse 支持失败阻断执行，当前生命周期将按告警记录。"
-                        : "Note: only PreToolUse blocks execution; other events record failures without blocking."}
+                      {t("hooks.preToolBlockOnlyNote")}
                     </span>
                   )}
                 </div>
@@ -1012,15 +987,15 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 <div className="flex items-end justify-between gap-2 pb-1">
                   <div className="space-y-0.5">
                     <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                      {isZh ? "立即启用该规则" : "Enable rule"}
+                      {t("hooks.fieldEnableRule")}
                     </span>
                     <span className="block text-[10.5px] text-[var(--text-muted)]">
-                      {draft.enabled ? (isZh ? "已激活" : "Enabled") : (isZh ? "已停用" : "Paused")}
+                      {draft.enabled ? t("hooks.ruleEnabled") : t("hooks.rulePaused")}
                     </span>
                   </div>
                   <ToggleSwitch
                     checked={draft.enabled}
-                    label={isZh ? "启用 Hook 规则" : "Enable hook rule"}
+                    label={t("hooks.toggleRuleAria")}
                     onChange={(checked) => setDraft((prev) => ({ ...prev, enabled: checked }))}
                   />
                 </div>
@@ -1028,12 +1003,12 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
               <label className="block space-y-1">
                 <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
-                  {isZh ? "备注说明（可选）" : "Description (optional)"}
+                  {t("hooks.fieldDescription")}
                 </span>
                 <input
                   value={draft.description ?? ""}
                   onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
-                  placeholder={isZh ? "简述该 Hook 的安全职责或审计目的..." : "Briefly describe this hook's purpose..."}
+                  placeholder={t("hooks.fieldDescriptionPlaceholder")}
                   className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                 />
               </label>
@@ -1049,12 +1024,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <span className="text-[11px] text-[var(--text-muted)]">
                   {previewValidation.ok
-                    ? isZh
-                      ? "校验通过，将使用参数化 spawn (shell: false) 执行。"
-                      : "Valid rule; executes via parameterized spawn (shell: false)."
-                    : isZh
-                      ? `待完善 ${previewValidation.errors.length} 项校验`
-                      : `${previewValidation.errors.length} validation item(s) remaining`}
+                    ? t("hooks.validationPassed")
+                    : t("hooks.validationErrorsRemaining", { count: previewValidation.errors.length })}
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -1065,19 +1036,13 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                     }}
                     className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
                   >
-                    {isZh ? "取消" : "Cancel"}
+                    {t("common.cancel")}
                   </button>
                   <button
                     type="submit"
                     className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
                   >
-                    {editingRuleId
-                      ? isZh
-                        ? "保存更改"
-                        : "Save Changes"
-                      : isZh
-                        ? "添加 Hook 规则"
-                        : "Add Hook Rule"}
+                    {editingRuleId ? t("hooks.saveChanges") : t("hooks.addRule")}
                   </button>
                 </div>
               </div>
@@ -1087,7 +1052,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
           {/* 快捷模板条 */}
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[11px] text-[var(--text-muted)]">
-              {isZh ? "快速插入模板：" : "Quick presets:"}
+              {t("hooks.quickPresets")}
             </span>
             {HOOK_STARTER_PRESETS.map((preset, idx) => (
               <button
@@ -1097,7 +1062,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)]/55 hover:text-[var(--accent-primary)]"
               >
                 <Plus className="h-3 w-3" />
-                <span>{isZh ? preset.labelZh : preset.labelEn}</span>
+                <span>{selectByLocale(locale, preset.labelZh, preset.labelEn)}</span>
               </button>
             ))}
           </div>
@@ -1106,18 +1071,10 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
           {filteredHooks.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
               <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-                {hooks.length === 0
-                  ? isZh
-                    ? "尚未配置生命周期 Hook 规则"
-                    : "No lifecycle hooks configured yet"
-                  : isZh
-                    ? "当前筛选条件下暂无匹配的 Hook 规则"
-                    : "No hooks match the current filter"}
+                {hooks.length === 0 ? t("hooks.emptyNoHooks") : t("hooks.emptyNoMatch")}
               </p>
               <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
-                {isZh
-                  ? "点击右上角「新建 Hook」或上方快速模板即可开始编排。"
-                  : "Click 'New Hook' or pick a quick preset above to add one."}
+                {t("hooks.emptyHint")}
               </p>
             </div>
           ) : (
@@ -1175,14 +1132,15 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                     <div className="flex shrink-0 items-center gap-1 self-end sm:self-center">
                       <ToggleSwitch
                         checked={rule.enabled}
-                        label={`${isZh ? "启停" : "Toggle"} ${rule.name}`}
+                        label={t("hooks.toggleNamedRule", { name: rule.name })}
                         onChange={(next) => handleToggleRule(rule.id, next)}
                       />
                       <button
                         type="button"
                         disabled={fullIndex <= 0}
                         onClick={() => handleReorderRule(rule.id, "up")}
-                        title={isZh ? "上移优先级" : "Move up"}
+                        title={t("hooks.moveUp")}
+                        aria-label={t("hooks.moveUp")}
                         className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
                       >
                         <ArrowUp className="h-3.5 w-3.5" />
@@ -1191,7 +1149,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                         type="button"
                         disabled={fullIndex === -1 || fullIndex >= hooks.length - 1}
                         onClick={() => handleReorderRule(rule.id, "down")}
-                        title={isZh ? "下移优先级" : "Move down"}
+                        title={t("hooks.moveDown")}
+                        aria-label={t("hooks.moveDown")}
                         className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
                       >
                         <ArrowDown className="h-3.5 w-3.5" />
@@ -1199,7 +1158,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => openEditForm(rule)}
-                        title={isZh ? "编辑" : "Edit"}
+                        title={t("hooks.edit")}
+                        aria-label={t("hooks.edit")}
                         className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         <Pencil className="h-3.5 w-3.5" />
@@ -1212,21 +1172,22 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                             onClick={() => handleDeleteRule(rule.id)}
                             className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-danger)]"
                           >
-                            {isZh ? "确认删除" : "Delete"}
+                            {t("hooks.confirmDelete")}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
                             className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
                           >
-                            {isZh ? "取消" : "Cancel"}
+                            {t("common.cancel")}
                           </button>
                         </div>
                       ) : (
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(rule.id)}
-                          title={isZh ? "删除" : "Delete"}
+                          title={t("hooks.delete")}
+                          aria-label={t("hooks.delete")}
                           className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -1248,7 +1209,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-[11px]">
               <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-secondary)]">
                 <Activity className="h-3 w-3 text-[var(--accent-primary)]" />
-                {isZh ? `总计 ${logSummary.total}` : `Total ${logSummary.total}`}
+                {t("hooks.totalLogs", { count: logSummary.total })}
               </span>
               <span className="rounded-md border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-2 py-1 font-mono text-[var(--status-ok)]">
                 ok: {logSummary.ok}
@@ -1270,12 +1231,12 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                 onChange={setLogStatusFilter}
                 className="min-w-[138px]"
                 options={[
-                  { value: "all", label: isZh ? "全部状态" : "All statuses" },
-                  { value: "ok", label: isZh ? "通过 (ok)" : "OK" },
-                  { value: "blocked", label: isZh ? "阻断 (blocked)" : "Blocked" },
-                  { value: "warn", label: isZh ? "告警 (warn)" : "Warn" },
-                  { value: "timeout", label: isZh ? "超时 (timeout)" : "Timeout" },
-                  { value: "error", label: isZh ? "失败 (error)" : "Error" }
+                  { value: "all", label: t("hooks.filterAllStatuses") },
+                  { value: "ok", label: t("hooks.filterOk") },
+                  { value: "blocked", label: t("hooks.filterBlocked") },
+                  { value: "warn", label: t("hooks.filterWarn") },
+                  { value: "timeout", label: t("hooks.filterTimeout") },
+                  { value: "error", label: t("hooks.filterError") }
                 ]}
               />
               {logs.length > 0 && (
@@ -1285,7 +1246,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                   className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--status-danger)]"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  <span>{isZh ? "清空日志" : "Clear"}</span>
+                  <span>{t("hooks.clearLogs")}</span>
                 </button>
               )}
             </div>
@@ -1293,9 +1254,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
 
           {filteredLogs.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
-              {isZh
-                ? "暂无匹配的执行日志记录（支持有界环形缓冲与 .pi/runtime/hooks-log.jsonl 落盘）。"
-                : "No hook execution logs match the current filter."}
+              {t("hooks.emptyLogs")}
             </div>
           ) : (
             <div className="relative space-y-2.5 pl-4 before:absolute before:top-2 before:bottom-2 before:left-1.5 before:w-px before:bg-[var(--border-subtle)]">
@@ -1342,7 +1301,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                         <span
                           className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${logStatusBadgeClass(entry.status)}`}
                         >
-                          {logStatusLabel(entry.status, isZh)}
+                          {logStatusLabel(entry.status, t)}
                         </span>
                       </div>
 
@@ -1365,7 +1324,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                             ) : (
                               <ChevronRight className="h-3 w-3" />
                             )}
-                            <span>{isZh ? "详情" : "Details"}</span>
+                            <span>{t("hooks.details")}</span>
                           </button>
                         )}
                       </div>
@@ -1390,7 +1349,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                               <span>stdout</span>
                               {entry.stdoutTruncated && (
                                 <span className="text-[var(--status-warn)]">
-                                  {isZh ? "已截断" : "truncated"}
+                                  {t("hooks.truncated")}
                                 </span>
                               )}
                             </div>
@@ -1405,7 +1364,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
                               <span>stderr</span>
                               {entry.stderrTruncated && (
                                 <span className="text-[var(--status-warn)]">
-                                  {isZh ? "已截断" : "truncated"}
+                                  {t("hooks.truncated")}
                                 </span>
                               )}
                             </div>

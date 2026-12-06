@@ -7,6 +7,7 @@ import type {
   SshHostEntry
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import { registerLocaleHook, type Locale } from "../lib/i18n";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
 import { resolveEffectiveDefaultPermissionMode } from "../lib/permission-defaults";
 import {
@@ -299,3 +300,9 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
     return run;
   }
 }));
+
+function useStoreLocale(): Locale {
+  return useDesktopStore((s) => s.locale ?? s.settings.appearance.locale ?? "zh");
+}
+
+registerLocaleHook(useStoreLocale);
