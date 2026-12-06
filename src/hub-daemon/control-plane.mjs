@@ -21,7 +21,8 @@ import {
   runWithFsRetry,
   sanitizeIdentifier,
   timingSafeTokenEqual,
-  validateLoopbackRequestHeaders
+  validateLoopbackRequestHeaders,
+  validateNonLoopbackRequestHeaders
 } from "./security-utils.mjs";
 
 const KNOWN_ROUTES = new Set([
@@ -51,6 +52,8 @@ export async function startHubControlPlane(
   {
     files,
     effectiveHost,
+    allowNonLoopback = false,
+    containerBridge = false,
     parsedPort,
     version,
     maxEventBufferSize,
@@ -337,7 +340,10 @@ export async function startHubControlPlane(
 
   const server = http.createServer(async (req, res) => {
     try {
-      const headerCheck = validateLoopbackRequestHeaders(req.headers);
+      const headerCheck =
+        allowNonLoopback || containerBridge
+          ? validateNonLoopbackRequestHeaders(req.headers)
+          : validateLoopbackRequestHeaders(req.headers);
       if (!headerCheck.ok) {
         sendJsonResponse(res, 403, { ok: false, error: headerCheck.reason });
         return;
@@ -601,7 +607,7 @@ export async function startHubControlPlane(
 
   atomicWriteText(files.pidFile, `${process.pid}\n`, { mode: 0o600, platform });
   if (launchToken) {
-    storage.handoffLockToCurrentProcess(null, daemonLockToken, boundPort);
+    storage.handoffLockToCurrentProcess(daemonLockToken, daemonLockToken, boundPort);
   } else {
     const lockPayload = JSON.stringify({
       pid: process.pid,

@@ -196,6 +196,55 @@ export function validateLoopbackRequestHeaders(headers = {}) {
 }
 
 /**
+ * 在显式启用 `--allow-non-loopback` 或容器桥接时，放行合法非回环 Host 并仍校验 Host 语法与跨站 CSRF 头部。
+ */
+export function validateNonLoopbackRequestHeaders(headers = {}) {
+  const host = typeof headers.host === "string" ? headers.host.trim() : "";
+  if (!host || /[\s/@\\]/.test(host)) {
+    return { ok: false, reason: `Invalid Host header: ${headers.host ?? "<missing>"}` };
+  }
+  try {
+    const parsed = new URL(`http://${host}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return { ok: false, reason: `Invalid Host header: ${host}` };
+    }
+  } catch {
+    return { ok: false, reason: `Invalid Host header: ${host}` };
+  }
+  const fetchSite =
+    typeof headers["sec-fetch-site"] === "string" ? headers["sec-fetch-site"] : undefined;
+  if (fetchSite === "cross-site") {
+    return { ok: false, reason: "Forbidden cross-site Origin header" };
+  }
+  const origin = typeof headers.origin === "string" ? headers.origin.trim() : "";
+  if (origin.toLowerCase() === "null") {
+    return { ok: false, reason: "Forbidden null Origin header" };
+  }
+  return { ok: true };
+}
+
+/**
+ * 规范化文件路径用于等值比对（优先解析 realpath，Windows 下统一转小写避免盘符与大小写错配）。
+ */
+export function normalizeFsPathForCompare(targetPath, platform = process.platform) {
+  const raw = String(targetPath ?? "").trim();
+  if (!raw) return "";
+  let resolved = path.resolve(raw);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // catch-ok: 目标路径尚未落盘时沿用 path.resolve 结果
+  }
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
  * 检测当前是否运行在容器隔离环境内（依据容器标记文件，不轻信裸环境变量）。
  */
 export function detectContainerEnvironment({

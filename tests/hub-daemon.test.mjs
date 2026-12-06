@@ -693,3 +693,36 @@ test("startDetached captures child stderr to hub.log and includes last 20 lines 
   const tail = readHubLogTailSafe(manager.files.logFile, 20);
   assert.equal(tail.split("\n").length, 20);
 });
+
+test("Hub manager exports model/thinking/compact helpers, allowNonLoopback permits LAN host while blocking CSRF, and rotateLog survives open file lock", async (t) => {
+  const { validateNonLoopbackRequestHeaders } = await import("../src/hub-daemon/security-utils.mjs");
+  assert.equal(validateNonLoopbackRequestHeaders({ host: "192.168.1.25:30143" }).ok, true);
+  assert.equal(validateNonLoopbackRequestHeaders({ host: "host.docker.internal:30143" }).ok, true);
+  assert.equal(validateNonLoopbackRequestHeaders({ host: "192.168.1.25:30143", origin: "null" }).ok, false);
+  assert.equal(
+    validateNonLoopbackRequestHeaders({ host: "192.168.1.25:30143", "sec-fetch-site": "cross-site" }).ok,
+    false
+  );
+
+  const stateDir = makeTempStateDir(t, "equaxis-hub-win-rot-");
+  const manager = createHubDaemonManager({ stateDir, port: 0, maxLogBytes: 64, maxLogFiles: 2 });
+  assert.equal(typeof manager.setSessionModel, "function");
+  assert.equal(typeof manager.setSessionThinkingLevel, "function");
+  assert.equal(typeof manager.compactSession, "function");
+
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(manager.files.logFile, "line1\n" + "a".repeat(120) + "\n", "utf8");
+  // Simulate held open handle during log rotation
+  const fd = fs.openSync(manager.files.logFile, "r+");
+  t.after(() => {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore if already closed
+    }
+  });
+  const rot = manager.rotateLog({ force: true });
+  assert.equal(rot.rotated, true);
+  assert.equal(fs.existsSync(`${manager.files.logFile}.1`), true);
+  assert.equal(fs.statSync(manager.files.logFile).size, 0);
+});

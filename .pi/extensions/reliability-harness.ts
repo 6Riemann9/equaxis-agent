@@ -179,7 +179,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const invocation = createToolInvocation({ toolCallId: event.toolCallId, toolName: event.toolName, arguments: redactedInput, risk: classification.risk, reason: classification.reason });
     const decision = { ...invocation, toolCallId: event.toolCallId, toolName: event.toolName, input: redactedInput, risk: classification.risk, reason: classification.reason };
 
-    const brakeCheck = checkCostBrakeBeforeCall({ state, config: effectiveConfig, ctx, classification });
+    const brakeCheck = checkCostBrakeBeforeCall({ state, config: effectiveConfig, ctx, classification, effectiveMode });
     if (brakeCheck.blocked) {
       state.blockedCalls += 1;
       const brakeTraceReason = brakeCheck.traceReason ?? "cost brake triggered";
@@ -285,7 +285,11 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     pending.clear();
     state.mission.turns += 1;
     state.mission.lastOutcome = state.failedCalls > state.failedCallsAtTurnStart ? "failed" : "ok";
-    applyCostBrakeAtTurnEnd({ state, config, ctx, trace });
+    const turnPermMode = permMode.sync();
+    const turnSandboxed = turnPermMode ? detectCurrentSandbox() : false;
+    const turnEffectiveCfg = (turnPermMode ? projectReliabilityConfigForMode(config, turnPermMode, turnSandboxed) : config) as Record<string, any>;
+    const turnEffectiveMode = turnPermMode && isHarnessMode(turnEffectiveCfg.mode) ? turnEffectiveCfg.mode : state.mode;
+    applyCostBrakeAtTurnEnd({ state, config: turnEffectiveCfg, ctx, trace, effectiveMode: turnEffectiveMode });
     const usage = sessionUsageSummary(ctx);
     const closedTurn = services.telemetry.endSpan("active-turn", { status: state.mission.lastOutcome === "failed" ? "error" : "ok", attributes: { costUsd: Number(usage.costUsd.toFixed(4)), usage } });
     trace(ctx, "turn_end", { kind: "llm", ...(closedTurn ? { traceId: closedTurn.traceId, spanId: closedTurn.spanId } : {}), turnIndex: event.turnIndex, evaluation: buildEvalSnapshot(state), mission: state.mission, costUsd: Number(usage.costUsd.toFixed(4)), sessionUsage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheCreationTokens: usage.cacheCreationTokens, totalTokens: usage.totalTokens } });

@@ -16,6 +16,7 @@ import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
 import { loadEquaxisConfig } from "./equaxis-config.mjs";
 import { checkExtensionContracts, readInstalledPiVersion } from "./extension-compat.mjs";
 import { hasCredentials } from "./model-slots.mjs";
+import { resolveCliHomeDir } from "./cli-subcommands.mjs";
 import { discoverProtocolAdapters, summarizeProtocolAdapters } from "./protocol-adapters.mjs";
 import { isRuntimeProfile, profileExtensionSelection } from "./runtime-profiles.mjs";
 import { ownPackageRoot, resolveRuntimeRoot } from "./runtime-root.mjs";
@@ -33,7 +34,7 @@ const ENV_PROVIDER_KEYS = [
 function piAuthRoots(env = process.env) {
   const roots = [];
   if (env.PI_CODING_AGENT_DIR?.trim()) roots.push(env.PI_CODING_AGENT_DIR.trim());
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  const home = resolveCliHomeDir(env);
   roots.push(path.join(home, ".pi", "agent"));
   const seen = new Set();
   return roots.filter((root) => {
@@ -64,7 +65,7 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
     .find((candidate) => fs.existsSync(candidate) && fs.statSync(candidate).size > 0);
   if (keyFile) return path.basename(keyFile);
 
-  const homeDir = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  const homeDir = resolveCliHomeDir(env);
   if (defaultProvider) {
     const slotCred = hasCredentials(defaultProvider, homeDir);
     if (slotCred.ok) return `${defaultProvider} (${slotCred.source})`;

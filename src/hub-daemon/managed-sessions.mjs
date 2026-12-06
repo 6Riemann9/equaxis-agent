@@ -4,6 +4,7 @@ import { createDefaultPiRpcSessionBackend } from "./pi-rpc-backend.mjs";
 import {
   createHubError,
   isPidAlive,
+  normalizeFsPathForCompare,
   nowIso,
   pauseAsyncMs,
   sanitizeIdentifier,
@@ -307,7 +308,7 @@ export function createManagedSessionRegistry({
       const canReuse =
         existing &&
         isBackendAlive(existing) &&
-        existing.cwd === requestedCwd &&
+        normalizeFsPathForCompare(existing.cwd, platform) === normalizeFsPathForCompare(requestedCwd, platform) &&
         existing.executionEnv === executionEnv &&
         (existing.sshHost ?? undefined) === effectiveSshHost;
 
@@ -509,11 +510,11 @@ export function createManagedSessionRegistry({
   };
 
   const listManagedSessions = ({ sessionId = "", cwd = "" } = {}) => {
-    const resolvedCwd = cwd ? path.resolve(cwd) : "";
+    const resolvedCwdKey = cwd ? normalizeFsPathForCompare(cwd, platform) : "";
     const out = [];
     for (const entry of managedSessions.values()) {
       if (sessionId && entry.sessionId !== sessionId) continue;
-      if (resolvedCwd && path.resolve(entry.cwd) !== resolvedCwd) continue;
+      if (resolvedCwdKey && normalizeFsPathForCompare(entry.cwd, platform) !== resolvedCwdKey) continue;
       out.push(summarizeManagedSession(entry));
     }
     return out;

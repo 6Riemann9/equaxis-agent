@@ -67,8 +67,9 @@ export function commitHighRiskToolCall(state, classification) {
 /**
  * 工具调用前的成本熔断校验（防止单轮内烧穿预算后继续放行高风险操作）。
  */
-export function checkCostBrakeBeforeCall({ state, config, ctx, classification }) {
-  if (state.mode === "enforce" && !state.costBrakeTriggered && config.costBrake?.enabled) {
+export function checkCostBrakeBeforeCall({ state, config, ctx, classification, effectiveMode }) {
+  const activeMode = effectiveMode ?? state.mode;
+  if (activeMode === "enforce" && !state.costBrakeTriggered && config.costBrake?.enabled) {
     try {
       const spent = sessionCost(ctx);
       if (spent >= Number(config.costBrake.maxSessionCostUsd ?? 0)) {
@@ -80,7 +81,7 @@ export function checkCostBrakeBeforeCall({ state, config, ctx, classification })
       );
     }
   }
-  if (state.costBrakeTriggered && classification.risk === RISK.HIGH && state.mode === "enforce") {
+  if (state.costBrakeTriggered && classification.risk === RISK.HIGH && activeMode === "enforce") {
     return {
       blocked: true,
       traceReason: "session cost budget exhausted",
@@ -93,9 +94,10 @@ export function checkCostBrakeBeforeCall({ state, config, ctx, classification })
 /**
  * turn_end 阶段的成本预警与熔断锁存。
  */
-export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace }) {
+export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace, effectiveMode }) {
+  const activeMode = effectiveMode ?? state.mode;
   const brake = config.costBrake;
-  if (!brake?.enabled || state.mode === "off") return { warned: false, triggered: false, costUsd: 0 };
+  if (!brake?.enabled || activeMode === "off") return { warned: false, triggered: false, costUsd: 0 };
   const cost = sessionCost(ctx);
   const limit = brake.maxSessionCostUsd;
   if (state.costBrakeTriggered) return { warned: state.costWarned, triggered: true, costUsd: cost };
