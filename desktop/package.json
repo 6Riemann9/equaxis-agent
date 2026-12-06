@@ -169,7 +169,7 @@
     "@vitejs/plugin-react": "^4.4.0",
     "electron": "^45.6.1",
     "electron-builder": "^26.18.1",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.2",
     "lxgw-wenkai-screen-webfont": "^1.7.0",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.8.0",
