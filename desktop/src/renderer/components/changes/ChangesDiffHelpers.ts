@@ -1,12 +1,33 @@
-import type { EquaxisDesktopApi, GitDiffFile, GitDiffHunk, GitDiffLine } from "@shared/protocol";
+import type {
+  ChatMessage,
+  GitDiffFile,
+  GitDiffHunk,
+  GitDiffLine,
+  SessionRewindParams,
+  SessionRewindResult
+} from "@shared/protocol";
 import type {
   ShadowCheckpointDiffResult,
   ShadowCheckpointListResult,
   ShadowCheckpointMeta,
   ShadowCheckpointRestoreResult
 } from "@shared/rpc/domains/git";
+import { getDesktopClient } from "../../lib/client";
 import { shouldAutoCollapseDiffFile } from "../../lib/diff-limits";
+import { commitSessionCacheUpdate } from "../../store/slices/session-cache-helpers";
 import { useDesktopStore } from "../../store/useDesktopStore";
+
+/** 回滚模式：仅回滚工作区代码，或代码与对话历史同步回滚 */
+export type CheckpointRestoreMode = "code_only" | "code_and_chat";
+
+/** 回滚二次确认前基于 dryRun 预览计算的影响摘要 */
+export interface CheckpointRestorePreview {
+  mode: CheckpointRestoreMode;
+  checkpoint: ShadowCheckpointMeta;
+  dryRunResult: ShadowCheckpointRestoreResult;
+  removedMessagesCount: number;
+  removedTurnsCount: number;
+}
 
 /** Shadow Checkpoint 客户端最小契约接口（兼容完整 EquaxisDesktopApi 与单测精简 Mock） */
 export interface CheckpointCapableApi {
@@ -24,24 +45,157 @@ export interface CheckpointCapableApi {
     dryRun?: boolean;
     shadowDir?: string;
   }) => Promise<ShadowCheckpointRestoreResult>;
-  sessionRewind?: (params: {
-    sessionId: string;
-    cwd: string;
-    beforeTimestampMs: number;
-    checkpointId: string;
-  }) => Promise<{ ok: boolean }>;
+  sessionRewind?(params: SessionRewindParams): Promise<SessionRewindResult | { ok: boolean }>;
+}
+
+function isSessionRewindResult(
+  value: SessionRewindResult | { ok: boolean } | null | undefined
+): value is SessionRewindResult {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      "detail" in value &&
+      value.detail &&
+      Array.isArray(value.detail.messages)
+  );
+}
+
+/** 将会话回滚结果同步写入桌面端 Store（优先使用后端持久化权威消息与会话元数据，缺失时退回时间戳过滤） */
+export function applySessionRewindResultToStore(
+  sessionId: string,
+  rewindRes: SessionRewindResult | { ok: boolean } | null | undefined,
+  cutoffMs: number,
+  syncSessionStore?: (result: SessionRewindResult) => void
+): void {
+  if (isSessionRewindResult(rewindRes)) {
+    useDesktopStore.setState((state) => {
+      const nextSessions = rewindRes.detail.session
+        ? state.sessions.map((item) =>
+            item.id === sessionId
+              ? {
+                  ...item,
+                  messageCount: rewindRes.detail.session.messageCount,
+                  updatedAt: rewindRes.detail.session.updatedAt
+                }
+              : item
+          )
+        : state.sessions;
+      const cache = commitSessionCacheUpdate({
+        state,
+        sessionId,
+        messages: rewindRes.detail.messages,
+        preserveNonEmptyMemory: false,
+        windowMode: "replace",
+        touch: true,
+        prune: true,
+        sessions: nextSessions
+      });
+      return {
+        messagesBySession: cache.messagesBySession,
+        sessionAccessOrder: cache.sessionAccessOrder,
+        messageWindowBySession: cache.messageWindowBySession,
+        sessions: nextSessions
+      };
+    });
+    syncSessionStore?.(rewindRes);
+    return;
+  }
+
+  if (Number.isFinite(cutoffMs)) {
+    useDesktopStore.setState((state) => {
+      const prevList = state.messagesBySession[sessionId] ?? [];
+      const trimmed = prevList.filter((msg) => !Number.isFinite(msg.timestamp) || msg.timestamp <= cutoffMs);
+      const cache = commitSessionCacheUpdate({
+        state,
+        sessionId,
+        messages: trimmed,
+        preserveNonEmptyMemory: false,
+        windowMode: "replace",
+        touch: true,
+        prune: true
+      });
+      return {
+        messagesBySession: cache.messagesBySession,
+        sessionAccessOrder: cache.sessionAccessOrder,
+        messageWindowBySession: cache.messageWindowBySession
+      };
+    });
+  }
+}
+
+/** 执行 dryRun 预演并计算待恢复/删除文件与将被回退的对话轮次 */
+export async function previewCheckpointRestoreImpact(opts: {
+  mode: CheckpointRestoreMode;
+  cwd: string;
+  checkpoint: ShadowCheckpointMeta;
+  api: CheckpointCapableApi;
+  sessionMessages?: readonly ChatMessage[];
+}): Promise<CheckpointRestorePreview> {
+  if (typeof opts.api.checkpointRestore !== "function") {
+    throw new Error("checkpointRestore RPC is unavailable");
+  }
+  const dryRunResult = await opts.api.checkpointRestore({
+    cwd: opts.cwd,
+    id: opts.checkpoint.id,
+    dryRun: true
+  });
+
+  let removedMessagesCount = 0;
+  let removedTurnsCount = 0;
+  const cutoffMs = Date.parse(opts.checkpoint.createdAt);
+  if (opts.mode === "code_and_chat" && Array.isArray(opts.sessionMessages) && Number.isFinite(cutoffMs)) {
+    for (const msg of opts.sessionMessages) {
+      if (Number.isFinite(msg.timestamp) && msg.timestamp > cutoffMs) {
+        removedMessagesCount += 1;
+        if (msg.role === "user") {
+          removedTurnsCount += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    mode: opts.mode,
+    checkpoint: opts.checkpoint,
+    dryRunResult,
+    removedMessagesCount,
+    removedTurnsCount
+  };
+}
+
+/** 回滚工作区后，若当前存在打开的预览文件则静默重读并刷新内容 */
+export async function refreshPreviewFileAfterRestore(targetCwd?: string): Promise<void> {
+  const state = useDesktopStore.getState();
+  const relPath = state.previewFile?.relPath;
+  const cwd = targetCwd ?? state.cwd;
+  if (!cwd || !relPath) return;
+  try {
+    const refreshed = await getDesktopClient().fsRead({ root: cwd, relPath, maxBytes: 512 * 1024 });
+    const latest = useDesktopStore.getState();
+    if (latest.cwd !== cwd || latest.previewFile?.relPath !== relPath) return;
+    useDesktopStore.setState((cur) => ({
+      previewFile: refreshed,
+      editorDrafts: cur.editorDirty[refreshed.relPath]
+        ? cur.editorDrafts
+        : { ...cur.editorDrafts, [refreshed.relPath]: refreshed.content }
+    }));
+  } catch {
+    // catch-ok: 回滚后预览文件可能已被删除或暂不可读，静默忽略以避免阻断回滚收尾流程
+  }
 }
 
 /** 执行「仅回滚代码」或「代码+对话同步回滚」动作 */
 export async function executeCheckpointRestore(opts: {
-  mode: "code_only" | "code_and_chat";
+  mode: CheckpointRestoreMode;
   cwd: string;
   checkpoint: ShadowCheckpointMeta;
   api: CheckpointCapableApi;
   activeSessionId?: string | null;
+  activeSessionPath?: string | null;
   refreshGit: (cwd?: string) => Promise<void>;
   refreshFileTree?: (cwd?: string) => Promise<void>;
   onRestoreWithConversation?: (checkpoint: ShadowCheckpointMeta) => Promise<void> | void;
+  syncSessionStore?: (result: SessionRewindResult) => void;
 }): Promise<ShadowCheckpointRestoreResult> {
   if (typeof opts.api.checkpointRestore !== "function") {
     throw new Error("checkpointRestore RPC is unavailable");
@@ -56,22 +210,18 @@ export async function executeCheckpointRestore(opts: {
       await opts.onRestoreWithConversation(opts.checkpoint);
     } else if (opts.activeSessionId) {
       const cutoffMs = Date.parse(opts.checkpoint.createdAt);
-      if (typeof opts.api.sessionRewind === "function" && Number.isFinite(cutoffMs)) {
-        await opts.api.sessionRewind({
-          sessionId: opts.activeSessionId,
-          cwd: opts.cwd,
-          beforeTimestampMs: cutoffMs,
-          checkpointId: opts.checkpoint.id
-        });
-      }
       if (Number.isFinite(cutoffMs)) {
-        useDesktopStore.setState((state) => {
-          const prevList = state.messagesBySession[opts.activeSessionId!] ?? [];
-          const trimmed = prevList.filter((msg) => !Number.isFinite(msg.timestamp) || msg.timestamp <= cutoffMs);
-          return {
-            messagesBySession: { ...state.messagesBySession, [opts.activeSessionId!]: trimmed }
-          };
-        });
+        const rewindRes =
+          typeof opts.api.sessionRewind === "function"
+            ? await opts.api.sessionRewind({
+                sessionId: opts.activeSessionId,
+                sessionPath: opts.activeSessionPath ?? undefined,
+                cwd: opts.cwd,
+                beforeTimestampMs: cutoffMs,
+                checkpointId: opts.checkpoint.id
+              })
+            : null;
+        applySessionRewindResultToStore(opts.activeSessionId, rewindRes, cutoffMs, opts.syncSessionStore);
       }
     }
   }

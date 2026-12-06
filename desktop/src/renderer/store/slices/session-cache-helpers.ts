@@ -1,11 +1,20 @@
 import type { ChatMessage, DesktopSessionInfo } from "@shared/protocol";
+import { getDesktopClient } from "../../lib/client";
 import {
+  computeTrimmedWindowMeta,
+  DEFAULT_MAX_MESSAGES_PER_SESSION,
+  DEFAULT_OLDER_MESSAGES_PAGE_SIZE,
+  mergeOlderMessagesWindow,
   pruneSessionCaches,
   touchSessionAccess,
   trimSessionMessages,
-  trimSessionToolCards
+  trimSessionToolCards,
+  type SessionMessageWindowMeta
 } from "../session-retention";
-import type { DesktopStoreState } from "./types";
+import type { DesktopSliceCreator, DesktopStoreState, SessionSlice } from "./types";
+
+type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
+type SliceGet = Parameters<DesktopSliceCreator<SessionSlice>>[1];
 
 /** 节流缓冲的流式增量合并操作 */
 export interface BufferedDeltaOp {
@@ -14,6 +23,24 @@ export interface BufferedDeltaOp {
   textDelta: string;
   thinkingDelta: string;
   toolUpdates: Map<string, string>;
+}
+
+function omitEvictedWindowMeta(
+  source: Record<string, SessionMessageWindowMeta>,
+  evictedIds: readonly string[]
+): Record<string, SessionMessageWindowMeta> {
+  if (evictedIds.length === 0) return source;
+  const evictedSet = new Set(evictedIds);
+  let removed = false;
+  const next: Record<string, SessionMessageWindowMeta> = {};
+  for (const key of Object.keys(source)) {
+    if (evictedSet.has(key)) {
+      removed = true;
+      continue;
+    }
+    next[key] = source[key];
+  }
+  return removed ? next : source;
 }
 
 /** 将单个缓冲增量合并到消息数组副本中 */
@@ -64,7 +91,73 @@ export function applyDeltaOpToMessages(
   return nextMessages;
 }
 
-/** 提交会话消息更新并执行 LRU 访问更新与缓存裁剪 */
+/** 将会话 ID 幂等加入流式运行中集合 */
+export function addStreamingId(list: readonly string[], sessionId: string): string[] {
+  if (!sessionId || list.includes(sessionId)) return list as string[];
+  return [...list, sessionId];
+}
+
+/** 从流式运行中集合移除指定会话 ID */
+export function removeStreamingId(list: readonly string[], sessionId: string): string[] {
+  if (!sessionId || !list.includes(sessionId)) return list as string[];
+  return list.filter((id) => id !== sessionId);
+}
+
+/** 批量冲刷节流后的流式增量更新并同步推进窗口元数据与 LRU 缓存淘汰 */
+export function commitBufferedDeltaBatch(
+  state: DesktopStoreState,
+  opsBySession: ReadonlyMap<string, BufferedDeltaOp[]>
+): {
+  messagesBySession: Record<string, ChatMessage[]>;
+  sessionAccessOrder: string[];
+  streamingSessionIds: string[];
+  messageWindowBySession: Record<string, SessionMessageWindowMeta>;
+} {
+  const nextMessagesBySession = { ...state.messagesBySession };
+  const nextMessageWindowBySession: Record<string, SessionMessageWindowMeta> = {
+    ...(state.messageWindowBySession ?? {})
+  };
+  let nextAccessOrder = state.sessionAccessOrder;
+  let nextStreamingIds = state.streamingSessionIds;
+
+  for (const [sid, sessionOps] of opsBySession.entries()) {
+    let msgs: ChatMessage[] = nextMessagesBySession[sid] ?? [];
+    for (const op of sessionOps) {
+      msgs = applyDeltaOpToMessages(msgs, op);
+    }
+    const trimmed = trimSessionToolCards(trimSessionMessages(msgs));
+    nextMessagesBySession[sid] = trimmed;
+    nextMessageWindowBySession[sid] = computeTrimmedWindowMeta({
+      rawLength: msgs.length,
+      keptLength: trimmed.length,
+      prevMeta: nextMessageWindowBySession[sid],
+      mode: "append"
+    });
+    nextStreamingIds = addStreamingId(nextStreamingIds, sid);
+    nextAccessOrder = touchSessionAccess(nextAccessOrder, sid);
+  }
+
+  const pruned = pruneSessionCaches({
+    messagesBySession: nextMessagesBySession,
+    accessOrder: nextAccessOrder,
+    activeSessionId: state.activeSessionId,
+    splitSessionId: state.splitSessionId,
+    streamingSessionIds: nextStreamingIds,
+    sessions: state.sessions
+  });
+
+  return {
+    messagesBySession: pruned.messagesBySession,
+    sessionAccessOrder: pruned.accessOrder,
+    streamingSessionIds: nextStreamingIds,
+    messageWindowBySession: omitEvictedWindowMeta(
+      nextMessageWindowBySession,
+      pruned.evictedSessionIds
+    )
+  };
+}
+
+/** 提交会话消息更新并执行 LRU 访问更新、滑动窗口元信息更新与缓存裁剪 */
 export function commitSessionCacheUpdate(params: {
   state: DesktopStoreState;
   sessionId: string;
@@ -76,11 +169,17 @@ export function commitSessionCacheUpdate(params: {
   splitSessionId?: string | null;
   streamingSessionIds?: readonly string[];
   sessions?: DesktopSessionInfo[];
+  windowMode?: "replace" | "append";
+  messageWindowOverride?: SessionMessageWindowMeta;
 }): {
   messagesBySession: Record<string, ChatMessage[]>;
   sessionAccessOrder: string[];
+  messageWindowBySession: Record<string, SessionMessageWindowMeta>;
 } {
   let nextMessagesBySession = params.state.messagesBySession;
+  let nextMessageWindowBySession: Record<string, SessionMessageWindowMeta> =
+    params.state.messageWindowBySession ?? {};
+
   if (params.messages !== undefined) {
     const existingMessages = params.state.messagesBySession[params.sessionId];
     const isSessionStreaming = params.state.streamingSessionIds.includes(params.sessionId);
@@ -96,6 +195,29 @@ export function commitSessionCacheUpdate(params: {
       ...params.state.messagesBySession,
       [params.sessionId]: bounded
     };
+
+    if (params.messageWindowOverride !== undefined) {
+      nextMessageWindowBySession = {
+        ...nextMessageWindowBySession,
+        [params.sessionId]: params.messageWindowOverride
+      };
+    } else if (!shouldKeepExisting || !nextMessageWindowBySession[params.sessionId]) {
+      const computedMeta = computeTrimmedWindowMeta({
+        rawLength: effectiveMessages.length,
+        keptLength: bounded.length,
+        prevMeta: nextMessageWindowBySession[params.sessionId],
+        mode: params.windowMode ?? "replace"
+      });
+      nextMessageWindowBySession = {
+        ...nextMessageWindowBySession,
+        [params.sessionId]: computedMeta
+      };
+    }
+  } else if (params.messageWindowOverride !== undefined) {
+    nextMessageWindowBySession = {
+      ...nextMessageWindowBySession,
+      [params.sessionId]: params.messageWindowOverride
+    };
   }
 
   const nextAccessOrder =
@@ -106,7 +228,8 @@ export function commitSessionCacheUpdate(params: {
   if (params.prune === false) {
     return {
       messagesBySession: nextMessagesBySession,
-      sessionAccessOrder: nextAccessOrder
+      sessionAccessOrder: nextAccessOrder,
+      messageWindowBySession: nextMessageWindowBySession
     };
   }
 
@@ -123,6 +246,273 @@ export function commitSessionCacheUpdate(params: {
 
   return {
     messagesBySession: pruned.messagesBySession,
-    sessionAccessOrder: pruned.accessOrder
+    sessionAccessOrder: pruned.accessOrder,
+    messageWindowBySession: omitEvictedWindowMeta(
+      nextMessageWindowBySession,
+      pruned.evictedSessionIds
+    )
+  };
+}
+
+export type SessionWindowActions = Pick<
+  SessionSlice,
+  "loadOlderMessages" | "loadLatestMessagesWindow"
+>;
+
+/** 构造长会话向上分页加载与回到底部恢复最新窗口的 Store Action */
+export function createSessionWindowActions(
+  set: SliceSet,
+  get: SliceGet
+): SessionWindowActions {
+  return {
+    loadOlderMessages: async (sessionId, opts) => {
+      const state = get();
+      const sid = sessionId ?? state.activeSessionId;
+      if (!sid) {
+        return { loaded: 0, hasMoreBefore: false, windowStart: 0, totalMessages: 0 };
+      }
+
+      const meta = state.messageWindowBySession?.[sid];
+      const sessionPath =
+        state.sessions.find((s) => s.id === sid)?.path ??
+        (state.activeSessionId === sid ? state.activeSessionPath : null);
+      if (
+        !meta ||
+        !meta.hasMoreBefore ||
+        meta.windowStart <= 0 ||
+        meta.loadingOlder ||
+        !sessionPath
+      ) {
+        return {
+          loaded: 0,
+          hasMoreBefore: Boolean(meta?.hasMoreBefore && (meta?.windowStart ?? 0) > 0),
+          windowStart: meta?.windowStart ?? 0,
+          totalMessages: meta?.totalMessages ?? (state.messagesBySession[sid]?.length ?? 0)
+        };
+      }
+
+      const api = getDesktopClient();
+      if (typeof api.sessionsReadRange !== "function") {
+        return {
+          loaded: 0,
+          hasMoreBefore: meta.hasMoreBefore,
+          windowStart: meta.windowStart,
+          totalMessages: meta.totalMessages
+        };
+      }
+
+      set((cur) => {
+        const curMeta = cur.messageWindowBySession?.[sid];
+        if (!curMeta) return cur;
+        return {
+          messageWindowBySession: {
+            ...(cur.messageWindowBySession ?? {}),
+            [sid]: { ...curMeta, loadingOlder: true }
+          }
+        };
+      });
+
+      try {
+        const page = await api.sessionsReadRange({
+          sessionId: sid,
+          sessionPath,
+          beforeIndex: meta.windowStart,
+          limit: opts?.limit ?? DEFAULT_OLDER_MESSAGES_PAGE_SIZE
+        });
+
+        if (!page || !Array.isArray(page.messages) || page.messages.length === 0) {
+          let emptyResult = {
+            loaded: 0,
+            hasMoreBefore: false,
+            windowStart: meta.windowStart,
+            totalMessages: meta.totalMessages
+          };
+          set((cur) => {
+            const curMeta = cur.messageWindowBySession?.[sid];
+            if (!curMeta) return cur;
+            const nextMeta: SessionMessageWindowMeta = {
+              ...curMeta,
+              hasMoreBefore: false,
+              loadingOlder: false
+            };
+            emptyResult = {
+              loaded: 0,
+              hasMoreBefore: false,
+              windowStart: nextMeta.windowStart,
+              totalMessages: nextMeta.totalMessages
+            };
+            return {
+              messageWindowBySession: {
+                ...(cur.messageWindowBySession ?? {}),
+                [sid]: nextMeta
+              }
+            };
+          });
+          return emptyResult;
+        }
+
+        let result = {
+          loaded: 0,
+          hasMoreBefore: false,
+          windowStart: meta.windowStart,
+          totalMessages: meta.totalMessages
+        };
+        set((cur) => {
+          const curMeta = cur.messageWindowBySession?.[sid];
+          if (!curMeta) return cur;
+          const currentMessages = cur.messagesBySession[sid] ?? [];
+          const merged = mergeOlderMessagesWindow({
+            currentMessages,
+            olderMessages: page.messages,
+            olderOffset: page.offset,
+            totalMessages: Math.max(page.totalMessages ?? 0, curMeta.totalMessages)
+          });
+          const finalMessages = trimSessionToolCards(merged.messages);
+          const nextMeta: SessionMessageWindowMeta = {
+            ...merged.meta,
+            loadingOlder: false
+          };
+          const cache = commitSessionCacheUpdate({
+            state: cur,
+            sessionId: sid,
+            messages: finalMessages,
+            messageWindowOverride: nextMeta,
+            touch: true,
+            prune: true
+          });
+          result = {
+            loaded: merged.prependedCount,
+            hasMoreBefore: nextMeta.hasMoreBefore,
+            windowStart: nextMeta.windowStart,
+            totalMessages: nextMeta.totalMessages
+          };
+          return {
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder,
+            messageWindowBySession: cache.messageWindowBySession
+          };
+        });
+        return result;
+      } catch {
+        // catch-ok: 分页加载更早消息失败时复位加载态，避免界面锁死
+        let fallback: {
+          loaded: number;
+          hasMoreBefore: boolean;
+          windowStart: number;
+          totalMessages: number;
+        } = {
+          loaded: 0,
+          hasMoreBefore: meta.hasMoreBefore,
+          windowStart: meta.windowStart,
+          totalMessages: meta.totalMessages
+        };
+        set((cur) => {
+          const curMeta = cur.messageWindowBySession?.[sid];
+          if (!curMeta) return cur;
+          const resetMeta: SessionMessageWindowMeta = {
+            ...curMeta,
+            loadingOlder: false
+          };
+          fallback = {
+            loaded: 0,
+            hasMoreBefore: resetMeta.hasMoreBefore,
+            windowStart: resetMeta.windowStart,
+            totalMessages: resetMeta.totalMessages
+          };
+          return {
+            messageWindowBySession: {
+              ...(cur.messageWindowBySession ?? {}),
+              [sid]: resetMeta
+            }
+          };
+        });
+        return fallback;
+      }
+    },
+
+    loadLatestMessagesWindow: async (sessionId) => {
+      const state = get();
+      const sid = sessionId ?? state.activeSessionId;
+      if (!sid) return;
+      const meta = state.messageWindowBySession?.[sid];
+      const sessionPath =
+        state.sessions.find((s) => s.id === sid)?.path ??
+        (state.activeSessionId === sid ? state.activeSessionPath : null);
+      if (!meta?.hasMoreAfter || !sessionPath) return;
+
+      const api = getDesktopClient();
+      try {
+        if (typeof api.sessionsReadRange === "function") {
+          let page = await api.sessionsReadRange({
+            sessionId: sid,
+            sessionPath,
+            beforeIndex: meta.totalMessages,
+            limit: DEFAULT_MAX_MESSAGES_PER_SESSION
+          });
+          if (page && page.hasMoreAfter && page.totalMessages > meta.totalMessages) {
+            page = await api.sessionsReadRange({
+              sessionId: sid,
+              sessionPath,
+              beforeIndex: page.totalMessages,
+              limit: DEFAULT_MAX_MESSAGES_PER_SESSION
+            });
+          }
+          if (page && Array.isArray(page.messages)) {
+            set((cur) => {
+              if (!cur.messageWindowBySession?.[sid]) return cur;
+              const kept = trimSessionToolCards(trimSessionMessages(page.messages));
+              const total = Math.max(page.totalMessages ?? 0, page.offset + kept.length);
+              const windowStart = Math.max(0, total - kept.length);
+              const nextMeta: SessionMessageWindowMeta = {
+                windowStart,
+                totalMessages: total,
+                hasMoreBefore: windowStart > 0,
+                hasMoreAfter: false,
+                loadingOlder: false
+              };
+              const cache = commitSessionCacheUpdate({
+                state: cur,
+                sessionId: sid,
+                messages: kept,
+                messageWindowOverride: nextMeta,
+                touch: true,
+                prune: true
+              });
+              return {
+                messagesBySession: cache.messagesBySession,
+                sessionAccessOrder: cache.sessionAccessOrder,
+                messageWindowBySession: cache.messageWindowBySession
+              };
+            });
+            return;
+          }
+        }
+
+        if (typeof api.sessionsRead === "function") {
+          const detail = await api.sessionsRead({
+            sessionPath,
+            permissionMode: state.permissionMode
+          });
+          set((cur) => {
+            if (!cur.messageWindowBySession?.[sid]) return cur;
+            const cache = commitSessionCacheUpdate({
+              state: cur,
+              sessionId: sid,
+              messages: detail.messages,
+              windowMode: "replace",
+              touch: true,
+              prune: true
+            });
+            return {
+              messagesBySession: cache.messagesBySession,
+              sessionAccessOrder: cache.sessionAccessOrder,
+              messageWindowBySession: cache.messageWindowBySession
+            };
+          });
+        }
+      } catch {
+        // catch-ok: 切回最新消息窗口失败时保留当前窗口状态，避免界面崩溃
+      }
+    }
   };
 }

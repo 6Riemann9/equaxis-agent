@@ -9,6 +9,23 @@ export const DEFAULT_MAX_MESSAGES_PER_SESSION = 400;
 /** 单会话默认保留的最大工具执行卡片数 */
 export const DEFAULT_MAX_TOOL_CARDS_PER_SESSION = 200;
 
+/** 向上分页拉取历史消息时的默认每页条数 */
+export const DEFAULT_OLDER_MESSAGES_PAGE_SIZE = 100;
+
+/** 会话当前内存消息滑动窗口的元数据 */
+export interface SessionMessageWindowMeta {
+  /** 当前内存窗口第一条消息在完整持久化会话中的 0-based 索引偏移 */
+  windowStart: number;
+  /** 持久化会话总消息数（至少 >= windowStart + currentCount） */
+  totalMessages: number;
+  /** 顶部是否还有更早历史消息可向上加载 */
+  hasMoreBefore: boolean;
+  /** 尾部是否还有更新消息未在当前滑动窗口内（向上翻到头后尾部被裁时为 true） */
+  hasMoreAfter: boolean;
+  /** 是否正在拉取更早批次 */
+  loadingOlder?: boolean;
+}
+
 /** 会话内存保留策略上限配置 */
 export interface SessionRetentionLimits {
   maxCachedSessions?: number;
@@ -441,5 +458,173 @@ export function pruneSessionCaches(
     ...(nextDraftsBySession !== undefined ? { draftsBySession: nextDraftsBySession } : {}),
     ...(nextExtraCaches !== undefined ? { extraCaches: nextExtraCaches } : {}),
     changed
+  };
+}
+
+/**
+ * 根据消息截断前后长度与历史窗口元数据，计算更新后的滑动窗口起止偏移与边界标志。
+ * - `replace` 模式：全量替换或重新加载窗口，视当前保留消息位于会话末尾；
+ * - `append` 模式：基于既有窗口递增总消息数，并在超出上限时同步推进头部起始偏移。
+ */
+export function computeTrimmedWindowMeta(params: {
+  rawLength: number;
+  keptLength: number;
+  prevMeta?: SessionMessageWindowMeta;
+  mode: "replace" | "append";
+}): SessionMessageWindowMeta {
+  const safeRaw = Math.max(0, Math.floor(Number.isFinite(params.rawLength) ? params.rawLength : 0));
+  const safeKept = Math.max(0, Math.floor(Number.isFinite(params.keptLength) ? params.keptLength : 0));
+  const prev = params.prevMeta;
+
+  if (params.mode === "append" && prev) {
+    if (safeRaw === 0 && safeKept === 0) {
+      return {
+        windowStart: 0,
+        totalMessages: 0,
+        hasMoreBefore: false,
+        hasMoreAfter: false,
+        ...(prev.loadingOlder ? { loadingOlder: true } : {})
+      };
+    }
+
+    const droppedFromHead = Math.max(0, safeRaw - safeKept);
+    if (!prev.hasMoreAfter) {
+      const prevKept = Math.max(0, prev.totalMessages - prev.windowStart);
+      const delta = safeRaw - prevKept;
+      const windowStart = Math.max(0, prev.windowStart + droppedFromHead);
+      const totalMessages = Math.max(windowStart + safeKept, prev.totalMessages + delta);
+      return {
+        windowStart,
+        totalMessages,
+        hasMoreBefore: windowStart > 0,
+        hasMoreAfter: windowStart + safeKept < totalMessages,
+        ...(prev.loadingOlder ? { loadingOlder: true } : {})
+      };
+    }
+
+    const windowStart = Math.max(0, prev.windowStart + droppedFromHead);
+    const totalMessages = Math.max(prev.totalMessages, windowStart + safeKept);
+    return {
+      windowStart,
+      totalMessages,
+      hasMoreBefore: windowStart > 0,
+      hasMoreAfter: true,
+      ...(prev.loadingOlder ? { loadingOlder: true } : {})
+    };
+  }
+
+  const totalMessages = Math.max(safeKept, safeRaw);
+  const windowStart = Math.max(0, totalMessages - safeKept);
+  return {
+    windowStart,
+    totalMessages,
+    hasMoreBefore: windowStart > 0,
+    hasMoreAfter: false
+  };
+}
+
+/**
+ * 将向上分页拉取的较早历史消息去重拼接到当前窗口之前，并在超出上限时从尾部截断旧窗口末尾。
+ * 优先保留完整的新加载历史片段，若尾部存在活跃流式消息则在不超过上限的前提下优先保护。
+ */
+export function mergeOlderMessagesWindow(params: {
+  currentMessages: readonly ChatMessage[];
+  olderMessages: readonly ChatMessage[];
+  olderOffset: number;
+  totalMessages: number;
+  maxMessages?: number;
+}): {
+  messages: ChatMessage[];
+  meta: SessionMessageWindowMeta;
+  prependedCount: number;
+} {
+  const limit = normalizeLimit(params.maxMessages, DEFAULT_MAX_MESSAGES_PER_SESSION);
+  const windowStart = Math.max(
+    0,
+    Math.floor(Number.isFinite(params.olderOffset) ? params.olderOffset : 0)
+  );
+  const safeTotalInput = Math.max(
+    0,
+    Math.floor(Number.isFinite(params.totalMessages) ? params.totalMessages : 0)
+  );
+
+  const currentIds = new Set<string>();
+  for (const msg of params.currentMessages) {
+    if (msg.id) currentIds.add(msg.id);
+  }
+
+  const seenOlderIds = new Set<string>();
+  const uniqueOlder: ChatMessage[] = [];
+  for (const msg of params.olderMessages) {
+    if (msg.id) {
+      if (currentIds.has(msg.id) || seenOlderIds.has(msg.id)) continue;
+      seenOlderIds.add(msg.id);
+    }
+    uniqueOlder.push(msg);
+  }
+
+  if (limit === 0) {
+    const total = Math.max(safeTotalInput, windowStart);
+    return {
+      messages: [],
+      meta: {
+        windowStart,
+        totalMessages: total,
+        hasMoreBefore: windowStart > 0,
+        hasMoreAfter: windowStart < total,
+        loadingOlder: false
+      },
+      prependedCount: 0
+    };
+  }
+
+  const merged: ChatMessage[] = [...uniqueOlder, ...params.currentMessages];
+  let bounded: ChatMessage[];
+  let prependedCount = uniqueOlder.length;
+
+  if (merged.length <= limit) {
+    bounded = merged;
+  } else {
+    let toDrop = merged.length - limit;
+    const droppedIndices = new Set<number>();
+
+    // 第一轮：从尾部向头部优先淘汰非流式且无运行中工具的旧消息
+    for (let i = merged.length - 1; i >= 0 && toDrop > 0; i -= 1) {
+      if (!isMessageActiveOrStreaming(merged[i])) {
+        droppedIndices.add(i);
+        toDrop -= 1;
+      }
+    }
+
+    // 第二轮：若受保护消息仍超出上限，继续按从尾到头顺序裁齐至 limit
+    for (let i = merged.length - 1; i >= 0 && toDrop > 0; i -= 1) {
+      if (!droppedIndices.has(i)) {
+        droppedIndices.add(i);
+        toDrop -= 1;
+      }
+    }
+
+    bounded = [];
+    prependedCount = 0;
+    for (let i = 0; i < merged.length; i += 1) {
+      if (droppedIndices.has(i)) continue;
+      bounded.push(merged[i]);
+      if (i < uniqueOlder.length) {
+        prependedCount += 1;
+      }
+    }
+  }
+
+  const total = Math.max(safeTotalInput, windowStart + bounded.length);
+  return {
+    messages: bounded,
+    meta: {
+      windowStart,
+      totalMessages: total,
+      hasMoreBefore: windowStart > 0,
+      hasMoreAfter: windowStart + bounded.length < total,
+      loadingOlder: false
+    },
+    prependedCount
   };
 }

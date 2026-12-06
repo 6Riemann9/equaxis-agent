@@ -55,10 +55,12 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     const role = String(msg?.role ?? "");
     const timestamp = typeof msg?.timestamp === "number" ? msg.timestamp : Date.now();
     const id = `hist_${idx}_${timestamp}`;
+    const entryId = typeof msg?.entryId === "string" && msg.entryId ? msg.entryId : undefined;
 
     if (role === "user") {
       result.push({
         id,
+        ...(entryId ? { entryId } : {}),
         role: "user",
         text: extractTextFromContent(msg.content),
         timestamp
@@ -90,6 +92,7 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
 
       result.push({
         id,
+        ...(entryId ? { entryId } : {}),
         role: "assistant",
         text: text || (msg.errorMessage ? `Error: ${msg.errorMessage}` : ""),
         ...(thinking ? { thinking } : {}),
@@ -113,6 +116,7 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     if (role === "bashExecution") {
       result.push({
         id,
+        ...(entryId ? { entryId } : {}),
         role: "system",
         text: `\`$ ${String(msg.command ?? "")}\`\n${String(msg.output ?? "")}`.trim(),
         timestamp
@@ -123,6 +127,7 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     if (role === "compactionSummary") {
       result.push({
         id,
+        ...(entryId ? { entryId } : {}),
         role: "system",
         text: `[Context Compacted (${Number(msg.tokensBefore ?? 0)} tokens)]\n${String(msg.summary ?? "")}`,
         timestamp
@@ -133,6 +138,7 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     if (role === "branchSummary") {
       result.push({
         id,
+        ...(entryId ? { entryId } : {}),
         role: "system",
         text: `[Branch Summary]\n${String(msg.summary ?? "")}`,
         timestamp
@@ -143,6 +149,7 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     if (role === "custom" && msg.display !== false) {
       result.push({
         id,
+        ...(entryId ? { entryId } : {}),
         role: "system",
         text: extractTextFromContent(msg.content),
         timestamp

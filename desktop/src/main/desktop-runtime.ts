@@ -32,6 +32,7 @@ import type { NotificationTestTarget } from "./notifications-service.js";
 import { PreviewManager } from "./preview-manager.js";
 import type { PrService } from "./pr-service.js";
 import type { DesktopScheduleRunner } from "./schedule-runner.js";
+import { SessionIndexService } from "./session-index-service.js";
 import { TeleportService } from "./teleport-service.js";
 
 export type { DesktopRpcMethod, DesktopRuntimeOptions, EquaxisAutoUpdaterOptions };
@@ -47,6 +48,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   readonly nativeClient: NativeClient;
   readonly services: EquaxisServices;
   readonly agentBridge: AgentBridge;
+  readonly sessionIndexService: SessionIndexService;
   readonly previewManager: PreviewManager;
   readonly browserManager: BrowserManager;
   readonly scheduleRunner: DesktopScheduleRunner;
@@ -100,6 +102,18 @@ export class DesktopRuntime implements DesktopRpcApi {
 
     this.nativeClient = new NativeClient({ desktopRoot: this.desktopRoot, repoRoot: this.repoRoot });
     this.services = new EquaxisServices({ repoRoot: this.repoRoot });
+    this.sessionIndexService = new SessionIndexService({
+      dbPath: this.paths.sessionIndexDbPath,
+      piAgentHomeDir: options.piAgentHomeDir,
+      sqliteLoader: options.sessionIndexSqliteLoader,
+      workerScriptPath: options.sessionIndexWorkerPath,
+      desktopRoot: this.desktopRoot
+    });
+    if (options.autoStartSessionIndexWatcher) {
+      void this.sessionIndexService.startBackgroundWatch().catch((err) => {
+        console.warn("[desktop-runtime] background session watch failed:", err instanceof Error ? err.message : String(err));
+      });
+    }
     this.agentBridge = new AgentBridge({
       repoRoot: this.repoRoot,
       nativeClient: this.nativeClient,
@@ -160,6 +174,7 @@ export class DesktopRuntime implements DesktopRpcApi {
       pickDirectoryImpl: this.pickDirectoryImpl,
       workspaceAuth: this.workspaceAuth,
       agentBridge: this.agentBridge,
+      sessionIndexService: this.sessionIndexService,
       nativeClient: this.nativeClient,
       services: this.services,
       browserManager: this.browserManager,
@@ -308,6 +323,41 @@ export class DesktopRuntime implements DesktopRpcApi {
     const detail = await this.agentBridge.sessionsRead(params);
     if (detail?.session?.cwd) this.workspaceAuth.authorizeWorkspace(detail.session.cwd);
     return detail;
+  }
+
+  /** 按索引或回溯游标分段读取会话历史消息 */
+  async sessionsReadRange(params: P.SessionReadRangeParams): Promise<P.SessionReadRangeResult> {
+    return await this.agentBridge.sessionsReadRange(params);
+  }
+
+  /** 持久化回滚指定会话历史并同步会话索引与工作区授权 */
+  async sessionRewind(params: P.SessionRewindParams): Promise<P.SessionRewindResult> {
+    const normalizedParams = params?.cwd?.trim()
+      ? { ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) }
+      : params;
+    const result = await this.agentBridge.sessionRewind(normalizedParams);
+    if (result.sessionPath) {
+      this.sessionIndexService.getStore().syncSessionFile(result.sessionPath);
+    }
+    if (result.detail?.session?.cwd) {
+      this.workspaceAuth.authorizeWorkspace(result.detail.session.cwd);
+    }
+    return result;
+  }
+
+  /** 从指定会话节点分叉创建独立新会话并同步索引与工作区授权 */
+  async sessionFork(params: P.SessionForkParams): Promise<P.SessionForkResult> {
+    const normalizedParams = params?.cwd?.trim()
+      ? { ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) }
+      : params;
+    const result = await this.agentBridge.sessionFork(normalizedParams);
+    if (result.session?.path) {
+      this.sessionIndexService.getStore().syncSessionFile(result.session.path);
+    }
+    if (result.session?.cwd) {
+      this.workspaceAuth.authorizeWorkspace(result.session.cwd);
+    }
+    return result;
   }
 
   async sessionsCreate(params: { cwd: string; isolatedWorktree?: boolean; branchName?: string; permissionMode?: P.PermissionMode; executionEnv?: P.ExecutionEnv; sshHost?: string }): Promise<P.SessionDetailPayload> {
@@ -625,6 +675,10 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await projectOps.sessionsListAllOperation(this.contexts.getProjectSessionContext(), params);
   }
 
+  async sessionsSearch(params: P.SessionSearchParams): Promise<P.SessionSearchResult> {
+    return await projectOps.sessionsSearchOperation(this.contexts.getProjectSessionContext(), params);
+  }
+
   async sessionsDelete(params: { sessionIds: string[] }): Promise<{ ok: boolean; deletedIds: string[]; errors: Array<{ sessionId: string; error: string }> }> {
     return await projectOps.sessionsDeleteOperation(this.contexts.getProjectSessionContext(), params);
   }
@@ -770,6 +824,7 @@ export class DesktopRuntime implements DesktopRpcApi {
       this.agentBridge.dispose({ detachOnly }),
       this.previewManager.dispose(),
       this.browserManager.dispose(),
+      this.sessionIndexService.dispose(),
       this.nativeClient.dispose()
     ]);
   }

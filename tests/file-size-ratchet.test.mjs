@@ -171,10 +171,10 @@ test("ratchet blocks new oversized file, blocks baseline growth, and allows shri
   assert.equal(resolvedJson.ratchet.improvedCount, 1);
 });
 
-test("repository passes current file-size baseline and all split targets stay <= 800 lines", () => {
+test("repository passes current file-size baseline and all split targets stay <= DEFAULT_MAX_LINES", () => {
   assert.equal(fs.existsSync(repoBaselinePath), true, "scripts/file-size-baseline.json must exist");
   const loaded = loadFileSizeBaseline(repoBaselinePath);
-  assert.equal(loaded.maxLines, 800);
+  assert.equal(loaded.maxLines, DEFAULT_MAX_LINES);
   const keys = Object.keys(loaded.files);
   assert.deepEqual(keys, [...keys].sort((a, b) => a.localeCompare(b)));
 
@@ -189,7 +189,7 @@ test("repository passes current file-size baseline and all split targets stay <=
 
   // Verify default non-baseline JSON call remains 100% compatible
   const compatReport = checkFileSizes({ repoRoot });
-  assert.equal(compatReport.maxLines, 800);
+  assert.equal(compatReport.maxLines, DEFAULT_MAX_LINES);
 
   const oversizedSet = new Set(compatReport.oversized.map((item) => item.file));
   for (const target of [
@@ -197,9 +197,9 @@ test("repository passes current file-size baseline and all split targets stay <=
     "desktop/src/main/agent-bridge.ts",
     "desktop/src/main/desktop-runtime.ts"
   ]) {
-    assert.equal(oversizedSet.has(target), false, `${target} must be <= 800 lines`);
+    assert.equal(oversizedSet.has(target), false, `${target} must be <= ${DEFAULT_MAX_LINES} lines`);
     const lines = countFileLines(fs.readFileSync(path.join(repoRoot, target), "utf8"));
-    assert.ok(lines <= 800, `${target} line count (${lines}) must be <= 800`);
+    assert.ok(lines <= DEFAULT_MAX_LINES, `${target} line count (${lines}) must be <= ${DEFAULT_MAX_LINES}`);
   }
 
   for (const dirRel of [
@@ -213,7 +213,7 @@ test("repository passes current file-size baseline and all split targets stay <=
     for (const file of files) {
       const rel = `${dirRel}/${file}`;
       const lines = countFileLines(fs.readFileSync(path.join(absDir, file), "utf8"));
-      assert.ok(lines > 0 && lines <= 800, `${rel} (${lines} lines) must be <= 800 lines`);
+      assert.ok(lines > 0 && lines <= DEFAULT_MAX_LINES, `${rel} (${lines} lines) must be <= ${DEFAULT_MAX_LINES} lines`);
     }
   }
 });

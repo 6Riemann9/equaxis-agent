@@ -306,6 +306,7 @@ export async function agentSendOperation(
   let streamingBehavior =
     params.streamingBehavior ?? (runtime.isRunning || runtime.inFlightPrompts > 0 ? "steer" : undefined);
   const rpcImages = sanitizePromptImages(params.images);
+  runtime.lastActiveAtMs = coordinatorCtx.nowMs();
   runtime.inFlightPrompts += 1;
   try {
     let result: { disposition?: string };
@@ -334,6 +335,7 @@ export async function agentSendOperation(
       disposition: result.disposition ?? "started"
     };
   } finally {
+    runtime.lastActiveAtMs = coordinatorCtx.nowMs();
     runtime.inFlightPrompts = Math.max(0, runtime.inFlightPrompts - 1);
     if (runtime.pendingRestart && !runtime.isRunning && runtime.inFlightPrompts === 0) {
       schedulePendingRestartTeardown(coordinatorCtx, runtime);

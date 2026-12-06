@@ -1,0 +1,186 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { PermissionMode } from "../../shared/protocol.js";
+import { readDesktopSettings } from "../desktop-settings.js";
+import type { EquaxisServices } from "../equaxis-services.js";
+import type { HubDaemonClient } from "../hub-daemon-client.js";
+import type { ManagedSessionRuntime } from "./types.js";
+
+const VALID_PERMISSION_MODES = new Set<PermissionMode>([
+  "default",
+  "acceptEdits",
+  "plan",
+  "auto",
+  "dontAsk",
+  "bypass"
+]);
+
+/** 解析工作区与桌面配置的默认权限模式 */
+export function resolveDefaultPermissionModeOperation(
+  ctx: {
+    settingsFile: string;
+    services: EquaxisServices;
+  },
+  cwd?: string,
+  cache?: Map<string, PermissionMode>
+): PermissionMode {
+  const cacheKey = cwd ? path.resolve(cwd) : undefined;
+  if (cacheKey && cache?.has(cacheKey)) {
+    return cache.get(cacheKey)!;
+  }
+  const settings = readDesktopSettings(ctx.settingsFile);
+  const allowBypass = ctx.services.isSandboxed() && Boolean(settings.code.allowBypassInSandbox);
+  const isAllowed = (val: unknown): val is PermissionMode =>
+    typeof val === "string" &&
+    VALID_PERMISSION_MODES.has(val as PermissionMode) &&
+    (val !== "bypass" || allowBypass);
+
+  let resolved: PermissionMode | undefined;
+  if (cacheKey) {
+    const cfgPath = path.join(cacheKey, ".pi", "equaxis.json");
+    if (fs.existsSync(cfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
+          desktop?: { defaultPermissionMode?: unknown };
+        };
+        const projMode = parsed?.desktop?.defaultPermissionMode;
+        if (isAllowed(projMode)) resolved = projMode;
+      } catch (err) {
+        console.warn(
+          "[agent-bridge] invalid .pi/equaxis.json permission config:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+  }
+  if (!resolved && isAllowed(settings.code.defaultPermissionMode)) {
+    resolved = settings.code.defaultPermissionMode;
+  }
+  const finalMode = resolved ?? "default";
+  if (cacheKey && cache) cache.set(cacheKey, finalMode);
+  return finalMode;
+}
+
+/** 中止正在运行中的本地或 Hub 托管会话 */
+export async function agentAbortOperation(
+  ctx: {
+    runtimes: Map<string, ManagedSessionRuntime>;
+    nowMs: () => number;
+    resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
+    hasHubClient: () => boolean;
+    getOrCreateHubClient: () => HubDaemonClient;
+  },
+  params: { sessionId: string }
+): Promise<void> {
+  const runtime = ctx.runtimes.get(params.sessionId);
+  if (runtime) {
+    runtime.lastActiveAtMs = ctx.nowMs();
+    await runtime.backend.abort();
+    return;
+  }
+  if (ctx.resolveManagedHubConfig().enabled || ctx.hasHubClient()) {
+    try {
+      const client = ctx.getOrCreateHubClient();
+      if (ctx.hasHubClient() || (await client.isRunning())) {
+        await client.abortSession(params.sessionId);
+      }
+    } catch {
+      // catch-ok: Hub 未运行或中止失败时安全返回，不阻断上层中断流程
+      return;
+    }
+  }
+}
+
+/** 触发当前活跃会话 Runtime 的上下文压缩 */
+export async function agentCompactOperation(
+  ctx: {
+    runtimes: Map<string, ManagedSessionRuntime>;
+    nowMs: () => number;
+  },
+  params: { sessionId: string; customInstructions?: string }
+): Promise<void> {
+  const runtime = ctx.runtimes.get(params.sessionId);
+  if (!runtime) {
+    throw new Error("Session has no active agent process to compact");
+  }
+  runtime.lastActiveAtMs = ctx.nowMs();
+  if (!runtime.backend.compact) {
+    throw new Error(`Agent backend "${runtime.backendKind}" does not support compaction`);
+  }
+  await runtime.backend.compact(params.customInstructions);
+}
+
+/** 会话级模型热切换（不支持热切时保持与原有提示一致的失败隔离） */
+export async function agentSetModelOperation(
+  ctx: {
+    runtimes: Map<string, ManagedSessionRuntime>;
+    sessionModels: Map<string, { provider: string; modelId: string }>;
+    nowMs: () => number;
+  },
+  params: { sessionId: string; provider: string; modelId: string }
+): Promise<void> {
+  const prevModel = ctx.sessionModels.get(params.sessionId);
+  const runtime = ctx.runtimes.get(params.sessionId);
+  if (runtime) {
+    runtime.lastActiveAtMs = ctx.nowMs();
+    if (!runtime.backend.setModel) {
+      if (runtime.backend.isAlive()) {
+        throw new Error(
+          `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换模型，请新建会话以应用新模型`
+        );
+      }
+    } else {
+      try {
+        await runtime.backend.setModel(params.provider, params.modelId);
+        runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
+      } catch (err) {
+        if (prevModel) {
+          ctx.sessionModels.set(params.sessionId, prevModel);
+        } else {
+          ctx.sessionModels.delete(params.sessionId);
+        }
+        throw err;
+      }
+    }
+  }
+  ctx.sessionModels.set(params.sessionId, {
+    provider: params.provider,
+    modelId: params.modelId
+  });
+}
+
+/** 会话级思考深度热切换 */
+export async function agentSetThinkingLevelOperation(
+  ctx: {
+    runtimes: Map<string, ManagedSessionRuntime>;
+    sessionThinkingLevels: Map<string, string>;
+    nowMs: () => number;
+  },
+  params: { sessionId: string; level: string }
+): Promise<void> {
+  const prevLevel = ctx.sessionThinkingLevels.get(params.sessionId);
+  const runtime = ctx.runtimes.get(params.sessionId);
+  if (runtime) {
+    runtime.lastActiveAtMs = ctx.nowMs();
+    if (!runtime.backend.setThinkingLevel) {
+      if (runtime.backend.isAlive()) {
+        throw new Error(
+          `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换思考深度，请新建会话以应用新设置`
+        );
+      }
+    } else {
+      try {
+        await runtime.backend.setThinkingLevel(params.level);
+        runtime.thinkingLevel = params.level;
+      } catch (err) {
+        if (prevLevel !== undefined) {
+          ctx.sessionThinkingLevels.set(params.sessionId, prevLevel);
+        } else {
+          ctx.sessionThinkingLevels.delete(params.sessionId);
+        }
+        throw err;
+      }
+    }
+  }
+  ctx.sessionThinkingLevels.set(params.sessionId, params.level);
+}

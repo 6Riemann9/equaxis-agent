@@ -1,42 +1,18 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
-  AlertCircle,
-  Check,
-  ChevronDown,
-  Code2,
-  CornerDownLeft,
-  ExternalLink,
-  Globe,
-  Monitor,
-  Play,
-  Radar,
-  RefreshCw,
-  Send,
-  Settings,
-  ShieldCheck,
-  Smartphone,
-  Sparkles,
-  Square,
-  Tablet,
-  TerminalSquare,
-  Trash2,
-  X
+  Activity, AlertCircle, Check, ChevronDown, Code2, CornerDownLeft, ExternalLink, Globe, Monitor,
+  Play, Radar, RefreshCw, Send, Settings, ShieldCheck, Smartphone, Sparkles, Square, Tablet,
+  TerminalSquare, Trash2, X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
 import {
-  BUILTIN_MCP_APP_SAMPLES,
-  formatMcpAppBytes,
-  MCP_APP_ALLOWED_MIME_TYPES,
-  MCP_APP_MAX_HTML_BYTES,
-  normalizeMcpAppResource,
-  validateMcpAppResource,
-  type McpAppBridgeMessage,
-  type McpAppResourceInput
+  BUILTIN_MCP_APP_SAMPLES, formatMcpAppBytes, MCP_APP_ALLOWED_MIME_TYPES, MCP_APP_MAX_HTML_BYTES,
+  normalizeMcpAppResource, validateMcpAppResource, type McpAppBridgeMessage, type McpAppResourceInput
 } from "../lib/mcp-apps";
 import { pickPreviewDevScripts } from "../lib/mini-pane-layout";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisSelect } from "./ui/EquaxisSelect";
+import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 
 // 仅在用户或会话切换到 MCP App 沙箱模式时按需加载沙箱组件
 const McpAppSandboxView = React.lazy(() =>
@@ -1358,15 +1334,11 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}
               className="transition-all duration-200"
             >
-              <Suspense fallback={null}>
-                <McpAppSandboxView
-                  resource={activeMcpResource}
-                  isZh={isZh}
-                  reloadEpoch={reloadEpoch}
-                  theme={theme}
-                  onBridgeMessage={handleMcpBridgeMessage}
-                />
-              </Suspense>
+              <PaneErrorBoundary paneId="mcp-app-preview" isZh={isZh} resetKey={activeMcpResource?.uri}>
+                <Suspense fallback={null}>
+                  <McpAppSandboxView resource={activeMcpResource} isZh={isZh} reloadEpoch={reloadEpoch} theme={theme} onBridgeMessage={handleMcpBridgeMessage} />
+                </Suspense>
+              </PaneErrorBoundary>
             </div>
           </div>
 

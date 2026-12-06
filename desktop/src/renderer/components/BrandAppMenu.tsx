@@ -303,7 +303,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
             <span>{isZh ? "重置工作台布局" : "Reset Pane Layout"}</span>
           </button>
 
-          {cwd && typeof api.openPath === "function" && (
+          {cwd && api.isElectron && typeof api.openPath === "function" && (
             <button
               type="button"
               role="menuitem"

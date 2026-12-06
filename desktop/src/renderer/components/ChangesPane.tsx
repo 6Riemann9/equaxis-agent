@@ -19,22 +19,27 @@ import {
   Zap
 } from "lucide-react";
 import type { GitDiffFile } from "@shared/protocol";
+import type { ShadowCheckpointMeta } from "@shared/rpc/domains/git";
 import {
   buildLimitedDiffHunks,
   countDiffFileLines,
   DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT,
   shouldAutoCollapseDiffFile
 } from "../lib/diff-limits";
+import { getDesktopClient } from "../lib/client";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
+  applySessionRewindResultToStore,
   buildSplitRows,
   collectInitialCollapsedFiles,
   filterProcessedDiffFiles,
   formatFileListPosLabel,
+  refreshPreviewFileAfterRestore,
   resolveEffectiveFileListPosition,
   type ActiveDraft,
+  type CheckpointCapableApi,
   type DiffLayoutMode,
   type FileListPosition,
   type ProcessedDiffHunk
@@ -198,6 +203,35 @@ export const ChangesPane: React.FC = () => {
       await refreshGit();
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  /** 执行代码+对话同步回滚并刷新 Store 会话消息及列表计数 */
+  const handleRestoreWithConversation = async (checkpoint: ShadowCheckpointMeta) => {
+    const { activeSessionId, activeSessionPath, cwd, refreshSessions } = useDesktopStore.getState();
+    if (!activeSessionId) return;
+    const cutoffMs = Date.parse(checkpoint.createdAt);
+    if (!Number.isFinite(cutoffMs)) return;
+    const api = getDesktopClient() as CheckpointCapableApi;
+    const rewindRes =
+      typeof api.sessionRewind === "function"
+        ? await api.sessionRewind({
+            sessionId: activeSessionId,
+            sessionPath: activeSessionPath ?? undefined,
+            cwd,
+            beforeTimestampMs: cutoffMs,
+            checkpointId: checkpoint.id
+          })
+        : null;
+    applySessionRewindResultToStore(activeSessionId, rewindRes, cutoffMs);
+    void refreshSessions();
+  };
+
+  /** 回滚完成后刷新当前 Diff 列表与正在预览的工作区文件 */
+  const handleAfterCheckpointRestore = async () => {
+    await handleRefresh();
+    if (useDesktopStore.getState().previewFile?.relPath) {
+      await refreshPreviewFileAfterRestore();
     }
   };
 
@@ -676,7 +710,10 @@ export const ChangesPane: React.FC = () => {
       </div>
 
       {/* 影子快照回滚时间线 */}
-      <CheckpointTimelineBar />
+      <CheckpointTimelineBar
+        onRestoreWithConversation={handleRestoreWithConversation}
+        onAfterRestore={handleAfterCheckpointRestore}
+      />
 
       {/* Find in changes bar */}
       {findOpen && (

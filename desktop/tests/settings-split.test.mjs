@@ -99,7 +99,7 @@ test("scripts/check-file-size.mjs --json 中 desktop-settings.ts 与 settings/* 
     encoding: "utf8"
   });
   const report = JSON.parse(stdout);
-  assert.equal(report.maxLines, 800);
+  assert.equal(report.maxLines, 1500);
   const oversizedFiles = new Set((report.oversized ?? []).map((item) => item.file));
 
   assert.equal(

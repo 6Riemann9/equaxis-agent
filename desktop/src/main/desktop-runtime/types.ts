@@ -16,6 +16,7 @@ import type {
 } from "../schedule-runner.js";
 import type { TeleportService } from "../teleport-service.js";
 import type { VoiceSttDeps } from "../voice-stt-service.js";
+import type { NodeSqliteModule } from "../session-index.js";
 
 export type EquaxisAutoUpdaterOptions = AutoUpdaterOptions;
 
@@ -63,4 +64,8 @@ export interface DesktopRuntimeOptions {
   teleportService?: TeleportService;
   autoUpdaterOptions?: Partial<EquaxisAutoUpdaterOptions>;
   updaterInstallDeps?: UpdaterInstallDeps;
+  sessionIndexDbPath?: string;
+  sessionIndexSqliteLoader?: () => NodeSqliteModule | null;
+  sessionIndexWorkerPath?: string;
+  autoStartSessionIndexWatcher?: boolean;
 }

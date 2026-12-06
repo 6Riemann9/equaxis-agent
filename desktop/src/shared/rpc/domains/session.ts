@@ -7,7 +7,15 @@ import type {
   PromptImageAttachment,
   SessionDetailPayload,
   SessionExportResult,
+  SessionForkParams,
+  SessionForkResult,
   SessionMetaOverride,
+  SessionReadRangeParams,
+  SessionReadRangeResult,
+  SessionRewindParams,
+  SessionRewindResult,
+  SessionSearchParams,
+  SessionSearchResult,
   SlashCommandItem,
   TeleportLockState,
   TeleportReleaseResult,
@@ -19,12 +27,16 @@ import type {
 export const SESSION_RPC_METHODS = [
   "sessionsList",
   "sessionsRead",
+  "sessionsReadRange",
   "sessionsCreate",
   "sessionsListAll",
+  "sessionsSearch",
   "sessionsDelete",
   "sessionsReassign",
   "sessionsExport",
   "sessionsCreateUnassigned",
+  "sessionRewind",
+  "sessionFork",
   "sessionMetaList",
   "sessionMetaUpdate",
   "sessionTeleport",
@@ -49,6 +61,18 @@ export interface SessionRpcSchema {
     params: { sessionPath: string; permissionMode?: PermissionMode };
     result: SessionDetailPayload;
   };
+  sessionsReadRange: {
+    params: SessionReadRangeParams;
+    result: SessionReadRangeResult;
+  };
+  sessionRewind: {
+    params: SessionRewindParams;
+    result: SessionRewindResult;
+  };
+  sessionFork: {
+    params: SessionForkParams;
+    result: SessionForkResult;
+  };
   sessionsCreate: {
     params: {
       cwd: string;
@@ -66,6 +90,10 @@ export interface SessionRpcSchema {
       filter?: "all" | "unassigned" | "archived";
     };
     result: GlobalSessionEntry[];
+  };
+  sessionsSearch: {
+    params: SessionSearchParams;
+    result: SessionSearchResult;
   };
   sessionsDelete: {
     params: { sessionIds: string[] };

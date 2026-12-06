@@ -8,7 +8,10 @@ import type {
   ProjectConfigPatch,
   RegisteredProjectItem,
   SessionDetailPayload,
-  SessionExportResult
+  SessionExportResult,
+  SessionSearchHit,
+  SessionSearchParams,
+  SessionSearchResult
 } from "../../shared/protocol.js";
 import type { AgentBridge } from "../agent-bridge.js";
 import { listSessionMeta, removeSessionMetaEntries } from "../desktop-extras.js";
@@ -19,6 +22,7 @@ import {
   formatSessionExport,
   getPiEncodedSessionDir,
   getProjectConfig,
+  indexedSessionToDesktopInfo,
   isRootFilesystemPath,
   normalizePathForCompare,
   readProjectRegistry,
@@ -28,6 +32,8 @@ import {
   updateProjectInRegistry,
   upsertProjectInRegistry
 } from "../projects-service.js";
+import type { SessionIndexService } from "../session-index-service.js";
+import { normalizeIndexPathKey } from "../session-index.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
 
 export interface ProjectSessionHandlerContext {
@@ -39,6 +45,7 @@ export interface ProjectSessionHandlerContext {
   pickDirectoryImpl?: () => Promise<string | null>;
   workspaceAuth: WorkspaceAuthManager;
   agentBridge: AgentBridge;
+  sessionIndexService: SessionIndexService;
 }
 
 export async function projectsListOperation(
@@ -189,29 +196,119 @@ export async function sessionsListAllOperation(
   });
   const registeredProjects = readProjectRegistry(ctx.projectsFile);
   const sessionMeta = listSessionMeta(ctx.uiStateFile);
-  let entries = buildGlobalSessionEntries({
+  return buildGlobalSessionEntries({
     sessions,
     registeredProjects,
     sessionMeta,
-    scratchSessionsDir: ctx.scratchSessionsDir
+    scratchSessionsDir: ctx.scratchSessionsDir,
+    sessionIndex: ctx.sessionIndexService.getStore(),
+    query: params?.query,
+    filter: params?.filter
+  });
+}
+
+/**
+ * 基于常驻 SQLite FTS5 单例的全局历史会话全文检索 RPC（支持关键词、项目与时间过滤）。
+ */
+export async function sessionsSearchOperation(
+  ctx: ProjectSessionHandlerContext,
+  params: SessionSearchParams
+): Promise<SessionSearchResult> {
+  const startedAt = performance.now();
+  const store = ctx.sessionIndexService.getStore();
+  if (params?.sync !== false) {
+    const activeSessions = await ctx.agentBridge.sessionsList({
+      includeBranch: false,
+      includeHub: false
+    });
+    const activePaths = activeSessions
+      .map((s) => s.path)
+      .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+    if (activePaths.length > 0) {
+      store.syncSessionFiles(activePaths);
+    }
+  }
+
+  const registeredProjects = readProjectRegistry(ctx.projectsFile);
+  const sessionMeta = listSessionMeta(ctx.uiStateFile);
+  const trimmedQuery = typeof params?.query === "string" ? params.query.trim() : "";
+  const cwdFilter = params?.projectPath?.trim() || params?.cwd?.trim() || undefined;
+  const limit =
+    typeof params?.limit === "number" && Number.isFinite(params.limit) && params.limit > 0
+      ? Math.min(Math.floor(params.limit), 200)
+      : 50;
+  const fetchLimit = Math.min(limit * 3, 200);
+
+  const ftsMatches = store.searchIndexedSessionsWithSnippets({
+    query: trimmedQuery,
+    cwd: cwdFilter,
+    fromMs: params?.fromMs,
+    toMs: params?.toMs,
+    limit: fetchLimit
   });
 
-  if (params?.filter === "unassigned") {
-    entries = entries.filter((item) => item.isUnassigned);
-  } else if (params?.filter === "archived") {
-    entries = entries.filter((item) => Boolean(item.archived));
-  }
+  const matchMetaByPath = new Map(
+    ftsMatches.map((m) => [normalizeIndexPathKey(m.record.path), m])
+  );
+  const candidateRecords = ftsMatches.map((m) => m.record);
 
-  const q = params?.query?.trim().toLowerCase();
-  if (q) {
-    entries = entries.filter((item) =>
-      `${item.name} ${item.firstMessage} ${item.cwd} ${item.registeredProjectName ?? ""} ${item.id}`
-        .toLowerCase()
-        .includes(q)
+  // 补充匹配项目注册别名或会话自定义标题但不在原始 .jsonl 文本中的条目
+  if (trimmedQuery && candidateRecords.length < limit) {
+    const terms = trimmedQuery.toLowerCase().split(/\s+/).filter(Boolean);
+    const allIndexed = store.listIndexedSessions({
+      cwd: cwdFilter,
+      fromMs: params?.fromMs,
+      toMs: params?.toMs
+    });
+    const projectByPath = new Map(
+      registeredProjects.map((p) => [normalizePathForCompare(p.path), p.name])
     );
+    for (const rec of allIndexed) {
+      const key = normalizeIndexPathKey(rec.path);
+      if (matchMetaByPath.has(key)) continue;
+      const customName = sessionMeta[rec.id]?.customName ?? "";
+      const projName = rec.cwd ? (projectByPath.get(normalizePathForCompare(rec.cwd)) ?? "") : "";
+      if (!customName && !projName) continue;
+      const hay = `${customName} ${projName} ${rec.name} ${rec.firstMessage} ${rec.cwd} ${rec.searchText}`.toLowerCase();
+      if (!terms.every((t) => hay.includes(t))) continue;
+      candidateRecords.push(rec);
+      matchMetaByPath.set(key, {
+        record: rec,
+        snippet: rec.firstMessage || `${projName} · ${customName || rec.name}`.trim(),
+        matchedField: "name",
+        score: 60
+      });
+      if (candidateRecords.length >= fetchLimit) break;
+    }
   }
 
-  return entries;
+  const enrichedEntries = buildGlobalSessionEntries({
+    sessions: candidateRecords.map((rec) => indexedSessionToDesktopInfo(rec)),
+    registeredProjects,
+    sessionMeta,
+    scratchSessionsDir: ctx.scratchSessionsDir,
+    sessionIndex: store,
+    skipIndexSync: true,
+    filter: params?.filter
+  });
+
+  const hits: SessionSearchHit[] = enrichedEntries.slice(0, limit).map((session) => {
+    const info = matchMetaByPath.get(normalizeIndexPathKey(session.path));
+    return {
+      session,
+      snippet: info?.snippet || session.firstMessage || session.name,
+      matchedField: info?.matchedField ?? "firstMessage",
+      score: info?.score ?? 1
+    };
+  });
+
+  return {
+    hits,
+    total: hits.length,
+    elapsedMs: Number((performance.now() - startedAt).toFixed(2)),
+    backend: store.backend,
+    ftsEnabled: store.ftsEnabled
+  };
 }
 
 export async function sessionsDeleteOperation(
@@ -247,6 +344,7 @@ export async function sessionsDeleteOperation(
       const info = byId.get(sid);
       if (info?.path && fs.existsSync(info.path)) {
         deleteSessionFileSafe(info.path, ctx.piAgentHomeDir);
+        ctx.sessionIndexService.getStore().removePath(info.path);
       } else if (!info) {
         errors.push({ sessionId: sid, error: "Session not found" });
         continue;
@@ -323,6 +421,8 @@ export async function sessionsReassignOperation(
     );
   }
   ctx.agentBridge.updateSessionPathAndCwd(sessionId, existing.path, newPath, newCwd);
+  if (existing.path) ctx.sessionIndexService.getStore().removePath(existing.path);
+  ctx.sessionIndexService.getStore().syncSessionFile(newPath);
   ctx.workspaceAuth.recordWorkspace(newCwd);
 
   const refreshed = await sessionsListAllOperation(ctx);

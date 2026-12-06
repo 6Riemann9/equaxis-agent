@@ -34,6 +34,7 @@ import {
   type MiniRailState
 } from "../lib/mini-pane-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
+import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 import {
   NerdChevronIcon,
   NerdCodeWorkspaceIcon,
@@ -1320,20 +1321,18 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                   {!isCollapsed && (
                     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/55">
                       {miniPaneId === "terminal" && (
-                        <Suspense fallback={null}>
-                          <TerminalPane
-                            compact
-                            onRestore={() => restoreMinimizedPane("terminal")}
-                          />
-                        </Suspense>
+                        <PaneErrorBoundary paneId="mini-terminal" isZh={isZh} compact>
+                          <Suspense fallback={null}>
+                            <TerminalPane compact onRestore={() => restoreMinimizedPane("terminal")} />
+                          </Suspense>
+                        </PaneErrorBoundary>
                       )}
                       {miniPaneId === "preview" && (
-                        <Suspense fallback={null}>
-                          <AppPreviewPane
-                            compact
-                            onRestore={() => restoreMinimizedPane("preview")}
-                          />
-                        </Suspense>
+                        <PaneErrorBoundary paneId="mini-preview" isZh={isZh} compact>
+                          <Suspense fallback={null}>
+                            <AppPreviewPane compact onRestore={() => restoreMinimizedPane("preview")} />
+                          </Suspense>
+                        </PaneErrorBoundary>
                       )}
                       {miniPaneId === "diff" && (
                         <ChangesMiniContent

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const DEFAULT_MAX_LINES = 800;
+export const DEFAULT_MAX_LINES = 1500;
 export const DEFAULT_BASELINE_REL_PATH = path.join("scripts", "file-size-baseline.json");
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

@@ -17,6 +17,10 @@ import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 import { PlanConfirmationCard } from "./PlanConfirmationCard";
 import { CopyMessageButton, SharedToolCard } from "./chat/ChatMessageShared";
 import {
+  computeAnchoredScrollTop,
+  LoadOlderMessagesBanner
+} from "./chat/LoadOlderMessagesBanner";
+import {
   isSwarmToolName,
   SwarmMessageActionBanner,
   SwarmWorkerSessionBanner
@@ -378,6 +382,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const sessionMeta = useDesktopStore((s) => s.sessionMeta);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
+  const messageWindowBySession = useDesktopStore((s) => s.messageWindowBySession);
   const permissionMode = useDesktopStore((s) => s.permissionMode);
   const verbosity = useDesktopStore((s) => s.verbosity);
   const approvals = useDesktopStore((s) => s.approvals);
@@ -393,8 +398,15 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
   const selectSession = useDesktopStore((s) => s.selectSession);
   const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
+  const loadOlderMessages = useDesktopStore((s) => s.loadOlderMessages);
+  const loadLatestMessagesWindow = useDesktopStore((s) => s.loadLatestMessagesWindow);
 
   const targetSessionId = sessionIdProp ?? activeSessionId;
+  const windowMeta = targetSessionId ? messageWindowBySession?.[targetSessionId] : undefined;
+  const hasMoreBefore = Boolean(
+    windowMeta && (windowMeta.hasMoreBefore || windowMeta.windowStart > 0)
+  );
+  const loadingOlder = Boolean(windowMeta?.loadingOlder);
   const targetSession = sessions.find((s) => s.id === targetSessionId) ?? null;
   const parsedSwarmWorker = useMemo(() => parseSwarmWorkerSession(targetSession), [targetSession]);
   if (!isSplitCompare && targetSession && !isSwarmWorkerSession(targetSession)) {
@@ -432,6 +444,12 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   );
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
+  const pendingAnchorRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+    firstMsgId?: string;
+    prevLength?: number;
+  } | null>(null);
 
   const virtualizer = useVirtualizer({
     count: messages.length,
@@ -446,9 +464,47 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   useEffect(() => {
     outerStickRef.current = true;
     outerProgrammaticRef.current = false;
+    pendingAnchorRef.current = null;
     setStickToBottom(true);
     setScrollBottomTick((n) => n + 1);
   }, [targetSessionId]);
+
+  useLayoutEffect(() => {
+    const pending = pendingAnchorRef.current;
+    const el = scrollParentRef.current;
+    if (!pending || !el) return;
+
+    const firstChanged = messages[0]?.id !== pending.firstMsgId;
+    const heightIncreased = el.scrollHeight > pending.scrollHeight;
+    if (!firstChanged && !heightIncreased) return;
+
+    let nextScrollTop = computeAnchoredScrollTop(
+      pending.scrollHeight,
+      el.scrollHeight,
+      pending.scrollTop
+    );
+
+    if (
+      firstChanged &&
+      pending.firstMsgId &&
+      (messages.length <= (pending.prevLength ?? 0) || !heightIncreased)
+    ) {
+      const anchorIndex = messages.findIndex((m) => m.id === pending.firstMsgId);
+      if (anchorIndex > 0) {
+        const anchorEntry = virtualizer.getOffsetForIndex(anchorIndex, "start");
+        const firstEntry = virtualizer.getOffsetForIndex(0, "start");
+        if (anchorEntry && firstEntry) {
+          const prependedDelta = Math.max(0, anchorEntry[0] - firstEntry[0]);
+          nextScrollTop = Math.max(nextScrollTop, pending.scrollTop + prependedDelta);
+        }
+      }
+    }
+
+    outerProgrammaticRef.current = true;
+    el.scrollTop = nextScrollTop;
+    outerLastScrollTopRef.current = el.scrollTop;
+    pendingAnchorRef.current = null;
+  }, [messages, virtualizer]);
 
   useEffect(() => {
     if (!outerStickRef.current || messages.length === 0) return;
@@ -472,9 +528,29 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     return () => window.cancelAnimationFrame(raf);
   }, [messages, scrollBottomTick, virtualizer]);
 
+  const handleLoadOlder = useCallback(async () => {
+    if (!targetSessionId || !hasMoreBefore || loadingOlder) return;
+    const el = scrollParentRef.current;
+    if (el) {
+      pendingAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        firstMsgId: messages[0]?.id,
+        prevLength: messages.length
+      };
+    }
+    outerStickRef.current = false;
+    setStickToBottom(false);
+    const res = await loadOlderMessages(targetSessionId);
+    if (res.loaded === 0 && pendingAnchorRef.current) {
+      pendingAnchorRef.current = null;
+    }
+  }, [targetSessionId, hasMoreBefore, loadingOlder, messages, loadOlderMessages]);
+
   const handleScroll = () => {
     const el = scrollParentRef.current;
     if (!el) return;
+    const wasProgrammatic = outerProgrammaticRef.current;
     const nextFollow = computeNextAutoFollowState({
       scrollHeight: el.scrollHeight,
       scrollTop: el.scrollTop,
@@ -482,13 +558,22 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       currentFollow: outerStickRef.current,
       prevScrollTop: outerLastScrollTopRef.current,
       thresholdPx: 48,
-      isProgrammatic: outerProgrammaticRef.current
+      isProgrammatic: wasProgrammatic
     });
     outerProgrammaticRef.current = false;
     outerLastScrollTopRef.current = el.scrollTop;
     if (nextFollow !== outerStickRef.current) {
       outerStickRef.current = nextFollow;
       setStickToBottom(nextFollow);
+    }
+    if (
+      !wasProgrammatic &&
+      el.scrollTop <= 32 &&
+      !outerStickRef.current &&
+      hasMoreBefore &&
+      !loadingOlder
+    ) {
+      void handleLoadOlder();
     }
   };
 
@@ -514,6 +599,26 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     setStickToBottom(true);
     setScrollBottomTick((n) => n + 1);
   }, []);
+
+  const handleJumpToBottom = useCallback(async () => {
+    if (targetSessionId && windowMeta?.hasMoreAfter) {
+      await loadLatestMessagesWindow(targetSessionId);
+    }
+    enableOuterStick();
+    const latestLen = targetSessionId
+      ? (useDesktopStore.getState().messagesBySession[targetSessionId]?.length ?? messages.length)
+      : messages.length;
+    if (latestLen > 0) {
+      virtualizer.scrollToIndex(latestLen - 1, { align: "end" });
+    }
+  }, [
+    targetSessionId,
+    windowMeta?.hasMoreAfter,
+    loadLatestMessagesWindow,
+    enableOuterStick,
+    messages.length,
+    virtualizer
+  ]);
 
   const handleExecuteAuto = useCallback(async () => {
     const st = useDesktopStore.getState();
@@ -657,43 +762,51 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             </div>
           )
         ) : (
-          <div
-            style={{
-              height: `${virtualizer.getTotalSize()}px`,
-              width: "100%",
-              position: "relative"
-            }}
-          >
-            {virtualizer.getVirtualItems().map((vRow) => {
-              const msg = messages[vRow.index];
-              return (
-                <div
-                  key={msg.id}
-                  data-index={vRow.index}
-                  ref={virtualizer.measureElement}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    transform: `translateY(${vRow.start}px)`
-                  }}
-                >
-                  <MessageRow
-                    message={msg}
-                    verbosity={verbosity}
-                    widthClass={widthClass}
-                    defaultView={defaultTranscriptView}
-                    userAvatar={userAvatar}
-                    onExecuteAuto={handleExecuteAuto}
-                    onExecuteStep={handleExecuteStep}
-                    onExecuteSwarm={handleExecuteSwarm}
-                    onRefinePlan={handleRefinePlan}
-                  />
-                </div>
-              );
-            })}
-          </div>
+          <>
+            <LoadOlderMessagesBanner
+              windowMeta={windowMeta}
+              isZh={locale === "zh"}
+              widthClass={widthClass}
+              onLoadOlder={() => void handleLoadOlder()}
+            />
+            <div
+              style={{
+                height: `${virtualizer.getTotalSize()}px`,
+                width: "100%",
+                position: "relative"
+              }}
+            >
+              {virtualizer.getVirtualItems().map((vRow) => {
+                const msg = messages[vRow.index];
+                return (
+                  <div
+                    key={msg.id}
+                    data-index={vRow.index}
+                    ref={virtualizer.measureElement}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${vRow.start}px)`
+                    }}
+                  >
+                    <MessageRow
+                      message={msg}
+                      verbosity={verbosity}
+                      widthClass={widthClass}
+                      defaultView={defaultTranscriptView}
+                      userAvatar={userAvatar}
+                      onExecuteAuto={handleExecuteAuto}
+                      onExecuteStep={handleExecuteStep}
+                      onExecuteSwarm={handleExecuteSwarm}
+                      onRefinePlan={handleRefinePlan}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
 
@@ -715,10 +828,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
           <div className={`pointer-events-none absolute left-1/2 z-20 -translate-x-1/2 ${bottomClass}`}>
             <button
               type="button"
-              onClick={() => {
-                enableOuterStick();
-                virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
-              }}
+              onClick={() => void handleJumpToBottom()}
               style={{ boxShadow: "var(--shadow-popover)" }}
               className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >

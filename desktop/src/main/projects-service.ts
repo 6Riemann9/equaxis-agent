@@ -1308,6 +1308,8 @@ export function queryIndexedGlobalSessions(params: {
   cwd?: string;
   query?: string;
   filter?: "all" | "unassigned" | "archived";
+  fromMs?: number;
+  toMs?: number;
   limit?: number;
   sync?: boolean;
   sessionsRootDir?: string;
@@ -1328,10 +1330,14 @@ export function queryIndexedGlobalSessions(params: {
   const indexedRecords = canPreFilterInIndex
     ? params.sessionIndex.searchIndexedSessions({
         query: trimmedQuery,
-        cwd: params.cwd
+        cwd: params.cwd,
+        fromMs: params.fromMs,
+        toMs: params.toMs
       })
     : params.sessionIndex.listIndexedSessions({
-        cwd: params.cwd
+        cwd: params.cwd,
+        fromMs: params.fromMs,
+        toMs: params.toMs
       });
 
   const sessions = indexedRecords.map((rec) => indexedSessionToDesktopInfo(rec));

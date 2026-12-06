@@ -38,6 +38,7 @@ import {
   NerdToolIcon
 } from "../NerdIcons";
 import { isSwarmToolName, SwarmToolOpenPill } from "../swarm/SwarmLaunchCard";
+import { PaneErrorBoundary } from "../ui/PaneErrorBoundary";
 
 const McpAppSandboxView = React.lazy(() =>
   import("../McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
@@ -149,9 +150,11 @@ const InlineToolMcpAppCard: React.FC<{
       </div>
 
       {!collapsed && (
-        <Suspense fallback={null}>
-          <McpAppSandboxView resource={resource} isZh={isZh} theme={theme} compact maxHeight={420} />
-        </Suspense>
+        <PaneErrorBoundary paneId="mcp-app-inline" isZh={isZh} compact resetKey={resource.uri}>
+          <Suspense fallback={null}>
+            <McpAppSandboxView resource={resource} isZh={isZh} theme={theme} compact maxHeight={420} />
+          </Suspense>
+        </PaneErrorBoundary>
       )}
     </div>
   );

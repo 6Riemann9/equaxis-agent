@@ -61,6 +61,18 @@ export async function buildDesktopMain() {
       logLevel: "info"
     }),
     build({
+      entryPoints: [path.join(desktopRoot, "src", "main", "session-index-worker.ts")],
+      outfile: path.join(desktopRoot, "dist", "main", "session-index-worker.mjs"),
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
+      sourcemap: true,
+      alias: protocolAlias,
+      external: EXTERNALS,
+      logLevel: "info"
+    }),
+    build({
       entryPoints: [path.join(desktopRoot, "src", "preload", "index.ts")],
       outfile: path.join(desktopRoot, "dist", "preload", "index.cjs"),
       bundle: true,

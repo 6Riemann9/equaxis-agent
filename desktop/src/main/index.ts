@@ -838,6 +838,7 @@ export async function bootstrapElectronApp(): Promise<void> {
   const runtime = new DesktopRuntime({
     ...e2eConfig.runtimeOptions,
     desktopRoot,
+    autoStartSessionIndexWatcher: true,
     updaterInstallDeps: { onQuitApp: () => quitLifecycle.onTrayQuit() },
     onSettingsChanged: (nextSettings) => {
       applySystemSettings(nextSettings);
