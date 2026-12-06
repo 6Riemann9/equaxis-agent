@@ -36,6 +36,8 @@ COPY --chown=root:root src/config-sections.mjs ./src/config-sections.mjs
 COPY --chown=root:root src/equaxis-config.mjs ./src/equaxis-config.mjs
 COPY --chown=root:root src/model-slots.mjs ./src/model-slots.mjs
 COPY --chown=root:root src/runtime-root.mjs ./src/runtime-root.mjs
+COPY --chown=root:root src/sync-vault.mjs ./src/sync-vault.mjs
+COPY --chown=root:root src/web-crawler/ssrf.mjs ./src/web-crawler/ssrf.mjs
 COPY --chown=root:root scripts/hub-daemon.mjs ./scripts/hub-daemon.mjs
 
 RUN chmod -R a+rX /app
