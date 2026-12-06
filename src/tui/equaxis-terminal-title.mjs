@@ -40,7 +40,9 @@ export function readSessionNameFromContext(ctx) {
 function resolveDirectoryLabel(cwd) {
   const safeCwd = sanitizeTerminalTitle(cwd);
   if (!safeCwd) return "";
-  const base = sanitizeTerminalTitle(path.basename(safeCwd));
+  // 同时兼容 POSIX (/) 与 Windows (\ 或盘符根如 D:\)，避免在 Linux CI 上误将反斜杠路径视为单段文件名
+  const isWinStyle = /^[A-Za-z]:(?:[\\/]|$)/.test(safeCwd) || safeCwd.includes("\\");
+  const base = sanitizeTerminalTitle(isWinStyle ? path.win32.basename(safeCwd) : path.posix.basename(safeCwd));
   if (base) return base;
   return safeCwd.replace(/[\\/]+$/g, "") || safeCwd;
 }

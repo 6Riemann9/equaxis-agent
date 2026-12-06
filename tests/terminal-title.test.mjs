@@ -24,6 +24,8 @@ test("formatEquaxisTerminalTitle 与 rewriteTerminalTitleForEquaxis 完整规范
   assert.equal(formatEquaxisTerminalTitle({ cwd: sampleCwd }), "Equaxis · workspace-demo");
   assert.equal(formatEquaxisTerminalTitle({ cwd: sampleCwd, sessionName: "重构设计" }), "Equaxis · 重构设计 · workspace-demo");
   assert.equal(formatEquaxisTerminalTitle({ cwd: "D:\\" }), "Equaxis · D:");
+  assert.equal(formatEquaxisTerminalTitle({ cwd: "/" }), "Equaxis · /");
+  assert.equal(formatEquaxisTerminalTitle({ cwd: "/home/runner/work/equaxis-agent" }), "Equaxis · equaxis-agent");
 
   // Pi 上游各类格式重写
   assert.equal(rewriteTerminalTitleForEquaxis("π - equaxis-agent", { cwd: repoRoot }), "Equaxis · equaxis-agent");
