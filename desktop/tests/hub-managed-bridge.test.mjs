@@ -111,7 +111,12 @@ function createTempDir(t, prefix) {
  * 占用指定回环端口以复现端口冲突；若宿主机已占用（如真实桌面端占用 30142）则直接跳过强占。
  */
 async function occupyLoopbackPortIfFree(t, port) {
-  const server = net.createServer();
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.destroy();
+  });
   return await new Promise((resolve, reject) => {
     server.once("error", (err) => {
       if (err?.code === "EADDRINUSE") {
@@ -124,6 +129,8 @@ async function occupyLoopbackPortIfFree(t, port) {
       t.after(
         () =>
           new Promise((done) => {
+            for (const socket of sockets) socket.destroy();
+            sockets.clear();
             server.close(() => done());
           })
       );
