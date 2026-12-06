@@ -397,6 +397,8 @@ export interface ChatMessageAttachment {
 
 export interface ChatMessage {
   id: string;
+  /** Pi 会话日志原始条目 ID（供精准定位回滚或分叉节点） */
+  entryId?: string;
   role: "user" | "assistant" | "system";
   text: string;
   thinking?: string;
@@ -1634,3 +1636,4 @@ export interface BrowserConnectionTestResult {
 }
 
 export type { BrowserNavigateResult, BrowserScreenshotResult } from "./browser-protocol.js";
+export type { SessionForkParams, SessionForkResult, SessionReadRangeParams, SessionReadRangeResult, SessionRewindParams, SessionRewindResult, SessionSearchHit, SessionSearchMatchedField, SessionSearchParams, SessionSearchResult } from "./protocol/session-ops.js";

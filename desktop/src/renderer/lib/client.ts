@@ -499,7 +499,19 @@ function createHttpBridgeRpcApi(): DesktopRpcApi {
   return Object.fromEntries(entries) as DesktopRpcApi;
 }
 
-function createHttpBridgeClient(): EquaxisDesktopApi {
+/** Web Bridge 模式调用桌面端独占原生能力时的标准错误码 */
+export const WEB_BRIDGE_UNSUPPORTED_CODE = "WEB_BRIDGE_UNSUPPORTED" as const;
+
+/** 构造 Web Bridge 不支持的原生能力显式错误对象 */
+export function createWebBridgeUnsupportedError(capability: string): Error & { code: string } {
+  const err = new Error(
+    `${WEB_BRIDGE_UNSUPPORTED_CODE}: "${capability}" is only available in Electron desktop mode.`
+  ) as Error & { code: string };
+  err.code = WEB_BRIDGE_UNSUPPORTED_CODE;
+  return err;
+}
+
+export function createHttpBridgeClient(): EquaxisDesktopApi {
   const bus = new WebSocketEventBus();
   cachedBus?.dispose();
   cachedBus = bus;
@@ -524,7 +536,9 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
     openExternal: async (url: string) => {
       window.open(url, "_blank", "noopener,noreferrer");
     },
-    openPath: async () => {},
+    openPath: async () => {
+      throw createWebBridgeUnsupportedError("openPath");
+    },
     getPathForFile: (file: File) => {
       const legacyPath = (file as File & { path?: unknown }).path;
       return typeof legacyPath === "string" && legacyPath.trim() ? legacyPath.trim() : null;

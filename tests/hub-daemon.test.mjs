@@ -17,6 +17,7 @@ import {
   readHubLogTailSafe,
   resolveDefaultHubStateDir
 } from "../src/hub-daemon.mjs";
+import { createManagedEventBuffer } from "../src/hub-daemon/event-buffer.mjs";
 import { parseHubDaemonCliArgs } from "../scripts/hub-daemon.mjs";
 import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 
@@ -732,4 +733,38 @@ test("Hub manager exports model/thinking/compact helpers, allowNonLoopback permi
   assert.equal(rot.rotated, true);
   assert.equal(fs.existsSync(`${manager.files.logFile}.1`), true);
   assert.equal(fs.statSync(manager.files.logFile).size, 0);
+});
+
+test("M14-7 createManagedEventBuffer partitions by sessionId so 5,000 bursts in A cause zero gap in B", () => {
+  const buf = createManagedEventBuffer(128, () => "", { maxTotalEntries: 1024 });
+
+  // 会话 B 先产生 4 条事件
+  for (let i = 1; i <= 4; i += 1) {
+    buf.push({ sessionId: "sess-B", type: "text_delta", text: `b-${i}` });
+  }
+  const bInitial = buf.query({ sessionId: "sess-B", since: 0, limit: 10 });
+  assert.equal(bInitial.gap, false);
+  assert.equal(bInitial.events.length, 4);
+  const bCursorAfterFirst = bInitial.events[0].cursor;
+
+  // 会话 A 连续突发压入 5,000 条 delta，远超单分区容量与全局配额
+  for (let i = 1; i <= 5000; i += 1) {
+    buf.push({ sessionId: "sess-A", type: "text_delta", text: `a-${i}` });
+  }
+
+  // 会话 B 未消费事件完全保留，连续游标消费 0 gap
+  const bResume = buf.query({ sessionId: "sess-B", since: bCursorAfterFirst, limit: 10 });
+  assert.equal(bResume.gap, false);
+  assert.deepEqual(
+    bResume.events.map((ev) => ev.text),
+    ["b-2", "b-3", "b-4"]
+  );
+
+  // 会话 A 自身老游标被循环覆盖 -> gap === true，且仅保留最新 128 条；边界 evictedMaxCursor 不误报 gap
+  const aStale = buf.query({ sessionId: "sess-A", since: bInitial.events[3].cursor + 1, limit: 200 });
+  assert.equal(aStale.gap, true);
+  assert.equal(aStale.events.length, 128);
+  const aLatest = buf.query({ sessionId: "sess-A", since: aStale.oldestCursor - 1, limit: 200 });
+  assert.equal(aLatest.gap, false);
+  assert.equal(aLatest.events.length, 128);
 });

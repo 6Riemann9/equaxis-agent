@@ -454,12 +454,12 @@ test("monotonic cursor buffer: 1-based cursor, bounded eviction, gap detection, 
   await manager.ensureSession({ sessionId: "s-cur-1", cwd: workDir });
   await manager.ensureSession({ sessionId: "s-cur-2", cwd: workDir });
 
-  // s-cur-1 发送含敏感凭据的提示词（产生 5 条事件：status, message_start, text_delta, message_end, agent_end, status = 6 条）
+  // s-cur-1 发送含敏感凭据的提示词（产生 6 条事件，分区容量 5 -> 保留 2..6、淘汰 1）
   await manager.promptSession({ sessionId: "s-cur-1", message: "test [secret-leak]" });
-  // s-cur-2 再产生 6 条事件（总计 12 条，环形缓冲仅保留最新 5 条：8..12）
+  // s-cur-2 再产生 6 条事件（s-cur-2 分区保留最新 5 条：8..12、淘汰 7，且不挤占 s-cur-1）
   await manager.promptSession({ sessionId: "s-cur-2", message: "hello" });
 
-  // 通过 HTTP 验证 /sessions/events 与别名 /events 一致性
+  // 通过 HTTP 验证跨会话 /sessions/events 与单会话分区隔离一致性
   const fullRes = await rawHttpRequest({
     port: started.port,
     reqPath: "/sessions/events?since=0",
@@ -468,25 +468,45 @@ test("monotonic cursor buffer: 1-based cursor, bounded eviction, gap detection, 
   assert.equal(fullRes.status, 200);
   assert.equal(fullRes.json.ok, true);
   assert.equal(fullRes.json.gap, false);
-  assert.equal(fullRes.json.oldestCursor, 8);
+  assert.equal(fullRes.json.oldestCursor, 2);
   assert.equal(fullRes.json.latestCursor, 12);
   assert.deepEqual(
     fullRes.json.events.map((e) => e.cursor),
+    [2, 3, 4, 5, 6, 8, 9, 10, 11, 12]
+  );
+
+  // 单会话 s-cur-2 视图精确返回自身最新 5 条 (8..12)
+  const s2Res = await rawHttpRequest({
+    port: started.port,
+    reqPath: "/sessions/events?sessionId=s-cur-2&since=0",
+    headers: { Host: `127.0.0.1:${started.port}`, "X-Equaxis-Token": token }
+  });
+  assert.equal(s2Res.status, 200);
+  assert.equal(s2Res.json.oldestCursor, 8);
+  assert.equal(s2Res.json.latestCursor, 12);
+  assert.deepEqual(
+    s2Res.json.events.map((e) => e.cursor),
     [8, 9, 10, 11, 12]
   );
 
-  // since === oldestCursor - 1 (7) 时未漏事件 -> gap: false
-  const exactBoundary = await manager.getEvents({ since: 7 });
+  // 单会话 since === 7（仅淘汰 cursor=7）未漏后续事件 -> gap: false
+  const exactBoundary = await manager.getEvents({ sessionId: "s-cur-2", since: 7 });
   assert.equal(exactBoundary.gap, false);
   assert.deepEqual(
     exactBoundary.events.map((e) => e.cursor),
     [8, 9, 10, 11, 12]
   );
 
-  // since < oldestCursor - 1 (例如 since = 5) -> gap: true 提示快照兜底
+  // 单会话 since < 7 -> gap: true 提示快照兜底
+  const s2Gapped = await manager.getEvents({ sessionId: "s-cur-2", since: 6 });
+  assert.equal(s2Gapped.gap, true);
+  assert.equal(s2Gapped.oldestCursor, 8);
+  assert.equal(s2Gapped.latestCursor, 12);
+
+  // 全局 since < globalEvictedMaxCursor (7) -> gap: true
   const gapped = await manager.getEvents({ since: 5 });
   assert.equal(gapped.gap, true);
-  assert.equal(gapped.oldestCursor, 8);
+  assert.equal(gapped.oldestCursor, 2);
   assert.equal(gapped.latestCursor, 12);
 
   // 别名 /events + sessionId 过滤 + limit 分页

@@ -34,14 +34,20 @@ function makeWorkspaceFixtures(t) {
 
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  const createdRuntimes = [];
 
-  t.after(() => {
+  t.after(async () => {
+    for (const rt of createdRuntimes) {
+      await rt.dispose().catch(() => {
+        // catch-ok: 测试夹具兜底释放已关闭或残留的 Runtime，确保先于目录删除释放 SQLite 文件锁
+      });
+    }
     if (prevAgentDir === undefined) {
       delete process.env.PI_CODING_AGENT_DIR;
     } else {
       process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   const paths = {
@@ -63,7 +69,7 @@ function makeWorkspaceFixtures(t) {
   };
 
   function createRuntime(extra = {}) {
-    return new DesktopRuntime({
+    const rt = new DesktopRuntime({
       repoRoot,
       defaultCwd: projectA,
       piAgentHomeDir: homeDir,
@@ -79,6 +85,8 @@ function makeWorkspaceFixtures(t) {
       autoStartScheduleRunner: false,
       ...extra
     });
+    createdRuntimes.push(rt);
+    return rt;
   }
 
   return { ...paths, createRuntime };

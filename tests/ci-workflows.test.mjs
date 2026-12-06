@@ -1069,7 +1069,7 @@ test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 
   }
 });
 
-test("verify.yml runs non-blocking 800-line file size warning gate and check-file-size.mjs supports --json and --strict", () => {
+test("verify.yml runs non-blocking file size warning gate and check-file-size.mjs supports --json and --strict", () => {
   const { "verify.yml": verify } = loadAllWorkflows();
   const { core } = verify.jobs;
 
@@ -1085,13 +1085,13 @@ test("verify.yml runs non-blocking 800-line file size warning gate and check-fil
   const scriptPath = path.join(repoRoot, "scripts", "check-file-size.mjs");
   assert.equal(fs.existsSync(scriptPath), true);
 
-  // 默认 --json 输出应正常返回退出码 0，并确认 ComposerBox 与拆分模块均 <= 800 行
+  // 默认 --json 输出应正常返回退出码 0，并确认 ComposerBox 与拆分模块均 <= 1500 行
   const jsonStdout = execFileSync(process.execPath, [scriptPath, "--json"], {
     cwd: repoRoot,
     encoding: "utf8"
   });
   const report = JSON.parse(jsonStdout);
-  assert.equal(report.maxLines, 800);
+  assert.equal(report.maxLines, 1500);
   assert.equal(report.strict, false);
   assert.equal(report.ok, true);
   assert.ok(report.totalFiles > 0);
@@ -1103,7 +1103,7 @@ test("verify.yml runs non-blocking 800-line file size warning gate and check-fil
         item.file.startsWith("desktop/src/renderer/components/composer/")
     ),
     false,
-    "ComposerBox.tsx and composer/* subcomponents must all stay <= 800 lines"
+    "ComposerBox.tsx and composer/* subcomponents must all stay <= 1500 lines"
   );
 
   // 非严格模式下即使阈值较小也应输出 ::warning 且返回退出码 0

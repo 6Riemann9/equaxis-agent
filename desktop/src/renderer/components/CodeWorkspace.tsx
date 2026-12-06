@@ -27,6 +27,7 @@ import {
 } from "../lib/split-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
+import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 import {
   NerdChatStreamIcon,
   NerdCodeWorkspaceIcon,
@@ -678,7 +679,14 @@ export const CodeWorkspace: React.FC = () => {
               : ""
           }`}
         >
-          <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+          <PaneErrorBoundary
+            paneId={paneId}
+            paneTitle={meta.title}
+            isZh={isZh}
+            resetKey={`${paneId}:${activeSessionId ?? ""}`}
+          >
+            <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+          </PaneErrorBoundary>
         </div>
       </div>
     );

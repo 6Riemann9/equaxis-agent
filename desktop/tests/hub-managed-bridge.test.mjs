@@ -228,7 +228,7 @@ rl.on("line", (line) => {
   );
 }
 
-test("EventCursorRingBuffer assigns 1-based monotonic cursors, evicts bounded cap, and flags cursor gaps", () => {
+test("EventCursorRingBuffer assigns 1-based monotonic cursors, isolates per-session partitions, and flags cursor gaps", () => {
   const smallRing = new EventCursorRingBuffer(4);
   assert.equal(smallRing.getLatestCursor(), 0);
   assert.deepEqual(smallRing.getSince(0), {
@@ -239,6 +239,7 @@ test("EventCursorRingBuffer assigns 1-based monotonic cursors, evicts bounded ca
     hasMore: false
   });
 
+  // 交替压入 s-odd (1,3,5,7) 与 s-even (2,4,6)，两分区均未超过单分区上限 4
   for (let i = 1; i <= 7; i += 1) {
     const rec = smallRing.push({
       sessionId: i % 2 === 0 ? "s-even" : "s-odd",
@@ -249,29 +250,37 @@ test("EventCursorRingBuffer assigns 1-based monotonic cursors, evicts bounded ca
     assert.equal(rec.cursor, i);
   }
 
-  assert.equal(smallRing.size, 4);
+  assert.equal(smallRing.size, 7);
   assert.equal(smallRing.getLatestCursor(), 7);
-  assert.equal(smallRing.getOldestCursor(), 4);
+  assert.equal(smallRing.getOldestCursor(), 1);
+  assert.equal(smallRing.getSince(0, "s-odd").gap, false);
+  assert.equal(smallRing.getSince(0, "s-even").gap, false);
 
-  // since === oldestCursor - 1 (3) 时未丢失任何事件
-  const exact = smallRing.getSince(3);
-  assert.equal(exact.gap, false);
-  assert.equal(exact.oldestCursor, 4);
-  assert.equal(exact.latestCursor, 7);
+  // 继续向 s-odd 压入 2 条 (8, 9)，触发 s-odd 单分区淘汰 1, 3 -> 仅留 [5, 7, 8, 9]
+  for (const delta of ["chunk-8", "chunk-9"]) {
+    smallRing.push({ sessionId: "s-odd", type: "text_delta", messageId: "m1", delta });
+  }
+
+  // s-odd 分区精确边界（已淘汰 1,3）：since=3 无 gap，since=2 触发 gap
+  const oddExact = smallRing.getSince(3, "s-odd");
+  assert.equal(oddExact.gap, false);
+  assert.equal(oddExact.oldestCursor, 5);
+  assert.equal(oddExact.latestCursor, 9);
   assert.deepEqual(
-    exact.events.map((e) => e.cursor),
-    [4, 5, 6, 7]
+    oddExact.events.map((e) => e.cursor),
+    [5, 7, 8, 9]
   );
 
-  // since < oldestCursor - 1 (2) 时标记 gap=true
-  const gapped = smallRing.getSince(2);
-  assert.equal(gapped.gap, true);
+  const oddGapped = smallRing.getSince(2, "s-odd");
+  assert.equal(oddGapped.gap, true);
+  assert.equal(oddGapped.oldestCursor, 5);
 
-  // sessionId 精确过滤
-  const evenOnly = smallRing.getSince(3, "s-even");
+  // 与此同时 s-even 未被 s-odd 溢出挤占，完整保留 [2, 4, 6]
+  const evenExact = smallRing.getSince(1, "s-even");
+  assert.equal(evenExact.gap, false);
   assert.deepEqual(
-    evenOnly.events.map((e) => e.cursor),
-    [4, 6]
+    evenExact.events.map((e) => e.cursor),
+    [2, 4, 6]
   );
 
   // 默认容量 2000 条

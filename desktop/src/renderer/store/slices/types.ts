@@ -59,6 +59,7 @@ import type { Locale } from "../../lib/i18n";
 import type { McpAppResourceInput } from "../../lib/mcp-apps";
 import type { QueuedPromptItem } from "../../lib/prompt-queue";
 import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/split-layout";
+import type { SessionMessageWindowMeta } from "../session-retention";
 
 export type RightTab = "diff" | "preview" | "governance" | "file";
 export type ThemeMode = "dark" | "light";
@@ -316,6 +317,8 @@ export interface SessionSlice {
   splitSessionId: string | null;
   sessionMeta: Record<string, SessionMetaOverride>;
   messagesBySession: Record<string, ChatMessage[]>;
+  /** 每个会话当前内存消息窗口的分页与起止偏移元数据 */
+  messageWindowBySession: Record<string, SessionMessageWindowMeta>;
   /** 会话最近访问顺序（队首最久未用，队尾最近使用），供 LRU 淘汰使用 */
   sessionAccessOrder: string[];
   /** 当前处于流式执行中的会话 ID 列表 */
@@ -354,6 +357,18 @@ export interface SessionSlice {
     opts?: { split?: boolean; keepWorkspace?: boolean }
   ) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
+  /** 向上分页拉取指定会话更早的历史消息并从尾部截断以维持内存窗口上限 */
+  loadOlderMessages: (
+    sessionId?: string,
+    opts?: { limit?: number }
+  ) => Promise<{
+    loaded: number;
+    hasMoreBefore: boolean;
+    windowStart: number;
+    totalMessages: number;
+  }>;
+  /** 当内存窗口因向上翻页裁去尾部后，重新恢复到会话最新底部消息窗口 */
+  loadLatestMessagesWindow: (sessionId?: string) => Promise<void>;
   createUnassignedSession: () => Promise<DesktopSessionInfo | null>;
   setSplitSessionId: (sessionId: string | null) => void;
   pinSession: (sessionId: string, pinned?: boolean) => Promise<void>;

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertCircle,
@@ -21,6 +21,10 @@ import {
   PlanConfirmCard,
   SharedToolCard
 } from "./chat/ChatMessageShared";
+import {
+  computeAnchoredScrollTop,
+  LoadOlderMessagesBanner
+} from "./chat/LoadOlderMessagesBanner";
 
 const ThinkingFold: React.FC<{
   thinking: string;
@@ -294,6 +298,7 @@ export const ChatModeView: React.FC = () => {
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
+  const messageWindowBySession = useDesktopStore((s) => s.messageWindowBySession);
   const verbosity = useDesktopStore((s) => s.verbosity);
   const approvals = useDesktopStore((s) => s.approvals);
   const sessionApprovalRules = useDesktopStore((s) => s.sessionApprovalRules);
@@ -303,6 +308,8 @@ export const ChatModeView: React.FC = () => {
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
   const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
+  const loadOlderMessages = useDesktopStore((s) => s.loadOlderMessages);
+  const loadLatestMessagesWindow = useDesktopStore((s) => s.loadLatestMessagesWindow);
   const transcriptWidth = useDesktopStore((s) => s.settings.code.transcriptWidth);
   const defaultTranscriptView = useDesktopStore((s) => s.settings.code.defaultTranscriptView);
   const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
@@ -331,11 +338,22 @@ export const ChatModeView: React.FC = () => {
   );
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
+  const pendingAnchorRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+    firstMsgId?: string;
+    prevLength?: number;
+  } | null>(null);
 
   const messages = useMemo(
     () => (activeSessionId ? messagesBySession[activeSessionId] ?? [] : []),
     [activeSessionId, messagesBySession]
   );
+  const windowMeta = activeSessionId ? messageWindowBySession?.[activeSessionId] : undefined;
+  const hasMoreBefore = Boolean(
+    windowMeta && (windowMeta.hasMoreBefore || windowMeta.windowStart > 0)
+  );
+  const loadingOlder = Boolean(windowMeta?.loadingOlder);
 
   const virtualizer = useVirtualizer({
     count: messages.length,
@@ -350,9 +368,47 @@ export const ChatModeView: React.FC = () => {
   useEffect(() => {
     outerStickRef.current = true;
     outerProgrammaticRef.current = false;
+    pendingAnchorRef.current = null;
     setShowScrollBottom(false);
     setScrollBottomTick((n) => n + 1);
   }, [activeSessionId]);
+
+  useLayoutEffect(() => {
+    const pending = pendingAnchorRef.current;
+    const el = scrollRef.current;
+    if (!pending || !el) return;
+
+    const firstChanged = messages[0]?.id !== pending.firstMsgId;
+    const heightIncreased = el.scrollHeight > pending.scrollHeight;
+    if (!firstChanged && !heightIncreased) return;
+
+    let nextScrollTop = computeAnchoredScrollTop(
+      pending.scrollHeight,
+      el.scrollHeight,
+      pending.scrollTop
+    );
+
+    if (
+      firstChanged &&
+      pending.firstMsgId &&
+      (messages.length <= (pending.prevLength ?? 0) || !heightIncreased)
+    ) {
+      const anchorIndex = messages.findIndex((m) => m.id === pending.firstMsgId);
+      if (anchorIndex > 0) {
+        const anchorEntry = virtualizer.getOffsetForIndex(anchorIndex, "start");
+        const firstEntry = virtualizer.getOffsetForIndex(0, "start");
+        if (anchorEntry && firstEntry) {
+          const prependedDelta = Math.max(0, anchorEntry[0] - firstEntry[0]);
+          nextScrollTop = Math.max(nextScrollTop, pending.scrollTop + prependedDelta);
+        }
+      }
+    }
+
+    outerProgrammaticRef.current = true;
+    el.scrollTop = nextScrollTop;
+    outerLastScrollTopRef.current = el.scrollTop;
+    pendingAnchorRef.current = null;
+  }, [messages, virtualizer]);
 
   // 跟随流式输出滚动到底部
   useEffect(() => {
@@ -376,9 +432,29 @@ export const ChatModeView: React.FC = () => {
     return () => window.cancelAnimationFrame(raf);
   }, [messages, scrollBottomTick, virtualizer]);
 
+  const handleLoadOlder = useCallback(async () => {
+    if (!activeSessionId || !hasMoreBefore || loadingOlder) return;
+    const el = scrollRef.current;
+    if (el) {
+      pendingAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        firstMsgId: messages[0]?.id,
+        prevLength: messages.length
+      };
+    }
+    outerStickRef.current = false;
+    setShowScrollBottom(true);
+    const res = await loadOlderMessages(activeSessionId);
+    if (res.loaded === 0 && pendingAnchorRef.current) {
+      pendingAnchorRef.current = null;
+    }
+  }, [activeSessionId, hasMoreBefore, loadingOlder, messages, loadOlderMessages]);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    const wasProgrammatic = outerProgrammaticRef.current;
     const nextFollow = computeNextAutoFollowState({
       scrollHeight: el.scrollHeight,
       scrollTop: el.scrollTop,
@@ -386,13 +462,22 @@ export const ChatModeView: React.FC = () => {
       currentFollow: outerStickRef.current,
       prevScrollTop: outerLastScrollTopRef.current,
       thresholdPx: 48,
-      isProgrammatic: outerProgrammaticRef.current
+      isProgrammatic: wasProgrammatic
     });
     outerProgrammaticRef.current = false;
     outerLastScrollTopRef.current = el.scrollTop;
     if (nextFollow !== outerStickRef.current) {
       outerStickRef.current = nextFollow;
       setShowScrollBottom(!nextFollow);
+    }
+    if (
+      !wasProgrammatic &&
+      el.scrollTop <= 32 &&
+      !outerStickRef.current &&
+      hasMoreBefore &&
+      !loadingOlder
+    ) {
+      void handleLoadOlder();
     }
   };
 
@@ -407,11 +492,17 @@ export const ChatModeView: React.FC = () => {
     }
   };
 
-  const scrollToBottom = () => {
+  const scrollToBottom = async () => {
+    if (activeSessionId && windowMeta?.hasMoreAfter) {
+      await loadLatestMessagesWindow(activeSessionId);
+    }
     outerStickRef.current = true;
     outerProgrammaticRef.current = true;
-    if (messages.length > 0) {
-      virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+    const latestLen = activeSessionId
+      ? (useDesktopStore.getState().messagesBySession[activeSessionId]?.length ?? messages.length)
+      : messages.length;
+    if (latestLen > 0) {
+      virtualizer.scrollToIndex(latestLen - 1, { align: "end" });
     }
     setShowScrollBottom(false);
     setScrollBottomTick((n) => n + 1);
@@ -465,6 +556,12 @@ export const ChatModeView: React.FC = () => {
         }}
         className="flex-1 overflow-y-auto px-6 [overflow-anchor:none]"
       >
+        <LoadOlderMessagesBanner
+          windowMeta={windowMeta}
+          isZh={isZh}
+          widthClass={widthClass}
+          onLoadOlder={() => void handleLoadOlder()}
+        />
         <div
           style={{
             height: `${virtualizer.getTotalSize()}px`,
@@ -538,7 +635,7 @@ export const ChatModeView: React.FC = () => {
         return (
           <button
             type="button"
-            onClick={scrollToBottom}
+            onClick={() => void scrollToBottom()}
             style={{ boxShadow: "var(--shadow-popover)" }}
             className={`absolute ${bottomClass} left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface)]`}
           >

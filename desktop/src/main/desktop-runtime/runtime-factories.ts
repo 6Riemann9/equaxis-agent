@@ -33,6 +33,8 @@ import {
   type ScheduleExecutionResult
 } from "../schedule-runner.js";
 import type { TeleportService } from "../teleport-service.js";
+import type { SessionIndexService } from "../session-index-service.js";
+import { defaultSessionIndexDbPath } from "../session-index.js";
 import type { VoiceSttDeps } from "../voice-stt-service.js";
 import { readSessionUsageMetricsSafe } from "./notification-helpers.js";
 import type { DesktopRuntimeOptions } from "./types.js";
@@ -53,6 +55,7 @@ export interface ResolvedRuntimePaths {
   userSkillsDir: string;
   projectsFile: string;
   scratchSessionsDir: string;
+  sessionIndexDbPath: string;
   teleportStateDir?: string;
 }
 
@@ -105,6 +108,11 @@ export function resolveRuntimePaths(options: DesktopRuntimeOptions): ResolvedRun
           ? path.join(customStateRoot, "scratch-sessions")
           : defaultScratchSessionsDir())
     ),
+    sessionIndexDbPath:
+      options.sessionIndexDbPath ??
+      (customStateRoot
+        ? path.join(customStateRoot, "session-index.sqlite")
+        : defaultSessionIndexDbPath()),
     teleportStateDir:
       options.teleportStateDir ??
       (customStateRoot ? path.join(customStateRoot, "teleport") : undefined)
@@ -118,6 +126,7 @@ export function createDesktopContextBuilders(deps: {
   pickDirectoryImpl?: () => Promise<string | null>;
   workspaceAuth: WorkspaceAuthManager;
   agentBridge: AgentBridge;
+  sessionIndexService: SessionIndexService;
   nativeClient: NativeClient;
   services: EquaxisServices;
   browserManager: BrowserManager;
@@ -138,7 +147,8 @@ export function createDesktopContextBuilders(deps: {
       piAgentHomeDir: deps.piAgentHomeDir,
       pickDirectoryImpl: deps.pickDirectoryImpl,
       workspaceAuth: deps.workspaceAuth,
-      agentBridge: deps.agentBridge
+      agentBridge: deps.agentBridge,
+      sessionIndexService: deps.sessionIndexService
     }),
     getSettingsOpsContext: () => ({
       repoRoot: deps.repoRoot,

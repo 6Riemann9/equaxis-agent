@@ -6,10 +6,20 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
+import {
+  DEFAULT_MAX_SEARCH_TEXT_LENGTH,
+  SESSION_INDEX_SCHEMA_VERSION,
+  extractMatchSnippet,
+  initializeSessionIndexSchema,
+  querySqliteSessionsFts,
+  scoreAndRankIndexedRecords,
+  type SessionSearchMatchedField
+} from "./session-index-fts.js";
+
+export { DEFAULT_MAX_SEARCH_TEXT_LENGTH, SESSION_INDEX_SCHEMA_VERSION, type SessionSearchMatchedField };
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_MAX_SEARCH_TEXT_LENGTH = 4096;
 const DEFAULT_MAX_FIRST_MESSAGE_LENGTH = 500;
 const DEFAULT_GIT_BRANCH_TTL_MS = 15_000;
 const GIT_BRANCH_TIMEOUT_MS = 2000;
@@ -619,10 +629,6 @@ function isPathWithinDir(
   return normalizeIndexPathKey(path.dirname(path.resolve(candidatePath))) === dirKey;
 }
 
-function escapeSqlLikePattern(term: string): string {
-  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
 function hasNonAsciiCasedLetters(text: string): boolean {
   for (const ch of text) {
     if (ch.charCodeAt(0) > 0x7f && ch.toLowerCase() !== ch.toUpperCase()) {
@@ -660,55 +666,6 @@ function sortRecordsDesc(records: IndexedSessionRecord[]): IndexedSessionRecord[
   });
 }
 
-function scoreAndFilterRecords(
-  records: IndexedSessionRecord[],
-  query: string
-): IndexedSessionRecord[] {
-  const normalized = query.trim().toLowerCase();
-  if (!normalized) return sortRecordsDesc(records);
-  const terms = normalized.split(/\s+/).filter(Boolean);
-  if (terms.length === 0) return sortRecordsDesc(records);
-
-  const scored: Array<{ record: IndexedSessionRecord; score: number; modifiedMs: number }> =
-    [];
-  for (const rec of records) {
-    const nameLower = rec.name.toLowerCase();
-    const firstLower = rec.firstMessage.toLowerCase();
-    const cwdLower = rec.cwd.toLowerCase();
-    const idLower = rec.id.toLowerCase();
-    const searchLower = rec.searchText.toLowerCase();
-    const combined = `${nameLower}\n${firstLower}\n${cwdLower}\n${idLower}\n${searchLower}`;
-
-    if (!terms.every((t) => combined.includes(t))) {
-      continue;
-    }
-
-    let score = 0;
-    if (nameLower.includes(normalized)) score += 100;
-    if (firstLower.includes(normalized)) score += 80;
-    if (searchLower.includes(normalized)) score += 40;
-    for (const term of terms) {
-      if (nameLower.includes(term)) score += 20;
-      if (firstLower.includes(term)) score += 10;
-      if (cwdLower.includes(term) || idLower.includes(term)) score += 5;
-    }
-
-    scored.push({
-      record: rec,
-      score,
-      modifiedMs: toEpochMs(rec.modifiedAt)
-    });
-  }
-
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (b.modifiedMs !== a.modifiedMs) return b.modifiedMs - a.modifiedMs;
-    return a.record.path.localeCompare(b.record.path);
-  });
-
-  return scored.map((item) => item.record);
-}
-
 /**
  * 基于 node:sqlite（WAL 模式）且支持原子持久化 JSON 自动降级的轻量只读会话索引缓存。
  */
@@ -716,6 +673,8 @@ export class SessionIndexStore {
   readonly backend: SessionIndexBackend;
   readonly dbPath: string;
   readonly jsonFallbackPath: string;
+  ftsEnabled = false;
+  schemaVersion = SESSION_INDEX_SCHEMA_VERSION;
 
   private readonly piAgentHomeDir?: string;
   private readonly sessionsRootDir?: string;
@@ -767,31 +726,9 @@ export class SessionIndexStore {
         fs.mkdirSync(path.dirname(path.resolve(this.dbPath)), { recursive: true });
       }
       db = new sqliteMod.DatabaseSync(this.dbPath);
-      db.exec(`
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA busy_timeout = 3000;
-        CREATE TABLE IF NOT EXISTS session_index (
-          path_key TEXT PRIMARY KEY,
-          id TEXT NOT NULL,
-          path TEXT NOT NULL,
-          cwd TEXT NOT NULL,
-          cwd_key TEXT NOT NULL,
-          name TEXT NOT NULL,
-          first_message TEXT NOT NULL,
-          message_count INTEGER NOT NULL,
-          created_at TEXT NOT NULL,
-          modified_at TEXT NOT NULL,
-          modified_ms REAL NOT NULL,
-          file_size_bytes INTEGER NOT NULL,
-          mtime_ms REAL NOT NULL,
-          search_text TEXT NOT NULL,
-          updated_at_ms INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_session_index_cwd_key ON session_index(cwd_key);
-        CREATE INDEX IF NOT EXISTS idx_session_index_modified_ms ON session_index(modified_ms DESC);
-        CREATE INDEX IF NOT EXISTS idx_session_index_id ON session_index(id);
-      `);
+      const schemaInit = initializeSessionIndexSchema(db);
+      this.ftsEnabled = schemaInit.ftsEnabled;
+      this.schemaVersion = schemaInit.schemaVersion;
 
       this.stmts = {
         getMetaByPathKey: db.prepare(
@@ -987,6 +924,25 @@ export class SessionIndexStore {
       this.persistJsonFallback();
     }
     return existed;
+  }
+
+  /** 单事务批量写入会话索引记录（供 Worker 增量回写与性能基准使用） */
+  upsertRecordsBatch(records: IndexedSessionRecord[]): void {
+    this.assertOpen();
+    if (!Array.isArray(records) || records.length === 0) return;
+    if (this.backend === "sqlite" && this.stmts) {
+      const nowMs = Date.now();
+      this.runSqliteMutation(() => {
+        for (const rec of records) {
+          this.upsertSqliteRecord(rec, nowMs);
+        }
+      });
+      return;
+    }
+    for (const rec of records) {
+      this.jsonEntries.set(normalizeIndexPathKey(rec.path), cloneRecord(rec));
+    }
+    this.persistJsonFallback();
   }
 
   private runSqliteMutation(fn: () => void): void {
@@ -1290,11 +1246,15 @@ export class SessionIndexStore {
    */
   listIndexedSessions(options?: {
     cwd?: string;
+    fromMs?: number;
+    toMs?: number;
     limit?: number;
   }): IndexedSessionRecord[] {
     this.assertOpen();
     const cwdTrimmed = options?.cwd?.trim();
     const cwdKey = cwdTrimmed ? normalizeIndexPathKey(cwdTrimmed) : undefined;
+    const fromMs = typeof options?.fromMs === "number" && Number.isFinite(options.fromMs) ? options.fromMs : undefined;
+    const toMs = typeof options?.toMs === "number" && Number.isFinite(options.toMs) ? options.toMs : undefined;
     const limit =
       typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
         ? Math.floor(options.limit)
@@ -1302,9 +1262,7 @@ export class SessionIndexStore {
 
     let items: IndexedSessionRecord[];
     if (this.backend === "sqlite" && this.stmts) {
-      const rows = cwdKey
-        ? this.stmts.listByCwd.all(cwdKey)
-        : this.stmts.listAll.all();
+      const rows = cwdKey ? this.stmts.listByCwd.all(cwdKey) : this.stmts.listAll.all();
       items = rows.map(rowToIndexedRecord);
     } else {
       const all = [...this.jsonEntries.values()];
@@ -1314,21 +1272,36 @@ export class SessionIndexStore {
       items = sortRecordsDesc(filtered).map(cloneRecord);
     }
 
+    if (fromMs !== undefined || toMs !== undefined) {
+      items = items.filter((rec) => {
+        const ms = toEpochMs(rec.modifiedAt);
+        if (fromMs !== undefined && ms < fromMs) return false;
+        if (toMs !== undefined && ms > toMs) return false;
+        return true;
+      });
+    }
     return limit ? items.slice(0, limit) : items;
   }
 
   /**
-   * 基于索引元数据和摘要文本进行跨会话检索（支持多关键词、cwd 过滤与相关性排序）。
+   * 基于 SQLite FTS5 trigram 或主表索引进行跨会话全文检索（支持多关键词、项目、时间范围与相关性排序）。
    */
   searchIndexedSessions(options: {
     query: string;
     cwd?: string;
+    fromMs?: number;
+    toMs?: number;
     limit?: number;
   }): IndexedSessionRecord[] {
     this.assertOpen();
     const rawQuery = typeof options?.query === "string" ? options.query.trim() : "";
     if (!rawQuery) {
-      return this.listIndexedSessions({ cwd: options?.cwd, limit: options?.limit });
+      return this.listIndexedSessions({
+        cwd: options?.cwd,
+        fromMs: options?.fromMs,
+        toMs: options?.toMs,
+        limit: options?.limit
+      });
     }
 
     const cwdTrimmed = options?.cwd?.trim();
@@ -1340,37 +1313,60 @@ export class SessionIndexStore {
 
     let candidates: IndexedSessionRecord[];
     if (this.backend === "sqlite" && this.db && this.stmts) {
-      const terms = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+      const terms = rawQuery.split(/\s+/).filter(Boolean);
       if (terms.length > 0 && !hasNonAsciiCasedLetters(rawQuery)) {
-        const clauses: string[] = [];
-        const params: SqliteParamValue[] = [];
-        if (cwdKey) {
-          clauses.push("cwd_key = ?");
-          params.push(cwdKey);
-        }
-        for (const term of terms) {
-          const pattern = `%${escapeSqlLikePattern(term)}%`;
-          clauses.push(
-            "(lower(search_text) LIKE ? ESCAPE '\\' OR lower(name) LIKE ? ESCAPE '\\' OR lower(first_message) LIKE ? ESCAPE '\\' OR lower(cwd) LIKE ? ESCAPE '\\' OR lower(id) LIKE ? ESCAPE '\\')"
-          );
-          params.push(pattern, pattern, pattern, pattern, pattern);
-        }
-        const sql = `
-          SELECT id, path, cwd, name, first_message, message_count, created_at, modified_at, file_size_bytes, mtime_ms, search_text
-          FROM session_index
-          WHERE ${clauses.join(" AND ")}
-          ORDER BY modified_ms DESC, path ASC
-        `;
-        candidates = this.db.prepare(sql).all(...params).map(rowToIndexedRecord);
+        candidates = querySqliteSessionsFts(this.db, {
+          terms,
+          cwdKey,
+          fromMs: options?.fromMs,
+          toMs: options?.toMs,
+          limit,
+          ftsEnabled: this.ftsEnabled,
+          rowToRecord: rowToIndexedRecord
+        });
       } else {
-        candidates = this.listIndexedSessions({ cwd: options?.cwd });
+        candidates = this.listIndexedSessions({
+          cwd: options?.cwd,
+          fromMs: options?.fromMs,
+          toMs: options?.toMs
+        });
       }
     } else {
-      candidates = this.listIndexedSessions({ cwd: options?.cwd });
+      candidates = this.listIndexedSessions({
+        cwd: options?.cwd,
+        fromMs: options?.fromMs,
+        toMs: options?.toMs
+      });
     }
 
-    const ranked = scoreAndFilterRecords(candidates, rawQuery).map(cloneRecord);
+    const ranked = scoreAndRankIndexedRecords(candidates, rawQuery, toEpochMs).map((x) =>
+      cloneRecord(x.record)
+    );
     return limit ? ranked.slice(0, limit) : ranked;
+  }
+
+  /** 执行全文检索并为每条命中结果附带上下文摘要片段与命中字段标记 */
+  searchIndexedSessionsWithSnippets(options: {
+    query: string;
+    cwd?: string;
+    fromMs?: number;
+    toMs?: number;
+    limit?: number;
+  }): Array<{
+    record: IndexedSessionRecord;
+    snippet: string;
+    matchedField: SessionSearchMatchedField;
+    score: number;
+  }> {
+    const rawQuery = typeof options?.query === "string" ? options.query.trim() : "";
+    const records = this.searchIndexedSessions(options);
+    const rankedWithScore = rawQuery
+      ? scoreAndRankIndexedRecords(records, rawQuery, toEpochMs)
+      : records.map((record, i) => ({ record, score: Math.max(1, records.length - i) }));
+    return rankedWithScore.map(({ record, score }) => {
+      const { snippet, matchedField } = extractMatchSnippet(record, rawQuery);
+      return { record, snippet, matchedField, score };
+    });
   }
 
   /**

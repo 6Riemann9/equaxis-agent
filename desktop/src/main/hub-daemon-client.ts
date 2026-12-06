@@ -19,32 +19,18 @@ import type {
   AgentBackendState
 } from "./agent-backend.js";
 import {
-  DEFAULT_HUB_PORT,
-  EventCursorRingBuffer,
-  HubDaemonClientError,
-  type CursoredAgentEvent,
-  type EventCursorQueryResult,
-  type HubDaemonClientOptions,
-  type HubDaemonStatus,
-  type HubEnsureSessionParams,
-  type HubEnsureSessionResult,
-  type HubEventsPage,
-  type HubSessionApprovalItem,
-  type HubSessionSummary
+  AdaptivePollBackoff, DEFAULT_HUB_PORT, EventCursorRingBuffer, HubDaemonClientError,
+  type AdaptivePollBackoffOptions, type CursoredAgentEvent, type EventCursorQueryResult,
+  type HubDaemonClientOptions, type HubDaemonStatus, type HubEnsureSessionParams,
+  type HubEnsureSessionResult, type HubEventsPage, type HubSessionApprovalItem, type HubSessionSummary
 } from "./hub-daemon-types.js";
 import { resolveRepoRoot } from "./paths.js";
 
-export { DEFAULT_HUB_PORT, EventCursorRingBuffer, HubDaemonClientError };
+export { AdaptivePollBackoff, DEFAULT_HUB_PORT, EventCursorRingBuffer, HubDaemonClientError };
 export type {
-  CursoredAgentEvent,
-  EventCursorQueryResult,
-  HubDaemonClientOptions,
-  HubDaemonStatus,
-  HubEnsureSessionParams,
-  HubEnsureSessionResult,
-  HubEventsPage,
-  HubSessionApprovalItem,
-  HubSessionSummary
+  AdaptivePollBackoffOptions, CursoredAgentEvent, EventCursorQueryResult, HubDaemonClientOptions,
+  HubDaemonStatus, HubEnsureSessionParams, HubEnsureSessionResult, HubEventsPage,
+  HubSessionApprovalItem, HubSessionSummary
 };
 
 const DEFAULT_POLL_INTERVAL_MS = 100;
@@ -722,6 +708,7 @@ export class HubDaemonClient {
 export interface HubDaemonBackendOptions {
   client: HubDaemonClient;
   pollIntervalMs?: number;
+  maxPollIntervalMs?: number;
   initialCursor?: number;
   terminateRemoteOnStop?: boolean;
   onGapDetected?: (info: {
@@ -762,6 +749,9 @@ export class HubDaemonBackend implements AgentBackend {
   private readonly pollIntervalMs: number;
   private readonly terminateRemoteOnStop: boolean;
   private readonly onGapDetected?: HubDaemonBackendOptions["onGapDetected"];
+  private readonly pollBackoff: AdaptivePollBackoff;
+  private lastPollEventCount = 0;
+  private nextPollDueAtMs = 0;
 
   private sessionId = "";
   private cwd = "";
@@ -794,20 +784,17 @@ export class HubDaemonBackend implements AgentBackend {
         : 0;
     this.terminateRemoteOnStop = Boolean(options.terminateRemoteOnStop);
     this.onGapDetected = options.onGapDetected;
+    this.pollBackoff = new AdaptivePollBackoff({ minIntervalMs: this.pollIntervalMs, maxIntervalMs: options.maxPollIntervalMs ?? 2000 });
   }
 
   onEvent(listener: (event: AgentStreamEvent) => void): () => void {
     this.eventListeners.add(listener);
-    return () => {
-      this.eventListeners.delete(listener);
-    };
+    return () => { this.eventListeners.delete(listener); };
   }
 
   onExit(listener: (info: AgentBackendExitEvent) => void): () => void {
     this.exitListeners.add(listener);
-    return () => {
-      this.exitListeners.delete(listener);
-    };
+    return () => { this.exitListeners.delete(listener); };
   }
 
   private emit(event: AgentStreamEvent): void {
@@ -845,11 +832,25 @@ export class HubDaemonBackend implements AgentBackend {
     }
   }
 
-  private scheduleNextPoll(delayMs: number = this.pollIntervalMs): void {
+  getCurrentPollIntervalMs(): number {
+    return this.pollBackoff.currentDelayMs();
+  }
+
+  wakePoll(): void {
+    const resetMs = this.pollBackoff.reset();
+    if (!this.alive || this.detached || this.stopping) return;
+    if (this.pollTimer && this.nextPollDueAtMs - Date.now() > resetMs) {
+      this.scheduleNextPoll(resetMs);
+    }
+  }
+
+  private scheduleNextPoll(delayMs: number = this.pollBackoff.currentDelayMs()): void {
     this.clearPollTimer();
     if (!this.alive || this.detached || this.stopping) return;
+    this.nextPollDueAtMs = Date.now() + delayMs;
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null;
+      this.nextPollDueAtMs = 0;
       void this.pollAndReschedule();
     }, delayMs);
     this.pollTimer.unref?.();
@@ -859,7 +860,10 @@ export class HubDaemonBackend implements AgentBackend {
     if (!this.alive || this.detached || this.stopping) return;
     const hasMore = await this.pollOnce().catch(() => false);
     if (this.alive && !this.detached && !this.stopping) {
-      this.scheduleNextPoll(hasMore ? 0 : this.pollIntervalMs);
+      const active =
+        hasMore || this.isRunning || this.lastPollEventCount > 0 || this.pendingApprovals.size > 0;
+      const nextDelay = hasMore ? 0 : this.pollBackoff.onPollResult({ active });
+      this.scheduleNextPoll(nextDelay);
     }
   }
 
@@ -991,6 +995,7 @@ export class HubDaemonBackend implements AgentBackend {
       if (!page.hasMore && page.latestCursor > this.lastCursor) {
         this.lastCursor = page.latestCursor;
       }
+      this.lastPollEventCount = page.events.length;
       hasMore = Boolean(page.hasMore);
     })();
 
@@ -1052,6 +1057,7 @@ export class HubDaemonBackend implements AgentBackend {
       this.thinkingLevel = ensured.session.thinkingLevel;
     }
 
+    this.pollBackoff.reset();
     if (ensured.reused || this.lastCursor > 0) {
       await this.pollOnce().catch(() => {});
     }
@@ -1129,6 +1135,7 @@ export class HubDaemonBackend implements AgentBackend {
     if (res.disposition === "started") {
       this.isRunning = true;
     }
+    this.wakePoll();
     await this.pollOnce().catch(() => {});
     return {
       disposition: res.disposition ?? "started",
@@ -1138,12 +1145,14 @@ export class HubDaemonBackend implements AgentBackend {
 
   async abort(): Promise<void> {
     if (!this.sessionId) return;
+    this.wakePoll();
     await this.client.abortSession(this.sessionId);
     await this.pollOnce().catch(() => {});
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.permissionMode = mode;
+    this.wakePoll();
     if (this.sessionId && this.alive) {
       await this.client.setSessionMode(this.sessionId, mode);
     }
@@ -1159,6 +1168,7 @@ export class HubDaemonBackend implements AgentBackend {
     if (!this.sessionId || !this.isAlive()) {
       throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
     }
+    this.wakePoll();
     try {
       const updated = await this.client.setSessionModel(this.sessionId, provider, modelId);
       this.model = updated;

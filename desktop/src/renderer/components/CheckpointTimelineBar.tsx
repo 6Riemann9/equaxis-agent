@@ -3,15 +3,20 @@ import { GitCommitHorizontal, History, RefreshCw, RotateCcw, Undo2, X } from "lu
 import type { CheckpointBackend, ShadowCheckpointDiffResult, ShadowCheckpointMeta } from "@shared/rpc/domains/git";
 import { getDesktopClient } from "../lib/client";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { executeCheckpointRestore, formatCheckpointTime, type CheckpointCapableApi } from "./changes/ChangesDiffHelpers";
+import {
+  executeCheckpointRestore, formatCheckpointTime, previewCheckpointRestoreImpact,
+  type CheckpointCapableApi, type CheckpointRestoreMode, type CheckpointRestorePreview
+} from "./changes/ChangesDiffHelpers";
+import { CheckpointRestoreDialog } from "./changes/CheckpointRestoreDialog";
 
-export { executeCheckpointRestore, type CheckpointCapableApi };
+export { executeCheckpointRestore, previewCheckpointRestoreImpact, type CheckpointCapableApi, type CheckpointRestorePreview };
 
 export interface CheckpointTimelineBarProps {
   initialCheckpoints?: ShadowCheckpointMeta[];
   initialBackend?: CheckpointBackend | null;
   initialSelectedId?: string | null;
   initialDiff?: ShadowCheckpointDiffResult | null;
+  initialPendingPreview?: CheckpointRestorePreview | null;
   onRestoreWithConversation?: (checkpoint: ShadowCheckpointMeta) => Promise<void> | void;
   onAfterRestore?: () => Promise<void> | void;
 }
@@ -22,6 +27,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
   initialBackend = null,
   initialSelectedId = null,
   initialDiff = null,
+  initialPendingPreview = null,
   onRestoreWithConversation,
   onAfterRestore
 }) => {
@@ -38,6 +44,8 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
   const [diffResult, setDiffResult] = useState<ShadowCheckpointDiffResult | null>(initialDiff);
   const [loadingList, setLoadingList] = useState(false);
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [pendingPreview, setPendingPreview] = useState<CheckpointRestorePreview | null>(initialPendingPreview);
   const [restoring, setRestoring] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -87,20 +95,41 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
     }
   };
 
-  const handleRestore = async (mode: "code_only" | "code_and_chat") => {
-    if (!cwd || !selectedCheckpoint) return;
+  /** 先执行 dryRun 预览回滚影响，再打开二次确认弹窗 */
+  const handleRequestRestore = async (mode: CheckpointRestoreMode) => {
+    if (!cwd || !selectedCheckpoint || previewing || restoring) return;
+    setPreviewing(true);
+    setErrorMsg(null);
+    try {
+      const { messagesBySession } = useDesktopStore.getState();
+      const preview = await previewCheckpointRestoreImpact({
+        mode, cwd, checkpoint: selectedCheckpoint, api: getDesktopClient() as CheckpointCapableApi,
+        sessionMessages: activeSessionId ? messagesBySession[activeSessionId] : undefined
+      });
+      setPendingPreview(preview);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  /** 用户在确认弹窗点击确认后，关闭弹窗并执行实质回滚 */
+  const handleConfirmRestore = async () => {
+    if (!cwd || !pendingPreview || restoring) return;
+    const { mode, checkpoint } = pendingPreview;
+    setPendingPreview(null);
     setRestoring(true);
     setErrorMsg(null);
     try {
+      const { activeSessionPath } = useDesktopStore.getState();
       const res = await executeCheckpointRestore({
-        mode, cwd, checkpoint: selectedCheckpoint, api: getDesktopClient() as CheckpointCapableApi,
-        activeSessionId, refreshGit, refreshFileTree, onRestoreWithConversation
+        mode, cwd, checkpoint, api: getDesktopClient() as CheckpointCapableApi,
+        activeSessionId, activeSessionPath, refreshGit, refreshFileTree, onRestoreWithConversation
       });
-      setStatusNote(
-        isZh
-          ? `已回滚至 ${selectedCheckpoint.label || selectedCheckpoint.id}（恢复 ${res.restoredCount} 项，清理 ${res.deletedCount} 项）`
-          : `Restored to ${selectedCheckpoint.label || selectedCheckpoint.id} (${res.restoredCount} restored, ${res.deletedCount} deleted)`
-      );
+      setStatusNote(isZh
+        ? `已回滚至 ${checkpoint.label || checkpoint.id}（恢复 ${res.restoredCount} 项，清理 ${res.deletedCount} 项）`
+        : `Restored to ${checkpoint.label || checkpoint.id} (${res.restoredCount} restored, ${res.deletedCount} deleted)`);
       await loadCheckpoints();
       if (onAfterRestore) await onAfterRestore();
     } catch (err) {
@@ -169,16 +198,16 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <button
-                type="button" data-testid="checkpoint-restore-code-btn" disabled={restoring}
-                onClick={() => void handleRestore("code_only")}
+                type="button" data-testid="checkpoint-restore-code-btn" disabled={restoring || previewing}
+                onClick={() => void handleRequestRestore("code_only")}
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:brightness-95 disabled:opacity-50"
               >
                 <RotateCcw className="h-3 w-3 text-[var(--status-warn)]" />
                 <span>{isZh ? "仅回滚代码" : "Restore Code Only"}</span>
               </button>
               <button
-                type="button" data-testid="checkpoint-restore-sync-btn" disabled={restoring}
-                onClick={() => void handleRestore("code_and_chat")}
+                type="button" data-testid="checkpoint-restore-sync-btn" disabled={restoring || previewing}
+                onClick={() => void handleRequestRestore("code_and_chat")}
                 className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
                 <Undo2 className="h-3 w-3" />
@@ -193,9 +222,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
             </div>
           </div>
           {loadingDiff ? (
-            <div className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">
-              {isZh ? "正在计算快照 Diff..." : "Computing checkpoint diff..."}
-            </div>
+            <div className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">{isZh ? "正在计算快照 Diff..." : "Computing checkpoint diff..."}</div>
           ) : diffResult ? (
             <div className="mt-1.5 space-y-1.5">
               <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -217,16 +244,9 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
         </div>
       )}
 
-      {statusNote && (
-        <div data-testid="checkpoint-status-banner" className="mt-1.5 rounded bg-[var(--status-ok-soft)] px-2 py-1 text-[10.5px] text-[var(--status-ok)]">
-          {statusNote}
-        </div>
-      )}
-      {errorMsg && (
-        <div className="mt-1.5 rounded bg-[var(--status-danger-soft)] px-2 py-1 text-[10.5px] text-[var(--status-danger)]">
-          {errorMsg}
-        </div>
-      )}
+      {statusNote && <div data-testid="checkpoint-status-banner" className="mt-1.5 rounded bg-[var(--status-ok-soft)] px-2 py-1 text-[10.5px] text-[var(--status-ok)]">{statusNote}</div>}
+      {errorMsg && <div className="mt-1.5 rounded bg-[var(--status-danger-soft)] px-2 py-1 text-[10.5px] text-[var(--status-danger)]">{errorMsg}</div>}
+      <CheckpointRestoreDialog preview={pendingPreview} isZh={isZh} restoring={restoring} onCancel={() => setPendingPreview(null)} onConfirm={() => void handleConfirmRestore()} />
     </section>
   );
 };

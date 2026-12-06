@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Command, FileCode2, Search, Zap } from "lucide-react";
-import type { FileSearchMatch } from "@shared/protocol";
+import { Command, FileCode2, History, MessageSquare, Search, Zap } from "lucide-react";
+import type { FileSearchMatch, SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
@@ -35,9 +35,13 @@ export const CommandPalette: React.FC = () => {
   const cyclePermissionMode = useDesktopStore((s) => s.cyclePermissionMode);
   const compactSession = useDesktopStore((s) => s.compactSession);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const selectSession = useDesktopStore((s) => s.selectSession);
 
+  const [paletteMode, setPaletteMode] = useState<"files" | "sessions">("files");
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState<FileSearchMatch[]>([]);
+  const [sessionHits, setSessionHits] = useState<SessionSearchHit[]>([]);
+  const [searchMeta, setSearchMeta] = useState<{ elapsedMs: number; ftsEnabled: boolean } | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [totalScanned, setTotalScanned] = useState<number>(0);
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -51,6 +55,16 @@ export const CommandPalette: React.FC = () => {
         label: translate(locale, "cmdNewSession"),
         shortcut: formatShortcutForDisplay(shortcuts.newSession) || undefined,
         run: () => createSession().then(() => undefined)
+      },
+      {
+        id: "search-sessions",
+        label: locale === "zh" ? "搜索历史会话正文 (FTS5 全文检索)" : "Search session history (FTS5 full-text)",
+        run: () => {
+          setPaletteMode("sessions");
+          setQuery("");
+          setSelectedIdx(0);
+          window.requestAnimationFrame(() => inputRef.current?.focus());
+        }
       },
       {
         id: "code-review",
@@ -213,25 +227,65 @@ export const CommandPalette: React.FC = () => {
   );
 
   const isCommandMode = query.trimStart().startsWith(">");
-  const cleanQuery = isCommandMode ? query.trimStart().slice(1).trim() : query.trim();
+  const isAtSessionPrefix = query.trimStart().startsWith("@");
+  const isSessionMode = !isCommandMode && (paletteMode === "sessions" || isAtSessionPrefix);
+  const cleanQuery = isCommandMode
+    ? query.trimStart().slice(1).trim()
+    : isAtSessionPrefix
+      ? query.trimStart().slice(1).trim()
+      : query.trim();
 
   const filteredCommands = useMemo(() => {
+    if (isSessionMode) return [];
     if (!cleanQuery && !isCommandMode) return commands.slice(0, 6);
     const q = cleanQuery.toLowerCase();
     return commands.filter(
       (c) => c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)
     );
-  }, [cleanQuery, commands, isCommandMode]);
+  }, [cleanQuery, commands, isCommandMode, isSessionMode]);
 
   useEffect(() => {
     if (!open) return;
+    setPaletteMode("files");
     setQuery("");
+    setSessionHits([]);
+    setSearchMeta(null);
     setSelectedIdx(0);
     window.requestAnimationFrame(() => inputRef.current?.focus());
   }, [open]);
 
   useEffect(() => {
-    if (!open || !cwd || isCommandMode) {
+    if (!open || !isSessionMode) {
+      if (!isSessionMode) {
+        setSessionHits([]);
+        setSearchMeta(null);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void getDesktopClient()
+        .sessionsSearch({ query: cleanQuery, limit: 20 })
+        .then((res) => {
+          if (cancelled) return;
+          setSessionHits(Array.isArray(res?.hits) ? res.hits : []);
+          setSearchMeta({ elapsedMs: Number(res?.elapsedMs ?? 0), ftsEnabled: Boolean(res?.ftsEnabled) });
+          setSelectedIdx(0);
+        })
+        .catch(() => {
+          // catch-ok: 命令面板异步检索异常时保持空状态兜底
+        });
+    }, 100);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, cleanQuery, isSessionMode]);
+
+  useEffect(() => {
+    if (!open || !cwd || isCommandMode || isSessionMode) {
       setMatches([]);
       setElapsedMs(null);
       return;
@@ -248,14 +302,16 @@ export const CommandPalette: React.FC = () => {
           setTotalScanned(res.totalScanned);
           setSelectedIdx(0);
         })
-        .catch(() => undefined);
+        .catch(() => {
+          // catch-ok: 文件搜索请求竞态或工作区未就绪时忽略旧响应
+        });
     }, 30);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, cwd, cleanQuery, isCommandMode]);
+  }, [open, cwd, cleanQuery, isCommandMode, isSessionMode]);
 
   useEffect(() => {
     itemRefs.current[selectedIdx]?.scrollIntoView({ block: "nearest" });
@@ -265,17 +321,28 @@ export const CommandPalette: React.FC = () => {
 
   type Entry =
     | { kind: "file"; match: FileSearchMatch }
+    | { kind: "session"; hit: SessionSearchHit }
     | { kind: "cmd"; cmd: PaletteCommand };
 
-  const entries: Entry[] = [
-    ...(!isCommandMode ? matches.map((match) => ({ kind: "file" as const, match })) : []),
-    ...filteredCommands.map((cmd) => ({ kind: "cmd" as const, cmd }))
-  ];
+  const entries: Entry[] = isSessionMode
+    ? sessionHits.map((hit) => ({ kind: "session" as const, hit }))
+    : [
+        ...(!isCommandMode ? matches.map((match) => ({ kind: "file" as const, match })) : []),
+        ...filteredCommands.map((cmd) => ({ kind: "cmd" as const, cmd }))
+      ];
 
   const executeEntry = async (entry: Entry | undefined) => {
     if (!entry) return;
+    if (entry.kind === "cmd" && entry.cmd.id === "search-sessions") {
+      await entry.cmd.run();
+      return;
+    }
     setOpen(false);
-    if (entry.kind === "file") {
+    if (entry.kind === "session") {
+      setSidebarView("sessions");
+      setTopMode("code");
+      await selectSession(entry.hit.session);
+    } else if (entry.kind === "file") {
       setSidebarView("sessions");
       setTopMode("code");
       await openFileEditor(entry.match.relPath);
@@ -317,7 +384,11 @@ export const CommandPalette: React.FC = () => {
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
-          <Search className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+          {isSessionMode ? (
+            <History className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+          ) : (
+            <Search className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+          )}
           <input
             ref={inputRef}
             value={query}
@@ -326,19 +397,113 @@ export const CommandPalette: React.FC = () => {
               setSelectedIdx(0);
             }}
             onKeyDown={handleKeyDown}
-            placeholder={translate(locale, "palettePlaceholder")}
+            placeholder={
+              isSessionMode
+                ? locale === "zh"
+                  ? "输入关键词全文检索历史会话标题、首句或对话正文..."
+                  : "Search session titles and conversation text (FTS5)..."
+                : translate(locale, "palettePlaceholder")
+            }
             className="flex-1 bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
           />
-          {elapsedMs !== null && (
+          <div className="flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] p-0.5 text-[11px]">
+            <button
+              type="button"
+              data-testid="palette-mode-files"
+              onClick={() => {
+                setPaletteMode("files");
+                setSelectedIdx(0);
+                inputRef.current?.focus();
+              }}
+              className={`rounded-md px-2 py-0.5 transition-colors ${
+                !isSessionMode
+                  ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {locale === "zh" ? "文件" : "Files"}
+            </button>
+            <button
+              type="button"
+              data-testid="palette-mode-sessions"
+              onClick={() => {
+                setPaletteMode("sessions");
+                setSelectedIdx(0);
+                inputRef.current?.focus();
+              }}
+              className={`rounded-md px-2 py-0.5 transition-colors ${
+                isSessionMode
+                  ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {locale === "zh" ? "会话" : "Sessions"}
+            </button>
+          </div>
+          {!isSessionMode && elapsedMs !== null && (
             <span className="tabular-nums inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)]">
               <Zap className="h-3 w-3" />
               {elapsedMs.toFixed(1)}ms ({totalScanned})
             </span>
           )}
+          {isSessionMode && searchMeta !== null && (
+            <span className="tabular-nums inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)]">
+              <Zap className="h-3 w-3" />
+              {searchMeta.elapsedMs.toFixed(1)}ms {searchMeta.ftsEnabled ? "FTS5" : "Index"}
+            </span>
+          )}
         </div>
 
         <div className="max-h-[55vh] overflow-y-auto p-2">
-          {!isCommandMode && matches.length > 0 && (
+          {isSessionMode && sessionHits.length > 0 && (
+            <div className="mb-2">
+              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                {locale === "zh" ? `匹配会话 (${sessionHits.length})` : `Matching sessions (${sessionHits.length})`}
+              </div>
+              {sessionHits.map((hit, idx) => {
+                const selected = idx === selectedIdx;
+                const s = hit.session;
+                const projectLabel =
+                  s.registeredProjectName ||
+                  (s.cwd ? s.cwd.split(/[/\\]/).filter(Boolean).pop() : "") ||
+                  (locale === "zh" ? "未分配" : "Unassigned");
+                return (
+                  <button
+                    key={s.id}
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    data-testid="palette-session-hit"
+                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onClick={() => void executeEntry({ kind: "session", hit })}
+                    className={`flex w-full flex-col gap-0.5 rounded-md px-2.5 py-2 text-left transition-colors ${
+                      selected
+                        ? "eq-active-anchor bg-[var(--bg-active)] text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[12px]">
+                      <span className="flex min-w-0 items-center gap-2 font-medium text-[var(--text-primary)]">
+                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                        <span className="truncate">{s.name || s.id}</span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                        {projectLabel} · {s.messageCount} msgs
+                      </span>
+                    </div>
+                    {hit.snippet && (
+                      <div className="truncate pl-5.5 text-[11px] text-[var(--text-muted)]">
+                        {hit.snippet}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {!isSessionMode && !isCommandMode && matches.length > 0 && (
             <div className="mb-2">
               <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 {translate(locale, "paletteFilesHeader")}
@@ -419,8 +584,14 @@ export const CommandPalette: React.FC = () => {
         </div>
 
         <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-4 py-1.5 text-[10.5px] text-[var(--text-muted)]">
-          <span>{translate(locale, "paletteTip")}</span>
-          <span className="font-mono">Rust fs.search</span>
+          <span>
+            {isSessionMode
+              ? locale === "zh"
+                ? "↑↓ 选择会话 · Enter 跳转对话 · @ 直达会话搜索 · > 命令"
+                : "↑↓ Navigate · Enter Open session · @ Sessions · > Commands"
+              : translate(locale, "paletteTip")}
+          </span>
+          <span className="font-mono">{isSessionMode ? "SQLite FTS5" : "Rust fs.search"}</span>
         </div>
       </div>
     </div>

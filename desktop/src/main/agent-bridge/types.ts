@@ -116,6 +116,8 @@ export interface ManagedSessionRuntime {
   inFlightPrompts: number;
   currentModelLabel?: string;
   thinkingLevel?: string;
+  /** 最近一次活跃（构建、事件回流、发送消息或读取会话）时间戳 */
+  lastActiveAtMs: number;
 }
 
 export interface ProxyRuntimeConfig {
@@ -164,4 +166,14 @@ export interface AgentBridgeOptions {
   hubClient?: HubDaemonClient;
   resolveManagedHubOptions?: () => { enabled: boolean; detachOnQuit: boolean };
   eventBufferSize?: number;
+  /** 空闲会话 Runtime 超时回收阈值（毫秒），默认 15 分钟；<= 0 关闭按 TTL 回收 */
+  idleTtlMs?: number;
+  /** 并发活跃 Runtime 上限（超出按 LRU 回收空闲子进程），默认 6；<= 0 不限上限 */
+  maxActiveRuntimes?: number;
+  /** 后台空闲扫表周期（毫秒），默认 60 秒；<= 0 不启动周期定时器 */
+  runtimeSweepIntervalMs?: number;
+  /** 自定义受保护会话判定钩子（返回 true 时跳过空闲淘汰） */
+  isSessionProtected?: (sessionId: string) => boolean;
+  /** 测试可注入时间源（默认 Date.now） */
+  nowImpl?: () => number;
 }

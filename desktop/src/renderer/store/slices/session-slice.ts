@@ -20,11 +20,8 @@ import { clearSessionQueueFromMap } from "../../lib/prompt-queue";
 import { playNotificationSound } from "../../lib/sound";
 import { collectPanes, insertPane } from "../../lib/split-layout";
 import {
-  pruneSessionCaches,
   removeSessionAccess,
-  touchSessionAccess,
-  trimSessionMessages,
-  trimSessionToolCards
+  touchSessionAccess
 } from "../session-retention";
 import { persistPaneLayout } from "./layout-slice";
 import {
@@ -33,8 +30,11 @@ import {
   filterApprovalsForSession
 } from "./session-helpers";
 import {
-  applyDeltaOpToMessages,
+  addStreamingId,
+  commitBufferedDeltaBatch,
   commitSessionCacheUpdate,
+  createSessionWindowActions,
+  removeStreamingId,
   type BufferedDeltaOp
 } from "./session-cache-helpers";
 import { createPromptQueueActions } from "./session-queue-actions";
@@ -121,16 +121,6 @@ export function findStaleStreamingSessionIds(
 
 // 流式增量合并与会话缓存提交辅助函数已抽离至 ./session-cache-helpers.ts
 
-function addStreamingId(list: readonly string[], sessionId: string): string[] {
-  if (!sessionId || list.includes(sessionId)) return list as string[];
-  return [...list, sessionId];
-}
-
-function removeStreamingId(list: readonly string[], sessionId: string): string[] {
-  if (!sessionId || !list.includes(sessionId)) return list as string[];
-  return list.filter((id) => id !== sessionId);
-}
-
 export { commitSessionCacheUpdate } from "./session-cache-helpers";
 /** 创建会话管理、有界缓存淘汰、Agent 流式事件节流与 SideChat Slice */
 export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) => {
@@ -148,6 +138,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
   const manuallyAbortedSessions = new Set<string>();
   const flushingQueueSessions = new Set<string>();
   const promptQueueActions = createPromptQueueActions(set, get, manuallyAbortedSessions, flushingQueueSessions, approvalSessionById);
+  const sessionWindowActions = createSessionWindowActions(set, get);
   let streamingWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let streamingWatchdogInFlight = false;
 
@@ -369,36 +360,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       }
     }
 
-    set((state) => {
-      let nextMessagesBySession = { ...state.messagesBySession };
-      let nextAccessOrder = state.sessionAccessOrder;
-      let nextStreamingIds = state.streamingSessionIds;
-
-      for (const [sid, sessionOps] of opsBySession.entries()) {
-        let msgs: ChatMessage[] = nextMessagesBySession[sid] ?? [];
-        for (const op of sessionOps) {
-          msgs = applyDeltaOpToMessages(msgs, op);
-        }
-        nextMessagesBySession[sid] = trimSessionToolCards(trimSessionMessages(msgs));
-        nextStreamingIds = addStreamingId(nextStreamingIds, sid);
-        nextAccessOrder = touchSessionAccess(nextAccessOrder, sid);
-      }
-
-      const pruned = pruneSessionCaches({
-        messagesBySession: nextMessagesBySession,
-        accessOrder: nextAccessOrder,
-        activeSessionId: state.activeSessionId,
-        splitSessionId: state.splitSessionId,
-        streamingSessionIds: nextStreamingIds,
-        sessions: state.sessions
-      });
-
-      return {
-        messagesBySession: pruned.messagesBySession,
-        sessionAccessOrder: pruned.accessOrder,
-        streamingSessionIds: nextStreamingIds
-      };
-    });
+    set((state) => commitBufferedDeltaBatch(state, opsBySession));
   };
 
   /**
@@ -533,6 +495,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     splitSessionId: null,
     sessionMeta: {},
     messagesBySession: {},
+    messageWindowBySession: {},
     sessionAccessOrder: [],
     streamingSessionIds: [],
     queuedPromptsBySession: {},
@@ -703,7 +666,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             paneLayout: nextLayout,
             openPanes: collectPanes(nextLayout),
             messagesBySession: cache.messagesBySession,
-            sessionAccessOrder: cache.sessionAccessOrder
+            sessionAccessOrder: cache.sessionAccessOrder,
+            messageWindowBySession: cache.messageWindowBySession
           };
         });
 
@@ -719,12 +683,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
               sessionId: detail.session.id,
               messages: detail.messages,
               preserveNonEmptyMemory: true,
+              windowMode: "replace",
               touch: true,
               prune: true
             });
             return {
               messagesBySession: cache.messagesBySession,
-              sessionAccessOrder: cache.sessionAccessOrder
+              sessionAccessOrder: cache.sessionAccessOrder,
+              messageWindowBySession: cache.messageWindowBySession
             };
           });
         } catch {
@@ -777,7 +743,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           executionEnv: meta?.env ?? state.executionEnv,
           selectedSshHost: meta?.sshHost ?? state.selectedSshHost,
           messagesBySession: cache.messagesBySession,
-          sessionAccessOrder: cache.sessionAccessOrder
+          sessionAccessOrder: cache.sessionAccessOrder,
+          messageWindowBySession: cache.messageWindowBySession
         };
       });
 
@@ -857,12 +824,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             sessionId: detail.session.id,
             messages: detail.messages,
             preserveNonEmptyMemory: true,
+            windowMode: "replace",
             touch: true,
             prune: true
           });
           return {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
+            messageWindowBySession: cache.messageWindowBySession,
             activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
             thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
             permissionMode: detail.session.permissionMode ?? state.permissionMode
@@ -902,12 +871,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
               sessionId: detail.session.id,
               messages: detail.messages,
               preserveNonEmptyMemory: true,
+              windowMode: "replace",
               touch: true,
               prune: true
             });
             return {
               messagesBySession: cache.messagesBySession,
-              sessionAccessOrder: cache.sessionAccessOrder
+              sessionAccessOrder: cache.sessionAccessOrder,
+              messageWindowBySession: cache.messageWindowBySession
             };
           });
         })
@@ -1033,6 +1004,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           state,
           sessionId: detail.session.id,
           messages: detail.messages,
+          windowMode: "replace",
           touch: true,
           prune: true,
           activeSessionId: detail.session.id,
@@ -1046,6 +1018,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           sidebarView: "sessions",
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
+          messageWindowBySession: cache.messageWindowBySession,
           activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
           thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
           cwd: targetCwd || state.cwd,
@@ -1081,6 +1054,9 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       lastEventAtBySession.delete(sessionId);
       explicitSessionPermissionModes.delete(sessionId);
       manuallyAbortedSessions.delete(sessionId);
+      if (get().messageWindowBySession?.[sessionId]?.hasMoreAfter) {
+        await get().loadLatestMessagesWindow(sessionId);
+      }
       flushingQueueSessions.delete(sessionId);
       const res = await getDesktopClient().sessionsDelete({ sessionIds: [sessionId] });
       if (!res.deletedIds.includes(sessionId)) {
@@ -1092,11 +1068,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         delete nextMeta[sessionId];
         const nextMessages = { ...state.messagesBySession };
         delete nextMessages[sessionId];
+        const nextWindow = { ...(state.messageWindowBySession ?? {}) };
+        delete nextWindow[sessionId];
         const isRemovingActive = state.activeSessionId === sessionId;
         return {
           sessions: state.sessions.filter((s) => s.id !== sessionId),
           sessionMeta: nextMeta,
           messagesBySession: nextMessages,
+          messageWindowBySession: nextWindow,
           queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
           sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
           streamingSessionIds: removeStreamingId(state.streamingSessionIds, sessionId),
@@ -1112,6 +1091,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       syncStreamingWatchdog();
       void get().refreshProjects();
     },
+
+    ...sessionWindowActions,
 
     createUnassignedSession: async () => {
       flushPendingDeltas();
@@ -1131,6 +1112,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           state,
           sessionId: detail.session.id,
           messages: detail.messages,
+          windowMode: "replace",
           touch: true,
           prune: true,
           activeSessionId: detail.session.id,
@@ -1145,6 +1127,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           settingsOpen: false,
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
+          messageWindowBySession: cache.messageWindowBySession,
           activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
           thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel
         };
@@ -1266,6 +1249,9 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         }
       }
       manuallyAbortedSessions.delete(sessionId);
+      if (get().messageWindowBySession?.[sessionId]?.hasMoreAfter) {
+        await get().loadLatestMessagesWindow(sessionId);
+      }
 
       const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
       const wasRunning = Boolean(
@@ -1310,6 +1296,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           state,
           sessionId: sessionId!,
           messages: [...(state.messagesBySession[sessionId!] ?? []), userMessage],
+          windowMode: "append",
           touch: true,
           prune: true,
           streamingSessionIds: nextStreamingIds,
@@ -1318,6 +1305,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         return {
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
+          messageWindowBySession: cache.messageWindowBySession,
           streamingSessionIds: nextStreamingIds,
           sessions: nextSessions,
           reviewComments: overrideComments ? state.reviewComments : []
@@ -1354,6 +1342,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             state,
             sessionId: sessionId!,
             messages: nextMsgs,
+            windowMode: "append",
             touch: true,
             prune: true,
             streamingSessionIds: nextStreamingIds,
@@ -1362,6 +1351,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           return {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
+            messageWindowBySession: cache.messageWindowBySession,
             streamingSessionIds: nextStreamingIds,
             sessions: nextSessions,
             permissionNotice: reasonText
@@ -1431,6 +1421,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             state,
             sessionId,
             messages: settledMessages,
+            windowMode: "append",
             touch: true,
             prune: true,
             streamingSessionIds: nextStreamingIds,
@@ -1440,7 +1431,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             sessions: nextSessions,
             streamingSessionIds: nextStreamingIds,
             messagesBySession: cache.messagesBySession,
-            sessionAccessOrder: cache.sessionAccessOrder
+            sessionAccessOrder: cache.sessionAccessOrder,
+            messageWindowBySession: cache.messageWindowBySession
           };
         });
         syncStreamingWatchdog();
@@ -1775,6 +1767,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           state,
           sessionId,
           messages: isMessageUpdate ? nextMessages : undefined,
+          windowMode: "append",
           touch: shouldTouch,
           prune: true,
           streamingSessionIds: nextStreamingIds,
@@ -1784,6 +1777,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         return {
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
+          messageWindowBySession: cache.messageWindowBySession,
           streamingSessionIds: nextStreamingIds,
           sessions: nextSessions,
           ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {}),

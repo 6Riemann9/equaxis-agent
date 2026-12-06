@@ -44,6 +44,7 @@ export interface RuntimeCoordinatorContext {
   authorizedSessionPaths: Set<string>;
   sessionModels: Map<string, { provider: string; modelId: string }>;
   sessionThinkingLevels: Map<string, string>;
+  sessionFiles: Map<string, string>;
   emit: (event: AgentStreamEvent) => void;
   createBackendForSession: (
     backendKind: string,
@@ -56,6 +57,10 @@ export interface RuntimeCoordinatorContext {
   getHubClientIfCreated: () => HubDaemonClient | undefined;
   hasHubClient: () => boolean;
   getOrCreateHubClient: () => HubDaemonClient;
+  nowMs: () => number;
+  isSessionProtected: (sessionId: string) => boolean;
+  maxActiveRuntimes: number;
+  idleTtlMs: number;
 }
 
 export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, string | undefined> {
@@ -103,6 +108,9 @@ export async function stopRuntimeEntry(
   runtime: ManagedSessionRuntime,
   terminateRemote: boolean = true
 ): Promise<void> {
+  if (runtime.sessionFile) {
+    ctx.sessionFiles.set(runtime.sessionId, runtime.sessionFile);
+  }
   const wasRunning = runtime.isRunning;
   runtime.unsubscribeEvents();
   runtime.unsubscribeExit();
@@ -115,6 +123,105 @@ export async function stopRuntimeEntry(
       ctx.emit({ sessionId: runtime.sessionId, type: "status", isRunning: false });
     }
   }
+}
+
+export interface EvictIdleRuntimesOptions {
+  excludeSessionIds?: Iterable<string>;
+  reason?: "ttl" | "capacity" | "manual";
+}
+
+function isRuntimeEvictionProtected(
+  ctx: RuntimeCoordinatorContext,
+  runtime: ManagedSessionRuntime,
+  excludeSet: Set<string>
+): boolean {
+  if (excludeSet.has(runtime.sessionId)) return true;
+  if (runtime.isRunning || runtime.inFlightPrompts > 0) return true;
+  if ((runtime.backend.getPendingApprovals?.() ?? []).length > 0) return true;
+  if (ctx.isSessionProtected(runtime.sessionId)) return true;
+  return false;
+}
+
+/**
+ * 按 TTL 与 LRU 策略回收空闲会话 Runtime（跳过运行中、待审批与受保护活跃会话）。
+ * 停机时使用 `terminateRemote = false`，仅回收本地子进程/订阅，不终结托管中的 Hub 远端会话。
+ */
+export async function evictIdleRuntimesOperation(
+  ctx: RuntimeCoordinatorContext,
+  options?: EvictIdleRuntimesOptions
+): Promise<string[]> {
+  const now = ctx.nowMs();
+  const excludeSet = new Set(options?.excludeSessionIds ?? []);
+  const toEvict = new Map<string, ManagedSessionRuntime>();
+
+  if (ctx.idleTtlMs > 0) {
+    for (const runtime of ctx.runtimes.values()) {
+      if (
+        now - runtime.lastActiveAtMs >= ctx.idleTtlMs &&
+        !isRuntimeEvictionProtected(ctx, runtime, excludeSet)
+      ) {
+        toEvict.set(runtime.sessionId, runtime);
+      }
+    }
+  }
+
+  if (ctx.maxActiveRuntimes > 0) {
+    const remainingCount = ctx.runtimes.size - toEvict.size;
+    if (remainingCount > ctx.maxActiveRuntimes) {
+      const candidates = [...ctx.runtimes.values()]
+        .filter(
+          (runtime) =>
+            !toEvict.has(runtime.sessionId) && !isRuntimeEvictionProtected(ctx, runtime, excludeSet)
+        )
+        .sort((a, b) => a.lastActiveAtMs - b.lastActiveAtMs);
+      const excess = remainingCount - ctx.maxActiveRuntimes;
+      for (const candidate of candidates.slice(0, excess)) {
+        toEvict.set(candidate.sessionId, candidate);
+      }
+    }
+  }
+
+  if (toEvict.size === 0) return [];
+
+  const evictedIds: string[] = [];
+  const stopTasks: Promise<void>[] = [];
+  for (const [sessionId, runtime] of toEvict) {
+    if (ctx.runtimes.get(sessionId) !== runtime) continue;
+    ctx.runtimes.delete(sessionId);
+    if (runtime.sessionFile) {
+      ctx.sessionFiles.set(sessionId, runtime.sessionFile);
+    }
+    evictedIds.push(sessionId);
+
+    const prevStop = ctx.stoppingRuntimes.get(sessionId);
+    const stopPromise = (async () => {
+      if (prevStop) {
+        await prevStop.catch((err) => {
+          console.warn(
+            "[agent-bridge] previous stop promise failed before LRU eviction:",
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      }
+      await stopRuntimeEntry(ctx, runtime, false).catch((err) => {
+        console.warn(
+          "[agent-bridge] idle runtime eviction stop failed:",
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    })();
+    ctx.stoppingRuntimes.set(sessionId, stopPromise);
+    stopTasks.push(
+      stopPromise.finally(() => {
+        if (ctx.stoppingRuntimes.get(sessionId) === stopPromise) {
+          ctx.stoppingRuntimes.delete(sessionId);
+        }
+      })
+    );
+  }
+
+  await Promise.all(stopTasks);
+  return evictedIds;
 }
 
 export function schedulePendingRestartTeardown(
@@ -164,16 +271,24 @@ async function createRuntimeInternal(
     cliPath: ctx.cliPathOverride
   });
 
+  const resolvedSessionFile =
+    params.sessionFile ??
+    ctx.sessionFiles.get(params.sessionId) ??
+    ctx.inMemorySessions.get(params.sessionId)?.path;
+  if (resolvedSessionFile) {
+    ctx.sessionFiles.set(params.sessionId, resolvedSessionFile);
+  }
+
   const backendEnv = buildBackendEnv(params);
   const targetModel = params.model ?? ctx.sessionModels.get(params.sessionId);
   const targetThinking = params.thinkingLevel ?? ctx.sessionThinkingLevels.get(params.sessionId);
 
-  const nowIsoStr = new Date().toISOString();
-  const nowMs = Date.now();
+  const nowMs = ctx.nowMs();
+  const nowIsoStr = new Date(nowMs).toISOString();
   const runtime: ManagedSessionRuntime = {
     sessionId: params.sessionId,
     cwd: resolvedCwd,
-    sessionFile: params.sessionFile,
+    sessionFile: resolvedSessionFile,
     backendKind: params.backendKind,
     backend,
     unsubscribeEvents: () => {},
@@ -198,17 +313,19 @@ async function createRuntimeInternal(
       targetModel?.provider && targetModel?.modelId
         ? `${targetModel.provider}/${targetModel.modelId}`
         : undefined,
-    thinkingLevel: targetThinking
+    thinkingLevel: targetThinking,
+    lastActiveAtMs: nowMs
   };
 
   runtime.unsubscribeEvents = backend.onEvent((ev) => {
+    runtime.lastActiveAtMs = ctx.nowMs();
     if (ev.type === "status") {
       const nextRunning = Boolean(ev.isRunning);
       if (nextRunning && !runtime.isRunning) {
-        runtime.runStartedAtMs = Date.now();
+        runtime.runStartedAtMs = ctx.nowMs();
       } else if (!nextRunning && runtime.isRunning) {
         if (runtime.runStartedAtMs) {
-          runtime.lastRunElapsedMs = Math.max(0, Date.now() - runtime.runStartedAtMs);
+          runtime.lastRunElapsedMs = Math.max(0, ctx.nowMs() - runtime.runStartedAtMs);
         }
         runtime.runStartedAtMs = null;
       }
@@ -220,6 +337,7 @@ async function createRuntimeInternal(
             if (ctx.runtimes.get(params.sessionId) !== runtime) return;
             if (st?.sessionFile) {
               runtime.sessionFile = st.sessionFile;
+              ctx.sessionFiles.set(params.sessionId, st.sessionFile);
               ctx.authorizedSessionPaths.add(path.resolve(st.sessionFile));
               const mem = ctx.inMemorySessions.get(params.sessionId);
               if (mem) {
@@ -255,7 +373,7 @@ async function createRuntimeInternal(
     await backend.start({
       sessionId: params.sessionId,
       cwd: resolvedCwd,
-      sessionFile: params.sessionFile,
+      sessionFile: resolvedSessionFile,
       permissionMode: params.permissionMode,
       model: targetModel,
       thinkingLevel: targetThinking,
@@ -270,6 +388,7 @@ async function createRuntimeInternal(
   }
 
   ctx.runtimes.set(params.sessionId, runtime);
+  await evictIdleRuntimesOperation(ctx, { excludeSessionIds: [params.sessionId], reason: "capacity" });
   return runtime;
 }
 
@@ -299,6 +418,7 @@ export async function ensureRuntimeOperation(
     const inFlight = await ctx.startingRuntimes.get(params.sessionId)!;
     if (matchesConfig(inFlight)) {
       inFlight.permissionMode = params.permissionMode;
+      inFlight.lastActiveAtMs = ctx.nowMs();
       return inFlight;
     }
     if (matchesImmediateConfig(inFlight) && inFlight.isRunning) {
@@ -319,6 +439,7 @@ export async function ensureRuntimeOperation(
   const existing = ctx.runtimes.get(params.sessionId);
   if (existing && matchesConfig(existing)) {
     existing.permissionMode = params.permissionMode;
+    existing.lastActiveAtMs = ctx.nowMs();
     return existing;
   }
   if (existing && matchesImmediateConfig(existing) && existing.isRunning) {

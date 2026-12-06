@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import type {
   AgentStreamEvent,
@@ -11,6 +10,12 @@ import type {
   PromptImageAttachment,
   SessionApprovalRuleItem,
   SessionDetailPayload,
+  SessionForkParams,
+  SessionForkResult,
+  SessionReadRangeParams,
+  SessionReadRangeResult,
+  SessionRewindParams,
+  SessionRewindResult,
   SlashCommandItem
 } from "../shared/protocol.js";
 import { AcpAdapter } from "./acp-adapter.js";
@@ -44,10 +49,19 @@ import {
   setPermissionModeOperation
 } from "./agent-bridge/prompt-runner.js";
 import {
+  agentAbortOperation,
+  agentCompactOperation,
+  agentSetModelOperation,
+  agentSetThinkingLevelOperation,
+  resolveDefaultPermissionModeOperation
+} from "./agent-bridge/runtime-controls.js";
+import {
   disposeRuntimesOperation,
   ensureRuntimeOperation,
+  evictIdleRuntimesOperation,
   schedulePendingRestartTeardown,
   stopSessionRuntimeOperation,
+  type EvictIdleRuntimesOptions,
   type RuntimeCoordinatorContext
 } from "./agent-bridge/runtime-coordinator.js";
 import {
@@ -55,6 +69,21 @@ import {
   sessionsListOperation,
   sessionsReadOperation
 } from "./agent-bridge/session-helpers.js";
+import {
+  clearSessionReadRangeCache,
+  extractEntryTimestampMs,
+  extractProjectionMessagesWithEntryId,
+  parseSessionJsonlContent,
+  parseSessionJsonlFile,
+  repairParentChain,
+  resolveAuthorizedSessionTarget,
+  sessionForkOperation,
+  sessionRewindOperation,
+  sessionsReadRangeOperation,
+  truncateEntriesAfterIndex,
+  truncateEntriesByTimestamp,
+  type SessionRewindForkContext
+} from "./agent-bridge/session-rewind-fork.js";
 import type {
   AgentBridgeOptions,
   BackgroundApprovalItem,
@@ -65,7 +94,7 @@ import type {
   PiCodingAgentWithSessions
 } from "./agent-bridge/types.js";
 import { defaultConnectorPoliciesPath } from "./desktop-extras.js";
-import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
+import { defaultSettingsPath } from "./desktop-settings.js";
 import type { EquaxisServices } from "./equaxis-services.js";
 import {
   EventCursorRingBuffer,
@@ -84,11 +113,20 @@ import {
 } from "./settings/shared.js";
 
 export {
+  clearSessionReadRangeCache,
   computeRuntimeConfigSignature,
+  extractEntryTimestampMs,
+  extractProjectionMessagesWithEntryId,
   formatToolOutput,
   mapSessionMessagesToChat,
+  parseSessionJsonlContent,
+  parseSessionJsonlFile,
+  repairParentChain,
+  resolveAuthorizedSessionTarget,
   sanitizePromptImages,
   stopRpcClientSafe,
+  truncateEntriesAfterIndex,
+  truncateEntriesByTimestamp,
   validateExecutionEnv,
   validateSshHost,
   type AgentBackend,
@@ -102,15 +140,6 @@ export {
   type CursoredAgentEvent,
   type EventCursorQueryResult
 };
-
-const VALID_PERMISSION_MODES = new Set<PermissionMode>([
-  "default",
-  "acceptEdits",
-  "plan",
-  "auto",
-  "dontAsk",
-  "bypass"
-]);
 
 /**
  * 桌面端 Agent 会话桥接层：基于 `AgentBackend` 统一边界，默认经 `PiRpcAdapter`
@@ -132,6 +161,9 @@ export class AgentBridge {
   private readonly sessionExecutionEnvs = new Map<string, ExecutionEnv>();
   private readonly sessionSshHosts = new Map<string, string | undefined>();
   private readonly sessionBackendKinds = new Map<string, string>();
+  private readonly sessionFiles = new Map<string, string>();
+  private readonly protectedSessionIds = new Set<string>();
+  private activeViewedSessionId: string | null = null;
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
   private readonly mcpServersFile: string;
@@ -155,6 +187,12 @@ export class AgentBridge {
   private hubClientInstance?: HubDaemonClient;
   private readonly eventBuffer: EventCursorRingBuffer;
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
+  private readonly idleTtlMs: number;
+  private readonly maxActiveRuntimes: number;
+  private readonly runtimeSweepIntervalMs: number;
+  private readonly isSessionProtectedHook?: (sessionId: string) => boolean;
+  private readonly nowImpl: () => number;
+  private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private piModulePromise: Promise<PiCodingAgentWithSessions> | null = null;
 
   constructor(options: AgentBridgeOptions) {
@@ -181,6 +219,26 @@ export class AgentBridge {
     this.resolveManagedHubOptionsHook = options.resolveManagedHubOptions;
     this.hubClientInstance = options.hubClient;
     this.eventBuffer = new EventCursorRingBuffer(options.eventBufferSize);
+    this.idleTtlMs = options.idleTtlMs ?? 15 * 60_000;
+    this.maxActiveRuntimes = options.maxActiveRuntimes ?? 6;
+    this.runtimeSweepIntervalMs = options.runtimeSweepIntervalMs ?? 60_000;
+    this.isSessionProtectedHook = options.isSessionProtected;
+    this.nowImpl = options.nowImpl ?? (() => Date.now());
+
+    if (
+      this.runtimeSweepIntervalMs > 0 &&
+      (this.idleTtlMs > 0 || this.maxActiveRuntimes > 0)
+    ) {
+      this.idleSweepTimer = setInterval(() => {
+        void this.evictIdleRuntimes().catch((err) => {
+          console.warn(
+            "[agent-bridge] periodic idle runtime sweep failed:",
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      }, this.runtimeSweepIntervalMs);
+      this.idleSweepTimer.unref?.();
+    }
 
     if (options.backendFactories) {
       for (const [kind, factory] of Object.entries(options.backendFactories)) {
@@ -231,6 +289,7 @@ export class AgentBridge {
       authorizedSessionPaths: this.authorizedSessionPaths,
       sessionModels: this.sessionModels,
       sessionThinkingLevels: this.sessionThinkingLevels,
+      sessionFiles: this.sessionFiles,
       emit: (event) => this.emit(event),
       createBackendForSession: (kind, ctx) => this.createBackendForSession(kind, ctx),
       repoRoot: this.repoRoot,
@@ -239,8 +298,55 @@ export class AgentBridge {
       resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
       getHubClientIfCreated: () => this.hubClientInstance,
       hasHubClient: () => Boolean(this.hubClientInstance),
-      getOrCreateHubClient: () => this.getOrCreateHubClient()
+      getOrCreateHubClient: () => this.getOrCreateHubClient(),
+      nowMs: () => this.nowImpl(),
+      isSessionProtected: (sessionId) => this.isSessionProtected(sessionId),
+      maxActiveRuntimes: this.maxActiveRuntimes,
+      idleTtlMs: this.idleTtlMs
     };
+  }
+
+  private isSessionProtected(sessionId: string): boolean {
+    if (sessionId && sessionId === this.activeViewedSessionId) return true;
+    if (this.protectedSessionIds.has(sessionId)) return true;
+    if (this.isSessionProtectedHook?.(sessionId)) return true;
+    return false;
+  }
+
+  private recordActiveSessionView(detail: SessionDetailPayload | undefined): void {
+    const sid = detail?.session?.id;
+    if (!sid) return;
+    this.activeViewedSessionId = sid;
+    if (detail.session.path) {
+      this.sessionFiles.set(sid, detail.session.path);
+    }
+    const runtime = this.runtimes.get(sid);
+    if (runtime) {
+      runtime.lastActiveAtMs = this.nowImpl();
+    }
+  }
+
+  /** 设置当前显式受保护（例如分屏/视图驻留）的会话 ID 集合，防止空闲回收误杀 */
+  setProtectedSessionIds(sessionIds: Iterable<string>): void {
+    this.protectedSessionIds.clear();
+    for (const id of sessionIds) {
+      if (id) this.protectedSessionIds.add(id);
+    }
+  }
+
+  /** 手动执行一次空闲 Runtime 清理（按 idleTtlMs 与 maxActiveRuntimes LRU 策略） */
+  async evictIdleRuntimes(options?: EvictIdleRuntimesOptions): Promise<string[]> {
+    return await evictIdleRuntimesOperation(this.getRuntimeCoordinatorContext(), options);
+  }
+
+  /** 返回当前驻留的活跃 Runtime 数量 */
+  getActiveRuntimeCount(): number {
+    return this.runtimes.size;
+  }
+
+  /** 返回当前驻留的活跃会话 ID 列表 */
+  getActiveRuntimeIds(): string[] {
+    return [...this.runtimes.keys()];
   }
 
   registerBackendFactory(kind: string, factory: AgentBackendFactory): void {
@@ -337,36 +443,11 @@ export class AgentBridge {
   }
 
   resolveDefaultPermissionMode(cwd?: string, cache?: Map<string, PermissionMode>): PermissionMode {
-    const cacheKey = cwd ? path.resolve(cwd) : undefined;
-    if (cacheKey && cache?.has(cacheKey)) {
-      return cache.get(cacheKey)!;
-    }
-    const settings = readDesktopSettings(this.settingsFile);
-    const allowBypass = this.services.isSandboxed() && Boolean(settings.code.allowBypassInSandbox);
-    const isAllowed = (val: unknown): val is PermissionMode =>
-      typeof val === "string" &&
-      VALID_PERMISSION_MODES.has(val as PermissionMode) &&
-      (val !== "bypass" || allowBypass);
-
-    let resolved: PermissionMode | undefined;
-    if (cacheKey) {
-      const cfgPath = path.join(cacheKey, ".pi", "equaxis.json");
-      if (fs.existsSync(cfgPath)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { desktop?: { defaultPermissionMode?: unknown } };
-          const projMode = parsed?.desktop?.defaultPermissionMode;
-          if (isAllowed(projMode)) resolved = projMode;
-        } catch (err) {
-          console.warn("[agent-bridge] invalid .pi/equaxis.json permission config:", err instanceof Error ? err.message : String(err));
-        }
-      }
-    }
-    if (!resolved && isAllowed(settings.code.defaultPermissionMode)) {
-      resolved = settings.code.defaultPermissionMode;
-    }
-    const finalMode = resolved ?? "default";
-    if (cacheKey && cache) cache.set(cacheKey, finalMode);
-    return finalMode;
+    return resolveDefaultPermissionModeOperation(
+      { settingsFile: this.settingsFile, services: this.services },
+      cwd,
+      cache
+    );
   }
 
   getSessionPermissionMode(sessionId: string, cwd?: string, cache?: Map<string, PermissionMode>): PermissionMode {
@@ -416,7 +497,7 @@ export class AgentBridge {
     sessionPath: string;
     permissionMode?: PermissionMode;
   }): Promise<SessionDetailPayload> {
-    return await sessionsReadOperation(
+    const detail = await sessionsReadOperation(
       {
         loadPiModule: () => this.loadPiModule(),
         nativeClient: this.nativeClient,
@@ -429,6 +510,36 @@ export class AgentBridge {
       },
       params
     );
+    this.recordActiveSessionView(detail);
+    return detail;
+  }
+
+  private getSessionRewindForkContext(): SessionRewindForkContext {
+    return {
+      loadPiModule: () => this.loadPiModule(),
+      inMemorySessions: this.inMemorySessions,
+      authorizedSessionPaths: this.authorizedSessionPaths,
+      sessionFiles: this.sessionFiles,
+      sessionModes: this.sessionModes,
+      getSessionPermissionMode: (id, cwd, cache) => this.getSessionPermissionMode(id, cwd, cache),
+      stopSessionRuntime: (sessionId) => this.stopSessionRuntime(sessionId),
+      sessionsRead: (params) => this.sessionsRead(params)
+    };
+  }
+
+  /** 按索引或回溯游标分段读取会话历史消息 */
+  async sessionsReadRange(params: SessionReadRangeParams): Promise<SessionReadRangeResult> {
+    return await sessionsReadRangeOperation(this.getSessionRewindForkContext(), params);
+  }
+
+  /** 将指定会话 `.jsonl` 历史持久化回滚到目标消息或时间戳之前 */
+  async sessionRewind(params: SessionRewindParams): Promise<SessionRewindResult> {
+    return await sessionRewindOperation(this.getSessionRewindForkContext(), params);
+  }
+
+  /** 从源会话当前有效分支或指定节点分叉创建独立新会话 */
+  async sessionFork(params: SessionForkParams): Promise<SessionForkResult> {
+    return await sessionForkOperation(this.getSessionRewindForkContext(), params);
   }
 
   async sessionsCreate(params: {
@@ -440,7 +551,7 @@ export class AgentBridge {
     sshHost?: string;
     backendKind?: AgentBackendKind | string;
   }): Promise<SessionDetailPayload> {
-    return await sessionsCreateOperation(
+    const detail = await sessionsCreateOperation(
       {
         repoRoot: this.repoRoot,
         piAgentHomeDir: this.piAgentHomeDir,
@@ -458,6 +569,8 @@ export class AgentBridge {
       },
       params
     );
+    this.recordActiveSessionView(detail);
+    return detail;
   }
 
   getPendingApprovals(cwd?: string): ApprovalItem[] {
@@ -557,7 +670,7 @@ export class AgentBridge {
     await ensureRuntimeOperation(this.getRuntimeCoordinatorContext(), {
       sessionId: params.sessionId,
       cwd: params.cwd,
-      sessionFile: params.sessionFile,
+      sessionFile: params.sessionFile ?? this.sessionFiles.get(params.sessionId),
       backendKind: "hub",
       permissionMode,
       executionEnv,
@@ -575,32 +688,20 @@ export class AgentBridge {
   }
 
   async agentAbort(params: { sessionId: string }): Promise<void> {
-    const runtime = this.runtimes.get(params.sessionId);
-    if (runtime) {
-      await runtime.backend.abort();
-      return;
-    }
-    if (this.resolveManagedHubConfig().enabled || this.hubClientInstance) {
-      try {
-        const client = this.getOrCreateHubClient();
-        if (this.hubClientInstance || (await client.isRunning())) {
-          await client.abortSession(params.sessionId);
-        }
-      } catch {
-        return;
-      }
-    }
+    await agentAbortOperation(
+      {
+        runtimes: this.runtimes,
+        nowMs: () => this.nowImpl(),
+        resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
+        hasHubClient: () => Boolean(this.hubClientInstance),
+        getOrCreateHubClient: () => this.getOrCreateHubClient()
+      },
+      params
+    );
   }
 
   async agentCompact(params: { sessionId: string; customInstructions?: string }): Promise<void> {
-    const runtime = this.runtimes.get(params.sessionId);
-    if (!runtime) {
-      throw new Error("Session has no active agent process to compact");
-    }
-    if (!runtime.backend.compact) {
-      throw new Error(`Agent backend "${runtime.backendKind}" does not support compaction`);
-    }
-    await runtime.backend.compact(params.customInstructions);
+    await agentCompactOperation({ runtimes: this.runtimes, nowMs: () => this.nowImpl() }, params);
   }
 
   async agentSetModel(params: {
@@ -608,60 +709,25 @@ export class AgentBridge {
     provider: string;
     modelId: string;
   }): Promise<void> {
-    const prevModel = this.sessionModels.get(params.sessionId);
-    const runtime = this.runtimes.get(params.sessionId);
-    if (runtime) {
-      if (!runtime.backend.setModel) {
-        if (runtime.backend.isAlive()) {
-          throw new Error(
-            `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换模型，请新建会话以应用新模型`
-          );
-        }
-      } else {
-        try {
-          await runtime.backend.setModel(params.provider, params.modelId);
-          runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
-        } catch (err) {
-          if (prevModel) {
-            this.sessionModels.set(params.sessionId, prevModel);
-          } else {
-            this.sessionModels.delete(params.sessionId);
-          }
-          throw err;
-        }
-      }
-    }
-    this.sessionModels.set(params.sessionId, {
-      provider: params.provider,
-      modelId: params.modelId
-    });
+    await agentSetModelOperation(
+      {
+        runtimes: this.runtimes,
+        sessionModels: this.sessionModels,
+        nowMs: () => this.nowImpl()
+      },
+      params
+    );
   }
 
   async agentSetThinkingLevel(params: { sessionId: string; level: string }): Promise<void> {
-    const prevLevel = this.sessionThinkingLevels.get(params.sessionId);
-    const runtime = this.runtimes.get(params.sessionId);
-    if (runtime) {
-      if (!runtime.backend.setThinkingLevel) {
-        if (runtime.backend.isAlive()) {
-          throw new Error(
-            `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换思考深度，请新建会话以应用新设置`
-          );
-        }
-      } else {
-        try {
-          await runtime.backend.setThinkingLevel(params.level);
-          runtime.thinkingLevel = params.level;
-        } catch (err) {
-          if (prevLevel !== undefined) {
-            this.sessionThinkingLevels.set(params.sessionId, prevLevel);
-          } else {
-            this.sessionThinkingLevels.delete(params.sessionId);
-          }
-          throw err;
-        }
-      }
-    }
-    this.sessionThinkingLevels.set(params.sessionId, params.level);
+    await agentSetThinkingLevelOperation(
+      {
+        runtimes: this.runtimes,
+        sessionThinkingLevels: this.sessionThinkingLevels,
+        nowMs: () => this.nowImpl()
+      },
+      params
+    );
   }
 
   async modelsList(opts?: { cwd?: string }): Promise<ModelDescriptor[]> {
@@ -716,6 +782,11 @@ export class AgentBridge {
     this.sessionExecutionEnvs.delete(sessionId);
     this.sessionSshHosts.delete(sessionId);
     this.sessionBackendKinds.delete(sessionId);
+    this.sessionFiles.delete(sessionId);
+    this.protectedSessionIds.delete(sessionId);
+    if (this.activeViewedSessionId === sessionId) {
+      this.activeViewedSessionId = null;
+    }
   }
 
   updateSessionPathAndCwd(
@@ -727,7 +798,9 @@ export class AgentBridge {
     if (oldPath) {
       this.authorizedSessionPaths.delete(path.resolve(oldPath));
     }
-    this.authorizedSessionPaths.add(path.resolve(newPath));
+    const resolvedNewPath = path.resolve(newPath);
+    this.authorizedSessionPaths.add(resolvedNewPath);
+    this.sessionFiles.set(sessionId, resolvedNewPath);
     const inMem = this.inMemorySessions.get(sessionId);
     if (inMem) {
       inMem.path = path.resolve(newPath);
@@ -770,6 +843,10 @@ export class AgentBridge {
   }
 
   async dispose(options?: { detachOnly?: boolean }): Promise<void> {
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
     await disposeRuntimesOperation(this.getRuntimeCoordinatorContext(), options);
   }
 }

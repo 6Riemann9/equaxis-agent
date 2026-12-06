@@ -334,7 +334,7 @@ export const SystemTab: React.FC = () => {
           downloadingUpdate={downloadingUpdate}
           installingUpdate={installingUpdate}
           canOpenExternal={Boolean(api.openExternal)}
-          canOpenPath={Boolean(api.openPath)}
+          canOpenPath={Boolean(api.isElectron && api.openPath)}
           formatBytes={formatBytes}
           onDownloadUpdate={() => void handleDownloadUpdate()}
           onInstallUpdate={() => void handleInstallUpdate()}
@@ -512,14 +512,16 @@ export const SystemTab: React.FC = () => {
                     <span className="tabular-nums font-mono text-[var(--text-secondary)]">
                       {formatBytes(bucket.bytes)}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void api.openPath?.(bucket.path)}
-                      title={isZh ? "打开位置" : "Open folder"}
-                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                    </button>
+                    {api.isElectron && typeof api.openPath === "function" && (
+                      <button
+                        type="button"
+                        onClick={() => void api.openPath?.(bucket.path)}
+                        title={isZh ? "打开位置" : "Open folder"}
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -1552,19 +1554,21 @@ export const DeveloperTab: React.FC = () => {
               >
                 {isZh ? "复检" : "Re-run"}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const dir = mcpData?.userConfigPath
-                    ? mcpData.userConfigPath.replace(/[/\\][^/\\]+$/, "")
-                    : "";
-                  if (dir) void api.openPath?.(dir);
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                <span>~/.equaxis</span>
-              </button>
+              {api.isElectron && typeof api.openPath === "function" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const dir = mcpData?.userConfigPath
+                      ? mcpData.userConfigPath.replace(/[/\\][^/\\]+$/, "")
+                      : "";
+                    if (dir) void api.openPath?.(dir);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>~/.equaxis</span>
+                </button>
+              )}
             </div>
           }
         />

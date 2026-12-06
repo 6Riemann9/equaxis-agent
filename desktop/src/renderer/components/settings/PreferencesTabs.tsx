@@ -1651,25 +1651,22 @@ export const CoworkTab: React.FC = () => {
           description={
             <span>
               {isZh ? "持久化产物与调度结果存放路径：" : "Artifacts and scheduled task files stored at "}
-              <button
-                type="button"
-                onClick={() => void api.openPath?.(settings.cowork.artifactsDir)}
-                className="font-mono text-[var(--accent-primary)] underline underline-offset-2 hover:text-[var(--accent-hover)]"
-              >
-                {settings.cowork.artifactsDir || "~/.equaxis/cowork"}
-              </button>
+              {api.isElectron && typeof api.openPath === "function" ? (
+                <button type="button" onClick={() => void api.openPath?.(settings.cowork.artifactsDir)} className="font-mono text-[var(--accent-primary)] underline underline-offset-2 hover:text-[var(--accent-hover)]">
+                  {settings.cowork.artifactsDir || "~/.equaxis/cowork"}
+                </button>
+              ) : (
+                <span className="font-mono text-[var(--text-secondary)]">{settings.cowork.artifactsDir || "~/.equaxis/cowork"}</span>
+              )}
             </span>
           }
           control={
             <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void api.openPath?.(settings.cowork.artifactsDir)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                <span>{isZh ? "打开" : "Open"}</span>
-              </button>
+              {api.isElectron && typeof api.openPath === "function" && (
+                <button type="button" onClick={() => void api.openPath?.(settings.cowork.artifactsDir)} className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                  <FolderOpen className="h-3.5 w-3.5" /><span>{isZh ? "打开" : "Open"}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleChangeArtifactsDir()}
@@ -1712,14 +1709,11 @@ export const CoworkTab: React.FC = () => {
                     <span className="truncate font-mono text-[var(--text-primary)]">{folder}</span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => void api.openPath?.(folder)}
-                      title={isZh ? "打开目录" : "Open"}
-                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                    </button>
+                    {api.isElectron && typeof api.openPath === "function" && (
+                      <button type="button" onClick={() => void api.openPath?.(folder)} title={isZh ? "打开目录" : "Open"} className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleRemoveTrustedFolder(folder)}

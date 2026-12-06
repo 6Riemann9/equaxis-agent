@@ -5,13 +5,20 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-session-retention-"));
+const uiCacheBase = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(uiCacheBase, { recursive: true });
+const uiCacheDir = fs.mkdtempSync(path.join(uiCacheBase, `equaxis-retention-ui-${process.pid}-`));
 
 let retentionPromise = null;
 let storeModPromise = null;
+let bannerModPromise = null;
+let cacheHelpersPromise = null;
 
 async function loadRetentionModule() {
   if (!retentionPromise) {
@@ -70,12 +77,68 @@ async function loadStoreModule(mockApi) {
   return await storeModPromise;
 }
 
+async function loadBannerModule() {
+  if (!bannerModPromise) {
+    bannerModPromise = (async () => {
+      const outdir = path.join(uiCacheDir, "banner");
+      fs.mkdirSync(outdir, { recursive: true });
+      await build({
+        entryPoints: [
+          path.join(desktopRoot, "src", "renderer", "components", "chat", "LoadOlderMessagesBanner.tsx")
+        ],
+        outdir,
+        outExtension: { ".js": ".mjs" },
+        bundle: true,
+        splitting: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        external: ["react", "react/*", "react-dom", "react-dom/*"],
+        logLevel: "silent"
+      });
+      return await import(pathToFileURL(path.join(outdir, "LoadOlderMessagesBanner.mjs")).href);
+    })();
+  }
+  return await bannerModPromise;
+}
+
+async function loadCacheHelpersModule() {
+  if (!cacheHelpersPromise) {
+    cacheHelpersPromise = (async () => {
+      const outdir = path.join(tmpCacheDir, "cache-helpers");
+      fs.mkdirSync(outdir, { recursive: true });
+      await build({
+        entryPoints: [
+          path.join(desktopRoot, "src", "renderer", "store", "slices", "session-cache-helpers.ts")
+        ],
+        outdir,
+        outExtension: { ".js": ".mjs" },
+        bundle: true,
+        splitting: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        logLevel: "silent"
+      });
+      return await import(pathToFileURL(path.join(outdir, "session-cache-helpers.mjs")).href);
+    })();
+  }
+  return await cacheHelpersPromise;
+}
+
 after(() => {
   delete globalThis.window;
   try {
     fs.rmSync(tmpCacheDir, { recursive: true, force: true });
   } catch {
-    // 尽力清理临时目录
+    // catch-ok: 尽力清理系统临时测试目录
+  }
+  try {
+    fs.rmSync(uiCacheDir, { recursive: true, force: true });
+  } catch {
+    // catch-ok: 尽力清理 node_modules/.cache 下临时产物目录
   }
 });
 
@@ -493,4 +556,384 @@ test("useDesktopStore preserves metadata on eviction, reloads via sessionsRead w
 
   // 等待 agent_end 的防抖刷新定时器自然落盘完成，避免测试结束后遗留异步活动
   await new Promise((resolve) => setTimeout(resolve, 320));
+});
+
+test("computeTrimmedWindowMeta & mergeOlderMessagesWindow 精准维护滑动窗口与去重截断", async () => {
+  const { mod } = await loadRetentionModule();
+  assert.equal(mod.DEFAULT_OLDER_MESSAGES_PAGE_SIZE, 100);
+
+  // replace 模式计算尾部窗口
+  const replaced = mod.computeTrimmedWindowMeta({
+    rawLength: 650,
+    keptLength: 400,
+    mode: "replace"
+  });
+  assert.deepEqual(replaced, {
+    windowStart: 250,
+    totalMessages: 650,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
+
+  // append 模式在未脱离尾部时递增 totalMessages 与 windowStart
+  const appended = mod.computeTrimmedWindowMeta({
+    rawLength: 402,
+    keptLength: 400,
+    prevMeta: replaced,
+    mode: "append"
+  });
+  assert.deepEqual(appended, {
+    windowStart: 252,
+    totalMessages: 652,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
+
+  // append 模式脱离尾部（hasMoreAfter=true）时不丢失尾部截断标记
+  const detachedAppend = mod.computeTrimmedWindowMeta({
+    rawLength: 401,
+    keptLength: 400,
+    prevMeta: {
+      windowStart: 100,
+      totalMessages: 650,
+      hasMoreBefore: true,
+      hasMoreAfter: true
+    },
+    mode: "append"
+  });
+  assert.deepEqual(detachedAppend, {
+    windowStart: 101,
+    totalMessages: 650,
+    hasMoreBefore: true,
+    hasMoreAfter: true
+  });
+
+  // mergeOlderMessagesWindow：ID 去重并从尾部截断，同时保护尾部流式消息
+  const current = [
+    makeMessage("m4"),
+    makeMessage("m5"),
+    makeMessage("m6", { streaming: true })
+  ];
+  const older = [
+    makeMessage("m1"),
+    makeMessage("m2"),
+    makeMessage("m2"), // 重复
+    makeMessage("m3"),
+    makeMessage("m4") // 与 current 重叠
+  ];
+  const merged = mod.mergeOlderMessagesWindow({
+    currentMessages: current,
+    olderMessages: older,
+    olderOffset: 0,
+    totalMessages: 6,
+    maxMessages: 4
+  });
+  assert.equal(merged.prependedCount, 3);
+  assert.deepEqual(
+    merged.messages.map((m) => m.id),
+    ["m1", "m2", "m3", "m6"]
+  );
+  assert.deepEqual(merged.meta, {
+    windowStart: 0,
+    totalMessages: 6,
+    hasMoreBefore: false,
+    hasMoreAfter: true,
+    loadingOlder: false
+  });
+});
+
+test("650 条消息会话无断层向上翻页直达第 1 条（index 0），全程遵守 400 条内存上限并支持回到底部", async () => {
+  const totalCount = 650;
+  const allMessages = Array.from({ length: totalCount }, (_, i) =>
+    makeMessage(`long-msg-${i}`, { role: i % 2 === 0 ? "user" : "assistant" })
+  );
+  const longSession = makeSessionInfo("long-650", "/repo/long", {
+    messageCount: totalCount,
+    firstMessage: "long-msg-0"
+  });
+
+  const rangeCalls = [];
+  let shouldFailRangeOnce = false;
+  const baseApi = createMockDesktopApi([], [longSession]);
+  const mockApi = {
+    ...baseApi,
+    sessionsRead: async () => ({
+      session: longSession,
+      messages: allMessages
+    }),
+    sessionsReadRange: async ({ sessionId, sessionPath, beforeIndex, limit }) => {
+      rangeCalls.push({ sessionId, sessionPath, beforeIndex, limit });
+      if (shouldFailRangeOnce) {
+        shouldFailRangeOnce = false;
+        throw new Error("模拟读取分页失败");
+      }
+      const end = Math.max(0, Math.min(totalCount, beforeIndex ?? totalCount));
+      const size = Math.max(1, limit ?? 100);
+      const offset = Math.max(0, end - size);
+      const slice = allMessages.slice(offset, end);
+      return {
+        sessionId,
+        sessionPath,
+        messages: slice,
+        offset,
+        limit: size,
+        totalMessages: totalCount,
+        hasMoreBefore: offset > 0,
+        hasMoreAfter: offset + slice.length < totalCount
+      };
+    },
+    agentSend: async () => ({ accepted: true, disposition: "started" }),
+    approvalsList: async () => [],
+    sessionApprovalRulesList: async () => [],
+    backgroundTasksSnapshot: async () => null
+  };
+
+  const storeMod = await loadStoreModule(mockApi);
+  const store = storeMod.useDesktopStore;
+  store.setState({
+    cwd: "/repo/long",
+    sessions: [longSession],
+    messagesBySession: {},
+    messageWindowBySession: {},
+    sessionAccessOrder: [],
+    streamingSessionIds: [],
+    activeSessionId: null,
+    splitSessionId: null
+  });
+
+  // 1. 打开 650 条长会话：初始窗口应严格截断为尾部 [250..649]（400 条）
+  await store.getState().selectSession(longSession);
+  let state = store.getState();
+  let msgs = state.messagesBySession["long-650"];
+  let win = state.messageWindowBySession["long-650"];
+  assert.equal(msgs.length, 400);
+  assert.equal(msgs[0].id, "long-msg-250");
+  assert.equal(msgs[399].id, "long-msg-649");
+  assert.deepEqual(win, {
+    windowStart: 250,
+    totalMessages: 650,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
+
+  // 验证异常失败时正确复位 loadingOlder 而不锁死界面
+  shouldFailRangeOnce = true;
+  const failedPage = await store.getState().loadOlderMessages("long-650");
+  assert.equal(failedPage.loaded, 0);
+  assert.equal(store.getState().messageWindowBySession["long-650"].loadingOlder, false);
+
+  // 2. 第 1 次向上加载 100 条：[150..249] -> 窗口变为 [150..549]
+  const p1 = await store.getState().loadOlderMessages("long-650");
+  assert.deepEqual(p1, {
+    loaded: 100,
+    hasMoreBefore: true,
+    windowStart: 150,
+    totalMessages: 650
+  });
+  state = store.getState();
+  msgs = state.messagesBySession["long-650"];
+  assert.equal(msgs.length, 400);
+  assert.equal(msgs[0].id, "long-msg-150");
+  assert.equal(msgs[399].id, "long-msg-549");
+  assert.equal(state.messageWindowBySession["long-650"].hasMoreAfter, true);
+
+  // 3. 第 2 次向上加载 100 条：[50..149] -> 窗口变为 [50..449]
+  const p2 = await store.getState().loadOlderMessages("long-650");
+  assert.deepEqual(p2, {
+    loaded: 100,
+    hasMoreBefore: true,
+    windowStart: 50,
+    totalMessages: 650
+  });
+  state = store.getState();
+  msgs = state.messagesBySession["long-650"];
+  assert.equal(msgs.length, 400);
+  assert.equal(msgs[0].id, "long-msg-50");
+  assert.equal(msgs[399].id, "long-msg-449");
+
+  // 4. 第 3 次向上加载剩余 50 条：[0..49] -> 窗口直达 [0..399]
+  const p3 = await store.getState().loadOlderMessages("long-650");
+  assert.deepEqual(p3, {
+    loaded: 50,
+    hasMoreBefore: false,
+    windowStart: 0,
+    totalMessages: 650
+  });
+  state = store.getState();
+  msgs = state.messagesBySession["long-650"];
+  win = state.messageWindowBySession["long-650"];
+  assert.equal(msgs.length, 400);
+  assert.equal(msgs[0].id, "long-msg-0", "必须直达第 1 条消息（index 0）");
+  assert.equal(msgs[399].id, "long-msg-399");
+  assert.equal(win.windowStart, 0);
+  assert.equal(win.hasMoreBefore, false);
+  assert.equal(win.hasMoreAfter, true);
+  assert.equal(win.loadingOlder, false);
+  for (let i = 0; i < msgs.length; i += 1) {
+    assert.equal(msgs[i].id, `long-msg-${i}`, `索引 ${i} 消息不能断层`);
+  }
+
+  // 已到第 1 条后再调用 loadOlderMessages 不应发出冗余 RPC
+  const callCountBeforeNoop = rangeCalls.length;
+  const p4 = await store.getState().loadOlderMessages("long-650");
+  assert.equal(p4.loaded, 0);
+  assert.equal(rangeCalls.length, callCountBeforeNoop);
+
+  // 5. 点击「回到底部」触发 loadLatestMessagesWindow 切回尾部 [250..649]
+  await store.getState().loadLatestMessagesWindow("long-650");
+  state = store.getState();
+  msgs = state.messagesBySession["long-650"];
+  win = state.messageWindowBySession["long-650"];
+  assert.equal(msgs.length, 400);
+  assert.equal(msgs[0].id, "long-msg-250");
+  assert.equal(msgs[399].id, "long-msg-649");
+  assert.equal(win.windowStart, 250);
+  assert.equal(win.hasMoreBefore, true);
+  assert.equal(win.hasMoreAfter, false);
+});
+
+test("computeAnchoredScrollTop 视口锚定数学与 LoadOlderMessagesBanner 渲染校验", async () => {
+  const bannerMod = await loadBannerModule();
+  const { computeAnchoredScrollTop, LoadOlderMessagesBanner } = bannerMod;
+
+  // 标准前插高度差补偿
+  assert.equal(computeAnchoredScrollTop(1000, 1800, 120), 920);
+  assert.equal(computeAnchoredScrollTop(1000, 1000, 0), 0);
+  // 高度减少时不回退负偏移
+  assert.equal(computeAnchoredScrollTop(1800, 1500, 60), 60);
+  // 负数与非有限值边界防御
+  assert.equal(computeAnchoredScrollTop(100, 300, -20), 200);
+  assert.equal(computeAnchoredScrollTop(Number.NaN, 500, Number.NaN), 500);
+
+  // 无更多历史时返回空 HTML
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(LoadOlderMessagesBanner, {
+      windowMeta: {
+        windowStart: 0,
+        totalMessages: 40,
+        hasMoreBefore: false,
+        hasMoreAfter: false
+      },
+      isZh: true,
+      widthClass: "max-w-3xl",
+      onLoadOlder: () => {}
+    })
+  );
+  assert.equal(emptyHtml, "");
+
+  // 顶部有未载入历史时渲染中英文哨兵与计数
+  const zhHtml = renderToStaticMarkup(
+    React.createElement(LoadOlderMessagesBanner, {
+      windowMeta: {
+        windowStart: 250,
+        totalMessages: 650,
+        hasMoreBefore: true,
+        hasMoreAfter: false
+      },
+      isZh: true,
+      widthClass: "max-w-3xl",
+      onLoadOlder: () => {}
+    })
+  );
+  assert.ok(zhHtml.includes('data-testid="load-older-sentinel"'));
+  assert.ok(zhHtml.includes('data-testid="load-older-messages-btn"'));
+  assert.ok(zhHtml.includes("加载更早消息（顶部还有 250 条）"));
+  assert.equal(/<button[^>]*\sdisabled(?:=""|\s|>)/.test(zhHtml), false);
+
+  const enLoadingHtml = renderToStaticMarkup(
+    React.createElement(LoadOlderMessagesBanner, {
+      windowMeta: {
+        windowStart: 150,
+        totalMessages: 650,
+        hasMoreBefore: true,
+        hasMoreAfter: true,
+        loadingOlder: true
+      },
+      isZh: false,
+      widthClass: "max-w-3xl",
+      onLoadOlder: () => {}
+    })
+  );
+  assert.ok(enLoadingHtml.includes("Loading older messages…"));
+  assert.equal(/<button[^>]*\sdisabled(?:=""|\s|>)/.test(enLoadingHtml), true);
+});
+
+test("commitSessionCacheUpdate 在 LRU 淘汰会话时同步清理 messageWindowBySession", async () => {
+  const { commitSessionCacheUpdate } = await loadCacheHelpersModule();
+
+  let state = {
+    activeSessionId: "w-14",
+    splitSessionId: "w-2",
+    streamingSessionIds: ["w-3"],
+    sessions: [],
+    messagesBySession: {},
+    messageWindowBySession: {},
+    sessionAccessOrder: []
+  };
+
+  for (let i = 1; i <= 14; i += 1) {
+    const sid = `w-${i}`;
+    const res = commitSessionCacheUpdate({
+      state,
+      sessionId: sid,
+      messages: Array.from({ length: 410 }, (_, idx) => makeMessage(`${sid}-m-${idx}`)),
+      windowMode: "replace",
+      touch: true,
+      prune: true
+    });
+    state = {
+      ...state,
+      messagesBySession: res.messagesBySession,
+      sessionAccessOrder: res.sessionAccessOrder,
+      messageWindowBySession: res.messageWindowBySession
+    };
+  }
+
+  // 共 14 个会话，LRU 上限为 12；w-2 (split) 与 w-3 (streaming) 受豁免，最久未用的 w-1 与 w-4 应被同步清理
+  assert.equal(Object.keys(state.messagesBySession).length, 12);
+  assert.equal(state.messagesBySession["w-1"], undefined);
+  assert.equal(state.messageWindowBySession["w-1"], undefined);
+  assert.equal(state.messagesBySession["w-4"], undefined);
+  assert.equal(state.messageWindowBySession["w-4"], undefined);
+
+  // 豁免与保留会话的 messageWindowBySession 必须保留且数值精准
+  assert.deepEqual(state.messageWindowBySession["w-2"], {
+    windowStart: 10,
+    totalMessages: 410,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
+  assert.deepEqual(state.messageWindowBySession["w-3"], {
+    windowStart: 10,
+    totalMessages: 410,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
+  assert.deepEqual(state.messageWindowBySession["w-14"], {
+    windowStart: 10,
+    totalMessages: 410,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
+
+  // append 模式校验：在 w-14 尾部追加 2 条，窗口起点与总消息数应分别推进至 12 与 412
+  const appendRes = commitSessionCacheUpdate({
+    state,
+    sessionId: "w-14",
+    messages: [
+      ...state.messagesBySession["w-14"],
+      makeMessage("w-14-new-1"),
+      makeMessage("w-14-new-2")
+    ],
+    windowMode: "append",
+    touch: true,
+    prune: true
+  });
+  assert.equal(appendRes.messagesBySession["w-14"].length, 400);
+  assert.deepEqual(appendRes.messageWindowBySession["w-14"], {
+    windowStart: 12,
+    totalMessages: 412,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
 });

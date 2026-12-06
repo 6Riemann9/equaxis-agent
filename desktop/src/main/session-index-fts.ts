@@ -1,0 +1,338 @@
+import type { SqliteDatabaseSync, SqliteParamValue } from "./session-index.js";
+
+/** 当前 SQLite 会话索引 Schema 版本（v1：引入 FTS5 trigram 全文索引与自动同步触发器） */
+export const SESSION_INDEX_SCHEMA_VERSION = 1;
+
+/** 单会话全文检索文本的最大保留字符数（64KB，支持长对话中后段检索） */
+export const DEFAULT_MAX_SEARCH_TEXT_LENGTH = 65_536;
+
+export interface SessionIndexSchemaInitResult {
+  ftsEnabled: boolean;
+  schemaVersion: number;
+  migratedFrom: number;
+}
+
+export type SessionSearchMatchedField = "name" | "firstMessage" | "searchText" | "cwd" | "id";
+
+export interface SessionSearchSnippetResult {
+  snippet: string;
+  matchedField: SessionSearchMatchedField;
+}
+
+function createCoreTables(db: SqliteDatabaseSync): void {
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 3000;
+    CREATE TABLE IF NOT EXISTS session_index (
+      path_key TEXT PRIMARY KEY,
+      id TEXT NOT NULL,
+      path TEXT NOT NULL,
+      cwd TEXT NOT NULL,
+      cwd_key TEXT NOT NULL,
+      name TEXT NOT NULL,
+      first_message TEXT NOT NULL,
+      message_count INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      modified_at TEXT NOT NULL,
+      modified_ms REAL NOT NULL,
+      file_size_bytes INTEGER NOT NULL,
+      mtime_ms REAL NOT NULL,
+      search_text TEXT NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_index_cwd_key ON session_index(cwd_key);
+    CREATE INDEX IF NOT EXISTS idx_session_index_modified_ms ON session_index(modified_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_session_index_id ON session_index(id);
+  `);
+}
+
+function installFtsAndTriggers(db: SqliteDatabaseSync): void {
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS session_index_fts USING fts5(
+      name,
+      first_message,
+      search_text,
+      cwd,
+      id,
+      content='session_index',
+      content_rowid='rowid',
+      tokenize='trigram'
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_session_index_ai AFTER INSERT ON session_index BEGIN
+      INSERT INTO session_index_fts(rowid, name, first_message, search_text, cwd, id)
+      VALUES (new.rowid, new.name, new.first_message, new.search_text, new.cwd, new.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_session_index_ad AFTER DELETE ON session_index BEGIN
+      INSERT INTO session_index_fts(session_index_fts, rowid, name, first_message, search_text, cwd, id)
+      VALUES ('delete', old.rowid, old.name, old.first_message, old.search_text, old.cwd, old.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_session_index_au AFTER UPDATE ON session_index BEGIN
+      INSERT INTO session_index_fts(session_index_fts, rowid, name, first_message, search_text, cwd, id)
+      VALUES ('delete', old.rowid, old.name, old.first_message, old.search_text, old.cwd, old.id);
+      INSERT INTO session_index_fts(rowid, name, first_message, search_text, cwd, id)
+      VALUES (new.rowid, new.name, new.first_message, new.search_text, new.cwd, new.id);
+    END;
+  `);
+}
+
+/**
+ * 初始化会话索引主表并执行 `PRAGMA user_version` 平滑迁移（v0 -> v1：FTS5 trigram）。
+ * 若 SQLite 未编译 FTS5 扩展，则安全降级为主表索引查询。
+ */
+export function initializeSessionIndexSchema(db: SqliteDatabaseSync): SessionIndexSchemaInitResult {
+  createCoreTables(db);
+  const verRow = db.prepare("PRAGMA user_version").get();
+  const migratedFrom = Number(verRow?.user_version ?? 0);
+  const ftsExisted = Boolean(
+    db
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'session_index_fts'")
+      .get()?.ok
+  );
+
+  let ftsEnabled = false;
+  try {
+    installFtsAndTriggers(db);
+    if (migratedFrom < SESSION_INDEX_SCHEMA_VERSION || !ftsExisted) {
+      db.exec("INSERT INTO session_index_fts(session_index_fts) VALUES('rebuild');");
+    }
+    ftsEnabled = true;
+  } catch {
+    // catch-ok: 运行环境 SQLite 缺少 FTS5 trigram 时安全回退至主表检索
+    ftsEnabled = false;
+  }
+
+  if (migratedFrom < SESSION_INDEX_SCHEMA_VERSION) {
+    db.exec(`PRAGMA user_version = ${SESSION_INDEX_SCHEMA_VERSION};`);
+  }
+
+  return {
+    ftsEnabled,
+    schemaVersion: Math.max(migratedFrom, SESSION_INDEX_SCHEMA_VERSION),
+    migratedFrom
+  };
+}
+
+/**
+ * 将用户查询词拆分为 FTS5 trigram MATCH 表达式（>=3 Unicode 码点）与短词（<3 码点）。
+ * trigram 分词器不索引不足 3 字符的词元，短词需转由精确子串过滤配合处理。
+ */
+export function buildFtsTrigramQuery(terms: string[]): {
+  ftsQuery: string | null;
+  shortTerms: string[];
+} {
+  const longParts: string[] = [];
+  const shortTerms: string[] = [];
+
+  for (const rawTerm of terms) {
+    const term = rawTerm.trim();
+    if (!term) continue;
+    if (Array.from(term).length >= 3) {
+      const escaped = term.replace(/"/g, '""');
+      longParts.push(`"${escaped}"`);
+    } else {
+      shortTerms.push(term);
+    }
+  }
+
+  return {
+    ftsQuery: longParts.length > 0 ? longParts.join(" ") : null,
+    shortTerms
+  };
+}
+
+/**
+ * 利用 FTS5 trigram 虚表或主表索引执行毫秒级会话全文候选查询（含项目与时间范围过滤）。
+ */
+export function querySqliteSessionsFts<TRecord>(
+  db: SqliteDatabaseSync,
+  options: {
+    terms: string[];
+    cwdKey?: string;
+    fromMs?: number;
+    toMs?: number;
+    limit?: number;
+    ftsEnabled: boolean;
+    rowToRecord: (row: Record<string, unknown>) => TRecord;
+  }
+): TRecord[] {
+  const { ftsQuery, shortTerms } = options.ftsEnabled
+    ? buildFtsTrigramQuery(options.terms)
+    : { ftsQuery: null, shortTerms: options.terms };
+
+  const clauses: string[] = [];
+  const params: SqliteParamValue[] = [];
+  const maxRows = Math.min(Math.max((options.limit ?? 50) * 4, 150), 1000);
+
+  if (ftsQuery) {
+    clauses.push("session_index_fts MATCH ?");
+    params.push(ftsQuery);
+  }
+  if (options.cwdKey) {
+    clauses.push("s.cwd_key = ?");
+    params.push(options.cwdKey);
+  }
+  if (typeof options.fromMs === "number" && Number.isFinite(options.fromMs)) {
+    clauses.push("s.modified_ms >= ?");
+    params.push(options.fromMs);
+  }
+  if (typeof options.toMs === "number" && Number.isFinite(options.toMs)) {
+    clauses.push("s.modified_ms <= ?");
+    params.push(options.toMs);
+  }
+  for (const shortTerm of shortTerms) {
+    const lower = shortTerm.toLowerCase();
+    clauses.push(
+      "instr(lower(s.name || char(10) || s.first_message || char(10) || s.search_text || char(10) || s.cwd || char(10) || s.id), ?) > 0"
+    );
+    params.push(lower);
+  }
+
+  const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const sql = ftsQuery
+    ? `
+      SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
+      FROM session_index_fts
+      JOIN session_index s ON s.rowid = session_index_fts.rowid
+      ${whereClause}
+      ORDER BY bm25(session_index_fts, 10.0, 6.0, 2.0, 1.0, 1.0) ASC, s.modified_ms DESC
+      LIMIT ?
+    `
+    : `
+      SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
+      FROM session_index s
+      ${whereClause}
+      ORDER BY s.modified_ms DESC, s.path ASC
+      LIMIT ?
+    `;
+
+  params.push(maxRows);
+  return db.prepare(sql).all(...params).map(options.rowToRecord);
+}
+
+/** 对检索候选会话记录执行精确子串复核与多维相关性评分排序 */
+export function scoreAndRankIndexedRecords<
+  T extends {
+    id: string;
+    path: string;
+    cwd: string;
+    name: string;
+    firstMessage: string;
+    modifiedAt: string;
+    searchText: string;
+  }
+>(
+  records: T[],
+  query: string,
+  toEpochMs: (iso: string) => number
+): Array<{ record: T; score: number }> {
+  const normalized = query.trim().toLowerCase();
+  const sortDesc = (items: T[]): Array<{ record: T; score: number }> =>
+    [...items]
+      .sort((a, b) => {
+        const diff = toEpochMs(b.modifiedAt) - toEpochMs(a.modifiedAt);
+        return diff !== 0 ? diff : a.path.localeCompare(b.path);
+      })
+      .map((record) => ({ record, score: 0 }));
+
+  if (!normalized) return sortDesc(records);
+  const terms = normalized.split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return sortDesc(records);
+
+  const scored: Array<{ record: T; score: number; modifiedMs: number }> = [];
+  for (const rec of records) {
+    const nameLower = rec.name.toLowerCase();
+    const firstLower = rec.firstMessage.toLowerCase();
+    const cwdLower = rec.cwd.toLowerCase();
+    const idLower = rec.id.toLowerCase();
+    const searchLower = rec.searchText.toLowerCase();
+    const combined = `${nameLower}\n${firstLower}\n${cwdLower}\n${idLower}\n${searchLower}`;
+    if (!terms.every((t) => combined.includes(t))) continue;
+
+    let score = 0;
+    if (nameLower.includes(normalized)) score += 100;
+    if (firstLower.includes(normalized)) score += 80;
+    if (searchLower.includes(normalized)) score += 40;
+    for (const term of terms) {
+      if (nameLower.includes(term)) score += 20;
+      if (firstLower.includes(term)) score += 10;
+      if (cwdLower.includes(term) || idLower.includes(term)) score += 5;
+    }
+    scored.push({ record: rec, score, modifiedMs: toEpochMs(rec.modifiedAt) });
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.modifiedMs !== a.modifiedMs) return b.modifiedMs - a.modifiedMs;
+    return a.record.path.localeCompare(b.record.path);
+  });
+  return scored.map(({ record, score }) => ({ record, score }));
+}
+
+/**
+ * 从命中记录的全文摘要、首条消息或标题中提取简洁的上下文预览片段。
+ */
+export function extractMatchSnippet(
+  record: {
+    name: string;
+    firstMessage: string;
+    searchText: string;
+    cwd: string;
+    id: string;
+  },
+  query: string,
+  maxLen: number = 140
+): SessionSearchSnippetResult {
+  const terms = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  // searchText 头部拼接了 `name cwd id `，提取上下文优先从正文区域找真实命中点
+  const headPrefix = [record.name, record.cwd, record.id].filter(Boolean).join(" ");
+  const bodyCandidate =
+    headPrefix && record.searchText.startsWith(headPrefix)
+      ? record.searchText.slice(headPrefix.length).trim()
+      : record.searchText;
+
+  const fields: Array<{ field: SessionSearchMatchedField; text: string }> = [
+    { field: "searchText", text: bodyCandidate || record.searchText },
+    { field: "firstMessage", text: record.firstMessage },
+    { field: "name", text: record.name },
+    { field: "cwd", text: record.cwd },
+    { field: "id", text: record.id }
+  ];
+
+  for (const { field, text } of fields) {
+    if (!text) continue;
+    const lower = text.toLowerCase();
+    let bestIdx = -1;
+    let bestLen = 0;
+    for (const term of terms) {
+      const idx = lower.indexOf(term);
+      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx;
+        bestLen = term.length;
+      }
+    }
+    if (bestIdx !== -1) {
+      const halfWindow = Math.max(24, Math.floor((maxLen - bestLen) / 2));
+      const start = Math.max(0, bestIdx - halfWindow);
+      const end = Math.min(text.length, bestIdx + bestLen + halfWindow);
+      const prefix = start > 0 ? "..." : "";
+      const suffix = end < text.length ? "..." : "";
+      return {
+        snippet: `${prefix}${text.slice(start, end).trim()}${suffix}`,
+        matchedField: field
+      };
+    }
+  }
+
+  const fallback = (record.firstMessage || record.searchText || record.name || "").trim();
+  const sliced = fallback.length > maxLen ? `${fallback.slice(0, maxLen - 3)}...` : fallback;
+  return {
+    snippet: sliced,
+    matchedField: record.firstMessage ? "firstMessage" : "searchText"
+  };
+}
