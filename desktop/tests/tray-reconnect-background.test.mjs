@@ -122,7 +122,9 @@ const {
   buildTrayTooltip,
   createDesktopTrayMenuHandlers,
   createTrayRefreshController,
-  formatBackgroundElapsed
+  formatBackgroundElapsed,
+  getTrayMessages,
+  refreshTrayPresentation
 } = trayControllerMod;
 const { readDesktopSettings, updateDesktopSettings } = settingsMod;
 const { DesktopRuntime } = runtimeMod;
@@ -1047,4 +1049,174 @@ test("buildTrayMenuTemplate 与 createDesktopTrayMenuHandlers 支持版本头、
     { system: { keepComputerAwake: true } },
     { system: { closeBehavior: "quit" } }
   ]);
+});
+
+test("M15-8: tray-controller 完整支持 zh/en 双语 Tooltip、菜单、后台审批提示与语言切换即时刷新", async (t) => {
+  const idleHubSnap = {
+    managedByHub: true,
+    sessions: [],
+    pendingApprovals: [],
+    pendingApprovalCount: 0,
+    totalRunning: 0,
+    totalPendingApprovals: 0,
+    latestCursor: 0,
+    updatedAt: new Date().toISOString()
+  };
+
+  assert.equal(buildTrayTooltip(null, "en"), "Equaxis Desktop");
+  assert.equal(buildTrayTooltip(idleHubSnap, "zh"), "Equaxis Desktop · Hub 常驻就绪");
+  assert.equal(buildTrayTooltip(idleHubSnap, "en"), "Equaxis Desktop · Hub Ready");
+
+  const activeSnap = {
+    managedByHub: true,
+    sessions: [
+      {
+        sessionId: "sess-i18n-01",
+        cwd: repoRoot,
+        name: "Nightly Audit",
+        isRunning: true,
+        pendingApprovalCount: 1,
+        elapsedMs: 75_000,
+        detached: true
+      },
+      {
+        sessionId: "sess-i18n-02",
+        cwd: repoRoot,
+        name: "Standby Worker",
+        isRunning: false,
+        pendingApprovalCount: 0,
+        elapsedMs: 5_000,
+        detached: true
+      }
+    ],
+    pendingApprovals: [
+      {
+        id: "appr-i18n-1234",
+        toolName: "bash",
+        summary: "npm run db:migrate",
+        risk: "high",
+        createdAt: new Date().toISOString(),
+        status: "pending",
+        sessionId: "sess-i18n-01",
+        cwd: repoRoot
+      }
+    ],
+    pendingApprovalCount: 1,
+    totalRunning: 1,
+    totalPendingApprovals: 1,
+    latestCursor: 9,
+    updatedAt: new Date().toISOString()
+  };
+
+  assert.equal(
+    buildTrayTooltip(activeSnap, "zh"),
+    "Equaxis Desktop · 运行中 1 · 待审批 1 · Hub 托管"
+  );
+  assert.equal(
+    buildTrayTooltip(activeSnap, "en"),
+    "Equaxis Desktop · Running 1 · Pending 1 · Hub Managed"
+  );
+
+  let currentLocale = "en";
+  const handlers = createDesktopTrayMenuHandlers({
+    showWindow: () => {},
+    hideWindow: () => {},
+    quit: () => {},
+    dispatchAppAction: () => {},
+    approve: () => {},
+    deny: () => {},
+    refreshTasks: () => {},
+    getSettings: () => ({
+      appearance: { locale: currentLocale },
+      system: { keepComputerAwake: false, runOnStartup: false, closeBehavior: "tray" }
+    }),
+    updateSettings: async () => {}
+  });
+
+  const enTpl = buildTrayMenuTemplate(activeSnap, handlers, {
+    appVersion: "1.8.0",
+    locale: "en",
+    keepComputerAwake: false,
+    runOnStartup: false,
+    closeToTray: true
+  });
+  const enLabels = enTpl.map((item) => item.label).filter(Boolean);
+
+  assert.ok(enLabels.includes("Equaxis Desktop v1.8.0 · Hub Managed"));
+  assert.ok(enLabels.includes("Background Tasks (Running 1 · Pending 1 · Hub)"));
+  assert.ok(enLabels.some((l) => l.includes("Nightly Audit") && l.includes("Pending 1") && l.includes("Detached")));
+  assert.ok(enLabels.some((l) => l.includes("Standby Worker") && l.includes("Standby")));
+  assert.ok(enLabels.includes("Pending Approvals (1)"));
+  assert.ok(enLabels.some((l) => l.startsWith("✓ Approve · bash (appr-i18)")));
+  assert.ok(enLabels.some((l) => l.startsWith("✕ Deny · bash (appr-i18)")));
+  assert.ok(enLabels.includes("New Session"));
+  assert.ok(enLabels.includes("Switch View"));
+  assert.ok(enLabels.includes("Command Palette"));
+  assert.ok(enLabels.includes("Preferences…"));
+  assert.ok(enLabels.includes("Models & Providers…"));
+  assert.ok(enLabels.includes("Preferences & System"));
+  assert.ok(enLabels.includes("Show Window"));
+  assert.ok(enLabels.includes("Hide Window"));
+  assert.ok(enLabels.includes("Quit"));
+
+  const enViewMenu = enTpl.find((item) => item.label === "Switch View");
+  assert.deepEqual(
+    enViewMenu?.submenu?.map((item) => item.label),
+    ["Chat", "Code Workbench", "Cowork", "Scheduled Tasks", "Customize & Governance"]
+  );
+  const enPrefMenu = enTpl.find((item) => item.label === "Preferences & System");
+  assert.deepEqual(
+    enPrefMenu?.submenu?.map((item) => item.label).filter(Boolean),
+    [
+      "Keep Computer Awake",
+      "Run on Startup",
+      "Minimize to Tray on Close",
+      "Refresh Background Status",
+      "Check for Updates…"
+    ]
+  );
+
+  // 确保英文模式下所有文案不含中文字符
+  const allEnStrings = [
+    ...enLabels,
+    ...(enViewMenu?.submenu?.map((i) => i.label).filter(Boolean) ?? []),
+    ...(enPrefMenu?.submenu?.map((i) => i.label).filter(Boolean) ?? [])
+  ];
+  for (const text of allEnStrings) {
+    assert.equal(/[\u4e00-\u9fff]/.test(text), false, `英文托盘菜单项不应含中文: ${text}`);
+  }
+
+  // 验证 refreshTrayPresentation + createTrayRefreshController.rerender() 在语言切换时即时更新
+  const renderedHistory = [];
+  const fakeTray = {
+    setToolTip: (tip) => renderedHistory.push({ kind: "tip", tip }),
+    setContextMenu: (menu) => renderedHistory.push({ kind: "menu", labels: menu.map((m) => m.label).filter(Boolean) })
+  };
+
+  const ctrl = createTrayRefreshController({
+    fetchSnapshot: async () => activeSnap,
+    onSnapshot: (snap) => {
+      refreshTrayPresentation({
+        tray: fakeTray,
+        buildMenu: (tpl) => tpl,
+        snapshot: snap,
+        handlers,
+        options: { appVersion: "1.8.0", locale: currentLocale }
+      });
+    },
+    intervalMs: 200
+  });
+  t.after(() => ctrl.dispose());
+
+  await ctrl.refreshNow();
+  assert.equal(renderedHistory[0].tip, "Equaxis Desktop · Running 1 · Pending 1 · Hub Managed");
+  assert.ok(renderedHistory[1].labels.includes("Pending Approvals (1)"));
+
+  // 切换至简体中文后调用 rerender()，无需再次 fetch 即可同步刷新托盘文案
+  currentLocale = "zh";
+  ctrl.rerender();
+  assert.equal(renderedHistory[2].tip, "Equaxis Desktop · 运行中 1 · 待审批 1 · Hub 托管");
+  assert.ok(renderedHistory[3].labels.includes("待审批请求（1）"));
+  assert.equal(getTrayMessages("zh").quit, "退出");
+  assert.equal(getTrayMessages("en").quit, "Quit");
 });

@@ -34,7 +34,9 @@ import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
 import {
-  buildTrayMenuTemplate, buildTrayTooltip, createDesktopTrayMenuHandlers, createTrayRefreshController
+  createDesktopTrayMenuHandlers,
+  createTrayRefreshController,
+  refreshTrayPresentation
 } from "./tray-controller.js";
 import { handleTrayToggleWindow, runWithTimeout } from "./window-shell-helpers.js";
 import {
@@ -668,7 +670,6 @@ export async function bootstrapElectronApp(): Promise<void> {
     lastTraySnapshot = snapshot;
     if (!tray || !trayEnabled) return;
     try {
-      tray.setToolTip(buildTrayTooltip(snapshot));
       const appVersion = typeof (app as { getVersion?: () => string }).getVersion === "function"
         ? (app as { getVersion: () => string }).getVersion() : "1.5.0";
       const handlers = createDesktopTrayMenuHandlers({
@@ -682,13 +683,19 @@ export async function bootstrapElectronApp(): Promise<void> {
         getSettings: () => currentSettings,
         updateSettings: (patch) => runtime.settingsUpdate({ patch })
       });
-      const tpl = buildTrayMenuTemplate(snapshot, handlers, {
-        appVersion,
-        keepComputerAwake: Boolean(currentSettings.system.keepComputerAwake),
-        runOnStartup: Boolean(currentSettings.system.runOnStartup),
-        closeToTray: currentSettings.system.closeBehavior === "tray"
+      refreshTrayPresentation({
+        tray,
+        buildMenu: (tpl) => Menu.buildFromTemplate(tpl),
+        snapshot,
+        handlers,
+        options: {
+          appVersion,
+          locale: currentSettings.appearance.locale,
+          keepComputerAwake: Boolean(currentSettings.system.keepComputerAwake),
+          runOnStartup: Boolean(currentSettings.system.runOnStartup),
+          closeToTray: currentSettings.system.closeBehavior === "tray"
+        }
       });
-      tray.setContextMenu(Menu.buildFromTemplate(tpl));
     } catch (err) {
       console.warn(`[Equaxis Main] tray menu update failed: ${sanitizeProcessErrorText(err, 280)}`);
     }
@@ -756,6 +763,7 @@ export async function bootstrapElectronApp(): Promise<void> {
   };
 
   const applySystemSettings = (settings: DesktopSettings): void => {
+    const prevLocale = currentSettings.appearance.locale;
     currentSettings = settings;
     if (!electronReady) return;
 
@@ -788,7 +796,11 @@ export async function bootstrapElectronApp(): Promise<void> {
 
     trayEnabled = !e2eConfig.disableTray && Boolean(settings.system.systemTray);
     if (trayEnabled) {
+      const hadTray = Boolean(tray);
       ensureTrayCreated();
+      if (hadTray && prevLocale !== settings.appearance.locale) {
+        renderTray(lastTraySnapshot);
+      }
       void trayRefreshController.refreshNow();
     } else {
       trayRefreshController.stop();
