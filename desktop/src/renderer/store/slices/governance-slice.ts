@@ -2,12 +2,14 @@ import type {
   ApprovalItem,
   DesktopSettings,
   DesktopSettingsPatch,
+  PermissionMode,
   ScheduledTaskItem,
   SessionApprovalRuleItem,
   UpdateCheckResult
 } from "@shared/protocol";
 import { DEFAULT_WORKBENCH_SHORTCUTS } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
+import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
 import {
   applySettingsToDom,
   BRAND_THEME_STORAGE_KEY,
@@ -49,6 +51,8 @@ export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
     codeFontSize: 13,
     transcriptWidth: "narrow",
     defaultTranscriptView: "normal",
+    midTurnSendMode: "queue",
+    defaultPermissionMode: "default",
     allowBypassInSandbox: false,
     parallelWorkflows: false,
     notifyAttention: false,
@@ -168,6 +172,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   checkingUpdates: false,
   models: [],
   projectDefaultModel: null,
+  projectDefaultPermissionMode: null,
   registeredProjects: [],
   harnessSnapshot: null,
   memoryStats: null,
@@ -279,6 +284,21 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     } else if (!opts?.applyToActive && normalized && !get().activeModel) {
       set({ activeModel: normalized });
     }
+  },
+
+  /** 同步工作区默认权限模式（留空时回落全局默认），并在指定时立即应用到当前会话 */
+  syncProjectDefaultPermissionMode: async (mode, opts) => {
+    const normalized: PermissionMode | null = mode ? (mode as PermissionMode) : null;
+    set({ projectDefaultPermissionMode: normalized });
+    if (!opts?.applyToActive) return;
+    const st = get();
+    const targetMode = resolveEffectiveDefaultPermissionMode({
+      projectDefaultPermissionMode: normalized,
+      globalDefaultPermissionMode: st.settings.code.defaultPermissionMode,
+      sandboxed: Boolean(st.bootstrap?.sandboxed),
+      allowBypassInSandbox: st.settings.code.allowBypassInSandbox
+    });
+    await st.setPermissionMode(targetMode, { markExplicit: false });
   },
 
   refreshProjects: async () => {

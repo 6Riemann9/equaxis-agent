@@ -235,7 +235,11 @@ export async function sessionsListOperation(
     runtimes: Map<string, ManagedSessionRuntime>;
     inMemorySessions: Map<string, InMemorySessionRecord>;
     authorizedSessionPaths: Set<string>;
-    getSessionPermissionMode: (sessionId: string) => PermissionMode;
+    getSessionPermissionMode: (
+      sessionId: string,
+      cwd?: string,
+      cache?: Map<string, PermissionMode>
+    ) => PermissionMode;
     resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
     hasHubClient: () => boolean;
     getOrCreateHubClient: () => HubDaemonClient;
@@ -269,6 +273,7 @@ export async function sessionsListOperation(
     targetCwd
   });
 
+  const defaultModeCache = new Map<string, PermissionMode>();
   const byId = new Map<string, DesktopSessionInfo>();
 
   for (const item of persisted) {
@@ -278,18 +283,19 @@ export async function sessionsListOperation(
       item.created instanceof Date ? item.created.toISOString() : String(item.created);
     const updatedAt =
       item.modified instanceof Date ? item.modified.toISOString() : String(item.modified);
+    const itemCwd = item.cwd || targetCwd || process.cwd();
 
     byId.set(item.id, {
       id: item.id,
       path: item.path,
-      cwd: item.cwd || targetCwd || process.cwd(),
+      cwd: itemCwd,
       name: item.name || item.firstMessage?.slice(0, 48) || `Session ${item.id.slice(0, 8)}`,
       createdAt,
       updatedAt,
       messageCount: item.messageCount ?? 0,
       firstMessage: item.firstMessage ?? "",
       isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(item.id)),
-      permissionMode: ctx.getSessionPermissionMode(item.id)
+      permissionMode: ctx.getSessionPermissionMode(item.id, itemCwd, defaultModeCache)
     });
   }
 
@@ -312,7 +318,7 @@ export async function sessionsListOperation(
       messageCount: 0,
       firstMessage: "",
       isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(mem.id)),
-      permissionMode: ctx.getSessionPermissionMode(mem.id)
+      permissionMode: ctx.getSessionPermissionMode(mem.id, mem.cwd, defaultModeCache)
     });
   }
 
@@ -347,7 +353,11 @@ export async function sessionsReadOperation(
     inMemorySessions: Map<string, InMemorySessionRecord>;
     authorizedSessionPaths: Set<string>;
     sessionModels: Map<string, { provider: string; modelId: string }>;
-    getSessionPermissionMode: (sessionId: string) => PermissionMode;
+    getSessionPermissionMode: (
+      sessionId: string,
+      cwd?: string,
+      cache?: Map<string, PermissionMode>
+    ) => PermissionMode;
     setPermissionMode: (params: {
       sessionId: string;
       cwd: string;
@@ -395,7 +405,7 @@ export async function sessionsReadOperation(
         messageCount: 0,
         firstMessage: "",
         isRunning: Boolean(runtime?.isRunning),
-        permissionMode: ctx.getSessionPermissionMode(inMem.id)
+        permissionMode: ctx.getSessionPermissionMode(inMem.id, inMem.cwd)
       },
       messages: [],
       ...(rememberedModel
@@ -448,7 +458,7 @@ export async function sessionsReadOperation(
       messageCount: messages.length,
       firstMessage: firstUser,
       isRunning: Boolean(runtime?.isRunning),
-      permissionMode: ctx.getSessionPermissionMode(id)
+      permissionMode: ctx.getSessionPermissionMode(id, cwd)
     },
     messages,
     model: resolvedModel,
@@ -470,6 +480,7 @@ export async function sessionsCreateOperation(
     sessionExecutionEnvs: Map<string, ExecutionEnv>;
     sessionSshHosts: Map<string, string | undefined>;
     sessionBackendKinds: Map<string, string>;
+    resolveDefaultPermissionMode?: (cwd?: string) => PermissionMode;
   },
   params: {
     cwd: string;
@@ -482,7 +493,7 @@ export async function sessionsCreateOperation(
   }
 ): Promise<SessionDetailPayload> {
   let targetCwd = path.resolve(params.cwd);
-  const requestedMode = params.permissionMode ?? "default";
+  const requestedMode = params.permissionMode ?? ctx.resolveDefaultPermissionMode?.(targetCwd) ?? "default";
   const executionEnv = validateExecutionEnv(params.executionEnv);
   const sshHost = validateSshHost(params.sshHost);
 

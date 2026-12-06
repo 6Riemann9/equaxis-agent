@@ -1,12 +1,14 @@
 import { create } from "zustand";
 import type {
   ModelDescriptor,
+  PermissionMode,
   RegisteredProjectItem,
   SessionMetaOverride,
   SshHostEntry
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
+import { resolveEffectiveDefaultPermissionMode } from "../lib/permission-defaults";
 import {
   pruneSessionCaches,
   touchSessionAccess,
@@ -206,6 +208,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         }
 
         const initialCwd = bootstrap.defaultCwd || "";
+        const effectiveSettings = serverSettings ?? get().settings;
         const projCfg = initialCwd
           ? await api.projectConfigGet({ projectPath: initialCwd }).catch(() => null)
           : null;
@@ -213,6 +216,14 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         const defaultModel =
           projectDefaultModel ??
           (models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null);
+        const projectDefaultPermissionMode: PermissionMode | null =
+          projCfg?.defaultPermissionMode || null;
+        const initialPermissionMode = resolveEffectiveDefaultPermissionMode({
+          projectDefaultPermissionMode,
+          globalDefaultPermissionMode: effectiveSettings.code.defaultPermissionMode,
+          sandboxed: Boolean(bootstrap.sandboxed),
+          allowBypassInSandbox: effectiveSettings.code.allowBypassInSandbox
+        });
 
         if (serverSettings) {
           const resolved = applySettingsToDom(serverSettings);
@@ -254,11 +265,23 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           settingsSelectedProject: registeredProjects[0]?.path ?? (initialCwd || null),
           models,
           projectDefaultModel,
+          projectDefaultPermissionMode,
+          permissionMode: initialPermissionMode,
           activeModel: defaultModel,
           sessionMeta: sessionMeta ?? {},
           sshHosts: sshHosts ?? [],
           selectedSshHost: sshHosts?.[0]?.alias ?? null
         });
+
+        if (initialPermissionMode !== "default" && typeof api.setPermissionMode === "function") {
+          await api
+            .setPermissionMode({
+              sessionId: "preview",
+              cwd: initialCwd,
+              mode: initialPermissionMode
+            })
+            .catch(() => undefined);
+        }
 
         if (initialCwd) {
           await get().refreshWorkspace(initialCwd);

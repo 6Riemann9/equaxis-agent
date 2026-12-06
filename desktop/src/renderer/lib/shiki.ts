@@ -206,29 +206,71 @@ export async function ensureHighlighterReady(
   }
 }
 
+const MAX_HIGHLIGHT_CACHE = 256;
+const highlightHtmlCache = new Map<string, string>();
+
+function buildHighlightCacheKey(
+  code: string,
+  lang: string | undefined,
+  themeMode: "dark" | "light",
+  themeOverride?: string
+): string {
+  return `${themeMode}\0${themeOverride?.trim() || ""}\0${lang?.trim().toLowerCase() || ""}\0${code}`;
+}
+
+function getCachedHighlightHtml(key: string): string | null {
+  const cached = highlightHtmlCache.get(key);
+  if (cached === undefined) return null;
+  highlightHtmlCache.delete(key);
+  highlightHtmlCache.set(key, cached);
+  return cached;
+}
+
+function setCachedHighlightHtml(key: string, html: string): void {
+  if (highlightHtmlCache.has(key)) highlightHtmlCache.delete(key);
+  else if (highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE) {
+    const oldest = highlightHtmlCache.keys().next().value;
+    if (oldest !== undefined) highlightHtmlCache.delete(oldest);
+  }
+  highlightHtmlCache.set(key, html);
+}
+
+function renderPlainShikiHtml(code: string): string {
+  const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");
+  return `<pre class="shiki"><code>${lines}</code></pre>`;
+}
+
 export function highlightCodeToHtmlSync(
   code: string,
   lang: string | undefined,
   themeMode: "dark" | "light",
   themeOverride?: string
 ): string | null {
-  const hl = cachedHighlighter;
-  if (!hl) return null;
+  const key = buildHighlightCacheKey(code, lang, themeMode, themeOverride);
+  const cached = getCachedHighlightHtml(key);
+  if (cached !== null) return cached;
+
   const resolved = resolveBundledLang(lang);
-  if (!resolved || !loadedLangs.has(resolved)) return null;
+  if (!resolved) {
+    const plain = renderPlainShikiHtml(code);
+    setCachedHighlightHtml(key, plain);
+    return plain;
+  }
+
+  const hl = cachedHighlighter;
+  if (!hl || !loadedLangs.has(resolved)) return null;
 
   const defaultTheme: BundledTheme =
     themeMode === "dark" ? "github-dark-default" : "github-light-default";
-  const candidateTheme = (themeOverride?.trim() || defaultTheme) as BundledTheme;
-  const activeTheme = loadedThemes.has(candidateTheme) ? candidateTheme : defaultTheme;
-  if (!loadedThemes.has(activeTheme)) return null;
+  const targetTheme = (themeOverride?.trim() || defaultTheme) as BundledTheme;
+  if (!loadedThemes.has(targetTheme)) return null;
 
   try {
-    return hl.codeToHtml(code, {
-      lang: resolved,
-      theme: activeTheme
-    });
-  } catch {
+    const rendered = hl.codeToHtml(code, { lang: resolved, theme: targetTheme });
+    setCachedHighlightHtml(key, rendered);
+    return rendered;
+  } catch (err) {
+    console.warn("[shiki] sync highlight failed:", err instanceof Error ? err.message : String(err));
     return null;
   }
 }
@@ -300,13 +342,18 @@ export async function highlightCodeToHtml(
   themeMode: "dark" | "light",
   themeOverride?: string
 ): Promise<string> {
+  const syncHtml = highlightCodeToHtmlSync(code, lang, themeMode, themeOverride);
+  if (syncHtml !== null) return syncHtml;
+
+  const key = buildHighlightCacheKey(code, lang, themeMode, themeOverride);
   const defaultTheme: BundledTheme =
     themeMode === "dark" ? "github-dark-default" : "github-light-default";
   const targetTheme = (themeOverride?.trim() || defaultTheme) as BundledTheme;
   const resolved = resolveBundledLang(lang);
   if (!resolved) {
-    const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");
-    return `<pre class="shiki"><code>${lines}</code></pre>`;
+    const plain = renderPlainShikiHtml(code);
+    setCachedHighlightHtml(key, plain);
+    return plain;
   }
 
   try {
@@ -314,17 +361,18 @@ export async function highlightCodeToHtml(
     try {
       await ensureLanguageLoaded(hl, resolved);
     } catch {
-      const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");
-      return `<pre class="shiki"><code>${lines}</code></pre>`;
+      const plain = renderPlainShikiHtml(code);
+      setCachedHighlightHtml(key, plain);
+      return plain;
     }
     const themeReady = await ensureThemeLoaded(hl, targetTheme);
     const activeTheme: BundledTheme = themeReady ? targetTheme : defaultTheme;
-    return hl.codeToHtml(code, {
-      lang: resolved,
-      theme: activeTheme
-    });
+    const rendered = hl.codeToHtml(code, { lang: resolved, theme: activeTheme });
+    setCachedHighlightHtml(key, rendered);
+    return rendered;
   } catch {
-    const lines = code.split("\n").map((line) => `<span class="line">${escapeHtml(line)}</span>`).join("\n");
-    return `<pre class="shiki"><code>${lines}</code></pre>`;
+    const plain = renderPlainShikiHtml(code);
+    setCachedHighlightHtml(key, plain);
+    return plain;
   }
 }

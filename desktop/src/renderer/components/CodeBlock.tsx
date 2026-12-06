@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Check, Copy } from "lucide-react";
-import { highlightCodeToHtml } from "../lib/shiki";
+import { highlightCodeToHtml, highlightCodeToHtmlSync } from "../lib/shiki";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
@@ -12,7 +12,7 @@ interface CodeBlockProps {
   headerRight?: React.ReactNode;
 }
 
-export const CodeBlock: React.FC<CodeBlockProps> = ({
+const CodeBlockComponent: React.FC<CodeBlockProps> = ({
   code,
   language,
   showLineNumbers = false,
@@ -23,12 +23,18 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   const locale = useDesktopStore((s) => s.locale);
   const darkCodeTheme = useDesktopStore((s) => s.settings.code.darkCodeTheme);
   const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
-  const [html, setHtml] = useState<string>("");
+  const selectedCodeTheme = theme === "dark" ? darkCodeTheme : lightCodeTheme;
+  const [html, setHtml] = useState<string>(
+    () => highlightCodeToHtmlSync(code, language, theme, selectedCodeTheme) ?? ""
+  );
   const [copied, setCopied] = useState(false);
 
-  const selectedCodeTheme = theme === "dark" ? darkCodeTheme : lightCodeTheme;
-
   useEffect(() => {
+    const syncRendered = highlightCodeToHtmlSync(code, language, theme, selectedCodeTheme);
+    if (syncRendered !== null) {
+      setHtml(syncRendered);
+      return;
+    }
     let cancelled = false;
     void highlightCodeToHtml(code, language, theme, selectedCodeTheme).then((rendered) => {
       if (!cancelled) setHtml(rendered);
@@ -85,7 +91,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
         {html ? (
           <div dangerouslySetInnerHTML={{ __html: html }} />
         ) : (
-          <pre className="m-0 overflow-x-auto px-3.5 py-3 font-mono text-[12px] leading-[1.55] text-[var(--text-primary)]">
+          <pre className="shiki">
             <code>{code}</code>
           </pre>
         )}
@@ -93,3 +99,5 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
     </div>
   );
 };
+
+export const CodeBlock = React.memo(CodeBlockComponent);

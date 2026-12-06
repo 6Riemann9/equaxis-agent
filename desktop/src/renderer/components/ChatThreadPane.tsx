@@ -1,7 +1,5 @@
-import React, { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
   ArrowDown,
@@ -13,7 +11,6 @@ import {
 import type { ChatMessage, DefaultTranscriptView, ToolExecutionCard, VerbosityMode } from "@shared/protocol";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { resolveChatFileTarget } from "../lib/chat-file-links";
-import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import {
   extractMcpAppResourcesFromToolOutput,
@@ -24,8 +21,7 @@ import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } 
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatApprovalsBar } from "./ChatApprovalsBar";
-import { ChatFileLinkPill } from "./ChatFileLinkPill";
-import { CodeBlock } from "./CodeBlock";
+import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import {
@@ -479,73 +475,6 @@ const ThinkingSection: React.FC<{
   );
 };
 
-const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
-  const cwd = useDesktopStore((s) => s.cwd);
-  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
-  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
-
-  return (
-    <div className="equaxis-markdown">
-      <Markdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code(props) {
-            const { className, children, ...rest } = props;
-            const raw = String(children ?? "").replace(/\n$/, "");
-            const match = /language-([^\s]+)/.exec(className || "");
-            const isBlock = Boolean(match) || raw.includes("\n");
-            if (!isBlock) {
-              const fileTarget = resolveChatFileTarget(raw, cwd);
-              if (fileTarget) {
-                return <ChatFileLinkPill target={fileTarget} label={children} />;
-              }
-              return (
-                <code
-                  {...rest}
-                  className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--accent-primary)]"
-                >
-                  {children}
-                </code>
-              );
-            }
-            return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
-          },
-          a(props) {
-            const { href = "", children, ...rest } = props;
-            const fileTarget = resolveChatFileTarget(href, cwd);
-            return (
-              <a
-                {...rest}
-                href={href}
-                onClick={(e) => {
-                  if (fileTarget) {
-                    e.preventDefault();
-                    if (fileTarget.isHtml) {
-                      void openPreviewTarget(fileTarget.relPath).catch(() => undefined);
-                    } else {
-                      void openFileEditor(fileTarget.relPath);
-                    }
-                  } else if (/^https?:\/\//i.test(href)) {
-                    e.preventDefault();
-                    void getDesktopClient().openExternal?.(href);
-                  }
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-          pre({ children }) {
-            return <>{children}</>;
-          }
-        }}
-      >
-        {text}
-      </Markdown>
-    </div>
-  );
-};
-
 const MessageRow: React.FC<{
   message: ChatMessage;
   verbosity: VerbosityMode;
@@ -556,7 +485,7 @@ const MessageRow: React.FC<{
   onExecuteStep: () => void;
   onExecuteSwarm: () => void;
   onRefinePlan: () => void;
-}> = ({
+}> = React.memo(({
   message,
   verbosity,
   widthClass,
@@ -706,7 +635,7 @@ const MessageRow: React.FC<{
         </>
       )}
 
-      {message.text && <MarkdownContent text={message.text} />}
+      {message.text && <ChatMarkdownContent text={message.text} />}
 
       {message.tools?.some((t) => isSwarmToolName(t.name)) && (
         <SwarmMessageActionBanner tools={message.tools} isZh={locale === "zh"} />
@@ -724,7 +653,7 @@ const MessageRow: React.FC<{
       )}
     </div>
   );
-};
+});
 
 export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   sessionId: sessionIdProp,
@@ -745,8 +674,6 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
   const widthClass = getTranscriptWidthClass(transcriptWidth);
 
-  const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
-  const sendPrompt = useDesktopStore((s) => s.sendPrompt);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
@@ -775,6 +702,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
+  const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const outerStickRef = useRef(true);
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
@@ -782,12 +710,22 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => scrollParentRef.current,
+    getItemKey: (index) => messages[index]?.id ?? index,
     estimateSize: () => 148,
+    paddingStart: 16,
+    paddingEnd: 16,
     overscan: 6
   });
 
   useEffect(() => {
-    if (!outerStickRef.current || !stickToBottom || messages.length === 0) return;
+    outerStickRef.current = true;
+    outerProgrammaticRef.current = false;
+    setStickToBottom(true);
+    setScrollBottomTick((n) => n + 1);
+  }, [targetSessionId]);
+
+  useEffect(() => {
+    if (!outerStickRef.current || messages.length === 0) return;
     const raf = window.requestAnimationFrame(() => {
       const el = scrollParentRef.current;
       if (!el || !outerStickRef.current) return;
@@ -806,7 +744,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [messages, stickToBottom, virtualizer]);
+  }, [messages, scrollBottomTick, virtualizer]);
 
   const handleScroll = () => {
     const el = scrollParentRef.current;
@@ -844,11 +782,52 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     outerProgrammaticRef.current = false;
   };
 
-  const enableOuterStick = () => {
+  const enableOuterStick = useCallback(() => {
     outerStickRef.current = true;
     outerProgrammaticRef.current = true;
     setStickToBottom(true);
-  };
+    setScrollBottomTick((n) => n + 1);
+  }, []);
+
+  const handleExecuteAuto = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    await st.setPermissionMode("auto");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请按照以上确认的计划，在 Auto 模式下开始执行。"
+        : "Proceed with executing the confirmed plan under Auto mode."
+    );
+  }, []);
+
+  const handleExecuteStep = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    await st.setPermissionMode("default");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
+        : "Proceed step-by-step under Default approval mode."
+    );
+  }, []);
+
+  const handleExecuteSwarm = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    st.setTopMode("code");
+    st.openPane("swarm");
+    await st.setPermissionMode("acceptEdits");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请将以上已确认的计划拆分为互不冲突的任务，使用 Equaxis Swarm（`swarm` / `post_message` / `swarm_wait`）拉起多智能体并行协同执行；代码写者 Worker 请强制使用 `workspace: \"worktree\"` 隔离并在完成后通知审阅与合并。"
+        : "Execute the confirmed plan concurrently using Equaxis Swarm (`swarm` / `post_message` / `swarm_wait`): decompose into non-overlapping tasks, isolate code writers with `workspace: \"worktree\"`, and notify when ready for diff review and merge."
+    );
+  }, []);
+
+  const handleRefinePlan = useCallback(() => {
+    const st = useDesktopStore.getState();
+    st.setComposerDraft(
+      st.locale === "zh" ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n"
+    );
+    composerTextareaRef.current?.focus();
+  }, []);
 
   const splitTitle = targetSession
     ? sessionMeta[targetSession.id]?.customName ||
@@ -922,7 +901,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         onScroll={handleScroll}
         onWheel={handleOuterWheel}
         onPointerDown={handleOuterPointerDown}
-        className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]"
+        className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none]"
       >
         {messages.length === 0 ? (
           isSplitCompare ? (
@@ -980,41 +959,10 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                     widthClass={widthClass}
                     defaultView={defaultTranscriptView}
                     userAvatar={userAvatar}
-                    onExecuteAuto={async () => {
-                      await setPermissionMode("auto");
-                      await sendPrompt(
-                        locale === "zh"
-                          ? "请按照以上确认的计划，在 Auto 模式下开始执行。"
-                          : "Proceed with executing the confirmed plan under Auto mode."
-                      );
-                    }}
-                    onExecuteStep={async () => {
-                      await setPermissionMode("default");
-                      await sendPrompt(
-                        locale === "zh"
-                          ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
-                          : "Proceed step-by-step under Default approval mode."
-                      );
-                    }}
-                    onExecuteSwarm={async () => {
-                      const st = useDesktopStore.getState();
-                      st.setTopMode("code");
-                      st.openPane("swarm");
-                      await setPermissionMode("acceptEdits");
-                      await sendPrompt(
-                        locale === "zh"
-                          ? "请将以上已确认的计划拆分为互不冲突的任务，使用 Equaxis Swarm（`swarm` / `post_message` / `swarm_wait`）拉起多智能体并行协同执行；代码写者 Worker 请强制使用 `workspace: \"worktree\"` 隔离并在完成后通知审阅与合并。"
-                          : "Execute the confirmed plan concurrently using Equaxis Swarm (`swarm` / `post_message` / `swarm_wait`): decompose into non-overlapping tasks, isolate code writers with `workspace: \"worktree\"`, and notify when ready for diff review and merge."
-                      );
-                    }}
-                    onRefinePlan={() => {
-                      setComposerDraft(
-                        locale === "zh"
-                          ? "关于以上计划的修改意见：\n"
-                          : "Plan refinement feedback:\n"
-                      );
-                      composerTextareaRef.current?.focus();
-                    }}
+                    onExecuteAuto={handleExecuteAuto}
+                    onExecuteStep={handleExecuteStep}
+                    onExecuteSwarm={handleExecuteSwarm}
+                    onRefinePlan={handleRefinePlan}
                   />
                 </div>
               );
