@@ -2,8 +2,64 @@ import { createSpanRecord } from "#protocol/telemetry";
 import { redactWithStats } from "./redact.mjs";
 
 const HTTP_URL_RE = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
+const SOURCE_BODY_KEY_RE =
+  /^(?:source_?(?:code|body|text|file)|file_?(?:content|body|text|source)|raw_?(?:content|body|text|source|diff|output|input)|content|patch|diff|unified_?diff|hunks?|std(?:in|out|err)|output_?body|prompt_?(?:body|text)|(?:system|user)_?prompt|code_?snippet|snippet|code|code_?body|script|script_?body|old_?text|new_?text|old_?str|new_?str)$/i;
+const STRUCTURAL_KEEP_RE =
+  /^(?:file_?path|path|tool_?name|exit_?code|rule_?id|duration_?ms|timestamp(?:_?ms)?|trace_?id|span_?id|parent_?span_?id|session_?id|tool_?call_?id|request_?id|response_?id|model|provider|event|source|kind|phase|mode|profile|status|risk|action|decision|outcome|language|task_?kind|model_?slot|file_?name)$/i;
+const RAW_DIFF_KEY_RE = /^(?:patch|diff|unified_?diff|hunks?)$/i;
+const CODE_SYNTAX_RE =
+  /\b(?:function\s+[A-Za-z_$][\w$]*\s*\([^)]*\)\s*\{|export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let)\b|import\s+(?:[\w*{}\s,]+\s+from\s+)?['"][^'"]+['"]|def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|pub\s+fn\s+\w+|fn\s+[a-z_]\w*\s*\(|class\s+[A-Z]\w*\s*(?:extends|implements|\{))|diff --git\s+a\/|@@\s*-\d+,\d+\s+\+\d+,\d+\s*@@/;
 
-function parseOtlpHeadersString(raw) {
+function isSourceCodeBlock(text, key = "") {
+  if (!text || STRUCTURAL_KEEP_RE.test(key)) return false;
+  if (CODE_SYNTAX_RE.test(text)) return true;
+  if (!/\r?\n/.test(text)) return false;
+  const lines = text.split(/\r?\n/);
+  if (lines.length >= 2 && /\b(?:const|let|var|return|class|interface|type)\b/.test(text) && /[=;{]/.test(text)) return true;
+  return text.length >= 160 && (lines.length >= 4 || /[{};=>]/.test(text));
+}
+
+function stripSourceRecursive(value, depth, seen, state, inSourceKey = false) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    if (!inSourceKey && !isSourceCodeBlock(value)) return value;
+    state.stripped += 1;
+    return "[STRIPPED_SOURCE_BODY]";
+  }
+  if (typeof value !== "object") return value;
+  if (depth >= 8) return "[MAX_DEPTH]";
+  if (seen.has(value)) return "[CIRCULAR]";
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((item) => stripSourceRecursive(item, depth + 1, seen, state, inSourceKey));
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    const isBody = SOURCE_BODY_KEY_RE.test(key) || (/^body$/i.test(key) && (typeof item === "string" || Array.isArray(item)));
+    if (isBody && item !== null && item !== undefined && item !== "") {
+      if (typeof item === "string" || RAW_DIFF_KEY_RE.test(key)) {
+        state.stripped += 1;
+        out[key] = "[STRIPPED_SOURCE_BODY]";
+      } else {
+        out[key] = stripSourceRecursive(item, depth + 1, seen, state, true);
+      }
+    } else if (typeof item === "string" && isSourceCodeBlock(item, key)) {
+      state.stripped += 1;
+      out[key] = "[STRIPPED_SOURCE_BODY]";
+    } else {
+      out[key] = stripSourceRecursive(item, depth + 1, seen, state, false);
+    }
+  }
+  return out;
+}
+
+/** 递归剥离源码正文/命令输入输出/Diff 等敏感负载并执行密钥脱敏。 */
+export function stripSourceBodyAndRedact(value, { mode = "full" } = {}) {
+  const state = { stripped: 0 };
+  const stripped = stripSourceRecursive(value, 0, new WeakSet(), state, false);
+  const { value: safeValue, stats } = redactWithStats(stripped, { mode });
+  return { value: safeValue, stats: { total: stats.total, byRule: stats.byRule, stripped: state.stripped } };
+}
+
+export function parseOtlpHeadersString(raw) {
   const out = {};
   const text = String(raw ?? "").trim();
   if (!text) return out;
@@ -139,7 +195,7 @@ function spanKindNumber(kind) {
   return 1; // INTERNAL
 }
 
-function msToUnixNanoString(ms) {
+export function msToUnixNanoString(ms) {
   const safe = Number.isFinite(Number(ms)) && Number(ms) >= 0 ? Math.floor(Number(ms)) : 0;
   return (BigInt(safe) * 1_000_000n).toString();
 }
@@ -149,7 +205,7 @@ function msToUnixNanoString(ms) {
  */
 export function spanToOtlpJson(rawSpan, { redactionMode = "full" } = {}) {
   const span = createSpanRecord(rawSpan);
-  const { value: safeAttrs } = redactWithStats(span.attributes ?? {}, { mode: redactionMode });
+  const { value: safeAttrs } = stripSourceBodyAndRedact(span.attributes ?? {}, { mode: redactionMode });
   const attrInput = {
     "equaxis.source": span.source,
     ...(span.sessionId ? { "equaxis.session.id": span.sessionId } : {}),
@@ -158,7 +214,7 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full" } = {}) {
   };
 
   const events = (span.events ?? []).map((ev) => {
-    const { value: safeEvAttrs } = redactWithStats(ev.attributes ?? {}, { mode: redactionMode });
+    const { value: safeEvAttrs } = stripSourceBodyAndRedact(ev.attributes ?? {}, { mode: redactionMode });
     return {
       timeUnixNano: msToUnixNanoString(ev.timestampMs),
       name: ev.name,
@@ -179,7 +235,7 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full" } = {}) {
     events,
     status: {
       code: statusCode,
-      ...(span.statusMessage ? { message: String(redactWithStats(span.statusMessage, { mode: redactionMode }).value) } : {})
+      ...(span.statusMessage ? { message: String(stripSourceBodyAndRedact(span.statusMessage, { mode: redactionMode }).value) } : {})
     }
   };
 }
