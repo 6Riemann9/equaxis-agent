@@ -236,6 +236,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
             data-testid="swarm-board-send-btn"
             disabled={!draft.trim() || sending}
             onClick={handleSubmit}
+            aria-label={isZh ? "发送到共享消息板" : "Post to shared board"}
             title={isZh ? "发送到共享消息板" : "Post to shared board"}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
           >

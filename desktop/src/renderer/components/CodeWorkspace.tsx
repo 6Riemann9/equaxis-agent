@@ -25,6 +25,7 @@ import {
   type DockSide,
   type SplitLayoutNode
 } from "../lib/split-layout";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
@@ -172,6 +173,7 @@ export const CodeWorkspace: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const dockMenuRef = useRef<HTMLDivElement>(null);
+  const dockPopoverRef = useRef<HTMLDivElement>(null);
   const paneElementRefs = useRef<Map<WorkspacePaneId, HTMLElement>>(new Map());
 
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
@@ -210,7 +212,7 @@ export const CodeWorkspace: React.FC = () => {
     []
   );
 
-  // 关闭单个窗格停靠位置菜单
+  // 关闭单个窗格停靠位置菜单（指针点击外部），Tab/Esc 与焦点归还交由 useFocusTrap 处理
   useEffect(() => {
     if (!dockMenuPane) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -218,18 +220,16 @@ export const CodeWorkspace: React.FC = () => {
         setDockMenuPane(null);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setDockMenuPane(null);
-      }
-    };
     document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [dockMenuPane]);
+
+  useFocusTrap(dockPopoverRef, {
+    active: dockMenuPane !== null,
+    onEscape: () => setDockMenuPane(null)
+  });
 
   // 横纵分屏条自由缩放（移动 >= 2px 再进入拖拽态，保证双击归中不被全屏遮罩拦截）
   useEffect(() => {
@@ -523,6 +523,7 @@ export const CodeWorkspace: React.FC = () => {
                     onClick={() => setDockMenuPane(isDockMenuOpen ? null : paneId)}
                     aria-haspopup="menu"
                     aria-expanded={isDockMenuOpen}
+                    aria-label={isZh ? "停靠位置、悬浮与布局操作" : "Pane layout & actions"}
                     title={isZh ? "停靠位置、悬浮与布局操作" : "Pane layout & actions"}
                     className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                       isDockMenuOpen
@@ -535,11 +536,15 @@ export const CodeWorkspace: React.FC = () => {
 
                   {isDockMenuOpen && (
                     <div
-                      role="menu"
+                      ref={dockPopoverRef}
+                      role="dialog"
+                      aria-modal="true"
                       aria-label={isZh ? "窗格操作" : "Pane actions"}
+                      data-testid={`pane-dock-dialog-${paneId}`}
                       className="absolute right-0 top-full z-50 mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
                       style={{ boxShadow: "var(--shadow-popover)" }}
                     >
+                      <div role="menu" aria-label={isZh ? "窗格操作" : "Pane actions"}>
                       {isMultiPane && !isMax && (
                         <>
                           <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
@@ -642,6 +647,7 @@ export const CodeWorkspace: React.FC = () => {
                           </button>
                         )}
                       </div>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -651,6 +657,7 @@ export const CodeWorkspace: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setMaximizedPane(null)}
+                  aria-label={isZh ? "还原窗格" : "Restore pane"}
                   title={isZh ? "还原窗格" : "Restore pane"}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
@@ -662,6 +669,7 @@ export const CodeWorkspace: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => closePane(paneId)}
+                  aria-label={isZh ? "关闭窗格" : "Close pane"}
                   title={isZh ? "关闭窗格" : "Close pane"}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
@@ -834,6 +842,7 @@ export const CodeWorkspace: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setSplitSessionId(null)}
+                aria-label={isZh ? "退出分屏对比" : "Close split comparison"}
                 title={isZh ? "退出分屏对比" : "Close split comparison"}
                 className="ml-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >

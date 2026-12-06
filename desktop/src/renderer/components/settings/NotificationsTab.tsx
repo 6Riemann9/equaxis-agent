@@ -586,6 +586,7 @@ export const NotificationsTab: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowTelegramToken((v) => !v)}
+                  aria-label={showTelegramToken ? (isZh ? "隐藏 Token" : "Hide token") : isZh ? "显示 Token" : "Show token"}
                   title={showTelegramToken ? (isZh ? "隐藏" : "Hide") : isZh ? "显示" : "Show"}
                   className="absolute top-1 right-2 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >

@@ -256,6 +256,7 @@ export const SkillsTab: React.FC = () => {
             </span>
             <button
               type="button"
+              aria-label={isZh ? "关闭编辑器" : "Close editor"}
               onClick={() => setEditorOpen(false)}
               className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
@@ -381,6 +382,7 @@ export const SkillsTab: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleUseInChat(`/${item.name} `)}
+                      aria-label={isZh ? "在对话中引用" : "Use in chat"}
                       title={isZh ? "在对话中引用" : "Use in chat"}
                       className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
                     >
@@ -389,6 +391,7 @@ export const SkillsTab: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => openEditForm(item)}
+                      aria-label={isZh ? "编辑" : "Edit"}
                       title={isZh ? "编辑" : "Edit"}
                       className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
@@ -415,6 +418,7 @@ export const SkillsTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setConfirmDeletePath(item.filePath)}
+                        aria-label={isZh ? "删除" : "Delete"}
                         title={isZh ? "删除" : "Delete"}
                         className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                       >
@@ -723,6 +727,7 @@ const ConnectorServerPolicyCard: React.FC<{
               type="button"
               disabled={saving}
               onClick={() => onRemoveCustomServer(item.id)}
+              aria-label={isZh ? "移除该 Server 的所有策略" : "Remove all policies for server"}
               title={isZh ? "移除该 Server 的所有策略" : "Remove all policies for server"}
               className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
             >
@@ -784,6 +789,7 @@ const ConnectorServerPolicyCard: React.FC<{
                       type="button"
                       disabled={saving}
                       onClick={() => onDeleteToolRule(rule.key)}
+                      aria-label={isZh ? "删除该工具规则" : "Delete rule"}
                       title={isZh ? "删除该工具规则" : "Delete rule"}
                       className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
                     >

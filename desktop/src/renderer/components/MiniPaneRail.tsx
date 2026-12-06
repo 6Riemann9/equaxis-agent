@@ -16,6 +16,7 @@ import {
 import type { GitDiffFile } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { estimateSessionContextUsage } from "../lib/composer-attachments";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import {
   computeAutoRailCollapseMap,
@@ -477,6 +478,7 @@ const SideChatMiniContent: React.FC<{
           <button
             type="button"
             onClick={clearSideChat}
+            aria-label={isZh ? "清空便签" : "Clear notes"}
             title={isZh ? "清空便签" : "Clear notes"}
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -487,6 +489,7 @@ const SideChatMiniContent: React.FC<{
           type="button"
           disabled={!draft.trim() || sideChatLoading}
           onClick={() => void handleSubmit()}
+          aria-label={isZh ? "发送" : "Send"}
           title={isZh ? "发送" : "Send"}
           className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--accent-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
         >
@@ -524,6 +527,15 @@ const FilesMiniContent: React.FC<{
     content: string;
     binary?: boolean;
   } | null>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const backBtnRef = useRef<HTMLButtonElement>(null);
+
+  useFocusTrap(drawerRef, {
+    active: Boolean(peekingPath),
+    initialFocusRef: backBtnRef,
+    containFocusOutside: false,
+    onEscape: () => onChangePeekingPath(null)
+  });
 
   const draftContent = peekingPath ? editorDrafts[peekingPath] : undefined;
   const storePreview =
@@ -561,162 +573,141 @@ const FilesMiniContent: React.FC<{
   const sortedNodes = useMemo(() => sortMiniFileNodes(fileTree).slice(0, 10), [fileTree]);
   const recentFiles = useMemo(() => (gitDiff?.files ?? []).slice(0, 4), [gitDiff?.files]);
 
-  if (peekingPath) {
-    const activeBinary =
-      storePreview?.binary ?? (fetchedPeek?.relPath === peekingPath ? fetchedPeek.binary : false);
-    const activeText =
-      draftContent ??
-      storePreview?.content ??
-      (fetchedPeek?.relPath === peekingPath ? fetchedPeek.content : "");
-    const lines = activeText ? activeText.split(/\r?\n/).slice(0, 28) : [];
-    const { name } = splitPathDisplay(peekingPath);
-
-    return (
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden text-[11px]">
-        <div className="flex h-6 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/55 px-2 text-[10.5px]">
-          <button
-            type="button"
-            onClick={() => onChangePeekingPath(null)}
-            className="inline-flex shrink-0 items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          >
-            <ArrowLeft className="h-3 w-3" />
-            <span>{isZh ? "返回" : "Back"}</span>
-          </button>
-          <span className="min-w-0 flex-1 truncate text-center font-mono font-medium text-[var(--text-primary)]">
-            {name}
-          </span>
-          <button
-            type="button"
-            onClick={() => void openFileEditor(peekingPath)}
-            className="shrink-0 font-medium text-[var(--accent-primary)] hover:underline"
-          >
-            {isZh ? "打开编辑" : "Edit"}
-          </button>
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-auto p-1.5 font-mono text-[10px] leading-[1.45]">
-          {peekLoading ? (
-            <div className="flex h-full items-center justify-center text-[var(--text-muted)]">
-              {isZh ? "读取源码中..." : "Loading file..."}
-            </div>
-          ) : peekError ? (
-            <div className="p-2 text-[var(--status-danger)]">{peekError}</div>
-          ) : activeBinary ? (
-            <div className="flex h-full items-center justify-center text-[var(--text-muted)]">
-              {isZh ? "二进制文件，请在完整编辑器查看" : "Binary file"}
-            </div>
-          ) : lines.length === 0 ? (
-            <div className="flex h-full items-center justify-center text-[var(--text-muted)]">
-              {isZh ? "空文件" : "Empty file"}
-            </div>
-          ) : (
-            lines.map((line, i) => (
-              <div key={i} className="flex whitespace-pre text-[var(--text-primary)]">
-                <span className="mr-2 w-6 shrink-0 select-none text-right text-[9.5px] text-[var(--text-muted)]">
-                  {i + 1}
-                </span>
-                <span className="min-w-0 flex-1">{line}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-    );
-  }
+  const activeBinary =
+    storePreview?.binary ?? (fetchedPeek?.relPath === peekingPath ? fetchedPeek.binary : false);
+  const activeText =
+    draftContent ??
+    storePreview?.content ??
+    (fetchedPeek?.relPath === peekingPath ? fetchedPeek.content : "");
+  const lines = activeText ? activeText.split(/\r?\n/).slice(0, 28) : [];
+  const peekDisplayName = peekingPath ? splitPathDisplay(peekingPath).name : "";
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col p-2 text-[11px]">
-      <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-        {recentFiles.length > 0 && (
-          <div className="space-y-1">
-            <div className="px-0.5 text-[9.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
-              {isZh ? "近期改动文件" : "Recently changed"}
-            </div>
-            {recentFiles.map((f) => {
-              const { name, dir } = splitPathDisplay(f.path);
-              return (
-                <button
-                  key={`recent-${f.path}`}
-                  type="button"
-                  onClick={() => onChangePeekingPath(f.path)}
-                  className="flex w-full items-center justify-between gap-2 rounded-md bg-[var(--bg-surface)]/80 px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <NerdFileIcon fileName={f.path} className="h-3 w-3" />
-                    <span className="truncate font-mono text-[10.5px] font-medium text-[var(--text-primary)]">
-                      {name}
-                    </span>
-                  </span>
-                  {dir && (
-                    <span className="max-w-[96px] shrink-0 truncate font-mono text-[9.5px] text-[var(--text-muted)]">
-                      {dir}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+    <>
+      {peekingPath && (
+        <div
+          ref={drawerRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={isZh ? `文件详情：${peekDisplayName}` : `File detail: ${peekDisplayName}`}
+          data-testid="mini-files-detail-drawer"
+          className="flex min-h-0 flex-1 flex-col overflow-hidden text-[11px]"
+        >
+          <div className="flex h-6 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/55 px-2 text-[10.5px]">
+            <button ref={backBtnRef} type="button" onClick={() => onChangePeekingPath(null)} className="inline-flex shrink-0 items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+              <ArrowLeft className="h-3 w-3" /><span>{isZh ? "返回" : "Back"}</span>
+            </button>
+            <span className="min-w-0 flex-1 truncate text-center font-mono font-medium text-[var(--text-primary)]">{peekDisplayName}</span>
+            <button type="button" onClick={() => void openFileEditor(peekingPath)} className="shrink-0 font-medium text-[var(--accent-primary)] hover:underline">
+              {isZh ? "打开编辑" : "Edit"}
+            </button>
           </div>
-        )}
+          <div className="min-h-0 flex-1 overflow-auto p-1.5 font-mono text-[10px] leading-[1.45]">
+            {peekLoading ? (
+              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{isZh ? "读取源码中..." : "Loading file..."}</div>
+            ) : peekError ? (
+              <div className="p-2 text-[var(--status-danger)]">{peekError}</div>
+            ) : activeBinary ? (
+              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{isZh ? "二进制文件，请在完整编辑器查看" : "Binary file"}</div>
+            ) : lines.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{isZh ? "空文件" : "Empty file"}</div>
+            ) : (
+              lines.map((line, i) => (
+                <div key={i} className="flex whitespace-pre text-[var(--text-primary)]">
+                  <span className="mr-2 w-6 shrink-0 select-none text-right text-[9.5px] text-[var(--text-muted)]">{i + 1}</span>
+                  <span className="min-w-0 flex-1">{line}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
-        <div className="space-y-1">
-          {recentFiles.length > 0 && sortedNodes.length > 0 && (
-            <div className="px-0.5 pt-0.5 text-[9.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
-              {isZh ? "项目目录" : "Workspace"}
+      <div className={peekingPath ? "hidden" : "flex min-h-0 flex-1 flex-col p-2 text-[11px]"}>
+        <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+          {recentFiles.length > 0 && (
+            <div className="space-y-1">
+              <div className="px-0.5 text-[9.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                {isZh ? "近期改动文件" : "Recently changed"}
+              </div>
+              {recentFiles.map((f) => {
+                const { name, dir } = splitPathDisplay(f.path);
+                return (
+                  <button
+                    key={`recent-${f.path}`}
+                    type="button"
+                    onClick={() => onChangePeekingPath(f.path)}
+                    className="flex w-full items-center justify-between gap-2 rounded-md bg-[var(--bg-surface)]/80 px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <NerdFileIcon fileName={f.path} className="h-3 w-3" />
+                      <span className="truncate font-mono text-[10.5px] font-medium text-[var(--text-primary)]">
+                        {name}
+                      </span>
+                    </span>
+                    {dir && (
+                      <span className="max-w-[96px] shrink-0 truncate font-mono text-[9.5px] text-[var(--text-muted)]">
+                        {dir}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           )}
-          {sortedNodes.length === 0 ? (
-            <div className="py-3 text-center text-[var(--text-muted)]">
-              {isZh ? "目录树加载中..." : "Loading tree..."}
-            </div>
-          ) : (
-            sortedNodes.map((node) => (
-              <button
-                key={node.relPath}
-                type="button"
-                onClick={() => {
-                  if (node.kind === "file") {
-                    onChangePeekingPath(node.relPath);
-                  } else {
-                    onRestore();
-                  }
-                }}
-                className="flex w-full items-center gap-1.5 rounded-md bg-[var(--bg-surface)]/80 px-2 py-1 text-left font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                {node.kind === "dir" ? (
-                  <NerdFolderIcon name={node.name} className="h-3 w-3" />
-                ) : (
-                  <NerdFileIcon fileName={node.name} className="h-3 w-3" />
-                )}
-                <span className="truncate">{node.name}</span>
-              </button>
-            ))
-          )}
+
+          <div className="space-y-1">
+            {recentFiles.length > 0 && sortedNodes.length > 0 && (
+              <div className="px-0.5 pt-0.5 text-[9.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                {isZh ? "项目目录" : "Workspace"}
+              </div>
+            )}
+            {sortedNodes.length === 0 ? (
+              <div className="py-3 text-center text-[var(--text-muted)]">
+                {isZh ? "目录树加载中..." : "Loading tree..."}
+              </div>
+            ) : (
+              sortedNodes.map((node) => (
+                <button
+                  key={node.relPath}
+                  type="button"
+                  onClick={() => {
+                    if (node.kind === "file") {
+                      onChangePeekingPath(node.relPath);
+                    } else {
+                      onRestore();
+                    }
+                  }}
+                  className="flex w-full items-center gap-1.5 rounded-md bg-[var(--bg-surface)]/80 px-2 py-1 text-left font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {node.kind === "dir" ? (
+                    <NerdFolderIcon name={node.name} className="h-3 w-3" />
+                  ) : (
+                    <NerdFileIcon fileName={node.name} className="h-3 w-3" />
+                  )}
+                  <span className="truncate">{node.name}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="mt-1.5 flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)]/60 pt-1 text-[10.5px] text-[var(--text-muted)]">
+          <span>{isZh ? `顶层 ${fileTree.length} 项` : `${fileTree.length} item(s)`}</span>
+          <button
+            type="button"
+            onClick={onRestore}
+            className="font-medium text-[var(--accent-primary)] hover:underline"
+          >
+            {isZh ? "打开编辑器" : "Open editor"}
+          </button>
         </div>
       </div>
-
-      <div className="mt-1.5 flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)]/60 pt-1 text-[10.5px] text-[var(--text-muted)]">
-        <span>{isZh ? `顶层 ${fileTree.length} 项` : `${fileTree.length} item(s)`}</span>
-        <button
-          type="button"
-          onClick={onRestore}
-          className="font-medium text-[var(--accent-primary)] hover:underline"
-        >
-          {isZh ? "打开编辑器" : "Open editor"}
-        </button>
-      </div>
-    </div>
+    </>
   );
 };
 
-const VALID_MINI_PANE_IDS = new Set<MiniPaneId>([
-  "diff",
-  "files",
-  "terminal",
-  "preview",
-  "sidechat",
-  "inspector",
-  "swarm"
-]);
+const VALID_MINI_PANE_IDS = new Set<MiniPaneId>(["diff", "files", "terminal", "preview", "sidechat", "inspector", "swarm"]);
 
 function loadMiniRailState(): MiniRailState {
   const fallback: MiniRailState = { sides: {}, order: [] };
@@ -1309,6 +1300,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                             e.stopPropagation();
                             btn.onClick();
                           }}
+                          aria-label={btn.title}
                           title={btn.title}
                           className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >

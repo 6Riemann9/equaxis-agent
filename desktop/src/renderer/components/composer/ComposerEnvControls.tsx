@@ -161,6 +161,7 @@ export const ComposerEnvPopovers: React.FC<{
                 type="button"
                 onClick={() => void refreshSshHosts()}
                 className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                aria-label={translate(locale, "settingsSshRefresh")}
                 title={translate(locale, "settingsSshRefresh")}
               >
                 <RefreshCw className="h-3 w-3" />
@@ -397,6 +398,7 @@ export const ComposerEnvPopovers: React.FC<{
                       <button
                         type="button"
                         onClick={() => void removeWorktree(wt.path, wt.dirty)}
+                        aria-label={translate(locale, "removeWorktree")}
                         title={translate(locale, "removeWorktree")}
                         className="rounded p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100"
                       >

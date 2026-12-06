@@ -79,6 +79,7 @@ export const SwarmOverviewHeader: React.FC<{
             data-testid="swarm-refresh-btn"
             disabled={swarmLoading}
             onClick={onRefresh}
+            aria-label={isZh ? "刷新 Swarm 总览" : "Refresh overview"}
             title={isZh ? "刷新 Swarm 总览" : "Refresh overview"}
             className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
           >

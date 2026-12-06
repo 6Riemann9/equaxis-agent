@@ -858,6 +858,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
             data-testid="teleport-refresh-btn"
             disabled={teleportLoading}
             onClick={() => void refreshTeleportStatus(session)}
+            aria-label={isZh ? "刷新锁状态" : "Refresh lock status"}
             title={isZh ? "刷新锁状态" : "Refresh lock status"}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >

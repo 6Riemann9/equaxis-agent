@@ -156,7 +156,9 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
         </div>
         <button
           type="button" data-testid="checkpoint-refresh-btn" disabled={loadingList}
-          onClick={() => void loadCheckpoints()} title={isZh ? "刷新影子快照" : "Refresh checkpoints"}
+          onClick={() => void loadCheckpoints()}
+          aria-label={isZh ? "刷新影子快照" : "Refresh checkpoints"}
+          title={isZh ? "刷新影子快照" : "Refresh checkpoints"}
           className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           <RefreshCw className={`h-3 w-3 ${loadingList ? "animate-spin" : ""}`} />
@@ -215,6 +217,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
               </button>
               <button
                 type="button" onClick={() => { setSelectedId(null); setDiffResult(null); }}
+                aria-label={isZh ? "关闭快照详情" : "Close checkpoint detail"}
                 className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-3 w-3" />

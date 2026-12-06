@@ -273,6 +273,19 @@ export const ComposerVoiceButton: React.FC<{
     onClick={onToggle}
     disabled={voiceState === "transcribing"}
     aria-pressed={voiceState === "listening"}
+    aria-label={
+      voiceState === "listening"
+        ? isZh
+          ? "点击停止语音听写"
+          : "Stop voice dictation"
+        : voiceState === "transcribing"
+          ? isZh
+            ? "正在转写语音..."
+            : "Transcribing speech..."
+          : isZh
+            ? "语音听写"
+            : "Voice dictation"
+    }
     title={
       voiceState === "listening"
         ? isZh
@@ -324,7 +337,7 @@ export const ComposerVoiceErrorBanner: React.FC<{
         <button type="button" onClick={onOpenSettings} className="font-medium underline">
           {isZh ? "语音设置" : "Voice Settings"}
         </button>
-        <button type="button" onClick={onDismiss} className="rounded p-0.5 hover:opacity-100">
+        <button type="button" onClick={onDismiss} aria-label={isZh ? "关闭错误提示" : "Dismiss error"} className="rounded p-0.5 hover:opacity-100">
           <X className="h-3 w-3" />
         </button>
       </div>

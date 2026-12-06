@@ -688,6 +688,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
           <button
             type="button"
             onClick={() => (onCloseSplit ? onCloseSplit() : setSplitSessionId(null))}
+            aria-label={locale === "zh" ? "关闭分屏对比" : "Close comparison"}
             title={locale === "zh" ? "关闭分屏对比" : "Close comparison"}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
