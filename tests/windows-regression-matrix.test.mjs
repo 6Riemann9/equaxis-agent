@@ -455,6 +455,21 @@ test("smoke-desktop.mjs 优先尊重 EQUAXIS_NATIVE_BIN 且严格按父子关系
   );
   assert.deepEqual(findDescendantPids(5000, winEntries), [5001, 5002]);
 
+  // Windows PID 复用防误伤：按 CreationDate (/Date(ms)/ 与 ISO-8601) 过滤早于当前父进程或无权读取的进程
+  const rootCreatedAtMs = Date.parse("2026-12-06T21:19:00.000Z");
+  const timedWinEntries = parseWindowsProcessTable(
+    JSON.stringify([
+      { ProcessId: 5000, ParentProcessId: 999, CreationDate: `/Date(${rootCreatedAtMs})/` }, // smoke bridge-server.mjs
+      { ProcessId: 5001, ParentProcessId: 5000, CreationDate: `/Date(${rootCreatedAtMs + 150})/` }, // smoke equaxis-native.exe
+      { ProcessId: 5002, ParentProcessId: 5001, CreationDate: "2026-12-06T21:19:00.400Z" }, // smoke child via pwsh ISO
+      { ProcessId: 8088, ParentProcessId: 5000, CreationDate: `/Date(${rootCreatedAtMs - 60000})/` }, // 旧孤儿进程命中 PID 5000 复用
+      { ProcessId: 8136, ParentProcessId: 8088, CreationDate: "2026-12-06T21:18:10.000Z" }, // 旧孤儿的子进程
+      { ProcessId: 8184, ParentProcessId: 8136, CreationDate: `/Date(${rootCreatedAtMs + 500})/` }, // 挂在旧子树下
+      { ProcessId: 8999, ParentProcessId: 5000, CreationDate: null } // 受保护系统进程
+    ])
+  );
+  assert.deepEqual(findDescendantPids(5000, timedWinEntries, { minCreatedAtMs: rootCreatedAtMs - 2000 }), [5001, 5002]);
+
   const posixEntries = parsePosixProcessTable(" 1000 1\n 1001 1000\n 5000 999\n 5001 5000\n");
   assert.deepEqual(findDescendantPids(5000, posixEntries), [5001]);
 });
