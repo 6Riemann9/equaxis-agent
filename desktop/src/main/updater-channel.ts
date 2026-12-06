@@ -1,18 +1,20 @@
+import { parseUpdateManifestYaml } from "./updater/manifest.js";
+import { fetchTrustedResource } from "./updater/net-guard.js";
 import {
-  AutoUpdaterError,
   compareSemVer,
-  fetchTrustedResource,
   isVersionAllowedForChannel,
   parseStrictSemVer,
-  parseUpdateManifestYaml,
-  resolveMetadataFilename,
+  resolveMetadataFilename
+} from "./updater/semver.js";
+import {
+  AutoUpdaterError,
   type FetchLikeFn,
   type ParsedSemVer,
   type ResolveHostFn,
   type UpdateChannel,
   type UpdateCheckResult,
   type UpdateManifest
-} from "./auto-updater.js";
+} from "./updater/types.js";
 
 /** GitHub Releases 列表中与更新解析相关的轻量结构 */
 interface GitHubReleaseSummary {
