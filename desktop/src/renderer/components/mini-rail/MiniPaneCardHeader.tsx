@@ -1,5 +1,6 @@
 import React from "react";
 import { Maximize2, PanelLeft, PanelRight, X } from "lucide-react";
+import { useT, type Locale } from "../../lib/i18n";
 import type { MiniPaneId, MiniPaneRailSide } from "../../lib/mini-pane-layout";
 import { NerdChevronIcon } from "../NerdIcons";
 import { getMiniPaneMeta, MiniPaneBadge } from "./MiniPaneBadge";
@@ -11,7 +12,7 @@ export const MiniPaneCardHeader: React.FC<{
   miniPaneId: MiniPaneId;
   side: MiniPaneRailSide;
   isCollapsed: boolean;
-  isZh: boolean;
+  locale: Locale;
   hasDiffChanges: boolean;
   addedCount: number;
   removedCount: number;
@@ -28,7 +29,7 @@ export const MiniPaneCardHeader: React.FC<{
   miniPaneId,
   side,
   isCollapsed,
-  isZh,
+  locale,
   hasDiffChanges,
   addedCount,
   removedCount,
@@ -42,6 +43,7 @@ export const MiniPaneCardHeader: React.FC<{
   onRestore,
   onClose
 }) => {
+  const t = useT(locale);
   const meta = getMiniPaneMeta(miniPaneId);
 
   return (
@@ -73,7 +75,7 @@ export const MiniPaneCardHeader: React.FC<{
         </span>
         <MiniPaneBadge
           paneId={miniPaneId}
-          isZh={isZh}
+          locale={locale}
           hasDiffChanges={hasDiffChanges}
           addedCount={addedCount}
           removedCount={removedCount}
@@ -87,14 +89,7 @@ export const MiniPaneCardHeader: React.FC<{
           {
             testId: `mini-pane-dock-toggle-${miniPaneId}`,
             onClick: onMoveSide,
-            title:
-              side === "right"
-                ? isZh
-                  ? "移到左侧悬浮"
-                  : "Move to left rail"
-                : isZh
-                  ? "移到右侧悬浮"
-                  : "Move to right rail",
+            title: side === "right" ? t("ccs.mini.moveToLeft") : t("ccs.mini.moveToRight"),
             icon:
               side === "right" ? (
                 <PanelLeft className="h-3.5 w-3.5" />
@@ -105,7 +100,7 @@ export const MiniPaneCardHeader: React.FC<{
           {
             testId: `mini-pane-collapse-${miniPaneId}`,
             onClick: onToggleCollapse,
-            title: isCollapsed ? (isZh ? "展开小窗" : "Expand") : isZh ? "折叠小窗" : "Collapse",
+            title: isCollapsed ? t("ccs.mini.expand") : t("ccs.mini.collapse"),
             icon: (
               <NerdChevronIcon
                 direction={isCollapsed ? "down" : "up"}
@@ -116,13 +111,13 @@ export const MiniPaneCardHeader: React.FC<{
           {
             testId: `mini-pane-restore-${miniPaneId}`,
             onClick: onRestore,
-            title: isZh ? "恢复到主分屏" : "Restore to workspace",
+            title: t("ccs.mini.restore"),
             icon: <Maximize2 className="h-3.5 w-3.5" />
           },
           {
             testId: `mini-pane-close-${miniPaneId}`,
             onClick: onClose,
-            title: isZh ? "关闭窗格" : "Close pane",
+            title: t("ccs.mini.close"),
             icon: <X className="h-3.5 w-3.5" />
           }
         ].map((btn) => (

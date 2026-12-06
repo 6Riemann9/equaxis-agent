@@ -1,4 +1,5 @@
 import React from "react";
+import { useT, type Locale } from "../../lib/i18n";
 import { getMiniPaneMeta } from "./MiniPaneBadge";
 import type { MiniDragState } from "./useMiniPaneDrag";
 
@@ -6,8 +7,9 @@ export const MiniPaneDragOverlay: React.FC<{
   miniDrag: MiniDragState;
   dropZoneWidth: number;
   isMultiPane: boolean;
-  isZh: boolean;
-}> = ({ miniDrag, dropZoneWidth, isMultiPane, isZh }) => {
+  locale: Locale;
+}> = ({ miniDrag, dropZoneWidth, isMultiPane, locale }) => {
+  const t = useT(locale);
   const draggingMeta = getMiniPaneMeta(miniDrag.paneId);
 
   return (
@@ -22,13 +24,7 @@ export const MiniPaneDragOverlay: React.FC<{
           style={{ boxShadow: "var(--shadow-popover)" }}
           className="rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)]/95 px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)]"
         >
-          {isZh
-            ? miniDrag.targetSide === "left"
-              ? "停靠左侧 · 自动排列"
-              : "停靠右侧 · 自动排列"
-            : miniDrag.targetSide === "left"
-              ? "Dock left · Auto-arrange"
-              : "Dock right · Auto-arrange"}
+          {miniDrag.targetSide === "left" ? t("ccs.mini.dockLeft") : t("ccs.mini.dockRight")}
         </span>
       </div>
 
@@ -44,13 +40,7 @@ export const MiniPaneDragOverlay: React.FC<{
         <span className="font-medium">{draggingMeta.title}</span>
         <span className="text-[11px] text-[var(--accent-primary)]">
           ·{" "}
-          {isZh
-            ? miniDrag.targetSide === "left"
-              ? "左侧"
-              : "右侧"
-            : miniDrag.targetSide === "left"
-              ? "Left"
-              : "Right"}
+          {miniDrag.targetSide === "left" ? t("ccs.mini.sideLeft") : t("ccs.mini.sideRight")}
         </span>
       </div>
 

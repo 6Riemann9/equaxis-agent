@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
+import { normalizeLocale, type Locale, useT } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
 import { getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
@@ -31,7 +32,7 @@ import {
 
 const ChatMessageItem: React.FC<{
   message: ChatMessage;
-  isZh: boolean;
+  locale: Locale;
   widthClass: string;
   defaultView: DefaultTranscriptView;
   verbosity: VerbosityMode;
@@ -44,7 +45,7 @@ const ChatMessageItem: React.FC<{
   onRefinePlan: () => void;
 }> = React.memo(({
   message,
-  isZh,
+  locale,
   widthClass,
   defaultView,
   verbosity,
@@ -56,7 +57,7 @@ const ChatMessageItem: React.FC<{
   onExecuteStep,
   onRefinePlan
 }) => {
-  const locale = isZh ? "zh" : "en";
+  const t = useT(locale);
   if (message.role === "system") {
     return (
       <div
@@ -118,11 +119,11 @@ const ChatMessageItem: React.FC<{
               {message.streaming && (
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--status-ok)]">
                   <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                  {isZh ? "生成中" : "Writing"}
+                  {t("ccs.chat.writing")}
                 </span>
               )}
             </div>
-            <CopyMessageButton text={message.text} isZh={isZh} />
+            <CopyMessageButton text={message.text} locale={locale} />
           </div>
 
           {message.thinking && (
@@ -133,18 +134,18 @@ const ChatMessageItem: React.FC<{
               defaultView={defaultView}
               highlightQuery={highlightQuery}
               isActiveFindHit={isActiveFindMatch && activeFindSection === "thinking"}
-              titleText={isZh ? "思考过程" : "Thinking process"}
-              followText={isZh ? "跟随最新" : "Follow"}
-              charsText={`${message.thinking.length} ${isZh ? "字" : "chars"}`}
+              titleText={t("ccs.chat.thinkingProcess")}
+              followText={t("ccs.chat.thinkingFollow")}
+              charsText={t("ccs.chat.thinkingChars", { count: message.thinking.length })}
             />
           )}
 
           {message.tools && message.tools.length > 0 && (
             <div className="mb-3 space-y-0.5">
-              {message.tools.map((t) => (
+              {message.tools.map((tool) => (
                 <SharedToolCard
-                  key={t.id}
-                  tool={t}
+                  key={tool.id}
+                  tool={tool}
                   verbosity={verbosity}
                   highlightQuery={highlightQuery}
                   activeFindSection={isActiveFindMatch ? activeFindSection : null}
@@ -162,7 +163,7 @@ const ChatMessageItem: React.FC<{
           ) : (
             message.streaming && (
               <div className="py-1 text-[13px] text-[var(--text-muted)]">
-                {isZh ? "正在组织回复…" : "Thinking…"}
+                {t("ccs.chat.streamingThinking")}
               </div>
             )
           )}
@@ -204,7 +205,7 @@ export const ChatModeView: React.FC = () => {
   const widthClass = getTranscriptWidthClass(transcriptWidth);
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const paneRootRef = useRef<HTMLDivElement>(null);
@@ -213,7 +214,7 @@ export const ChatModeView: React.FC = () => {
   const outerStickRef = useRef(true);
   const fallbackGreetingSeedRef = useRef(`chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const dayPeriod = useDayPeriod();
-  const welcomeLocale = isZh ? "zh" : "en";
+  const welcomeLocale = normalizeLocale(locale);
   const welcomeTitle = useMemo(
     () =>
       pickSessionWelcomeGreeting({
@@ -468,7 +469,7 @@ export const ChatModeView: React.FC = () => {
       >
         <LoadOlderMessagesBanner
           windowMeta={windowMeta}
-          isZh={isZh}
+          locale={locale}
           widthClass={widthClass}
           onLoadOlder={() => void handleLoadOlder()}
         />
@@ -499,7 +500,7 @@ export const ChatModeView: React.FC = () => {
               >
                 <ChatMessageItem
                   message={msg}
-                  isZh={isZh}
+                  locale={locale}
                   widthClass={widthClass}
                   defaultView={defaultTranscriptView}
                   verbosity={verbosity}
@@ -509,24 +510,14 @@ export const ChatModeView: React.FC = () => {
                   activeFindSection={isActiveHit ? find.activeHit?.section ?? null : null}
                   onExecuteAuto={async () => {
                     await setPermissionMode("acceptEdits");
-                    await sendPrompt(
-                      isZh
-                        ? "请按照以上计划自动应用全部变更。"
-                        : "Proceed with the plan and auto-accept edits."
-                    );
+                    await sendPrompt(t("ccs.chat.planAutoPrompt"));
                   }}
                   onExecuteStep={async () => {
                     await setPermissionMode("default");
-                    await sendPrompt(
-                      isZh
-                        ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
-                        : "Proceed step-by-step under Default approval mode."
-                    );
+                    await sendPrompt(t("ccs.chat.planStepPrompt"));
                   }}
                   onRefinePlan={() => {
-                    setComposerDraft(
-                      isZh ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n"
-                    );
+                    setComposerDraft(t("ccs.chat.planRefinePrefix"));
                     composerTextareaRef.current?.focus();
                   }}
                 />
@@ -555,7 +546,7 @@ export const ChatModeView: React.FC = () => {
             className={`absolute ${bottomClass} left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface)]`}
           >
             <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            <span>{isZh ? "回到底部" : "Jump to latest"}</span>
+            <span>{t("ccs.chat.jumpBottom")}</span>
           </button>
         );
       })()}

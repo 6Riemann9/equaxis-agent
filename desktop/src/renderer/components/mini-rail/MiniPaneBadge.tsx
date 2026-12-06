@@ -1,5 +1,6 @@
 import React from "react";
 import { StickyNote, Users } from "lucide-react";
+import { useT, type Locale } from "../../lib/i18n";
 import { pickPreviewDevScripts, splitPathDisplay, type MiniPaneId } from "../../lib/mini-pane-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import {
@@ -52,7 +53,7 @@ export function getMiniPaneMeta(pane: MiniPaneId): { title: string; icon: React.
 
 export const MiniPaneBadge: React.FC<{
   paneId: SecondaryPaneId;
-  isZh: boolean;
+  locale: Locale;
   hasDiffChanges: boolean;
   addedCount: number;
   removedCount: number;
@@ -61,7 +62,7 @@ export const MiniPaneBadge: React.FC<{
   peekingFilePath: string | null;
 }> = ({
   paneId,
-  isZh,
+  locale,
   hasDiffChanges,
   addedCount,
   removedCount,
@@ -69,6 +70,7 @@ export const MiniPaneBadge: React.FC<{
   branchName,
   peekingFilePath
 }) => {
+  const t = useT(locale);
   const previewState = useDesktopStore((s) => s.previewState);
   const terminalTabs = useDesktopStore((s) => s.terminalTabs);
   const activeTerminalTabId = useDesktopStore((s) => s.activeTerminalTabId);
@@ -86,7 +88,7 @@ export const MiniPaneBadge: React.FC<{
         </span>
       ) : (
         <span className="shrink-0 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-          {isZh ? "干净" : "Clean"}
+          {t("ccs.mini.cleanBadge")}
         </span>
       );
     case "terminal": {
@@ -100,7 +102,7 @@ export const MiniPaneBadge: React.FC<{
       return (
         <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
           <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
-          <span>{activeTab ? activeTab.title : isZh ? "未开启" : "Idle"}</span>
+          <span>{activeTab ? activeTab.title : t("ccs.mini.terminalIdle")}</span>
         </span>
       );
     }
@@ -120,20 +122,12 @@ export const MiniPaneBadge: React.FC<{
           />
           <span>
             {previewRunning
-              ? isZh
-                ? "运行中"
-                : "Live"
+              ? t("ccs.mini.previewLive")
               : starting
-                ? isZh
-                  ? "启动中"
-                  : "Starting"
+                ? t("ccs.mini.previewStarting")
                 : devCount > 0
-                  ? isZh
-                    ? "待启动"
-                    : "Ready"
-                  : isZh
-                    ? "空闲"
-                    : "Idle"}
+                  ? t("ccs.mini.previewReady")
+                  : t("ccs.mini.previewIdle")}
           </span>
         </span>
       );

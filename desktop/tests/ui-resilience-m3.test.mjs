@@ -1037,7 +1037,17 @@ test("D7: ChangesPane 对超过 400 行的 Diff 文件默认折叠，小文件�
   );
   assert.match(changesSrc, /buildLimitedDiffHunks/);
   assert.match(changesSrc, /DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT/);
-  assert.match(changesSrc, /已截断显示 \$\{limitedResult\.renderedLines\} \/ \$\{limitedResult\.totalLines\} 行 · 显示全部/);
+  assert.match(changesSrc, /t\("ccs\.changes\.truncatedLines",\s*\{[\s\S]*rendered:\s*limitedResult\.renderedLines[\s\S]*total:\s*limitedResult\.totalLines/);
+  const zhCcsChatSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "lib", "locales", "zh", "ccs-chat.ts"),
+    "utf8"
+  );
+  const enCcsChatSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "lib", "locales", "en", "ccs-chat.ts"),
+    "utf8"
+  );
+  assert.match(zhCcsChatSrc, /"ccs\.changes\.truncatedLines":\s*"已截断显示 \{rendered\} \/ \{total\} 行 · 显示全部"/);
+  assert.match(enCcsChatSrc, /"ccs\.changes\.truncatedLines":\s*"Showing \{rendered\} \/ \{total\} lines · Show all"/);
 
   // 验证 ChatModeView 已接入 useVirtualizer 与 measureElement，且空态/消息态 SSR 均不报错
   const chatModeSrc = fs.readFileSync(

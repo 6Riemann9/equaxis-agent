@@ -1,12 +1,13 @@
 import React from "react";
 import type { GitDiffFile } from "@shared/protocol";
+import { useT, type Locale } from "../../lib/i18n";
 import { splitPathDisplay } from "../../lib/mini-pane-layout";
 
 export const ChangesMiniContent: React.FC<{
   files: GitDiffFile[];
   addedCount: number;
   removedCount: number;
-  isZh: boolean;
+  locale: Locale;
   expandedPath: string | null;
   onToggleExpandPath: (filePath: string) => void;
   onRestore: () => void;
@@ -14,11 +15,12 @@ export const ChangesMiniContent: React.FC<{
   files,
   addedCount,
   removedCount,
-  isZh,
+  locale,
   expandedPath,
   onToggleExpandPath,
   onRestore
 }) => {
+  const t = useT(locale);
   const statusTag = (status: GitDiffFile["status"]) => {
     switch (status) {
       case "added":
@@ -36,7 +38,7 @@ export const ChangesMiniContent: React.FC<{
     <div className="flex min-h-0 flex-1 flex-col p-2 text-[11px]">
       {files.length === 0 ? (
         <div className="flex flex-1 items-center justify-center text-[var(--text-muted)]">
-          {isZh ? "工作区干净，暂无未提交改动" : "Working tree clean"}
+          {t("ccs.mini.cleanTree")}
         </div>
       ) : (
         <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
@@ -86,11 +88,11 @@ export const ChangesMiniContent: React.FC<{
                   <div className="overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[10px]">
                     {file.binary ? (
                       <div className="px-2 py-1.5 text-[var(--text-muted)]">
-                        {isZh ? "二进制文件，请展开 Diff 查看" : "Binary file — open full diff"}
+                        {t("ccs.mini.binaryDiffHint")}
                       </div>
                     ) : snippetLines.length === 0 ? (
                       <div className="px-2 py-1.5 text-[var(--text-muted)]">
-                        {isZh ? "暂无内联片段预览" : "No inline hunk lines"}
+                        {t("ccs.mini.noHunkLines")}
                       </div>
                     ) : (
                       <div className="max-h-[118px] overflow-x-auto overflow-y-auto py-0.5 font-mono leading-[1.4]">
@@ -121,7 +123,7 @@ export const ChangesMiniContent: React.FC<{
                         onClick={onRestore}
                         className="text-[10px] font-medium text-[var(--accent-primary)] hover:underline"
                       >
-                        {isZh ? "在 Diff 中查看" : "Open in Diff"}
+                        {t("ccs.mini.openInDiff")}
                       </button>
                     </div>
                   </div>
@@ -134,7 +136,7 @@ export const ChangesMiniContent: React.FC<{
 
       <div className="mt-1.5 flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)]/60 pt-1 text-[10.5px] text-[var(--text-muted)]">
         <span className="truncate font-mono tabular-nums">
-          {isZh ? `${files.length} 文件` : `${files.length} files`} ·{" "}
+          {t("ccs.mini.filesCount", { count: files.length })} ·{" "}
           <span className="text-[var(--diff-add-text)]">+{addedCount}</span>{" "}
           <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
         </span>
@@ -143,7 +145,7 @@ export const ChangesMiniContent: React.FC<{
           onClick={onRestore}
           className="shrink-0 font-medium text-[var(--accent-primary)] hover:underline"
         >
-          {isZh ? "展开 Diff" : "Full diff"}
+          {t("ccs.mini.fullDiff")}
         </button>
       </div>
     </div>

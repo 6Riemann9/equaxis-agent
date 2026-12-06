@@ -1,6 +1,14 @@
 import React from "react";
 import { ChevronUp, Loader2 } from "lucide-react";
+import { useT, type Locale } from "../../lib/i18n";
 import type { SessionMessageWindowMeta } from "../../store/session-retention";
+
+function resolveBannerLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
+  if (locale) return locale;
+  if (legacyIsZh === true) return "zh";
+  if (legacyIsZh === false) return "en";
+  return undefined;
+}
 
 /**
  * 根据历史消息前插前后的滚动容器高度差，计算保持视口阅读锚点不变的 scrollTop。
@@ -16,9 +24,9 @@ export function computeAnchoredScrollTop(
   return safePrevTop + Math.max(0, safeNextHeight - safePrevHeight);
 }
 
-export interface LoadOlderMessagesBannerProps {
+export interface LoadOlderMessagesBannerProps extends Partial<{ isZh: boolean }> {
   windowMeta?: SessionMessageWindowMeta;
-  isZh: boolean;
+  locale?: Locale;
   widthClass: string;
   onLoadOlder: () => void;
 }
@@ -29,21 +37,19 @@ export interface LoadOlderMessagesBannerProps {
 export const LoadOlderMessagesBanner: React.FC<LoadOlderMessagesBannerProps> = ({
   windowMeta,
   isZh,
+  locale,
   widthClass,
   onLoadOlder
 }) => {
+  const t = useT(resolveBannerLocale(locale, isZh));
   if (!windowMeta || (!windowMeta.hasMoreBefore && windowMeta.windowStart <= 0)) {
     return null;
   }
 
   const loading = Boolean(windowMeta.loadingOlder);
   const label = loading
-    ? isZh
-      ? "正在加载更早消息…"
-      : "Loading older messages…"
-    : isZh
-      ? `加载更早消息（顶部还有 ${windowMeta.windowStart} 条）`
-      : `Load older messages (${windowMeta.windowStart} earlier)`;
+    ? t("ccs.chat.loadingOlder")
+    : t("ccs.chat.loadOlderCount", { count: windowMeta.windowStart });
 
   return (
     <div

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { estimateSessionContextUsage } from "../../lib/composer-attachments";
+import { useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 function formatCompactCount(value: number): string {
@@ -10,9 +11,10 @@ function formatCompactCount(value: number): string {
 }
 
 export const ContextMiniContent: React.FC<{
-  isZh: boolean;
+  locale: Locale;
   onRestore: () => void;
-}> = ({ isZh, onRestore }) => {
+}> = ({ locale, onRestore }) => {
+  const t = useT(locale);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
   const activeModel = useDesktopStore((s) => s.activeModel);
@@ -71,7 +73,7 @@ export const ContextMiniContent: React.FC<{
       <div className="space-y-1.5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">
-            {isZh ? "上下文预算" : "Context budget"}
+            {t("ccs.mini.contextBudget")}
           </span>
           <div className="flex items-center gap-1.5">
             <span className="font-mono text-[10px] tabular-nums text-[var(--text-primary)]">
@@ -91,7 +93,7 @@ export const ContextMiniContent: React.FC<{
               }}
               className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--accent-primary)] transition-colors hover:border-[var(--border-strong)] disabled:opacity-40"
             >
-              {compacting ? "..." : isZh ? "压缩" : "Compact"}
+              {compacting ? "..." : t("ccs.mini.compact")}
             </button>
           </div>
         </div>
@@ -106,17 +108,17 @@ export const ContextMiniContent: React.FC<{
         <div className="grid grid-cols-2 gap-1.5 pt-0.5 text-[10px]">
           {[
             {
-              label: prefixRatio != null ? "KV 缓存" : typeof costUsd === "number" ? (isZh ? "费用" : "Cost") : (isZh ? "消息" : "Msgs"),
+              label: prefixRatio != null ? t("ccs.mini.kvCache") : typeof costUsd === "number" ? t("ccs.mini.cost") : t("ccs.mini.msgs"),
               value: prefixRatio != null ? `${Math.round(prefixRatio * 100)}%` : typeof costUsd === "number" ? `$${costUsd.toFixed(3)}` : messages.length,
               warn: false
             },
             {
-              label: approvals.length > 0 ? (isZh ? "待审批" : "Pending") : (isZh ? "策略" : "Policy"),
+              label: approvals.length > 0 ? t("ccs.mini.pending") : t("ccs.mini.policy"),
               value: approvals.length > 0 ? approvals.length : permissionMode,
               warn: approvals.length > 0
             },
-            { label: isZh ? "改动" : "Changed", value: `${changedCount}${isZh ? " 项" : ""}`, warn: false },
-            { label: isZh ? "记忆" : "Memory", value: memoryStats?.ok ? memoryStats.totalMemories : 0, warn: false }
+            { label: t("ccs.mini.changed"), value: t("ccs.mini.changedCount", { count: changedCount }), warn: false },
+            { label: t("ccs.mini.memory"), value: memoryStats?.ok ? memoryStats.totalMemories : 0, warn: false }
           ].map((stat) => (
             <div key={stat.label} className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1">
               <span className="text-[var(--text-muted)]">{stat.label}</span>
@@ -131,14 +133,14 @@ export const ContextMiniContent: React.FC<{
       <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)]/60 pt-1 text-[10px] text-[var(--text-muted)]">
         <span className="truncate font-mono">
           {harnessSnapshot?.reliabilityMode ?? "enforce"} ·{" "}
-          {activeModel?.id || (isZh ? "默认模型" : "Default")}
+          {activeModel?.id || t("ccs.mini.defaultModel")}
         </span>
         <button
           type="button"
           onClick={onRestore}
           className="shrink-0 font-medium text-[var(--accent-primary)] hover:underline"
         >
-          {isZh ? "详情" : "Inspect"}
+          {t("ccs.mini.inspect")}
         </button>
       </div>
     </div>
