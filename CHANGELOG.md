@@ -23,9 +23,21 @@ All notable changes to Equaxis are documented here. Format follows [Keep a Chang
 ### Multi-Agent Swarm、CLI/TUI 2.0、Desktop 沙箱重构与发版工程闭环
 - **Multi-Agent Swarm 与持久化任务清单（PR #121 / Todos & Swarm）**：新增 Swarm 协作消息板、工作树隔离/Diff/合并与桌面端 `swarm*` / `tasks*` RPC 领域面板，支撑多智能体协作编排与状态持久化。
 - **Pi 运行时升级至 `1.8.0` 与版本协同机制（PR #128, #130）**：锁定对齐 `@earendil-works/pi-{coding-agent,ai,tui}` 至 `1.8.0`，新增 `scripts/bump-pi.mjs` 半自动升级与契约区间校验工具。
-- **CLI / TUI 2.0 界面与 Windows Terminal 标题守卫（`src/tui/equaxis-terminal-title.mjs`、`scripts/equaxis.mjs`）**：焕新 CLI/TUI 2.0 品牌与配色布局，根治 Windows Terminal 标签页显示 `pi` 问题并修复跨目录查找项目根误命中宿主配置的边界。
-- **Equaxis Desktop 独立沙箱协议与交互体验打磨**：新增 `desktop/src/main/mcp-sandbox-protocol.ts`（`equaxis-sandbox://` 协议）彻底清零 MCP App 沙箱 CSP 控制台报错；上线四时段自适应欢迎语与防连撞轮换（`welcome-copy.ts`、`useDayPeriod.ts`）以及完整自动更新通道/安装重启闭环（`updater-channel.ts`、`updater-installer.ts`、`systemInstallUpdate`）。
+- **CLI / TUI 2.0 界面与 Windows Terminal 标题守卫（`src/tui/equaxis-terminal-title.mjs`、`src/tui/equaxis-tui-view.mjs`、`src/cli-{banner,help,terminal}.mjs`、`scripts/equaxis.mjs`）**：焕新 CLI/TUI 2.0 品牌、6 套内置配色主题（`equaxis-{celadon,nord,obsidian,paper,tokyo,twilight}`）及 TUI 2.0 工作台面板（`models-center.mjs`、`settings-center.mjs`、`swarm-panel.mjs`、`memory-panel.mjs`、`command-palette.mjs`），根治 Windows Terminal 标签页显示 `pi` 问题并修复跨目录查找项目根误命中宿主配置的边界。
+- **Equaxis Desktop 独立沙箱协议、模型槽位统一与交互体验打磨**：新增 `desktop/src/main/mcp-sandbox-protocol.ts`（`equaxis-sandbox://` 协议）彻底清零 MCP App 沙箱 CSP 控制台报错；`src/model-slots.mjs` 扩展为 5 组功能槽位（`main` / `dream` / `advisor` / `planner` / `worker`）并与 `model-config-service.ts` 同步多端配置与连通性探测；上线四时段自适应欢迎语与防连撞轮换（`welcome-copy.ts`、`useDayPeriod.ts`）以及完整自动更新通道/安装重启闭环（`updater-channel.ts`、`updater-installer.ts`、`systemInstallUpdate`）。
 - **发版工程化、三端版本对齐与签名门禁加固**：新增统一版本递增工具 `scripts/bump-version.mjs`（`npm run release:bump`）对齐根包、桌面端与 Rust 核心至 `1.5.0`；收紧 `CHANGELOG.md` / Tag 强一致门禁（`verifyChangelogForTag`），按平台与架构裁剪 macOS universal 冗余原生 prebuild，并在 `.github/workflows/release.yml` 补全产物级签名/公证校验、`--require-signed`、npm OIDC 发布与防 `--clobber` 覆盖保护。
+
+### M14 会话全文检索、持久化 Checkpoint 回滚/分叉、长会话分页与稳定性（PR #169）
+- **SQLite FTS5 trigram 会话全文检索（`session-index-fts.ts`、`session-index-service.ts`、`session-index-worker.ts`）**：引入 `SESSION_INDEX_SCHEMA_VERSION = 1` 与 `PRAGMA user_version` 平滑迁移、`64 KB` 全文保留截断（`DEFAULT_MAX_SEARCH_TEXT_LENGTH`）、`worker_threads` 后台盘扫与 500ms 防抖 `fs.watch` 增量同步，并打通 `sessionsSearch` RPC 与 `CommandPalette.tsx` 实时检索。
+- **持久化 Checkpoint 回滚与会话分叉（`session-rewind-fork.ts`、`CheckpointRestoreDialog.tsx`）**：新增持久化 `sessionRewind`（带 `.bak` 原子安全回滚）与 `sessionFork` RPC，联动 `ChangesPane.tsx` / `CheckpointTimelineBar.tsx` 与 dry-run 恢复预览确认对话框。
+- **长会话滑动窗口分页与主/渲染层稳定性护栏**：新增 `sessionsReadRange` RPC 与 `LoadOlderMessagesBanner.tsx`（`computeAnchoredScrollTop` 滚动锚点保持）；落地单会话 O(1) 环形事件缓冲、Hub 自适应轮询退避、LRU 运行时淘汰、`PaneErrorBoundary.tsx` 局部容错边界与 Web Bridge 原生动作降级提示；`scripts/check-file-size.mjs` 收敛为 `1500` 行非阻断提示。
+
+### M13 纵深安全硬化、Electron `45.6.1` 与内核级沙箱增强（PR #109, #144）
+- **Desktop 纵深安全硬化与 Electron `45.6.1`**：将 Desktop 升级至 Electron `45.6.1`（覆盖安全更新与 `.github/dependabot.yml` 仅安全更新策略），新增工作区信任门禁（`workspace-trust-service.ts` / `WorkspaceTrustModal.tsx`）、主进程受信任源与 IPC 校验（`security-hardening.ts`）、基于 Electron `safeStorage` 的密文凭据库（`credential-vault.ts`，磁盘仅存 `${EQUAXIS_VAULT_KEY_*}` 占位符）及更新包 Ed25519/Minisign 与安装器代码签名验证（`updater-signature.ts`）。
+- **Windows AppContainer 零网络隔离与 Linux `netns` 代理桥接**：在 `crates/equaxis-native/src/windows_sandbox.rs` 与 `packages/sandbox/{network-proxy,os-backends,probe,session,windows-sandbox}.mjs` 中完善 Windows 零网络能力 AppContainer 与 WFP 诚实探测评估，并落地 Linux `bwrap --unshare-net` UDS 代理桥接。
+
+### 实测基线状态（`v1.5.0`）
+- **自动化测试通过**：全仓共通过 `1,310` 项自动化测试（主仓 `npm test` `967` 项：`963 pass / 0 fail / 4 skipped`；桌面 `npm --prefix desktop test` `343` 项：`343 pass / 0 fail`），并由 `npm run check`、`npm run test:protocols`、`npm run eval:bench -- --json` 与 `npm --prefix desktop run typecheck` 共同护航。
 
 ## [1.0.0] — 三端版本统一、桌面工作台全栈演进、Windows AppContainer 断网与 1.0 发行工程化
 
@@ -61,7 +73,7 @@ All notable changes to Equaxis are documented here. Format follows [Keep a Chang
 - **三端代码签名、增量自动更新与 v1.0 安全复审（PR #75）**：
   - 完善 `.github/workflows/release.yml`、`desktop/package.json`、`desktop/scripts/stage-package.mjs` 与 `desktop/scripts/verify-release-signing.mjs`，支持 Windows `x64`/`arm64`（NSIS + ZIP + `.blockmap`）、macOS `universal`（`lipo -create` + DMG/ZIP + 条件代码签名/Apple 公证）与 Linux `x64` `AppImage`，内置 PE/Mach-O/ELF 架构校验、双架构 `latest.yml` 合并与全量 `SHA256SUMS.txt` 发布态门禁；
   - 新增 `desktop/src/main/auto-updater.ts`，实现可信 GitHub HTTPS 源与每跳公网 DNS 校验、严格 SemVer 防降级（`ERR_DOWNGRADE_BLOCKED`）、`stable`/`beta` 通道隔离、`.blockmap` 逐块校验与 `SHA-512` + `SHA-256` 双摘要原子落盘；
-  - 新增 [RELEASE_ENGINEERING.md](docs/RELEASE_ENGINEERING.md) 并更新 [SECURITY_AUDIT_REPORT.md](docs/SECURITY_AUDIT_REPORT.md)（v1.0 复审定稿）；同步完成全仓三端版本号、锁文件与运行时 fallback 至 `1.0.0`。
+  - 新增 [RELEASE_ENGINEERING.md](docs/RELEASE_ENGINEERING.md) 并更新 `docs/SECURITY_AUDIT_REPORT.md`（v1.0 复审定稿）；同步完成全仓三端版本号、锁文件与运行时 fallback 至 `1.0.0`。
 
 ## [0.6.0] — 四包微内核重构、Equaxis Desktop 原生工作台与全栈安全收敛
 
@@ -96,7 +108,7 @@ All notable changes to Equaxis are documented here. Format follows [Keep a Chang
 - **统一惰性生命周期（`src/lazy-lifecycle.mjs`）**：`createLazyService` 实现 `idle -> initializing -> ready | degraded` 状态机与单飞并发去重，将 `web-crawler.ts`、`tool-catalog.ts`、`tool-scheduler.ts`、`protocol-tools.ts` 改造为注册期零重模块加载、失败自动降级与可恢复。
 - **P4 统一工具执行契约**：增强 `src/tool-contract.mjs`（`validateToolDescriptor/Invocation/Outcome`、`normalizeToolError`、`wrapToolExecution`）并接入 `tool-executor.mjs`、`result-middleware.mjs`、`protocol-adapters.mjs`，保证单次调用仅经过单一权威管线。
 - **巨石文件拆分（100% 向后兼容）**：`.pi/extensions/reliability-harness.ts`（1087 → 338 行）拆分为 `src/harness/{approval-flow,budget-guard,loop-guard,trace-recorder,session-state}.mjs`；`src/equaxis-config.mjs`（731 → 95 行）拆分为 `src/config/{defaults,merge,validate}.mjs` 重导出门面。
-- **基线修复与减负报告**：修复 `tests/runtime-root.test.mjs` 目录名硬编码问题；新增 `tests/architecture-reduction-baseline.test.mjs`；勾选完成 `docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md` 全部清单并输出 [ARCHITECTURE_REDUCTION_REPORT.md](docs/ARCHITECTURE_REDUCTION_REPORT.md)。
+- **基线修复与减负报告**：修复 `tests/runtime-root.test.mjs` 目录名硬编码问题；新增 `tests/architecture-reduction-baseline.test.mjs`；勾选完成 `docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md` 全部清单并输出 `docs/ARCHITECTURE_REDUCTION_REPORT.md`。
 
 ### Memory / Knowledge Graph & `pi-web` 升级
 - **测试基线清零**：修复 Windows 下 `jiti` 模块键差异导致的 `I18nProvider` 报错与 `directory-browser.test.mjs` symlink `EPERM`，`pi-web` 单测由 26 项失败清零为 `555 pass / 0 fail / 3 skipped`。
@@ -106,7 +118,7 @@ All notable changes to Equaxis are documented here. Format follows [Keep a Chang
 
 ### 全仓安全审计、构建修复、CI 门禁与文档对齐
 - **Windows / TypeScript 构建修复**：`scripts/check-types.mjs` 改由 `node` 直接执行 `typescript/bin/tsc` 消除 Windows Node 24 `EINVAL`；`.pi/extensions/memory.ts` 兼容双版本 `@earendil-works/pi-ai` 类型分裂。
-- **安全深度加固**：加固 `src/web-crawler.mjs`（多形态 IPv4/128-bit IPv6 SSRF 解析与重定向每跳 DNS 复检）、`src/policy.mjs` & `src/shell-allowlist.mjs`（引号状态机识别无空格与 `>|` noclobber 重定向、`$()`/反引号、PowerShell 编码/`iex`/`Start-Process`、CMD 链式写入与 Windows 路径规范化）、`src/skill-install.mjs`（`-` 参数注入、穿越、仅 `raw.githubusercontent.com` 且禁用自动重定向）、`src/process-cleanup.mjs`（PID<=1/自身保护与超时隔离）；新增 `tests/security-hardening.test.mjs` 并输出 [SECURITY_AUDIT_REPORT.md](docs/SECURITY_AUDIT_REPORT.md)。
+- **安全深度加固**：加固 `src/web-crawler.mjs`（多形态 IPv4/128-bit IPv6 SSRF 解析与重定向每跳 DNS 复检）、`src/policy.mjs` & `src/shell-allowlist.mjs`（引号状态机识别无空格与 `>|` noclobber 重定向、`$()`/反引号、PowerShell 编码/`iex`/`Start-Process`、CMD 链式写入与 Windows 路径规范化）、`src/skill-install.mjs`（`-` 参数注入、穿越、仅 `raw.githubusercontent.com` 且禁用自动重定向）、`src/process-cleanup.mjs`（PID<=1/自身保护与超时隔离）；新增 `tests/security-hardening.test.mjs` 并输出 `docs/SECURITY_AUDIT_REPORT.md`。
 - **CI 与文档**：`.github/workflows/verify.yml` 新增 `scripts/equaxis.mjs` `100755` 校验与 `pi-web` `ci`/`tsc`/`test` 门禁；全面同步 `README.md`、`README.zh-CN.md`（Pi `1.3.0`、Companion M0–M20+、4 Profile、KG 钻取/回滚、安全护栏）、`docs/COMPANION.md`、`docs/MEMORY.md` 与 `docs/EQUAXIS_OPTIMIZATION_PLAN.md`。
 
 ### 实测全量验证结果（Windows 11 · Node v24.21.0 · Python 3.12.10）

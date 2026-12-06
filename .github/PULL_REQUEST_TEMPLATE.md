@@ -12,11 +12,13 @@ Closes #
 
 ## Verification
 
-<!-- Check what you actually ran. CI runs the same suites on ubuntu + windows. -->
+<!-- Check what you actually ran. CI runs the core + native + desktop suites on Ubuntu and Windows. -->
 
-- [ ] `node --test "tests/*.test.mjs"` passes
-- [ ] `python -m pytest tests/ -q` passes (in `vendor/agent-memory`)
-- [ ] `npx tsc --noEmit` clean
+- [ ] `npm run check` passes (types, arch deps, spawn hygiene, Pi versions, error visibility, file size)
+- [ ] `npm test` passes
+- [ ] `npm run test:protocols` passes
+- [ ] `npm --prefix desktop run typecheck && npm --prefix desktop test` passes (if touching `desktop/` or shared `#protocol`)
+- [ ] `cargo test --manifest-path crates/equaxis-native/Cargo.toml` passes (if touching `crates/equaxis-native/`)
 - [ ] `npm run doctor` stays READY
 - [ ] PR title follows [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, ...)
 

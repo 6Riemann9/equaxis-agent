@@ -1,10 +1,11 @@
 # Companion — persistent AI teammates
 
-Companion is Equaxis' Grok-Bot-style product track: named AI **teammates** that
+Companion is Equaxis' persistent teammate runtime: named AI **teammates** that
 outlive any single session, each with its own **workspace**, its own **HOME**,
 a shared **task queue**, an **inbox**, scheduled **routines**, and a
-notification feed. The session you chat in is a *client*; the work happens in
-a headless worker that runs each task as an isolated Pi subprocess.
+notification feed. The session you chat in (CLI, TUI, or Equaxis Desktop) is a
+*client*; the work happens in a headless worker that runs each task as an
+isolated Pi subprocess.
 
 ```
 you ──task/message/routine──▶ CompanionStore (.pi/companion/)
@@ -17,7 +18,7 @@ you ──task/message/routine──▶ CompanionStore (.pi/companion/)
         .pi/companion/home/<name>/         (teammate's HOME, writable)
                                    │
                                    ▼
-        feed.jsonl + Telegram + ntfy + notify-send  (best-effort)
+        feed.jsonl + Telegram + ntfy + webhook + desktop notify  (best-effort)
 ```
 
 ## CLI (`npm run companion`)
@@ -25,28 +26,31 @@ you ──task/message/routine──▶ CompanionStore (.pi/companion/)
 ```bash
 companion create researcher --persona "a meticulous researcher" --model sonnet [--budget 5]
 companion list
+companion show researcher
 companion task researcher "survey how config is loaded"    # queue a task
 companion message researcher "prioritize the config issue" # inbox message
 companion routine add researcher --every 30m "check for regressions"
-companion status [--all] | feed [n] | logs <task-id> [--lines 100]
+companion routine list | routine remove <id>
+companion status [--teammate <name>] [--all] | feed [n] | logs <task-id> [--lines 100]
 companion patch <task-id> [--out f]   # unified diff for the task
 companion revert <task-id> [--force]  # undo task workspace changes
-companion topology                    # delegation, hire and spend graph
-companion budget [team <usd|off> | <name> <usd|off>]
+companion topology [--json]           # delegation, hire and spend graph
+companion budget [team <usd|off> | <name> <usd|off>] [--team <usd|off>] [--teammate <name> --limit <usd|off>] [--json]
 companion reset <name>                # forget the teammate's conversation
 companion worker [--once] [--poll 2000] [--concurrency 2] [--context per-teammate|per-task]
-                [--sandbox auto|directory|bwrap|container|off]
-                [--sandbox-ceiling bwrap|container] [--image node:22-slim] [--home isolated|shared]
-companion backends [--microvm-kernel k --microvm-rootfs i]
-                                     # which tiers this host supports, and what auto picks
+                 [--sandbox auto|directory|bwrap|container|ssh|off]
+                 [--sandbox-ceiling bwrap|container] [--image docker.io/library/node:22-slim]
+                 [--ssh-host <alias>] [--ssh-cwd <dir>] [--home isolated|shared] [--no-context]
+companion backends [--sandbox-ceiling bwrap|container]
+                                      # which tiers this host supports, and what auto picks
 companion export <name>... [--all] [--out team.json]   # portable teammate template (no secrets)
 companion import team.json [--rename name] [--overwrite] [--dry-run]
 companion serve [--port 7890] [--listen 0.0.0.0] [--allow-host mybox.local:7890] [--no-pwa]
-                                    # webhook ingress + worker + mobile dashboard
+                                      # webhook ingress + worker + mobile dashboard
 ```
 
-Inside a Pi session the companion extension exposes the same capabilities as
-tools — `companion_create_teammate`, `companion_list_teammates`,
+Inside a Pi session the companion extension (`.pi/extensions/companion.ts`) exposes
+the same capabilities as tools — `companion_create_teammate`, `companion_list_teammates`,
 `companion_submit_task`, `companion_send_message`, `companion_task_status`,
 `companion_logs`, `companion_artifacts`, `companion_routines`,
 `companion_credentials`, `companion_approvals`, `companion_backends`,
@@ -70,10 +74,15 @@ tools — `companion_create_teammate`, `companion_list_teammates`,
 ```
 
 The tools reuse the same modules as the CLI (`companion-store`,
-`companion-templates`, `companion-backends`, `companion-artifacts`,
+`companion-templates`, `#sandbox/probe`, `companion-artifacts`,
 `approval-queue`), so queueing, rotation and approval semantics cannot drift
-between the two surfaces; a test pins the tool list and the subcommands so a
-new capability cannot land in the CLI while staying invisible in a session.
+between the two surfaces; `tests/companion-m15.test.mjs` pins the 15-tool list
+and `/companion` subcommands so a new capability cannot land in the CLI while
+staying invisible in a session.
+
+Equaxis Desktop also integrates with Companion via `EquaxisServices` (and the
+`equaxis teleport <session-id> --to companion` handoff target) to surface
+teammate overview, task submission, and headless approval decisions.
 
 ## Collaboration protocol
 
@@ -115,7 +124,9 @@ MESSAGE @builder: the config lives in equaxis-config.mjs
 
 ## Sandbox model (`--sandbox bwrap`, the `auto` default)
 
-With bubblewrap available, every teammate subprocess runs under bwrap:
+Every teammate subprocess builds a `#protocol/sandbox-spec` (`os-sandbox` tier
+when `bwrap` is chosen):
+- On **Linux**, `buildLinuxBwrapInvocation` runs `bwrap` with:
 
 | Path | Mode |
 |---|---|
@@ -125,6 +136,12 @@ With bubblewrap available, every teammate subprocess runs under bwrap:
 | `.pi/companion/home/<name>` | **writable** (private HOME, `--home isolated`) |
 | `~/.pi/agent/{auth,models,settings}.json` | read-only seed into the private HOME |
 | `/tmp` | private tmpfs |
+
+- On **macOS**, `buildMacosSeatbeltInvocation` enforces the equivalent read-only
+  root and writable workspace/private HOME policy through `sandbox-exec`.
+- On **Windows**, `buildWindowsRestrictedInvocation` / `executeInSandbox`
+  applies NTFS ACL + Restricted Token / AppContainer kernel confinement via
+  `crates/equaxis-native`.
 
 - `--home isolated` (default when sandboxed): the real HOME is **invisible**;
   the teammate gets a fresh HOME seeded with only the three credential/config
@@ -136,42 +153,48 @@ With bubblewrap available, every teammate subprocess runs under bwrap:
 
 ## Execution backends (`--sandbox`)
 
-Teammate subprocesses run through one of four tiers, weakest to strongest.
+Teammate subprocesses run through one of four tiers aligned with
+`#protocol/sandbox-spec`, weakest to strongest (`host` → `os-sandbox` → `container` → `ssh`).
 `companion backends` prints what this host actually supports and which tier
 `auto` would pick:
 
 ```bash
 companion backends
-# ✓ directory  Directory sandbox   isolation: none
-# ✓ bwrap      Bubblewrap sandbox  isolation: namespace (mount/pid/ipc)
-# ✓ container  Container           isolation: container (rootfs + caps)
-# ✗ microvm    MicroVM             isolation: hardware VM
-#   no hypervisor binary found (looked for cloud-hypervisor, firecracker, qemu-system-x86_64)
+# ✓ directory  Host Process         isolation: none
+#   host subprocess without OS sandbox
+# ✓ bwrap      Linux Bubblewrap     isolation: kernel  ← auto picks this
+#   bubblewrap 0.13.0
+# ✓ container  OCI Container        isolation: process
+#   docker 29.x
+# ✓ ssh        OpenSSH Remote       isolation: process
+#   OpenSSH 9.x (2 configured host(s))
 ```
 
-| Tier | Isolation | Notes |
-|---|---|---|
-| `directory` | none | plain subprocess in the workspace; the pre-sandbox behavior |
-| `bwrap` | mount/pid/ipc namespaces | system + project read-only, private HOME, private tmpfs `/tmp` |
-| `container` | container | `docker`/`podman`, read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, only workspace + private HOME writable |
-| `microvm` | hardware VM | runner implemented (`qemu` 9p or `cloud-hypervisor` virtiofs); **availability requires** a hypervisor binary, `/dev/kvm`, and a bootable kernel + rootfs image pair — otherwise it reports exactly what is missing |
+| Tier | Sandbox Spec Tier | Isolation | Notes |
+|---|---|---|---|
+| `directory` | `host` | none | plain subprocess in the workspace; no OS confinement |
+| `bwrap` | `os-sandbox` | kernel | Linux `bwrap` / macOS `sandbox-exec` / Windows Restricted Token & AppContainer; project read-only, private HOME, workspace writable |
+| `container` | `container` | process | `docker`/`podman`, read-only rootfs, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, only workspace + private HOME writable |
+| `ssh` | `ssh` | process | OpenSSH remote execution (`--ssh-host <alias> [--ssh-cwd <dir>]`) parsed from `~/.ssh/config`; blocks `-` option injection and POSIX-quotes all args |
 
 Selection rules:
 
 - `--sandbox <tier>` — an explicit request that is unavailable is an
-  **error** with the reason; nothing degrades silently.
+  **error** with the reason; nothing degrades silently (`--sandbox ssh` requires
+  `--ssh-host <alias>`).
 - `--sandbox auto` (default) — picks the strongest available tier at or
   below `--sandbox-ceiling` (default `bwrap`, so auto never starts a
-  container on its own), and logs why it stopped there.
+  container or remote SSH session on its own), and logs why it stopped there.
 - `--sandbox off` — no wrapping at all (tests, debugging).
-- `--home isolated` requires a sandbox tier.
+- `--home isolated` requires a sandbox tier (`bwrap`, `container`, or `ssh`).
 
 Verify for real, not just by argv shape:
 
 ```bash
-npm run companion:backends                     # every available tier
-npm run companion:backends -- bwrap directory  # pick tiers
-npm run companion:backends -- container        # needs the image locally
+npm run companion:backends                               # every available tier
+npm run companion:backends -- bwrap directory            # pick specific tiers
+npm run companion:backends -- container                  # needs the image locally
+npm run companion:backends -- --ssh-host dev-box ssh     # probe an SSH host alias
 ```
 
 Each probe runs `node -e` through the backend and checks that the child
@@ -183,7 +206,7 @@ that write — it is reported as documented behavior, not a pass.
 ## Running teammates
 
 The worker claims tasks from the queue and runs each as an isolated Pi
-subprocess in that teammate's workspace. What the MVP guarantees:
+subprocess in that teammate's workspace. What the runtime guarantees:
 
 | Concern | Behaviour |
 |---|---|
@@ -235,12 +258,12 @@ one file; `GET /patch/<taskId>` serves a `git diff --no-index` patch and
 a task's stream log; `GET /feed?n=` returns recent feed entries (1–200);
 `GET /healthz` is the only unauthenticated route.
 
-Discipline (mirrors the automation server): loopback by default; constant-time
-SHA-256 comparison (`crypto.timingSafeEqual`) for the admin bearer credential;
-per-teammate scoped credentials on `POST /task/<own-name>`; requests carrying an
-`Origin` header are accepted only when same-origin — foreign web pages are
-refused before auth (CSRF); `Host` headers outside the allowlist are refused
-(DNS rebinding); bodies capped at 32 KB and must be JSON.
+Discipline: loopback by default; constant-time SHA-256 comparison
+(`crypto.timingSafeEqual`) for the admin bearer credential; per-teammate scoped
+credentials on `POST /task/<own-name>`; requests carrying an `Origin` header are
+accepted only when same-origin — foreign web pages are refused before auth
+(CSRF); `Host` headers outside the allowlist are refused (DNS rebinding);
+bodies capped at 32 KB and must be JSON.
 
 ## Web app (`companion serve`)
 
@@ -453,9 +476,9 @@ Toast/Balloon with escaped payload). A channel failure never fails a task.
   subprocess, the worker checks accumulated spend and fails closed (`budget exceeded`)
   if the limit is reached, emitting a `budget_exceeded` feed event and notification.
 - **Equaxis context bridge**: `runCompanionWorker` accepts an optional bounded
-  (<= 2000 chars) `contextEnricher` (with fail-open integration to `memory-core.mjs`
-  and `code-index.mjs`) so teammates receive relevant memory/symbol context
-  without ever blocking or crashing task execution if unavailable.
+  (<= 2000 chars) `contextEnricher` (with fail-open integration to `packages/memory`
+  and `code-index.mjs`; pass `--no-context` to disable) so teammates receive
+  relevant memory/symbol context without ever blocking or crashing task execution.
 
 ## Crash safety
 
@@ -468,13 +491,13 @@ Toast/Balloon with escaped payload). A channel failure never fails a task.
 ## Running as a service (systemd)
 
 ```ini
-# ~/.config/systemd/user/openbot-companion.service  (companion.service)
+# ~/.config/systemd/user/equaxis-companion.service
 [Unit]
 Description=Equaxis companion teammates (worker + webhook)
 After=network-online.target
 
 [Service]
-WorkingDirectory=%h/equaxis-dev/src
+WorkingDirectory=%h/equaxis-agent
 ExecStart=/usr/bin/node scripts/companion.mjs serve --port 7890
 Restart=on-failure
 RestartSec=5
@@ -484,8 +507,8 @@ WantedBy=default.target
 ```
 
 ```bash
-systemctl --user enable --now companion.service
-journalctl --user -u companion.service -f
+systemctl --user enable --now equaxis-companion.service
+journalctl --user -u equaxis-companion.service -f
 ```
 
 ## State layout (all gitignored)

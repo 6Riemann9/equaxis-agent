@@ -1,4 +1,4 @@
-// Unified tool execution contract (docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md P4).
+// Unified tool execution contract (docs/ARCHITECTURE.md).
 // Single authoritative pipeline:
 //   descriptor risk metadata -> invocation validation -> execute -> optional resultContract -> normalized outcome
 // Ensures one call never passes through two parallel retryers or two argument repairers.

@@ -1,59 +1,80 @@
 # Contributing to Equaxis
 
-Thanks for considering a contribution. Equaxis is a governed agent runtime on top of
-[Pi](https://pi.dev/) — the governance, memory, subagent and evaluation extensions in this
-repository are the product, so keep the guardrails honest: changes must never weaken the
-deterministic policy layer, the audit trail, or the no-replay boundaries.
+Thanks for considering a contribution. Equaxis is a governed, observable, and
+isolated agent runtime built on top of [Pi](https://pi.dev/) (`@earendil-works/pi-coding-agent` `1.8.0`) —
+the microkernel packages, policy guardrails, kernel sandboxing, desktop workbench,
+and evaluation suites are the product. Keep the guardrails honest: changes must
+never weaken the deterministic policy layer, sandbox confinement, audit trail,
+or no-replay subagent boundaries.
 
-## Getting started
+## Prerequisites & Getting started
 
-```powershell
+- **Required**: Node.js `>=22.19.0`, npm
+- **Optional**: Rust / Cargo (only needed when compiling `crates/equaxis-native` from source or running `cargo test`)
+- **Optional**: Python 3.12 + `debugpy` (only needed when running live DAP probe tests via `npm run test:protocols:live`)
+
+```bash
 git clone https://github.com/6Riemann9/equaxis-agent.git
 cd equaxis-agent
 npm install
-npm run setup          # toolchain check + python memory core + doctor
+npm run setup          # checks Node, installs root & Desktop deps, runs doctor
 ```
 
-## Project layout
+## Architecture & Project layout
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and dependency DAG.
 
 | Path | What lives there |
 |---|---|
-| `src/` | Runtime modules (policy, config, memory core, subagent runtime, …) — plain Node ESM (`.mjs`) |
-| `.pi/extensions/` | Pi extensions in TypeScript (`.ts`), registered in `.pi/extensions/contracts.json` |
-| `scripts/` | CLI entry (`equaxis.mjs`), setup, wake probe |
-| `tests/` | Node test suite (`tests/*.test.mjs`) |
-| `vendor/agent-memory/` | Python memory backend (pytest suite) |
-| `docs/` | Architecture, policy, memory, evaluation docs |
+| `packages/protocol/` (`#protocol`) | Zero-dep shared contracts (`sandbox-spec`, `memory-port`, `telemetry`, `permission`, `secrets`, `path-safety`, `prompt-injection`, `teleport`, `hooks-schema`, `approval-events`, `workspace-events`) |
+| `packages/sandbox/` (`#sandbox`) | 5-tier isolation backends (`host` / `worktree` / `os-sandbox` / `container` / `ssh`), DNS-pinning proxy, checkpoint/workspace guards, managed spawn & process-tree cleanup |
+| `packages/memory/` (`#memory`) | Pure-Node file memory stack (`MEMORY.md`, `notes/`, `wiki/`, `transcripts/`, offline Dreaming) |
+| `packages/observability/` (`#observability`) | `TelemetryHub`, rotating `events.jsonl`, OTLP HTTP exporter, redaction, `DoctorRegistry` |
+| `src/` | Runtime orchestration (policy, config, CLI subcommands, Companion, Hub Daemon, Swarm, ACP, TUI) — plain Node ESM (`.mjs`) |
+| `.pi/extensions/` | Pi `1.8.0` extensions in TypeScript (`.ts`), registered in `.pi/extensions/contracts.json` |
+| `desktop/` | Equaxis Desktop workbench (Electron `45.6.1`, Vite 6, React 19, TypeScript) & Playwright E2E |
+| `crates/equaxis-native/` | Rust native engine (`equaxis-native`) over stdio NDJSON-RPC (index, Git, PTY, path guard, Windows AppContainer / Restricted Token sandbox) |
+| `scripts/` | CLI entry (`scripts/equaxis.mjs`), setup, doctor, SBOM, version bump, benchmarks |
+| `tests/` & `desktop/tests/` | Node test suites (`tests/*.test.mjs`, `desktop/tests/*.test.mjs`) and Playwright Electron E2E |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [Sandbox](docs/SANDBOX.md), [Policy](docs/POLICY.md), [Memory](docs/MEMORY.md), [Provider](docs/PROVIDER.md), [Release Engineering](docs/RELEASE_ENGINEERING.md), [Windows Matrix](docs/WINDOWS_REGRESSION_MATRIX.md) |
 
-## Development loop
+## Verification loop
 
-Every change must pass the three verification suites before it is pushed:
+Run the verification gates before pushing:
 
-```powershell
-# 1. Node suite (glob required — directory arguments don't work)
-node --test "tests/*.test.mjs"
+```bash
+# 1. Static checks (types, arch DAG, spawn hygiene, Pi lockfile alignment, error visibility, file size)
+npm run check
 
-# 2. Python memory core (from vendor/agent-memory)
-python -m pytest tests/ -q
+# 2. Root Node test suite
+npm test
 
-# 3. TypeScript extensions
-npx tsc --noEmit
+# 3. Protocol & governance gates
+npm run test:protocols
 
-# plus: doctor should stay READY
+# 4. Offline evaluation benchmark
+npm run eval:bench -- --json
+
+# 5. Desktop typecheck & tests (plus Rust native tests via npm run desktop:test)
+npm --prefix desktop run typecheck
+npm --prefix desktop test
+# Or run all three (cargo test + desktop typecheck + desktop test):
+npm run desktop:test
+
+# 6. Doctor should stay READY
 npm run doctor
 ```
 
-`npm run verify:full` runs the same check + test + memory + eval suites.
+`npm run verify:full` runs `npm run check && npm test && npm run test:protocols`.
 
 Notes for contributors:
 
-- New extensions **must** be registered in `.pi/extensions/contracts.json` or they never load.
-- New config sections must be added to all six places: `DEFAULT_EQUAXIS_CONFIG`, `SECTIONS`,
-  `SUB_SECTIONS`, `mergeConfig`, `validateEquaxisConfig`, and `.pi/equaxis.schema.json`.
-- Platform portability: no Windows-only paths in tests, no `path.join` with absolute inputs,
-  no ordering that depends on same-millisecond timestamps (see `docs/EQUAXIS_OPTIMIZATION_PLAN.md`).
-- Subagents run with a no-replay retry policy: never retry an attempt whose side effects may
-  already have applied.
+- **Microkernel boundaries**: external layers (`src/`, `.pi/extensions/`, `desktop/src/`) must import internal kernels via `#protocol`, `#sandbox`, `#memory`, `#observability` aliases from `package.json#imports` — `npm run check` (`check-arch-deps.mjs`) rejects cross-boundary relative imports.
+- **Process spawn hygiene**: use `#sandbox/spawn-managed` (`spawnManaged` / `spawnSyncManaged`) so Windows `.cmd` invocations never spawn console windows or hit Node 24 `EINVAL` (`check-spawn-hygiene.mjs`).
+- **Extension contracts**: new extensions **must** be registered in `.pi/extensions/contracts.json` or they never load; `.pi/settings.json` must remain clean without `defaultProvider`/`defaultModel`.
+- **Config schema**: new config sections must be added across `src/config/defaults.mjs` (`DEFAULT_EQUAXIS_CONFIG`), `src/config-sections.mjs`, `src/config/merge.mjs` (`mergeConfig`), `src/config/validate.mjs` (`validateEquaxisConfig`), and `.pi/equaxis.schema.json`.
+- **Platform & POSIX hygiene**: keep tests cross-platform (avoid Windows-only assumptions, `path.join` with absolute inputs, or same-millisecond timestamp ordering), and preserve git executable mode `100755` on `scripts/equaxis.mjs`.
+- **No-replay subagents**: never automatically retry an execution attempt whose side effects may already have been applied.
 
 ## Commit conventions
 
@@ -68,7 +89,7 @@ This repository follows [Conventional Commits](https://www.conventionalcommits.o
 - Breaking changes: `feat!:` / `BREAKING CHANGE:` footer (maps to the next MAJOR)
 - Keep commits small and focused; one logical change per commit, with a body that says *why*
   when the title alone cannot.
-- PR titles follow the same convention — CI enforces them.
+- PR titles follow the same convention — `.github/workflows/pr.yml` enforces them.
 
 ## Pull requests
 
@@ -78,16 +99,13 @@ This repository follows [Conventional Commits](https://www.conventionalcommits.o
    review until you mark it ready.
 3. Fill in the [PR template](.github/PULL_REQUEST_TEMPLATE.md): what & why, the change list,
    and the verification you actually ran.
-4. CI (verify + PR title checks) must pass before merge.
+4. CI (`verify` + PR semantic title checks) must pass before merge.
 5. Merges use squash: the PR title becomes the commit message, so make it a good
    conventional-commits title.
-
-Review expectations: every change gets at least one other set of eyes; reviewers may request
-changes, and authors are expected to follow up promptly to avoid merge debt.
 
 ## Reporting issues
 
 - Bugs: use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.md) — include the
-  exact reproduction, environment, and the trace lines if available.
+  exact reproduction, environment, and `npm run doctor` output.
 - Security vulnerabilities: **do not open a public issue** — see [SECURITY.md](SECURITY.md).
 - Questions: see [SUPPORT.md](SUPPORT.md).

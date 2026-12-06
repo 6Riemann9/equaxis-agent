@@ -1,0 +1,255 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" fill="none" role="img" aria-label="Equaxis v1.5.0 Full-Stack Architecture">
+  <defs>
+    <linearGradient id="arch-bg-dark" x1="0" y1="0" x2="1280" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070B12"/>
+      <stop offset="50%" stop-color="#0A101B"/>
+      <stop offset="100%" stop-color="#0C1422"/>
+    </linearGradient>
+    <linearGradient id="l2-core-border" x1="0" y1="0" x2="1216" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0.75"/>
+    </linearGradient>
+    <linearGradient id="l4-sec-border" x1="0" y1="0" x2="1216" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.65"/>
+      <stop offset="60%" stop-color="#F59E0B" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.55"/>
+    </linearGradient>
+    <pattern id="arch-grid-dark" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-opacity="0.35" stroke-width="0.8"/>
+    </pattern>
+    <filter id="arch-glow-green" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="arch-glow-cyan" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="arch-clip-dark">
+      <rect x="1" y="1" width="1278" height="558" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <!-- Canvas -->
+  <g clip-path="url(#arch-clip-dark)">
+    <rect x="0" y="0" width="1280" height="560" fill="url(#arch-bg-dark)"/>
+    <rect x="0" y="0" width="1280" height="560" fill="url(#arch-grid-dark)"/>
+  </g>
+  <rect x="1" y="1" width="1278" height="558" rx="18" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Top Header & Legend -->
+  <text x="36" y="29" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="0.6">EQUAXIS v1.5.0 // 4-LAYER FULL-STACK ARCHITECTURE</text>
+  <g transform="translate(744, 15)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">
+    <line x1="0" y1="10" x2="24" y2="10" stroke="#38BDF8" stroke-width="1.6"/>
+    <circle cx="24" cy="10" r="2.5" fill="#38BDF8"/>
+    <text x="32" y="14" fill="#94A3B8">RPC &amp; Event Bus</text>
+
+    <line x1="168" y1="10" x2="192" y2="10" stroke="#22C55E" stroke-width="1.6" stroke-dasharray="4 3"/>
+    <text x="200" y="14" fill="#94A3B8">Policy / OS Isolation</text>
+
+    <circle cx="372" cy="10" r="3.5" fill="#22C55E" filter="url(#arch-glow-green)"/>
+    <text x="383" y="14" fill="#CBD5E1">Active Signal</text>
+  </g>
+
+  <!-- ================= LAYER 1: INTERACTION SURFACES ================= -->
+  <rect x="32" y="54" width="1216" height="96" rx="12" fill="#0B1220" fill-opacity="0.88" stroke="#334155" stroke-width="1.2"/>
+  <rect x="48" y="43" width="210" height="20" rx="6" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.55"/>
+  <text x="153" y="56.5" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">L1 · INTERACTION SURFACES</text>
+
+  <!-- L1 Card 1: CLI & TUI 2.0 -->
+  <g transform="translate(56, 72)">
+    <rect x="0" y="0" width="376" height="66" rx="8" fill="#111827" stroke="#334155"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">CLI &amp; Equaxis TUI 2.0</text>
+    <text x="14" y="38" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">scripts/equaxis.mjs · equaxis-tui.ts</text>
+    <g transform="translate(14, 45)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">
+      <rect x="0" y="0" width="84" height="16" rx="4" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.4"/><text x="42" y="11.5" text-anchor="middle" fill="#7DD3FC">6 TUI Themes</text>
+      <rect x="90" y="0" width="98" height="16" rx="4" fill="#1E293B"/><text x="139" y="11.5" text-anchor="middle" fill="#CBD5E1">Local Subcmds</text>
+      <rect x="194" y="0" width="88" height="16" rx="4" fill="#1E293B"/><text x="238" y="11.5" text-anchor="middle" fill="#CBD5E1">Typo Guard</text>
+    </g>
+  </g>
+
+  <!-- L1 Card 2: Equaxis Desktop -->
+  <g transform="translate(452, 72)">
+    <rect x="0" y="0" width="376" height="66" rx="8" fill="#111827" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">Equaxis Desktop Workbench</text>
+    <text x="14" y="38" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">Electron 45.6.1 · React 19 · Shiki</text>
+    <g transform="translate(14, 45)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">
+      <rect x="0" y="0" width="96" height="16" rx="4" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.45"/><text x="48" y="11.5" text-anchor="middle" fill="#7DD3FC">13-Domain RPC</text>
+      <rect x="102" y="0" width="124" height="16" rx="4" fill="#052E16" stroke="#22C55E" stroke-opacity="0.4"/><text x="164" y="11.5" text-anchor="middle" fill="#86EFAC">equaxis-sandbox://</text>
+      <rect x="232" y="0" width="100" height="16" rx="4" fill="#1E293B"/><text x="282" y="11.5" text-anchor="middle" fill="#CBD5E1">Worktree Diff</text>
+    </g>
+  </g>
+
+  <!-- L1 Card 3: Companion & Self-Hosted Hub -->
+  <g transform="translate(848, 72)">
+    <rect x="0" y="0" width="376" height="66" rx="8" fill="#111827" stroke="#334155"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">Companion &amp; Self-Hosted Hub</text>
+    <text x="14" y="38" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">companion.mjs · src/hub-daemon.mjs</text>
+    <g transform="translate(14, 45)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">
+      <rect x="0" y="0" width="110" height="16" rx="4" fill="#1E293B"/><text x="55" y="11.5" text-anchor="middle" fill="#CBD5E1">Detach/Reattach</text>
+      <rect x="116" y="0" width="84" height="16" rx="4" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.4"/><text x="158" y="11.5" text-anchor="middle" fill="#7DD3FC">SSE + PWA</text>
+      <rect x="206" y="0" width="112" height="16" rx="4" fill="#1E293B"/><text x="262" y="11.5" text-anchor="middle" fill="#CBD5E1">Docker / systemd</text>
+    </g>
+  </g>
+
+  <!-- Connectors L1 -> L2 -->
+  <g stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.5">
+    <line x1="244" y1="150" x2="244" y2="184"/>
+    <line x1="640" y1="150" x2="640" y2="184"/>
+    <line x1="1036" y1="150" x2="1036" y2="184"/>
+  </g>
+  <circle r="2.6" fill="#38BDF8" filter="url(#arch-glow-cyan)">
+    <animateMotion dur="2.1s" repeatCount="indefinite" path="M 244 150 L 244 184"/>
+  </circle>
+  <circle r="2.6" fill="#22C55E" filter="url(#arch-glow-green)">
+    <animateMotion dur="1.8s" repeatCount="indefinite" path="M 640 150 L 640 184"/>
+  </circle>
+  <circle r="2.6" fill="#38BDF8" filter="url(#arch-glow-cyan)">
+    <animateMotion dur="2.4s" repeatCount="indefinite" path="M 1036 150 L 1036 184"/>
+  </circle>
+  <rect x="466" y="158" width="348" height="18" rx="9" fill="#070B12" stroke="#38BDF8" stroke-opacity="0.45"/>
+  <text x="640" y="170.5" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Extension API · Stdio/WS RPC · Loopback HTTP</text>
+
+  <!-- ================= LAYER 2: RUNTIME & GOVERNANCE CORE ================= -->
+  <rect x="32" y="184" width="1216" height="102" rx="12" fill="#0C1726" fill-opacity="0.92" stroke="url(#l2-core-border)" stroke-width="1.5"/>
+  <rect x="48" y="173" width="272" height="20" rx="6" fill="#052E16" stroke="#22C55E" stroke-opacity="0.7"/>
+  <text x="184" y="186.5" text-anchor="middle" fill="#4ADE80" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">L2 · RUNTIME &amp; GOVERNANCE CORE</text>
+
+  <!-- L2 Card 1: Pi 1.8.0 & Profiles -->
+  <g transform="translate(56, 204)">
+    <rect x="0" y="0" width="376" height="70" rx="8" fill="#111827" stroke="#22C55E" stroke-opacity="0.45"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">Pi 1.8.0 Kernel &amp; 4 Runtime Profiles</text>
+    <text x="14" y="38" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">@earendil-works/pi-coding-agent 1.8.0</text>
+    <g transform="translate(14, 47)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">
+      <rect x="0" y="0" width="44" height="16" rx="4" fill="#1E293B"/><text x="22" y="11.5" text-anchor="middle" fill="#94A3B8">raw</text>
+      <rect x="50" y="0" width="66" height="16" rx="4" fill="#1E293B"/><text x="83" y="11.5" text-anchor="middle" fill="#CBD5E1">minimal</text>
+      <rect x="122" y="0" width="82" height="16" rx="4" fill="#052E16" stroke="#22C55E" stroke-opacity="0.55"/><text x="163" y="11.5" text-anchor="middle" fill="#4ADE80">standard</text>
+      <rect x="210" y="0" width="48" height="16" rx="4" fill="#1E293B"/><text x="234" y="11.5" text-anchor="middle" fill="#CBD5E1">full</text>
+      <rect x="264" y="0" width="84" height="16" rx="4" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.4"/><text x="306" y="11.5" text-anchor="middle" fill="#7DD3FC">Lazy Init</text>
+    </g>
+  </g>
+
+  <!-- L2 Card 2: Tool Contract & Policy Gate -->
+  <g transform="translate(452, 204)">
+    <rect x="0" y="0" width="376" height="70" rx="8" fill="#111827" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">Tool Contract &amp; Policy Gate</text>
+    <text x="14" y="38" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">tool-contract.mjs · policy.mjs · #protocol</text>
+    <g transform="translate(14, 47)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">
+      <rect x="0" y="0" width="78" height="16" rx="4" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.45"/><text x="39" y="11.5" text-anchor="middle" fill="#7DD3FC">AST Shell</text>
+      <rect x="84" y="0" width="66" height="16" rx="4" fill="#1E293B"/><text x="117" y="11.5" text-anchor="middle" fill="#E2E8F0">6 Modes</text>
+      <rect x="156" y="0" width="102" height="16" rx="4" fill="#1E293B"/><text x="207" y="11.5" text-anchor="middle" fill="#FCA5A5">Prompt Guard</text>
+      <rect x="264" y="0" width="84" height="16" rx="4" fill="#1E293B"/><text x="306" y="11.5" text-anchor="middle" fill="#CBD5E1">Secret Redact</text>
+    </g>
+  </g>
+
+  <!-- L2 Card 3: Budgets, HITL & Harness -->
+  <g transform="translate(848, 204)">
+    <rect x="0" y="0" width="376" height="70" rx="8" fill="#111827" stroke="#22C55E" stroke-opacity="0.45"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="700">Budgets, HITL &amp; Reliability Harness</text>
+    <text x="14" y="38" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">reliability-harness.ts · src/harness/*</text>
+    <g transform="translate(14, 47)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">
+      <rect x="0" y="0" width="82" height="16" rx="4" fill="#1E293B"/><text x="41" y="11.5" text-anchor="middle" fill="#FCD34D">Cost Brake</text>
+      <rect x="88" y="0" width="84" height="16" rx="4" fill="#1E293B"/><text x="130" y="11.5" text-anchor="middle" fill="#CBD5E1">Loop Guard</text>
+      <rect x="178" y="0" width="80" height="16" rx="4" fill="#052E16" stroke="#22C55E" stroke-opacity="0.45"/><text x="218" y="11.5" text-anchor="middle" fill="#86EFAC">Single HITL</text>
+      <rect x="264" y="0" width="84" height="16" rx="4" fill="#1E293B"/><text x="306" y="11.5" text-anchor="middle" fill="#CBD5E1">MCP Matrix</text>
+    </g>
+  </g>
+
+  <!-- Bus L2 -> L3 -->
+  <g stroke="#334155" stroke-width="1.4">
+    <line x1="640" y1="286" x2="640" y2="298" stroke="#22C55E" stroke-opacity="0.65"/>
+    <line x1="196" y1="298" x2="1084" y2="298" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <line x1="196" y1="298" x2="196" y2="318" stroke="#38BDF8" stroke-opacity="0.6"/>
+    <line x1="492" y1="298" x2="492" y2="318" stroke="#38BDF8" stroke-opacity="0.6"/>
+    <line x1="788" y1="298" x2="788" y2="318" stroke="#A78BFA" stroke-opacity="0.6"/>
+    <line x1="1084" y1="298" x2="1084" y2="318" stroke="#22C55E" stroke-opacity="0.6"/>
+  </g>
+  <circle r="2.4" fill="#22C55E" filter="url(#arch-glow-green)">
+    <animateMotion dur="2.6s" repeatCount="indefinite" path="M 640 286 L 640 298 L 196 298 L 196 318"/>
+  </circle>
+  <circle r="2.4" fill="#38BDF8" filter="url(#arch-glow-cyan)">
+    <animateMotion dur="2.4s" repeatCount="indefinite" path="M 640 286 L 640 298 L 492 298 L 492 318"/>
+  </circle>
+  <circle r="2.4" fill="#A78BFA">
+    <animateMotion dur="2.4s" repeatCount="indefinite" path="M 640 286 L 640 298 L 788 298 L 788 318"/>
+  </circle>
+  <circle r="2.4" fill="#22C55E" filter="url(#arch-glow-green)">
+    <animateMotion dur="2.6s" repeatCount="indefinite" path="M 640 286 L 640 298 L 1084 298 L 1084 318"/>
+  </circle>
+
+  <!-- ================= LAYER 3: COGNITIVE & EXECUTION ENGINES ================= -->
+  <rect x="32" y="318" width="1216" height="102" rx="12" fill="#0B1220" fill-opacity="0.88" stroke="#334155" stroke-width="1.2"/>
+  <rect x="48" y="307" width="268" height="20" rx="6" fill="#0F172A" stroke="#A78BFA" stroke-opacity="0.6"/>
+  <text x="182" y="320.5" text-anchor="middle" fill="#DDD6FE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">L3 · COGNITIVE &amp; EXECUTION ENGINES</text>
+
+  <!-- L3 Card 1: Swarm & Subagent Bus -->
+  <g transform="translate(56, 338)">
+    <rect x="0" y="0" width="280" height="70" rx="8" fill="#111827" stroke="#38BDF8" stroke-opacity="0.4"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">Swarm &amp; Subagent Bus</text>
+    <text x="14" y="40" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">Board · Fork · Hot Model Switch</text>
+    <text x="14" y="57" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">Worktree Diff/Merge · DAG Pool</text>
+  </g>
+
+  <!-- L3 Card 2: M14 Session & Checkpoint -->
+  <g transform="translate(352, 338)">
+    <rect x="0" y="0" width="280" height="70" rx="8" fill="#111827" stroke="#22C55E" stroke-opacity="0.45"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">M14 Session &amp; Checkpoint</text>
+    <text x="14" y="40" fill="#4ADE80" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">SQLite FTS5 Trigram (&lt;30ms)</text>
+    <text x="14" y="57" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">5K Worker · Rewind/Fork · Paged</text>
+  </g>
+
+  <!-- L3 Card 3: Pure-Node 4-Layer Memory -->
+  <g transform="translate(648, 338)">
+    <rect x="0" y="0" width="280" height="70" rx="8" fill="#111827" stroke="#A78BFA" stroke-opacity="0.45"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">Pure-Node 4-Layer Memory</text>
+    <text x="14" y="40" fill="#C4B5FD" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">MEMORY · Notes · Wiki · JSONL</text>
+    <text x="14" y="57" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">memory_20250818 · 3-Gate Dream</text>
+  </g>
+
+  <!-- L3 Card 4: Code Graph, Wiki & Todos -->
+  <g transform="translate(944, 338)">
+    <rect x="0" y="0" width="280" height="70" rx="8" fill="#111827" stroke="#334155"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">Code Graph, Wiki &amp; Todos</text>
+    <text x="14" y="40" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">TS AST Call/Impact · DocWiki</text>
+    <text x="14" y="57" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">LSP Multi-Edit · Active Todos</text>
+  </g>
+
+  <!-- Security Boundary L3 -> L4 -->
+  <g stroke="#22C55E" stroke-opacity="0.55" stroke-width="1.4" stroke-dasharray="4 3">
+    <line x1="294" y1="420" x2="294" y2="450"/>
+    <line x1="715" y1="420" x2="715" y2="450"/>
+    <line x1="1061" y1="420" x2="1061" y2="450"/>
+  </g>
+  <rect x="430" y="426" width="420" height="18" rx="9" fill="#070B12" stroke="#22C55E" stroke-opacity="0.5"/>
+  <text x="640" y="438.5" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Zero-Escape OS Sandbox Boundary · Redacted Telemetry</text>
+
+  <!-- ================= LAYER 4: OS ISOLATION, NATIVE & TELEMETRY ================= -->
+  <rect x="32" y="450" width="1216" height="94" rx="12" fill="#0B1220" fill-opacity="0.92" stroke="url(#l4-sec-border)" stroke-width="1.4"/>
+  <rect x="48" y="439" width="320" height="20" rx="6" fill="#052E16" stroke="#10B981" stroke-opacity="0.65"/>
+  <text x="208" y="452.5" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">L4 · OS ISOLATION, NATIVE &amp; TELEMETRY</text>
+
+  <!-- L4 Card 1: 5-Layer Sandbox -->
+  <g transform="translate(56, 468)">
+    <rect x="0" y="0" width="476" height="64" rx="8" fill="#111827" stroke="#10B981" stroke-opacity="0.5"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">5-Layer Sandbox &amp; Network Proxy (#sandbox)</text>
+    <text x="14" y="39" fill="#4ADE80" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">host · worktree · os-sandbox · container · ssh</text>
+    <text x="14" y="55" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Win AppContainer (kernel-none) · Seatbelt · bwrap · DNS Pinning</text>
+  </g>
+
+  <!-- L4 Card 2: Rust Native Core -->
+  <g transform="translate(552, 468)">
+    <rect x="0" y="0" width="326" height="64" rx="8" fill="#111827" stroke="#F59E0B" stroke-opacity="0.45"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">Rust equaxis-native (v1.5.0)</text>
+    <text x="14" y="39" fill="#FCD34D" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">Stdio NDJSON-RPC · Shadow Git</text>
+    <text x="14" y="55" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">ConPTY · Git/FS Index · Win32 FFI</text>
+  </g>
+
+  <!-- L4 Card 3: Observability & Providers -->
+  <g transform="translate(898, 468)">
+    <rect x="0" y="0" width="326" height="64" rx="8" fill="#111827" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="14" y="21" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="700">Telemetry &amp; Providers (#observability)</text>
+    <text x="14" y="39" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">TelemetryHub JSONL · GenAI OTLP</text>
+    <text x="14" y="55" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Prefix Stability · Unified auth.json</text>
+  </g>
+</svg>
