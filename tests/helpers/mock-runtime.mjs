@@ -52,4 +52,3 @@ export function generatedBoundaryCases(spec) {
   }
   return cases;
 }
-

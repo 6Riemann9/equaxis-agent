@@ -2,135 +2,15 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseSshConfigContent, shellQuotePosix, validateSshTarget } from "#protocol/ssh-core";
 import { buildSanitizedEnv } from "./os-backends.mjs";
+
+export { parseSshConfigContent, shellQuotePosix, validateSshTarget };
 
 const MAX_SSH_CONFIG_BYTES = 1024 * 1024;
 
 function defaultSshConfigPath() {
   return path.join(os.homedir(), ".ssh", "config");
-}
-
-function tokenizeSshConfigLine(line) {
-  const tokens = [];
-  let current = "";
-  let inQuotes = false;
-  let escapeNext = false;
-
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (escapeNext) {
-      current += ch;
-      escapeNext = false;
-      continue;
-    }
-    if (ch === "\\" && inQuotes) {
-      escapeNext = true;
-      continue;
-    }
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-      continue;
-    }
-    if (!inQuotes && ch === "#") break;
-    if (!inQuotes && (ch === " " || ch === "\t")) {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += ch;
-  }
-
-  if (current.length > 0) tokens.push(current);
-  return tokens;
-}
-
-function isConcreteSshAlias(pattern) {
-  const trimmed = pattern.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith("!")) return false;
-  if (trimmed.includes("*") || trimmed.includes("?")) return false;
-  if (trimmed.startsWith("-")) return false;
-  return true;
-}
-
-/**
- * 只读解析 `~/.ssh/config`，过滤通配符 `*`/`?` 与 `!`，提取 Host alias、HostName、User、Port、IdentityFile。
- */
-export function parseSshConfigContent(content) {
-  const entries = new Map();
-  let activeAliases = [];
-
-  for (const line of String(content ?? "").split(/\r?\n/)) {
-    const tokens = tokenizeSshConfigLine(line);
-    if (tokens.length === 0) continue;
-
-    let keyword = tokens[0];
-    let rest = tokens.slice(1);
-
-    const eqIdx = keyword.indexOf("=");
-    if (eqIdx > 0) {
-      const rhs = keyword.slice(eqIdx + 1).trim();
-      keyword = keyword.slice(0, eqIdx);
-      if (rhs) rest = [rhs, ...rest];
-    } else if (rest.length > 0 && rest[0] === "=") {
-      rest = rest.slice(1);
-    } else if (rest.length > 0 && rest[0].startsWith("=")) {
-      const trimmedVal = rest[0].slice(1).trim();
-      rest = trimmedVal ? [trimmedVal, ...rest.slice(1)] : rest.slice(1);
-    }
-
-    const lower = keyword.toLowerCase();
-    if (lower === "host") {
-      activeAliases = [];
-      for (const pattern of rest) {
-        if (!isConcreteSshAlias(pattern)) continue;
-        const alias = pattern.trim();
-        if (!entries.has(alias)) {
-          entries.set(alias, { alias });
-        }
-        activeAliases.push(alias);
-      }
-      continue;
-    }
-
-    if (lower === "match") {
-      activeAliases = [];
-      continue;
-    }
-
-    if (activeAliases.length === 0 || rest.length === 0) continue;
-    const value = rest[0].trim();
-    if (!value) continue;
-
-    if (lower === "hostname") {
-      for (const alias of activeAliases) {
-        const entry = entries.get(alias);
-        if (entry && entry.hostName === undefined) entry.hostName = value;
-      }
-    } else if (lower === "user") {
-      for (const alias of activeAliases) {
-        const entry = entries.get(alias);
-        if (entry && entry.user === undefined) entry.user = value;
-      }
-    } else if (lower === "port") {
-      const portNum = Number(value);
-      if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
-        for (const alias of activeAliases) {
-          const entry = entries.get(alias);
-          if (entry && entry.port === undefined) entry.port = portNum;
-        }
-      }
-    } else if (lower === "identityfile") {
-      for (const alias of activeAliases) {
-        const entry = entries.get(alias);
-        if (entry && entry.identityFile === undefined) entry.identityFile = value;
-      }
-    }
-  }
-
-  return [...entries.values()].map((entry) => ({ ...entry }));
 }
 
 /**
@@ -145,41 +25,6 @@ export function listSshHosts(configPath = defaultSshConfigPath()) {
   } catch {
     return [];
   }
-}
-
-/**
- * 严格校验 SSH 目标参数，阻断以 `-` 开头的 OpenSSH 选项注入（如 `-oProxyCommand=...`）。
- */
-export function validateSshTarget(sshConfig) {
-  if (!sshConfig || typeof sshConfig !== "object" || Array.isArray(sshConfig)) {
-    throw new Error("SSH target configuration is required");
-  }
-  const host = String(sshConfig.host ?? "").trim();
-  if (!host || host.startsWith("-") || /[\s\0\r\n]/.test(host)) {
-    throw new Error(`Invalid or unsafe SSH host: "${host}"`);
-  }
-  const user = sshConfig.user !== undefined ? String(sshConfig.user).trim() : undefined;
-  if (user !== undefined && (!user || user.startsWith("-") || /[\s\0\r\n]/.test(user))) {
-    throw new Error(`Invalid or unsafe SSH user: "${user}"`);
-  }
-  const port = sshConfig.port !== undefined && sshConfig.port !== null
-    ? Number(sshConfig.port)
-    : undefined;
-  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
-    throw new Error(`Invalid SSH port: ${sshConfig.port}`);
-  }
-  const identityFile = sshConfig.identityFile !== undefined ? String(sshConfig.identityFile).trim() : undefined;
-  if (identityFile !== undefined && (!identityFile || identityFile.startsWith("-") || /[\0\r\n]/.test(identityFile))) {
-    throw new Error("Invalid SSH identityFile");
-  }
-  return { ...sshConfig, host, user, port, identityFile };
-}
-
-/**
- * POSIX 单引号安全转义，避免远端命令拼接注入。
- */
-export function shellQuotePosix(value) {
-  return `'${String(value ?? "").replaceAll("'", "'\\''")}'`;
 }
 
 /**

@@ -557,16 +557,21 @@ async function handleLocalCommand(args) {
     return await failSubcommandUsage("resources", "Expected `equaxis resources read <uri>`.", wantsJson);
   }
   if (group === "runtime") {
-    if (command === "dashboard" || command === "status") {
-      await writeFormatted(wantsJson, await buildDoctorReportNow(), "formatPrettyDoctorReport");
+    if (command === "dashboard" || command === "status") { await writeFormatted(wantsJson, await buildDoctorReportNow(), "formatPrettyDoctorReport"); return true; }
+    if (command === "ssh") {
+      const { inspectRemoteWorkspaceConnection } = await import("../src/ssh-remote-workspace.mjs");
+      const dirFlag = args.find((a) => a.startsWith("--dir="))?.slice("--dir=".length);
+      printJson(await inspectRemoteWorkspaceConnection({ host: payload && !payload.startsWith("-") ? payload : "", remoteDir: dirFlag, dryRun: true }));
       return true;
     }
-    return await failSubcommandUsage("runtime", command ? `Unknown runtime action "${command}".` : "Missing action (dashboard | status).", wantsJson);
+    if (command === "pr") {
+      const { fetchCurrentBranchPrStatus } = await import("../src/pr-autofix.mjs");
+      printJson(await fetchCurrentBranchPrStatus({ cwd: projectRoot, branch: payload && !payload.startsWith("-") ? payload : undefined }));
+      return true;
+    }
+    return await failSubcommandUsage("runtime", command ? `Unknown runtime action "${command}".` : "Missing action (dashboard | status | ssh | pr).", wantsJson);
   }
-  if (group === "diagnostics") {
-    await writeFormatted(wantsJson, await buildDiagnosticReport(), "formatPrettyDiagnosticSummary");
-    return true;
-  }
+  if (group === "diagnostics") { await writeFormatted(wantsJson, await buildDiagnosticReport(), "formatPrettyDiagnosticSummary"); return true; }
   if (group === "versions") {
     const { VersionStore } = await import("../src/version-store.mjs");
     const store = new VersionStore({ projectRoot });
@@ -733,15 +738,7 @@ if (
   });
   if (!credCheck.ok) {
     if (process.stderr.isTTY && !isStructuredLaunch) {
-      process.stderr.write(
-        `${renderCallout({
-          tone: "warning",
-          title: "No provider key found",
-          lines: ["Run /login inside Equaxis or configure an API key before sending prompts."],
-          nextSteps: ["equaxis model catalog", "/login"],
-          caps: errCaps
-        })}\n`
-      );
+      process.stderr.write(`${renderCallout({ tone: "warning", title: "No provider key found", lines: ["Run /login inside Equaxis or configure an API key before sending prompts."], nextSteps: ["equaxis model catalog", "/login"], caps: errCaps })}\n`);
     } else {
       process.stderr.write("Equaxis: no provider key found — run /login inside the agent (or the Models picker in Equaxis Desktop) to pick a provider.\n");
     }
@@ -783,12 +780,8 @@ if (!isStructuredLaunch) {
 
 const resolvedPiEntry = process.env.EQUAXIS_PI_ENTRY?.trim() || piEntry;
 const { spawnSync } = await import("node:child_process");
-const result = spawnSync(
-  process.execPath,
-  // --no-extensions 禁用 Pi 自动扫描 .pi/extensions/*.ts，仅加载清单筛选后的显式扩展。
-  [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs],
-  { cwd: process.cwd(), env: process.env, stdio: "inherit", windowsHide: true }
-);
+// --no-extensions 禁用 Pi 自动扫描 .pi/extensions/*.ts，仅加载清单筛选后的显式扩展。
+const result = spawnSync(process.execPath, [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs], { cwd: process.cwd(), env: process.env, stdio: "inherit", windowsHide: true });
 
 if (result.error) {
   process.stderr.write(`${renderErrorBox("Failed to start Equaxis", result.error.message, ["equaxis doctor"], errCaps)}\n`);
