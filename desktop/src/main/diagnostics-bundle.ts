@@ -1,0 +1,283 @@
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { NON_SECRET_TOKEN_COUNT_KEY_RE, SENSITIVE_KEY_RE, STRUCTURAL_METADATA_KEYS, redactSecretText } from "#protocol/secrets";
+import type { DiagnosticBundleExportInput, DiagnosticBundleExportResult, DesktopSettings, StartupTraceSnapshot } from "../shared/protocol.js";
+import { defaultEquaxisHomeDir, defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
+import { defaultStartupTracer } from "./startup-trace.js";
+
+export interface ZipArchiveEntryInput {
+  name: string;
+  content: string | Buffer;
+  mtime?: Date;
+}
+
+export interface ExportDiagnosticBundleOptions extends DiagnosticBundleExportInput {
+  equaxisHomeDir?: string;
+  settingsPath?: string;
+  settings?: DesktopSettings;
+  appVersion?: string;
+  piVersion?: string | null;
+  desktopRoot?: string;
+  startupTrace?: StartupTraceSnapshot;
+  doctorReport?: Record<string, unknown>;
+  recentLogs?: string | string[];
+  now?: Date;
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let bit = 0; bit < 8; bit += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+export function computeCrc32(buffer: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buffer.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function toDosDateTime(date: Date): { dosTime: number; dosDate: number } {
+  const dosTime = ((date.getUTCHours() & 0x1f) << 11) | ((date.getUTCMinutes() & 0x3f) << 5) | ((date.getUTCSeconds() >> 1) & 0x1f);
+  const dosDate = (((Math.max(1980, date.getUTCFullYear()) - 1980) & 0x7f) << 9) | (((date.getUTCMonth() + 1) & 0x0f) << 5) | (date.getUTCDate() & 0x1f);
+  return { dosTime, dosDate };
+}
+
+function sanitizeZipEntryName(name: string): string {
+  return String(name ?? "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\.\.\//g, "") || "entry.txt";
+}
+
+export function buildPkzipArchive(entries: ZipArchiveEntryInput[]): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = Buffer.from(sanitizeZipEntryName(entry.name), "utf8");
+    const rawBytes = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content, "utf8");
+    const compressedBytes = zlib.deflateRawSync(rawBytes);
+    const crc = computeCrc32(rawBytes);
+    const { dosTime, dosDate } = toDosDateTime(entry.mtime ?? new Date());
+
+    const local = Buffer.alloc(30 + nameBytes.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(dosTime, 10);
+    local.writeUInt16LE(dosDate, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressedBytes.length, 18);
+    local.writeUInt32LE(rawBytes.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    nameBytes.copy(local, 30);
+    localParts.push(local, compressedBytes);
+
+    const central = Buffer.alloc(46 + nameBytes.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt16LE(dosTime, 12);
+    central.writeUInt16LE(dosDate, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressedBytes.length, 20);
+    central.writeUInt32LE(rawBytes.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBytes.copy(central, 46);
+    centralParts.push(central);
+    offset += local.length + compressedBytes.length;
+  }
+
+  const centralBuffer = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuffer.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, centralBuffer, eocd]);
+}
+
+function isSensitiveFieldKey(key: string): boolean {
+  return Boolean(key && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(key) && SENSITIVE_KEY_RE.test(key));
+}
+
+function redactStructuredValue(value: unknown, counter: { count: number }, keyHint?: string, forceRedact = false): unknown {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.map((item) => redactStructuredValue(item, counter, keyHint, forceRedact));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactStructuredValue(v, counter, k, forceRedact || isSensitiveFieldKey(k));
+    }
+    return out;
+  }
+  if (forceRedact) {
+    if (value !== "[REDACTED]") counter.count += 1;
+    return "[REDACTED]";
+  }
+  if (typeof value === "string") {
+    const cleaned = redactSecretText(value, { mode: "full", structuralKey: keyHint ? STRUCTURAL_METADATA_KEYS.has(keyHint) : false });
+    if (cleaned !== value) counter.count += 1;
+    return cleaned;
+  }
+  return value;
+}
+
+function serializeAndScrubJson(value: unknown, counter: { count: number }): string {
+  const rawJson = JSON.stringify(redactStructuredValue(value, counter), null, 2);
+  const finalJson = redactSecretText(rawJson, { mode: "full" });
+  if (finalJson !== rawJson) counter.count += 1;
+  return finalJson;
+}
+
+function scrubLogText(rawText: string, counter: { count: number }): string {
+  return rawText.split(/\r?\n/).map((line) => {
+    const scrubbed = redactSecretText(line, { mode: "full" }).replace(
+      /(\b(?:api[-_]?key|apikey|token|secret|password|passwd|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi,
+      "$1[REDACTED]"
+    );
+    if (scrubbed !== line) counter.count += 1;
+    return scrubbed;
+  }).join("\n");
+}
+
+function resolvePiVersion(desktopRoot?: string, explicitPiVersion?: string | null): string | null {
+  if (explicitPiVersion !== undefined) return explicitPiVersion;
+  const searchBases = [desktopRoot, desktopRoot ? path.dirname(desktopRoot) : undefined, process.cwd()].filter((v): v is string => Boolean(v));
+  for (const base of searchBases) {
+    for (const filePath of [path.join(base, "node_modules", "@mariozechner", "pi-coding-agent", "package.json"), path.join(base, "package.json")]) {
+      try {
+        if (!fs.existsSync(filePath)) continue;
+        const pkg = JSON.parse(fs.readFileSync(filePath, "utf8")) as { name?: string; version?: string; dependencies?: Record<string, string> };
+        if (pkg.name === "@mariozechner/pi-coding-agent" && typeof pkg.version === "string") return pkg.version;
+        const depVer = pkg.dependencies?.["@mariozechner/pi-coding-agent"];
+        if (typeof depVer === "string" && depVer.trim()) return depVer.trim();
+      } catch {
+        // catch-ok: optional package metadata lookup falls back to next candidate
+      }
+    }
+  }
+  return null;
+}
+
+function resolveAppVersion(desktopRoot?: string, explicitAppVersion?: string): string {
+  if (explicitAppVersion) return explicitAppVersion;
+  const pkgPath = desktopRoot ? path.join(desktopRoot, "package.json") : path.resolve(process.cwd(), "package.json");
+  try {
+    if (fs.existsSync(pkgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+      if (typeof parsed.version === "string" && parsed.version.trim()) return parsed.version.trim();
+    }
+  } catch {
+    // catch-ok: fallback version used if package.json cannot be read
+  }
+  return "0.0.0";
+}
+
+function collectRecentLogs(homeDir: string, explicitLogs: string | string[] | undefined, startupTrace: StartupTraceSnapshot): string {
+  if (typeof explicitLogs === "string") return explicitLogs;
+  if (Array.isArray(explicitLogs)) return explicitLogs.join("\n");
+  const chunks: string[] = [];
+  for (const dir of [path.join(homeDir, "logs"), path.join(homeDir, "telemetry")]) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const entries = fs.readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isFile() && /\.(?:log|txt|jsonl)$/i.test(e.name))
+        .map((e) => ({ full: path.join(dir, e.name), mtimeMs: fs.statSync(path.join(dir, e.name)).mtimeMs }))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 3);
+      for (const item of entries) {
+        const tail = fs.readFileSync(item.full, "utf8").split(/\r?\n/).slice(-150).join("\n").trim();
+        if (tail) chunks.push(`=== ${path.basename(item.full)} ===\n${tail}`);
+      }
+    } catch {
+      // catch-ok: missing or unreadable log files do not block diagnostic export
+    }
+  }
+  if (chunks.length === 0) {
+    const traceLines = startupTrace.stages.map((s) => `[startup-trace] ${s.stage}: ${s.offsetMs}ms (+${s.deltaMs}ms)`).join("\n");
+    return traceLines || "[diagnostics] No desktop log files found.";
+  }
+  return chunks.join("\n\n");
+}
+
+function buildDoctorReport(homeDir: string, settingsFile: string, startupTrace: StartupTraceSnapshot, cwd?: string, explicit?: Record<string, unknown>): Record<string, unknown> {
+  if (explicit) return explicit;
+  return {
+    generatedAt: new Date().toISOString(),
+    platform: process.platform,
+    arch: process.arch,
+    uptimeMs: Math.round(process.uptime() * 1000),
+    cwd: cwd ?? null,
+    checks: {
+      equaxisHomeExists: fs.existsSync(homeDir),
+      settingsFileExists: fs.existsSync(settingsFile),
+      startupStageCount: startupTrace.stages.length,
+      startupCompleted: startupTrace.stages.some((item) => item.stage === "windowReady")
+    },
+    startupTotalMs: startupTrace.totalElapsedMs
+  };
+}
+
+function formatBundleTimestamp(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
+}
+
+export async function exportDiagnosticBundle(options: ExportDiagnosticBundleOptions = {}): Promise<DiagnosticBundleExportResult> {
+  const now = options.now ?? new Date();
+  const homeDir = options.equaxisHomeDir ?? defaultEquaxisHomeDir();
+  const settingsFile = options.settingsPath ?? defaultSettingsPath();
+  const outputDir = options.outputDir?.trim() || path.join(homeDir, "diagnostics");
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  const settings = options.settings ?? readDesktopSettings(settingsFile);
+  const startupTrace = options.startupTrace ?? defaultStartupTracer.snapshot();
+  const versionInfo = {
+    appVersion: resolveAppVersion(options.desktopRoot, options.appVersion),
+    nodeVersion: process.version,
+    electronVersion: process.versions.electron ?? null,
+    piVersion: resolvePiVersion(options.desktopRoot, options.piVersion),
+    platform: process.platform,
+    arch: process.arch,
+    exportedAt: now.toISOString()
+  };
+  const doctorReport = buildDoctorReport(homeDir, settingsFile, startupTrace, options.cwd, options.doctorReport);
+  const rawLogs = collectRecentLogs(homeDir, options.recentLogs, startupTrace);
+
+  const counter = { count: 0 };
+  const archiveEntries: ZipArchiveEntryInput[] = [
+    { name: "desktop-settings.json", content: serializeAndScrubJson(settings, counter), mtime: now },
+    { name: "startup-trace.json", content: serializeAndScrubJson(startupTrace, counter), mtime: now },
+    { name: "version-info.json", content: serializeAndScrubJson(versionInfo, counter), mtime: now },
+    { name: "doctor-report.json", content: serializeAndScrubJson(doctorReport, counter), mtime: now },
+    { name: "recent-logs.txt", content: scrubLogText(rawLogs, counter), mtime: now }
+  ];
+
+  const zipBuffer = buildPkzipArchive(archiveEntries);
+  const fileName = `equaxis-diagnostics-${formatBundleTimestamp(now)}.zip`;
+  const filePath = path.join(outputDir, fileName);
+  fs.writeFileSync(filePath, zipBuffer);
+
+  return {
+    ok: true,
+    filePath,
+    fileName,
+    byteLength: zipBuffer.length,
+    entryCount: archiveEntries.length,
+    entries: archiveEntries.map((item) => item.name),
+    redactedCount: counter.count,
+    generatedAt: now.toISOString()
+  };
+}

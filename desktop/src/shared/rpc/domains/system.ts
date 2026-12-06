@@ -4,6 +4,8 @@ import type {
   BackgroundApprovalResolveResult,
   BackgroundTasksSnapshot,
   BootstrapPayload,
+  DiagnosticBundleExportInput,
+  DiagnosticBundleExportResult,
   NotificationDispatchInput,
   NotificationDispatchResult,
   SshHostEntry,
@@ -32,7 +34,8 @@ export const SYSTEM_RPC_METHODS = [
   "backgroundApprovalResolve",
   "agentEventsDelta",
   "systemDiagnostics",
-  "startupMarkRendererFirstPaint"
+  "startupMarkRendererFirstPaint",
+  "diagnosticsExportBundle"
 ] as const;
 
 /** 系统领域 RPC 参数与返回类型契约 */
@@ -126,5 +129,9 @@ export interface SystemRpcSchema {
       recorded: boolean;
       startupTrace: StartupTraceSnapshot;
     };
+  };
+  diagnosticsExportBundle: {
+    params?: DiagnosticBundleExportInput;
+    result: DiagnosticBundleExportResult;
   };
 }

@@ -34,16 +34,16 @@ import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
 import { defaultStartupTracer, installStartupWarningFilter, markStartupStage } from "./startup-trace.js";
+import { createDesktopTrayMenuHandlers, createTrayRefreshController, refreshTrayPresentation } from "./tray-controller.js";
+import { deepLinkToAppAction, deepLinkToEventPayload, extractDeepLinkFromArgv, parseEquaxisDeepLink } from "./deep-link.js";
+import { runWithTimeout } from "./window-shell-helpers.js";
+import type { ScreenLike } from "./window-bounds.js";
 import {
-  createDesktopTrayMenuHandlers,
-  createTrayRefreshController,
-  refreshTrayPresentation
-} from "./tray-controller.js";
-import { handleTrayToggleWindow, runWithTimeout } from "./window-shell-helpers.js";
-import {
-  attachWindowBoundsController, clampWindowBoundsToWorkArea, loadWindowBoundsState,
-  resolveWindowBoundsFilePath, resolveWorkAreaForBounds, type ScreenLike
-} from "./window-bounds.js";
+  extractAgentEventScope,
+  extractPreviewEventScope,
+  extractPtyEventScope,
+  WindowManager
+} from "./window-manager.js";
 
 const APP_SCHEME = "equaxis";
 
@@ -156,35 +156,54 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
   });
 }
 
-export function registerIpcHandlers(
-  runtime: DesktopRuntime,
-  getMainWindow: () => BrowserWindow | null
-): void {
+export type IpcWindowProvider = WindowManager | (() => BrowserWindow | null);
+
+export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: IpcWindowProvider): void {
   const isPackaged = Boolean((app as { isPackaged?: boolean } | undefined)?.isPackaged);
-  const handleTrusted = (channel: string, handler: (...args: any[]) => unknown) => {
+  const windowManager = typeof windowProvider === "function" ? null : windowProvider;
+  const getMainWindow = typeof windowProvider === "function" ? windowProvider : () => windowProvider.getPrimaryWindow();
+  const getManagedWindows = windowManager ? () => windowManager.getManagedWindows() : undefined;
+
+  const resolveSenderWindow = (event: Electron.IpcMainInvokeEvent): BrowserWindow | null => {
+    const wc = event?.sender;
+    if (windowManager && wc) {
+      const managed = windowManager.getWindowByWebContents(wc)?.win;
+      if (managed) return managed;
+    }
+    const fromWc = (BrowserWindow as unknown as { fromWebContents?: (w: unknown) => BrowserWindow | null })?.fromWebContents;
+    return (typeof fromWc === "function" && wc ? fromWc(wc) : null) ?? getMainWindow();
+  };
+
+  const handleTrusted = (channel: string, handler: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown) => {
     ipcMain.handle(channel, async (event, ...args) => {
-      assertTrustedIpcSender(event, { getMainWindow, isPackaged, env: process.env, appScheme: APP_SCHEME });
-      return await handler(...args);
+      assertTrustedIpcSender(event, { getMainWindow, ...(getManagedWindows ? { getManagedWindows } : {}), isPackaged, env: process.env, appScheme: APP_SCHEME });
+      return await handler(event, ...args);
     });
   };
   for (const method of DESKTOP_RPC_METHODS) {
-    handleTrusted(`equaxis:${method}`, (params) => runtime.invokeRpc(method, params));
+    handleTrusted(`equaxis:${method}`, (_event, params) => runtime.invokeRpc(method, params));
   }
-  handleTrusted("equaxis:windowAction", (action: "minimize" | "maximize" | "close") => {
-    const win = getMainWindow();
-    if (!win || win.isDestroyed()) return;
+  handleTrusted("equaxis:windowAction", (event, action: "minimize" | "maximize" | "close") => {
+    const win = resolveSenderWindow(event);
+    if (!win || win.isDestroyed?.()) return;
     if (action === "minimize") win.minimize();
     else if (action === "maximize") { if (win.isMaximized()) win.unmaximize(); else win.maximize(); }
     else if (action === "close") win.close();
   });
-  handleTrusted("equaxis:openExternal", async (rawUrl: string) => {
+  handleTrusted("equaxis:windowOpenSession", async (_event, input) => {
+    if (!windowManager) throw new Error("WindowManager is not available");
+    return await windowManager.openSessionWindow(input);
+  });
+  handleTrusted("equaxis:windowSetScope", (event, input) =>
+    windowManager ? windowManager.setWindowScope({ windowId: typeof input?.windowId === "string" ? input.windowId : undefined, webContents: event?.sender }, input ?? {}) : null
+  );
+  handleTrusted("equaxis:windowList", () => (windowManager ? windowManager.listWindows() : []));
+  handleTrusted("equaxis:openExternal", async (_event, rawUrl: string) => {
     const parsed = new URL(String(rawUrl));
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Blocked non-HTTP external URL: ${parsed.protocol}`);
-    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`Blocked non-HTTP external URL: ${parsed.protocol}`);
     await shell.openExternal(parsed.toString());
   });
-  handleTrusted("equaxis:openPath", async (rawTargetPath: string) => {
+  handleTrusted("equaxis:openPath", async (_event, rawTargetPath: string) => {
     const raw = typeof rawTargetPath === "string" ? rawTargetPath.trim() : "";
     if (!raw || raw.includes("\0")) throw new Error("Target path is required");
     const target = path.resolve(raw);
@@ -198,11 +217,11 @@ export function registerIpcHandlers(
     if (fs.statSync(target).isFile()) shell.showItemInFolder(target);
     else { const openErr = await shell.openPath(target); if (openErr) throw new Error(openErr); }
   });
-  handleTrusted("equaxis:systemFlashAttention", () => {
-    const win = getMainWindow();
-    if (win && !win.isDestroyed() && !win.isFocused()) win.flashFrame(true);
+  handleTrusted("equaxis:systemFlashAttention", (event) => {
+    const win = resolveSenderWindow(event);
+    if (win && !win.isDestroyed?.() && !win.isFocused?.()) win.flashFrame?.(true);
   });
-  handleTrusted("equaxis:registerMcpSandboxDoc", (html: string) => registerMcpSandboxDoc(html));
+  handleTrusted("equaxis:registerMcpSandboxDoc", (_event, html: string) => registerMcpSandboxDoc(html));
 }
 
 interface E2eIsolationConfig {
@@ -584,18 +603,16 @@ export function installGlobalProcessErrorHandlers(
   return handle;
 }
 
-function bringWindowToFront(win: BrowserWindow, isE2e: boolean): void {
-  if (win.isDestroyed()) return;
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.moveTop();
-  if (process.platform === "win32" && !isE2e) {
-    // 穿透 Windows 11 后台进程聚焦保护，瞬间置顶聚焦后立刻恢复普通层级
-    win.setAlwaysOnTop(true);
-    win.focus();
-    win.setAlwaysOnTop(false);
-  } else {
-    win.focus();
+function applyChromeToWindow(win: BrowserWindow, settings: DesktopSettings): void {
+  if (win.isDestroyed?.()) return;
+  const chrome = resolveWindowChrome(settings);
+  try {
+    win.setBackgroundColor(chrome.bg);
+    if (process.platform === "win32" || process.platform === "linux") {
+      win.setTitleBarOverlay({ color: chrome.topbar, symbolColor: chrome.symbol, height: 38 });
+    }
+  } catch (err) {
+    console.warn(`[Equaxis Main] setTitleBarOverlay error: ${sanitizeProcessErrorText(err, 280)}`);
   }
 }
 
@@ -609,12 +626,23 @@ export async function bootstrapElectronApp(): Promise<void> {
   if (!isE2e && !app.requestSingleInstanceLock()) { app.quit(); return; }
   if (e2eConfig.userDataDir) app.setPath("userData", e2eConfig.userDataDir);
 
+  if (!isE2e && typeof app.setAsDefaultProtocolClient === "function") {
+    try {
+      if (process.platform === "win32" && !app.isPackaged && process.argv.length >= 2) {
+        app.setAsDefaultProtocolClient(APP_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
+      } else {
+        app.setAsDefaultProtocolClient(APP_SCHEME);
+      }
+    } catch (err) {
+      console.warn(`[Equaxis Main] protocol client registration failed: ${sanitizeProcessErrorText(err, 220)}`);
+    }
+  }
+
   const desktopRoot = resolveDesktopRoot(import.meta.url);
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const preloadPath = path.resolve(currentDir, "../preload/index.cjs");
   const rendererDistDir = path.join(desktopRoot, "dist", "renderer");
 
-  let mainWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
   let trayEnabled = !e2eConfig.disableTray;
   let powerBlockerId: number | null = null;
@@ -622,8 +650,8 @@ export async function bootstrapElectronApp(): Promise<void> {
   markStartupStage("readSettings");
   const runningSessions = new Set<string>();
   const activeNotifications = new Set<Notification>();
-  let pendingMaximizeOnShow = false;
   let electronReady = false;
+  let pendingDeepLinkUrl: string | null = extractDeepLinkFromArgv(process.argv);
   let lastTraySnapshot: BackgroundTasksSnapshot | null = null;
   let cachedNotificationIconPath: string | null = null;
   let cleanupPromise: Promise<void> | null = null;
@@ -633,11 +661,71 @@ export async function bootstrapElectronApp(): Promise<void> {
   let unsubPtyExit = () => {};
   let unsubAgent = () => {};
   let unsubPreview = () => {};
-  const quitLifecycle = createQuitLifecycleState({
-    onQuitApp: () => app.quit(),
-    onExitApp: (code) => app.exit(code),
-    cleanup: () => cleanup()
+  const quitLifecycle = createQuitLifecycleState({ onQuitApp: () => app.quit(), onExitApp: (code) => app.exit(code), cleanup: () => cleanup() });
+
+  const icoFilePath = resolveAppIconFilePath(currentDir);
+  const appIcon = createAppIcon(currentDir);
+  const getUserDataDir = (): string | null => {
+    try {
+      return app.getPath("userData");
+    } catch {
+      // catch-ok: userData path unavailable in mocked or early teardown state
+      return null;
+    }
+  };
+
+  const windowManager = new WindowManager({
+    getUserDataDir,
+    isE2e,
+    getScreenApi: () => (electronNs as unknown as { screen?: ScreenLike }).screen ?? null,
+    shouldCloseToTray: () => !quitLifecycle.shouldAllowWindowClose(currentSettings.system.closeBehavior === "tray" && trayEnabled && Boolean(tray)),
+    buildWindowOptions: (initialBounds) => {
+      const initialChrome = resolveWindowChrome(currentSettings);
+      return {
+        ...initialBounds,
+        show: false,
+        ...(icoFilePath ? { icon: icoFilePath } : !appIcon.isEmpty() ? { icon: appIcon } : {}),
+        backgroundColor: initialChrome.bg,
+        titleBarStyle: "hidden",
+        ...(process.platform === "win32" || process.platform === "linux"
+          ? { titleBarOverlay: { color: initialChrome.topbar, symbolColor: initialChrome.symbol, height: 38 } }
+          : {}),
+        webPreferences: { preload: preloadPath, contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, spellcheck: false }
+      };
+    },
+    createBrowserWindow: (opts) => new BrowserWindow(opts),
+    getEntryTarget: () => ({ entryUrl: resolveMainWindowEntryUrl({ isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME }) }),
+    configureWebContents: (win) => {
+      win.webContents.setWindowOpenHandler(
+        createRateLimitedWindowOpenHandler({
+          maxPerMinute: 10,
+          openExternal: (url) => shell.openExternal(url),
+          isAllowedOrigin: (url) => isTrustedAppOrigin(url, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME })
+        })
+      );
+      if (!appIcon.isEmpty()) win.setIcon?.(appIcon);
+      if (process.platform === "win32" && !isE2e) {
+        win.setAppDetails?.(buildWindowsAppDetailsOptions({
+          appId: winAppUserModelId, icoFilePath, execPath: process.execPath,
+          envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND, isPackaged: app.isPackaged, mainEntryPath: path.resolve(currentDir, "index.mjs")
+        }));
+      }
+    },
+    applyWindowChrome: (win) => applyChromeToWindow(win, currentSettings),
+    onPrimaryWindowReady: () => { markStartupStage("windowReady"); },
+    onWindowSessionEnd: () => { void quitLifecycle.onSessionEnd(); }
   });
+
+  const dispatchAppAction = async (action: DesktopAppAction): Promise<void> => { await windowManager.dispatchAppAction(action); };
+
+  const handleDeepLinkUrl = async (rawUrl: string): Promise<void> => {
+    const parsed = parseEquaxisDeepLink(rawUrl);
+    if (!parsed) {
+      console.warn(`[Equaxis Main] ignored invalid deep link: ${sanitizeProcessErrorText(rawUrl, 160)}`);
+      return;
+    }
+    await windowManager.dispatchAppAction(deepLinkToAppAction(parsed), null, deepLinkToEventPayload(parsed));
+  };
 
   const resolveCachedNotificationIconPath = (): string | null => {
     if (cachedNotificationIconPath && fs.existsSync(cachedNotificationIconPath)) {
@@ -649,17 +737,6 @@ export async function bootstrapElectronApp(): Promise<void> {
     return cachedNotificationIconPath;
   };
 
-  const dispatchAppAction = async (action: DesktopAppAction): Promise<void> => {
-    await showOrCreateWindow();
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const wc = mainWindow.webContents as { isLoadingMainFrame?: () => boolean; once?: (ev: string, fn: () => void) => void };
-    if (wc?.isLoadingMainFrame?.() && typeof wc.once === "function") {
-      wc.once("did-finish-load", () => emitToRenderer("equaxis:event:app.action", action));
-    } else {
-      emitToRenderer("equaxis:event:app.action", action);
-    }
-  };
-
   const renderTray = (snapshot: BackgroundTasksSnapshot | null): void => {
     lastTraySnapshot = snapshot;
     const activeRuntime = runtime;
@@ -669,10 +746,18 @@ export async function bootstrapElectronApp(): Promise<void> {
       const appVersion = typeof (app as { getVersion?: () => string }).getVersion === "function"
         ? (app as { getVersion: () => string }).getVersion() : "1.5.0";
       const handlers = createDesktopTrayMenuHandlers({
-        showWindow: () => showOrCreateWindow(),
-        hideWindow: () => { mainWindow?.hide(); },
+        showWindow: async () => { await windowManager.showOrCreatePrimaryWindow(); },
+        hideWindow: () => { windowManager.getPrimaryWindow()?.hide(); },
         quit: () => quitLifecycle.onTrayQuit(),
         dispatchAppAction,
+        exportDiagnostics: async () => {
+          const result = await activeRuntime.diagnosticsExportBundle();
+          try {
+            shell.showItemInFolder(result.filePath);
+          } catch {
+            // catch-ok: reveal bundle in file manager is best-effort
+          }
+        },
         approve: (item) => { void handleTrayApprovalDecision(item, "approve"); },
         deny: (item) => { void handleTrayApprovalDecision(item, "deny"); },
         refreshTasks: () => { void activeTrayRefresh.refreshNow(); },
@@ -720,9 +805,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       tray = new Tray(createTrayIcon(currentDir));
       renderTray(lastTraySnapshot);
       tray.on("click", () => {
-        const res = handleTrayToggleWindow(mainWindow);
-        if (res === "noop") { void showOrCreateWindow(); return; }
-        if (res === "shown" && pendingMaximizeOnShow && mainWindow && !mainWindow.isDestroyed()) { pendingMaximizeOnShow = false; mainWindow.maximize(); }
+        windowManager.togglePrimaryFromTray();
       });
     } catch {
       // catch-ok: skip system tray cleanly in headless or unsupported desktop environments
@@ -769,7 +852,7 @@ export async function bootstrapElectronApp(): Promise<void> {
         if (rawShortcut) {
           const accelerator = rawShortcut.replace(/\bCtrl\b/gi, "CommandOrControl");
           globalShortcut.register(accelerator, () => {
-            void showOrCreateWindow();
+            void windowManager.showOrCreatePrimaryWindow();
           });
         }
       } catch (err) {
@@ -795,23 +878,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       }
     }
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      const chrome = resolveWindowChrome(settings);
-      try {
-        mainWindow.setBackgroundColor(chrome.bg);
-        if (process.platform === "win32" || process.platform === "linux") {
-          mainWindow.setTitleBarOverlay({
-            color: chrome.topbar,
-            symbolColor: chrome.symbol,
-            height: 38
-          });
-        }
-      } catch (err) {
-        console.warn(
-          `[Equaxis Main] setTitleBarOverlay error: ${sanitizeProcessErrorText(err, 280)}`
-        );
-      }
-    }
+    windowManager.applyThemeChromeAll();
 
     syncPowerSaveBlocker();
 
@@ -832,13 +899,8 @@ export async function bootstrapElectronApp(): Promise<void> {
     }
   };
 
-  const emitToRenderer = (channel: string, payload: unknown): void => {
-    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
-    mainWindow.webContents.send(channel, payload);
-  };
-
   mainProcessErrorNotifier = (ev) => {
-    emitToRenderer("equaxis:event:agent.event", {
+    windowManager.emitToRenderer("equaxis:event:agent.event", {
       sessionId: "__desktop_main__",
       type: "system_notice",
       level: "error",
@@ -846,164 +908,23 @@ export async function bootstrapElectronApp(): Promise<void> {
     });
   };
 
-  const createMainWindow = async (options?: { startHidden?: boolean }): Promise<BrowserWindow> => {
-    const startHidden = Boolean(options?.startHidden);
-    const initialChrome = resolveWindowChrome(currentSettings);
-    const icoFilePath = resolveAppIconFilePath(currentDir);
-    const appIcon = createAppIcon(currentDir);
-
-    let boundsFile: string | null = null;
-    try {
-      boundsFile = resolveWindowBoundsFilePath(app.getPath("userData"));
-    } catch {
-      boundsFile = null;
-    }
-    const savedBounds = boundsFile ? loadWindowBoundsState(boundsFile) : null;
-    const screenApi = (electronNs as unknown as { screen?: ScreenLike }).screen ?? null;
-    const targetWorkArea = resolveWorkAreaForBounds(screenApi, savedBounds);
-    const initialBounds = clampWindowBoundsToWorkArea(
-      savedBounds ?? { width: 1440, height: 920 },
-      targetWorkArea,
-      { defaultWidth: 1440, defaultHeight: 920, minWidth: 1024, minHeight: 680 }
-    );
-    pendingMaximizeOnShow = Boolean(savedBounds?.isMaximized);
-
-    const win = new BrowserWindow({
-      x: initialBounds.x,
-      y: initialBounds.y,
-      width: initialBounds.width,
-      height: initialBounds.height,
-      minWidth: initialBounds.minWidth,
-      minHeight: initialBounds.minHeight,
-      show: false,
-      ...(icoFilePath ? { icon: icoFilePath } : !appIcon.isEmpty() ? { icon: appIcon } : {}),
-      backgroundColor: initialChrome.bg,
-      titleBarStyle: "hidden",
-      ...(process.platform === "win32" || process.platform === "linux"
-        ? {
-            titleBarOverlay: {
-              color: initialChrome.topbar,
-              symbolColor: initialChrome.symbol,
-              height: 38
-            }
-          }
-        : {}),
-      webPreferences: {
-        preload: preloadPath,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        webSecurity: true,
-        spellcheck: false
-      }
-    });
-
-    win.webContents.setWindowOpenHandler(
-      createRateLimitedWindowOpenHandler({
-        maxPerMinute: 10,
-        openExternal: (url) => shell.openExternal(url),
-        isAllowedOrigin: (url) => isTrustedAppOrigin(url, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME })
-      })
-    );
-
-    if (!appIcon.isEmpty()) {
-      win.setIcon(appIcon);
-    }
-    if (process.platform === "win32" && !isE2e) {
-      win.setAppDetails(
-        buildWindowsAppDetailsOptions({
-          appId: winAppUserModelId,
-          icoFilePath,
-          execPath: process.execPath,
-          envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND,
-          isPackaged: app.isPackaged,
-          mainEntryPath: path.resolve(currentDir, "index.mjs")
-        })
-      );
-    }
-
-    attachWindowBoundsController({
-      win,
-      screenApi,
-      stateFile: boundsFile,
-      initialBounds,
-      initialIsMaximized: pendingMaximizeOnShow,
-      constraints: { defaultWidth: 1440, defaultHeight: 920, minWidth: 1024, minHeight: 680 }
-    });
-
-    const revealWindow = (): void => {
-      if (win.isDestroyed()) return;
-      bringWindowToFront(win, isE2e);
-      if (pendingMaximizeOnShow && !win.isDestroyed()) {
-        pendingMaximizeOnShow = false;
-        win.maximize();
-      }
-    };
-
-    win.once("ready-to-show", () => {
-      markStartupStage("windowReady");
-      if (!startHidden) {
-        revealWindow();
-      }
-    });
-
-    win.on("focus", () => {
-      win.flashFrame(false);
-    });
-
-    win.on("close", (event) => {
-      const closeToTrayActive =
-        currentSettings.system.closeBehavior === "tray" && trayEnabled && Boolean(tray);
-      if (!quitLifecycle.shouldAllowWindowClose(closeToTrayActive)) {
-        event.preventDefault();
-        win.hide();
-      }
-    });
-
-    win.on("session-end", () => {
-      void quitLifecycle.onSessionEnd();
-    });
-
-    win.on("closed", () => {
-      pendingMaximizeOnShow = false;
-      if (mainWindow === win) {
-        mainWindow = null;
-      }
-    });
-
-    mainWindow = win;
-    const entryUrl = resolveMainWindowEntryUrl({
-      isPackaged: Boolean(app?.isPackaged),
-      env: process.env,
-      appScheme: APP_SCHEME
-    });
-    await win.loadURL(entryUrl);
-    markStartupStage("windowReady");
-
-    if (!startHidden && !win.isDestroyed() && !win.isVisible()) {
-      revealWindow();
-    }
-
-    return win;
-  };
-
-  const showOrCreateWindow = async (): Promise<void> => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      bringWindowToFront(mainWindow, isE2e);
-      if (pendingMaximizeOnShow && !mainWindow.isDestroyed()) {
-        pendingMaximizeOnShow = false;
-        mainWindow.maximize();
-      }
-      return;
-    }
-    await createMainWindow();
-  };
-
   if (!isE2e) {
-    app.on("second-instance", () => {
-      if (electronReady) {
-        void showOrCreateWindow();
+    app.on("second-instance", (_event, argv) => {
+      if (!electronReady) return;
+      const deepLinkUrl = extractDeepLinkFromArgv(argv);
+      if (deepLinkUrl) {
+        void handleDeepLinkUrl(deepLinkUrl);
+        return;
       }
+      void windowManager.showOrCreatePrimaryWindow();
+    });
+    app.on("open-url", (event, url) => {
+      event.preventDefault?.();
+      if (!electronReady) {
+        pendingDeepLinkUrl = url;
+        return;
+      }
+      void handleDeepLinkUrl(url);
     });
   }
 
@@ -1016,6 +937,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       unsubPtyExit();
       unsubAgent();
       unsubPreview();
+      windowManager.dispose();
       activeNotifications.clear();
       try {
         globalShortcut.unregisterAll();
@@ -1063,21 +985,22 @@ export async function bootstrapElectronApp(): Promise<void> {
     autoStartSessionIndexWatcher: true,
     updaterInstallDeps: { onQuitApp: () => quitLifecycle.onTrayQuit() },
     onSettingsChanged: (nextSettings) => { applySystemSettings(nextSettings); },
-    isWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    isWindowFocused: () => windowManager.isAnyFocused(),
     showNativeNotification: ({ title, body }) => {
       if (!Notification.isSupported()) return false;
       const iconPath = resolveCachedNotificationIconPath();
       const fallbackIcon = !iconPath ? createAppIcon(currentDir) : null;
       const icon = iconPath ?? (fallbackIcon && !fallbackIcon.isEmpty() ? fallbackIcon : undefined);
       const n = new Notification({ title, body, ...(icon ? { icon } : {}), silent: true });
-      trackAndShowNotification(activeNotifications, n, () => { void showOrCreateWindow(); });
+      trackAndShowNotification(activeNotifications, n, () => { void windowManager.showOrCreatePrimaryWindow(); });
       return true;
     },
     flashAttention: () => {
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) mainWindow.flashFrame(true);
+      windowManager.flashAttention();
     },
     pickDirectoryImpl: async () => {
-      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const targetWin =
+        BrowserWindow.getFocusedWindow?.() ?? windowManager.getPrimaryWindow() ?? undefined;
       const opts = { properties: ["openDirectory" as const, "createDirectory" as const] };
       const result = targetWin ? await dialog.showOpenDialog(targetWin, opts) : await dialog.showOpenDialog(opts);
       return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
@@ -1089,8 +1012,12 @@ export async function bootstrapElectronApp(): Promise<void> {
     onSnapshot: (snapshot) => { renderTray(snapshot); },
     intervalMs: 3000
   });
-  unsubPtyData = activeRuntime.onPtyData((ev) => emitToRenderer("equaxis:event:pty.data", ev));
-  unsubPtyExit = activeRuntime.onPtyExit((ev) => emitToRenderer("equaxis:event:pty.exit", ev));
+  unsubPtyData = activeRuntime.onPtyData((ev) =>
+    windowManager.emitToRenderer("equaxis:event:pty.data", ev, extractPtyEventScope(ev))
+  );
+  unsubPtyExit = activeRuntime.onPtyExit((ev) =>
+    windowManager.emitToRenderer("equaxis:event:pty.exit", ev, extractPtyEventScope(ev))
+  );
   unsubAgent = activeRuntime.onAgentEvent((ev) => {
     if (ev.type === "status") {
       if (ev.isRunning) runningSessions.add(ev.sessionId);
@@ -1104,11 +1031,13 @@ export async function bootstrapElectronApp(): Promise<void> {
     } else if (trayEnabled && (ev.type === "approval_requested" || ev.type === "approval_resolved" || ev.type === "error")) {
       void trayRefreshController?.refreshNow();
     }
-    emitToRenderer("equaxis:event:agent.event", ev);
+    windowManager.emitToRenderer("equaxis:event:agent.event", ev, extractAgentEventScope(ev));
   });
-  unsubPreview = activeRuntime.onPreviewEvent((ev) => emitToRenderer("equaxis:event:preview.event", ev));
+  unsubPreview = activeRuntime.onPreviewEvent((ev) =>
+    windowManager.emitToRenderer("equaxis:event:preview.event", ev, extractPreviewEventScope(ev))
+  );
 
-  registerIpcHandlers(activeRuntime, () => mainWindow);
+  registerIpcHandlers(activeRuntime, windowManager);
   applySystemSettings(await activeRuntime.settingsGet());
   markStartupStage("runtimeInit");
 
@@ -1120,7 +1049,13 @@ export async function bootstrapElectronApp(): Promise<void> {
     wasOpenedAsHidden = false;
   }
   const startHidden = shouldStartWindowHidden(process.argv, wasOpenedAsHidden, trayEnabled && Boolean(tray));
-  await createMainWindow({ startHidden });
+  await windowManager.createPrimaryWindow({ startHidden });
+  markStartupStage("windowReady");
+  if (!isE2e && pendingDeepLinkUrl) {
+    const initialDeepLink = pendingDeepLinkUrl;
+    pendingDeepLinkUrl = null;
+    void handleDeepLinkUrl(initialDeepLink);
+  }
 
   // 延后系统壳层元数据/Dock 图标设置至主窗口完成装载之后，避免阻塞首屏绘制
   if (process.platform === "win32" && !isE2e) {
@@ -1136,11 +1071,11 @@ export async function bootstrapElectronApp(): Promise<void> {
   }
 
   app.on("activate", () => {
-    void showOrCreateWindow();
+    void windowManager.showOrCreatePrimaryWindow();
   });
 
   const onNativeThemeUpdated = () => {
-    if (mainWindow && !mainWindow.isDestroyed()) applySystemSettings(currentSettings);
+    if (windowManager.getManagedWindows().length > 0) applySystemSettings(currentSettings);
   };
   nativeTheme.on?.("updated", onNativeThemeUpdated);
   app.on("before-quit", (event) => {

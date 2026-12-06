@@ -42,6 +42,7 @@ export interface TrayMessages {
   runOnStartup: string;
   closeToTray: string;
   refreshTasks: string;
+  exportDiagnostics: string;
   checkUpdates: string;
   showWindow: string;
   hideWindow: string;
@@ -83,6 +84,7 @@ export const TRAY_MESSAGES: Record<TrayLocale, TrayMessages> = {
     runOnStartup: "开机自动启动",
     closeToTray: "关闭窗口最小化到托盘",
     refreshTasks: "刷新后台状态",
+    exportDiagnostics: "导出诊断包…",
     checkUpdates: "检查更新…",
     showWindow: "显示窗口",
     hideWindow: "隐藏窗口",
@@ -121,6 +123,7 @@ export const TRAY_MESSAGES: Record<TrayLocale, TrayMessages> = {
     runOnStartup: "Run on Startup",
     closeToTray: "Minimize to Tray on Close",
     refreshTasks: "Refresh Background Status",
+    exportDiagnostics: "Export Diagnostic Bundle…",
     checkUpdates: "Check for Updates…",
     showWindow: "Show Window",
     hideWindow: "Hide Window",
@@ -168,6 +171,7 @@ export interface TrayMenuHandlers {
   onOpenSettings?: (tab?: string) => void;
   onSwitchRoute?: (route: "chat" | "code" | "cowork" | "scheduled" | "customize") => void;
   onCheckUpdates?: () => void;
+  onExportDiagnostics?: () => void;
   onRefreshTasks?: () => void;
   onToggleKeepAwake?: () => void;
   onToggleRunOnStartup?: () => void;
@@ -406,10 +410,13 @@ export function buildTrayMenuTemplate(
       click: handlers.onToggleCloseToTray
     });
   }
-  if (handlers.onRefreshTasks || handlers.onCheckUpdates) {
+  if (handlers.onRefreshTasks || handlers.onCheckUpdates || handlers.onExportDiagnostics) {
     if (prefItems.length > 0) prefItems.push({ type: "separator" });
     if (handlers.onRefreshTasks) {
       prefItems.push({ label: msg.refreshTasks, click: handlers.onRefreshTasks });
+    }
+    if (handlers.onExportDiagnostics) {
+      prefItems.push({ label: msg.exportDiagnostics, click: handlers.onExportDiagnostics });
     }
     if (handlers.onCheckUpdates) {
       prefItems.push({ label: msg.checkUpdates, click: handlers.onCheckUpdates });
@@ -469,6 +476,7 @@ export interface DesktopTrayMenuDeps {
   approve: (item: BackgroundApprovalItem) => void;
   deny: (item: BackgroundApprovalItem) => void;
   refreshTasks: () => void;
+  exportDiagnostics?: () => Promise<void> | void;
   getSettings: () => DesktopSettings;
   updateSettings: (patch: DesktopSettingsPatch) => Promise<unknown>;
 }
@@ -494,6 +502,9 @@ export function createDesktopTrayMenuHandlers(deps: DesktopTrayMenuDeps): TrayMe
     onOpenSettings: (tab) =>
       void deps.dispatchAppAction({ type: "open_settings", ...(tab ? { tab } : {}) }),
     onSwitchRoute: (route) => void deps.dispatchAppAction({ type: "switch_route", route }),
+    onExportDiagnostics: deps.exportDiagnostics
+      ? () => void deps.exportDiagnostics?.()
+      : undefined,
     onCheckUpdates: () => void deps.dispatchAppAction({ type: "check_updates" }),
     onRefreshTasks: deps.refreshTasks,
     onToggleKeepAwake: () => {

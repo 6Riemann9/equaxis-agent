@@ -425,3 +425,19 @@ declare module "#protocol/ssh-core" {
 
   export function formatSshCommandLine(command: string, args?: string[]): string;
 }
+
+declare module "#protocol/secrets" {
+  export const SENSITIVE_KEY_RE: RegExp;
+  export const NON_SECRET_TOKEN_COUNT_KEY_RE: RegExp;
+  export const STRUCTURAL_METADATA_KEYS: ReadonlySet<string>;
+
+  export function redactSecretText(
+    text: unknown,
+    options?: { mode?: "full" | "preview" | "disabled"; structuralKey?: boolean }
+  ): string;
+
+  export function containsSecretText(
+    text: unknown,
+    options?: { structuralKey?: boolean }
+  ): boolean;
+}
