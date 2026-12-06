@@ -8,6 +8,8 @@ import { zhHooks } from "./hooks";
 import { zhPreview } from "./preview";
 import { zhProjects } from "./projects";
 import { zhSettings } from "./settings";
+import { zhVmModals } from "./vm-modals";
+import { zhVmViews } from "./vm-views";
 import { zhWorkspace } from "./workspace";
 
 export const zhMessages = {
@@ -21,7 +23,9 @@ export const zhMessages = {
   ...zhHooks,
   ...zhSettings,
   ...zhProjects,
-  ...zhEvalBench
+  ...zhEvalBench,
+  ...zhVmViews,
+  ...zhVmModals
 } as const;
 
 export {
@@ -35,5 +39,7 @@ export {
   zhPreview,
   zhProjects,
   zhSettings,
+  zhVmModals,
+  zhVmViews,
   zhWorkspace
 };

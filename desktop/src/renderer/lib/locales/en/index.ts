@@ -8,6 +8,8 @@ import { enHooks } from "./hooks";
 import { enPreview } from "./preview";
 import { enProjects } from "./projects";
 import { enSettings } from "./settings";
+import { enVmModals } from "./vm-modals";
+import { enVmViews } from "./vm-views";
 import { enWorkspace } from "./workspace";
 import type { zhMessages } from "../zh";
 
@@ -22,7 +24,9 @@ export const enMessages = {
   ...enHooks,
   ...enSettings,
   ...enProjects,
-  ...enEvalBench
+  ...enEvalBench,
+  ...enVmViews,
+  ...enVmModals
 } as const satisfies Record<keyof typeof zhMessages, string>;
 
 export {
@@ -36,5 +40,7 @@ export {
   enPreview,
   enProjects,
   enSettings,
+  enVmModals,
+  enVmViews,
   enWorkspace
 };
