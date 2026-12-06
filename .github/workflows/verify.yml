@@ -235,7 +235,7 @@ jobs:
           ls -la "crates/equaxis-native/target/release/${BIN_NAME}"
 
       - name: Upload native binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: equaxis-native-${{ matrix.os }}
           path: crates/equaxis-native/target/release/${{ runner.os == 'Windows' && 'equaxis-native.exe' || 'equaxis-native' }}

@@ -138,7 +138,7 @@ jobs:
           node scripts/generate-sbom.mjs --verify "release-assets/equaxis-agent-${VERSION}.cdx.json" --target npm
           ls -lh release-assets
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-npm-tarball
           path: |
@@ -252,7 +252,7 @@ jobs:
           console.log(`Staged ${dst} (${fs.statSync(dst).size} bytes)`);
           EOF
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.asset }}
@@ -587,7 +587,7 @@ jobs:
           node scripts/generate-sbom.mjs --verify "desktop/release/equaxis-desktop-${VERSION}.cdx.json" --target desktop
           ls -lh desktop/release/*.cdx.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.artifactName }}
