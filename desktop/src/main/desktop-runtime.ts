@@ -33,6 +33,7 @@ import { PreviewManager } from "./preview-manager.js";
 import type { PrService } from "./pr-service.js";
 import type { DesktopScheduleRunner } from "./schedule-runner.js";
 import { SessionIndexService } from "./session-index-service.js";
+import { defaultStartupTracer, type StartupTracer } from "./startup-trace.js";
 import { TeleportService } from "./teleport-service.js";
 
 export type { DesktopRpcMethod, DesktopRuntimeOptions, EquaxisAutoUpdaterOptions };
@@ -62,6 +63,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   private readonly swarmClientPool: swarmOps.SwarmOpsContext["clientPool"] = new Map();
   private readonly pickDirectoryImpl?: () => Promise<string | null>;
   private readonly agentEventUnsubscribe: () => void;
+  private readonly startupTracer: StartupTracer;
   private readonly contexts: ReturnType<typeof createDesktopContextBuilders>;
   private readonly rpcHandlers: DesktopRpcApi &
     Record<DesktopRpcMethod, (params: any) => Promise<unknown>>;
@@ -72,6 +74,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.repoRoot = this.paths.repoRoot;
     this.defaultCwd = this.paths.defaultCwd;
     this.pickDirectoryImpl = options.pickDirectoryImpl;
+    this.startupTracer = options.startupTracer ?? defaultStartupTracer;
     this.teleportService =
       options.teleportService ??
       new TeleportService({
@@ -723,6 +726,26 @@ export class DesktopRuntime implements DesktopRpcApi {
   async workspaceTrustSet(params: { cwd: string; trusted: boolean }): Promise<P.WorkspaceTrustStatus> {
     const target = this.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
     return setDesktopWorkspaceTrust(target, Boolean(params.trusted), { settingsFile: this.paths.settingsFile });
+  }
+
+  async systemDiagnostics(): Promise<P.SystemDiagnosticsSnapshot> {
+    return {
+      startupTrace: this.startupTracer.snapshot(),
+      platform: process.platform,
+      nodeVersion: process.version,
+      electronVersion: process.versions.electron ?? null,
+      uptimeMs: Math.round(process.uptime() * 1000)
+    };
+  }
+
+  async startupMarkRendererFirstPaint(
+    _params?: { paintedAtMs?: number }
+  ): Promise<{ recorded: boolean; startupTrace: P.StartupTraceSnapshot }> {
+    const recorded = this.startupTracer.mark("rendererFirstPaint");
+    return {
+      recorded,
+      startupTrace: this.startupTracer.snapshot()
+    };
   }
 
   async invokeRpc(method: string, params: unknown): Promise<unknown> {

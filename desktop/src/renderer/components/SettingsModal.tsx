@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useState } from "react";
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -31,22 +31,72 @@ import {
   NerdSkillBookIcon,
   NerdTerminalIcon
 } from "./NerdIcons";
-import { BrowserTab } from "./settings/BrowserTab";
-import { ConnectorsTab, PluginsTab, SkillsTab } from "./settings/CustomizeTabs";
-import { HooksOrchestratorPanel } from "./settings/HooksOrchestratorPanel";
-import { ModelsTab } from "./settings/ModelsTab";
-import { NotificationsTab } from "./settings/NotificationsTab";
-import { ProjectDetailTab, SessionsGovernanceTab } from "./settings/ProjectsAndSessionsTabs";
-import {
-  AppearanceTab,
-  CodeTab,
-  CoworkTab,
-  GeneralTab,
-  ImportExportTab,
-  PrivacyTab,
-  UsageTab
-} from "./settings/PreferencesTabs";
-import { DeveloperTab, ShortcutsTab, SshRemoteTab, SystemTab } from "./settings/SystemAndDevTabs";
+const BrowserTab = React.lazy(() =>
+  import("./settings/BrowserTab").then((m) => ({ default: m.BrowserTab }))
+);
+const SkillsTab = React.lazy(() =>
+  import("./settings/CustomizeTabs").then((m) => ({ default: m.SkillsTab }))
+);
+const ConnectorsTab = React.lazy(() =>
+  import("./settings/CustomizeTabs").then((m) => ({ default: m.ConnectorsTab }))
+);
+const PluginsTab = React.lazy(() =>
+  import("./settings/CustomizeTabs").then((m) => ({ default: m.PluginsTab }))
+);
+const HooksOrchestratorPanel = React.lazy(() =>
+  import("./settings/HooksOrchestratorPanel").then((m) => ({
+    default: m.HooksOrchestratorPanel
+  }))
+);
+const ModelsTab = React.lazy(() =>
+  import("./settings/ModelsTab").then((m) => ({ default: m.ModelsTab }))
+);
+const NotificationsTab = React.lazy(() =>
+  import("./settings/NotificationsTab").then((m) => ({ default: m.NotificationsTab }))
+);
+const ProjectDetailTab = React.lazy(() =>
+  import("./settings/ProjectsAndSessionsTabs").then((m) => ({
+    default: m.ProjectDetailTab
+  }))
+);
+const SessionsGovernanceTab = React.lazy(() =>
+  import("./settings/ProjectsAndSessionsTabs").then((m) => ({
+    default: m.SessionsGovernanceTab
+  }))
+);
+const GeneralTab = React.lazy(() =>
+  import("./settings/PreferencesTabs").then((m) => ({ default: m.GeneralTab }))
+);
+const AppearanceTab = React.lazy(() =>
+  import("./settings/PreferencesTabs").then((m) => ({ default: m.AppearanceTab }))
+);
+const PrivacyTab = React.lazy(() =>
+  import("./settings/PreferencesTabs").then((m) => ({ default: m.PrivacyTab }))
+);
+const UsageTab = React.lazy(() =>
+  import("./settings/PreferencesTabs").then((m) => ({ default: m.UsageTab }))
+);
+const CodeTab = React.lazy(() =>
+  import("./settings/PreferencesTabs").then((m) => ({ default: m.CodeTab }))
+);
+const CoworkTab = React.lazy(() =>
+  import("./settings/PreferencesTabs").then((m) => ({ default: m.CoworkTab }))
+);
+const ImportExportTab = React.lazy(() =>
+  import("./settings/PreferencesTabs").then((m) => ({ default: m.ImportExportTab }))
+);
+const SystemTab = React.lazy(() =>
+  import("./settings/SystemAndDevTabs").then((m) => ({ default: m.SystemTab }))
+);
+const ShortcutsTab = React.lazy(() =>
+  import("./settings/SystemAndDevTabs").then((m) => ({ default: m.ShortcutsTab }))
+);
+const SshRemoteTab = React.lazy(() =>
+  import("./settings/SystemAndDevTabs").then((m) => ({ default: m.SshRemoteTab }))
+);
+const DeveloperTab = React.lazy(() =>
+  import("./settings/SystemAndDevTabs").then((m) => ({ default: m.DeveloperTab }))
+);
 
 export type SettingsTabId =
   | "general"
@@ -786,7 +836,18 @@ export const SettingsModal: React.FC = () => {
               )}
 
               <div key={activeTab} className="eq-view-enter">
-                {renderTabContent()}
+                <Suspense
+                  fallback={
+                    <div
+                      data-testid="settings-tab-loading"
+                      className="flex min-h-[240px] items-center justify-center text-[12px] text-[var(--text-muted)]"
+                    >
+                      {isZh ? "正在加载设置面板…" : "Loading settings panel…"}
+                    </div>
+                  }
+                >
+                  {renderTabContent()}
+                </Suspense>
               </div>
             </div>
           </div>
