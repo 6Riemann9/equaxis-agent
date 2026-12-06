@@ -640,18 +640,21 @@ export function verifyDesktopBuildConfig(
     );
   }
 
-  // 3. Linux: AppImage 且显式固定 x64 产物名（避免 electron-builder 将 ${arch} 展开为 x86_64）
+  // 3. Linux: AppImage / deb / rpm 多格式且覆盖 x64 与 arm64，使用 ${arch} 区分架构后缀
   const linuxTargets = normalizeTargets(build.linux?.target);
-  if (!linuxTargets.some((t) => t.target === "AppImage" && t.arch.includes("x64"))) {
-    errors.push("build.linux.target 必须配置 x64 AppImage");
+  for (const targetType of ["AppImage", "deb", "rpm"]) {
+    const match = linuxTargets.find((t) => t.target === targetType);
+    if (!match || !match.arch.includes("x64") || !match.arch.includes("arm64")) {
+      errors.push(`build.linux.target 必须配置同时包含 x64 与 arm64 的 ${targetType}`);
+    }
   }
   const linuxArtifactName = typeof build.linux?.artifactName === "string" ? build.linux.artifactName : "";
-  if (!linuxArtifactName.includes("-linux-x64.${ext}") || linuxArtifactName.includes("${arch}")) {
-    errors.push('build.linux.artifactName 必须固定包含 "-linux-x64.${ext}" 且禁止使用会展开为 x86_64 的 ${arch}');
+  if (!linuxArtifactName.includes("-linux-${arch}.${ext}")) {
+    errors.push('build.linux.artifactName 必须包含 "-linux-${arch}.${ext}"');
   }
 
-  // 3.5 Windows 单架构脚本隔离检查
-  for (const scriptKey of ["dist:win:x64", "dist:win:arm64"]) {
+  // 3.5 Windows / Linux 单架构脚本隔离检查
+  for (const scriptKey of ["dist:win:x64", "dist:win:arm64", "dist:linux:x64", "dist:linux:arm64"]) {
     const scriptCmd = desktopPkg?.scripts?.[scriptKey];
     if (typeof scriptCmd !== "string" || !scriptCmd.includes("package-arch.mjs")) {
       errors.push(`desktopPkg.scripts["${scriptKey}"] 必须通过 package-arch.mjs 进行单架构裁剪打包`);
@@ -706,6 +709,8 @@ export function verifyDesktopBuildConfig(
     winArches: ["x64", "arm64"],
     macArch: "universal",
     linuxTarget: "AppImage",
+    linuxTargets: ["AppImage", "deb", "rpm"],
+    linuxArches: ["x64", "arm64"],
     publish: { owner: ghPub.owner, repo: ghPub.repo }
   };
 }
@@ -753,7 +758,11 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
   }
 
   const requiredSnippets = [
-    ["aarch64-pc-windows-msvc", "缺少 Windows ARM64 Rust 交叉编译目标"],
+    ["aarch64-pc-windows-msvc", "缺少 Windows ARM64 Rust 编译目标"],
+    ["windows-11-arm", "缺少 Windows ARM64 原生测试运行器 windows-11-arm"],
+    ["ubuntu-24.04-arm", "缺少 Linux ARM64 原生构建运行器 ubuntu-24.04-arm"],
+    ["aarch64-unknown-linux-gnu", "缺少 Linux ARM64 Rust 编译目标 aarch64-unknown-linux-gnu"],
+    ["equaxis-native-linux-arm64", "缺少 equaxis-native-linux-arm64 产物"],
     ["equaxis-native-windows-arm64.exe", "缺少 equaxis-native-windows-arm64.exe 产物"],
     ["equaxis-native-windows-x64.exe", "缺少 equaxis-native-windows-x64.exe 产物"],
     ["aarch64-apple-darwin", "缺少 macOS arm64 编译目标"],
@@ -761,6 +770,10 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
     ["lipo -create", "缺少 macOS universal 二进制 lipo -create 合成命令"],
     ["equaxis-native-macos-universal", "缺少 equaxis-native-macos-universal 产物"],
     ["equaxis-native-linux-x64", "缺少 equaxis-native-linux-x64 产物"],
+    ["*.deb", "缺少 Linux .deb 安装包收集"],
+    ["*.rpm", "缺少 Linux .rpm 安装包收集"],
+    ["publish-docker-hub", "缺少 publish-docker-hub Hub 容器发布 Job"],
+    ["ghcr.io/6riemann9/equaxis-hub", "缺少 GHCR Hub 镜像目标 ghcr.io/6riemann9/equaxis-hub"],
     ["WIN_CSC_LINK", "缺少 WIN_CSC_LINK 条件签名变量"],
     ["WIN_CSC_KEY_PASSWORD", "缺少 WIN_CSC_KEY_PASSWORD 证书密码环境变量"],
     ["CSC_LINK", "缺少 CSC_LINK 条件签名变量"],
@@ -874,6 +887,15 @@ export function verifyReleaseArtifactsDirectory({
         "latest-mac.yml"
       ];
 
+  const linuxArtifactGroups = [
+    [`Equaxis-Desktop-${version}-linux-x86_64.AppImage`, `Equaxis-Desktop-${version}-linux-x64.AppImage`],
+    [`Equaxis-Desktop-${version}-linux-amd64.deb`, `Equaxis-Desktop-${version}-linux-x64.deb`],
+    [`Equaxis-Desktop-${version}-linux-x86_64.rpm`, `Equaxis-Desktop-${version}-linux-x64.rpm`],
+    [`Equaxis-Desktop-${version}-linux-arm64.AppImage`],
+    [`Equaxis-Desktop-${version}-linux-arm64.deb`],
+    [`Equaxis-Desktop-${version}-linux-aarch64.rpm`, `Equaxis-Desktop-${version}-linux-arm64.rpm`]
+  ];
+
   const requiredFiles = [
     `Equaxis-Desktop-${version}-win-x64-setup.exe`,
     `Equaxis-Desktop-${version}-win-x64-setup.exe.blockmap`,
@@ -882,8 +904,8 @@ export function verifyReleaseArtifactsDirectory({
     `Equaxis-Desktop-${version}-win-arm64-setup.exe.blockmap`,
     `Equaxis-Desktop-${version}-win-arm64.zip`,
     ...macosRequiredFiles.slice(0, 3),
-    `Equaxis-Desktop-${version}-linux-x64.AppImage`,
     "equaxis-native-linux-x64",
+    "equaxis-native-linux-arm64",
     "equaxis-native-windows-x64.exe",
     "equaxis-native-windows-arm64.exe",
     ...(skipMacos ? [] : ["equaxis-native-macos-universal"]),
@@ -892,10 +914,16 @@ export function verifyReleaseArtifactsDirectory({
     "latest.yml",
     ...(skipMacos ? [] : ["latest-mac.yml"]),
     "latest-linux.yml",
+    "latest-linux-arm64.yml",
     "SHA256SUMS.txt"
   ];
 
   const missing = requiredFiles.filter((name) => !fs.existsSync(path.join(dir, name)));
+  for (const candidates of linuxArtifactGroups) {
+    if (!candidates.some((name) => fs.existsSync(path.join(dir, name)))) {
+      missing.push(candidates.join(" 或 "));
+    }
+  }
   if (missing.length > 0) {
     throw new Error(`发布产物完整性门禁失败，缺少必需文件:\n- ${missing.join("\n- ")}`);
   }
@@ -923,6 +951,7 @@ export function verifyReleaseArtifactsDirectory({
   const winMeta = verifyLatestMetadataMatchesFiles(dir, "latest.yml", version);
   const macMeta = skipMacos ? null : verifyLatestMetadataMatchesFiles(dir, "latest-mac.yml", version);
   const linuxMeta = verifyLatestMetadataMatchesFiles(dir, "latest-linux.yml", version);
+  const linuxArm64Meta = verifyLatestMetadataMatchesFiles(dir, "latest-linux-arm64.yml", version);
 
   const winUrls = new Set(winMeta.files.map((f) => f.url));
   for (const expectedWinInstaller of [
@@ -940,8 +969,16 @@ export function verifyReleaseArtifactsDirectory({
   }
 
   const linuxUrls = new Set(linuxMeta.files.map((f) => f.url));
-  if (!linuxUrls.has(`Equaxis-Desktop-${version}-linux-x64.AppImage`)) {
-    throw new Error(`latest-linux.yml 必须包含 Equaxis-Desktop-${version}-linux-x64.AppImage`);
+  if (
+    !linuxUrls.has(`Equaxis-Desktop-${version}-linux-x86_64.AppImage`) &&
+    !linuxUrls.has(`Equaxis-Desktop-${version}-linux-x64.AppImage`)
+  ) {
+    throw new Error(`latest-linux.yml 必须包含 Equaxis-Desktop-${version}-linux-x86_64.AppImage`);
+  }
+
+  const linuxArm64Urls = new Set(linuxArm64Meta.files.map((f) => f.url));
+  if (!linuxArm64Urls.has(`Equaxis-Desktop-${version}-linux-arm64.AppImage`)) {
+    throw new Error(`latest-linux-arm64.yml 必须包含 Equaxis-Desktop-${version}-linux-arm64.AppImage`);
   }
 
   if (requireSigned) {
@@ -959,7 +996,8 @@ export function verifyReleaseArtifactsDirectory({
     sbomFiles: presentSbomFiles,
     winFiles: [...winUrls],
     macFiles: [...macUrls],
-    linuxFiles: [...linuxUrls]
+    linuxFiles: [...linuxUrls],
+    linuxArm64Files: [...linuxArm64Urls]
   };
 }
 
