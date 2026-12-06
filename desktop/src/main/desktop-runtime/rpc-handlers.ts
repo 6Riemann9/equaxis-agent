@@ -102,6 +102,8 @@ export function createDesktopRpcHandlers(
     modelsProviderDelete: (params) => runtime.modelsProviderDelete(params),
     modelsSlotUpdate: (params) => runtime.modelsSlotUpdate(params),
     modelsProviderTest: (params) => runtime.modelsProviderTest(params),
+    modelsCompare: (params) => runtime.modelsCompare(params),
+    evalBenchSnapshot: (params) => runtime.evalBenchSnapshot(params),
     projectsList: () => runtime.projectsList(),
     projectsAdd: (params) => runtime.projectsAdd(params),
     projectsUpdate: (params) => runtime.projectsUpdate(params),

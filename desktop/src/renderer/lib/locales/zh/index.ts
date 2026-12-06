@@ -3,6 +3,7 @@ import { zhChat } from "./chat";
 import { zhChatTools } from "./chat-tools";
 import { zhCommon } from "./common";
 import { zhDiagnostics } from "./diagnostics";
+import { zhEvalBench } from "./eval-bench";
 import { zhHooks } from "./hooks";
 import { zhPreview } from "./preview";
 import { zhProjects } from "./projects";
@@ -19,7 +20,8 @@ export const zhMessages = {
   ...zhPreview,
   ...zhHooks,
   ...zhSettings,
-  ...zhProjects
+  ...zhProjects,
+  ...zhEvalBench
 } as const;
 
 export {
@@ -28,6 +30,7 @@ export {
   zhChatTools,
   zhCommon,
   zhDiagnostics,
+  zhEvalBench,
   zhHooks,
   zhPreview,
   zhProjects,
