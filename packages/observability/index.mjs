@@ -2,7 +2,20 @@ import { createMemoryTelemetrySink, createTelemetryHub } from "./bus.mjs";
 import { createDiagnosticBundle } from "./diagnostics.mjs";
 import { createBasicRuntimeChecks, createDoctorRegistry, formatDoctorReport } from "./doctor.mjs";
 import { computeMetricsSnapshot } from "./metrics.mjs";
-import { buildOtlpTracesPayload, createOtlpHttpExporter, resolveOtlpConfig, spanToOtlpJson, toOtlpAttributes } from "./otlp.mjs";
+import {
+  buildOtlpTracesPayload,
+  createOtlpHttpExporter,
+  resolveOtlpConfig,
+  spanToOtlpJson,
+  stripSourceBodyAndRedact,
+  toOtlpAttributes
+} from "./otlp.mjs";
+import {
+  buildOtlpAuditLogsPayload,
+  buildOtlpMetricsPayload,
+  createOtlpTelemetryExporter,
+  resolveExtendedOtlpConfig
+} from "./otlp-extended.mjs";
 import { projectSlugForRoot, resolveGitCommonRoot, resolveTelemetryRoot } from "./paths.mjs";
 import { STRUCTURAL_METADATA_KEYS, redactSensitiveValue, redactWithStats } from "./redact.mjs";
 import { createSpanTracker, extractTraceEnv, generateSpanId, generateTraceId, injectTraceEnv, isValidSpanId, isValidTraceId } from "./span.mjs";
@@ -10,6 +23,8 @@ import { createRotatingJsonlStore } from "./store.mjs";
 
 export {
   STRUCTURAL_METADATA_KEYS,
+  buildOtlpAuditLogsPayload,
+  buildOtlpMetricsPayload,
   buildOtlpTracesPayload,
   computeMetricsSnapshot,
   createBasicRuntimeChecks,
@@ -17,6 +32,7 @@ export {
   createDoctorRegistry,
   createMemoryTelemetrySink,
   createOtlpHttpExporter,
+  createOtlpTelemetryExporter,
   createRotatingJsonlStore,
   createSpanTracker,
   createTelemetryHub,
@@ -30,10 +46,12 @@ export {
   projectSlugForRoot,
   redactSensitiveValue,
   redactWithStats,
+  resolveExtendedOtlpConfig,
   resolveGitCommonRoot,
   resolveOtlpConfig,
   resolveTelemetryRoot,
   spanToOtlpJson,
+  stripSourceBodyAndRedact,
   toOtlpAttributes
 };
 
