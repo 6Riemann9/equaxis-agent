@@ -579,6 +579,11 @@ async function handleLocalCommand(args) {
     if (command === "list") { printJson(store.list(payload)); return true; }
     return await failSubcommandUsage("versions", "Expected `equaxis versions list` or `versions add <json|@file>`.", wantsJson);
   }
+  if (group === "ext") {
+    const { runCliExtCommand } = await import("../src/cli-ext.mjs");
+    const extRes = await runCliExtCommand(args.slice(1), { projectRoot, runtimeRoot: computeRuntimeRoot(), caps, errCaps });
+    process.exit(extRes.exitCode ?? (extRes.ok ? 0 : 1));
+  }
   return false;
 }
 
