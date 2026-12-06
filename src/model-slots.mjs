@@ -10,6 +10,8 @@
  *   dream   — memory dream consolidation (memory.dream.provider/model);
  *             falls back to the session model when unavailable
  *   advisor — recommendation advisor (advisor.provider/model); same fallback
+ *   planner — Plan Mode dedicated planner (plan.planner.provider/model); same fallback
+ *   worker  — Swarm Worker default model (swarm.worker.provider/model); same fallback
  *
  * The catalog is the bundled pi-ai providers (dist/providers/data/*.json,
  * e.g. anthropic, deepseek) overlaid by the user's own
@@ -58,6 +60,25 @@ export const MODEL_SLOTS = [
     description: "Recommendation advisor for high-risk decisions (advisor)",
     providerKey: "advisor.provider",
     modelKey: "advisor.model",
+    fallback: "session"
+  },
+  // Plan Mode 只读规划阶段与 Swarm Worker 默认执行槽位（未配置时回退到主会话模型）
+  {
+    id: "planner",
+    label: "Plan mode planner",
+    file: "equaxis",
+    description: "Read-only exploration & planning model in Plan Mode (plan.planner)",
+    providerKey: "plan.planner.provider",
+    modelKey: "plan.planner.model",
+    fallback: "session"
+  },
+  {
+    id: "worker",
+    label: "Swarm worker",
+    file: "equaxis",
+    description: "Default execution model for Swarm parallel workers (swarm.worker)",
+    providerKey: "swarm.worker.provider",
+    modelKey: "swarm.worker.model",
     fallback: "session"
   }
 ];
@@ -439,7 +460,7 @@ function writeLayerFile(filePath, layer) {
  *   `$PI_CODING_AGENT_DIR/settings.json`) so setting a default never pollutes project repos;
  *   pass `scope: "project"` to explicitly write `<cwd>/.pi/settings.json` with strict
  *   provider validation.
- * - `dream` / `advisor` slots write only the project layer in `layers.projectPath`.
+ * - `dream` / `advisor` / `planner` / `worker` slots write only the project layer in `layers.projectPath`.
  */
 export function applyModelSlot({
   slotId,

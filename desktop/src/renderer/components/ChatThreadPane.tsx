@@ -1,34 +1,34 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { AlertCircle, ArrowDown, Lock, X } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
-import { resolveChatFileTarget } from "../lib/chat-file-links";
-import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
+import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } from "../lib/swarm-sessions";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
-import { ChatFileLinkPill } from "./ChatFileLinkPill";
-import { CodeBlock } from "./CodeBlock";
+import { ChatApprovalsBar } from "./ChatApprovalsBar";
+import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
-import { UserAvatar } from "./UserAvatar";
+import { PlanConfirmationCard } from "./PlanConfirmationCard";
+import { CopyMessageButton, SharedToolCard } from "./chat/ChatMessageShared";
 import {
-  CopyMessageButton,
-  InlineApprovalsBar,
-  PlanConfirmCard,
-  SharedToolCard
-} from "./chat/ChatMessageShared";
+  isSwarmToolName,
+  SwarmMessageActionBanner,
+  SwarmWorkerSessionBanner
+} from "./swarm/SwarmLaunchCard";
+import { TodoProgressDock } from "./TodoProgressDock";
+import { UserAvatar } from "./UserAvatar";
+
+let lastVisitedMainSessionId: string | null = null;
 
 export interface ChatThreadPaneProps {
   sessionId?: string;
   isSplitCompare?: boolean;
   onCloseSplit?: () => void;
 }
-
 const ThinkingSection: React.FC<{
   thinking: string;
   streaming?: boolean;
@@ -183,73 +183,6 @@ const ThinkingSection: React.FC<{
   );
 };
 
-const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
-  const cwd = useDesktopStore((s) => s.cwd);
-  const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
-  const openFileEditor = useDesktopStore((s) => s.openFileEditor);
-
-  return (
-    <div className="equaxis-markdown">
-      <Markdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code(props) {
-            const { className, children, ...rest } = props;
-            const raw = String(children ?? "").replace(/\n$/, "");
-            const match = /language-([^\s]+)/.exec(className || "");
-            const isBlock = Boolean(match) || raw.includes("\n");
-            if (!isBlock) {
-              const fileTarget = resolveChatFileTarget(raw, cwd);
-              if (fileTarget) {
-                return <ChatFileLinkPill target={fileTarget} label={children} />;
-              }
-              return (
-                <code
-                  {...rest}
-                  className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--accent-primary)]"
-                >
-                  {children}
-                </code>
-              );
-            }
-            return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
-          },
-          a(props) {
-            const { href = "", children, ...rest } = props;
-            const fileTarget = resolveChatFileTarget(href, cwd);
-            return (
-              <a
-                {...rest}
-                href={href}
-                onClick={(e) => {
-                  if (fileTarget) {
-                    e.preventDefault();
-                    if (fileTarget.isHtml) {
-                      void openPreviewTarget(fileTarget.relPath).catch(() => undefined);
-                    } else {
-                      void openFileEditor(fileTarget.relPath);
-                    }
-                  } else if (/^https?:\/\//i.test(href)) {
-                    e.preventDefault();
-                    void getDesktopClient().openExternal?.(href);
-                  }
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-          pre({ children }) {
-            return <>{children}</>;
-          }
-        }}
-      >
-        {text}
-      </Markdown>
-    </div>
-  );
-};
-
 const MessageRow: React.FC<{
   message: ChatMessage;
   verbosity: VerbosityMode;
@@ -258,8 +191,9 @@ const MessageRow: React.FC<{
   userAvatar: string;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
+  onExecuteSwarm: () => void;
   onRefinePlan: () => void;
-}> = ({
+}> = React.memo(({
   message,
   verbosity,
   widthClass,
@@ -267,6 +201,7 @@ const MessageRow: React.FC<{
   userAvatar,
   onExecuteAuto,
   onExecuteStep,
+  onExecuteSwarm,
   onRefinePlan
 }) => {
   const locale = useDesktopStore((s) => s.locale);
@@ -411,20 +346,25 @@ const MessageRow: React.FC<{
         </>
       )}
 
-      {message.text && <MarkdownContent text={message.text} />}
+      {message.text && <ChatMarkdownContent text={message.text} />}
+
+      {message.tools?.some((t) => isSwarmToolName(t.name)) && (
+        <SwarmMessageActionBanner tools={message.tools} isZh={locale === "zh"} />
+      )}
 
       {/* Interactive Plan Confirmation Card */}
       {message.planPending && !message.streaming && (
-        <PlanConfirmCard
+        <PlanConfirmationCard
           locale={locale}
           onExecuteAuto={onExecuteAuto}
           onExecuteStep={onExecuteStep}
+          onExecuteSwarm={onExecuteSwarm}
           onRefinePlan={onRefinePlan}
         />
       )}
     </div>
   );
-};
+});
 
 export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   sessionId: sessionIdProp,
@@ -445,16 +385,26 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
   const widthClass = getTranscriptWidthClass(transcriptWidth);
 
-  const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
-  const sendPrompt = useDesktopStore((s) => s.sendPrompt);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
+  const selectSession = useDesktopStore((s) => s.selectSession);
   const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
 
   const targetSessionId = sessionIdProp ?? activeSessionId;
   const targetSession = sessions.find((s) => s.id === targetSessionId) ?? null;
+  const parsedSwarmWorker = useMemo(() => parseSwarmWorkerSession(targetSession), [targetSession]);
+  if (!isSplitCompare && targetSession && !isSwarmWorkerSession(targetSession)) {
+    lastVisitedMainSessionId = targetSession.id;
+  }
+  const returnMainSession = useMemo(
+    () =>
+      parsedSwarmWorker
+        ? findReturnMainSession(sessions, targetSession, lastVisitedMainSessionId)
+        : null,
+    [parsedSwarmWorker, sessions, targetSession]
+  );
   const messages = useMemo(
     () => (targetSessionId ? messagesBySession[targetSessionId] ?? [] : []),
     [targetSessionId, messagesBySession]
@@ -463,6 +413,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
+  const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const outerStickRef = useRef(true);
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
@@ -470,7 +421,10 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => scrollParentRef.current,
+    getItemKey: (index) => messages[index]?.id ?? index,
     estimateSize: () => 148,
+    paddingStart: 16,
+    paddingEnd: 16,
     overscan: 6
   });
 
@@ -478,10 +432,11 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     outerStickRef.current = true;
     outerProgrammaticRef.current = false;
     setStickToBottom(true);
+    setScrollBottomTick((n) => n + 1);
   }, [targetSessionId]);
 
   useEffect(() => {
-    if (!outerStickRef.current || !stickToBottom || messages.length === 0) return;
+    if (!outerStickRef.current || messages.length === 0) return;
     const raf = window.requestAnimationFrame(() => {
       const el = scrollParentRef.current;
       if (!el || !outerStickRef.current) return;
@@ -500,7 +455,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [messages, stickToBottom, virtualizer]);
+  }, [messages, scrollBottomTick, virtualizer]);
 
   const handleScroll = () => {
     const el = scrollParentRef.current;
@@ -538,11 +493,52 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     outerProgrammaticRef.current = false;
   };
 
-  const enableOuterStick = () => {
+  const enableOuterStick = useCallback(() => {
     outerStickRef.current = true;
     outerProgrammaticRef.current = true;
     setStickToBottom(true);
-  };
+    setScrollBottomTick((n) => n + 1);
+  }, []);
+
+  const handleExecuteAuto = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    await st.setPermissionMode("auto");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请按照以上确认的计划，在 Auto 模式下开始执行。"
+        : "Proceed with executing the confirmed plan under Auto mode."
+    );
+  }, []);
+
+  const handleExecuteStep = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    await st.setPermissionMode("default");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
+        : "Proceed step-by-step under Default approval mode."
+    );
+  }, []);
+
+  const handleExecuteSwarm = useCallback(async () => {
+    const st = useDesktopStore.getState();
+    st.setTopMode("code");
+    st.openPane("swarm");
+    await st.setPermissionMode("acceptEdits");
+    await st.sendPrompt(
+      st.locale === "zh"
+        ? "请将以上已确认的计划拆分为互不冲突的任务，使用 Equaxis Swarm（`swarm` / `post_message` / `swarm_wait`）拉起多智能体并行协同执行；代码写者 Worker 请强制使用 `workspace: \"worktree\"` 隔离并在完成后通知审阅与合并。"
+        : "Execute the confirmed plan concurrently using Equaxis Swarm (`swarm` / `post_message` / `swarm_wait`): decompose into non-overlapping tasks, isolate code writers with `workspace: \"worktree\"`, and notify when ready for diff review and merge."
+    );
+  }, []);
+
+  const handleRefinePlan = useCallback(() => {
+    const st = useDesktopStore.getState();
+    st.setComposerDraft(
+      st.locale === "zh" ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n"
+    );
+    composerTextareaRef.current?.focus();
+  }, []);
 
   const splitTitle = targetSession
     ? sessionMeta[targetSession.id]?.customName ||
@@ -580,6 +576,16 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         </div>
       )}
 
+      {/* Swarm Worker 子会话防迷路返回条 */}
+      {!isSplitCompare && parsedSwarmWorker && (
+        <SwarmWorkerSessionBanner
+          parsed={parsedSwarmWorker}
+          returnTarget={returnMainSession}
+          isZh={locale === "zh"}
+          onReturnMain={(s) => void selectSession(s)}
+        />
+      )}
+
       {/* Plan Mode Sticky Amber Guardrail Banner */}
       {!isSplitCompare && permissionMode === "plan" && (
         <div className="flex items-center justify-between gap-3 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-4 py-2 text-[12px]">
@@ -606,7 +612,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         onScroll={handleScroll}
         onWheel={handleOuterWheel}
         onPointerDown={handleOuterPointerDown}
-        className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]"
+        className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none]"
       >
         {messages.length === 0 ? (
           isSplitCompare ? (
@@ -624,6 +630,11 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               </h1>
 
               {/* Centered Equaxis Workbench Composer */}
+              <TodoProgressDock
+                sessionId={targetSessionId}
+                widthClass="w-full"
+                className="mb-2"
+              />
               <ComposerBox
                 textareaRef={composerTextareaRef}
                 onSubmitted={enableOuterStick}
@@ -659,30 +670,10 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                     widthClass={widthClass}
                     defaultView={defaultTranscriptView}
                     userAvatar={userAvatar}
-                    onExecuteAuto={async () => {
-                      await setPermissionMode("auto");
-                      await sendPrompt(
-                        locale === "zh"
-                          ? "请按照以上确认的计划，在 Auto 模式下开始执行。"
-                          : "Proceed with executing the confirmed plan under Auto mode."
-                      );
-                    }}
-                    onExecuteStep={async () => {
-                      await setPermissionMode("default");
-                      await sendPrompt(
-                        locale === "zh"
-                          ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
-                          : "Proceed step-by-step under Default approval mode."
-                      );
-                    }}
-                    onRefinePlan={() => {
-                      setComposerDraft(
-                        locale === "zh"
-                          ? "关于以上计划的修改意见：\n"
-                          : "Plan refinement feedback:\n"
-                      );
-                      composerTextareaRef.current?.focus();
-                    }}
+                    onExecuteAuto={handleExecuteAuto}
+                    onExecuteStep={handleExecuteStep}
+                    onExecuteSwarm={handleExecuteSwarm}
+                    onRefinePlan={handleRefinePlan}
                   />
                 </div>
               );
@@ -738,7 +729,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
 
       {/* Inline Pending Approvals & Active Session Rules Bar */}
       {!isSplitCompare && (
-        <InlineApprovalsBar
+        <ChatApprovalsBar
           approvals={approvals}
           sessionApprovalRules={sessionApprovalRules}
           locale={locale}
@@ -751,6 +742,11 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       {/* Docked Bottom Composer when Conversation is Active */}
       {!isSplitCompare && messages.length > 0 && (
         <div className="shrink-0 bg-[var(--bg-canvas)] px-4 pb-3 pt-2">
+          <TodoProgressDock
+            sessionId={targetSessionId}
+            widthClass={widthClass}
+            className="mb-2"
+          />
           <ComposerBox
             textareaRef={composerTextareaRef}
             onSubmitted={enableOuterStick}

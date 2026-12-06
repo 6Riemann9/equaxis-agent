@@ -8,10 +8,27 @@ test("profile extension sets follow the architecture reduction directive", () =>
   assert.ok(minimal.enabled.includes("harness-panel"));
   assert.ok(!minimal.enabled.includes("memory"));
   assert.ok(!minimal.enabled.includes("web-crawler"));
-  // standard: adds local in-process engineering tools, still no python/network/subagents.
+  // standard: 开箱满血核心编码集，移除静态空壳 tool-scheduler 与 mock 化的 protocol-tools
   const standard = profileExtensionSelection("standard");
-  for (const id of ["protocol-tools", "ast-tools", "tool-catalog", "tool-scheduler"]) assert.ok(standard.enabled.includes(id), id);
-  for (const id of ["memory", "skills", "subagent-engine", "web-crawler", "desktop-command"]) assert.ok(!standard.enabled.includes(id), id);
+  for (const id of [
+    "sandbox",
+    "harness-panel",
+    "dashboard-command",
+    "ast-tools",
+    "tool-catalog",
+    "memory",
+    "skills",
+    "code-graph",
+    "task-todos",
+    "code-intelligence",
+    "context-hygiene",
+    "swarm"
+  ]) {
+    assert.ok(standard.enabled.includes(id), id);
+  }
+  for (const id of ["tool-scheduler", "protocol-tools", "subagent-engine", "web-crawler", "desktop-command"]) {
+    assert.ok(!standard.enabled.includes(id), id);
+  }
   // full: empty enabled list means "every manifest contract".
   assert.deepEqual(profileExtensionSelection("full"), { enabled: [] });
   // raw: no Equaxis extensions at all.

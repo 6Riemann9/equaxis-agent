@@ -18,7 +18,7 @@ import {
   X,
   Zap
 } from "lucide-react";
-import type { GitDiffFile, GitDiffHunk, GitDiffLine } from "@shared/protocol";
+import type { GitDiffFile } from "@shared/protocol";
 import {
   buildLimitedDiffHunks,
   countDiffFileLines,
@@ -28,58 +28,19 @@ import {
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
+import {
+  buildSplitRows,
+  collectInitialCollapsedFiles,
+  filterProcessedDiffFiles,
+  formatFileListPosLabel,
+  resolveEffectiveFileListPosition,
+  type ActiveDraft,
+  type DiffLayoutMode,
+  type FileListPosition,
+  type ProcessedDiffHunk
+} from "./changes/ChangesDiffHelpers";
+import { CheckpointTimelineBar } from "./CheckpointTimelineBar";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
-
-type DiffLayoutMode = "unified" | "split";
-type FileListPosition = "auto" | "left" | "right";
-
-interface SplitRow {
-  left: GitDiffLine | null;
-  right: GitDiffLine | null;
-}
-
-function buildSplitRows(lines: GitDiffLine[]): SplitRow[] {
-  const rows: SplitRow[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (line.type === "context") {
-      rows.push({ left: line, right: line });
-      i += 1;
-      continue;
-    }
-
-    const dels: GitDiffLine[] = [];
-    const adds: GitDiffLine[] = [];
-    while (i < lines.length && lines[i].type === "del") {
-      dels.push(lines[i]);
-      i += 1;
-    }
-    while (i < lines.length && lines[i].type === "add") {
-      adds.push(lines[i]);
-      i += 1;
-    }
-
-    const count = Math.max(dels.length, adds.length);
-    for (let k = 0; k < count; k += 1) {
-      rows.push({
-        left: dels[k] ?? null,
-        right: adds[k] ?? null
-      });
-    }
-  }
-  return rows;
-}
-
-interface ActiveDraft {
-  filePath: string;
-  side: "old" | "new";
-  line: number;
-  codeSnippet: string;
-}
-
-type ProcessedDiffHunk = GitDiffHunk & { rawHunkIndex: number };
-type ProcessedDiffFile = Omit<GitDiffFile, "hunks"> & { hunks: ProcessedDiffHunk[] };
 
 export const ChangesPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
@@ -104,15 +65,9 @@ export const ChangesPane: React.FC = () => {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>(() => {
-    const initial: Record<string, boolean> = {};
-    for (const file of gitDiff?.files ?? []) {
-      if (shouldAutoCollapseDiffFile(file)) {
-        initial[file.path] = true;
-      }
-    }
-    return initial;
-  });
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>(() =>
+    collectInitialCollapsedFiles(gitDiff?.files ?? [])
+  );
   const [expandedLargeFiles, setExpandedLargeFiles] = useState<Record<string, boolean>>({});
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [draft, setDraft] = useState<ActiveDraft | null>(null);
@@ -215,32 +170,10 @@ export const ChangesPane: React.FC = () => {
     });
   }, [rawFiles]);
 
-  const processedFiles = useMemo<ProcessedDiffFile[]>(() => {
-    const q = findQuery.trim().toLowerCase();
-    return rawFiles
-      .map((file) => {
-        const hunks: ProcessedDiffHunk[] = file.hunks
-          .map((hunk, rawHunkIndex) => {
-            const filteredLines = hunk.lines.filter((line) => {
-              if (hideWhitespace && line.type !== "context" && line.content.trim() === "") {
-                return false;
-              }
-              return true;
-            });
-            return { ...hunk, rawHunkIndex, lines: filteredLines };
-          })
-          .filter((hunk) => {
-            if (!q) return hunk.lines.length > 0 || file.binary;
-            if (file.path.toLowerCase().includes(q)) return true;
-            return hunk.lines.some((l) => l.content.toLowerCase().includes(q));
-          });
-        return { ...file, hunks };
-      })
-      .filter((file) => {
-        if (!q) return true;
-        return file.path.toLowerCase().includes(q) || file.hunks.length > 0;
-      });
-  }, [rawFiles, findQuery, hideWhitespace]);
+  const processedFiles = useMemo(
+    () => filterProcessedDiffFiles(rawFiles, findQuery, hideWhitespace),
+    [rawFiles, findQuery, hideWhitespace]
+  );
 
   const activeFilePath = selectedFilePath ?? processedFiles[0]?.path ?? null;
 
@@ -415,14 +348,7 @@ export const ChangesPane: React.FC = () => {
     );
   }
 
-  const effectivePos: "left" | "right" | "top" =
-    fileListPos === "right"
-      ? "right"
-      : fileListPos === "left"
-        ? "left"
-        : paneWidth >= 560
-          ? "left"
-          : "top";
+  const effectivePos = resolveEffectiveFileListPosition(fileListPos, paneWidth);
 
   const fileSidebarNode =
     showFiles && rawFiles.length > 0 ? (
@@ -630,17 +556,7 @@ export const ChangesPane: React.FC = () => {
               >
                 <span>{isZh ? "文件列表位置" : "File list position"}</span>
                 <span className="font-mono text-[11px] capitalize text-[var(--text-muted)]">
-                  {fileListPos === "auto"
-                    ? isZh
-                      ? "自动"
-                      : "Automatic"
-                    : fileListPos === "left"
-                      ? isZh
-                        ? "左侧"
-                        : "Left"
-                      : isZh
-                        ? "右侧"
-                        : "Right"}
+                  {formatFileListPosLabel(fileListPos, isZh)}
                 </span>
               </button>
 
@@ -758,6 +674,9 @@ export const ChangesPane: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* 影子快照回滚时间线 */}
+      <CheckpointTimelineBar />
 
       {/* Find in changes bar */}
       {findOpen && (

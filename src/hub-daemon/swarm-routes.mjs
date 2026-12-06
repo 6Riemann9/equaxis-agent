@@ -1,0 +1,232 @@
+import path from "node:path";
+import { createSwarmManager } from "../swarm/swarm-manager.mjs";
+import { createHubError } from "./security-utils.mjs";
+
+export const SWARM_GET_ROUTES = new Set([
+  "/swarms",
+  "/swarms/overview",
+  "/swarms/status",
+  "/swarms/models",
+  "/swarms/board",
+  "/swarms/worktree/diff"
+]);
+
+export const SWARM_POST_ROUTES = new Set([
+  "/swarms/add",
+  "/swarms/post",
+  "/swarms/wait",
+  "/swarms/model",
+  "/swarms/kill",
+  "/swarms/title",
+  "/swarms/worktree/diff",
+  "/swarms/worktree/merge",
+  "/swarms/usage"
+]);
+
+export const ALL_SWARM_ROUTES = new Set([...SWARM_GET_ROUTES, ...SWARM_POST_ROUTES]);
+
+function classifySwarmError(err) {
+  if (!err || typeof err !== "object" || Number.isInteger(err.statusCode)) return err;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/^(Permission denied|Only coordinator)/i.test(msg)) {
+    return createHubError(msg, "EFORBIDDEN", { statusCode: 403 });
+  }
+  if (/^(Unknown swarm worker|Cannot fork from)/i.test(msg)) {
+    return createHubError(msg, "ENOTFOUND", { statusCode: 404 });
+  }
+  if (
+    /required|Invalid|exceeded|already exists|not an active|working|killed|cost brake|dirty|unmerged|does not use worktree|conflict|Cannot kill/i.test(
+      msg
+    )
+  ) {
+    return createHubError(msg, "EBADREQUEST", { statusCode: 400 });
+  }
+  return err;
+}
+
+function parseOptionalInt(raw, name, { min = 0 } = {}) {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) {
+    throw createHubError(`${name} must be an integer >= ${min}`, "EBADREQUEST", { statusCode: 400 });
+  }
+  const value = Number.parseInt(str, 10);
+  if (value < min) {
+    throw createHubError(`${name} must be >= ${min}`, "EBADREQUEST", { statusCode: 400 });
+  }
+  return value;
+}
+
+function parseOptionalSeqs(raw) {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  const parts = String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return undefined;
+  return parts.map((p) => parseOptionalInt(p, "seqs", { min: 1 }));
+}
+
+/**
+ * 创建 Hub Daemon 的 Equaxis Swarm 路由处理器：
+ * 按规范化的 `projectRoot` 惰性管理 SwarmManager，并将 Swarm 状态与发言事件转发至 Hub eventBuffer。
+ */
+export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "" } = {}) {
+  const managers = new Map();
+
+  function managerKey(rawRoot) {
+    const resolved = path.resolve(String(rawRoot || process.cwd()));
+    return {
+      resolved,
+      key: process.platform === "win32" ? resolved.toLowerCase() : resolved
+    };
+  }
+
+  function getManager(rawRoot) {
+    const { resolved, key } = managerKey(rawRoot);
+    let mgr = managers.get(key);
+    if (!mgr) {
+      mgr = createSwarmManager({
+        projectRoot: resolved,
+        sessions,
+        hubStateDir: stateDir,
+        onEvent(ev) {
+          if (!eventBuffer || !ev) return;
+          const sid = `swarm-${ev.swarmId || "default"}`;
+          if (ev.kind === "swarm.update") {
+            eventBuffer.push({
+              sessionId: sid,
+              type: "swarm_updated",
+              swarmId: ev.swarmId,
+              overview: ev.overview,
+              workspaceEvent: ev.workspaceEvent
+            });
+          } else if (ev.kind === "swarm.board_message") {
+            eventBuffer.push({
+              sessionId: sid,
+              type: "swarm_board_message",
+              swarmId: ev.swarmId,
+              message: ev.message,
+              workspaceEvent: ev.workspaceEvent
+            });
+          }
+        }
+      });
+      managers.set(key, mgr);
+    }
+    return mgr;
+  }
+
+  async function dispatch(pathname, params = {}, { signal } = {}) {
+    try {
+      const root = params.projectRoot || process.cwd();
+      const swarmId = params.swarmId || "default";
+      const mgr = getManager(root);
+
+      switch (pathname) {
+        case "/swarms":
+          return { ok: true, projectRoot: mgr.projectRoot, swarms: mgr.listSwarms() };
+        case "/swarms/overview":
+        case "/swarms/status":
+          return { ok: true, overview: mgr.getOverview(swarmId) };
+        case "/swarms/models":
+          return { ok: true, models: mgr.listModels() };
+        case "/swarms/board":
+          return {
+            ok: true,
+            ...mgr.readBoard({
+              swarmId,
+              since: params.since,
+              seqs: params.seqs,
+              limit: params.limit
+            })
+          };
+        case "/swarms/add":
+          return await mgr.add(params);
+        case "/swarms/post":
+          return await mgr.postMessage(params);
+        case "/swarms/wait":
+          return await mgr.swarmWait({
+            ...params,
+            mentionsOnly: params.mentionsOnly ?? params.mentions_only ?? true,
+            signal
+          });
+        case "/swarms/model":
+          return await mgr.switchModel(params);
+        case "/swarms/kill":
+          return await mgr.killWorker(params);
+        case "/swarms/title":
+          return mgr.setTitle(params);
+        case "/swarms/worktree/diff":
+          return { ok: true, ...(await mgr.worktreeDiff({ swarmId, name: params.name })) };
+        case "/swarms/worktree/merge":
+          return await mgr.worktreeMerge(params);
+        case "/swarms/usage":
+          return { ok: true, ...mgr.recordUsage(params) };
+        default:
+          throw createHubError(`Unknown swarm route: ${pathname}`, "ENOTFOUND", { statusCode: 404 });
+      }
+    } catch (err) {
+      throw classifySwarmError(err);
+    }
+  }
+
+  async function handleGet(pathname, parsedUrl) {
+    const sp = parsedUrl.searchParams;
+    const params = {
+      projectRoot: sp.get("projectRoot") || process.cwd(),
+      swarmId: sp.get("swarmId") || "default",
+      name: sp.get("name") || undefined,
+      since: parseOptionalInt(sp.get("since"), "since", { min: 0 }),
+      limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
+      seqs: parseOptionalSeqs(sp.get("seqs"))
+    };
+    return await dispatch(pathname, params);
+  }
+
+  async function handlePost(pathname, body = {}, { signal } = {}) {
+    return await dispatch(pathname, body ?? {}, { signal });
+  }
+
+  function onSessionEvent(rawEvent) {
+    for (const mgr of managers.values()) {
+      try {
+        mgr.handleSessionEvent(rawEvent);
+      } catch (err) {
+        console.warn(
+          "[swarm-routes] handleSessionEvent failed:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+  }
+
+  function onSessionExit(sessionId, info) {
+    for (const mgr of managers.values()) {
+      try {
+        mgr.handleSessionExit(sessionId, info);
+      } catch (err) {
+        console.warn(
+          "[swarm-routes] handleSessionExit failed:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+  }
+
+  async function dispose() {
+    for (const mgr of managers.values()) {
+      await mgr.dispose();
+    }
+    managers.clear();
+  }
+
+  return {
+    handleGet,
+    handlePost,
+    dispatch,
+    onSessionEvent,
+    onSessionExit,
+    dispose
+  };
+}

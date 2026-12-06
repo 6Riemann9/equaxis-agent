@@ -51,6 +51,7 @@ import {
   SettingSection,
   ToggleSwitch
 } from "./SettingsPrimitives";
+import { MidTurnSendModeSetting } from "./MidTurnSendModeSetting";
 
 const ACCENT_PRESETS: Array<{
   id: AccentColorOption;
@@ -750,9 +751,10 @@ export const PrivacyTab: React.FC = () => {
       {/* 6 档权限护栏与沙箱策略（完整保留原功能） */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-            {isZh ? "权限模式" : "Permission Mode"}
-          </h3>
+          <div>
+            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">{isZh ? "默认权限模式" : "Default Permission Mode"}</h3>
+            <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">{isZh ? "作为全局默认权限并立即应用到当前会话；若项目单独配置则以项目设置为准" : "Saved as the global default and applied immediately; project overrides take precedence"}</p>
+          </div>
           <span
             className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
               sandboxed
@@ -766,7 +768,7 @@ export const PrivacyTab: React.FC = () => {
 
         <div className="space-y-2">
           {PERMISSION_MODES.map((meta) => {
-            const selected = meta.id === permissionMode;
+            const selected = meta.id === (settings.code.defaultPermissionMode ?? permissionMode);
             const bypassNeedsToggle = Boolean(meta.requiresSandbox && !settings.code.allowBypassInSandbox);
             const bypassBlocked = Boolean(meta.requiresSandbox && (!sandboxed || bypassNeedsToggle));
             return (
@@ -774,7 +776,10 @@ export const PrivacyTab: React.FC = () => {
                 key={meta.id}
                 type="button"
                 disabled={bypassBlocked}
-                onClick={() => void setPermissionMode(meta.id)}
+                onClick={() => {
+                  void updateSettings({ code: { defaultPermissionMode: meta.id } });
+                  void setPermissionMode(meta.id, { markExplicit: false });
+                }}
                 className={`flex w-full items-start gap-3 rounded-xl p-3.5 text-left transition-all ${
                   bypassBlocked
                     ? "cursor-not-allowed bg-[var(--bg-surface)]/45 opacity-50 ring-1 ring-[var(--border-subtle)]/50"
@@ -1436,6 +1441,7 @@ export const CodeTab: React.FC = () => {
       </SettingSection>
 
       <SettingSection title={isZh ? "会话与运行策略" : "Sessions"}>
+        <MidTurnSendModeSetting isZh={isZh} value={settings.code.midTurnSendMode ?? "queue"} onChange={(midTurnSendMode) => void updateSettings({ code: { midTurnSendMode } })} />
         <SettingRow
           title={isZh ? "允许沙箱内 Bypass 权限模式" : "Allow bypass permissions mode"}
           description={isZh ? "仅在隔离沙箱内生效" : "Sandbox environments only"}
@@ -1443,9 +1449,7 @@ export const CodeTab: React.FC = () => {
             <ToggleSwitch
               checked={settings.code.allowBypassInSandbox}
               label="Allow bypass"
-              onChange={(allowBypassInSandbox) =>
-                void updateSettings({ code: { allowBypassInSandbox } })
-              }
+              onChange={(allowBypassInSandbox) => void updateSettings({ code: { allowBypassInSandbox } })}
             />
           }
         />
@@ -1455,9 +1459,7 @@ export const CodeTab: React.FC = () => {
             <ToggleSwitch
               checked={settings.code.parallelWorkflows}
               label="Parallel workflows"
-              onChange={(parallelWorkflows) =>
-                void updateSettings({ code: { parallelWorkflows } })
-              }
+              onChange={(parallelWorkflows) => void updateSettings({ code: { parallelWorkflows } })}
             />
           }
         />
@@ -1477,9 +1479,7 @@ export const CodeTab: React.FC = () => {
             <ToggleSwitch
               checked={settings.code.keepAwakeWhileWorking}
               label="Keep awake while working"
-              onChange={(keepAwakeWhileWorking) =>
-                void updateSettings({ code: { keepAwakeWhileWorking } })
-              }
+              onChange={(keepAwakeWhileWorking) => void updateSettings({ code: { keepAwakeWhileWorking } })}
             />
           }
         />
@@ -1491,9 +1491,7 @@ export const CodeTab: React.FC = () => {
               checked={settings.code.keepAwakeOnBattery}
               disabled={!settings.code.keepAwakeWhileWorking}
               label="Keep awake on battery"
-              onChange={(keepAwakeOnBattery) =>
-                void updateSettings({ code: { keepAwakeOnBattery } })
-              }
+              onChange={(keepAwakeOnBattery) => void updateSettings({ code: { keepAwakeOnBattery } })}
             />
           }
         />
@@ -1503,9 +1501,7 @@ export const CodeTab: React.FC = () => {
             <ToggleSwitch
               checked={settings.code.promptSuggestions}
               label="Prompt suggestions"
-              onChange={(promptSuggestions) =>
-                void updateSettings({ code: { promptSuggestions } })
-              }
+              onChange={(promptSuggestions) => void updateSettings({ code: { promptSuggestions } })}
             />
           }
         />
@@ -1515,9 +1511,7 @@ export const CodeTab: React.FC = () => {
             <ToggleSwitch
               checked={settings.code.summaryAndNextSteps}
               label="Summary and next steps"
-              onChange={(summaryAndNextSteps) =>
-                void updateSettings({ code: { summaryAndNextSteps } })
-              }
+              onChange={(summaryAndNextSteps) => void updateSettings({ code: { summaryAndNextSteps } })}
             />
           }
         />

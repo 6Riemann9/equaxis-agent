@@ -111,6 +111,8 @@ async function loadUiBundle() {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { ComposerBox, executeComposerSubmit } from "./src/renderer/components/ComposerBox.tsx";',
+            'export { ComposerQueueDock } from "./src/renderer/components/composer/ComposerQueueDock.tsx";',
+            'export { MidTurnSendModeSetting } from "./src/renderer/components/settings/MidTurnSendModeSetting.tsx";',
             'export { ChangesPane } from "./src/renderer/components/ChangesPane.tsx";',
             'export { ChatModeView } from "./src/renderer/components/ChatModeView.tsx";',
             'export { SessionSidebar } from "./src/renderer/components/SessionSidebar.tsx";',
@@ -495,6 +497,262 @@ test("D4: executeComposerSubmit 在 sendPrompt 抛错或返回 false 时完整�
   assert.deepEqual(attachments, []);
   assert.equal(submitError, null);
   assert.equal(submittedCount, 1);
+});
+
+test("D4: 运行中支持排队/插队双模式切换、设置项渲染与排队列表修改/取消/插队及自动出队", async () => {
+  const {
+    useDesktopStore,
+    ComposerBox,
+    ComposerQueueDock,
+    MidTurnSendModeSetting,
+    executeComposerSubmit
+  } = await loadUiBundle();
+
+  // 1. 设置项渲染验证：包含“排队 / 插队”分段按钮
+  const settingHtml = renderToStaticMarkup(
+    React.createElement(MidTurnSendModeSetting, {
+      isZh: true,
+      value: "queue",
+      onChange: () => {}
+    })
+  );
+  assert.ok(settingHtml.includes('data-testid="setting-mid-turn-send-mode"'));
+  assert.ok(settingHtml.includes("排队") && settingHtml.includes("插队"));
+
+  // 2. executeComposerSubmit：steer 模式透传 streamingBehavior='steer'
+  let capturedOpts = null;
+  let steerDraft = "请优先检查边界条件";
+  const okSteer = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    isRunning: true,
+    midTurnSendMode: "steer",
+    activeSessionId: "s-running-1",
+    activeMessagesCount: 2,
+    composerDraft: steerDraft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => { steerDraft = v; },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: () => {},
+    closeMenus: () => {},
+    sendPrompt: async (_text, _comments, opts) => { capturedOpts = opts; return true; },
+    compactSession: async () => true,
+    setPermissionMode: async () => {}
+  });
+  assert.equal(okSteer, true);
+  assert.equal(steerDraft, "");
+  assert.equal(capturedOpts?.streamingBehavior, "steer");
+
+  // 3. executeComposerSubmit：queue 模式走 enqueuePrompt，不直接调用 sendPrompt
+  let queueDraft = "先记入排队队列";
+  let sendCalled = 0;
+  let enqueuedPayload = null;
+  const okQueue = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    isRunning: true,
+    midTurnSendMode: "queue",
+    activeSessionId: "s-running-1",
+    activeMessagesCount: 2,
+    composerDraft: queueDraft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => { queueDraft = v; },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: () => {},
+    closeMenus: () => {},
+    sendPrompt: async () => { sendCalled += 1; return true; },
+    enqueuePrompt: (p) => { enqueuedPayload = p; return { ...p, id: "q-1", sessionId: "s-running-1", createdAt: 1 }; },
+    compactSession: async () => true,
+    setPermissionMode: async () => {}
+  });
+  assert.equal(okQueue, true);
+  assert.equal(queueDraft, "");
+  assert.equal(sendCalled, 0);
+  assert.equal(enqueuedPayload?.text, "先记入排队队列");
+
+  // 4. executeComposerSubmit：queue 模式 + forceSteer (Ctrl+Enter) 直接插队发送
+  capturedOpts = null;
+  const okForceSteer = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    isRunning: true,
+    midTurnSendMode: "queue",
+    forceSteer: true,
+    activeSessionId: "s-running-1",
+    activeMessagesCount: 2,
+    composerDraft: "紧急插队",
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: () => {},
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: () => {},
+    closeMenus: () => {},
+    sendPrompt: async (_t, _c, opts) => { capturedOpts = opts; return true; },
+    enqueuePrompt: () => { throw new Error("should not enqueue on forceSteer"); },
+    compactSession: async () => true,
+    setPermissionMode: async () => {}
+  });
+  assert.equal(okForceSteer, true);
+  assert.equal(capturedOpts?.streamingBehavior, "steer");
+
+  // 5. SSR 渲染 + Zustand 队列状态机验证（入队/编辑/取消/插队回滚/自然结束自动出队/手动停止不自动出队）
+  const sentCalls = [];
+  let rejectNextSend = false;
+  let abortCalls = 0;
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    equaxis: {
+      agentSend: async (payload) => {
+        sentCalls.push(payload);
+        if (rejectNextSend) {
+          rejectNextSend = false;
+          return { accepted: false, disposition: "rejected for test" };
+        }
+        return { accepted: true, disposition: "accepted" };
+      },
+      agentAbort: async () => { abortCalls += 1; }
+    }
+  };
+  const prevState = useDesktopStore.getState();
+  try {
+    const runningSession = {
+      id: "s-running-ui",
+      path: "/tmp/s-running-ui.jsonl",
+      cwd: repoRoot,
+      name: "运行中测试会话",
+      createdAt: "2026-12-06T00:00:00Z",
+      updatedAt: "2026-12-06T00:01:00Z",
+      isRunning: true,
+      messageCount: 1
+    };
+    // 5a. 运行中空草稿仅显示停止按钮
+    useDesktopStore.setState({
+      locale: "zh",
+      sessions: [runningSession],
+      activeSessionId: runningSession.id,
+      activeSessionPath: runningSession.path,
+      activeSessionCwd: runningSession.cwd,
+      composerDraft: "",
+      queuedPromptsBySession: {},
+      streamingSessionIds: [runningSession.id],
+      settings: { ...prevState.settings, code: { ...prevState.settings.code, midTurnSendMode: "queue" } }
+    });
+    const emptyRunningHtml = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(emptyRunningHtml.includes('data-testid="composer-stop-btn"'));
+    assert.equal(emptyRunningHtml.includes('data-testid="composer-steer-btn"'), false);
+    assert.equal(emptyRunningHtml.includes('data-testid="composer-queue-btn"'), false);
+    assert.equal(emptyRunningHtml.includes('data-testid="composer-send-btn"'), false);
+
+    // 5b. 排队模式下非空草稿显示加入排队按钮；切换到 steer 模式显示插队发送按钮
+    useDesktopStore.setState({ composerDraft: "补充一点需求" });
+    const draftQueueHtml = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(draftQueueHtml.includes('data-testid="composer-queue-btn"'));
+    assert.ok(draftQueueHtml.includes('data-testid="composer-stop-btn"'));
+    assert.equal(draftQueueHtml.includes('data-testid="composer-steer-btn"'), false);
+
+    useDesktopStore.setState({
+      settings: { ...prevState.settings, code: { ...prevState.settings.code, midTurnSendMode: "steer" } }
+    });
+    const draftSteerHtml = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(draftSteerHtml.includes('data-testid="composer-steer-btn"'));
+    assert.equal(draftSteerHtml.includes('data-testid="composer-queue-btn"'), false);
+
+    // 5c. Store 队列操作：入队、修改（含空文本防呆）、渲染右侧三按钮、插队失败回滚、取消与插队
+    const q1 = useDesktopStore.getState().enqueuePrompt({ text: "第一条排队消息" });
+    const q2 = useDesktopStore.getState().enqueuePrompt({ text: "第二条排队消息" });
+    assert.ok(q1 && q2);
+    useDesktopStore.getState().updateQueuedPrompt(runningSession.id, q1.id, "  第一条已修改  ");
+    useDesktopStore.getState().updateQueuedPrompt(runningSession.id, q1.id, "   ");
+    assert.equal(useDesktopStore.getState().queuedPromptsBySession[runningSession.id][0].text, "第一条已修改");
+
+    const dockHtml = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(dockHtml.includes('data-testid="composer-queue-dock"'));
+    assert.ok(dockHtml.includes("第一条已修改") && dockHtml.includes("第二条排队消息"));
+    assert.ok(dockHtml.includes(`data-testid="queue-edit-btn-${q1.id}"`));
+    assert.ok(dockHtml.includes(`data-testid="queue-cancel-btn-${q1.id}"`));
+    assert.ok(dockHtml.includes(`data-testid="queue-steer-btn-${q1.id}"`) && dockHtml.includes("插队"));
+
+    // 空闲态下 ComposerQueueDock 显示“立即发送”
+    const idleDockHtml = renderToStaticMarkup(
+      React.createElement(ComposerQueueDock, {
+        sessionId: runningSession.id,
+        items: [q1],
+        isRunning: false,
+        isZh: true,
+        onSteer: () => {},
+        onUpdate: () => {},
+        onRemove: () => {}
+      })
+    );
+    assert.ok(idleDockHtml.includes("立即发送"));
+
+    // 插队失败时回滚保留到队首
+    rejectNextSend = true;
+    const failedSteer = await useDesktopStore.getState().steerQueuedPrompt(runningSession.id, q1.id);
+    assert.equal(failedSteer, false);
+    assert.equal(useDesktopStore.getState().queuedPromptsBySession[runningSession.id]?.[0]?.id, q1.id);
+
+    // 成功插队 q2：移出队列并向 agentSend 透传 streamingBehavior='steer'
+    const sentLenBeforeSteer = sentCalls.length;
+    const okQueueSteer = await useDesktopStore.getState().steerQueuedPrompt(runningSession.id, q2.id);
+    assert.equal(okQueueSteer, true);
+    assert.equal(sentCalls[sentLenBeforeSteer]?.streamingBehavior, "steer");
+    assert.equal(sentCalls[sentLenBeforeSteer]?.message, "第二条排队消息");
+    assert.deepEqual(
+      useDesktopStore.getState().queuedPromptsBySession[runningSession.id].map((x) => x.id),
+      [q1.id]
+    );
+
+    // 移除并重新入队一条待自动发送的消息
+    useDesktopStore.getState().removeQueuedPrompt(runningSession.id, q1.id);
+    assert.equal(useDesktopStore.getState().queuedPromptsBySession[runningSession.id], undefined);
+    const q3 = useDesktopStore.getState().enqueuePrompt({ text: "自然结束后自动发送" });
+    assert.ok(q3);
+
+    // 5d. 回合自然结束（status isRunning: false）自动出队并直接发出（不传 streamingBehavior）
+    const sentBeforeAuto = sentCalls.length;
+    useDesktopStore.getState().handleAgentEvent({
+      type: "status",
+      sessionId: runningSession.id,
+      isRunning: false
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentCalls.length, sentBeforeAuto + 1);
+    assert.equal(sentCalls[sentBeforeAuto]?.message, "自然结束后自动发送");
+    assert.equal(sentCalls[sentBeforeAuto]?.streamingBehavior, undefined);
+    assert.equal(useDesktopStore.getState().queuedPromptsBySession[runningSession.id], undefined);
+
+    // 5e. 用户手动 abortAgent 停止后，随后到达 status(false)/agent_end 不应自动出队
+    const q4 = useDesktopStore.getState().enqueuePrompt({ text: "手动停止后应保留待处理" });
+    assert.ok(q4);
+    await useDesktopStore.getState().abortAgent();
+    assert.equal(abortCalls, 1);
+    useDesktopStore.getState().handleAgentEvent({
+      type: "agent_end",
+      sessionId: runningSession.id
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(useDesktopStore.getState().queuedPromptsBySession[runningSession.id]?.[0]?.id, q4.id);
+  } finally {
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      activeSessionPath: prevState.activeSessionPath,
+      activeSessionCwd: prevState.activeSessionCwd,
+      composerDraft: prevState.composerDraft,
+      queuedPromptsBySession: prevState.queuedPromptsBySession,
+      streamingSessionIds: prevState.streamingSessionIds,
+      messagesBySession: prevState.messagesBySession,
+      settings: prevState.settings
+    });
+  }
 });
 
 test("D4: /compact 前置校验无活跃会话或空会话不发请求并保留草稿；compactSession 失败也保留草稿", async () => {

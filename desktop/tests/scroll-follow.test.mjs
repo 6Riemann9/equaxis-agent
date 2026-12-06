@@ -143,3 +143,64 @@ test("computeNextAutoFollowState handles programmatic scroll, upward scroll paus
     true
   );
 });
+
+test("shiki sync cache and anti-bounce markdown/virtualizer guards hold", async () => {
+  const shikiOut = path.join(cacheDir, "shiki.mjs");
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "renderer", "lib", "shiki.ts")],
+    outfile: shikiOut,
+    bundle: true,
+    splitting: false,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    external: ["shiki", "shiki/*"],
+    logLevel: "silent"
+  });
+  const shikiMod = await import(pathToFileURL(shikiOut).href);
+
+  // 1. 纯文本或未标注语言代码块应同步立即返回 <pre class="shiki"> 且命中缓存
+  const plain1 = shikiMod.highlightCodeToHtmlSync("line1\nline2", "text", "dark");
+  const plain2 = shikiMod.highlightCodeToHtmlSync("line1\nline2", "text", "dark");
+  const plainNoLang = shikiMod.highlightCodeToHtmlSync("hello", undefined, "light");
+  assert.ok(plain1 && plain1.includes('<pre class="shiki"><code><span class="line">line1</span>'));
+  assert.equal(plain1, plain2);
+  assert.ok(plainNoLang && plainNoLang.includes('<pre class="shiki">'));
+
+  // 2. CodeBlock 对齐 .equaxis-shiki pre.shiki 样式且使用 React.memo + 同步首帧状态
+  const readRenderer = (relPath) =>
+    fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", relPath), "utf8");
+  const codeBlockSrc = readRenderer("CodeBlock.tsx");
+  assert.equal(codeBlockSrc.includes("leading-[1.55]"), false, "CodeBlock fallback 不得与 pre.shiki 行高/字号错配");
+  assert.ok(codeBlockSrc.includes("highlightCodeToHtmlSync"));
+  assert.ok(codeBlockSrc.includes('<pre className="shiki">'));
+  assert.ok(codeBlockSrc.includes("React.memo(CodeBlockComponent)"));
+
+  // 3. ChatMarkdownContent 固定模块级映射，三大对话容器均不传内联 <Markdown components={{
+  const mdSrc = readRenderer("ChatMarkdownContent.tsx");
+  assert.ok(mdSrc.includes("export const MARKDOWN_REMARK_PLUGINS = [remarkGfm]"));
+  assert.ok(mdSrc.includes("export const CHAT_MARKDOWN_COMPONENTS: Components"));
+  assert.ok(mdSrc.includes("React.memo("));
+
+  for (const paneName of ["ChatThreadPane.tsx", "ChatModeView.tsx", "SideChatPane.tsx"]) {
+    const src = readRenderer(paneName);
+    assert.equal(
+      /<Markdown[\s\S]{0,160}components=\{\{/.test(src),
+      false,
+      `${paneName} 不得向 <Markdown> 传入内联 components={{}} 对象`
+    );
+  }
+
+  // 4. 虚拟列表稳定性：getItemKey、paddingStart/End 与不依赖 stickToBottom/showScrollBottom
+  const threadSrc = readRenderer("ChatThreadPane.tsx");
+  const chatModeSrc = readRenderer("ChatModeView.tsx");
+  assert.ok(threadSrc.includes("getItemKey: (index) => messages[index]?.id ?? index"));
+  assert.ok(threadSrc.includes("paddingStart: 16") && threadSrc.includes("paddingEnd: 16"));
+  assert.ok(threadSrc.includes("React.memo("));
+  assert.equal(threadSrc.includes("[messages, stickToBottom, virtualizer]"), false);
+
+  assert.ok(chatModeSrc.includes("getItemKey: (index) => messages[index]?.id ?? index"));
+  assert.ok(chatModeSrc.includes("paddingStart: 32") && chatModeSrc.includes("paddingEnd: 32"));
+  assert.ok(chatModeSrc.includes("React.memo("));
+  assert.equal(chatModeSrc.includes("[messages, showScrollBottom, virtualizer]"), false);
+});

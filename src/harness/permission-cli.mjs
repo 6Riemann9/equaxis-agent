@@ -14,14 +14,16 @@ const VALID_MODES_TEXT = PERMISSION_MODES.map((m) => m.id).join(", ");
 const PLAN_EXIT_MODES = new Set(["acceptEdits", "default", "auto"]);
 const NON_INTERACTIVE_UI_MODES = new Set(["rpc", "print", "json"]);
 
+// Plan Mode 只读约束提示：引导在探索期主动调用 todo_write 输出带验收标准的步骤清单
 export const PLAN_MODE_SYSTEM_CONSTRAINT = [
   "<equaxis_plan_mode>",
   "You are currently in **Plan Mode** (strict read-only exploration).",
   "Rules:",
   "- Do NOT modify files, create files, delete files, install dependencies, or run mutating git/shell commands.",
-  "- Only perform read-only inspection (reading files, searching symbols/code, checking git status/diff).",
-  "- Produce a concise, concrete implementation plan specifying target files, step-by-step changes, edge cases, and verification commands.",
-  "- Wait for explicit user confirmation before executing any modifications.",
+  "- Only perform read-only inspection (reading files, searching symbols/code with grep/find/ls/lsp_query, checking git status/diff).",
+  "- During exploration, actively call `todo_write` to persist a structured step-by-step plan checklist where each item clearly states target files, dependencies (`blockedBy`), and concrete verification criteria (check/test commands).",
+  "- Produce a concise, concrete implementation plan specifying target files, step-by-step changes, edge cases, and verification criteria/commands.",
+  "- Wait for explicit user confirmation before executing any modifications (single-agent Auto/Step or Swarm parallel execution).",
   "</equaxis_plan_mode>"
 ].join("\n");
 

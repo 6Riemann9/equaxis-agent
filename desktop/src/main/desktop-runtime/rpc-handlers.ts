@@ -117,6 +117,20 @@ export function createDesktopRpcHandlers(
     browserStop: () => runtime.browserStop(),
     browserNavigate: (params) => runtime.browserNavigate(params),
     browserScreenshot: (params) => runtime.browserScreenshot(params),
-    browserClearProfile: () => runtime.browserClearProfile()
+    browserClearProfile: () => runtime.browserClearProfile(),
+    tasksGet: (params) => runtime.tasksGet(params),
+    tasksUpdate: (params) => runtime.tasksUpdate(params),
+    tasksClear: (params) => runtime.tasksClear(params),
+    checkpointList: (params) => runtime.checkpointList(params),
+    checkpointDiff: (params) => runtime.checkpointDiff(params),
+    checkpointRestore: (params) => runtime.checkpointRestore(params),
+    swarmList: (params) => runtime.swarmList(params),
+    swarmOverview: (params) => runtime.swarmOverview(params),
+    swarmBoardRead: (params) => runtime.swarmBoardRead(params),
+    swarmPost: (params) => runtime.swarmPost(params),
+    swarmSwitchModel: (params) => runtime.swarmSwitchModel(params),
+    swarmKillWorker: (params) => runtime.swarmKillWorker(params),
+    swarmWorktreeDiff: (params) => runtime.swarmWorktreeDiff(params),
+    swarmWorktreeMerge: (params) => runtime.swarmWorktreeMerge(params)
   };
 }

@@ -311,6 +311,19 @@ export default function subagentEngine(pi: ExtensionAPI): void {
 
   // --- Tools ---
 
+  const applyRoleRouting = <T extends { role?: string; prompt: string; allowedTools?: string[] }>(node: T): T => {
+    if (!node.role) return node;
+    const allowed = roleTools(node.role) as string[];
+    const roleDirective = allowed.length > 0
+      ? `\n\n[Role Tool Policy (${node.role})]: Allowed tools are restricted to: ${allowed.join(", ")}.`
+      : "";
+    return {
+      ...node,
+      prompt: `${buildRolePrompt(node.role, node.prompt)}${roleDirective}`,
+      ...(allowed.length > 0 ? { allowedTools: allowed } : {})
+    };
+  };
+
   pi.registerTool({
     name: "subagent_schedule",
     label: "Subagent Schedule",
@@ -330,27 +343,17 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         model: Type.Optional(Type.String({ description: "Model bucket key for per-model concurrency limits (optional)" })),
         category: Type.Optional(Type.String({ description: "Work category routed to a model via the category table (optional)" })),
         role: Type.Optional(Type.String({ description: "Role template (architect/analyst/engineer/expert) wrapping the prompt (optional)" })),
+        workspace: Type.Optional(Type.Union([Type.Literal("inherit"), Type.Literal("worktree")], { description: "Optional git worktree isolation mode" })),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 600000, description: "Per-node timeout in milliseconds" })),
         maxRetries: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Per-node retry count after failures" })),
         traceId: Type.Optional(Type.String({ description: "Optional trace correlation id" })),
         schema: resultSchemaParameter
       }))
     }),
-    async execute(_toolCallId, params) {
-      const routedNodes = params.nodes.map((node) => {
-        if (!node.role) return node;
-        const allowed = roleTools(node.role) as string[];
-        const roleDirective = allowed.length > 0
-          ? `\n\n[Role Tool Policy (${node.role})]: Allowed tools are restricted to: ${allowed.join(", ")}.`
-          : "";
-        return {
-          ...node,
-          prompt: `${buildRolePrompt(node.role, node.prompt)}${roleDirective}`,
-          ...(allowed.length > 0 ? { allowedTools: allowed } : {})
-        };
-      });
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const routedNodes = params.nodes.map(applyRoleRouting);
       const spawned = runtime.schedule(routedNodes, { wisdomRoot: workspaceRoot }).map((status) => status!);
-      trace(sessionCtx ?? ({} as ExtensionContext), "subagent_schedule", { count: spawned.length });
+      trace(ctx ?? sessionCtx ?? ({} as ExtensionContext), "subagent_schedule", { count: spawned.length });
       return {
         content: [{ type: "text", text: JSON.stringify(spawned, null, 2) }],
         details: { scheduled: spawned.length, nodes: spawned.map((s) => ({ name: s.label, id: s.id, status: s.status })) }
@@ -368,26 +371,40 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       label: Type.Optional(Type.String({ description: "Human-readable label" })),
       prompt: Type.String({ minLength: 1, description: "Self-contained prompt" }),
       dependsOn: Type.Optional(Type.Array(Type.String(), { description: "Subagent ids this waits for" })),
+      role: Type.Optional(Type.String({ description: "Role template (architect/analyst/engineer/expert) wrapping the prompt (optional)" })),
+      model: Type.Optional(Type.String({ description: "Model selector (<provider>/<modelId> or alias)" })),
+      category: Type.Optional(Type.String({ description: "Work category routed via category table (optional)" })),
+      workspace: Type.Optional(Type.Union([Type.Literal("inherit"), Type.Literal("worktree")], { description: "Optional git worktree isolation mode" })),
       timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 600000, description: "Per-subagent timeout in milliseconds" })),
       maxRetries: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Retry count after failures" })),
       traceId: Type.Optional(Type.String({ description: "Optional trace correlation id" })),
       schema: resultSchemaParameter
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (params.id !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(params.id)) {
         throw new Error(`subagent id must be alphanumeric with . _ - (got ${JSON.stringify(params.id)})`);
       }
+      const routed = applyRoleRouting({ prompt: params.prompt, role: params.role } as {
+        prompt: string;
+        role?: string;
+        allowedTools?: string[];
+      });
       const spawned = runtime.spawn({
         id: params.id,
         label: params.label,
-        prompt: params.prompt,
+        prompt: routed.prompt,
         dependencies: params.dependsOn,
+        role: params.role,
+        model: params.model,
+        category: params.category,
+        workspace: params.workspace,
+        ...(routed.allowedTools ? { allowedTools: routed.allowedTools } : {}),
         timeoutMs: params.timeoutMs,
         maxRetries: params.maxRetries,
         traceId: params.traceId,
         schema: params.schema
       })!;
-      trace({} as ExtensionContext, "subagent_spawn", { id: spawned.id, label: spawned.label });
+      trace(ctx ?? sessionCtx ?? ({} as ExtensionContext), "subagent_spawn", { id: spawned.id, label: spawned.label, role: params.role, model: params.model, workspace: params.workspace });
       return {
         content: [{ type: "text", text: JSON.stringify(spawned, null, 2) }],
         details: spawned

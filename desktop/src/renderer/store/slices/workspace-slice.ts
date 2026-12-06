@@ -1,6 +1,7 @@
-import type { GitWorktreeInfo } from "@shared/protocol";
+import type { GitWorktreeInfo, PermissionMode } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../lib/model-identity";
+import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
 import { normalizeMcpAppResource, type McpAppResourceInput } from "../../lib/mcp-apps";
 import {
   collectPanes,
@@ -96,16 +97,22 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     if (storeEpochs.workspace !== epoch) return;
 
     const nextDefault = resolveEffectiveProjectDefault(projCfg);
+    const nextPermDefault: PermissionMode | null = projCfg?.defaultPermissionMode || null;
     set({
       projectDefaultModel: nextDefault,
+      projectDefaultPermissionMode: nextPermDefault,
       ...(nextDefault ? { activeModel: nextDefault } : {})
     });
 
-    if (projCfg?.defaultPermissionMode) {
-      const sandboxed = Boolean(get().bootstrap?.sandboxed);
-      if (projCfg.defaultPermissionMode !== "bypass" || sandboxed) {
-        await get().setPermissionMode(projCfg.defaultPermissionMode);
-      }
+    const curState = get();
+    const targetPermMode = resolveEffectiveDefaultPermissionMode({
+      projectDefaultPermissionMode: nextPermDefault,
+      globalDefaultPermissionMode: curState.settings.code.defaultPermissionMode,
+      sandboxed: Boolean(curState.bootstrap?.sandboxed),
+      allowBypassInSandbox: curState.settings.code.allowBypassInSandbox
+    });
+    if (projCfg?.defaultPermissionMode || targetPermMode !== curState.permissionMode) {
+      await curState.setPermissionMode(targetPermMode, { markExplicit: false });
       if (storeEpochs.workspace !== epoch) return;
     }
 

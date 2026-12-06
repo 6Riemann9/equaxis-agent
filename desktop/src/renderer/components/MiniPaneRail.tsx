@@ -10,6 +10,7 @@ import {
   PanelRight,
   Send,
   StickyNote,
+  Users,
   X
 } from "lucide-react";
 import type { GitDiffFile } from "@shared/protocol";
@@ -90,6 +91,11 @@ function getMiniPaneMeta(pane: MiniPaneId): { title: string; icon: React.ReactNo
       return {
         title: "Context",
         icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+      };
+    case "swarm":
+      return {
+        title: "Swarm",
+        icon: <Users className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
   }
 }
@@ -337,53 +343,27 @@ const ContextMiniContent: React.FC<{
         </div>
 
         <div className="grid grid-cols-2 gap-1.5 pt-0.5 text-[10px]">
-          <div className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1">
-            <span className="text-[var(--text-muted)]">
-              {prefixRatio !== null && prefixRatio !== undefined
-                ? "KV 缓存"
-                : typeof costUsd === "number"
-                  ? isZh
-                    ? "费用"
-                    : "Cost"
-                  : isZh
-                    ? "消息"
-                    : "Msgs"}
-            </span>
-            <span className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
-              {prefixRatio !== null && prefixRatio !== undefined
-                ? `${Math.round(prefixRatio * 100)}%`
-                : typeof costUsd === "number"
-                  ? `$${costUsd.toFixed(3)}`
-                  : messages.length}
-            </span>
-          </div>
-
-          <div className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1">
-            <span className="text-[var(--text-muted)]">
-              {approvals.length > 0 ? (isZh ? "待审批" : "Pending") : isZh ? "策略" : "Policy"}
-            </span>
-            <span
-              className={`font-mono font-medium ${
-                approvals.length > 0 ? "text-[var(--status-warn)]" : "text-[var(--text-primary)]"
-              }`}
-            >
-              {approvals.length > 0 ? approvals.length : permissionMode}
-            </span>
-          </div>
-
-          <div className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1">
-            <span className="text-[var(--text-muted)]">{isZh ? "改动" : "Changed"}</span>
-            <span className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
-              {changedCount} {isZh ? "项" : ""}
-            </span>
-          </div>
-
-          <div className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1">
-            <span className="text-[var(--text-muted)]">{isZh ? "记忆" : "Memory"}</span>
-            <span className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
-              {memoryStats?.ok ? memoryStats.totalMemories : 0}
-            </span>
-          </div>
+          {[
+            {
+              label: prefixRatio != null ? "KV 缓存" : typeof costUsd === "number" ? (isZh ? "费用" : "Cost") : (isZh ? "消息" : "Msgs"),
+              value: prefixRatio != null ? `${Math.round(prefixRatio * 100)}%` : typeof costUsd === "number" ? `$${costUsd.toFixed(3)}` : messages.length,
+              warn: false
+            },
+            {
+              label: approvals.length > 0 ? (isZh ? "待审批" : "Pending") : (isZh ? "策略" : "Policy"),
+              value: approvals.length > 0 ? approvals.length : permissionMode,
+              warn: approvals.length > 0
+            },
+            { label: isZh ? "改动" : "Changed", value: `${changedCount}${isZh ? " 项" : ""}`, warn: false },
+            { label: isZh ? "记忆" : "Memory", value: memoryStats?.ok ? memoryStats.totalMemories : 0, warn: false }
+          ].map((stat) => (
+            <div key={stat.label} className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1">
+              <span className="text-[var(--text-muted)]">{stat.label}</span>
+              <span className={`font-mono font-medium tabular-nums ${stat.warn ? "text-[var(--status-warn)]" : "text-[var(--text-primary)]"}`}>
+                {stat.value}
+              </span>
+            </div>
+          ))}
         </div>
       </div>
 
@@ -733,7 +713,8 @@ const VALID_MINI_PANE_IDS = new Set<MiniPaneId>([
   "terminal",
   "preview",
   "sidechat",
-  "inspector"
+  "inspector",
+  "swarm"
 ]);
 
 function loadMiniRailState(): MiniRailState {
@@ -807,6 +788,8 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
   const activeTerminalTabId = useDesktopStore((s) => s.activeTerminalTabId);
   const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
   const sideChatMessages = useDesktopStore((s) => s.sideChatMessages);
+  const swarmsById = useDesktopStore((s) => s.swarmsById);
+  const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
 
   const restoreMinimizedPane = useDesktopStore((s) => s.restoreMinimizedPane);
   const closePane = useDesktopStore((s) => s.closePane);
@@ -1123,6 +1106,16 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
           </span>
         ) : null;
       }
+      case "swarm": {
+        const swarm = (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? Object.values(swarmsById)[0] ?? null;
+        const working = swarm?.workers.filter((w) => w.state === "working").length ?? 0;
+        const total = swarm?.workers.length ?? 0;
+        return total > 0 ? (
+          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
+            {working}/{total}
+          </span>
+        ) : null;
+      }
     }
   };
 
@@ -1281,77 +1274,46 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                       {renderBadge(miniPaneId)}
                     </div>
                     <div className="flex shrink-0 items-center gap-0.5">
-                      <button
-                        type="button"
-                        data-testid={`mini-pane-dock-toggle-${miniPaneId}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          movePaneSide(miniPaneId, nextSide);
-                        }}
-                        title={
-                          side === "right"
-                            ? isZh
-                              ? "移到左侧悬浮"
-                              : "Move to left rail"
-                            : isZh
-                              ? "移到右侧悬浮"
-                              : "Move to right rail"
+                      {[
+                        {
+                          testId: `mini-pane-dock-toggle-${miniPaneId}`,
+                          onClick: () => movePaneSide(miniPaneId, nextSide),
+                          title: side === "right" ? (isZh ? "移到左侧悬浮" : "Move to left rail") : (isZh ? "移到右侧悬浮" : "Move to right rail"),
+                          icon: side === "right" ? <PanelLeft className="h-3.5 w-3.5" /> : <PanelRight className="h-3.5 w-3.5" />
+                        },
+                        {
+                          testId: `mini-pane-collapse-${miniPaneId}`,
+                          onClick: toggleSingle,
+                          title: isCollapsed ? (isZh ? "展开小窗" : "Expand") : (isZh ? "折叠小窗" : "Collapse"),
+                          icon: <NerdChevronIcon direction={isCollapsed ? "down" : "up"} className="h-3.5 w-3.5" />
+                        },
+                        {
+                          testId: `mini-pane-restore-${miniPaneId}`,
+                          onClick: () => restoreMinimizedPane(miniPaneId),
+                          title: isZh ? "恢复到主分屏" : "Restore to workspace",
+                          icon: <Maximize2 className="h-3.5 w-3.5" />
+                        },
+                        {
+                          testId: `mini-pane-close-${miniPaneId}`,
+                          onClick: () => closePane(miniPaneId),
+                          title: isZh ? "关闭窗格" : "Close pane",
+                          icon: <X className="h-3.5 w-3.5" />
                         }
-                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        {side === "right" ? (
-                          <PanelLeft className="h-3.5 w-3.5" />
-                        ) : (
-                          <PanelRight className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`mini-pane-collapse-${miniPaneId}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleSingle();
-                        }}
-                        title={
-                          isCollapsed
-                            ? isZh
-                              ? "展开小窗"
-                              : "Expand"
-                            : isZh
-                              ? "折叠小窗"
-                              : "Collapse"
-                        }
-                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <NerdChevronIcon
-                          direction={isCollapsed ? "down" : "up"}
-                          className="h-3.5 w-3.5"
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`mini-pane-restore-${miniPaneId}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          restoreMinimizedPane(miniPaneId);
-                        }}
-                        title={isZh ? "恢复到主分屏" : "Restore to workspace"}
-                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <Maximize2 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`mini-pane-close-${miniPaneId}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          closePane(miniPaneId);
-                        }}
-                        title={isZh ? "关闭窗格" : "Close pane"}
-                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
+                      ].map((btn) => (
+                        <button
+                          key={btn.testId}
+                          type="button"
+                          data-testid={btn.testId}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            btn.onClick();
+                          }}
+                          title={btn.title}
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          {btn.icon}
+                        </button>
+                      ))}
                     </div>
                   </div>
 
@@ -1406,6 +1368,28 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                           onRestore={() => restoreMinimizedPane("files")}
                         />
                       )}
+                      {miniPaneId === "swarm" && (() => {
+                        const swarm = (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? Object.values(swarmsById)[0] ?? null;
+                        return (
+                          <div className="flex min-h-0 flex-1 flex-col justify-between p-2.5 text-[11px]">
+                            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+                              {!swarm ? (
+                                <div className="py-4 text-center text-[var(--text-muted)]">{isZh ? "暂无活跃 Swarm 编排" : "No active swarm"}</div>
+                              ) : (
+                                swarm.workers.slice(0, 6).map((w) => (
+                                  <div key={w.name} className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1">
+                                    <span className="truncate font-mono text-[10.5px] text-[var(--text-primary)]">@{w.name}</span>
+                                    <span className="text-[9.5px] text-[var(--text-muted)]">{w.state}</span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                            <button type="button" onClick={() => restoreMinimizedPane("swarm")} className="mt-1.5 shrink-0 self-end text-[10.5px] font-medium text-[var(--accent-primary)] hover:underline">
+                              {isZh ? "展开 Swarm 面板" : "Open Swarm"}
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>

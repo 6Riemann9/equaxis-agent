@@ -15,6 +15,12 @@ import type {
   PtyExitEvent,
   PtySpawnResult
 } from "../shared/protocol.js";
+import type {
+  ShadowCheckpointDiffResult,
+  ShadowCheckpointListResult,
+  ShadowCheckpointRestoreResult,
+  ShadowCheckpointSnapshotResult
+} from "../shared/rpc/domains/git.js";
 import { killProcessTreeSafe, resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 
 export interface NativeClientOptions {
@@ -634,6 +640,48 @@ export class NativeClient {
     staged?: boolean;
   }): Promise<{ ok: boolean }> {
     return await this.request<{ ok: boolean }>("git.discardHunk", params);
+  }
+
+  /** 创建整仓影子快照（含 untracked 与 Bash 命令副作用） */
+  async checkpointSnapshot(params: {
+    cwd: string;
+    shadowDir?: string;
+    label?: string;
+    maxFileBytes?: number;
+  }): Promise<ShadowCheckpointSnapshotResult> {
+    return await this.request<ShadowCheckpointSnapshotResult>("checkpoint.snapshot", params);
+  }
+
+  /** 按时间倒序列出工作区影子快照元数据 */
+  async checkpointList(params: {
+    cwd: string;
+    shadowDir?: string;
+    limit?: number;
+  }): Promise<ShadowCheckpointListResult> {
+    return await this.request<ShadowCheckpointListResult>("checkpoint.list", params);
+  }
+
+  /** 对比快照与当前工作区或另一快照之间的 Diff */
+  async checkpointDiff(params: {
+    cwd: string;
+    from: string;
+    to?: string;
+    shadowDir?: string;
+    maxDiffBytes?: number;
+    maxFileBytes?: number;
+  }): Promise<ShadowCheckpointDiffResult> {
+    return await this.request<ShadowCheckpointDiffResult>("checkpoint.diff", params);
+  }
+
+  /** 原子恢复工作区至目标影子快照（支持 dryRun） */
+  async checkpointRestore(params: {
+    cwd: string;
+    id: string;
+    dryRun?: boolean;
+    shadowDir?: string;
+    maxFileBytes?: number;
+  }): Promise<ShadowCheckpointRestoreResult> {
+    return await this.request<ShadowCheckpointRestoreResult>("checkpoint.restore", params);
   }
 
   async ptySpawn(params: {

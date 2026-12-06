@@ -1,12 +1,14 @@
 import { create } from "zustand";
 import type {
   ModelDescriptor,
+  PermissionMode,
   RegisteredProjectItem,
   SessionMetaOverride,
   SshHostEntry
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
+import { resolveEffectiveDefaultPermissionMode } from "../lib/permission-defaults";
 import {
   pruneSessionCaches,
   touchSessionAccess,
@@ -26,6 +28,8 @@ import {
   THEME_STORAGE_KEY
 } from "./slices/layout-slice";
 import { createSessionSlice, commitSessionCacheUpdate } from "./slices/session-slice";
+import { createSwarmSlice } from "./slices/swarm-slice";
+import { createTodosSlice } from "./slices/todos-slice";
 import type {
   DesktopSliceCreator,
   DesktopState,
@@ -35,8 +39,11 @@ import type {
   SecondaryPaneId,
   SessionFilter,
   SessionGroupBy,
+  SwarmSlice,
   TerminalTabItem,
-  ThemeMode
+  ThemeMode,
+  TodosSlice,
+  UpdateSessionTaskInput
 } from "./slices/types";
 import { createWorkspaceSlice } from "./slices/workspace-slice";
 
@@ -49,8 +56,11 @@ export type {
   SecondaryPaneId,
   SessionFilter,
   SessionGroupBy,
+  SwarmSlice,
   TerminalTabItem,
-  ThemeMode
+  ThemeMode,
+  TodosSlice,
+  UpdateSessionTaskInput
 };
 
 export {
@@ -68,12 +78,14 @@ let initInFlight: Promise<void> | null = null;
 let listenersBound = false;
 let detachSystemThemeListener: (() => void) | null = null;
 
-/** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session 与 Governance */
+/** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session、Governance、Todos 与 Swarm */
 export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => ({
   ...createLayoutSlice(set, get, store),
   ...createWorkspaceSlice(set, get, store),
   ...createSessionSlice(set, get, store),
   ...createGovernanceSlice(set, get, store),
+  ...createTodosSlice(set, get, store),
+  ...createSwarmSlice(set, get, store),
 
   theme: initialDomVisuals.theme,
   brandTheme: initialDomVisuals.brandTheme,
@@ -141,6 +153,9 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
               void get().refreshProjects();
               const activeId = get().activeSessionId;
               const activePath = get().activeSessionPath;
+              if (activeId) {
+                void get().loadSessionTasks?.(activeId, curCwd || undefined);
+              }
               if (activeId && activePath) {
                 void api
                   .sessionsRead({
@@ -182,6 +197,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         }
 
         const initialCwd = bootstrap.defaultCwd || "";
+        const effectiveSettings = serverSettings ?? get().settings;
         const projCfg = initialCwd
           ? await api.projectConfigGet({ projectPath: initialCwd }).catch(() => null)
           : null;
@@ -189,6 +205,14 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         const defaultModel =
           projectDefaultModel ??
           (models.length > 0 ? { provider: models[0].provider, id: models[0].id } : null);
+        const projectDefaultPermissionMode: PermissionMode | null =
+          projCfg?.defaultPermissionMode || null;
+        const initialPermissionMode = resolveEffectiveDefaultPermissionMode({
+          projectDefaultPermissionMode,
+          globalDefaultPermissionMode: effectiveSettings.code.defaultPermissionMode,
+          sandboxed: Boolean(bootstrap.sandboxed),
+          allowBypassInSandbox: effectiveSettings.code.allowBypassInSandbox
+        });
 
         if (serverSettings) {
           const resolved = applySettingsToDom(serverSettings);
@@ -234,11 +258,23 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           settingsSelectedProject: registeredProjects[0]?.path ?? (initialCwd || null),
           models,
           projectDefaultModel,
+          projectDefaultPermissionMode,
+          permissionMode: initialPermissionMode,
           activeModel: defaultModel,
           sessionMeta: sessionMeta ?? {},
           sshHosts: sshHosts ?? [],
           selectedSshHost: sshHosts?.[0]?.alias ?? null
         });
+
+        if (initialPermissionMode !== "default" && typeof api.setPermissionMode === "function") {
+          await api
+            .setPermissionMode({
+              sessionId: "preview",
+              cwd: initialCwd,
+              mode: initialPermissionMode
+            })
+            .catch(() => undefined);
+        }
 
         if (initialCwd) {
           await get().refreshWorkspace(initialCwd);

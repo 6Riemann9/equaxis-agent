@@ -521,6 +521,8 @@ html.light[data-accent="amber"] {
   .eq-pane-enter,
   .eq-mini-pane-enter,
   .animate-equaxis-pulse,
+  .animate-eq-bee-hover,
+  .animate-eq-bee-wing,
   .eq-mark-thinking .eq-mark-arch-left,
   .eq-mark-thinking .eq-mark-arch-right,
   .eq-mark-thinking .eq-mark-dot-left,
@@ -543,6 +545,8 @@ html[data-motion="reduced"] .eq-backdrop-enter,
 html[data-motion="reduced"] .eq-pane-enter,
 html[data-motion="reduced"] .eq-mini-pane-enter,
 html[data-motion="reduced"] .animate-equaxis-pulse,
+html[data-motion="reduced"] .animate-eq-bee-hover,
+html[data-motion="reduced"] .animate-eq-bee-wing,
 html[data-motion="reduced"] .eq-mark-thinking *,
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,
@@ -618,6 +622,27 @@ kbd,
 
 .animate-equaxis-pulse {
   animation: equaxis-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Swarm 像素小蜜蜂轻量悬浮与振翅动效 */
+@keyframes eqBeeHover {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-1.5px); }
+}
+
+@keyframes eqBeeWing {
+  0%, 100% { transform: translateY(0px) scaleY(1); }
+  50% { transform: translateY(-0.6px) scaleY(0.84); }
+}
+
+.animate-eq-bee-hover {
+  animation: eqBeeHover 1.6s ease-in-out infinite;
+}
+
+.animate-eq-bee-wing {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: eqBeeWing 0.28s steps(2, end) infinite;
 }
 
 /* Markdown & Shiki styling */
