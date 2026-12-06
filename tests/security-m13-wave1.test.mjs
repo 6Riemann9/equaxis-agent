@@ -98,7 +98,8 @@ test("M13-11: .github/dependabot.yml 覆盖 root/desktop npm、cargo 与 github-
     'package-ecosystem: "cargo"',
     'directory: "/crates/equaxis-native"',
     'package-ecosystem: "github-actions"',
-    'interval: "weekly"'
+    'interval: "weekly"',
+    "open-pull-requests-limit: 0"
   ]) {
     assert.ok(raw.includes(needle), `dependabot.yml missing required directive: ${needle}`);
   }

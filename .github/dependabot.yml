@@ -1,10 +1,11 @@
+# 仅保留 GitHub 仓库级 Dependabot Security Updates 自动修复安全 CVE，避免常规大版本升级 PR 刷屏
 version: 2
 updates:
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
       - "security"
@@ -13,7 +14,7 @@ updates:
     directory: "/desktop"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
       - "security"
@@ -22,7 +23,7 @@ updates:
     directory: "/crates/equaxis-native"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
       - "security"
@@ -31,7 +32,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
       - "security"
