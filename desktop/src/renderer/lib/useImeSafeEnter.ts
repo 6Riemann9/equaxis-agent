@@ -1,4 +1,5 @@
-import { useMemo, useRef } from "react";
+import { useCallback, useMemo, useRef } from "react";
+import type React from "react";
 
 export interface ImeKeyEventLike {
   key?: string;
@@ -175,4 +176,38 @@ export function useImeSafeEnter<
       ),
     []
   );
+}
+
+/** 中文/CJK 输入法选词结束后的短暂宽限窗口（毫秒） */
+export const IME_COMPOSITION_GRACE_MS = 80;
+
+/**
+ * 判断键盘事件是否处于 IME 组合态或 `compositionend` 后的短暂宽限窗口内。
+ */
+export function isImeEventActive(
+  event: ImeKeyEventLike | null | undefined,
+  lastCompositionEndAt: number,
+  now: number = Date.now()
+): boolean {
+  if (isImeComposingKeyEvent(event)) return true;
+  return lastCompositionEndAt > 0 && now - lastCompositionEndAt < IME_COMPOSITION_GRACE_MS;
+}
+
+/**
+ * 轻量 `onCompositionEnd` 宽限守卫 Hook：配合列表检索框、快捷表单等不需要完整 Esc-Blur 状态的控件使用。
+ */
+export function useImeCompositionGuard() {
+  const lastCompositionEndRef = useRef(0);
+
+  const onCompositionEnd = useCallback(() => {
+    lastCompositionEndRef.current = Date.now();
+  }, []);
+
+  const isComposingOrGrace = useCallback(
+    (event: ImeKeyEventLike | null | undefined): boolean =>
+      isImeEventActive(event, lastCompositionEndRef.current),
+    []
+  );
+
+  return { onCompositionEnd, isComposingOrGrace };
 }

@@ -102,12 +102,13 @@ export const App: React.FC = () => {
   }, [serverLayoutPresets, syncLayoutPresetsFromSettings, cwd, applyProjectBoundLayoutPreset]);
 
   useEffect(() => {
-    if (!cwd) return;
+    if (!cwd || !serverLayoutPresets) return;
     const key = normalizeProjectPathKey(cwd);
     if (!key || lastAppliedProjectKeyRef.current === key) return;
-    lastAppliedProjectKeyRef.current = key;
-    applyProjectBoundLayoutPreset(cwd);
-  }, [cwd, applyProjectBoundLayoutPreset]);
+    if (applyProjectBoundLayoutPreset(cwd)) {
+      lastAppliedProjectKeyRef.current = key;
+    }
+  }, [cwd, serverLayoutPresets, applyProjectBoundLayoutPreset]);
 
   useEffect(() => {
     const onResize = () => {
@@ -122,9 +123,14 @@ export const App: React.FC = () => {
   // 全局工作台快捷键：按 settings.shortcuts 动态匹配
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const targetEl = e.target as HTMLElement | null;
       if (targetEl?.closest?.('[data-shortcut-recorder="true"]')) return;
+      const isEditable = Boolean(
+        targetEl?.isContentEditable ||
+        (targetEl && ["INPUT", "TEXTAREA", "SELECT"].includes(targetEl.tagName))
+      );
+      if (isEditable && !e.metaKey && !e.ctrlKey && !e.altKey) return;
 
       const state = useDesktopStore.getState();
       const shortcuts = state.settings.shortcuts;
@@ -378,7 +384,15 @@ export const App: React.FC = () => {
             style={{ "--view-enter-y": `${enterDirRef.current}px` } as React.CSSProperties}
             className="eq-view-enter flex min-h-0 flex-1 flex-col overflow-hidden"
           >
-            <Suspense fallback={null}>{renderMainRoute()}</Suspense>
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center bg-[var(--bg-canvas)] text-[12px] text-[var(--text-muted)]">
+                  {locale === "zh" ? "正在加载工作区…" : "Loading view…"}
+                </div>
+              }
+            >
+              {renderMainRoute()}
+            </Suspense>
           </div>
         </main>
 

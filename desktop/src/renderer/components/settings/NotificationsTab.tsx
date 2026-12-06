@@ -45,7 +45,7 @@ export const NotificationsTab: React.FC = () => {
 
   const hasElectronBridge =
     typeof window !== "undefined" &&
-    Boolean((window as unknown as { equaxisDesktop?: unknown }).equaxisDesktop);
+    Boolean(window.equaxis);
 
   const [browserPerm, setBrowserPerm] = useState<string>(() => {
     if (typeof window !== "undefined" && typeof window.Notification === "function") {
@@ -361,10 +361,10 @@ export const NotificationsTab: React.FC = () => {
           data-testid="notifications-test-result"
           className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-[12px] ${
             testResult.errors.length > 0 && !testResult.delivered
-              ? "border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 text-[var(--status-danger)]"
+              ? "border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
               : testResult.errors.length > 0
-                ? "border-amber-500/40 bg-amber-500/10 text-[var(--text-primary)]"
-                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                ? "border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] text-[var(--text-primary)]"
+                : "border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
           }`}
         >
           {testResult.errors.length > 0 && !testResult.delivered ? (

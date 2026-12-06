@@ -25,6 +25,7 @@ import {
   DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT,
   shouldAutoCollapseDiffFile
 } from "../lib/diff-limits";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
@@ -243,32 +244,16 @@ export const ChangesPane: React.FC = () => {
 
   const activeFilePath = selectedFilePath ?? processedFiles[0]?.path ?? null;
 
-  const openDraftForLine = (
-    filePath: string,
-    side: "old" | "new",
-    lineNum: number | null,
-    content: string
-  ) => {
+  const openDraftForLine = (filePath: string, side: "old" | "new", lineNum: number | null, content: string) => {
     if (lineNum === null) return;
-    setDraft({
-      filePath,
-      side,
-      line: lineNum,
-      codeSnippet: content
-    });
+    setDraft({ filePath, side, line: lineNum, codeSnippet: content });
     setCommentBody("");
   };
 
   const submitDraft = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft || !commentBody.trim()) return;
-    addReviewComment({
-      filePath: draft.filePath,
-      side: draft.side,
-      line: draft.line,
-      body: commentBody.trim(),
-      codeSnippet: draft.codeSnippet
-    });
+    addReviewComment({ filePath: draft.filePath, side: draft.side, line: draft.line, body: commentBody.trim(), codeSnippet: draft.codeSnippet });
     setDraft(null);
     setCommentBody("");
   };
@@ -370,6 +355,7 @@ export const ChangesPane: React.FC = () => {
               value={commentBody}
               onChange={(e) => setCommentBody(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposingKeyEvent(e)) return;
                 if (e.key === "Escape") {
                   e.preventDefault();
                   setDraft(null);
@@ -405,12 +391,26 @@ export const ChangesPane: React.FC = () => {
   };
 
   if (gitDiff === null) {
+    const isNonRepo = gitStatus !== null && !gitStatus.isRepo;
     return (
-      <div className="flex h-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-center">
-        <RefreshCw className="mb-2.5 h-6 w-6 animate-spin text-[var(--accent-primary)]/85" />
+      <div className="flex h-full flex-col items-center justify-center gap-2.5 bg-[var(--bg-canvas)] p-6 text-center">
+        <RefreshCw className={`h-6 w-6 text-[var(--accent-primary)]/85 ${refreshing ? "animate-spin" : ""}`} />
         <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-          {isZh ? "正在扫描 Git 变更..." : "Scanning Git changes..."}
+          {isNonRepo
+            ? (isZh ? "当前工作区不是 Git 仓库" : "Workspace is not a Git repository")
+            : refreshing
+              ? (isZh ? "正在扫描 Git 变更..." : "Scanning Git changes...")
+              : (isZh ? "尚未加载 Git 变更" : "Git changes not loaded")}
         </p>
+        {!isNonRepo && !refreshing && (
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]"
+          >
+            {isZh ? "刷新" : "Refresh"}
+          </button>
+        )}
       </div>
     );
   }
@@ -941,7 +941,7 @@ export const ChangesPane: React.FC = () => {
                                       data-testid={`diff-hunk-confirm-btn-${hunk.rawHunkIndex}`}
                                       disabled={isDiscardingHunk}
                                       onClick={() => void handleConfirmDiscardHunk(file.path, hunk)}
-                                      className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20 disabled:opacity-50"
+                                      className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20 disabled:opacity-50"
                                     >
                                       {translate(locale, "diffDiscardHunkConfirm")}
                                     </button>
@@ -961,7 +961,7 @@ export const ChangesPane: React.FC = () => {
                                     disabled={isDiscardingHunk}
                                     onClick={() => setConfirmDiscardHunkKey(hunkKey)}
                                     title={translate(locale, "diffDiscardHunk")}
-                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.2 text-[10px] text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50"
                                   >
                                     <RotateCcw className="h-2.5 w-2.5" />
                                     <span>{translate(locale, "diffDiscardHunk")}</span>

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle, ArrowLeftRight, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Clock,
-  FolderPlus, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
+  FolderPlus, Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
   SplitSquareHorizontal, X
 } from "lucide-react";
 import type { BackgroundApprovalItem, BackgroundSessionTaskItem, DesktopSessionInfo, GitWorktreeInfo, RegisteredProjectItem } from "@shared/protocol";
@@ -451,7 +451,7 @@ export const SessionSidebar: React.FC = () => {
         {!isEditing && (
           <div className="flex shrink-0 items-center gap-0.5">
             {projectPill && <span data-testid={`session-project-pill-${session.id}`} title={session.cwd || projectPill} className="max-w-[78px] shrink-0 truncate rounded bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">{projectPill}</span>}
-            {isExiting && <span className="mr-1 rounded bg-red-500/12 px-1 py-0.5 text-[10px] font-medium text-red-400">{isZh ? "删除中…" : "Deleting…"}</span>}
+            {isExiting && <span className="mr-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">{isZh ? "删除中…" : "Deleting…"}</span>}
             {isSplit && <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />}
             {isPinned && !isRowMenuOpen && !isTeleportOpen && <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)] group-hover:hidden" />}
             <button
@@ -522,7 +522,7 @@ export const SessionSidebar: React.FC = () => {
                   <Icon className={`h-3.5 w-3.5 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
                   <span>{translate(locale, labelKey)}</span>
                 </span>
-                {count > 0 && <span className={`tabular-nums rounded-full px-1.5 py-0.2 font-mono text-[10px] ${warn ? "bg-[var(--status-warn-soft)] font-medium text-[var(--status-warn)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"}`}>{count}</span>}
+                {count > 0 && <span className={`tabular-nums rounded-full px-1.5 py-0.5 font-mono text-[10px] ${warn ? "bg-[var(--status-warn-soft)] font-medium text-[var(--status-warn)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"}`}>{count}</span>}
               </button>
             );
           })}
@@ -536,11 +536,11 @@ export const SessionSidebar: React.FC = () => {
             <button type="button" onClick={() => setBgExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-[var(--text-primary)]">
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bgRunningCount > 0 ? "animate-pulse bg-[var(--accent-primary)]" : bgPendingCount > 0 ? "bg-[var(--status-warn)]" : "bg-[var(--text-muted)]"}`} />
               <span className="truncate">{isZh ? "后台任务" : "Background"}</span>
-              {(backgroundTasks?.managedByHub || hubDaemonManaged) && <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">Hub</span>}
+              {(backgroundTasks?.managedByHub || hubDaemonManaged) && <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">Hub</span>}
             </button>
             <div className="flex shrink-0 items-center gap-1">
-              {bgRunningCount > 0 && <span data-testid="sidebar-bg-running-count" className="tabular-nums rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--accent-primary)]">{isZh ? `运行 ${bgRunningCount}` : `${bgRunningCount} run`}</span>}
-              {bgPendingCount > 0 && <span data-testid="sidebar-bg-pending-count" className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--status-warn)]">{isZh ? `审批 ${bgPendingCount}` : `${bgPendingCount} apr`}</span>}
+              {bgRunningCount > 0 && <span data-testid="sidebar-bg-running-count" className="tabular-nums rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">{isZh ? `运行 ${bgRunningCount}` : `${bgRunningCount} run`}</span>}
+              {bgPendingCount > 0 && <span data-testid="sidebar-bg-pending-count" className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--status-warn)]">{isZh ? `审批 ${bgPendingCount}` : `${bgPendingCount} apr`}</span>}
               {(bgActiveSessions.length > 0 || bgPendingApprovals.length > 0) && (
                 <button type="button" onClick={() => setBgExpanded((v) => !v)} aria-label={isZh ? "展开或折叠后台任务" : "Toggle background tasks"} className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]">{bgExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}</button>
               )}
@@ -625,10 +625,10 @@ export const SessionSidebar: React.FC = () => {
       {/* 多项目会话树与零 padding 水银悬停舞台 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {actionError && (
-          <div data-testid="sidebar-action-error" className="mb-2 flex items-start gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500">
+          <div data-testid="sidebar-action-error" className="mb-2 flex items-start gap-1.5 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 py-1.5 text-[11px] text-[var(--status-danger)]">
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 flex-1 break-all">{actionError}</span>
-            <button type="button" onClick={() => setActionError(null)} aria-label={isZh ? "关闭提示" : "Dismiss"} className="shrink-0 rounded p-0.5 hover:bg-red-500/15"><X className="h-3 w-3" /></button>
+            <button type="button" onClick={() => setActionError(null)} aria-label={isZh ? "关闭提示" : "Dismiss"} className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"><X className="h-3 w-3" /></button>
           </div>
         )}
 
@@ -685,12 +685,12 @@ export const SessionSidebar: React.FC = () => {
                           <div className="flex shrink-0 items-center gap-1">
                             {group.pinned && <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent-primary)]" aria-label={isZh ? "已置顶" : "Pinned"} />}
                             {group.runningCount > 0 && (
-                              <span data-testid={`project-running-badge-${group.key}`} title={isZh ? `${group.runningCount} 个会话运行中` : `${group.runningCount} running`} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-emerald-500">
-                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                              <span data-testid={`project-running-badge-${group.key}`} title={isZh ? `${group.runningCount} 个会话运行中` : `${group.runningCount} running`} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--status-ok-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--status-ok)]">
+                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--status-ok)]" />
                                 {group.runningCount}
                               </span>
                             )}
-                            <span className="tabular-nums shrink-0 rounded-full bg-[var(--bg-canvas)]/75 px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">{group.totalCount}</span>
+                            <span className="tabular-nums shrink-0 rounded-full bg-[var(--bg-canvas)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">{group.totalCount}</span>
                             {isProject ? (
                               <div className={`flex items-center gap-0.5 transition-opacity ${group.isActiveProject || isProjMenuOpen ? "opacity-100" : "opacity-60 group-hover/proj:opacity-100"}`}>
                                 <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} title={isZh ? "在此项目新建会话" : "New session in project"} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"><Plus className="h-3 w-3" /></button>
@@ -786,11 +786,10 @@ export const SessionSidebar: React.FC = () => {
         />
       )}
 
-      {/* 底部全局设置入口 */}
-      <div className="border-t border-[var(--border-subtle)] p-2">
-        <button type="button" onClick={() => useDesktopStore.getState().setSettingsOpen(true)} className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]">
-          <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" /><span>{translate(locale, "settingsLabel")}</span>
-        </button>
+      {/* 底部全局设置与快捷键速查入口 */}
+      <div className="flex items-center gap-1 border-t border-[var(--border-subtle)] p-2">
+        <button type="button" onClick={() => useDesktopStore.getState().setSettingsOpen(true)} className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"><Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" /><span className="truncate">{translate(locale, "settingsLabel")}</span></button>
+        <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => useDesktopStore.getState().setShortcutCheatsheetOpen(true)} title={isZh ? "键盘快捷键速查" : "Keyboard shortcuts"} aria-label={isZh ? "键盘快捷键速查" : "Keyboard shortcuts"} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><Keyboard className="h-3.5 w-3.5" /></button>
       </div>
       <WorktreeExitModal open={Boolean(worktreeExitPrompt)} action={worktreeExitPrompt?.action ?? "archive"} session={worktreeExitPrompt?.session ?? null} worktree={worktreeExitPrompt?.worktree ?? null} mainBranch={worktreeExitPrompt ? resolveMainBranch(worktreeExitPrompt.worktrees) : "main"} onRemoveWorktree={worktreeExitPrompt ? (wt, force) => removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force) : undefined} onClose={() => setWorktreeExitPrompt(null)} />
       <ProjectCreateModal open={projectModalOpen} initialMode="create" switchOnSuccess onClose={() => setProjectModalOpen(false)} />

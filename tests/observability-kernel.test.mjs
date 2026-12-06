@@ -526,6 +526,8 @@ test("harness-panel subscribes to shared TelemetryHub, keeps input metadata-only
 
   for (const h of reliabilityExt.handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
   for (const h of panelExt.handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+  assert.equal(lastWidget, null, "harness-panel defaults to hidden until /harness-panel show");
+  await panelExt.commands.get("harness-panel")?.handler("show", ctx);
 
   const hub = getWorkspaceTelemetryHub(workspace);
   assert.ok(hub, "shared hub must be registered for workspace");
