@@ -1,0 +1,189 @@
+name: bump-pi
+
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      target_version:
+        description: "可选：指定精确目标 Pi 版本（例如 1.8.0）；留空则自动追随 npm latest"
+        required: false
+        type: string
+      base_branch:
+        description: "可选：目标基准分支（默认使用仓库默认分支）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-pi
+  cancel-in-progress: false
+
+jobs:
+  bump-pi:
+    name: Check & Bump @earendil-works/pi-*
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base_branch || github.event.repository.default_branch || 'main' }}
+          token: ${{ secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Check for aligned Pi update
+        id: check
+        shell: bash
+        run: |
+          ARGS=("scripts/bump-pi.mjs" "--check" "--json")
+          if [ -n "${{ inputs.target_version }}" ]; then
+            ARGS+=("--to" "${{ inputs.target_version }}")
+          fi
+          REPORT=$(node "${ARGS[@]}")
+          echo "$REPORT"
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(process.argv[1]);
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `has_update=${Boolean(r.hasUpdate)}\n`);
+            fs.appendFileSync(out, `current_version=${r.currentVersion || ""}\n`);
+            fs.appendFileSync(out, `target_version=${r.targetVersion || ""}\n`);
+          ' "$REPORT"
+
+      - name: Exit early when Pi is already up to date
+        if: steps.check.outputs.has_update != 'true'
+        run: echo "Pi packages are already up to date at ${{ steps.check.outputs.current_version }}."
+
+      - name: Setup Python 3.12 for DAP tests
+        if: steps.check.outputs.has_update == 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install debugpy for core test compatibility
+        if: steps.check.outputs.has_update == 'true'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.equaxis-ci/debugpy-site"
+          python -m pip install --no-cache-dir --target "$HOME/.equaxis-ci/debugpy-site" debugpy
+          echo "PYTHONPATH=$HOME/.equaxis-ci/debugpy-site${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+
+      - name: Bump Pi packages and refresh lockfile
+        if: steps.check.outputs.has_update == 'true'
+        run: node scripts/bump-pi.mjs --to "${{ steps.check.outputs.target_version }}"
+
+      - name: Run check gate
+        if: steps.check.outputs.has_update == 'true'
+        id: gate_check
+        continue-on-error: true
+        run: npm run check
+
+      - name: Run core tests
+        if: steps.check.outputs.has_update == 'true'
+        id: gate_core
+        continue-on-error: true
+        env:
+          EQUAXIS_HUB_PORT: "0"
+        run: npm test
+
+      - name: Run protocol regression
+        if: steps.check.outputs.has_update == 'true'
+        id: gate_protocols
+        continue-on-error: true
+        env:
+          EQUAXIS_HUB_PORT: "0"
+        run: npm run test:protocols
+
+      - name: Run desktop typecheck and tests
+        if: steps.check.outputs.has_update == 'true'
+        id: gate_desktop
+        continue-on-error: true
+        run: |
+          npm --prefix desktop ci --prefer-offline --no-audit --no-fund
+          npm --prefix desktop run typecheck
+          npm --prefix desktop test
+
+      - name: Commit bump branch and open or update PR
+        if: steps.check.outputs.has_update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ inputs.base_branch || github.event.repository.default_branch || 'main' }}
+          CURRENT_VER: ${{ steps.check.outputs.current_version }}
+          TARGET_VER: ${{ steps.check.outputs.target_version }}
+          OUTCOME_CHECK: ${{ steps.gate_check.outcome }}
+          OUTCOME_CORE: ${{ steps.gate_core.outcome }}
+          OUTCOME_PROTOCOLS: ${{ steps.gate_protocols.outcome }}
+          OUTCOME_DESKTOP: ${{ steps.gate_desktop.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH="chore/bump-pi-${TARGET_VER}"
+          TITLE="chore(deps): bump pi packages to ${TARGET_VER}"
+          git config user.name "equaxis-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add package.json package-lock.json
+          if git diff --cached --quiet; then
+            echo "No manifest or lockfile changes to commit."
+            exit 0
+          fi
+          git commit -m "$TITLE"
+          git push origin "$BRANCH" --force-with-lease
+
+          ALL_PASS=true
+          for status in "$OUTCOME_CHECK" "$OUTCOME_CORE" "$OUTCOME_PROTOCOLS" "$OUTCOME_DESKTOP"; do
+            if [ "$status" != "success" ]; then
+              ALL_PASS=false
+            fi
+          done
+
+          BODY_FILE="$(mktemp)"
+          node -e '
+            const fs = require("node:fs");
+            const e = process.env;
+            const body = [
+              `自动化 Pi 内核升级提案：**\`${e.CURRENT_VER}\` -> \`${e.TARGET_VER}\`**`,
+              "",
+              "### 变更包清单",
+              `- \`@earendil-works/pi-coding-agent\`: \`${e.TARGET_VER}\``,
+              `- \`@earendil-works/pi-ai\`: \`${e.TARGET_VER}\``,
+              `- \`@earendil-works/pi-tui\`: \`${e.TARGET_VER}\``,
+              "",
+              "### 预检结果（Runner: ubuntu-latest）",
+              "| 检查项 | 状态 |",
+              "| --- | --- |",
+              `| \`npm run check\` | \`${e.OUTCOME_CHECK}\` |`,
+              `| \`npm test\` | \`${e.OUTCOME_CORE}\` |`,
+              `| \`npm run test:protocols\` | \`${e.OUTCOME_PROTOCOLS}\` |`,
+              `| Desktop typecheck & test | \`${e.OUTCOME_DESKTOP}\` |`,
+              ""
+            ].join("\n");
+            fs.writeFileSync(process.argv[1], body, "utf8");
+          ' "$BODY_FILE"
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file "$BODY_FILE"
+            if [ "$ALL_PASS" = "true" ]; then
+              gh pr ready "$EXISTING_PR" || true
+            fi
+          else
+            if [ "$ALL_PASS" = "true" ]; then
+              gh pr create --base "$BASE_BRANCH" --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE"
+            else
+              gh pr create --draft --base "$BASE_BRANCH" --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE"
+            fi
+          fi

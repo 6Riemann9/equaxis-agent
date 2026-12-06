@@ -17,6 +17,7 @@ import {
   translateEquaxisPromptArgs
 } from "../src/cli-subcommands.mjs";
 import { runProductizationCommand } from "../src/productization.mjs";
+import { loadBuiltinCatalog } from "../src/model-slots.mjs";
 import { runSetup } from "../scripts/setup.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -315,9 +316,12 @@ test("I4: scripts/equaxis.mjs 启动 RPC 时对已登录 auth.json 用户不输�
   });
 
   // 未设定 PI_CODING_AGENT_DIR 时，equaxis model main 默认写入 <home>/.pi/agent/settings.json（与 Desktop 对齐）
+  const anthropicCatalog = loadBuiltinCatalog().get("anthropic");
+  const anthropicModelId = anthropicCatalog ? [...anthropicCatalog.keys()][0] : null;
+  assert.ok(anthropicModelId, "builtin anthropic catalog must contain at least one model");
   const setOut = execFileSync(
     process.execPath,
-    [cliPath, "model", "main", "anthropic", "claude-sonnet-4-5", "--json"],
+    [cliPath, "model", "main", "anthropic", anthropicModelId, "--json"],
     { cwd: workspace, env, encoding: "utf8", windowsHide: true }
   );
   const setRes = JSON.parse(setOut);

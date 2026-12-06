@@ -328,7 +328,7 @@ function loadAllWorkflows() {
 
 test("all GitHub workflows declare bounded timeout-minutes, minimal top-level permissions, and concurrency", () => {
   const workflows = loadAllWorkflows();
-  assert.deepEqual(Object.keys(workflows), ["pr.yml", "release.yml", "verify.yml"]);
+  assert.deepEqual(Object.keys(workflows), ["bump-pi.yml", "pr.yml", "release.yml", "verify.yml"]);
 
   for (const [fileName, wf] of Object.entries(workflows)) {
     assert.ok(wf.name, `${fileName} must declare workflow name`);
@@ -338,8 +338,8 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
     }
 
     assert.ok(wf.concurrency?.group, `${fileName} must declare concurrency.group`);
-    if (fileName === "release.yml") {
-      assert.equal(wf.concurrency["cancel-in-progress"], "false", "release.yml must not cancel in-progress releases");
+    if (fileName === "release.yml" || fileName === "bump-pi.yml") {
+      assert.equal(wf.concurrency["cancel-in-progress"], "false", `${fileName} must not cancel in-progress runs`);
     } else {
       assert.equal(wf.concurrency["cancel-in-progress"], "true", `${fileName} must set cancel-in-progress: true`);
     }
@@ -355,11 +355,20 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
       if (job.permissions && typeof job.permissions === "object") {
         for (const [scope, access] of Object.entries(job.permissions)) {
           if (access === "write") {
-            assert.equal(fileName, "release.yml", `only release.yml publishing jobs may request write permission (${fileName}:${job.id}.${scope})`);
-            assert.ok(
-              job.id === "publish-release" || job.id === "publish-npm",
-              `unexpected write permission on ${fileName}:${job.id}.${scope}`
-            );
+            if (fileName === "release.yml") {
+              assert.ok(
+                job.id === "publish-release" || job.id === "publish-npm",
+                `unexpected write permission on ${fileName}:${job.id}.${scope}`
+              );
+            } else if (fileName === "bump-pi.yml") {
+              assert.equal(job.id, "bump-pi", `unexpected write permission on ${fileName}:${job.id}.${scope}`);
+              assert.ok(
+                scope === "contents" || scope === "pull-requests",
+                `unexpected write permission scope on ${fileName}:${job.id}.${scope}`
+              );
+            } else {
+              assert.fail(`only release.yml and bump-pi.yml publishing jobs may request write permission (${fileName}:${job.id}.${scope})`);
+            }
           }
         }
       }
