@@ -42,12 +42,8 @@ import {
 import { getDesktopClient } from "../../lib/client";
 import { translate } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
-import {
-  SegmentedControl,
-  SettingRow,
-  SettingSection,
-  ToggleSwitch
-} from "./SettingsPrimitives";
+import { SegmentedControl, SettingRow, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
+import { StartupTraceSection } from "./StartupTraceSection";
 import { SystemUpdateSection } from "./SystemUpdateSection";
 import { VoiceSettingsSection } from "./VoiceSettingsSection";
 
@@ -1573,6 +1569,7 @@ export const DeveloperTab: React.FC = () => {
           }
         />
       </SettingSection>
+      <StartupTraceSection isZh={isZh} />
     </div>
   );
 };
