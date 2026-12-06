@@ -8,6 +8,8 @@ import { enHooks } from "./hooks";
 import { enPreview } from "./preview";
 import { enProjects } from "./projects";
 import { enSettings } from "./settings";
+import { enSxSettings } from "./sx-settings";
+import { enSxSidebar } from "./sx-sidebar";
 import { enWorkspace } from "./workspace";
 import type { zhMessages } from "../zh";
 
@@ -21,6 +23,8 @@ export const enMessages = {
   ...enPreview,
   ...enHooks,
   ...enSettings,
+  ...enSxSettings,
+  ...enSxSidebar,
   ...enProjects,
   ...enEvalBench
 } as const satisfies Record<keyof typeof zhMessages, string>;
@@ -36,5 +40,7 @@ export {
   enPreview,
   enProjects,
   enSettings,
+  enSxSettings,
+  enSxSidebar,
   enWorkspace
 };

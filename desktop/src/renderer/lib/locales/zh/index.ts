@@ -8,6 +8,8 @@ import { zhHooks } from "./hooks";
 import { zhPreview } from "./preview";
 import { zhProjects } from "./projects";
 import { zhSettings } from "./settings";
+import { zhSxSettings } from "./sx-settings";
+import { zhSxSidebar } from "./sx-sidebar";
 import { zhWorkspace } from "./workspace";
 
 export const zhMessages = {
@@ -20,6 +22,8 @@ export const zhMessages = {
   ...zhPreview,
   ...zhHooks,
   ...zhSettings,
+  ...zhSxSettings,
+  ...zhSxSidebar,
   ...zhProjects,
   ...zhEvalBench
 } as const;
@@ -35,5 +39,7 @@ export {
   zhPreview,
   zhProjects,
   zhSettings,
+  zhSxSettings,
+  zhSxSidebar,
   zhWorkspace
 };
