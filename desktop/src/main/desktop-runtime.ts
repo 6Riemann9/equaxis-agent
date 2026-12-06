@@ -26,6 +26,7 @@ import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-ru
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
 import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
 import { EquaxisServices } from "./equaxis-services.js";
+import { readEvalBenchSnapshot, runMultiModelCompare, type EvalBenchLiveRunner, type ModelCompareRunner } from "./model-eval-service.js";
 import { getDesktopWorkspaceTrustStatus, setDesktopWorkspaceTrust } from "./workspace-trust-service.js";
 import { NativeClient } from "./native-client.js";
 import type { NotificationTestTarget } from "./notifications-service.js";
@@ -62,6 +63,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   private readonly notificationDispatcher = new AgentNotificationDispatcher();
   private readonly swarmClientPool: swarmOps.SwarmOpsContext["clientPool"] = new Map();
   private readonly pickDirectoryImpl?: () => Promise<string | null>;
+  private readonly modelCompareRunner?: ModelCompareRunner;
+  private readonly evalBenchLiveRunner?: EvalBenchLiveRunner;
   private readonly agentEventUnsubscribe: () => void;
   private readonly startupTracer: StartupTracer;
   private readonly contexts: ReturnType<typeof createDesktopContextBuilders>;
@@ -74,6 +77,8 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.repoRoot = this.paths.repoRoot;
     this.defaultCwd = this.paths.defaultCwd;
     this.pickDirectoryImpl = options.pickDirectoryImpl;
+    this.modelCompareRunner = options.modelCompareRunner;
+    this.evalBenchLiveRunner = options.evalBenchLiveRunner;
     this.startupTracer = options.startupTracer ?? defaultStartupTracer;
     this.teleportService =
       options.teleportService ??
@@ -630,24 +635,20 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await settingsOps.settingsVoiceTranscribeOperation(this.contexts.getSettingsOpsContext(), params);
   }
 
-  async modelsConfigGet(params: { cwd: string }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsConfigGetOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsConfigGet = (params: { cwd: string }) => settingsOps.modelsConfigGetOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsProviderUpsert = (params: { cwd: string; provider: P.ModelProviderUpsertInput }) => settingsOps.modelsProviderUpsertOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsProviderDelete = (params: { cwd: string; providerId: string }) => settingsOps.modelsProviderDeleteOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsSlotUpdate = (params: { cwd: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }) => settingsOps.modelsSlotUpdateOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsProviderTest = (params: P.ModelConnectionTestInput) => settingsOps.modelsProviderTestOperation(this.contexts.getSettingsOpsContext(), params);
+
+  async modelsCompare(params: P.MultiModelCompareInput): Promise<P.MultiModelCompareResult> {
+    const cwd = this.assertAuthorizedWorkspace(params?.cwd);
+    return await runMultiModelCompare({ ...params, cwd }, { repoRoot: this.repoRoot, modelRunner: this.modelCompareRunner });
   }
 
-  async modelsProviderUpsert(params: { cwd: string; provider: P.ModelProviderUpsertInput }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsProviderUpsertOperation(this.contexts.getSettingsOpsContext(), params);
-  }
-
-  async modelsProviderDelete(params: { cwd: string; providerId: string }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsProviderDeleteOperation(this.contexts.getSettingsOpsContext(), params);
-  }
-
-  async modelsSlotUpdate(params: { cwd: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsSlotUpdateOperation(this.contexts.getSettingsOpsContext(), params);
-  }
-
-  async modelsProviderTest(params: P.ModelConnectionTestInput): Promise<P.ModelConnectionTestResult> {
-    return await settingsOps.modelsProviderTestOperation(this.contexts.getSettingsOpsContext(), params);
+  async evalBenchSnapshot(params?: { cwd?: string; runLive?: boolean }): Promise<P.EvalBenchSnapshotResult> {
+    const cwd = params?.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : this.defaultCwd;
+    return await readEvalBenchSnapshot({ cwd, repoRoot: this.repoRoot, runLive: Boolean(params?.runLive), runLiveImpl: this.evalBenchLiveRunner });
   }
 
   async projectsList(): Promise<P.RegisteredProjectItem[]> {
@@ -788,23 +789,13 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await this.browserManager.clearProfile();
   }
 
-  async tasksGet(params: P.TaskGraphSnapshotResult extends never ? never : Parameters<DesktopRpcApi["tasksGet"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksGetOperation(
-      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
-      params
-    );
+  private getTasksOpsContext(): tasksOps.TasksOpsContext {
+    return { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth };
   }
 
-  async tasksUpdate(params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksUpdateOperation(
-      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
-      params
-    );
-  }
-
-  async tasksClear(params: Parameters<DesktopRpcApi["tasksClear"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksClearOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
-  }
+  tasksGet = (params: Parameters<DesktopRpcApi["tasksGet"]>[0]) => tasksOps.tasksGetOperation(this.getTasksOpsContext(), params);
+  tasksUpdate = (params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]) => tasksOps.tasksUpdateOperation(this.getTasksOpsContext(), params);
+  tasksClear = (params: Parameters<DesktopRpcApi["tasksClear"]>[0]) => tasksOps.tasksClearOperation(this.getTasksOpsContext(), params);
 
   private getCheckpointOpsContext(): checkpointOps.CheckpointOpsContext {
     return { repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth };

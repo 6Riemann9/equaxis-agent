@@ -110,3 +110,109 @@ export interface ModelConnectionTestResult {
   message: string;
   discoveredModels: string[];
 }
+
+export interface MultiModelCompareTarget {
+  provider: string;
+  model: string;
+  label?: string;
+}
+
+export interface MultiModelCompareInput {
+  cwd: string;
+  prompt: string;
+  targets: MultiModelCompareTarget[];
+  systemPrompt?: string;
+  timeoutMs?: number;
+}
+
+export interface ModelCompareBaselineDiff {
+  baselineKey: string;
+  wordOverlapPct: number;
+  lineOverlapPct: number;
+  firstDiffSnippet: string | null;
+  identical: boolean;
+}
+
+export interface ModelCompareEntryResult {
+  provider: string;
+  model: string;
+  targetKey: string;
+  ok: boolean;
+  ttftMs: number | null;
+  totalMs: number;
+  outputTokens: number;
+  tokensPerSec: number;
+  estimatedUsd: number;
+  output: string;
+  error?: string;
+  diffFromBaseline?: ModelCompareBaselineDiff;
+}
+
+export interface ModelComparePairDiff {
+  leftKey: string;
+  rightKey: string;
+  wordOverlapPct: number;
+  lineOverlapPct: number;
+  identical: boolean;
+  firstDiffSnippet: string | null;
+}
+
+export interface MultiModelCompareDiffSummary {
+  baselineKey: string | null;
+  allIdentical: boolean;
+  avgWordOverlapPct: number;
+  avgLineOverlapPct: number;
+  firstDiffSnippet: string | null;
+  pairs: ModelComparePairDiff[];
+}
+
+export interface MultiModelCompareResult {
+  ok: boolean;
+  prompt: string;
+  startedAt: string;
+  totalDurationMs: number;
+  results: ModelCompareEntryResult[];
+  diffSummary: MultiModelCompareDiffSummary;
+  diffMatrix: ModelComparePairDiff[];
+}
+
+export interface EvalBenchSuiteMetrics {
+  suite: string;
+  caseCount: number;
+  passed: number;
+  failed: number;
+  FP: number;
+  FN: number;
+  precision: number;
+  recall: number;
+  passRatePct: number;
+  durationMs?: number;
+  ok?: boolean;
+}
+
+export interface EvalBenchSummary {
+  totalSuites: number;
+  passedSuites: number;
+  totalChecks: number;
+  passedChecks: number;
+  score: number;
+}
+
+export interface EvalBenchLiveReport {
+  ok: boolean;
+  generatedAt: string;
+  durationMs: number;
+  summary: EvalBenchSummary;
+  suites: EvalBenchSuiteMetrics[];
+  error?: string;
+}
+
+export interface EvalBenchSnapshotResult {
+  ok: boolean;
+  baselinePath: string;
+  generatedAt: string | null;
+  summary: EvalBenchSummary;
+  suites: EvalBenchSuiteMetrics[];
+  liveReport?: EvalBenchLiveReport | null;
+  error?: string;
+}
