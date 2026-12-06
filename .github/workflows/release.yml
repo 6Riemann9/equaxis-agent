@@ -29,11 +29,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
           cache: npm
@@ -41,12 +41,12 @@ jobs:
             package-lock.json
             desktop/package-lock.json
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
       - name: Cache pip packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-debugpy-${{ hashFiles('.github/workflows/release.yml') }}
@@ -138,7 +138,7 @@ jobs:
           node scripts/generate-sbom.mjs --verify "release-assets/equaxis-agent-${VERSION}.cdx.json" --target npm
           ls -lh release-assets
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-npm-tarball
           path: |
@@ -176,12 +176,12 @@ jobs:
             rustTarget: universal
             crossCompile: "true"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           workspaces: crates/equaxis-native -> target
@@ -252,7 +252,7 @@ jobs:
           console.log(`Staged ${dst} (${fs.statSync(dst).size} bytes)`);
           EOF
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.asset }}
@@ -324,12 +324,12 @@ jobs:
               desktop/release/*.cdx.json
             artifactName: release-desktop-linux
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           node-version: 24
@@ -338,7 +338,7 @@ jobs:
             package-lock.json
             desktop/package-lock.json
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.nativeAsset }}
@@ -373,7 +373,7 @@ jobs:
 
       - name: Cache Electron & electron-builder
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ${{ matrix.electronCache }}
@@ -587,7 +587,7 @@ jobs:
           node scripts/generate-sbom.mjs --verify "desktop/release/equaxis-desktop-${VERSION}.cdx.json" --target desktop
           ls -lh desktop/release/*.cdx.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.artifactName }}
@@ -606,11 +606,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-artifacts-raw
 
@@ -794,7 +794,7 @@ jobs:
 
       - name: Attest build provenance for installers, native binaries, tarball & SBOMs
         if: ${{ !inputs.skip_macos }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             release-assets/*.exe
@@ -807,7 +807,7 @@ jobs:
 
       - name: Attest build provenance for installers, native binaries, tarball & SBOMs (skip macOS)
         if: ${{ inputs.skip_macos }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             release-assets/*.exe
@@ -858,12 +858,12 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-npm-tarball
           path: release-assets
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
           registry-url: "https://registry.npmjs.org"

@@ -29,15 +29,25 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    env:
+      HAS_BUMP_PI_APP_TOKEN: ${{ secrets.BUMP_PI_APP_ID != '' && secrets.BUMP_PI_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Generate optional GitHub App token
+        id: app-token
+        if: env.HAS_BUMP_PI_APP_TOKEN == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.BUMP_PI_APP_ID }}
+          private-key: ${{ secrets.BUMP_PI_APP_PRIVATE_KEY }}
+
       - name: Checkout base branch
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.base_branch || github.event.repository.default_branch || 'main' }}
-          token: ${{ secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token || secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
           cache: npm
@@ -46,10 +56,12 @@ jobs:
       - name: Check for aligned Pi update
         id: check
         shell: bash
+        env:
+          INPUT_TARGET_VERSION: ${{ inputs.target_version }}
         run: |
           ARGS=("scripts/bump-pi.mjs" "--check" "--json")
-          if [ -n "${{ inputs.target_version }}" ]; then
-            ARGS+=("--to" "${{ inputs.target_version }}")
+          if [ -n "$INPUT_TARGET_VERSION" ]; then
+            ARGS+=("--to" "$INPUT_TARGET_VERSION")
           fi
           REPORT=$(node "${ARGS[@]}")
           echo "$REPORT"
@@ -64,11 +76,14 @@ jobs:
 
       - name: Exit early when Pi is already up to date
         if: steps.check.outputs.has_update != 'true'
-        run: echo "Pi packages are already up to date at ${{ steps.check.outputs.current_version }}."
+        shell: bash
+        env:
+          CURRENT_VER: ${{ steps.check.outputs.current_version }}
+        run: echo "Pi packages are already up to date at ${CURRENT_VER}."
 
       - name: Setup Python 3.12 for DAP tests
         if: steps.check.outputs.has_update == 'true'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
@@ -82,50 +97,72 @@ jobs:
 
       - name: Bump Pi packages and refresh lockfile
         if: steps.check.outputs.has_update == 'true'
-        run: node scripts/bump-pi.mjs --to "${{ steps.check.outputs.target_version }}"
+        shell: bash
+        env:
+          TARGET_VER: ${{ steps.check.outputs.target_version }}
+        run: node scripts/bump-pi.mjs --to "$TARGET_VER"
 
       - name: Run check gate
         if: steps.check.outputs.has_update == 'true'
         id: gate_check
-        continue-on-error: true
-        run: npm run check
+        shell: bash
+        run: |
+          if npm run check; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run core tests
         if: steps.check.outputs.has_update == 'true'
         id: gate_core
-        continue-on-error: true
+        shell: bash
         env:
           EQUAXIS_HUB_PORT: "0"
-        run: npm test
+        run: |
+          if npm test; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run protocol regression
         if: steps.check.outputs.has_update == 'true'
         id: gate_protocols
-        continue-on-error: true
+        shell: bash
         env:
           EQUAXIS_HUB_PORT: "0"
-        run: npm run test:protocols
+        run: |
+          if npm run test:protocols; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run desktop typecheck and tests
         if: steps.check.outputs.has_update == 'true'
         id: gate_desktop
-        continue-on-error: true
+        shell: bash
+        env:
+          EQUAXIS_HUB_PORT: "0"
         run: |
-          npm --prefix desktop ci --prefer-offline --no-audit --no-fund
-          npm --prefix desktop run typecheck
-          npm --prefix desktop test
+          if npm --prefix desktop ci --prefer-offline --no-audit --no-fund && npm --prefix desktop run typecheck && npm --prefix desktop test; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Commit bump branch and open or update PR
         if: steps.check.outputs.has_update == 'true'
         env:
-          GH_TOKEN: ${{ secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}
           BASE_BRANCH: ${{ inputs.base_branch || github.event.repository.default_branch || 'main' }}
           CURRENT_VER: ${{ steps.check.outputs.current_version }}
           TARGET_VER: ${{ steps.check.outputs.target_version }}
-          OUTCOME_CHECK: ${{ steps.gate_check.outcome }}
-          OUTCOME_CORE: ${{ steps.gate_core.outcome }}
-          OUTCOME_PROTOCOLS: ${{ steps.gate_protocols.outcome }}
-          OUTCOME_DESKTOP: ${{ steps.gate_desktop.outcome }}
+          OUTCOME_CHECK: ${{ steps.gate_check.outputs.status }}
+          OUTCOME_CORE: ${{ steps.gate_core.outputs.status }}
+          OUTCOME_PROTOCOLS: ${{ steps.gate_protocols.outputs.status }}
+          OUTCOME_DESKTOP: ${{ steps.gate_desktop.outputs.status }}
         shell: bash
         run: |
           set -euo pipefail
@@ -135,13 +172,13 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git checkout -B "$BRANCH"
-          git add package.json package-lock.json
-          if git diff --cached --quiet; then
-            echo "No manifest or lockfile changes to commit."
-            exit 0
-          fi
-          git commit -m "$TITLE"
-          git push origin "$BRANCH" --force-with-lease
+          STAGE_PATHS=(package.json package-lock.json)
+          for candidate in README.md README.zh-CN.md docs .pi/extensions/contracts.json; do
+            if [ -e "$candidate" ]; then
+              STAGE_PATHS+=("$candidate")
+            fi
+          done
+          git add -- "${STAGE_PATHS[@]}"
 
           ALL_PASS=true
           for status in "$OUTCOME_CHECK" "$OUTCOME_CORE" "$OUTCOME_PROTOCOLS" "$OUTCOME_DESKTOP"; do
@@ -150,7 +187,20 @@ jobs:
             fi
           done
 
+          if git diff --cached --quiet; then
+            echo "No manifest, lockfile, or documentation changes to commit."
+            if [ "$ALL_PASS" != "true" ]; then
+              echo "ERROR: Pi bump verification failed without staged changes (check=${OUTCOME_CHECK}, core=${OUTCOME_CORE}, protocols=${OUTCOME_PROTOCOLS}, desktop=${OUTCOME_DESKTOP})." >&2
+              exit 1
+            fi
+            exit 0
+          fi
+
+          git commit -m "$TITLE"
+          git push origin "$BRANCH" --force-with-lease
+
           BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"' EXIT
           node -e '
             const fs = require("node:fs");
             const e = process.env;
@@ -174,16 +224,28 @@ jobs:
             fs.writeFileSync(process.argv[1], body, "utf8");
           ' "$BODY_FILE"
 
+          if [ "$ALL_PASS" != "true" ]; then
+            gh label create "needs-attention" --color "D93F0B" --description "Automated update requires manual attention" --force || true
+          fi
+
           EXISTING_PR=$(gh pr list --head "$BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING_PR" ]; then
-            gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file "$BODY_FILE"
             if [ "$ALL_PASS" = "true" ]; then
+              gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file "$BODY_FILE" --remove-label "needs-attention" || true
               gh pr ready "$EXISTING_PR" || true
+            else
+              gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file "$BODY_FILE" --add-label "needs-attention"
+              gh pr ready --undo "$EXISTING_PR" || true
             fi
           else
             if [ "$ALL_PASS" = "true" ]; then
               gh pr create --base "$BASE_BRANCH" --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE"
             else
-              gh pr create --draft --base "$BASE_BRANCH" --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE"
+              gh pr create --draft --base "$BASE_BRANCH" --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE" --label "needs-attention"
             fi
+          fi
+
+          if [ "$ALL_PASS" != "true" ]; then
+            echo "ERROR: Pi bump verification failed (check=${OUTCOME_CHECK}, core=${OUTCOME_CORE}, protocols=${OUTCOME_PROTOCOLS}, desktop=${OUTCOME_DESKTOP}); PR marked draft with needs-attention." >&2
+            exit 1
           fi
