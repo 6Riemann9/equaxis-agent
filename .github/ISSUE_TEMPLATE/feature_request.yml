@@ -1,0 +1,43 @@
+name: Feature Request
+description: Propose a new capability, developer workflow, or Desktop / CLI enhancement for Equaxis
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Component
+      options:
+        - CLI / TUI 2.0
+        - Equaxis Desktop
+        - Microkernel Packages (#protocol / #sandbox / #memory / #observability)
+        - Governance / Policy / Sandbox
+        - Swarm / Companion / Task Graph
+        - Extensions / Hooks / MCP
+        - Documentation / Developer Experience
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: Describe the workflow gap or friction you are trying to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work from a user or extension author's perspective?
+    validations:
+      required: true
+  - type: textarea
+    id: security-notes
+    attributes:
+      label: Governance, Sandbox & Compatibility Impact
+      description: Does this touch policy boundaries, sandbox tiers, `.pi/equaxis.schema.json`, or Pi kernel compatibility?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Additional Context
+      description: Any other workarounds, CLI flags, or design references.

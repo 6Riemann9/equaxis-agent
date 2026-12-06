@@ -36,36 +36,37 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and depende
 | `crates/equaxis-native/` | Rust native engine (`equaxis-native`) over stdio NDJSON-RPC (index, Git, PTY, path guard, Windows AppContainer / Restricted Token sandbox) |
 | `scripts/` | CLI entry (`scripts/equaxis.mjs`), setup, doctor, SBOM, version bump, benchmarks |
 | `tests/` & `desktop/tests/` | Node test suites (`tests/*.test.mjs`, `desktop/tests/*.test.mjs`) and Playwright Electron E2E |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [Sandbox](docs/SANDBOX.md), [Policy](docs/POLICY.md), [Memory](docs/MEMORY.md), [Provider](docs/PROVIDER.md), [Release Engineering](docs/RELEASE_ENGINEERING.md), [Windows Matrix](docs/WINDOWS_REGRESSION_MATRIX.md) |
+| `docs/` | [Install](docs/INSTALL.md), [Quickstart](docs/QUICKSTART.md), [CLI Reference](docs/CLI_REFERENCE.md), [Config Reference](docs/CONFIG_REFERENCE.md), [Architecture](docs/ARCHITECTURE.md), [Sandbox](docs/SANDBOX.md), [Policy](docs/POLICY.md), [Desktop Guide](docs/DESKTOP_GUIDE.md), [Swarm & Todos](docs/SWARM_AND_TODOS.md), [Hooks & MCP](docs/HOOKS_AND_MCP.md), [Extension Dev & Compatibility](docs/EXTENSION_COMPATIBILITY.md), [Release Engineering](docs/RELEASE_ENGINEERING.md), [Windows Matrix](docs/WINDOWS_REGRESSION_MATRIX.md) |
 
 ## Verification loop
 
 Run the verification gates before pushing:
 
 ```bash
-# 1. Static checks (types, arch DAG, spawn hygiene, Pi lockfile alignment, error visibility, file size)
+# 1. Static checks (types, arch DAG, spawn hygiene, Pi lockfile alignment, error visibility, file size, docs drift)
 npm run check
 
-# 2. Root Node test suite
-npm test
+# 2. Core check + Node test suite combined
+npm run verify
 
-# 3. Protocol & governance gates
+# 3. Protocol & governance gates + offline evaluation benchmark
 npm run test:protocols
-
-# 4. Offline evaluation benchmark
 npm run eval:bench -- --json
 
-# 5. Desktop typecheck & tests (plus Rust native tests via npm run desktop:test)
-npm --prefix desktop run typecheck
-npm --prefix desktop test
-# Or run all three (cargo test + desktop typecheck + desktop test):
+# 4. Rust native tests + Desktop typecheck & tests
 npm run desktop:test
 
-# 6. Doctor should stay READY
+# 5. End-to-end Desktop bridge + equaxis-native smoke test
+npm run smoke:desktop
+
+# 6. Regenerate CLI / Config docs when changing subcommands, profiles, or schema defaults
+npm run docs:gen
+
+# 7. Doctor should stay READY
 npm run doctor
 ```
 
-`npm run verify:full` runs `npm run check && npm test && npm run test:protocols`.
+`npm run verify` runs `npm run check && npm test`; `npm run verify:full` adds `npm run test:protocols`.
 
 Notes for contributors:
 
@@ -105,7 +106,8 @@ This repository follows [Conventional Commits](https://www.conventionalcommits.o
 
 ## Reporting issues
 
-- Bugs: use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.md) — include the
-  exact reproduction, environment, and `npm run doctor` output.
+- Bugs: use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.yml) — include the
+  exact reproduction, environment, and `npm run doctor` (or redacted `equaxis diagnostics`) output.
+- Feature requests: use the [feature request template](.github/ISSUE_TEMPLATE/feature_request.yml).
 - Security vulnerabilities: **do not open a public issue** — see [SECURITY.md](SECURITY.md).
 - Questions: see [SUPPORT.md](SUPPORT.md).

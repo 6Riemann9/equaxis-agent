@@ -1,0 +1,24 @@
+# Default code owner across the Equaxis repository
+*                                       @6Riemann9
+
+# Microkernel boundary packages
+/packages/protocol/                     @6Riemann9
+/packages/sandbox/                      @6Riemann9
+/packages/memory/                       @6Riemann9
+/packages/observability/                @6Riemann9
+
+# Governance, policy, and CLI security surfaces
+/src/policy*                            @6Riemann9
+/src/shell-*                            @6Riemann9
+/src/hooks-engine.mjs                   @6Riemann9
+/src/hub-daemon*                        @6Riemann9
+/.pi/extensions/contracts.json          @6Riemann9
+
+# Native engine and Electron Desktop workbench
+/crates/equaxis-native/                 @6Riemann9
+/desktop/                               @6Riemann9
+
+# Community governance, CI, and release security
+/.github/                               @6Riemann9
+/SECURITY.md                            @6Riemann9
+/docs/RELEASE_ENGINEERING.md            @6Riemann9

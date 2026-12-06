@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Reporting)
+    url: https://github.com/6Riemann9/equaxis-agent/security/advisories/new
+    about: Do NOT open a public issue for security bugs. Report privately via GitHub Private Vulnerability Reporting.
+  - name: Troubleshooting & Docs
+    url: https://github.com/6Riemann9/equaxis-agent/blob/main/docs/TROUBLESHOOTING.md
+    about: Check diagnostic guides for auth.json, Windows sandbox, Hub Daemon ports, and common runtime errors before filing an issue.

@@ -1,0 +1,70 @@
+name: Bug Report
+description: Report a bug in Equaxis CLI, TUI 2.0, Desktop workbench, Hub Daemon, Sandbox, or Extensions
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, **stop** and use GitHub Private Vulnerability Reporting instead (`SECURITY.md`).
+        Make sure no raw secrets, API keys, or `auth.json` tokens are pasted below.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Equaxis Surface
+      description: Which component is affected?
+      options:
+        - CLI / TUI 2.0
+        - Equaxis Desktop (Electron)
+        - Self-Hosted Hub Daemon
+        - Companion / Swarm
+        - OS Sandbox / equaxis-native
+        - Extensions / Hooks / MCP
+        - Packaging / Installer / Auto-Updater
+    validations:
+      required: true
+  - type: input
+    id: equaxis-version
+    attributes:
+      label: Equaxis & Node.js Version
+      description: Run `equaxis --version` and `node -v` (requires Node.js >= 22.19.0)
+      placeholder: "e.g., Equaxis 1.5.0 / Node v22.19.0 / Pi 1.8.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 11 (ARM64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (Ubuntu / Debian)
+        - Linux (Other / Container)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, runtime profile (`raw`/`minimal`/`standard`/`full`), and minimal non-sensitive config if relevant.
+      placeholder: |
+        1. Run `equaxis --profile standard`
+        2. Execute `/sandbox` or tool call ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor-output
+    attributes:
+      label: Output of `equaxis doctor` (or redacted diagnostics)
+      description: Paste `equaxis doctor --json` or redacted logs (remember to scrub any tokens or private paths).
+      render: text
