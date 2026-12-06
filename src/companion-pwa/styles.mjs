@@ -219,10 +219,64 @@ export const PWA_STYLES = `  :root {
   .diff {
     margin-top: 8px; background: var(--sunken); border: 1px solid var(--line-soft);
     border-radius: 12px; padding: 10px 12px; font-family: var(--mono);
-    font-size: 12.5px; line-height: 1.5; max-height: 260px; overflow: auto;
-    white-space: pre-wrap; color: var(--ink-soft);
+    font-size: 12.5px; line-height: 1.5; max-height: 360px; overflow: auto;
+    color: var(--ink-soft);
   }
   .diff .a { color: var(--ok); } .diff .r { color: var(--bad); } .diff .c { color: var(--faint); }
+  .hdiff-root { display: grid; gap: 10px; min-width: 0; }
+  .hdiff-file {
+    background: var(--card); border: 1px solid var(--line-soft);
+    border-radius: 11px; overflow: hidden; min-width: 0;
+  }
+  .hdiff-file-head, .hdiff-hunk-head {
+    width: 100%; border: 0; border-radius: 0; text-align: left;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 10px; background: var(--panel); color: var(--ink);
+    font-family: var(--mono); font-size: 12px;
+  }
+  .hdiff-hunk-head {
+    background: var(--sunken); border-top: 1px solid var(--line-soft);
+    color: var(--dim); font-size: 11.5px;
+  }
+  .hdiff-file-path, .hdiff-hunk-title {
+    min-width: 0; flex: 1 1 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .hdiff-file-meta, .hdiff-hunk-meta { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--dim); }
+  .hdiff-badge {
+    display: inline-block; padding: 1px 7px; border-radius: 999px;
+    background: var(--sunken); border: 1px solid var(--line); color: var(--dim); font-size: 11px;
+  }
+  .hdiff-badge.warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+  .hdiff-badge.ok { background: var(--card); color: var(--ok); border-color: var(--ok); }
+  .hdiff-stat-add { color: var(--ok); font-weight: 600; }
+  .hdiff-stat-del { color: var(--bad); font-weight: 600; }
+  .hdiff-collapsed {
+    padding: 8px 10px; font-size: 12px; color: var(--dim);
+    background: var(--paper); border-top: 1px solid var(--line-soft);
+  }
+  .hdiff-lines { font-family: var(--mono); font-size: 12px; line-height: 1.45; overflow-x: auto; }
+  .hdiff-line { display: flex; align-items: flex-start; gap: 6px; padding: 1px 8px; white-space: pre-wrap; word-break: break-word; }
+  .hdiff-line.hdiff-added { background: var(--sunken); color: var(--ok); }
+  .hdiff-line.hdiff-removed { background: var(--bad-soft); color: var(--bad); }
+  .hdiff-line.hdiff-context { color: var(--ink-soft); }
+  .hdiff-line.hdiff-meta { color: var(--faint); font-style: italic; }
+  .hdiff-ln { flex: 0 0 34px; text-align: right; color: var(--faint); user-select: none; }
+  .hdiff-sign { flex: 0 0 10px; text-align: center; user-select: none; }
+  .hdiff-code { flex: 1 1 0; min-width: 0; font-family: inherit; }
+  .offline-queue-box {
+    background: var(--sunken); border: 1px solid var(--line-soft);
+    border-radius: 12px; padding: 10px 12px; margin-bottom: 12px;
+  }
+  .offline-queue-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; }
+  .offline-list { display: grid; gap: 6px; margin-top: 8px; }
+  .offline-item {
+    display: flex; align-items: center; gap: 8px; font-size: 12px;
+    background: var(--card); border: 1px solid var(--line-soft); border-radius: 9px; padding: 6px 9px;
+  }
+  .offline-tag {
+    text-transform: uppercase; font-weight: 600; font-size: 11px; color: var(--accent-ink);
+  }
+  .offline-form { margin-top: 10px; margin-bottom: 0; }
   .files { margin-top: 10px; }
   .files .card { padding: 6px 10px; box-shadow: none; }
   .files .file {

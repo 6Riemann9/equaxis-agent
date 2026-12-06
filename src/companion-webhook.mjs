@@ -1,4 +1,14 @@
 import http from "node:http";
+import {
+  EVENT_SEVERITIES,
+  SEVERITY_RANK,
+  createNotifier,
+  evaluateSubscriptionRoute,
+  inferEventSeverity,
+  queryNotificationAudit,
+  redactTargetUrl,
+  verifyNotificationAuditChain
+} from "./companion-notify.mjs";
 import { COMPANION_PWA_ASSETS } from "./companion-pwa.mjs";
 import { allowedHosts, authenticate, hostAllowed, sendJson } from "./companion-webhook/http-helpers.mjs";
 import { handleAuthenticatedRoute } from "./companion-webhook/routes.mjs";
@@ -9,8 +19,18 @@ import {
   createSseHub
 } from "./companion-webhook/sse.mjs";
 
+export {
+  EVENT_SEVERITIES,
+  SEVERITY_RANK,
+  evaluateSubscriptionRoute,
+  inferEventSeverity,
+  queryNotificationAudit,
+  redactTargetUrl,
+  verifyNotificationAuditChain
+};
+
 /**
- * Start the webhook listener. Resolves with { server, port, host, close }.
+ * Start the webhook listener. Resolves with { server, port, host, close, queryAudit, ... }.
  */
 export function startCompanionWebhook({
   store,
@@ -24,12 +44,38 @@ export function startCompanionWebhook({
   traceDir = ".pi/runtime",
   maxSseClients = DEFAULT_MAX_SSE_CLIENTS,
   sseHeartbeatMs = DEFAULT_SSE_HEARTBEAT_MS,
-  ssePollMs = DEFAULT_SSE_POLL_MS
+  ssePollMs = DEFAULT_SSE_POLL_MS,
+  notifier = null,
+  notifyRouting = null,
+  auditFile = null,
+  fetchImpl = null,
+  notifyEnv = null
 }) {
   if (!store) throw new Error("startCompanionWebhook: store is required");
   if (!credential) throw new Error("startCompanionWebhook: credential is required");
   const log = (...args) => logger?.(...args);
   const pwaAssets = servePwa ? COMPANION_PWA_ASSETS : null;
+  const activeNotifier = notifier ?? createNotifier({
+    store,
+    fetchImpl: fetchImpl ?? globalThis.fetch,
+    env: notifyEnv ?? {},
+    routing: notifyRouting,
+    auditFile,
+    logger: log
+  });
+  const queryAudit = (filter = {}) => (
+    typeof activeNotifier.queryAudit === "function"
+      ? activeNotifier.queryAudit(filter)
+      : queryNotificationAudit(auditFile ?? store, filter)
+  );
+  const verifyAuditChain = () => (
+    typeof activeNotifier.verifyAuditChain === "function"
+      ? activeNotifier.verifyAuditChain()
+      : { valid: true, count: 0, brokenIndex: null, reason: null }
+  );
+  const getRouting = () => (typeof activeNotifier.getRouting === "function" ? activeNotifier.getRouting() : null);
+  const setRouting = (next, opts) => (typeof activeNotifier.setRouting === "function" ? activeNotifier.setRouting(next, opts) : null);
+
   const sseHub = createSseHub({
     store,
     projectRoot,
@@ -86,7 +132,12 @@ export function startCompanionWebhook({
         projectRoot,
         traceDir,
         log,
-        sseHub
+        sseHub,
+        notifier: activeNotifier,
+        queryAudit,
+        verifyAuditChain,
+        getRouting,
+        setRouting
       });
     } catch (error) {
       log?.(`companion webhook: ${error?.message ?? error}`);
@@ -102,6 +153,11 @@ export function startCompanionWebhook({
         server,
         host: address?.address ?? host,
         port: address?.port ?? port,
+        notifier: activeNotifier,
+        queryAudit,
+        verifyAuditChain,
+        getRouting,
+        setRouting,
         close: () => {
           sseHub.closeAll();
           return new Promise((done) => {
