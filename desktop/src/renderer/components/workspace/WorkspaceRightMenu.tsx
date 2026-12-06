@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw, StickyNote, Trash2 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
+import { useT } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import {
   NerdCodeWorkspaceIcon,
@@ -54,6 +55,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
   togglePane,
   resetPaneLayout
 }) => {
+  const t = useT();
   const customLayoutPresets = useDesktopStore((s) => s.customLayoutPresets);
   const projectLayoutBindings = useDesktopStore((s) => s.projectLayoutBindings);
   const activeLayoutPresetId = useDesktopStore((s) => s.activeLayoutPresetId);
@@ -129,8 +131,8 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
         onClick={() => setMenuOpen((v) => !v)}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
-        aria-label={isZh ? "工作区面板与布局预设" : "Workspace panes & layout presets"}
-        title={isZh ? "工作区面板与布局预设" : "Workspace panes & layout presets"}
+        aria-label={t("a11y.workspacePanesPresets")}
+        title={t("a11y.workspacePanesPresets")}
         className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
           rightPanelActive
             ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
@@ -386,8 +388,8 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                               type="button"
                               data-testid={`layout-preset-bind-${preset.id}`}
                               onClick={() => bindProjectLayoutPreset(cwd, isBound ? null : preset.id)}
-                              aria-label={isBound ? (isZh ? "取消绑定该项目默认预设" : "Unbind") : isZh ? "设为项目默认" : "Bind project"}
-                              title={isBound ? (isZh ? "取消绑定该项目默认预设" : "Unbind") : isZh ? "设为项目默认" : "Bind project"}
+                              aria-label={isBound ? t("a11y.unbindPreset") : t("a11y.bindPreset")}
+                              title={isBound ? t("a11y.unbindPreset") : t("a11y.bindPreset")}
                               className={`rounded p-1 transition-colors ${isBound ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"}`}
                             >
                               <Bookmark className={`h-3 w-3 ${isBound ? "fill-current" : ""}`} />
@@ -401,8 +403,8 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                                   setRenamingPresetId(preset.id);
                                   setRenamePresetDraft(preset.name);
                                 }}
-                                aria-label={isZh ? "重命名" : "Rename"}
-                                title={isZh ? "重命名" : "Rename"}
+                                aria-label={t("a11y.rename")}
+                                title={t("a11y.rename")}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"
                               >
                                 <Pencil className="h-3 w-3" />
@@ -410,8 +412,8 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                               <button
                                 type="button"
                                 onClick={() => deleteLayoutPreset(preset.id)}
-                                aria-label={isZh ? "删除" : "Delete"}
-                                title={isZh ? "删除" : "Delete"}
+                                aria-label={t("a11y.delete")}
+                                title={t("a11y.delete")}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                               >
                                 <Trash2 className="h-3 w-3" />

@@ -26,6 +26,7 @@ import {
   type SplitLayoutNode
 } from "../lib/split-layout";
 import { useFocusTrap } from "../lib/useFocusTrap";
+import { translate } from "../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
@@ -523,8 +524,8 @@ export const CodeWorkspace: React.FC = () => {
                     onClick={() => setDockMenuPane(isDockMenuOpen ? null : paneId)}
                     aria-haspopup="menu"
                     aria-expanded={isDockMenuOpen}
-                    aria-label={isZh ? "停靠位置、悬浮与布局操作" : "Pane layout & actions"}
-                    title={isZh ? "停靠位置、悬浮与布局操作" : "Pane layout & actions"}
+                    aria-label={translate(locale, "a11y.paneLayoutActions")}
+                    title={translate(locale, "a11y.paneLayoutActions")}
                     className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                       isDockMenuOpen
                         ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -539,12 +540,12 @@ export const CodeWorkspace: React.FC = () => {
                       ref={dockPopoverRef}
                       role="dialog"
                       aria-modal="true"
-                      aria-label={isZh ? "窗格操作" : "Pane actions"}
+                      aria-label={translate(locale, "a11y.paneActions")}
                       data-testid={`pane-dock-dialog-${paneId}`}
                       className="absolute right-0 top-full z-50 mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
                       style={{ boxShadow: "var(--shadow-popover)" }}
                     >
-                      <div role="menu" aria-label={isZh ? "窗格操作" : "Pane actions"}>
+                      <div role="menu" aria-label={translate(locale, "a11y.paneActions")}>
                       {isMultiPane && !isMax && (
                         <>
                           <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
@@ -657,8 +658,8 @@ export const CodeWorkspace: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setMaximizedPane(null)}
-                  aria-label={isZh ? "还原窗格" : "Restore pane"}
-                  title={isZh ? "还原窗格" : "Restore pane"}
+                  aria-label={translate(locale, "a11y.restorePane")}
+                  title={translate(locale, "a11y.restorePane")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <Minimize2 className="h-3.5 w-3.5" />
@@ -669,8 +670,8 @@ export const CodeWorkspace: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => closePane(paneId)}
-                  aria-label={isZh ? "关闭窗格" : "Close pane"}
-                  title={isZh ? "关闭窗格" : "Close pane"}
+                  aria-label={translate(locale, "a11y.closePane")}
+                  title={translate(locale, "a11y.closePane")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -842,8 +843,8 @@ export const CodeWorkspace: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setSplitSessionId(null)}
-                aria-label={isZh ? "退出分屏对比" : "Close split comparison"}
-                title={isZh ? "退出分屏对比" : "Close split comparison"}
+                aria-label={translate(locale, "a11y.closeSplitComparison")}
+                title={translate(locale, "a11y.closeSplitComparison")}
                 className="ml-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-3 w-3" />

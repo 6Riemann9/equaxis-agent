@@ -16,6 +16,7 @@ import {
 import type { GitDiffFile } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { estimateSessionContextUsage } from "../lib/composer-attachments";
+import { useT } from "../lib/i18n";
 import { useFocusTrap } from "../lib/useFocusTrap";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import {
@@ -390,6 +391,7 @@ const SideChatMiniContent: React.FC<{
   isZh: boolean;
   onRestore: () => void;
 }> = ({ isZh, onRestore }) => {
+  const t = useT();
   const sideChatMessages = useDesktopStore((s) => s.sideChatMessages);
   const sideChatLoading = useDesktopStore((s) => s.sideChatLoading);
   const askSideChat = useDesktopStore((s) => s.askSideChat);
@@ -478,8 +480,8 @@ const SideChatMiniContent: React.FC<{
           <button
             type="button"
             onClick={clearSideChat}
-            aria-label={isZh ? "清空便签" : "Clear notes"}
-            title={isZh ? "清空便签" : "Clear notes"}
+            aria-label={t("a11y.clearNotes")}
+            title={t("a11y.clearNotes")}
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Eraser className="h-3 w-3" />
@@ -489,8 +491,8 @@ const SideChatMiniContent: React.FC<{
           type="button"
           disabled={!draft.trim() || sideChatLoading}
           onClick={() => void handleSubmit()}
-          aria-label={isZh ? "发送" : "Send"}
-          title={isZh ? "发送" : "Send"}
+          aria-label={t("a11y.send")}
+          title={t("a11y.send")}
           className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--accent-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
         >
           <Send className="h-3 w-3" />
@@ -513,6 +515,7 @@ const FilesMiniContent: React.FC<{
   onChangePeekingPath: (relPath: string | null) => void;
   onRestore: () => void;
 }> = ({ isZh, peekingPath, onChangePeekingPath, onRestore }) => {
+  const t = useT();
   const cwd = useDesktopStore((s) => s.cwd);
   const gitDiff = useDesktopStore((s) => s.gitDiff);
   const fileTree = useDesktopStore((s) => s.fileTree);
@@ -589,7 +592,7 @@ const FilesMiniContent: React.FC<{
           ref={drawerRef}
           role="dialog"
           aria-modal="true"
-          aria-label={isZh ? `文件详情：${peekDisplayName}` : `File detail: ${peekDisplayName}`}
+          aria-label={t("a11y.fileDetail", { name: peekDisplayName })}
           data-testid="mini-files-detail-drawer"
           className="flex min-h-0 flex-1 flex-col overflow-hidden text-[11px]"
         >

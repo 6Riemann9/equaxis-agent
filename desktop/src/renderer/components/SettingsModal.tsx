@@ -561,8 +561,8 @@ export const SettingsModal: React.FC = () => {
                   <button
                     type="button"
                     data-testid="settings-add-project-btn"
-                    title={isZh ? "新建或添加项目" : "Create or add project"}
-                    aria-label={isZh ? "新建或添加项目" : "Create or add project"}
+                    title={translate(locale, "a11y.addProject")}
+                    aria-label={translate(locale, "a11y.addProject")}
                     disabled={addingProject}
                     onClick={() => {
                       setQuickAddError(null);
@@ -840,7 +840,7 @@ export const SettingsModal: React.FC = () => {
                       data-testid="settings-tab-loading"
                       className="flex min-h-[240px] items-center justify-center text-[12px] text-[var(--text-muted)]"
                     >
-                      {isZh ? "正在加载设置面板…" : "Loading settings panel…"}
+                      {translate(locale, "a11y.loadingSettings")}
                     </div>
                   }
                 >

@@ -1,7 +1,7 @@
 import React from "react";
 import { CheckCircle2, Circle, DollarSign, Layers, Loader2, RefreshCw } from "lucide-react";
 import type { SwarmOverviewSnapshot, SwarmPlanDoc, SwarmPlanThreadStatus } from "@shared/protocol";
-import type { Locale } from "../../lib/i18n";
+import { translate, type Locale } from "../../lib/i18n";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
@@ -79,8 +79,8 @@ export const SwarmOverviewHeader: React.FC<{
             data-testid="swarm-refresh-btn"
             disabled={swarmLoading}
             onClick={onRefresh}
-            aria-label={isZh ? "刷新 Swarm 总览" : "Refresh overview"}
-            title={isZh ? "刷新 Swarm 总览" : "Refresh overview"}
+            aria-label={translate(locale, "a11y.refreshSwarmOverview")}
+            title={translate(locale, "a11y.refreshSwarmOverview")}
             className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
           >
             {swarmLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}

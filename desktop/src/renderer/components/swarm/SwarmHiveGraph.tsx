@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Pause, Play, SkipBack } from "lucide-react";
 import type { SwarmBoardMessage, SwarmOverviewSnapshot, SwarmWorkerCard } from "@shared/protocol";
-import type { Locale } from "../../lib/i18n";
+import { translate, type Locale } from "../../lib/i18n";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
 export interface SwarmHiveGraphProps {
@@ -229,8 +229,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx(0);
               }}
-              aria-label={isZh ? "回到首条消息" : "First message"}
-              title={isZh ? "回到首条消息" : "First message"}
+              aria-label={translate(locale, "a11y.firstMessage")}
+              title={translate(locale, "a11y.firstMessage")}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
               <SkipBack className="h-3.5 w-3.5" />
@@ -242,8 +242,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx((v) => Math.max(0, v - 1));
               }}
-              aria-label={isZh ? "上一条" : "Previous"}
-              title={isZh ? "上一条" : "Previous"}
+              aria-label={translate(locale, "a11y.previous")}
+              title={translate(locale, "a11y.previous")}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
@@ -255,8 +255,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 if (!playing && cursorIdx >= maxIdx) setCursorIdx(0);
                 setPlaying((v) => !v);
               }}
-              aria-label={playing ? (isZh ? "暂停回放" : "Pause") : isZh ? "播放协同轨迹" : "Play timeline"}
-              title={playing ? (isZh ? "暂停回放" : "Pause") : isZh ? "播放协同轨迹" : "Play timeline"}
+              aria-label={playing ? translate(locale, "a11y.pauseTimeline") : translate(locale, "a11y.playTimeline")}
+              title={playing ? translate(locale, "a11y.pauseTimeline") : translate(locale, "a11y.playTimeline")}
               className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-35"
             >
               {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
@@ -268,8 +268,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx((v) => Math.min(maxIdx, v + 1));
               }}
-              aria-label={isZh ? "下一条" : "Next"}
-              title={isZh ? "下一条" : "Next"}
+              aria-label={translate(locale, "a11y.next")}
+              title={translate(locale, "a11y.next")}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
               <ChevronRight className="h-3.5 w-3.5" />

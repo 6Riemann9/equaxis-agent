@@ -49,7 +49,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             <span className="truncate font-medium">{att.name}</span>
             <button
               type="button"
-              aria-label={isZh ? `移除图片 ${att.name}` : `Remove image ${att.name}`}
+              aria-label={translate(locale, "a11y.removeImage", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -67,7 +67,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             <span className="truncate font-medium">{att.name}</span>
             <button
               type="button"
-              aria-label={isZh ? `移除文件夹 ${att.name}` : `Remove folder ${att.name}`}
+              aria-label={translate(locale, "a11y.removeFolder", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -91,7 +91,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             </span>
             <button
               type="button"
-              aria-label={isZh ? `移除文件引用 ${att.name}` : `Remove file reference ${att.name}`}
+              aria-label={translate(locale, "a11y.removeFileRef", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -112,7 +112,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             </span>
             <button
               type="button"
-              aria-label={isZh ? `移除附件 ${att.name}` : `Remove attachment ${att.name}`}
+              aria-label={translate(locale, "a11y.removeAttachment", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -134,7 +134,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
           <span className="truncate text-[var(--text-secondary)]">{rc.body}</span>
           <button
             type="button"
-            aria-label={isZh ? `移除批注 ${rc.filePath}:${rc.line}` : `Remove review comment ${rc.filePath}:${rc.line}`}
+            aria-label={translate(locale, "a11y.removeReviewComment", { target: `${rc.filePath}:${rc.line}` })}
             onClick={() => onRemoveReviewComment(rc.id)}
             className="ml-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >

@@ -1,3 +1,4 @@
+import { enA11y } from "./a11y";
 import { enChat } from "./chat";
 import { enCommon } from "./common";
 import { enHooks } from "./hooks";
@@ -9,6 +10,7 @@ import type { zhMessages } from "../zh";
 
 export const enMessages = {
   ...enCommon,
+  ...enA11y,
   ...enWorkspace,
   ...enChat,
   ...enPreview,
@@ -18,6 +20,7 @@ export const enMessages = {
 } as const satisfies Record<keyof typeof zhMessages, string>;
 
 export {
+  enA11y,
   enChat,
   enCommon,
   enHooks,

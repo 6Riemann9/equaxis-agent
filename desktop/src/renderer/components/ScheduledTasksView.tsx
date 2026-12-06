@@ -26,6 +26,7 @@ import type {
   ScheduledTaskRunRecord
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 const CRON_PRESETS = [
@@ -434,7 +435,7 @@ export const ScheduledTasksView: React.FC = () => {
             <span>{errorMsg}</span>
             <button
               type="button"
-              aria-label={isZh ? "关闭错误提示" : "Dismiss error"}
+              aria-label={translate(locale, "a11y.dismissError")}
               onClick={() => setErrorMsg(null)}
               className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
@@ -461,7 +462,7 @@ export const ScheduledTasksView: React.FC = () => {
               </h2>
               <button
                 type="button"
-                aria-label={isZh ? "关闭表单" : "Close form"}
+                aria-label={translate(locale, "a11y.closeForm")}
                 onClick={() => {
                   resetForm();
                   setFormOpen(false);
@@ -599,7 +600,7 @@ export const ScheduledTasksView: React.FC = () => {
                       type="button"
                       role="switch"
                       aria-checked={isolatedWorktree}
-                      aria-label={isZh ? "隔离 Worktree 运行" : "Run in isolated worktree"}
+                      aria-label={translate(locale, "a11y.runIsolatedWorktree")}
                       onClick={() => {
                         setIsolatedWorktree((prev) => {
                           const next = !prev;
@@ -632,7 +633,7 @@ export const ScheduledTasksView: React.FC = () => {
                       type="button"
                       role="switch"
                       aria-checked={enforceIsolatedWorktree}
-                      aria-label={isZh ? "强制隔离 Worktree 运行" : "Enforce isolated worktree"}
+                      aria-label={translate(locale, "a11y.enforceIsolatedWorktree")}
                       onClick={() => {
                         setEnforceIsolatedWorktree((prev) => {
                           const next = !prev;
@@ -945,7 +946,7 @@ export const ScheduledTasksView: React.FC = () => {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleToggleEnabled(task)}
-                        aria-label={task.enabled ? (isZh ? "暂停定时任务" : "Pause task") : isZh ? "启用定时任务" : "Enable task"}
+                        aria-label={task.enabled ? translate(locale, "a11y.pauseTask") : translate(locale, "a11y.enableTask")}
                         title={task.enabled ? (isZh ? "点击暂停" : "Pause") : isZh ? "点击启用" : "Enable"}
                         role="switch"
                         aria-checked={task.enabled}
@@ -1001,7 +1002,7 @@ export const ScheduledTasksView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => openEditForm(task)}
-                        aria-label={isZh ? "编辑任务" : "Edit task"}
+                        aria-label={translate(locale, "a11y.editTask")}
                         title={isZh ? "编辑任务" : "Edit"}
                         className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
@@ -1030,7 +1031,7 @@ export const ScheduledTasksView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(task.id)}
-                          aria-label={isZh ? "删除定时任务" : "Delete task"}
+                          aria-label={translate(locale, "a11y.deleteTask")}
                           title={isZh ? "删除定时任务" : "Delete"}
                           className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                         >

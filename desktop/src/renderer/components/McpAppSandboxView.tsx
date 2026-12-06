@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { EquaxisDesktopApi } from "@shared/protocol";
+import { useT } from "../lib/i18n";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -83,6 +84,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
   onValidationError,
   className = ""
 }) => {
+  const t = useT();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const onBridgeMessageRef = useRef(onBridgeMessage);
   const onValidationErrorRef = useRef(onValidationError);
@@ -333,8 +335,8 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
           <button
             type="button"
             onClick={() => setLastNotice(null)}
-            aria-label={isZh ? "关闭提示" : "Dismiss"}
-            title={isZh ? "关闭提示" : "Dismiss"}
+            aria-label={t("a11y.dismiss")}
+            title={t("a11y.dismiss")}
             className="shrink-0 rounded p-0.5 opacity-75 transition hover:opacity-100"
           >
             <X className="h-3 w-3" />

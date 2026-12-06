@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { ArrowUp, Filter, MessageSquare } from "lucide-react";
 import type { SwarmBoardMessage, SwarmWorkerCard } from "@shared/protocol";
-import type { Locale } from "../../lib/i18n";
+import { translate, type Locale } from "../../lib/i18n";
 import { useImeSafeEnter } from "../../lib/useImeSafeEnter";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
@@ -236,8 +236,8 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
             data-testid="swarm-board-send-btn"
             disabled={!draft.trim() || sending}
             onClick={handleSubmit}
-            aria-label={isZh ? "发送到共享消息板" : "Post to shared board"}
-            title={isZh ? "发送到共享消息板" : "Post to shared board"}
+            aria-label={translate(locale, "a11y.postBoard")}
+            title={translate(locale, "a11y.postBoard")}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
           >
             <ArrowUp className="h-3.5 w-3.5" />

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { NotificationDispatchResult, NotificationSoundPreset } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { translate } from "../../lib/i18n";
 import { playNotificationSound } from "../../lib/sound";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
@@ -27,7 +28,8 @@ type TestTarget = "all" | "webhook" | "ntfy" | "telegram";
 export const NotificationsTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
+  const locale = settings.appearance.locale;
+  const isZh = locale === "zh";
   const notif = settings.notifications;
 
   const [webhookUrl, setWebhookUrl] = useState(notif.channels.webhookUrl);
@@ -586,7 +588,7 @@ export const NotificationsTab: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowTelegramToken((v) => !v)}
-                  aria-label={showTelegramToken ? (isZh ? "隐藏 Token" : "Hide token") : isZh ? "显示 Token" : "Show token"}
+                  aria-label={showTelegramToken ? translate(locale, "a11y.hideToken") : translate(locale, "a11y.showToken")}
                   title={showTelegramToken ? (isZh ? "隐藏" : "Hide") : isZh ? "显示" : "Show"}
                   className="absolute top-1 right-2 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >

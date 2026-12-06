@@ -303,7 +303,7 @@ export const ChangesPane: React.FC = () => {
             </div>
             <button
               type="button"
-              aria-label={isZh ? "删除批注" : "Delete comment"}
+              aria-label={translate(locale, "a11y.deleteComment")}
               onClick={() => removeReviewComment(c.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
             >
@@ -436,7 +436,7 @@ export const ChangesPane: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      aria-label={isZh ? "取消丢弃" : "Cancel discard"}
+                      aria-label={translate(locale, "a11y.cancelDiscard")}
                       onClick={() => setConfirmDiscardPath(null)}
                       className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     >
@@ -478,8 +478,8 @@ export const ChangesPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowFiles((v) => !v)}
-            aria-label={isZh ? "显隐变更文件列表" : "Toggle file list"}
-            title={isZh ? "显隐变更文件列表" : "Toggle file list"}
+            aria-label={translate(locale, "a11y.toggleFileList")}
+            title={translate(locale, "a11y.toggleFileList")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               showFiles
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -512,8 +512,8 @@ export const ChangesPane: React.FC = () => {
                 return next;
               });
             }}
-            aria-label={isZh ? "在变更中搜索" : "Find in changes"}
-            title={isZh ? "在变更中搜索" : "Find in changes"}
+            aria-label={translate(locale, "a11y.findInChanges")}
+            title={translate(locale, "a11y.findInChanges")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               findOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -559,8 +559,8 @@ export const ChangesPane: React.FC = () => {
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            aria-label={isZh ? "更多变更选项" : "More diff options"}
-            title={isZh ? "更多变更选项" : "More diff options"}
+            aria-label={translate(locale, "a11y.moreDiffOptions")}
+            title={translate(locale, "a11y.moreDiffOptions")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -735,7 +735,7 @@ export const ChangesPane: React.FC = () => {
           {findQuery && (
             <button
               type="button"
-              aria-label={isZh ? "清空搜索" : "Clear filter"}
+              aria-label={translate(locale, "a11y.clearFilter")}
               onClick={() => setFindQuery("")}
               className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
@@ -773,7 +773,7 @@ export const ChangesPane: React.FC = () => {
           <span className="truncate">{hunkDiscardError}</span>
           <button
             type="button"
-            aria-label={isZh ? "关闭错误提示" : "Dismiss error"}
+            aria-label={translate(locale, "a11y.dismissError")}
             onClick={() => setHunkDiscardError(null)}
             className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"
           >
@@ -872,8 +872,8 @@ export const ChangesPane: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => void openFileEditor(file.path)}
-                          aria-label={isZh ? "在编辑器中打开" : "Open in editor"}
-                          title={isZh ? "在编辑器中打开" : "Open in editor"}
+                          aria-label={translate(locale, "a11y.openInEditor")}
+                          title={translate(locale, "a11y.openInEditor")}
                           className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           <FilePenLine className="h-3 w-3" />

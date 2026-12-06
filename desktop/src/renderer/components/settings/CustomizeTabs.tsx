@@ -28,6 +28,7 @@ import type {
   ToolPolicyDecision
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { translate, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { SegmentedControl, ToggleSwitch } from "./SettingsPrimitives";
 
@@ -256,7 +257,7 @@ export const SkillsTab: React.FC = () => {
             </span>
             <button
               type="button"
-              aria-label={isZh ? "关闭编辑器" : "Close editor"}
+              aria-label={translate(locale, "a11y.closeEditor")}
               onClick={() => setEditorOpen(false)}
               className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
@@ -382,8 +383,8 @@ export const SkillsTab: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleUseInChat(`/${item.name} `)}
-                      aria-label={isZh ? "在对话中引用" : "Use in chat"}
-                      title={isZh ? "在对话中引用" : "Use in chat"}
+                      aria-label={translate(locale, "a11y.useInChat")}
+                      title={translate(locale, "a11y.useInChat")}
                       className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
                     >
                       <ArrowRight className="h-3.5 w-3.5" />
@@ -391,8 +392,8 @@ export const SkillsTab: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => openEditForm(item)}
-                      aria-label={isZh ? "编辑" : "Edit"}
-                      title={isZh ? "编辑" : "Edit"}
+                      aria-label={translate(locale, "a11y.edit")}
+                      title={translate(locale, "a11y.edit")}
                       className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <Pencil className="h-3.5 w-3.5" />
@@ -418,8 +419,8 @@ export const SkillsTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setConfirmDeletePath(item.filePath)}
-                        aria-label={isZh ? "删除" : "Delete"}
-                        title={isZh ? "删除" : "Delete"}
+                        aria-label={translate(locale, "a11y.delete")}
+                        title={translate(locale, "a11y.delete")}
                         className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -611,6 +612,7 @@ const ConnectorServerPolicyCard: React.FC<{
   onRemoveCustomServer,
   onValidationError
 }) => {
+  const tLabel = useT();
   const [newToolInput, setNewToolInput] = useState("");
   const [newToolDecision, setNewToolDecision] = useState<ToolPolicyDecision>("ask");
 
@@ -727,8 +729,8 @@ const ConnectorServerPolicyCard: React.FC<{
               type="button"
               disabled={saving}
               onClick={() => onRemoveCustomServer(item.id)}
-              aria-label={isZh ? "移除该 Server 的所有策略" : "Remove all policies for server"}
-              title={isZh ? "移除该 Server 的所有策略" : "Remove all policies for server"}
+              aria-label={tLabel("a11y.removeAllServerPolicies")}
+              title={tLabel("a11y.removeAllServerPolicies")}
               className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -789,8 +791,8 @@ const ConnectorServerPolicyCard: React.FC<{
                       type="button"
                       disabled={saving}
                       onClick={() => onDeleteToolRule(rule.key)}
-                      aria-label={isZh ? "删除该工具规则" : "Delete rule"}
-                      title={isZh ? "删除该工具规则" : "Delete rule"}
+                      aria-label={tLabel("a11y.deleteToolRule")}
+                      title={tLabel("a11y.deleteToolRule")}
                       className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
