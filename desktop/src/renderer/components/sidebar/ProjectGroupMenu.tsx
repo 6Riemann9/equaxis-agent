@@ -10,6 +10,7 @@ import {
   Trash2
 } from "lucide-react";
 import type { SidebarProjectGroup } from "../../lib/sidebar-projects";
+import { useT, type Locale } from "../../lib/i18n";
 
 /**
  * 项目分组右键 / 更多操作菜单 Props。
@@ -55,6 +56,11 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
   onRemoveProject,
   onClose
 }) => {
+  let propLocale: Locale = "en";
+  if (isZh) {
+    propLocale = "zh";
+  }
+  const t = useT(propLocale);
   const [confirmRemove, setConfirmRemove] = useState(false);
 
   // 切换目标项目或重新打开定位时重置二次确认态
@@ -73,7 +79,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
       ref={menuRef}
       data-testid="project-group-menu"
       role="menu"
-      aria-label={isZh ? "项目操作菜单" : "Project menu"}
+      aria-label={t("sx.sidebar.projectMenuAria")}
       style={{
         top: pos.top,
         left: pos.left,
@@ -93,7 +99,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
         >
           <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span>{isZh ? "设为当前项目" : "Set as active project"}</span>
+          <span>{t("sx.sidebar.setActiveProject")}</span>
         </button>
       )}
 
@@ -110,7 +116,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
         <Plus className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-        <span>{isZh ? "在此项目新建会话" : "New session here"}</span>
+        <span>{t("sx.sidebar.newSessionHere")}</span>
       </button>
 
       <button
@@ -126,7 +132,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
         <Pencil className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-        <span>{isZh ? "重命名项目" : "Rename project"}</span>
+        <span>{t("sx.sidebar.renameProject")}</span>
       </button>
 
       <button
@@ -144,12 +150,12 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
         {group.pinned ? (
           <>
             <PinOff className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{isZh ? "取消置顶" : "Unpin project"}</span>
+            <span>{t("sx.sidebar.unpinProject")}</span>
           </>
         ) : (
           <>
             <Pin className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{isZh ? "置顶项目" : "Pin project"}</span>
+            <span>{t("sx.sidebar.pinProject")}</span>
           </>
         )}
       </button>
@@ -167,7 +173,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
         <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-        <span>{isZh ? "项目配置…" : "Project settings…"}</span>
+        <span>{t("sx.sidebar.projectSettings")}</span>
       </button>
 
       <div className="my-1 h-px bg-[var(--border-subtle)]" />
@@ -175,9 +181,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
       {confirmRemove ? (
         <div className="space-y-1.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1.5">
           <div className="text-[11px] leading-snug text-[var(--text-muted)]">
-            {isZh
-              ? "仅从工作台列表移除，不会删除本地磁盘文件。"
-              : "Removes from workspace list only; local files stay on disk."}
+            {t("sx.sidebar.removeProjectNote")}
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -192,14 +196,14 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
               }}
               className="flex-1 rounded-md bg-[var(--status-danger)] px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
             >
-              {isZh ? "确认移除" : "Confirm remove"}
+              {t("sx.sidebar.confirmRemoveProject")}
             </button>
             <button
               type="button"
               onClick={() => setConfirmRemove(false)}
               className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
-              {isZh ? "取消" : "Cancel"}
+              {t("sx.sidebar.cancel")}
             </button>
           </div>
         </div>
@@ -213,7 +217,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Trash2 className="h-3.5 w-3.5" />
-          <span>{isZh ? "从项目列表移除" : "Remove from list"}</span>
+          <span>{t("sx.sidebar.removeFromList")}</span>
         </button>
       )}
     </div>,

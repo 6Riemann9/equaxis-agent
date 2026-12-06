@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Lock, Puzzle, Search } from "lucide-react";
 import type { ExtensionPluginItem, ExtensionsListData } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
+import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { ToggleSwitch } from "../SettingsPrimitives";
 import { getCustomizeNextMessageNotice, SavedNoticeBanner } from "./SavedNoticeBanner";
@@ -10,7 +11,7 @@ export const PluginsTab: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
   const refreshGovernance = useDesktopStore((s) => s.refreshGovernance);
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const api = getDesktopClient();
 
   const [query, setQuery] = useState("");
@@ -19,7 +20,7 @@ export const PluginsTab: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
-  const nextMessageNotice = getCustomizeNextMessageNotice(isZh);
+  const nextMessageNotice = getCustomizeNextMessageNotice(t.locale === "zh");
 
   useEffect(() => {
     if (!cwd) return;
@@ -76,7 +77,7 @@ export const PluginsTab: React.FC = () => {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={isZh ? "搜索插件或扩展 ID..." : "Search plugins & extensions..."}
+            placeholder={t("sx.plugins.searchPlaceholder")}
             className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -126,7 +127,7 @@ export const PluginsTab: React.FC = () => {
                         : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
                     }`}
                   >
-                    {ext.active ? (isZh ? "已激活" : "active") : isZh ? "未激活" : "inactive"}
+                    {ext.active ? t("sx.plugins.active") : t("sx.plugins.inactive")}
                   </span>
                   {isFatal && (
                     <span className="inline-flex items-center gap-1 rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]">

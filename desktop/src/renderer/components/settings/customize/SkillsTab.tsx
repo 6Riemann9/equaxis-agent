@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Pencil, Search, Sparkles, Trash2, X } from "lucide-react";
 import type { SkillItem } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
-import { translate } from "../../../lib/i18n";
+import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl } from "../SettingsPrimitives";
 import { getCustomizeNextMessageNotice, SavedNoticeBanner } from "./SavedNoticeBanner";
@@ -17,7 +17,7 @@ export const SkillsTab: React.FC = () => {
   const openPane = useDesktopStore((s) => s.openPane);
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const api = getDesktopClient();
 
   const [skills, setSkills] = useState<SkillItem[]>([]);
@@ -29,7 +29,7 @@ export const SkillsTab: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
-  const nextMessageNotice = getCustomizeNextMessageNotice(isZh);
+  const nextMessageNotice = getCustomizeNextMessageNotice(t.locale === "zh");
 
   // Skill editor form state
   const [formName, setFormName] = useState("");
@@ -158,7 +158,7 @@ export const SkillsTab: React.FC = () => {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={isZh ? "搜索 Skills 与斜杠命令..." : "Search skills and slash commands..."}
+            placeholder={t("sx.skills.searchPlaceholder")}
             className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -168,17 +168,17 @@ export const SkillsTab: React.FC = () => {
             value={scopeFilter}
             onChange={setScopeFilter}
             options={[
-              { value: "all", label: isZh ? "全部" : "All" },
-              { value: "user", label: isZh ? "用户" : "User" },
-              { value: "project", label: isZh ? "项目" : "Project" }
+              { value: "all", label: t("sx.skills.scopeAll") },
+              { value: "user", label: t("sx.skills.scopeUser") },
+              { value: "project", label: t("sx.skills.scopeProject") }
             ]}
           />
           <SegmentedControl<"name" | "updated">
             value={sortBy}
             onChange={setSortBy}
             options={[
-              { value: "name", label: isZh ? "按名称" : "Name" },
-              { value: "updated", label: isZh ? "按更新" : "Updated" }
+              { value: "name", label: t("sx.skills.sortName") },
+              { value: "updated", label: t("sx.skills.sortUpdated") }
             ]}
           />
           <button
@@ -186,7 +186,7 @@ export const SkillsTab: React.FC = () => {
             onClick={openCreateForm}
             className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
           >
-            <span>+ {isZh ? "新建 Skill" : "Add"}</span>
+            <span>+ {t("sx.skills.addBtn")}</span>
           </button>
         </div>
       </div>
@@ -206,11 +206,11 @@ export const SkillsTab: React.FC = () => {
         >
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-              {isZh ? "创建 / 编辑 SKILL.md" : "Create / Edit SKILL.md"}
+              {t("sx.skills.editorTitle")}
             </span>
             <button
               type="button"
-              aria-label={translate(locale, "a11y.closeEditor")}
+              aria-label={t("a11y.closeEditor")}
               onClick={() => setEditorOpen(false)}
               className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
@@ -229,7 +229,7 @@ export const SkillsTab: React.FC = () => {
             <input
               value={formCategory}
               onChange={(e) => setFormCategory(e.target.value)}
-              placeholder={isZh ? "分类 (如 engineering)" : "Category"}
+              placeholder={t("sx.skills.categoryPlaceholder")}
               className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <SegmentedControl<"user" | "project">
@@ -246,13 +246,13 @@ export const SkillsTab: React.FC = () => {
             <input
               value={formDesc}
               onChange={(e) => setFormDesc(e.target.value)}
-              placeholder={isZh ? "一句话描述该 Skill 的触发场景" : "Concise description"}
+              placeholder={t("sx.skills.descPlaceholder")}
               className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <input
               value={formTriggers}
               onChange={(e) => setFormTriggers(e.target.value)}
-              placeholder={isZh ? "触发词（逗号分隔）" : "Triggers (comma-separated)"}
+              placeholder={t("sx.skills.triggersPlaceholder")}
               className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
@@ -262,11 +262,7 @@ export const SkillsTab: React.FC = () => {
             rows={5}
             value={formBody}
             onChange={(e) => setFormBody(e.target.value)}
-            placeholder={
-              isZh
-                ? "在此编写 SKILL.md 过程指引正文（Markdown）..."
-                : "Write SKILL.md procedural instructions (Markdown)..."
-            }
+            placeholder={t("sx.skills.bodyPlaceholder")}
             className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] p-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
           />
 
@@ -276,13 +272,13 @@ export const SkillsTab: React.FC = () => {
               onClick={() => setEditorOpen(false)}
               className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
             >
-              {isZh ? "取消" : "Cancel"}
+              {t("sx.skills.cancel")}
             </button>
             <button
               type="submit"
               className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
-              {isZh ? "写入 SKILL.md" : "Save SKILL.md"}
+              {t("sx.skills.saveBtn")}
             </button>
           </div>
         </form>
@@ -292,13 +288,13 @@ export const SkillsTab: React.FC = () => {
       <section className="space-y-2.5">
         <div className="flex items-center justify-between text-[12px] font-medium text-[var(--text-secondary)]">
           <span>
-            {isZh ? "本地与项目 SKILL.md" : "Managed SKILL.md files"} ({filteredSkills.length})
+            {t("sx.skills.managedHeading")} ({filteredSkills.length})
           </span>
         </div>
 
         {filteredSkills.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
-            {isZh ? "暂无自定义 Skill" : "No custom skills yet"}
+            {t("sx.skills.empty")}
           </div>
         ) : (
           <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
@@ -336,8 +332,8 @@ export const SkillsTab: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleUseInChat(`/${item.name} `)}
-                      aria-label={translate(locale, "a11y.useInChat")}
-                      title={translate(locale, "a11y.useInChat")}
+                      aria-label={t("a11y.useInChat")}
+                      title={t("a11y.useInChat")}
                       className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
                     >
                       <ArrowRight className="h-3.5 w-3.5" />
@@ -345,8 +341,8 @@ export const SkillsTab: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => openEditForm(item)}
-                      aria-label={translate(locale, "a11y.edit")}
-                      title={translate(locale, "a11y.edit")}
+                      aria-label={t("a11y.edit")}
+                      title={t("a11y.edit")}
                       className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <Pencil className="h-3.5 w-3.5" />
@@ -358,22 +354,22 @@ export const SkillsTab: React.FC = () => {
                           onClick={() => void handleDeleteSkill(item.filePath)}
                           className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20"
                         >
-                          {isZh ? "确认删除" : "Delete"}
+                          {t("sx.skills.confirmDelete")}
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDeletePath(null)}
                           className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
                         >
-                          {isZh ? "取消" : "Cancel"}
+                          {t("sx.skills.cancel")}
                         </button>
                       </div>
                     ) : (
                       <button
                         type="button"
                         onClick={() => setConfirmDeletePath(item.filePath)}
-                        aria-label={translate(locale, "a11y.delete")}
-                        title={translate(locale, "a11y.delete")}
+                        aria-label={t("a11y.delete")}
+                        title={t("a11y.delete")}
                         className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -390,7 +386,7 @@ export const SkillsTab: React.FC = () => {
       {/* Active Workspace Slash Commands */}
       <section className="space-y-2.5">
         <div className="text-[12px] font-medium text-[var(--text-secondary)]">
-          {isZh ? "工作区已激活斜杠命令" : "Workspace slash commands"} ({filteredCommands.length})
+          {t("sx.skills.workspaceHeading")} ({filteredCommands.length})
         </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {filteredCommands.map((cmd) => (
@@ -410,7 +406,7 @@ export const SkillsTab: React.FC = () => {
                   </span>
                 </div>
                 <p className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
-                  {cmd.description || "Workspace command"}
+                  {cmd.description || t("sx.skills.workspaceCommandFallback")}
                 </p>
               </div>
               <ArrowRight className="mt-1 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />

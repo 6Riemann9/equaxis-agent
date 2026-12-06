@@ -13,7 +13,7 @@ import type {
   UpdateDownloadResult,
   UpdateInstallResult
 } from "@shared/protocol";
-import { useT } from "../../lib/i18n";
+import { useT, type Locale } from "../../lib/i18n";
 
 export interface SystemUpdateSectionProps {
   isZh: boolean;
@@ -47,7 +47,11 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
   onOpenExternal,
   onOpenPath
 }) => {
-  const t = useT(isZh ? "zh" : "en");
+  let propLocale: Locale = "en";
+  if (isZh) {
+    propLocale = "zh";
+  }
+  const t = useT(propLocale);
   if (!updateStatus) return null;
 
   return (

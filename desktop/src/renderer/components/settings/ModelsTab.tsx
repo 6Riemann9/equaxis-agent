@@ -25,7 +25,7 @@ import type {
   ModelSlotId
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
-import { translate } from "../../lib/i18n";
+import { useT, type I18nKey, type TranslatorFn } from "../../lib/i18n";
 import { pickRecommendedDefaultModel } from "../../lib/provider-icons";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
@@ -70,22 +70,22 @@ function providerToDraft(provider: ModelProviderSummary): ProviderDraft {
   };
 }
 
-const SLOT_LABELS: Record<ModelSlotId, { zh: string; en: string; zhDesc: string; enDesc: string }> = {
-  main: { zh: "主默认模型 (main)", en: "Main model (session default)", zhDesc: "新会话启动时的默认模型，默认写入用户级 ~/.pi/agent/settings.json（不污染项目仓库；项目级独立覆盖可在项目配置页设置）", enDesc: "Default model for new sessions, saved to user-level ~/.pi/agent/settings.json (keeps project repos clean; set per-project overrides in Project settings)" },
-  dream: { zh: "记忆整理模型 (dream)", en: "Dream consolidation", zhDesc: "从历史会话提炼持久化记忆，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "Extracts durable memories; falls back to session model (.pi/equaxis.json)" },
-  advisor: { zh: "高危决策建议 (advisor)", en: "Recommendation advisor", zhDesc: "辅助高风险决策建议，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "High-risk decision advisor; falls back to session model (.pi/equaxis.json)" },
-  planner: { zh: "架构规划模型 (planner)", en: "Architecture planner", zhDesc: "Plan Mode 与复杂任务拆解模型，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "Plan Mode and complex decomposition model; falls back to session model (.pi/equaxis.json)" },
-  worker: { zh: "Swarm 执行模型 (worker)", en: "Swarm worker", zhDesc: "Swarm 协同子智能体默认模型，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "Default model for Swarm worker agents; falls back to session model (.pi/equaxis.json)" }
+const SLOT_LABEL_KEYS: Record<ModelSlotId, { titleKey: I18nKey; descKey: I18nKey }> = {
+  main: { titleKey: "sx.models.slot.main.title", descKey: "sx.models.slot.main.desc" },
+  dream: { titleKey: "sx.models.slot.dream.title", descKey: "sx.models.slot.dream.desc" },
+  advisor: { titleKey: "sx.models.slot.advisor.title", descKey: "sx.models.slot.advisor.desc" },
+  planner: { titleKey: "sx.models.slot.planner.title", descKey: "sx.models.slot.planner.desc" },
+  worker: { titleKey: "sx.models.slot.worker.title", descKey: "sx.models.slot.worker.desc" }
 };
 
-function getSlotTitle(slot: ModelSlotId, isZh: boolean): string {
-  const entry = SLOT_LABELS[slot];
-  return entry ? (isZh ? entry.zh : entry.en) : slot;
+function getSlotTitle(slot: ModelSlotId, t: TranslatorFn): string {
+  const entry = SLOT_LABEL_KEYS[slot];
+  return entry ? t(entry.titleKey) : slot;
 }
 
-function getSlotDesc(slot: ModelSlotId, isZh: boolean): string {
-  const entry = SLOT_LABELS[slot];
-  return entry ? (isZh ? entry.zhDesc : entry.enDesc) : "";
+function getSlotDesc(slot: ModelSlotId, t: TranslatorFn): string {
+  const entry = SLOT_LABEL_KEYS[slot];
+  return entry ? t(entry.descKey) : "";
 }
 
 export const ModelsTab: React.FC = () => {
@@ -95,7 +95,7 @@ export const ModelsTab: React.FC = () => {
   const refreshModels = useDesktopStore((s) => s.refreshModels);
   const syncProjectDefaultModel = useDesktopStore((s) => s.syncProjectDefaultModel);
   const locale = settings.appearance.locale;
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const api = getDesktopClient();
 
   const [snapshot, setSnapshot] = useState<ModelsConfigSnapshot | null>(null);
@@ -291,12 +291,8 @@ export const ModelsTab: React.FC = () => {
       }
       showToast(
         slotId === "main" && combinedValue
-          ? isZh
-            ? "默认模型已更新并同步到当前会话"
-            : "Default model updated & applied"
-          : isZh
-            ? "槽位已更新"
-            : "Slot updated"
+          ? t("sx.models.toastMainUpdated")
+          : t("sx.models.toastSlotUpdated")
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -317,7 +313,7 @@ export const ModelsTab: React.FC = () => {
     if (snapshot) {
       setSnapshot({ ...snapshot, fallbackProvider, fallbackModel });
     }
-    showToast(isZh ? "备用模型已保存" : "Fallback saved");
+    showToast(t("sx.models.toastFallbackSaved"));
   };
 
   const handleSaveProvider = async () => {
@@ -354,7 +350,7 @@ export const ModelsTab: React.FC = () => {
         setDraft(providerToDraft(refreshedProvider));
       }
       await refreshModels();
-      showToast(isZh ? "服务商配置已保存" : "Provider saved");
+      showToast(t("sx.models.toastProviderSaved"));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -379,7 +375,7 @@ export const ModelsTab: React.FC = () => {
       }
       setTestResult(null);
       await refreshModels();
-      showToast(isZh ? "已清理自定义配置与凭据" : "Provider config removed");
+      showToast(t("sx.models.toastProviderRemoved"));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -435,9 +431,7 @@ export const ModelsTab: React.FC = () => {
       ...draft,
       models: [...draft.models, ...additions]
     });
-    showToast(
-      isZh ? `已添加 ${additions.length} 个发现的模型（请点击保存）` : `Added ${additions.length} models`
-    );
+    showToast(t("sx.models.addedDiscoveredToast", { count: additions.length }));
   };
 
   const handleAddModel = () => {
@@ -445,7 +439,7 @@ export const ModelsTab: React.FC = () => {
     const cleanId = newModelId.trim();
     if (!cleanId) return;
     if (draft.models.some((m) => m.id === cleanId)) {
-      setErrorMsg(isZh ? `模型 "${cleanId}" 已存在` : `Model "${cleanId}" already exists`);
+      setErrorMsg(t("sx.models.modelExistsError", { id: cleanId }));
       return;
     }
     setErrorMsg(null);
@@ -482,7 +476,7 @@ export const ModelsTab: React.FC = () => {
               : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           }`}
         >
-          {translate(locale, "evalBench.subTabConfig")}
+          {t("evalBench.subTabConfig")}
         </button>
         <button
           type="button"
@@ -494,7 +488,7 @@ export const ModelsTab: React.FC = () => {
               : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           }`}
         >
-          {translate(locale, "evalBench.subTabEval")}
+          {t("evalBench.subTabEval")}
         </button>
       </div>
 
@@ -502,7 +496,7 @@ export const ModelsTab: React.FC = () => {
         <Suspense
           fallback={
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-6 text-center text-[12px] text-[var(--text-muted)]">
-              {translate(locale, "evalBench.loadingWorkbench")}
+              {t("evalBench.loadingWorkbench")}
             </div>
           }
         >
@@ -516,7 +510,7 @@ export const ModelsTab: React.FC = () => {
           <span className="flex-1 break-words">{errorMsg}</span>
           <button
             type="button"
-            aria-label={translate(locale, "a11y.dismissError")}
+            aria-label={t("a11y.dismissError")}
             onClick={() => setErrorMsg(null)}
             className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
           >
@@ -527,12 +521,8 @@ export const ModelsTab: React.FC = () => {
 
       {/* 1. 模型槽位与备用模型 */}
       <SettingSection
-        title={isZh ? "功能模型槽位" : "Model slots"}
-        description={
-          isZh
-            ? "绑定主会话、记忆整理与决策建议默认使用的模型，直接同步到 Equaxis 配置层"
-            : "Bind default models per runtime role (main, dream consolidation, advisor)"
-        }
+        title={t("sx.models.slotsTitle")}
+        description={t("sx.models.slotsDesc")}
         action={
           <div className="flex items-center gap-2">
             {savedToast && (
@@ -548,7 +538,7 @@ export const ModelsTab: React.FC = () => {
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-              <span>{isZh ? "刷新" : "Refresh"}</span>
+              <span>{t("sx.models.refresh")}</span>
             </button>
           </div>
         }
@@ -580,11 +570,11 @@ export const ModelsTab: React.FC = () => {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                      {getSlotTitle(slot.slot, isZh)}
+                      {getSlotTitle(slot.slot, t)}
                     </span>
                     {slot.error ? (
                       <span className="rounded-md bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">
-                        {isZh ? "校验失败" : "Invalid"}
+                        {t("sx.models.invalidSlot")}
                       </span>
                     ) : slot.configured ? (
                       <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)]">
@@ -594,42 +584,34 @@ export const ModelsTab: React.FC = () => {
                     ) : (
                       <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                         {slot.slot === "main"
-                          ? isZh
-                            ? "未显式指定"
-                            : "Unset"
-                          : isZh
-                            ? "跟随会话主模型"
-                            : "Follows session model"}
+                          ? t("sx.models.unsetMain")
+                          : t("sx.models.followsSession")}
                       </span>
                     )}
                   </div>
                   <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                    {slot.error ? slot.error : getSlotDesc(slot.slot, isZh)}
+                    {slot.error ? slot.error : getSlotDesc(slot.slot, t)}
                   </p>
                 </div>
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
                 <EquaxisSelect
-                  ariaLabel={getSlotTitle(slot.slot, isZh)}
+                  ariaLabel={getSlotTitle(slot.slot, t)}
                   disabled={savingSlotId === slot.slot}
                   value={currentVal}
                   onChange={(val) => void handleSlotChange(slot.slot, val)}
                   searchable
-                  searchPlaceholder={isZh ? "搜索模型或服务商..." : "Search model or provider..."}
-                  emptyText={isZh ? "未找到匹配模型" : "No matching model"}
+                  searchPlaceholder={t("sx.models.searchPlaceholder")}
+                  emptyText={t("sx.models.emptyOption")}
                   className="w-[232px]"
                   options={[
                     {
                       value: "",
                       label:
                         slot.slot === "main"
-                          ? isZh
-                            ? "-- 选择默认模型 --"
-                            : "-- Select default --"
-                          : isZh
-                            ? "跟随主会话模型 (自动)"
-                            : "Follow session model (Auto)"
+                          ? t("sx.models.selectDefaultPlaceholder")
+                          : t("sx.models.followSessionAuto")
                     },
                     ...(hasMissingOption ? [{ value: currentVal, label: currentVal }] : [])
                   ]}
@@ -641,8 +623,8 @@ export const ModelsTab: React.FC = () => {
                 {slot.configured && (
                   <button
                     type="button"
-                    aria-label={translate(locale, "a11y.clearSlot")}
-                    title={translate(locale, "a11y.clearSlot")}
+                    aria-label={t("a11y.clearSlot")}
+                    title={t("a11y.clearSlot")}
                     disabled={savingSlotId === slot.slot}
                     onClick={() => void handleSlotChange(slot.slot, "")}
                     className="flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -656,12 +638,8 @@ export const ModelsTab: React.FC = () => {
         })}
 
         <SettingRow
-          title={isZh ? "异常时自动切换备用模型" : "Auto switch fallback model"}
-          description={
-            isZh
-              ? "主接口限流或超时时自动降级到指定备用模型"
-              : "Fallback target when primary endpoint fails or throttles"
-          }
+          title={t("sx.models.autoSwitchTitle")}
+          description={t("sx.models.autoSwitchDesc")}
           control={
             <ToggleSwitch
               checked={settings.code.autoSwitchModels}
@@ -687,20 +665,20 @@ export const ModelsTab: React.FC = () => {
                 </span>
               )
             }
-            title={isZh ? "备用模型目标" : "Fallback model"}
+            title={t("sx.models.fallbackTargetTitle")}
             control={
               <EquaxisSelect
                 ariaLabel="Fallback model"
                 value={fallbackCombined}
                 onChange={(val) => void handleFallbackModelChange(val)}
                 searchable
-                searchPlaceholder={isZh ? "搜索模型或服务商..." : "Search model or provider..."}
-                emptyText={isZh ? "未找到匹配模型" : "No matching model"}
+                searchPlaceholder={t("sx.models.searchPlaceholder")}
+                emptyText={t("sx.models.emptyOption")}
                 className="w-[232px]"
                 options={[
                   {
                     value: "",
-                    label: isZh ? "自动从可用目录选取" : "Auto pick from catalog"
+                    label: t("sx.models.autoPickCatalog")
                   }
                 ]}
                 groups={availableOptionsByProvider.map(([providerId, opts]) => ({
@@ -715,12 +693,8 @@ export const ModelsTab: React.FC = () => {
 
       {/* 2. 服务商、API Key 与自定义模型管理 */}
       <SettingSection
-        title={isZh ? "服务商与凭据管理" : "Providers & API keys"}
-        description={
-          isZh
-            ? "凭据安全写入 ~/.pi/agent/auth.json，自定义端点与模型同步写入 ~/.pi/agent/models.json"
-            : "Keys persist to ~/.pi/agent/auth.json; endpoints & custom models persist to ~/.pi/agent/models.json"
-        }
+        title={t("sx.models.providersTitle")}
+        description={t("sx.models.providersDesc")}
         action={
           <div className="relative">
             <button
@@ -730,7 +704,7 @@ export const ModelsTab: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >
               <Plus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "添加服务商" : "Add provider"}</span>
+              <span>{t("sx.models.addProvider")}</span>
             </button>
             {presetMenuOpen && (
               <div
@@ -738,7 +712,7 @@ export const ModelsTab: React.FC = () => {
                 style={{ boxShadow: "var(--shadow-popover)" }}
               >
                 <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  {isZh ? "选择服务商模板" : "Choose template"}
+                  {t("sx.models.chooseTemplate")}
                 </div>
                 {NEW_PROVIDER_PRESETS.map((preset) => (
                   <button
@@ -803,7 +777,7 @@ export const ModelsTab: React.FC = () => {
                             data-testid={`provider-default-badge-${prov.id}`}
                             className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-[1px] text-[9.5px] font-semibold text-[var(--accent-primary)]"
                           >
-                            {isZh ? "默认" : "Default"}
+                            {t("sx.models.defaultBadge")}
                           </span>
                         )}
                       </div>
@@ -838,9 +812,7 @@ export const ModelsTab: React.FC = () => {
                   />
                   <span className="text-[14px] font-semibold text-[var(--text-primary)]">
                     {draft.isNewCustom
-                      ? isZh
-                        ? "新建自定义服务商"
-                        : "New Custom Provider"
+                      ? t("sx.models.newCustomProvider")
                       : draft.name || draft.id}
                   </span>
                   <span className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
@@ -856,7 +828,7 @@ export const ModelsTab: React.FC = () => {
                     >
                       <Star className="h-3 w-3 fill-current" />
                       <span>
-                        {isZh ? "默认" : "Default"} · {mainSlot.model}
+                        {t("sx.models.defaultBadge")} · {mainSlot.model}
                       </span>
                     </span>
                   ) : (
@@ -870,7 +842,7 @@ export const ModelsTab: React.FC = () => {
                         className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] disabled:opacity-45"
                       >
                         <Star className="h-3 w-3" />
-                        <span>{isZh ? "设为默认" : "Set default"}</span>
+                        <span>{t("sx.models.setDefault")}</span>
                       </button>
                     )
                   )}
@@ -882,7 +854,7 @@ export const ModelsTab: React.FC = () => {
                       className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-muted)] hover:border-[var(--status-danger)] hover:text-[var(--status-danger)]"
                     >
                       <Trash2 className="h-3 w-3" />
-                      <span>{isZh ? "移除配置/凭据" : "Remove config"}</span>
+                      <span>{t("sx.models.removeConfig")}</span>
                     </button>
                   )}
                 </div>
@@ -903,7 +875,7 @@ export const ModelsTab: React.FC = () => {
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "显示名称" : "Display Name"}
+                    {t("sx.models.displayName")}
                   </label>
                   <input
                     value={draft.name}
@@ -917,7 +889,7 @@ export const ModelsTab: React.FC = () => {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "API 协议" : "API Protocol"}
+                    {t("sx.models.apiProtocol")}
                   </label>
                   <SelectControl
                     value={draft.api}
@@ -934,7 +906,7 @@ export const ModelsTab: React.FC = () => {
                     {selectedProvider?.defaultBaseUrl && (
                       draft.baseUrl.trim() === selectedProvider.defaultBaseUrl ? (
                         <span className="rounded bg-[var(--bg-surface)] px-1.5 py-[1px] text-[10px] text-[var(--text-muted)]">
-                          {isZh ? "默认" : "Default"}
+                          {t("sx.models.defaultBadge")}
                         </span>
                       ) : (
                         <button
@@ -945,7 +917,7 @@ export const ModelsTab: React.FC = () => {
                           className="inline-flex items-center gap-1 text-[10.5px] text-[var(--accent-primary)] hover:underline"
                         >
                           <RotateCcw className="h-2.5 w-2.5" />
-                          <span>{isZh ? "恢复默认" : "Reset default"}</span>
+                          <span>{t("sx.models.resetDefault")}</span>
                         </button>
                       )
                     )}
@@ -996,12 +968,8 @@ export const ModelsTab: React.FC = () => {
                         }`}
                       >
                         {draft.clearApiKey
-                          ? isZh
-                            ? "保存时将清除 Key (点此撤销)"
-                            : "Will clear key on save (undo)"
-                          : isZh
-                            ? "清除已存 Key"
-                            : "Clear stored key"}
+                          ? t("sx.models.undoClearKey")
+                          : t("sx.models.clearStoredKey")}
                       </button>
                     )}
                 </div>
@@ -1016,18 +984,14 @@ export const ModelsTab: React.FC = () => {
                     }
                     placeholder={
                       !draft.isNewCustom && selectedProvider?.hasApiKey
-                        ? isZh
-                          ? "已保存凭据 — 输入新 Key 将覆盖，留空保持不变"
-                          : "Key stored — enter new value to rotate, or leave blank"
-                        : isZh
-                          ? "输入 API Key (加密写入 ~/.pi/agent/auth.json)"
-                          : "Enter API Key"
+                        ? t("sx.models.keyStoredPlaceholder")
+                        : t("sx.models.enterKeyPlaceholder")
                     }
                     className="h-8 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-50"
                   />
                   <button
                     type="button"
-                    aria-label={showKey ? "Hide API key" : "Show API key"}
+                    aria-label={showKey ? t("sx.models.hideApiKey") : t("sx.models.showApiKey")}
                     onClick={() => setShowKey((v) => !v)}
                     className="flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   >
@@ -1040,7 +1004,7 @@ export const ModelsTab: React.FC = () => {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    {isZh ? "自定义请求头 (Headers)" : "Custom Headers"}
+                    {t("sx.models.customHeaders")}
                   </span>
                   <button
                     type="button"
@@ -1052,7 +1016,7 @@ export const ModelsTab: React.FC = () => {
                     }
                     className="text-[11px] text-[var(--accent-primary)] hover:underline"
                   >
-                    + {isZh ? "添加 Header" : "Add header"}
+                    + {t("sx.models.addHeader")}
                   </button>
                 </div>
                 {draft.headers.map((h, idx) => (
@@ -1079,7 +1043,7 @@ export const ModelsTab: React.FC = () => {
                     />
                     <button
                       type="button"
-                      aria-label={translate(locale, "a11y.removeHeader")}
+                      aria-label={t("a11y.removeHeader")}
                       onClick={() =>
                         setDraft({
                           ...draft,
@@ -1121,9 +1085,9 @@ export const ModelsTab: React.FC = () => {
                     >
                       <Plus className="h-3 w-3 text-[var(--status-ok)]" />
                       <span>
-                        {isZh
-                          ? `导入探测到的 ${testResult.discoveredModels.length} 个模型`
-                          : `Import ${testResult.discoveredModels.length} discovered models`}
+                        {t("sx.models.importDiscoveredBtn", {
+                          count: testResult.discoveredModels.length
+                        })}
                       </span>
                     </button>
                   )}
@@ -1135,9 +1099,7 @@ export const ModelsTab: React.FC = () => {
                 <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                      {isZh
-                        ? `可用模型目录 (${providerAvailableModels.length})`
-                        : `Available models (${providerAvailableModels.length})`}
+                      {t("sx.models.availableCount", { count: providerAvailableModels.length })}
                     </span>
                     {providerAvailableModels.length > 6 && (
                       <div className="relative">
@@ -1145,7 +1107,7 @@ export const ModelsTab: React.FC = () => {
                         <input
                           value={catalogQuery}
                           onChange={(e) => setCatalogQuery(e.target.value)}
-                          placeholder={isZh ? "筛选模型..." : "Filter models..."}
+                          placeholder={t("sx.models.filterModelsPlaceholder")}
                           className="h-6.5 w-44 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pl-6 pr-2 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                         />
                       </div>
@@ -1154,7 +1116,7 @@ export const ModelsTab: React.FC = () => {
 
                   {filteredAvailableModels.length === 0 ? (
                     <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
-                      {isZh ? "未找到匹配的模型" : "No matching models"}
+                      {t("sx.models.noMatchingModels")}
                     </div>
                   ) : (
                     <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
@@ -1185,14 +1147,14 @@ export const ModelsTab: React.FC = () => {
                                 </span>
                               )}
                               <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-[1px] text-[9.5px] text-[var(--text-muted)]">
-                                {isCustom ? (isZh ? "自定义" : "Custom") : isZh ? "内置" : "Built-in"}
+                                {isCustom ? t("sx.models.tagCustom") : t("sx.models.tagBuiltin")}
                               </span>
                             </div>
 
                             {isMainDefault ? (
                               <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-primary)]">
                                 <Check className="h-3 w-3" />
-                                <span>{isZh ? "默认" : "Default"}</span>
+                                <span>{t("sx.models.defaultBadge")}</span>
                               </span>
                             ) : (
                               <button
@@ -1202,7 +1164,7 @@ export const ModelsTab: React.FC = () => {
                                 className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] disabled:opacity-45"
                               >
                                 <Star className="h-2.5 w-2.5" />
-                                <span>{isZh ? "设为默认" : "Set default"}</span>
+                                <span>{t("sx.models.setDefault")}</span>
                               </button>
                             )}
                           </div>
@@ -1217,13 +1179,13 @@ export const ModelsTab: React.FC = () => {
               <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                    {isZh ? "自定义 / 扩展模型列表" : "Custom / Override models"}
+                    {t("sx.models.customModelsTitle")}
                   </span>
                   {!draft.isNewCustom && (selectedProvider?.builtinModelCount ?? 0) > 0 && (
                     <span className="text-[10.5px] text-[var(--text-muted)]">
-                      {isZh
-                        ? `已内置 ${selectedProvider?.builtinModelCount} 个标准模型`
-                        : `${selectedProvider?.builtinModelCount} built-in models`}
+                      {t("sx.models.builtinCountNote", {
+                        count: selectedProvider?.builtinModelCount ?? 0
+                      })}
                     </span>
                   )}
                 </div>
@@ -1238,7 +1200,7 @@ export const ModelsTab: React.FC = () => {
                         handleAddModel();
                       }
                     }}
-                    placeholder={isZh ? "输入模型 ID，如 deepseek-chat / qwen3-32b" : "Model ID..."}
+                    placeholder={t("sx.models.modelIdPlaceholder")}
                     className="h-8 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                   />
                   <button
@@ -1248,7 +1210,7 @@ export const ModelsTab: React.FC = () => {
                     className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    <span>{isZh ? "添加" : "Add"}</span>
+                    <span>{t("sx.models.addModelBtn")}</span>
                   </button>
                 </div>
 
@@ -1344,7 +1306,7 @@ export const ModelsTab: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            aria-label={translate(locale, "a11y.removeModel", { id: m.id })}
+                            aria-label={t("a11y.removeModel", { id: m.id })}
                             onClick={() =>
                               setDraft({
                                 ...draft,
@@ -1376,7 +1338,7 @@ export const ModelsTab: React.FC = () => {
                   ) : (
                     <Wifi className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                   )}
-                  <span>{isZh ? "测试连通性" : "Test connection"}</span>
+                  <span>{t("sx.models.testConnBtn")}</span>
                 </button>
                 <button
                   type="button"
@@ -1390,13 +1352,13 @@ export const ModelsTab: React.FC = () => {
                   ) : (
                     <Check className="h-3.5 w-3.5" />
                   )}
-                  <span>{isZh ? "保存配置" : "Save provider"}</span>
+                  <span>{t("sx.models.saveProviderBtn")}</span>
                 </button>
               </div>
             </div>
           ) : (
             <div className="flex items-center justify-center p-8 text-[12px] text-[var(--text-muted)]">
-              {isZh ? "请选择左侧服务商或点击「添加服务商」" : "Select or add a provider"}
+              {t("sx.models.selectOrAddProvider")}
             </div>
           )}
         </div>
