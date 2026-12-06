@@ -288,6 +288,7 @@ export const CoworkModeView: React.FC = () => {
             <span>{actionError}</span>
             <button
               type="button"
+              aria-label={isZh ? "关闭错误提示" : "Dismiss error"}
               onClick={() => setActionError(null)}
               className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
@@ -523,6 +524,7 @@ export const CoworkModeView: React.FC = () => {
                           type="button"
                           onClick={() => void revokeSessionApprovalRule({ id: rule.id })}
                           className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+                          aria-label={isZh ? "撤销" : "Revoke"}
                           title={isZh ? "撤销" : "Revoke"}
                         >
                           <X className="h-3 w-3" />
@@ -859,6 +861,7 @@ export const CoworkModeView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => void handleAbortSession(s.id)}
+                            aria-label={isZh ? "中止执行" : "Abort"}
                             title={isZh ? "中止执行" : "Abort"}
                             className="rounded-lg border border-[var(--status-danger)]/30 p-1.5 text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
                           >

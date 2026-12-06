@@ -333,6 +333,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
           <button
             type="button"
             onClick={() => setLastNotice(null)}
+            aria-label={isZh ? "关闭提示" : "Dismiss"}
             title={isZh ? "关闭提示" : "Dismiss"}
             className="shrink-0 rounded p-0.5 opacity-75 transition hover:opacity-100"
           >

@@ -294,6 +294,10 @@ jobs:
       - name: Install desktop dependencies
         run: npm --prefix desktop ci --prefer-offline --no-audit --no-fund
 
+      - name: Desktop ESLint & a11y lint
+        if: runner.os == 'Linux'
+        run: npm --prefix desktop run lint
+
       - name: Desktop type check
         if: runner.os == 'Linux'
         run: npm --prefix desktop run typecheck

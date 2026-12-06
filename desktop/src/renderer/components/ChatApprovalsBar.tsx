@@ -165,6 +165,7 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
                 <span>{rule.signature}</span>
                 <button
                   type="button"
+                  aria-label={locale === "zh" ? "撤销该会话放行规则" : "Revoke rule"}
                   title={locale === "zh" ? "撤销该会话放行规则" : "Revoke rule"}
                   onClick={() => void onRevokeSessionRule({ id: rule.id })}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"

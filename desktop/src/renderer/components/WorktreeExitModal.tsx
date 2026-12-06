@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -16,6 +16,7 @@ import {
   buildWorktreeExitAgentPrompt,
   type WorktreeExitAction
 } from "../lib/worktree-exit";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 export interface WorktreeExitModalProps {
@@ -49,9 +50,11 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   const isZh = locale === "zh";
   const targetMainBranch = mainBranch.trim() || "main";
+  const canRender = open && Boolean(session) && Boolean(worktree) && typeof document !== "undefined";
 
   useEffect(() => {
     setConfirmDiscard(false);
@@ -59,19 +62,16 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
     setErrorMessage(null);
   }, [open, action, session?.id, worktree?.path]);
 
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && busyAction === null) {
-        e.preventDefault();
+  useFocusTrap(dialogRef, {
+    active: canRender,
+    onEscape: () => {
+      if (busyAction === null) {
         onClose();
       }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [open, busyAction, onClose]);
+    }
+  });
 
-  if (!open || !session || !worktree || typeof document === "undefined") {
+  if (!canRender || !session || !worktree) {
     return null;
   }
 
@@ -149,6 +149,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="worktree-exit-title"

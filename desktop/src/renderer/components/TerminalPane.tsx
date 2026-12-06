@@ -621,6 +621,7 @@ const TerminalCompactPreview: React.FC<{
             <button
               type="button"
               onClick={onSendToAgent}
+              aria-label={isZh ? "把近期输出发给 Agent" : "Send output to Agent"}
               title={isZh ? "把近期输出发给 Agent" : "Send output to Agent"}
               className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
             >
@@ -808,12 +809,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                   <button
                     type="button"
                     onClick={() => void restartTerminalTab(tab.id)}
+                    aria-label={isZh ? "重启终端" : "Restart terminal"}
                     title={isZh ? "重启终端" : "Restart terminal"}
                     className="rounded p-0.5 text-[var(--status-warn)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
                   ><RotateCcw className="h-2.5 w-2.5" /></button>
                 )}
                 <button
                   type="button"
+                  aria-label={isZh ? "关闭终端标签" : "Close terminal tab"}
                   onClick={() => void closeTerminalTab(tab.id)}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                 >
@@ -826,6 +829,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
           <button
             type="button"
             onClick={() => addTerminalTab(cwd)}
+            aria-label={translate(locale, "terminalNewTab")}
             title={translate(locale, "terminalNewTab")}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           >
@@ -881,6 +885,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
+            aria-label={isZh ? "终端选项" : "Terminal options"}
             title={isZh ? "终端选项" : "Terminal options"}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen

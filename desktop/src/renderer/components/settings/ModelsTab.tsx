@@ -535,6 +535,7 @@ export const ModelsTab: React.FC = () => {
           <span className="flex-1 break-words">{errorMsg}</span>
           <button
             type="button"
+            aria-label={isZh ? "关闭错误提示" : "Dismiss error"}
             onClick={() => setErrorMsg(null)}
             className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
           >
@@ -659,6 +660,7 @@ export const ModelsTab: React.FC = () => {
                 {slot.configured && (
                   <button
                     type="button"
+                    aria-label={isZh ? "清除槽位绑定" : "Clear slot"}
                     title={isZh ? "清除槽位绑定" : "Clear slot"}
                     disabled={savingSlotId === slot.slot}
                     onClick={() => void handleSlotChange(slot.slot, "")}
@@ -1096,6 +1098,7 @@ export const ModelsTab: React.FC = () => {
                     />
                     <button
                       type="button"
+                      aria-label={isZh ? "删除请求头" : "Remove header"}
                       onClick={() =>
                         setDraft({
                           ...draft,
@@ -1360,6 +1363,7 @@ export const ModelsTab: React.FC = () => {
                           </button>
                           <button
                             type="button"
+                            aria-label={isZh ? `删除模型 ${m.id}` : `Remove model ${m.id}`}
                             onClick={() =>
                               setDraft({
                                 ...draft,

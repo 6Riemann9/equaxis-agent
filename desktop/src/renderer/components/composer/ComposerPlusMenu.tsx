@@ -202,6 +202,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
         type="button"
         data-testid="composer-plus-btn"
         onClick={onToggle}
+        aria-label={isZh ? "插入附件、文件夹、命令或连接器" : "Add files, folders, commands or connectors"}
         title={isZh ? "插入附件、文件夹、命令或连接器" : "Add files, folders, commands or connectors"}
         aria-expanded={isOpen}
         className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${

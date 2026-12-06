@@ -229,6 +229,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx(0);
               }}
+              aria-label={isZh ? "回到首条消息" : "First message"}
               title={isZh ? "回到首条消息" : "First message"}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
@@ -241,6 +242,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx((v) => Math.max(0, v - 1));
               }}
+              aria-label={isZh ? "上一条" : "Previous"}
               title={isZh ? "上一条" : "Previous"}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
@@ -253,6 +255,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 if (!playing && cursorIdx >= maxIdx) setCursorIdx(0);
                 setPlaying((v) => !v);
               }}
+              aria-label={playing ? (isZh ? "暂停回放" : "Pause") : isZh ? "播放协同轨迹" : "Play timeline"}
               title={playing ? (isZh ? "暂停回放" : "Pause") : isZh ? "播放协同轨迹" : "Play timeline"}
               className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-35"
             >
@@ -265,6 +268,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx((v) => Math.min(maxIdx, v + 1));
               }}
+              aria-label={isZh ? "下一条" : "Next"}
               title={isZh ? "下一条" : "Next"}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >

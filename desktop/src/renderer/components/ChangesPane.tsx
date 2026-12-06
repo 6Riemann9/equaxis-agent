@@ -303,6 +303,7 @@ export const ChangesPane: React.FC = () => {
             </div>
             <button
               type="button"
+              aria-label={isZh ? "删除批注" : "Delete comment"}
               onClick={() => removeReviewComment(c.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
             >
@@ -435,6 +436,7 @@ export const ChangesPane: React.FC = () => {
                     </button>
                     <button
                       type="button"
+                      aria-label={isZh ? "取消丢弃" : "Cancel discard"}
                       onClick={() => setConfirmDiscardPath(null)}
                       className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     >
@@ -445,6 +447,7 @@ export const ChangesPane: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setConfirmDiscardPath(file.path)}
+                    aria-label={translate(locale, "diffDiscard")}
                     title={translate(locale, "diffDiscard")}
                     className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100"
                   >
@@ -475,6 +478,7 @@ export const ChangesPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowFiles((v) => !v)}
+            aria-label={isZh ? "显隐变更文件列表" : "Toggle file list"}
             title={isZh ? "显隐变更文件列表" : "Toggle file list"}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               showFiles
@@ -508,6 +512,7 @@ export const ChangesPane: React.FC = () => {
                 return next;
               });
             }}
+            aria-label={isZh ? "在变更中搜索" : "Find in changes"}
             title={isZh ? "在变更中搜索" : "Find in changes"}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               findOpen
@@ -554,6 +559,7 @@ export const ChangesPane: React.FC = () => {
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
+            aria-label={isZh ? "更多变更选项" : "More diff options"}
             title={isZh ? "更多变更选项" : "More diff options"}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
@@ -729,6 +735,7 @@ export const ChangesPane: React.FC = () => {
           {findQuery && (
             <button
               type="button"
+              aria-label={isZh ? "清空搜索" : "Clear filter"}
               onClick={() => setFindQuery("")}
               className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
@@ -766,6 +773,7 @@ export const ChangesPane: React.FC = () => {
           <span className="truncate">{hunkDiscardError}</span>
           <button
             type="button"
+            aria-label={isZh ? "关闭错误提示" : "Dismiss error"}
             onClick={() => setHunkDiscardError(null)}
             className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"
           >
@@ -864,6 +872,7 @@ export const ChangesPane: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => void openFileEditor(file.path)}
+                          aria-label={isZh ? "在编辑器中打开" : "Open in editor"}
                           title={isZh ? "在编辑器中打开" : "Open in editor"}
                           className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
@@ -963,6 +972,7 @@ export const ChangesPane: React.FC = () => {
                                         onClick={() =>
                                           openDraftForLine(file.path, side, targetLine, line.content)
                                         }
+                                        aria-label={translate(locale, "diffAddComment")}
                                         title={translate(locale, "diffAddComment")}
                                         className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 transition-opacity hover:bg-[var(--accent-soft)] group-hover:opacity-100"
                                       >
@@ -1012,6 +1022,7 @@ export const ChangesPane: React.FC = () => {
                                               row.left?.content ?? ""
                                             )
                                           }
+                                          aria-label={translate(locale, "diffAddComment")}
                                           title={translate(locale, "diffAddComment")}
                                           className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
                                         >
@@ -1050,6 +1061,7 @@ export const ChangesPane: React.FC = () => {
                                               row.right?.content ?? ""
                                             )
                                           }
+                                          aria-label={translate(locale, "diffAddComment")}
                                           title={translate(locale, "diffAddComment")}
                                           className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
                                         >

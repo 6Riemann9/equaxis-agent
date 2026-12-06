@@ -129,6 +129,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
         onClick={() => setMenuOpen((v) => !v)}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
+        aria-label={isZh ? "工作区面板与布局预设" : "Workspace panes & layout presets"}
         title={isZh ? "工作区面板与布局预设" : "Workspace panes & layout presets"}
         className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
           rightPanelActive
@@ -385,6 +386,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                               type="button"
                               data-testid={`layout-preset-bind-${preset.id}`}
                               onClick={() => bindProjectLayoutPreset(cwd, isBound ? null : preset.id)}
+                              aria-label={isBound ? (isZh ? "取消绑定该项目默认预设" : "Unbind") : isZh ? "设为项目默认" : "Bind project"}
                               title={isBound ? (isZh ? "取消绑定该项目默认预设" : "Unbind") : isZh ? "设为项目默认" : "Bind project"}
                               className={`rounded p-1 transition-colors ${isBound ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"}`}
                             >
@@ -399,6 +401,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                                   setRenamingPresetId(preset.id);
                                   setRenamePresetDraft(preset.name);
                                 }}
+                                aria-label={isZh ? "重命名" : "Rename"}
                                 title={isZh ? "重命名" : "Rename"}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"
                               >
@@ -407,6 +410,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                               <button
                                 type="button"
                                 onClick={() => deleteLayoutPreset(preset.id)}
+                                aria-label={isZh ? "删除" : "Delete"}
                                 title={isZh ? "删除" : "Delete"}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                               >

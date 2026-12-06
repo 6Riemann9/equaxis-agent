@@ -515,6 +515,7 @@ export const InlineApprovalsBar: React.FC<{
                 <span>{rule.signature}</span>
                 <button
                   type="button"
+                  aria-label={isZh ? "撤销该会话放行规则" : "Revoke rule"}
                   title={isZh ? "撤销该会话放行规则" : "Revoke rule"}
                   onClick={() => void onRevokeSessionRule({ id: rule.id })}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"

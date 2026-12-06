@@ -434,6 +434,7 @@ export const ScheduledTasksView: React.FC = () => {
             <span>{errorMsg}</span>
             <button
               type="button"
+              aria-label={isZh ? "关闭错误提示" : "Dismiss error"}
               onClick={() => setErrorMsg(null)}
               className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
@@ -460,6 +461,7 @@ export const ScheduledTasksView: React.FC = () => {
               </h2>
               <button
                 type="button"
+                aria-label={isZh ? "关闭表单" : "Close form"}
                 onClick={() => {
                   resetForm();
                   setFormOpen(false);
@@ -597,6 +599,7 @@ export const ScheduledTasksView: React.FC = () => {
                       type="button"
                       role="switch"
                       aria-checked={isolatedWorktree}
+                      aria-label={isZh ? "隔离 Worktree 运行" : "Run in isolated worktree"}
                       onClick={() => {
                         setIsolatedWorktree((prev) => {
                           const next = !prev;
@@ -629,6 +632,7 @@ export const ScheduledTasksView: React.FC = () => {
                       type="button"
                       role="switch"
                       aria-checked={enforceIsolatedWorktree}
+                      aria-label={isZh ? "强制隔离 Worktree 运行" : "Enforce isolated worktree"}
                       onClick={() => {
                         setEnforceIsolatedWorktree((prev) => {
                           const next = !prev;
@@ -941,6 +945,7 @@ export const ScheduledTasksView: React.FC = () => {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleToggleEnabled(task)}
+                        aria-label={task.enabled ? (isZh ? "暂停定时任务" : "Pause task") : isZh ? "启用定时任务" : "Enable task"}
                         title={task.enabled ? (isZh ? "点击暂停" : "Pause") : isZh ? "点击启用" : "Enable"}
                         role="switch"
                         aria-checked={task.enabled}
@@ -996,6 +1001,7 @@ export const ScheduledTasksView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => openEditForm(task)}
+                        aria-label={isZh ? "编辑任务" : "Edit task"}
                         title={isZh ? "编辑任务" : "Edit"}
                         className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
@@ -1024,6 +1030,7 @@ export const ScheduledTasksView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(task.id)}
+                          aria-label={isZh ? "删除定时任务" : "Delete task"}
                           title={isZh ? "删除定时任务" : "Delete"}
                           className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                         >
