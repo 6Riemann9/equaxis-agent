@@ -32,7 +32,7 @@ import { translate, useT, type Locale } from "../../lib/i18n";
 import type { SessionSortBy } from "../../lib/session-order";
 import { normalizeProjectPathKey } from "../../lib/sidebar-projects";
 import { NerdTerminalIcon } from "../NerdIcons";
-import { SessionExportItem } from "./SessionExportItem";
+import { SessionExportItem, SessionNewWindowItem } from "./SessionExportItem";
 
 type ViewSubmenu = "group" | "sort" | "show" | null;
 
@@ -509,6 +509,8 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
       )}
 
       <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+      <SessionNewWindowItem session={session} locale={locale} onClose={onClose} />
 
       <SessionExportItem session={session} locale={locale} onExportHtml={onExportHtml} onClose={onClose} />
 

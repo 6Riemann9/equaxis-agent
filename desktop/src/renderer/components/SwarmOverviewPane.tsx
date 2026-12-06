@@ -8,6 +8,7 @@ import type {
   SwarmWorktreeMergeResult
 } from "@shared/protocol";
 import type { Locale } from "../lib/i18n";
+import { getDesktopClient } from "../lib/client";
 import { findSessionForSwarmWorker } from "../lib/swarm-sessions";
 import type { TaskGraphInput } from "../lib/task-tree-model";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -190,6 +191,24 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     if (target) await selectSession(target);
   };
 
+  const handleOpenWorkerWindow = async (worker: SwarmWorkerCard) => {
+    const opener = getDesktopClient().windowOpenSession;
+    if (typeof opener !== "function") return;
+    const findMatch = (list: typeof sessions) => findSessionForSwarmWorker(list, worker, activeSwarm?.swarmId);
+    let target = findMatch(useDesktopStore.getState().sessions);
+    if (!target && !worker.sessionId) {
+      await refreshSessions();
+      target = findMatch(useDesktopStore.getState().sessions);
+    }
+    const targetSessionId = target?.id ?? worker.sessionId;
+    if (!targetSessionId) return;
+    await opener({
+      sessionId: targetSessionId,
+      projectRoot: target?.cwd || worker.worktreePath || cwd || undefined,
+      compact: true
+    });
+  };
+
   if (!activeSwarm) {
     return <SwarmEmptyState locale={locale} loading={swarmLoading} onRefresh={() => void handleRefresh()} />;
   }
@@ -211,6 +230,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
         if (viewTab === "members") setViewTab("board");
       }}
       onOpenWorkerSession={(worker) => void handleOpenWorkerSession(worker)}
+      onOpenWorkerWindow={(worker) => void handleOpenWorkerWindow(worker)}
       hasWorkerSession={(worker) => Boolean(worker.sessionId || findSessionForSwarmWorker(sessions, worker, activeSwarm.swarmId))}
     />
   );

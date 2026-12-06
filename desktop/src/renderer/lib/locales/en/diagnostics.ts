@@ -6,5 +6,6 @@ export const enDiagnostics = {
   "diag.exportSuccess": "Bundle exported: {path} ({size}, {count} redactions)",
   "diag.exportFailed": "Failed to export diagnostic bundle: {error}",
   "diag.openFolder": "Reveal File",
-  "diag.unsupported": "Diagnostic bundle export is not supported in this environment"
+  "diag.unsupported": "Diagnostic bundle export is not supported in this environment",
+  "diag.openInNewWindow": "Open in New Window"
 } as const;

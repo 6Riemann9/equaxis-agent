@@ -6,5 +6,6 @@ export const zhDiagnostics = {
   "diag.exportSuccess": "诊断包已导出：{path}（{size}，已脱敏 {count} 处敏感字段）",
   "diag.exportFailed": "导出诊断包失败：{error}",
   "diag.openFolder": "在文件夹中显示",
-  "diag.unsupported": "当前运行环境暂不支持导出诊断包"
+  "diag.unsupported": "当前运行环境暂不支持导出诊断包",
+  "diag.openInNewWindow": "在新窗口打开"
 } as const;

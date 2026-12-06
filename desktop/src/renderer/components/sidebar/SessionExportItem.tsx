@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Download } from "lucide-react";
+import { Download, ExternalLink } from "lucide-react";
 import type { DesktopSessionInfo } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { translate, type Locale } from "../../lib/i18n";
@@ -78,6 +78,59 @@ export const SessionExportItem: React.FC<SessionExportItemProps> = ({
     >
       <Download className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
       <span className="truncate">{translate(locale, "chatTools.exportHtml")}</span>
+    </button>
+  );
+};
+
+export interface SessionNewWindowItemProps {
+  session: DesktopSessionInfo;
+  locale: Locale;
+  onClose?: () => void;
+}
+
+/** 会话上下文菜单中的「在新窗口打开」动作项 */
+export const SessionNewWindowItem: React.FC<SessionNewWindowItemProps> = ({
+  session,
+  locale,
+  onClose
+}) => {
+  const [opening, setOpening] = useState(false);
+
+  const handleClick = async () => {
+    if (opening) return;
+    const opener = getDesktopClient().windowOpenSession;
+    if (typeof opener !== "function") {
+      onClose?.();
+      return;
+    }
+    setOpening(true);
+    try {
+      await opener({
+        sessionId: session.id,
+        projectRoot: session.cwd || undefined,
+        compact: true
+      });
+      onClose?.();
+    } catch (err) {
+      console.warn(
+        "[session-new-window] open failed:",
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      data-testid="row-menu-open-window-btn"
+      disabled={opening}
+      onClick={() => void handleClick()}
+      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+    >
+      <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+      <span className="truncate">{translate(locale, "diag.openInNewWindow")}</span>
     </button>
   );
 };
