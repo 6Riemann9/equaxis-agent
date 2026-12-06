@@ -219,9 +219,9 @@ rl.on("line", (line) => {
     cliPath: mockCliPath
   });
 
-  let agentEndCount = 0;
+  let settledCount = 0;
   const offEvents = bridge.onAgentEvent((ev) => {
-    if (ev.type === "agent_end") agentEndCount += 1;
+    if (ev.type === "status" && !ev.isRunning) settledCount += 1;
   });
   t.after(async () => {
     offEvents();
@@ -239,7 +239,7 @@ rl.on("line", (line) => {
     message: "attempt write in plan",
     permissionMode: "plan"
   });
-  await waitForCondition(() => agentEndCount >= 1);
+  await waitForCondition(() => settledCount >= 1);
 
   // 2) Hot switch to acceptEdits while idle (!isRunning) -> no respawn, write allowed
   const switch1 = await bridge.setPermissionMode({
@@ -255,7 +255,7 @@ rl.on("line", (line) => {
     message: "write in acceptEdits",
     permissionMode: "acceptEdits"
   });
-  await waitForCondition(() => agentEndCount >= 2);
+  await waitForCondition(() => settledCount >= 2);
 
   // 3) Hot switch back to plan -> no respawn, write denied again
   const switch2 = await bridge.setPermissionMode({
@@ -271,7 +271,7 @@ rl.on("line", (line) => {
     message: "attempt write after returning to plan",
     permissionMode: "plan"
   });
-  await waitForCondition(() => agentEndCount >= 3);
+  await waitForCondition(() => settledCount >= 3);
 
   const rows = await waitForCondition(() => {
     if (!fs.existsSync(modeLogPath)) return null;

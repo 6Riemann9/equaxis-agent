@@ -181,6 +181,13 @@ export const FilesEditorPane: React.FC = () => {
   const gutterRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const justSavedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (justSavedTimerRef.current !== null) {
+      window.clearTimeout(justSavedTimerRef.current);
+    }
+  }, []);
 
   const filteredTree = useMemo(
     () => filterTreeNodes(fileTree, treeFilter),
@@ -202,6 +209,10 @@ export const FilesEditorPane: React.FC = () => {
   );
   const lineCount = useMemo(
     () => (currentDraft ? currentDraft.split("\n").length : 1),
+    [currentDraft]
+  );
+  const draftSizeKb = useMemo(
+    () => (new TextEncoder().encode(currentDraft).length / 1024).toFixed(1),
     [currentDraft]
   );
 
@@ -272,7 +283,10 @@ export const FilesEditorPane: React.FC = () => {
       void saveFileEditor(currentRelPath).then((ok) => {
         if (ok) {
           setJustSaved(true);
-          window.setTimeout(() => setJustSaved(false), 1200);
+          if (justSavedTimerRef.current !== null) {
+            window.clearTimeout(justSavedTimerRef.current);
+          }
+          justSavedTimerRef.current = window.setTimeout(() => setJustSaved(false), 1200);
         }
       });
     }, 800);
@@ -284,7 +298,10 @@ export const FilesEditorPane: React.FC = () => {
     const ok = await saveFileEditor(currentRelPath);
     if (ok) {
       setJustSaved(true);
-      window.setTimeout(() => setJustSaved(false), 1400);
+      if (justSavedTimerRef.current !== null) {
+        window.clearTimeout(justSavedTimerRef.current);
+      }
+      justSavedTimerRef.current = window.setTimeout(() => setJustSaved(false), 1400);
     }
   };
 
@@ -400,7 +417,7 @@ export const FilesEditorPane: React.FC = () => {
               )}
               <span className="hidden tabular-nums font-mono text-[10px] text-[var(--text-muted)] md:inline">
                 {inferLanguageFromPath(currentRelPath)} · {lineCount}{" "}
-                {translate(locale, "fileLines")} · {(new Blob([currentDraft]).size / 1024).toFixed(1)} KB
+                {translate(locale, "fileLines")} · {draftSizeKb} KB
               </span>
             </>
           ) : (

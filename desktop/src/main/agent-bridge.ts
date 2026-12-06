@@ -45,6 +45,7 @@ import {
 import {
   disposeRuntimesOperation,
   ensureRuntimeOperation,
+  schedulePendingRestartTeardown,
   stopSessionRuntimeOperation,
   type RuntimeCoordinatorContext
 } from "./agent-bridge/runtime-coordinator.js";
@@ -457,6 +458,7 @@ export class AgentBridge {
         mcpServersFile: this.mcpServersFile,
         hooksGlobalFile: this.hooksGlobalFile,
         userSkillsDir: this.userSkillsDir,
+        piAgentHomeDir: this.piAgentHomeDir,
         getSessionBackendKind: (id) => this.getSessionBackendKind(id),
         setPermissionMode: (p) => this.setPermissionMode(p),
         emit: (ev) => this.emit(ev),
@@ -500,7 +502,8 @@ export class AgentBridge {
       settingsFile: this.settingsFile,
       mcpServersFile: this.mcpServersFile,
       hooksGlobalFile: this.hooksGlobalFile,
-      userSkillsDir: this.userSkillsDir
+      userSkillsDir: this.userSkillsDir,
+      piAgentHomeDir: this.piAgentHomeDir
     });
 
     await ensureRuntimeOperation(this.getRuntimeCoordinatorContext(), {
@@ -633,6 +636,17 @@ export class AgentBridge {
       },
       params
     );
+  }
+
+  invalidateIdleRuntimes(): void {
+    const coordinatorCtx = this.getRuntimeCoordinatorContext();
+    for (const runtime of [...this.runtimes.values()]) {
+      if (runtime.isRunning || runtime.inFlightPrompts > 0) {
+        runtime.pendingRestart = true;
+      } else {
+        schedulePendingRestartTeardown(coordinatorCtx, runtime);
+      }
+    }
   }
 
   async stopSessionRuntime(sessionId: string): Promise<void> {

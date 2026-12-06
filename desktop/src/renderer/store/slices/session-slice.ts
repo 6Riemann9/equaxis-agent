@@ -23,6 +23,11 @@ import {
 } from "../session-retention";
 import { persistPaneLayout } from "./layout-slice";
 import {
+  appendDeduplicatedSystemMessage,
+  emptyWorkspaceScopedCaches,
+  filterApprovalsForSession
+} from "./session-helpers";
+import {
   makeLocalId,
   normalizeClientPath,
   storeEpochs,
@@ -169,7 +174,7 @@ function applyDeltaOpToMessages(
   return nextMessages;
 }
 
-function commitSessionCacheUpdate(params: {
+export function commitSessionCacheUpdate(params: {
   state: DesktopStoreState;
   sessionId: string;
   messages?: ChatMessage[];
@@ -865,14 +870,13 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         storeEpochs.governanceRefresh += 1;
         set((state) => ({
           cwd: targetCwd,
+          ...emptyWorkspaceScopedCaches(),
           recentWorkspaces: [
             targetCwd,
             ...state.recentWorkspaces.filter(
               (p) => normalizeClientPath(p) !== normalizeClientPath(targetCwd)
             )
-          ].slice(0, 8),
-          previewFile: null,
-          activeEditorPath: null
+          ].slice(0, 8)
         }));
 
         if (typeof api.switchWorkspace === "function") {
@@ -1368,6 +1372,45 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       });
       syncStreamingWatchdog();
 
+      const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
+        const noticeMsg: ChatMessage = {
+          id: makeLocalId(prefix),
+          role: "system",
+          text: reasonText,
+          timestamp: Date.now()
+        };
+        lastEventAtBySession.delete(sessionId!);
+        set((state) => {
+          const nextSessions = state.sessions.map((s) =>
+            s.id === sessionId
+              ? { ...s, isRunning: false, messageCount: Math.max(0, s.messageCount - 1) }
+              : s
+          );
+          const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
+          const withoutOptimistic = (state.messagesBySession[sessionId!] ?? []).filter(
+            (m) => m.id !== userMessage.id
+          );
+          const nextMsgs = appendDeduplicatedSystemMessage(withoutOptimistic, noticeMsg);
+          const cache = commitSessionCacheUpdate({
+            state,
+            sessionId: sessionId!,
+            messages: nextMsgs,
+            touch: true,
+            prune: true,
+            streamingSessionIds: nextStreamingIds,
+            sessions: nextSessions
+          });
+          return {
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder,
+            streamingSessionIds: nextStreamingIds,
+            sessions: nextSessions,
+            permissionNotice: reasonText
+          };
+        });
+        syncStreamingWatchdog();
+      };
+
       try {
         const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
         const meta = sessionId ? sessionMeta[sessionId] : undefined;
@@ -1394,72 +1437,12 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
         });
 
         if (!result.accepted) {
-          const reasonText = result.disposition || "Request was rejected by policy.";
-          const noticeMsg: ChatMessage = {
-            id: makeLocalId("sys"),
-            role: "system",
-            text: reasonText,
-            timestamp: Date.now()
-          };
-          lastEventAtBySession.delete(sessionId!);
-          set((state) => {
-            const nextSessions = state.sessions.map((s) =>
-              s.id === sessionId ? { ...s, isRunning: false } : s
-            );
-            const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
-            const cache = commitSessionCacheUpdate({
-              state,
-              sessionId: sessionId!,
-              messages: [...(state.messagesBySession[sessionId!] ?? []), noticeMsg],
-              touch: true,
-              prune: true,
-              streamingSessionIds: nextStreamingIds,
-              sessions: nextSessions
-            });
-            return {
-              messagesBySession: cache.messagesBySession,
-              sessionAccessOrder: cache.sessionAccessOrder,
-              streamingSessionIds: nextStreamingIds,
-              sessions: nextSessions,
-              permissionNotice: reasonText
-            };
-          });
-          syncStreamingWatchdog();
+          rollbackWithNotice(result.disposition || "Request was rejected by policy.", "sys");
           return false;
         }
         return true;
       } catch (err) {
-        const reasonText = err instanceof Error ? err.message : String(err);
-        const errMsg: ChatMessage = {
-          id: makeLocalId("err"),
-          role: "system",
-          text: reasonText,
-          timestamp: Date.now()
-        };
-        lastEventAtBySession.delete(sessionId!);
-        set((state) => {
-          const nextSessions = state.sessions.map((s) =>
-            s.id === sessionId ? { ...s, isRunning: false } : s
-          );
-          const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
-          const cache = commitSessionCacheUpdate({
-            state,
-            sessionId: sessionId!,
-            messages: [...(state.messagesBySession[sessionId!] ?? []), errMsg],
-            touch: true,
-            prune: true,
-            streamingSessionIds: nextStreamingIds,
-            sessions: nextSessions
-          });
-          return {
-            messagesBySession: cache.messagesBySession,
-            sessionAccessOrder: cache.sessionAccessOrder,
-            streamingSessionIds: nextStreamingIds,
-            sessions: nextSessions,
-            permissionNotice: reasonText
-          };
-        });
-        syncStreamingWatchdog();
+        rollbackWithNotice(err instanceof Error ? err.message : String(err), "err");
         return false;
       }
     }) as unknown as SessionSlice["sendPrompt"],
@@ -1480,9 +1463,13 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             s.id === sessionId ? { ...s, isRunning: false } : s
           );
           const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId);
+          const settledMessages = (state.messagesBySession[sessionId] ?? []).map((m) =>
+            m.streaming ? { ...m, streaming: false } : m
+          );
           const cache = commitSessionCacheUpdate({
             state,
             sessionId,
+            messages: settledMessages,
             touch: true,
             prune: true,
             streamingSessionIds: nextStreamingIds,
@@ -1736,37 +1723,36 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           case "error": {
             shouldTouch = true;
             nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-            nextMessages = [
-              ...prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
-              {
-                id: makeLocalId("err"),
-                role: "system",
-                text: event.message,
-                timestamp: Date.now()
-              }
-            ];
+            const settled = prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+            nextMessages = appendDeduplicatedSystemMessage(settled, {
+              id: makeLocalId("err"),
+              role: "system",
+              text: event.message,
+              timestamp: Date.now()
+            });
             nextSessions = state.sessions.map((s) =>
               s.id === sessionId ? { ...s, isRunning: false } : s
             );
             break;
           }
           case "system_notice": {
-            nextMessages = [
-              ...prevMessages,
-              {
-                id: makeLocalId("notice"),
-                role: "system",
-                text: event.message,
-                timestamp: Date.now()
-              }
-            ];
+            nextMessages = appendDeduplicatedSystemMessage(prevMessages, {
+              id: makeLocalId("notice"),
+              role: "system",
+              text: event.message,
+              timestamp: Date.now()
+            });
             break;
           }
           case "approval_requested": {
-            const exists = state.approvals.some((a) => a.id === event.approval.id);
+            if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
+              break;
+            }
+            const taggedApproval = { ...event.approval, sessionId: event.approval.sessionId ?? sessionId };
+            const exists = state.approvals.some((a) => a.id === taggedApproval.id);
             nextApprovals = exists
-              ? state.approvals.map((a) => (a.id === event.approval.id ? event.approval : a))
-              : [event.approval, ...state.approvals];
+              ? state.approvals.map((a) => (a.id === taggedApproval.id ? taggedApproval : a))
+              : [taggedApproval, ...state.approvals];
             break;
           }
           case "approval_resolved": {
@@ -1842,9 +1828,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           ) {
             playNotificationSound(currentSettings.notifications.soundPreset);
           }
-          const hasElectronBridge =
-            typeof window !== "undefined" &&
-            Boolean((window as unknown as { equaxisDesktop?: unknown }).equaxisDesktop);
+          const hasElectronBridge = typeof window !== "undefined" && Boolean(window.equaxis);
           if (
             !hasElectronBridge &&
             currentSettings.notifications.nativeBanner &&
@@ -1907,7 +1891,13 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             .approvalsList({ cwd: currentCwd })
             .then((approvals) => {
               if (get().cwd === currentCwd) {
-                set({ approvals });
+                set({
+                  approvals: filterApprovalsForSession(
+                    approvals,
+                    get().activeSessionId,
+                    approvalSessionById
+                  )
+                });
               }
             })
             .catch(() => undefined);
@@ -1918,7 +1908,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             void client
               .sessionApprovalRulesList({ cwd: currentCwd, sessionId })
               .then((sessionApprovalRules) => {
-                if (get().cwd === currentCwd) {
+                if (get().cwd === currentCwd && get().activeSessionId === sessionId) {
                   set({ sessionApprovalRules });
                 }
               })

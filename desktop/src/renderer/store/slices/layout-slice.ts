@@ -626,15 +626,17 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
       const prevOpen = get().openPanes;
       const nextLayout = validateAndNormalizeLayout(target.layout);
       const nextOpen = collectPanes(nextLayout);
-      const hadTerminal = prevOpen.includes("terminal");
-      const hasTerminal = nextOpen.includes("terminal");
-      const tabsToKill = hadTerminal && !hasTerminal ? [...get().terminalTabs] : [];
-      const shouldAddTerminal = hasTerminal && get().terminalTabs.length === 0;
-      const shouldRefreshGit = nextOpen.includes("diff") && !get().gitDiff && Boolean(get().cwd);
-
       const nextMinimized = (target.minimizedPanes ?? []).filter(
         (p): p is SecondaryPaneId => !nextOpen.includes(p)
       );
+      const hadTerminal = prevOpen.includes("terminal") || get().minimizedPanes.includes("terminal");
+      const hasTerminal = nextOpen.includes("terminal");
+      const tabsToKill =
+        hadTerminal && !hasTerminal && !nextMinimized.includes("terminal")
+          ? [...get().terminalTabs]
+          : [];
+      const shouldAddTerminal = hasTerminal && get().terminalTabs.length === 0;
+      const shouldRefreshGit = nextOpen.includes("diff") && !get().gitDiff && Boolean(get().cwd);
 
       persistPaneLayout(nextLayout);
       persistMinimizedPanes(nextMinimized);

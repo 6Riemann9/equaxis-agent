@@ -260,7 +260,9 @@ export async function modelsProviderUpsertOperation(
   params: { cwd: string; provider: P.ModelProviderUpsertInput }
 ): Promise<P.ModelsConfigSnapshot> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
-  return await upsertModelProvider(cwd, params.provider, getModelServiceOptions(ctx));
+  const snapshot = await upsertModelProvider(cwd, params.provider, getModelServiceOptions(ctx));
+  ctx.agentBridge.invalidateIdleRuntimes?.();
+  return snapshot;
 }
 
 export async function modelsProviderDeleteOperation(
@@ -268,7 +270,9 @@ export async function modelsProviderDeleteOperation(
   params: { cwd: string; providerId: string }
 ): Promise<P.ModelsConfigSnapshot> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
-  return await deleteModelProvider(cwd, params.providerId, getModelServiceOptions(ctx));
+  const snapshot = await deleteModelProvider(cwd, params.providerId, getModelServiceOptions(ctx));
+  ctx.agentBridge.invalidateIdleRuntimes?.();
+  return snapshot;
 }
 
 export async function modelsSlotUpdateOperation(
@@ -276,7 +280,9 @@ export async function modelsSlotUpdateOperation(
   params: { cwd: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }
 ): Promise<P.ModelsConfigSnapshot> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
-  return await updateModelSlot(cwd, params, getModelServiceOptions(ctx));
+  const snapshot = await updateModelSlot(cwd, params, getModelServiceOptions(ctx));
+  ctx.agentBridge.invalidateIdleRuntimes?.();
+  return snapshot;
 }
 
 export async function modelsProviderTestOperation(

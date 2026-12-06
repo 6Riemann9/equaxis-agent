@@ -547,7 +547,7 @@ export const CoworkModeView: React.FC = () => {
                       >
                         <div className="flex min-w-0 items-center gap-2">
                           <span
-                            className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-[10px] font-semibold ${
+                            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                               entry.decision === "approve"
                                 ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                                 : entry.decision === "approve_session"
@@ -750,7 +750,7 @@ export const CoworkModeView: React.FC = () => {
                                 <span className="font-mono text-[11px] text-[var(--accent-primary)]">
                                   @{task.teammateName ?? task.teammateId}
                                 </span>
-                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]">
+                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                                   {task.status}
                                 </span>
                               </div>
@@ -846,7 +846,7 @@ export const CoworkModeView: React.FC = () => {
                             {s.branch || (isZh ? "默认分支" : "default")}
                           </span>
                           <span>·</span>
-                          <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px]">
+                          <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
                             {s.permissionMode}
                           </span>
                           <span>·</span>
@@ -957,7 +957,7 @@ export const CoworkModeView: React.FC = () => {
                           <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
                             {task.name}
                           </span>
-                          <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                          <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                             {task.source}
                           </span>
                         </div>
