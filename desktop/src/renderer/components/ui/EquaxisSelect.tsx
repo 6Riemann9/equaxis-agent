@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Search, X } from "lucide-react";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import {
   computeDropdownPlacement,
   filterSelectSections,
@@ -174,7 +175,7 @@ export function EquaxisSelect<T extends string>({
   );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (disabled) return;
+    if (disabled || isImeComposingKeyEvent(e)) return;
     if (!open) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
         e.preventDefault();

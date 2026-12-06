@@ -49,6 +49,7 @@
     ".pi/equaxis.schema.json",
     ".pi/settings.json",
     ".pi/extensions/",
+    ".pi/themes/",
     "LICENSE",
     "README.md",
     "README.zh-CN.md",

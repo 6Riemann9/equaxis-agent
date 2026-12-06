@@ -35,7 +35,12 @@ function makeTempStateDir(t, prefix = "equaxis-hub-test-") {
  * 占用指定回环端口用于端口冲突验证；若宿主机已占用（如真实桌面 Bridge 占用 30142）则直接跳过强占。
  */
 async function occupyLoopbackPortIfFree(t, port) {
-  const server = net.createServer();
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.destroy();
+  });
   return await new Promise((resolve, reject) => {
     server.once("error", (err) => {
       if (err?.code === "EADDRINUSE") {
@@ -48,6 +53,8 @@ async function occupyLoopbackPortIfFree(t, port) {
       t.after(
         () =>
           new Promise((done) => {
+            for (const socket of sockets) socket.destroy();
+            sockets.clear();
             server.close(() => done());
           })
       );

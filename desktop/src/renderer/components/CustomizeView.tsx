@@ -663,7 +663,7 @@ export const CustomizeView: React.FC = () => {
                           <span className="font-mono text-[13.5px] font-semibold text-[var(--accent-primary)]">
                             /{cmd.name}
                           </span>
-                          <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                          <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                             {cmd.source}
                           </span>
                         </div>

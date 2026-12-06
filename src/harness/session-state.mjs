@@ -329,12 +329,18 @@ export function registerHarnessCommands(pi, deps) {
   });
 
   pi.registerCommand("equaxis-model", {
-    description: "Feature model slots: [list] | set <slot> <provider> <model> | main <provider> <model> | unset <slot>",
+    description: "Feature model slots: [list] | set <slot> <provider> <model> | main <provider/model> | unset <slot>",
     handler: async (args, ctx) => {
       const cwd = getWorkspace();
       const tokens = args.trim().split(/\s+/).filter(Boolean);
       const { loadEquaxisConfigLayers } = await import("../equaxis-config.mjs");
-      const { applyModelSlot, describeProviderModels, hasCredentials, listModelSlots, loadModelCatalog } = await import("../model-slots.mjs");
+      const { applyModelSlot, describeProviderModels, listModelSlots } = await import("../model-slots.mjs");
+      const {
+        checkProviderCredentials,
+        loadCliModelCatalog,
+        resolveCliHomeDir,
+        resolveCliPiAgentDir
+      } = await import("../cli-subcommands.mjs");
       try {
         const layers = loadEquaxisConfigLayers(cwd);
         let piSettings = {};
@@ -349,10 +355,13 @@ export function registerHarnessCommands(pi, deps) {
             );
           }
         }
-        const catalog = loadModelCatalog();
+        const homeDir = resolveCliHomeDir(process.env);
+        const agentDir = resolveCliPiAgentDir(process.env);
+        const catalog = loadCliModelCatalog({ homeDir, agentDir, env: process.env });
+        const credOpts = { homeDir, agentDir, cwd, projectRoot: cwd, env: process.env };
         if (tokens.length === 0 || tokens[0] === "list") {
-          const lines = listModelSlots({ effective: layers.effective, piSettings, catalog }).map((slot) => {
-            const status = !slot.configured ? "— follows the session model" : slot.error ? `BROKEN: ${slot.error}` : "ok";
+          const lines = listModelSlots({ effective: layers.effective, piSettings, cwd, homeDir, env: process.env, catalog }).map((slot) => {
+            const status = !slot.configured ? "— session default" : slot.error ? `error: ${slot.error}` : "ok";
             return `${slot.slot.padEnd(8)} ${slot.resolved ?? "-"}  ${status}\n         ${slot.label}; fallback: ${slot.fallback}`;
           });
           ctx.ui.notify(`Model slots (${cwd}):\n${lines.join("\n")}`, "info");
@@ -362,34 +371,57 @@ export function registerHarnessCommands(pi, deps) {
           const providerName = tokens[1];
           if (!providerName) {
             const providers = [...catalog.entries()]
-              .map(([name, models]) => ({ name, count: models.size, creds: hasCredentials(name) }))
+              .map(([name, models]) => ({ name, count: models.size, creds: checkProviderCredentials(name, credOpts) }))
               .sort((a, b) => (Number(b.creds.ok) - Number(a.creds.ok)) || a.name.localeCompare(b.name));
             ctx.ui.notify(
-              `Providers (usable first, \u2713 = local key):\n${providers.map((p) => `  ${p.name.padEnd(24)} ${p.count} models  ${p.creds.ok ? "\u2713 " + p.creds.source : "no local key"}`).join("\n")}`,
+              `Providers (usable first, \u2713 = key ready):\n${providers.map((p) => `  ${p.name.padEnd(24)} ${p.count} models  ${p.creds.ok ? "\u2713 " + p.creds.source : "no local key"}`).join("\n")}`,
               "info"
             );
             return;
           }
           const models = describeProviderModels(catalog, providerName);
           if (!models) { ctx.ui.notify(`unknown provider "${providerName}" — /equaxis-model catalog`, "error"); return; }
-          const creds = hasCredentials(providerName);
+          const creds = checkProviderCredentials(providerName, credOpts);
           ctx.ui.notify(
             `${providerName} — ${models.length} models  ${creds.ok ? "\u2713 key via " + creds.source : "no local key (env vars may still apply)"}\n${models.map((m) => `  ${m.id.padEnd(36)} ${m.name ?? ""}`).join("\n")}`,
             "info"
           );
           return;
         }
+        const splitRef = (pair) => {
+          const slash = pair.indexOf("/");
+          return slash > 0 ? [pair.slice(0, slash), pair.slice(slash + 1)] : null;
+        };
         let result;
-        if (tokens[0] === "set" && tokens.length === 4) result = applyModelSlot({ slotId: tokens[1], provider: tokens[2], model: tokens[3], cwd, layers });
-        else if (tokens[0] === "main" && tokens.length === 3) result = applyModelSlot({ slotId: "main", provider: tokens[1], model: tokens[2], cwd, layers });
-        else if (tokens[0] === "unset" && tokens.length === 2) result = applyModelSlot({ slotId: tokens[1], clear: true, cwd, layers });
-        else {
-          ctx.ui.notify("usage: /equaxis-model [list] | set <slot> <provider> <model> | main <provider> <model> | unset <slot> | catalog [provider]  (slots: main, dream, advisor)", "error");
+        if (tokens[0] === "set" && tokens.length === 4) {
+          result = applyModelSlot({ slotId: tokens[1], provider: tokens[2], model: tokens[3], cwd, layers, homeDir, env: process.env });
+        } else if (tokens[0] === "set" && tokens.length === 3 && splitRef(tokens[2])) {
+          const [prov, mod] = splitRef(tokens[2]);
+          result = applyModelSlot({ slotId: tokens[1], provider: prov, model: mod, cwd, layers, homeDir, env: process.env });
+        } else if (tokens[0] === "main" && tokens.length === 3) {
+          result = applyModelSlot({ slotId: "main", provider: tokens[1], model: tokens[2], cwd, layers, homeDir, env: process.env });
+        } else if (tokens[0] === "main" && tokens.length === 2 && splitRef(tokens[1])) {
+          const [prov, mod] = splitRef(tokens[1]);
+          result = applyModelSlot({ slotId: "main", provider: prov, model: mod, cwd, layers, homeDir, env: process.env });
+        } else if (tokens[0] === "unset" && tokens.length === 2) {
+          result = applyModelSlot({ slotId: tokens[1], clear: true, cwd, layers, homeDir, env: process.env });
+        } else {
+          ctx.ui.notify("usage: /equaxis-model [list] | set <slot> <provider/model> | main <provider/model> | unset <slot> | catalog [provider]", "error");
           return;
         }
-        trace(ctx, "model_slot_updated", { slot: result.slot, provider: result.provider, model: result.model });
+        let liveSwitched = false;
+        if (result.slot === "main" && result.provider && result.model && ctx?.modelRegistry?.find && typeof pi?.setModel === "function") {
+          try {
+            const nextModel = ctx.modelRegistry.find(result.provider, result.model);
+            if (nextModel) liveSwitched = await pi.setModel(nextModel);
+          } catch {
+            // catch-ok: 部分轻量测试/mock 上下文不提供实时 setModel，仅写盘即可。
+          }
+        }
+        trace(ctx, "model_slot_updated", { slot: result.slot, provider: result.provider, model: result.model, liveSwitched });
         const target = path.relative(cwd, result.file) || result.file;
-        ctx.ui.notify(result.provider ? `${result.slot}: ${result.provider}/${result.model} → ${target}` : `${result.slot}: cleared → follows the session model (${target})`, "info");
+        const suffix = liveSwitched ? " (active immediately)" : "";
+        ctx.ui.notify(result.provider ? `${result.slot}: ${result.provider}/${result.model} → ${target}${suffix}` : `${result.slot}: cleared → follows the session model (${target})`, "info");
       } catch (error) {
         ctx.ui.notify(`equaxis-model: ${String(error?.message ?? error)}`, "error");
       }

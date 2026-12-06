@@ -398,7 +398,7 @@ export const ProjectDetailTab: React.FC = () => {
         )}
 
         {error && (
-          <div className="flex items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-500">
+          <div className="flex items-center gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{error}</span>
           </div>
@@ -413,7 +413,7 @@ export const ProjectDetailTab: React.FC = () => {
       {missingProjectsCount > 0 && (
         <div
           data-testid="project-missing-banner"
-          className="flex flex-col gap-3 rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+          className="flex flex-col gap-3 rounded-xl border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
         >
           <div className="flex min-w-0 items-start gap-2.5">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
@@ -446,7 +446,7 @@ export const ProjectDetailTab: React.FC = () => {
             data-testid="project-prune-missing-btn"
             disabled={removing || pruningMissing}
             onClick={() => void handlePruneMissingProjects()}
-            className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-lg bg-red-600 px-3 py-1.5 text-[12px] font-semibold text-white shadow-xs transition-colors hover:bg-red-500 disabled:cursor-wait disabled:opacity-50 sm:self-center"
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[12px] font-semibold text-white shadow-xs transition-colors hover:opacity-90 disabled:cursor-wait disabled:opacity-50 sm:self-center"
           >
             {pruningMissing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -506,7 +506,7 @@ export const ProjectDetailTab: React.FC = () => {
               data-testid="project-remove-btn"
               disabled={removing || pruningMissing}
               onClick={() => void handleRemoveProject()}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-red-500/40 hover:text-red-500 disabled:cursor-wait disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-[var(--status-danger)]/40 hover:text-[var(--status-danger)] disabled:cursor-wait disabled:opacity-50"
             >
               {removing ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -531,8 +531,8 @@ export const ProjectDetailTab: React.FC = () => {
             <span
               className={`rounded-full px-2 py-0.5 font-medium ${
                 selectedProject.exists
-                  ? "bg-emerald-500/12 text-emerald-500"
-                  : "bg-red-500/12 text-red-500"
+                  ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                  : "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
               }`}
             >
               {selectedProject.exists
@@ -582,7 +582,7 @@ export const ProjectDetailTab: React.FC = () => {
       {error && (
         <div
           data-testid="project-config-error"
-          className="flex items-start gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-[12px] text-red-500"
+          className="flex items-start gap-2 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-danger)]"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span className="flex-1 break-all">{error}</span>
@@ -592,7 +592,7 @@ export const ProjectDetailTab: React.FC = () => {
       {saveNotice && (
         <div
           data-testid="project-config-saved"
-          className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-[12px] text-emerald-500"
+          className="flex items-center gap-2 rounded-xl border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-3.5 py-2 text-[12px] text-[var(--status-ok)]"
         >
           <Check className="h-4 w-4 shrink-0" />
           <span>{saveNotice}</span>
@@ -600,7 +600,7 @@ export const ProjectDetailTab: React.FC = () => {
       )}
 
       {config?.validationError && (
-        <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-500">
+        <div className="flex items-start gap-2 rounded-xl border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-warn)]">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <span className="flex-1 break-all">
             {isZh ? "现有配置文件存在异常：" : "Existing config warning: "}
@@ -838,7 +838,7 @@ export const ProjectDetailTab: React.FC = () => {
                         })
                       }
                       aria-label={isZh ? "删除变量" : "Remove env var"}
-                      className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-red-500"
+                      className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -1142,14 +1142,14 @@ export const SessionsGovernanceTab: React.FC = () => {
       </SettingSection>
 
       {error && (
-        <div className="flex items-start gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-[12px] text-red-500">
+        <div className="flex items-start gap-2 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-danger)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span className="flex-1 break-all">{error}</span>
         </div>
       )}
 
       {notice && (
-        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-[12px] text-emerald-500">
+        <div className="flex items-center gap-2 rounded-xl border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-3.5 py-2 text-[12px] text-[var(--status-ok)]">
           <Check className="h-4 w-4 shrink-0" />
           <span>{notice}</span>
         </div>
@@ -1204,7 +1204,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                   type="button"
                   disabled={busyId === "__batch__"}
                   onClick={() => void handleBatchDelete()}
-                  className="rounded-md bg-red-600 px-2.5 py-1 text-[11.5px] font-semibold text-white"
+                  className="rounded-md bg-[var(--status-danger)] px-2.5 py-1 text-[11.5px] font-semibold text-white"
                 >
                   {isZh ? "确认永久删除" : "Confirm Delete"}
                 </button>
@@ -1220,7 +1220,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setConfirmBatchDelete(true)}
-                className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-[11.5px] font-medium text-red-500"
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--status-danger)]"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>{isZh ? "批量删除" : "Delete"}</span>
@@ -1273,15 +1273,15 @@ export const SessionsGovernanceTab: React.FC = () => {
                           {isZh ? "未归属临时会话" : "Scratch Unassigned"}
                         </span>
                       ) : !entry.cwdExists ? (
-                        <span className="rounded-full bg-red-500/12 px-2 py-0.5 text-[10.5px] font-medium text-red-500">
+                        <span className="rounded-full bg-[var(--status-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-danger)]">
                           {isZh ? "目录已失效" : "Missing Directory"}
                         </span>
                       ) : entry.registeredProjectName ? (
-                        <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-500">
+                        <span className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)]">
                           {entry.registeredProjectName}
                         </span>
                       ) : (
-                        <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10.5px] font-medium text-amber-500">
+                        <span className="rounded-full bg-[var(--status-warn-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-warn)]">
                           {isZh ? "未加入项目列表" : "Unregistered Folder"}
                         </span>
                       )}
@@ -1396,7 +1396,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                           type="button"
                           disabled={busyId === entry.id}
                           onClick={() => void handleDeleteOne(entry.id)}
-                          className="h-7 rounded-md bg-red-600 px-2 text-[11px] font-semibold text-white"
+                          className="h-7 rounded-md bg-[var(--status-danger)] px-2 text-[11px] font-semibold text-white"
                         >
                           {isZh ? "确认删除" : "Confirm"}
                         </button>
@@ -1412,7 +1412,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(entry.id)}
-                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-red-500 hover:border-red-500/40"
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--status-danger)] hover:border-[var(--status-danger)]/40"
                       >
                         <Trash2 className="h-3 w-3" />
                         <span>{isZh ? "删除" : "Delete"}</span>

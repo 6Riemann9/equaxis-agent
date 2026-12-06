@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import path from "node:path";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import type {
   AgentStreamEvent,
   ExecutionEnv,
@@ -275,6 +277,7 @@ export async function ensureRuntimeOperation(
 ): Promise<ManagedSessionRuntime> {
   const matchesImmediateConfig = (rt: ManagedSessionRuntime) =>
     rt.backend.isAlive() &&
+    isSameFsPath(rt.cwd, params.cwd) &&
     rt.backendKind === params.backendKind &&
     rt.executionEnv === params.executionEnv &&
     (rt.sshHost ?? undefined) === (params.sshHost ?? undefined) &&
@@ -345,41 +348,53 @@ export async function stopSessionRuntimeOperation(
   ctx: RuntimeCoordinatorContext,
   sessionId: string
 ): Promise<void> {
-  const starting = ctx.startingRuntimes.get(sessionId);
-  if (starting) {
-    ctx.startingRuntimes.delete(sessionId);
-    try {
-      const rt = await starting;
-      await stopRuntimeEntry(ctx, rt);
-    } catch (err) {
-      console.warn(
-        "[agent-bridge] startup cleanup failed during stopSessionRuntime:",
-        err instanceof Error ? err.message : String(err)
-      );
-    }
-  }
-
-  const runtime = ctx.runtimes.get(sessionId);
-  if (runtime) {
-    ctx.runtimes.delete(sessionId);
-    await stopRuntimeEntry(ctx, runtime, true);
+  const inFlightStop = ctx.stoppingRuntimes.get(sessionId);
+  if (inFlightStop) {
+    await inFlightStop.catch(() => undefined);
     return;
   }
 
-  const pendingStop = ctx.stoppingRuntimes.get(sessionId);
-  if (pendingStop) {
-    await pendingStop.catch(() => undefined);
-    return;
-  }
-
-  if (ctx.resolveManagedHubConfig().enabled || ctx.hasHubClient()) {
-    try {
-      const client = ctx.getOrCreateHubClient();
-      if (ctx.hasHubClient() || (await client.isRunning())) {
-        await client.stopSession(sessionId);
+  const stopPromise = (async () => {
+    const starting = ctx.startingRuntimes.get(sessionId);
+    if (starting) {
+      ctx.startingRuntimes.delete(sessionId);
+      try {
+        const rt = await starting;
+        await stopRuntimeEntry(ctx, rt);
+      } catch (err) {
+        console.warn(
+          "[agent-bridge] startup cleanup failed during stopSessionRuntime:",
+          err instanceof Error ? err.message : String(err)
+        );
       }
-    } catch {
+    }
+
+    const runtime = ctx.runtimes.get(sessionId);
+    if (runtime) {
+      ctx.runtimes.delete(sessionId);
+      await stopRuntimeEntry(ctx, runtime, true);
       return;
+    }
+
+    if (ctx.resolveManagedHubConfig().enabled || ctx.hasHubClient()) {
+      try {
+        const client = ctx.getOrCreateHubClient();
+        if (ctx.hasHubClient() || (await client.isRunning())) {
+          await client.stopSession(sessionId);
+        }
+      } catch {
+        // catch-ok: Hub Daemon 未运行时停机清理安全返回
+        return;
+      }
+    }
+  })();
+
+  ctx.stoppingRuntimes.set(sessionId, stopPromise);
+  try {
+    await stopPromise;
+  } finally {
+    if (ctx.stoppingRuntimes.get(sessionId) === stopPromise) {
+      ctx.stoppingRuntimes.delete(sessionId);
     }
   }
 }

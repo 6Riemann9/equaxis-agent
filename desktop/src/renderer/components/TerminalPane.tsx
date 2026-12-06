@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Check, ChevronRight, Eraser, MoreHorizontal, Plus, Send, X } from "lucide-react";
+import { Check, ChevronRight, Eraser, MoreHorizontal, Plus, RotateCcw, Send, X } from "lucide-react";
 import type { BrandThemeId } from "@shared/protocol";
 import {
   decodeBase64ToUint8Array,
@@ -457,16 +457,6 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       term.focus();
       return;
     }
-    if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
-      void navigator.clipboard
-        .readText()
-        .then((text) => {
-          if (text && termRef.current === term) {
-            term.paste(text);
-          }
-        })
-        .catch(() => undefined);
-    }
     term.focus();
   };
 
@@ -704,6 +694,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
 
   const addTerminalTab = useDesktopStore((s) => s.addTerminalTab);
   const closeTerminalTab = useDesktopStore((s) => s.closeTerminalTab);
+  const restartTerminalTab = useDesktopStore((s) => s.restartTerminalTab);
   const setActiveTerminalTab = useDesktopStore((s) => s.setActiveTerminalTab);
   const appendToComposer = useDesktopStore((s) => s.appendToComposer);
 
@@ -813,6 +804,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                   />
                   <span className="font-mono">{tab.title}</span>
                 </button>
+                {tab.status === "exited" && restartTerminalTab && (
+                  <button
+                    type="button"
+                    onClick={() => void restartTerminalTab(tab.id)}
+                    title={isZh ? "重启终端" : "Restart terminal"}
+                    className="rounded p-0.5 text-[var(--status-warn)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
+                  ><RotateCcw className="h-2.5 w-2.5" /></button>
+                )}
                 <button
                   type="button"
                   onClick={() => void closeTerminalTab(tab.id)}
@@ -852,7 +851,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
               label: isZh ? opt.labelZh : opt.label
             }))}
             onChange={(nextShell) => updatePrefs({ defaultShell: nextShell })}
-            className="!h-6 max-w-[144px] px-2 text-[10.5px]"
+            className="h-6! max-w-[144px] px-2 text-[10.5px]"
           />
 
           <button

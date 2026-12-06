@@ -315,12 +315,12 @@ export const SystemTab: React.FC = () => {
                             : `New version v${effectiveUpdateStatus.latestVersion} available (current v${effectiveUpdateStatus.currentVersion})`}
                         </span>
                         {effectiveUpdateStatus.channel && (
-                          <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.2 font-mono text-[10px]">
+                          <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px]">
                             {effectiveUpdateStatus.channel}
                           </span>
                         )}
                         {effectiveUpdateStatus.blockmapAvailable && (
-                          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]">
+                          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                             {isZh ? "支持块差分" : "Delta blockmap"}
                           </span>
                         )}
@@ -374,7 +374,7 @@ export const SystemTab: React.FC = () => {
                     </div>
                   </>
                 ) : (
-                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
+                  <div className="flex items-center gap-2 text-[var(--status-ok)]">
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
                     <span>
                       {isZh
@@ -385,7 +385,7 @@ export const SystemTab: React.FC = () => {
                 )
               ) : (
                 <div className="flex items-center gap-2 text-[var(--text-secondary)]">
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--status-warn)]" />
                   <span>
                     {isZh
                       ? `检查更新失败：${effectiveUpdateStatus.error ?? "网络不可达"}`
@@ -399,10 +399,10 @@ export const SystemTab: React.FC = () => {
               downloadResult.ok ? (
                 <div
                   data-testid="system-update-download-result"
-                  className="space-y-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/8 px-3 py-2 text-[11.5px]"
+                  className="space-y-1.5 rounded-lg border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-3 py-2 text-[11.5px]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                    <span className="font-medium text-[var(--status-ok)]">
                       {isZh
                         ? `v${downloadResult.version} (${downloadResult.channel}) 更新包已通过双摘要校验并暂存，运行安装包或重启即可完成升级`
                         : `Verified v${downloadResult.version} (${downloadResult.channel}) update staged; run the installer or restart to apply`}
@@ -872,7 +872,7 @@ export const ShortcutsTab: React.FC = () => {
         {conflictEntries.length > 0 && (
           <div
             data-testid="shortcuts-conflict-banner"
-            className="flex items-start gap-2 bg-amber-500/12 px-4 py-2.5 text-[12px] text-amber-700 dark:text-amber-300"
+            className="flex items-start gap-2 bg-[var(--status-warn-soft)] px-4 py-2.5 text-[12px] text-[var(--status-warn)]"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="space-y-0.5">
@@ -892,7 +892,7 @@ export const ShortcutsTab: React.FC = () => {
         )}
 
         {recorderHint && (
-          <div className="bg-[var(--bg-canvas)]/50 px-4 py-2 text-[11.5px] text-amber-600 dark:text-amber-300">
+          <div className="bg-[var(--bg-canvas)]/50 px-4 py-2 text-[11.5px] text-[var(--status-warn)]">
             {recorderHint}
           </div>
         )}
@@ -908,14 +908,14 @@ export const ShortcutsTab: React.FC = () => {
             <div
               key={action.id}
               className={`flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-[12px] ${
-                hasConflict ? "bg-amber-500/8" : ""
+                hasConflict ? "bg-[var(--status-warn-soft)]/50" : ""
               }`}
             >
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
                   <span>{isZh ? action.labelZh : action.labelEn}</span>
                   {hasConflict && (
-                    <span className="rounded bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                    <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]">
                       {isZh ? "冲突" : "Conflict"}
                     </span>
                   )}
@@ -974,7 +974,7 @@ export const ShortcutsTab: React.FC = () => {
                     isRecording
                       ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                       : hasConflict
-                        ? "border-amber-500/60 bg-[var(--bg-surface)] text-amber-700 dark:text-amber-300"
+                        ? "border-[var(--status-warn)]/60 bg-[var(--bg-surface)] text-[var(--status-warn)]"
                         : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)]/70"
                   }`}
                 >

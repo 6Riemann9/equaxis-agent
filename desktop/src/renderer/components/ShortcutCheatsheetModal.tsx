@@ -193,7 +193,7 @@ export const ShortcutCheatsheetModal: React.FC = () => {
         {/* Shortcut Groups Body */}
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {Object.keys(conflicts).length > 0 && (
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-[12px] text-amber-700 dark:text-amber-300">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-3.5 py-2 text-[12px] text-[var(--status-warn)]">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="h-4 w-4 shrink-0" />
                 <span>
@@ -238,14 +238,14 @@ export const ShortcutCheatsheetModal: React.FC = () => {
                       <div
                         key={item.id}
                         className={`flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-[12px] ${
-                          hasConflict ? "bg-amber-500/8" : ""
+                          hasConflict ? "bg-[var(--status-warn-soft)]/50" : ""
                         }`}
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
                             <span>{isZh ? item.labelZh : item.labelEn}</span>
                             {hasConflict && (
-                              <span className="rounded bg-amber-500/20 px-1.5 py-0.2 text-[10px] text-amber-700 dark:text-amber-300">
+                              <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-warn)]">
                                 {isZh ? "冲突" : "Conflict"}
                               </span>
                             )}
@@ -259,7 +259,7 @@ export const ShortcutCheatsheetModal: React.FC = () => {
                           <kbd
                             className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
                               hasConflict
-                                ? "border-amber-500/55 bg-[var(--bg-surface)] text-amber-700 dark:text-amber-300"
+                                ? "border-[var(--status-warn)]/55 bg-[var(--bg-surface)] text-[var(--status-warn)]"
                                 : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
                             }`}
                           >

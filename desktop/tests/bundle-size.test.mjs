@@ -144,8 +144,16 @@ test("Vite manualChunks 与各重型视图/面板/沙箱组件的 React.lazy 按
   }
   assert.match(miniRailSrc, /<Suspense\b/);
 
+  const chatThreadSrc = readRendererSource(path.join("components", "ChatThreadPane.tsx"));
+  assert.equal(
+    /^\s*import\s+\{[^}]*\bMcpAppSandboxView\b/m.test(chatThreadSrc),
+    false,
+    "ChatThreadPane.tsx 不得静态导入 McpAppSandboxView"
+  );
+  assert.match(chatThreadSrc, /from\s+["']\.\/chat\/ChatMessageShared["']/);
+
   for (const sandboxConsumer of [
-    path.join("components", "ChatThreadPane.tsx"),
+    path.join("components", "chat", "ChatMessageShared.tsx"),
     path.join("components", "AppPreviewPane.tsx")
   ]) {
     const src = readRendererSource(sandboxConsumer);

@@ -645,6 +645,7 @@ export interface ApprovalItem {
   timeoutMs?: number;
   isEscalation?: boolean;
   rememberForSession?: boolean;
+  sessionId?: string;
 }
 
 export interface SessionApprovalRuleItem {

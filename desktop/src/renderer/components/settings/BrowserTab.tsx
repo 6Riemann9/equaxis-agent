@@ -348,10 +348,10 @@ export const BrowserTab: React.FC = () => {
             <span
               className={`h-2 w-2 rounded-full ${
                 isRunning
-                  ? "bg-emerald-500"
+                  ? "bg-[var(--status-ok)]"
                   : isDisabled
                     ? "bg-[var(--text-muted)]"
-                    : "bg-amber-500"
+                    : "bg-[var(--status-warn)]"
               }`}
             />
             <span className="font-medium text-[var(--text-primary)]">
@@ -386,8 +386,8 @@ export const BrowserTab: React.FC = () => {
           data-testid="browser-test-result"
           className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-[12px] ${
             testResult.ok
-              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-              : "border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 text-[var(--status-danger)]"
+              ? "border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+              : "border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
           }`}
         >
           {testResult.ok ? (
@@ -624,7 +624,7 @@ export const BrowserTab: React.FC = () => {
                   className="h-8 w-full min-w-[260px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                 />
                 {profileMessage && (
-                  <div className="text-[11px] text-emerald-600 dark:text-emerald-300">
+                  <div className="text-[11px] text-[var(--status-ok)]">
                     {profileMessage}
                   </div>
                 )}
