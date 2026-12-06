@@ -179,7 +179,7 @@ function collectSessionCosts() {
         sessionTokens += tokens;
         sessionCost += cost;
       } catch {
-        // skip malformed lines
+        // catch-ok: 容错跳过 session JSONL 中的半写入或格式损坏行
       }
     }
     if (sessionTokens > 0 || sessionCost > 0) {
@@ -233,7 +233,7 @@ function findLatestReliabilityState() {
       const header = fs.readFileSync(newestFile.full, "utf8").split("\n", 1)[0];
       cwdMatches = JSON.parse(header).cwd === projectRoot;
     } catch {
-      // unreadable header; skip this dir
+      // catch-ok: 跳过无法读取或 JSON 损坏的会话头，继续检查其它会话目录
     }
     if (!cwdMatches) continue;
     if (!newest || newestFile.fileStat.mtimeMs > newest.fileStat.mtimeMs) newest = newestFile;
@@ -245,7 +245,7 @@ function findLatestReliabilityState() {
       const entry = JSON.parse(line);
       if (entry.type === "custom" && entry.customType === "equaxis-reliability-state") state = entry.data;
     } catch {
-      // skip malformed lines
+      // catch-ok: 容错跳过可靠性状态回溯中格式异常的 JSONL 行
     }
   }
   return { sessionFile: newest.full, state };

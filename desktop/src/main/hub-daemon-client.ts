@@ -94,7 +94,7 @@ function readFirstExistingText(candidates: string[]): string | null {
       const value = fs.readFileSync(filePath, "utf8").trim();
       if (value) return value;
     } catch {
-      // 忽略单个状态文件的瞬态读取异常并尝试兜底路径
+      // catch-ok: 忽略单个状态文件瞬态读取异常，继续尝试其余候选路径
     }
   }
   return null;
@@ -135,7 +135,7 @@ function readHubLogTailSafe(logPath: string, maxLines: number = 20): string {
       try {
         fs.closeSync(fd);
       } catch {
-        // 忽略关闭异常
+        // catch-ok: 清理 hub.log 只读句柄尽力而为
       }
     }
   }
@@ -802,7 +802,7 @@ export class HubDaemonBackend implements AgentBackend {
       try {
         listener(event);
       } catch {
-        // 单个订阅方异常不影响其他监听者
+        // catch-ok: 隔离单个事件订阅者异常，防止影响其他监听方
       }
     }
   }
@@ -812,7 +812,7 @@ export class HubDaemonBackend implements AgentBackend {
       try {
         listener(info);
       } catch {
-        // 忽略退出监听器异常
+        // catch-ok: 隔离退出监听器异常，避免影响后续清理
       }
     }
   }

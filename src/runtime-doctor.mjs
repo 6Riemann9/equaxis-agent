@@ -39,7 +39,7 @@ function piAuthRoots(env = process.env) {
     try {
       key = fs.realpathSync.native(root);
     } catch {
-      // keep literal
+      // catch-ok: 尚未创建的 auth 目录解析真实路径失败时保留字面路径去重
     }
     if (seen.has(key)) return false;
     seen.add(key);
@@ -77,7 +77,7 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
         }
       }
     } catch {
-      // ignore missing auth.json
+      // catch-ok: 缺少或无法解析 auth.json 时继续探测其他本地凭证来源
     }
     try {
       const models = JSON.parse(fs.readFileSync(path.join(root, "models.json"), "utf8"));
@@ -89,7 +89,7 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
         if (key || loopback) return `${provider} (models.json)`;
       }
     } catch {
-      // ignore missing models.json
+      // catch-ok: 缺少或无法解析 models.json 时继续诊断流程
     }
   }
 

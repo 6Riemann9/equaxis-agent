@@ -361,14 +361,14 @@ export class ManagedPiRpcClient {
         proc.stdin.end?.();
       }
     } catch {
-      // 忽略关闭写入流过程中的竞态异常
+      // catch-ok: 停止 RPC 进程时关闭 stdin 存在并发退出竞态
     }
 
     if (proc.exitCode == null && proc.signalCode == null) {
       try {
         proc.kill?.("SIGTERM");
       } catch {
-        // 忽略已退出进程信号错误
+        // catch-ok: 进程可能已在发送 SIGTERM 前退出
       }
 
       await new Promise<void>((resolve) => {
@@ -394,7 +394,7 @@ export class ManagedPiRpcClient {
       proc.stdout?.destroy?.();
       proc.stderr?.destroy?.();
     } catch {
-      // ignore
+      // catch-ok: 停止后尽力销毁子进程 stdio 流句柄
     }
 
     if (pid && proc.exitCode == null && proc.signalCode == null) {
@@ -539,7 +539,7 @@ export class ManagedPiRpcClient {
       try {
         listener(data);
       } catch {
-        // 隔离单个事件监听者异常
+        // catch-ok: 隔离单个 RPC 事件监听者异常，避免影响其余订阅方
       }
     }
   }
@@ -560,7 +560,7 @@ export class ManagedPiRpcClient {
       try {
         entry.reject(error);
       } catch {
-        // ignore
+        // catch-ok: 清理挂起请求时忽略单个 reject 回调抛错
       }
     }
   }

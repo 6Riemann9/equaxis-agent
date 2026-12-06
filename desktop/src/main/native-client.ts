@@ -364,7 +364,7 @@ export class NativeClient {
         try {
           listener(payload);
         } catch {
-          // 单个监听器异常不影响其它订阅方
+          // catch-ok: 隔离单个 PTY 输出监听器异常，避免影响其余订阅方
         }
       }
       return;
@@ -382,7 +382,7 @@ export class NativeClient {
       try {
         listener(payload);
       } catch {
-        // 单个监听器异常不影响其它订阅方
+        // catch-ok: 隔离单个 PTY 退出监听器异常，避免影响其余订阅方
       }
     }
   }
@@ -741,7 +741,7 @@ export class NativeClient {
         child.stdin.end();
       }
     } catch {
-      // ignore
+      // catch-ok: 销毁原生客户端时 stdin 可能已随进程退出关闭
     }
 
     if (child.exitCode === null && child.signalCode === null) {

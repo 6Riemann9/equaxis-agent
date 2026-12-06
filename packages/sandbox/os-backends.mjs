@@ -122,7 +122,7 @@ export function resolveProtectedTargets(spec, { includeGlobs = true, maxDepth = 
           collectMatchingProtectedTargets(base, relPatterns, targets, maxDepth);
         }
       } catch {
-        // ignore non-existent or non-local mock roots
+        // catch-ok: 跳过不存在、不可访问或测试虚拟的受保护根目录
       }
     }
   }
@@ -421,7 +421,7 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
           bwrapArgs.push("--ro-bind-try", realNodeBin, realNodeBin);
         }
       } catch {
-        // ignore realpath failure
+        // catch-ok: 解析 Node 二进制真实路径失败时保留原路径挂载
       }
     }
   }
@@ -472,7 +472,7 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
         maskedFile = true;
       }
     } catch {
-      // ignore stat failure
+      // catch-ok: 读取受保护文件 stat 失败时回退通用只读绑定
     }
     if (!maskedFile) {
       bwrapArgs.push("--ro-bind-try", prot, prot);
@@ -535,7 +535,7 @@ function canonicalizeSeatbeltPath(target) {
       return resolvePosix(fs.realpathSync.native(str));
     }
   } catch {
-    // fallback to posix normalization for non-existent / mock paths
+    // catch-ok: 不存在或虚拟测试路径回退 POSIX 规范化路径
   }
   return resolvePosix(str);
 }
@@ -722,7 +722,7 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
         runArgs.push("-v", `${prot}:${prot}:ro`);
       }
     } catch {
-      // ignore unreachable target
+      // catch-ok: 跳过不可访问的宿主机受保护路径覆盖挂载
     }
   }
 
