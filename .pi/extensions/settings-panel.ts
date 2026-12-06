@@ -309,6 +309,38 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
     }
   });
 
+  pi.registerCommand("search", {
+    description: "交互式全文检索历史会话与上下文摘要（支持 --cwd / --all / --json）",
+    handler: async (args, ctx) => {
+      const { handleSearchCommand } = await import("../../src/tui/session-search-panel.mjs");
+      await handleSearchCommand(args ?? "", ctx);
+    }
+  });
+
+  pi.registerCommand("export", {
+    description: "安全脱敏导出当前会话（支持 md / json / html，强制脱敏敏感凭据）",
+    getArgumentCompletions: (prefix) => {
+      const q = String(prefix ?? "").trim().toLowerCase();
+      return [
+        { value: "md", label: "md", description: "脱敏导出 Markdown (.md)" },
+        { value: "json", label: "json", description: "脱敏导出结构化 JSON (.json)" },
+        { value: "html", label: "html", description: "脱敏导出自包含网页报告 (.html)" }
+      ].filter((item) => !q || item.value.startsWith(q));
+    },
+    handler: async (args, ctx) => {
+      const { handleExportCommand } = await import("../../src/tui/session-export.mjs");
+      await handleExportCommand(args ?? "", ctx);
+    }
+  });
+
+  pi.registerCommand("rewind", {
+    description: "浏览检查点时间线、预览 Diff 并安全确认回滚工作区（list | diff | <id>）",
+    handler: async (args, ctx) => {
+      const { handleRewindCommand } = await import("../../src/tui/checkpoint-panel.mjs");
+      await handleRewindCommand(args ?? "", ctx);
+    }
+  });
+
   if (typeof pi.registerShortcut === "function") {
     pi.registerShortcut("f2", {
       description: "打开 Equaxis 设置中心",

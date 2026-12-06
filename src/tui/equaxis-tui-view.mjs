@@ -593,6 +593,7 @@ export function renderEquaxisHelpOverlayLines({ width = 76, theme } = {}) {
     wrap(`${t.fg("accent", "/tui")} (/equaxis-tui)      切换标准圆角/极简无框与工具卡片`),
     wrap(`${t.fg("accent", "/mode")} / ${t.fg("accent", "/swarm")} / ${t.fg("accent", "/memory")} 切换 6 档权限 / Swarm 蜂巢 / 记忆检索`),
     wrap(`${t.fg("accent", "/tasks")} / ${t.fg("accent", "/dashboard")}   打开任务进度看板 与 运行时健康体检`),
+    wrap(`${t.fg("accent", "/search")} / ${t.fg("accent", "/export")} / ${t.fg("accent", "/rewind")} 全文检索 / 脱敏导出 / 回滚快照`),
     wrap(`${t.fg("accent", "Ctrl+O")} / ${t.fg("accent", "Alt+S")}         展开思考与输出详情 / 暂存恢复草稿`),
     wrap(`${t.fg("accent", "Esc / Ctrl+C")}           中止当前生成 / 退出 CLI（/settings 为 Pi 设置）`),
     b(`├${"─".repeat(safeWidth - 2)}┤`),

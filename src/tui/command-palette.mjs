@@ -18,7 +18,7 @@ export const BUILTIN_INTERACTIVE_COMMANDS = new Set([
   "logout", "new", "compact", "resume", "reload", "quit"
 ]);
 
-const REQUIRE_ARG_COMMANDS = new Set(["memory-search", "name", "bug", "export", "import", "equaxis-goal", "equaxis-refine"]);
+const REQUIRE_ARG_COMMANDS = new Set(["memory-search", "name", "bug", "import", "equaxis-goal", "equaxis-refine"]);
 
 /** 对齐桌面端的一等工作台中文快捷入口 */
 export const WORKBENCH_COMMAND_ENTRIES = Object.freeze([

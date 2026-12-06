@@ -31,7 +31,8 @@ export const FOOTER_HINT_CANDIDATES = Object.freeze([
 /** 一等核心无前缀斜杠命令排序表（对齐桌面端工作台心智） */
 export const CORE_SLASH_COMMAND_ORDER = Object.freeze([
   "config", "models", "customize", "theme", "tui", "mode",
-  "swarm", "memory", "tasks", "dashboard", "help", "cmd", "model", "skills", "hotkeys"
+  "swarm", "memory", "tasks", "dashboard", "help", "cmd", "model", "skills", "hotkeys",
+  "search", "export", "rewind"
 ]);
 const CORE_SLASH_INDEX = new Map(CORE_SLASH_COMMAND_ORDER.map((name, idx) => [name, idx]));
 
@@ -68,7 +69,9 @@ export const SLASH_ZH_DESC_MAP = Object.freeze({
   tree: "会话分支树 · 跳转或分叉对话节点",
   fork: "分叉会话 · 从历史消息创建新分支",
   session: "会话统计 · 查看当前 Token 与费用概况",
-  export: "导出会话 · 保存为 HTML 或 JSONL",
+  search: "会话检索 · 全文检索历史会话与定位上下文",
+  export: "导出会话 · 安全脱敏导出 Markdown / JSON / HTML",
+  rewind: "检查点回滚 · 浏览时间线 Diff 并安全恢复",
   reload: "重载扩展 · 重新加载插件/主题/技能",
   quit: "退出 Equaxis · 结束当前 CLI 会话",
   settings: "Pi 原生设置 · 底层编辑器与界面选项"
@@ -171,4 +174,40 @@ export function wrapEquaxisSlashAutocomplete(baseProvider) {
       baseProvider.shouldTriggerFileCompletion(lines, cursorLine, cursorCol);
   }
   return wrapped;
+}
+
+/**
+ * 解析 `git status --porcelain=v1 -b` 输出为分支与变更计数字段。
+ * @param {string} stdout
+ * @param {string | null} [fallbackBranch]
+ * @returns {{ branch: string | null, staged: number, modified: number, untracked: number }}
+ */
+export function parseGitPorcelainOutput(stdout, fallbackBranch = null) {
+  let branch = fallbackBranch;
+  let staged = 0;
+  let modified = 0;
+  let untracked = 0;
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    if (!rawLine) continue;
+    if (rawLine.startsWith("## ")) {
+      const headSpec = rawLine.slice(3).trim();
+      if (!headSpec.startsWith("HEAD (no branch)") && !headSpec.startsWith("No commits yet on ")) {
+        const cleanBranch = headSpec.split("...")[0].trim();
+        if (cleanBranch) branch = cleanBranch;
+      } else if (headSpec.startsWith("No commits yet on ")) {
+        const initBranch = headSpec.slice("No commits yet on ".length).trim();
+        if (initBranch) branch = initBranch;
+      }
+      continue;
+    }
+    if (rawLine.startsWith("?? ")) {
+      untracked += 1;
+      continue;
+    }
+    const idxCh = rawLine[0] ?? " ";
+    const wtCh = rawLine[1] ?? " ";
+    if (idxCh !== " " && idxCh !== "?") staged += 1;
+    if (wtCh !== " " && wtCh !== "?") modified += 1;
+  }
+  return { branch, staged, modified, untracked };
 }
