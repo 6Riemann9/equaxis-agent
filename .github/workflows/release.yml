@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
 
@@ -176,7 +176,7 @@ jobs:
             rustTarget: universal
             crossCompile: "true"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -324,7 +324,7 @@ jobs:
               desktop/release/*.cdx.json
             artifactName: release-desktop-linux
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -606,7 +606,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
 
