@@ -261,7 +261,7 @@ function parseJsonArg(value, fallback = {}) {
 }
 
 const flushStreamWrite = (stream, text) => new Promise((r) => (!stream || stream.writableEnded || stream.writableDestroyed ? r() : stream.write(text, () => r())));
-function printJson(value) { console.log(JSON.stringify(value, null, 2)); }
+const printJson = (value) => flushStreamWrite(process.stdout, `${JSON.stringify(value, null, 2)}\n`);
 async function writeFormatted(wantsJson, value, formatterName, { stream = process.stdout, streamCaps = caps } = {}) {
   const text = wantsJson ? `${JSON.stringify(value, null, 2)}\n` : (await import("../src/cli-formatters.mjs"))[formatterName](value, { caps: streamCaps });
   await flushStreamWrite(stream, text);
@@ -322,7 +322,7 @@ function resolveSetupScopeRoot() {
 
 async function failSubcommandUsage(topic, detail, wantsJson = false) {
   if (wantsJson) {
-    printJson({ ok: false, code: "INVALID_USAGE", topic, error: detail });
+    await printJson({ ok: false, code: "INVALID_USAGE", topic, error: detail });
   } else {
     const { renderSubcommandUsageError } = await import("../src/cli-help.mjs");
     process.stderr.write(renderSubcommandUsageError(topic, detail, { caps: errCaps }));
@@ -353,7 +353,7 @@ async function handleModelCommand(args) {
 
   if (command === "list") {
     const slots = listModelSlots({ effective: configLayers.effective, piSettings, cwd: modelRoot, homeDir, env: process.env, catalog });
-    if (asJson) { printJson(slots); return true; }
+    if (asJson) { await printJson(slots); return true; }
     const credsByProvider = new Map();
     for (const s of slots) {
       if (s.provider && !credsByProvider.has(s.provider)) {
@@ -378,7 +378,7 @@ async function handleModelCommand(args) {
       env: process.env,
       scope: args.includes("--project") ? "project" : undefined
     });
-    if (asJson) { printJson(result); return true; }
+    if (asJson) { await printJson(result); return true; }
     const relTarget = path.relative(modelRoot, result.file);
     const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
     console.log(`${result.slot}: ${provider}/${model} → ${displayTarget}`);
@@ -389,7 +389,7 @@ async function handleModelCommand(args) {
     const slotId = pos[1];
     if (!slotId) await failSubcommandUsage("model", "Missing <slot> to clear.", asJson);
     const result = applyModelSlot({ slotId, clear: true, cwd: modelRoot, layers: configLayers, homeDir, env: process.env });
-    if (asJson) { printJson(result); return true; }
+    if (asJson) { await printJson(result); return true; }
     const relTarget = path.relative(modelRoot, result.file);
     const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
     console.log(`${result.slot}: cleared → falls back to session model (${displayTarget})`);
@@ -401,7 +401,7 @@ async function handleModelCommand(args) {
       const providers = [...catalog.entries()]
         .map(([name, models]) => ({ name, count: models.size, creds: checkProviderCredentials(name, credOpts) }))
         .sort((a, b) => (Number(b.creds.ok) - Number(a.creds.ok)) || a.name.localeCompare(b.name));
-      if (asJson) { printJson(providers); return true; }
+      if (asJson) { await printJson(providers); return true; }
       const { formatPrettyModelCatalog } = await import("../src/cli-formatters.mjs");
       process.stdout.write(formatPrettyModelCatalog(providers, { caps }));
       return true;
@@ -409,7 +409,7 @@ async function handleModelCommand(args) {
     const models = describeProviderModels(catalog, providerName);
     if (!models) throw new Error(`Unknown provider "${providerName}" — run: equaxis model catalog`);
     const creds = checkProviderCredentials(providerName, credOpts);
-    if (asJson) { printJson({ provider: providerName, creds, models }); return true; }
+    if (asJson) { await printJson({ provider: providerName, creds, models }); return true; }
     const { formatPrettyProviderModels } = await import("../src/cli-formatters.mjs");
     process.stdout.write(formatPrettyProviderModels(providerName, creds, models, { caps }));
     return true;
@@ -458,11 +458,7 @@ async function handleStatusCommand(args) {
     credCheck,
     agentDir
   };
-  if (asJson) {
-    printJson(payload);
-  } else {
-    await writeFormatted(false, payload, "formatPrettyStatusReport");
-  }
+  await writeFormatted(asJson, payload, "formatPrettyStatusReport");
   return true;
 }
 
@@ -496,12 +492,12 @@ async function handleLocalCommand(args) {
     try {
       const { runTeleportCli } = await import("../src/session-teleport.mjs");
       const result = await runTeleportCli(args.slice(1));
-      if (result.json) printJson(result.payload);
+      if (result.json) await printJson(result.payload);
       else console.log(result.text);
       return true;
     } catch (error) {
       if (wantsJson) {
-        printJson({
+        await printJson({
           ok: false,
           code: error?.code ?? "TELEPORT_ERROR",
           error: error instanceof Error ? error.message : String(error),
@@ -518,7 +514,7 @@ async function handleLocalCommand(args) {
     if (command === "migrate") {
       const { formatConfigMigrationReport, runConfigMigration } = await import("../src/config-migration.mjs");
       const report = runConfigMigration({ projectRoot, dryRun: !args.includes("--write") });
-      if (wantsJson) { printJson(report); return true; }
+      if (wantsJson) { await printJson(report); return true; }
       console.log(formatConfigMigrationReport(report));
       return true;
     }
@@ -547,7 +543,7 @@ async function handleLocalCommand(args) {
     if (command === "read" && payload && !payload.startsWith("-")) {
       const { createDefaultResourceProviderRegistry } = await import("../src/resource-provider-registry.mjs");
       const result = await createDefaultResourceProviderRegistry({ projectRoot }).read(payload);
-      if (wantsJson) printJson(result);
+      if (wantsJson) await printJson(result);
       else console.log(result.text);
       return true;
     }
@@ -558,12 +554,12 @@ async function handleLocalCommand(args) {
     if (command === "ssh") {
       const { inspectRemoteWorkspaceConnection } = await import("../src/ssh-remote-workspace.mjs");
       const dirFlag = args.find((a) => a.startsWith("--dir="))?.slice("--dir=".length);
-      printJson(await inspectRemoteWorkspaceConnection({ host: payload && !payload.startsWith("-") ? payload : "", remoteDir: dirFlag, dryRun: true }));
+      await printJson(await inspectRemoteWorkspaceConnection({ host: payload && !payload.startsWith("-") ? payload : "", remoteDir: dirFlag, dryRun: true }));
       return true;
     }
     if (command === "pr") {
       const { fetchCurrentBranchPrStatus } = await import("../src/pr-autofix.mjs");
-      printJson(await fetchCurrentBranchPrStatus({ cwd: projectRoot, branch: payload && !payload.startsWith("-") ? payload : undefined }));
+      await printJson(await fetchCurrentBranchPrStatus({ cwd: projectRoot, branch: payload && !payload.startsWith("-") ? payload : undefined }));
       return true;
     }
     return await failSubcommandUsage("runtime", command ? `Unknown runtime action "${command}".` : "Missing action (dashboard | status | ssh | pr).", wantsJson);
@@ -572,8 +568,8 @@ async function handleLocalCommand(args) {
   if (group === "versions") {
     const { VersionStore } = await import("../src/version-store.mjs");
     const store = new VersionStore({ projectRoot });
-    if (command === "add" && payload) { printJson(store.writeCandidate(parseJsonArg(payload))); return true; }
-    if (command === "list") { printJson(store.list(payload)); return true; }
+    if (command === "add" && payload) { await printJson(store.writeCandidate(parseJsonArg(payload))); return true; }
+    if (command === "list") { await printJson(store.list(payload)); return true; }
     return await failSubcommandUsage("versions", "Expected `equaxis versions list` or `versions add <json|@file>`.", wantsJson);
   }
   if (group === "ext") {
@@ -633,7 +629,7 @@ try {
   if (handled !== false) process.exit(0);
 } catch (error) {
   const msg = error instanceof Error ? error.message : String(error);
-  if (cliArgsWithoutProfile.includes("--json")) printJson({ ok: false, error: msg });
+  if (cliArgsWithoutProfile.includes("--json")) await printJson({ ok: false, error: msg });
   else process.stderr.write(`${renderErrorBox("Command Failed", msg, ["equaxis --help"], errCaps)}\n`);
   process.exit(1);
 }
