@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useMemo, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -17,6 +17,7 @@ import {
   X
 } from "lucide-react";
 import { translate } from "../lib/i18n";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 import {
@@ -251,6 +252,7 @@ export const SettingsModal: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
 
   const isZh = locale === "zh";
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [quickAddPath, setQuickAddPath] = useState("");
@@ -264,18 +266,12 @@ export const SettingsModal: React.FC = () => {
   useEffect(() => {
     if (!open) return;
     void refreshProjects();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      const targetEl = e.target as HTMLElement | null;
-      if (targetEl?.closest?.('[data-shortcut-recorder="true"]')) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, setOpen]);
+  }, [open, refreshProjects]);
+
+  useFocusTrap(dialogRef, {
+    active: open,
+    onEscape: () => setOpen(false)
+  });
 
   const navGroups: Array<{ groupZh: string; groupEn: string; items: NavItem[] }> = [
     {
@@ -448,6 +444,7 @@ export const SettingsModal: React.FC = () => {
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={translate(locale, "settingsTitle")}
@@ -565,6 +562,7 @@ export const SettingsModal: React.FC = () => {
                     type="button"
                     data-testid="settings-add-project-btn"
                     title={isZh ? "新建或添加项目" : "Create or add project"}
+                    aria-label={isZh ? "新建或添加项目" : "Create or add project"}
                     disabled={addingProject}
                     onClick={() => {
                       setQuickAddError(null);
