@@ -1,6 +1,16 @@
 # Equaxis Detached Local Hub Daemon 容器镜像（轻量 Node 24 + 非 root 运行时）
 FROM node:24-alpine
 
+ARG EQUAXIS_VERSION=0.0.0-dev
+ARG VCS_REF=unknown
+
+LABEL org.opencontainers.image.title="equaxis-hub" \
+      org.opencontainers.image.description="Equaxis Detached Local Hub Daemon" \
+      org.opencontainers.image.version="${EQUAXIS_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.source="https://github.com/6Riemann9/equaxis-agent" \
+      org.opencontainers.image.licenses="MIT"
+
 ENV NODE_ENV=production \
     EQUAXIS_HUB_STATE_DIR=/var/lib/equaxis/hub \
     EQUAXIS_HUB_PORT=30142
@@ -14,11 +24,18 @@ RUN addgroup -S equaxis \
  && chown -R equaxis:equaxis /var/lib/equaxis /home/equaxis \
  && chmod 0700 /var/lib/equaxis/hub
 
-# 仅复制 Hub Daemon 所需的零三方依赖微内核与控制面入口
+# 仅复制 Hub Daemon 所需的零三方依赖微内核与控制面本地依赖闭包
 COPY --chown=root:root package.json ./package.json
 COPY --chown=root:root packages/protocol ./packages/protocol
 COPY --chown=root:root packages/sandbox ./packages/sandbox
 COPY --chown=root:root src/hub-daemon.mjs ./src/hub-daemon.mjs
+COPY --chown=root:root src/hub-daemon ./src/hub-daemon
+COPY --chown=root:root src/swarm ./src/swarm
+COPY --chown=root:root src/config ./src/config
+COPY --chown=root:root src/config-sections.mjs ./src/config-sections.mjs
+COPY --chown=root:root src/equaxis-config.mjs ./src/equaxis-config.mjs
+COPY --chown=root:root src/model-slots.mjs ./src/model-slots.mjs
+COPY --chown=root:root src/runtime-root.mjs ./src/runtime-root.mjs
 COPY --chown=root:root scripts/hub-daemon.mjs ./scripts/hub-daemon.mjs
 
 RUN chmod -R a+rX /app

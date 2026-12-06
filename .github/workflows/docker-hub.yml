@@ -1,0 +1,166 @@
+name: docker-hub
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "deploy/**"
+      - "packages/protocol/**"
+      - "packages/sandbox/**"
+      - "src/hub-daemon.mjs"
+      - "src/hub-daemon/**"
+      - "src/swarm/**"
+      - "src/config/**"
+      - "src/config-sections.mjs"
+      - "src/equaxis-config.mjs"
+      - "src/model-slots.mjs"
+      - "src/runtime-root.mjs"
+      - "scripts/hub-daemon.mjs"
+      - "scripts/generate-sbom.mjs"
+      - "package.json"
+      - ".github/workflows/docker-hub.yml"
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "packages/protocol/**"
+      - "packages/sandbox/**"
+      - "src/hub-daemon.mjs"
+      - "src/hub-daemon/**"
+      - "src/swarm/**"
+      - "src/config/**"
+      - "src/config-sections.mjs"
+      - "src/equaxis-config.mjs"
+      - "src/model-slots.mjs"
+      - "src/runtime-root.mjs"
+      - "scripts/hub-daemon.mjs"
+      - "scripts/generate-sbom.mjs"
+      - "package.json"
+      - ".github/workflows/docker-hub.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag for container metadata (e.g. v1.5.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-hub-${{ github.ref }}-${{ inputs.tag || 'auto' }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    name: Build & Push Equaxis Hub Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Resolve Hub container version metadata
+        id: meta-version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const rawTag = String(
+            process.env.INPUT_TAG ||
+            (String(process.env.GITHUB_REF || "").startsWith("refs/tags/") ? process.env.GITHUB_REF_NAME : "") ||
+            ""
+          ).trim();
+          const stripped = rawTag.replace(/^v/, "");
+          const version = stripped || String(pkg.version || "0.0.0-dev");
+          const hasVersionTag = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(rawTag);
+          const isStableTag = /^v?\d+\.\d+\.\d+$/.test(rawTag);
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `version=${version}\n`);
+          fs.appendFileSync(out, `has_version_tag=${hasVersionTag ? "true" : "false"}\n`);
+          fs.appendFileSync(out, `is_stable_tag=${isStableTag ? "true" : "false"}\n`);
+          EOF
+
+      - name: Generate & verify Hub CycloneDX SBOM
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
+          node scripts/generate-sbom.mjs --target npm --out-dir release-assets
+          node scripts/generate-sbom.mjs --verify "release-assets/equaxis-agent-${VERSION}.cdx.json" --target npm
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hub-docker-sbom
+          path: release-assets/*.cdx.json
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Set up QEMU for multi-arch container builds
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/6riemann9/equaxis-hub
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=raw,value=${{ steps.meta-version.outputs.version }},enable=${{ steps.meta-version.outputs.has_version_tag == 'true' }}
+            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || steps.meta-version.outputs.is_stable_tag == 'true') }}
+            type=sha,prefix=sha-
+
+      - name: Build and push Hub container image (amd64 + arm64)
+        id: docker-build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/Dockerfile.hub
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            EQUAXIS_VERSION=${{ steps.meta-version.outputs.version }}
+            VCS_REF=${{ github.sha }}
+          sbom: true
+          provenance: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha,scope=hub-docker
+          cache-to: type=gha,mode=max,scope=hub-docker
+
+      - name: Attest Hub container image build provenance
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ghcr.io/6riemann9/equaxis-hub
+          subject-digest: ${{ steps.docker-build.outputs.digest }}
+          push-to-registry: true
