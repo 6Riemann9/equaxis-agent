@@ -57,6 +57,7 @@ import type {
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import type { Locale } from "../../lib/i18n";
 import type { McpAppResourceInput } from "../../lib/mcp-apps";
+import type { QueuedPromptItem } from "../../lib/prompt-queue";
 import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/split-layout";
 
 export type RightTab = "diff" | "preview" | "governance" | "file";
@@ -318,6 +319,8 @@ export interface SessionSlice {
   sessionAccessOrder: string[];
   /** 当前处于流式执行中的会话 ID 列表 */
   streamingSessionIds: string[];
+  /** 每个会话待发送的消息队列（回答中排队模式使用） */
+  queuedPromptsBySession: Record<string, QueuedPromptItem[]>;
   /** 后台运行会话与跨会话待审批聚合快照 */
   backgroundTasks: BackgroundTasksSnapshot | null;
 
@@ -360,7 +363,7 @@ export interface SessionSlice {
     isolatedWorktree?: boolean;
     branchName?: string;
   }) => Promise<DesktopSessionInfo | null>;
-  setPermissionMode: (mode: PermissionMode) => Promise<void>;
+  setPermissionMode: (mode: PermissionMode, opts?: { markExplicit?: boolean }) => Promise<void>;
   cyclePermissionMode: () => Promise<void>;
   clearPermissionNotice: () => void;
 
@@ -377,8 +380,16 @@ export interface SessionSlice {
       displayAttachments?: ChatMessageAttachment[];
       promptPrefix?: string;
       streamingBehavior?: "steer" | "followUp";
+      targetSessionId?: string;
     }
   ) => Promise<boolean | void>;
+  enqueuePrompt: (
+    params: Omit<QueuedPromptItem, "id" | "createdAt" | "sessionId"> & { sessionId?: string }
+  ) => QueuedPromptItem | null;
+  updateQueuedPrompt: (sessionId: string, itemId: string, text: string) => void;
+  removeQueuedPrompt: (sessionId: string, itemId: string) => void;
+  steerQueuedPrompt: (sessionId: string, itemId: string) => Promise<boolean>;
+  flushNextQueuedPrompt: (sessionId: string) => Promise<boolean>;
   abortAgent: () => Promise<void>;
   compactSession: () => Promise<boolean | void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
@@ -407,6 +418,7 @@ export interface GovernanceSlice {
   checkingUpdates: boolean;
   models: ModelDescriptor[];
   projectDefaultModel: { provider: string; id: string } | null;
+  projectDefaultPermissionMode: PermissionMode | null;
   registeredProjects: RegisteredProjectItem[];
   harnessSnapshot: HarnessSnapshotData | null;
   memoryStats: MemoryStatsData | null;
@@ -425,6 +437,10 @@ export interface GovernanceSlice {
   refreshModels: () => Promise<void>;
   syncProjectDefaultModel: (
     model: { provider: string; id: string } | null,
+    opts?: { applyToActive?: boolean }
+  ) => Promise<void>;
+  syncProjectDefaultPermissionMode: (
+    mode: PermissionMode | "" | null,
     opts?: { applyToActive?: boolean }
   ) => Promise<void>;
   refreshProjects: () => Promise<void>;

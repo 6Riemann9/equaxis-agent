@@ -10,9 +10,11 @@ import type {
   DesktopSettingsPatch,
   InactiveArchivePolicy,
   InterfaceFontOption,
+  MidTurnSendMode,
   MotionPreference,
   NotificationSoundPreset,
   OutputStyleOption,
+  PermissionMode,
   ProxyMode,
   ResponseFontOption,
   SettingsExportBundle,
@@ -72,6 +74,7 @@ const VALID_DARK_CODE_THEMES = new Set<CodeThemeDark>([
 ]);
 const VALID_TRANSCRIPT_WIDTHS = new Set<TranscriptWidthOption>(["narrow", "wide", "full"]);
 const VALID_TRANSCRIPT_VIEWS = new Set<DefaultTranscriptView>(["normal", "thinking", "verbose"]);
+const VALID_MID_TURN_SEND_MODES = new Set<MidTurnSendMode>(["queue", "steer"]);
 const VALID_ARCHIVE_POLICIES = new Set<InactiveArchivePolicy>(["never", "7d", "14d", "30d"]);
 const VALID_WORKTREE_LOCATIONS = new Set<WorktreeLocationOption>([
   "inside-project",
@@ -82,6 +85,14 @@ const VALID_OUTPUT_STYLES = new Set<OutputStyleOption>([
   "concise",
   "detailed",
   "technical"
+]);
+const VALID_PERMISSION_MODES = new Set<PermissionMode>([
+  "default",
+  "acceptEdits",
+  "plan",
+  "auto",
+  "dontAsk",
+  "bypass"
 ]);
 const VALID_CLOSE_BEHAVIORS = new Set<WindowCloseBehavior>(["tray", "quit"]);
 const VALID_PROXY_MODES = new Set<ProxyMode>(["system", "direct", "custom"]);
@@ -148,6 +159,8 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       codeFontSize: 13,
       transcriptWidth: "narrow",
       defaultTranscriptView: "normal",
+      midTurnSendMode: "queue",
+      defaultPermissionMode: "default",
       allowBypassInSandbox: false,
       parallelWorkflows: false,
       notifyAttention: false,
@@ -269,6 +282,12 @@ function sanitizeCodeSection(rawCode: unknown, out: DesktopSettings["code"]): bo
   }
   if (isEnumValue(VALID_TRANSCRIPT_VIEWS, c.defaultTranscriptView)) {
     out.defaultTranscriptView = c.defaultTranscriptView;
+  }
+  if (isEnumValue(VALID_MID_TURN_SEND_MODES, c.midTurnSendMode)) {
+    out.midTurnSendMode = c.midTurnSendMode;
+  }
+  if (isEnumValue(VALID_PERMISSION_MODES, c.defaultPermissionMode)) {
+    out.defaultPermissionMode = c.defaultPermissionMode;
   }
   if (typeof c.allowBypassInSandbox === "boolean") out.allowBypassInSandbox = c.allowBypassInSandbox;
   if (typeof c.parallelWorkflows === "boolean") out.parallelWorkflows = c.parallelWorkflows;

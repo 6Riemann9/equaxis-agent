@@ -1,10 +1,41 @@
 import React, { useEffect, useRef, useState } from "react";
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ArrowUp, Eraser, Sparkles, StickyNote } from "lucide-react";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { CodeBlock } from "./CodeBlock";
+
+const SIDE_CHAT_REMARK_PLUGINS = [remarkGfm];
+
+const SideChatCode: NonNullable<Components["code"]> = ({
+  className,
+  children,
+  node: _node,
+  ...rest
+}) => {
+  const raw = String(children ?? "").replace(/\n$/, "");
+  const match = /language-([^\s]+)/.exec(className || "");
+  const isBlock = Boolean(match) || raw.includes("\n");
+  if (!isBlock) {
+    return (
+      <code
+        {...rest}
+        className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[11.5px] text-[var(--accent-primary)]"
+      >
+        {children}
+      </code>
+    );
+  }
+  return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-2" />;
+};
+
+const SideChatPre: NonNullable<Components["pre"]> = ({ children }) => <>{children}</>;
+
+const SIDE_CHAT_MARKDOWN_COMPONENTS: Components = {
+  code: SideChatCode,
+  pre: SideChatPre
+};
 
 export const SideChatPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
@@ -103,35 +134,8 @@ export const SideChatPane: React.FC = () => {
                 </div>
                 <div className="equaxis-markdown text-[12.5px]">
                   <Markdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      code(props) {
-                        const { className, children, ...rest } = props;
-                        const raw = String(children ?? "").replace(/\n$/, "");
-                        const match = /language-([^\s]+)/.exec(className || "");
-                        const isBlock = Boolean(match) || raw.includes("\n");
-                        if (!isBlock) {
-                          return (
-                            <code
-                              {...rest}
-                              className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[11.5px] text-[var(--accent-primary)]"
-                            >
-                              {children}
-                            </code>
-                          );
-                        }
-                        return (
-                          <CodeBlock
-                            code={raw}
-                            language={match?.[1] || "text"}
-                            className="my-2"
-                          />
-                        );
-                      },
-                      pre({ children }) {
-                        return <>{children}</>;
-                      }
-                    }}
+                    remarkPlugins={SIDE_CHAT_REMARK_PLUGINS}
+                    components={SIDE_CHAT_MARKDOWN_COMPONENTS}
                   >
                     {msg.text}
                   </Markdown>

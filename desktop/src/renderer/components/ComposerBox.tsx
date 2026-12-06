@@ -1,53 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { CornerDownLeft, Square, X } from "lucide-react";
-import type { FileSearchMatch } from "@shared/protocol";
+import { CornerDownLeft, ListPlus, Square, X } from "lucide-react";
+import type { FileSearchMatch, InlineReviewComment, MidTurnSendMode } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import {
-  estimateSessionContextUsage,
-  extractPromptImages,
-  formatAttachmentPromptPrefix,
-  isSupportedImageMime,
-  readBrowserFilesToAttachments,
-  toChatMessageAttachments
+  estimateSessionContextUsage, extractPromptImages, formatAttachmentPromptPrefix,
+  isSupportedImageMime, readBrowserFilesToAttachments, toChatMessageAttachments,
+  type ComposerAttachment
 } from "../lib/composer-attachments";
 import { translate } from "../lib/i18n";
 import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
-import type { ComposerAttachment } from "../lib/composer-attachments";
 import type { SessionSlice } from "../store/slices/types";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
-import {
-  ComposerAttachmentStrip,
-  MessageAttachmentsList,
-  extractFolderDisplayName
-} from "./composer/ComposerAttachments";
-import {
-  ComposerContextPopover,
-  ComposerContextRingButton
-} from "./composer/ComposerContextMenu";
-import {
-  ComposerEnvBar,
-  type ComposerEnvMenuKind,
-  ComposerEnvPopovers
-} from "./composer/ComposerEnvControls";
+import { ComposerAttachmentStrip, MessageAttachmentsList, extractFolderDisplayName } from "./composer/ComposerAttachments";
+import { ComposerContextPopover, ComposerContextRingButton } from "./composer/ComposerContextMenu";
+import { ComposerEnvBar, type ComposerEnvMenuKind, ComposerEnvPopovers } from "./composer/ComposerEnvControls";
 import { ComposerFileSearchMenu } from "./composer/ComposerFileSearchMenu";
 import { ComposerModelButton, ComposerModelMenu } from "./composer/ComposerModelControls";
-import {
-  ComposerPermissionButton,
-  ComposerPermissionMenu
-} from "./composer/ComposerPermissionMenu";
+import { ComposerPermissionButton, ComposerPermissionMenu } from "./composer/ComposerPermissionMenu";
 import { ComposerPlusMenu } from "./composer/ComposerPlusMenu";
+import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import {
-  ComposerSlashMenu,
-  filterSlashCommands,
-  getBuiltinSlashCommands,
-  mergeSlashCommands,
-  parseSwarmSlashCommand
+  ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands,
+  mergeSlashCommands, parseSwarmSlashCommand
 } from "./composer/ComposerSlashMenu";
-import {
-  ComposerVoiceButton,
-  ComposerVoiceErrorBanner,
-  useVoiceDictation
-} from "./composer/ComposerVoiceControls";
+import { ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
 
 export { MessageAttachmentsList };
 
@@ -66,17 +42,21 @@ export interface ComposerSubmitDeps {
   mode: "code" | "chat";
   isZh: boolean;
   isRunning?: boolean;
+  midTurnSendMode?: MidTurnSendMode;
+  forceSteer?: boolean;
   activeSessionId: string | null;
   activeMessagesCount: number;
   composerDraft: string;
   attachments: ComposerAttachment[];
   reviewCommentsCount: number;
+  reviewComments?: InlineReviewComment[];
   setComposerDraft: (value: string) => void;
   setAttachments: SessionSlice["setComposerAttachments"];
   setAttachmentErrors: (errors: string[]) => void;
   setSubmitError: (error: string | null) => void;
   closeMenus: () => void;
   sendPrompt: SessionSlice["sendPrompt"];
+  enqueuePrompt?: SessionSlice["enqueuePrompt"];
   compactSession: SessionSlice["compactSession"];
   setPermissionMode: SessionSlice["setPermissionMode"];
   openSwarmPane?: () => void;
@@ -164,6 +144,18 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
     ? "消息发送失败，草稿与附件已保留，请检查后重试。"
     : "Failed to send prompt. Your draft and attachments have been preserved.";
 
+  if (deps.isRunning && deps.midTurnSendMode === "queue" && !deps.forceSteer && deps.enqueuePrompt && deps.activeSessionId) {
+    const queued = deps.enqueuePrompt({
+      sessionId: deps.activeSessionId,
+      text: finalText,
+      reviewComments: deps.mode === "chat" || !deps.reviewComments?.length ? undefined : deps.reviewComments,
+      images: promptImages.length > 0 ? promptImages : undefined,
+      displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
+      promptPrefix: promptPrefix || undefined
+    });
+    return queued ? finishSuccess(true) : failAndRestore(sendFallback, true);
+  }
+
   try {
     const result = await deps.sendPrompt(finalText, deps.mode === "chat" ? [] : undefined, {
       images: promptImages.length > 0 ? promptImages : undefined,
@@ -214,6 +206,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
+  const queuedPromptsBySession = useDesktopStore((s) => s.queuedPromptsBySession);
   const models = useDesktopStore((s) => s.models);
   const activeModel = useDesktopStore((s) => s.activeModel);
   const slashCommands = useDesktopStore((s) => s.slashCommands);
@@ -225,11 +218,16 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const settingsOpen = useDesktopStore((s) => s.settingsOpen);
   const commandPaletteOpen = useDesktopStore((s) => s.commandPaletteOpen);
   const widthClass = getTranscriptWidthClass(settings.code.transcriptWidth);
+  const midTurnSendMode: MidTurnSendMode = settings.code.midTurnSendMode ?? "queue";
   const isZh = locale === "zh";
 
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const setAttachments = useDesktopStore((s) => s.setComposerAttachments);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
+  const enqueuePrompt = useDesktopStore((s) => s.enqueuePrompt);
+  const updateQueuedPrompt = useDesktopStore((s) => s.updateQueuedPrompt);
+  const removeQueuedPrompt = useDesktopStore((s) => s.removeQueuedPrompt);
+  const steerQueuedPrompt = useDesktopStore((s) => s.steerQueuedPrompt);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
   const compactSession = useDesktopStore((s) => s.compactSession);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
@@ -248,6 +246,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     () => (activeSessionId ? messagesBySession[activeSessionId] ?? [] : []),
     [activeSessionId, messagesBySession]
   );
+  const activeQueue = useMemo(
+    () => (activeSessionId ? queuedPromptsBySession[activeSessionId] ?? [] : []),
+    [activeSessionId, queuedPromptsBySession]
+  );
   const isRunning = Boolean(activeSession?.isRunning);
 
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
@@ -259,24 +261,11 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   const voice = useVoiceDictation({ containerRef, textareaRef, isZh });
 
-  // @ Rust 模糊文件检索弹层状态
-  const [atState, setAtState] = useState<{
-    open: boolean;
-    start: number;
-    end: number;
-    query: string;
-    matches: FileSearchMatch[];
-    elapsedMs: number;
-    totalScanned: number;
-    selectedIdx: number;
-  }>({ open: false, start: 0, end: 0, query: "", matches: [], elapsedMs: 0, totalScanned: 0, selectedIdx: 0 });
-
-  // / 斜杠命令弹层状态
-  const [slashState, setSlashState] = useState<{ open: boolean; query: string; selectedIdx: number }>({
-    open: false,
-    query: "",
-    selectedIdx: 0
+  // @ Rust 模糊文件检索弹层与 / 斜杠命令弹层状态
+  const [atState, setAtState] = useState<{ open: boolean; start: number; end: number; query: string; matches: FileSearchMatch[]; elapsedMs: number; totalScanned: number; selectedIdx: number }>({
+    open: false, start: 0, end: 0, query: "", matches: [], elapsedMs: 0, totalScanned: 0, selectedIdx: 0
   });
+  const [slashState, setSlashState] = useState<{ open: boolean; query: string; selectedIdx: number }>({ open: false, query: "", selectedIdx: 0 });
 
   // 点击外部区域时收起当前打开的弹层
   useEffect(() => {
@@ -454,17 +443,18 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     }
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (forceSteer = false) => {
     if (submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     try {
       await executeComposerSubmit({
-        mode, isZh, isRunning, activeSessionId, activeMessagesCount: activeMessages.length,
-        composerDraft, attachments, reviewCommentsCount: reviewComments.length,
+        mode, isZh, isRunning, midTurnSendMode, forceSteer, activeSessionId,
+        activeMessagesCount: activeMessages.length, composerDraft, attachments,
+        reviewCommentsCount: reviewComments.length, reviewComments,
         setComposerDraft, setAttachments, setAttachmentErrors, setSubmitError,
         closeMenus: () => { setAtState((p) => ({ ...p, open: false })); setSlashState((p) => ({ ...p, open: false })); setOpenMenu(null); },
-        sendPrompt, compactSession, setPermissionMode,
+        sendPrompt, enqueuePrompt, compactSession, setPermissionMode,
         openSwarmPane: () => { const st = useDesktopStore.getState(); st.setTopMode("code"); st.openPane("swarm"); void st.loadSwarmsList(st.cwd || undefined); },
         readPermissionNotice: () => useDesktopStore.getState().permissionNotice,
         onSubmitted
@@ -477,10 +467,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   const composerIme = useImeSafeEnter<HTMLTextAreaElement>({
     allowShiftEnter: true,
-    onEnter: () => {
-      if (!submittingRef.current) {
-        void handleSubmit();
-      }
+    onEnter: (e) => {
+      if (!submittingRef.current) void handleSubmit(Boolean(isRunning && (e.ctrlKey || e.metaKey)));
     }
   });
 
@@ -551,23 +539,15 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     (m) => activeModel && m.provider === activeModel.provider && m.id === activeModel.id
   );
   const contextUsage = useMemo(
-    () =>
-      estimateSessionContextUsage({
-        messages: activeMessages,
-        globalInstructions: settings.profile.globalInstructions,
-        coworkInstructions: settings.cowork.globalInstructions,
-        draft: composerDraft,
-        attachments,
-        contextWindow: activeModelObj?.contextWindow
-      }),
-    [
-      activeMessages,
-      settings.profile.globalInstructions,
-      settings.cowork.globalInstructions,
-      composerDraft,
+    () => estimateSessionContextUsage({
+      messages: activeMessages,
+      globalInstructions: settings.profile.globalInstructions,
+      coworkInstructions: settings.cowork.globalInstructions,
+      draft: composerDraft,
       attachments,
-      activeModelObj?.contextWindow
-    ]
+      contextWindow: activeModelObj?.contextWindow
+    }),
+    [activeMessages, settings.profile.globalInstructions, settings.cowork.globalInstructions, composerDraft, attachments, activeModelObj?.contextWindow]
   );
 
   const activeComments = mode === "chat" ? [] : reviewComments;
@@ -610,6 +590,16 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           dismissLabel={isZh ? "关闭错误提示" : "Dismiss error"}
         />
       )}
+
+      <ComposerQueueDock
+        sessionId={activeSessionId}
+        items={activeQueue}
+        isRunning={isRunning}
+        isZh={isZh}
+        onSteer={(id) => activeSessionId && void steerQueuedPrompt(activeSessionId, id)}
+        onUpdate={(id, nextText) => activeSessionId && updateQueuedPrompt(activeSessionId, id, nextText)}
+        onRemove={(id) => activeSessionId && removeQueuedPrompt(activeSessionId, id)}
+      />
 
       {/* 弹层锚点包裹层，确保所有向上弹层位于输入卡片上方且不遮挡输入 */}
       <div className="relative">
@@ -656,9 +646,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
             attachments={attachments}
             activeComments={activeComments}
             locale={locale}
-            onRemoveAttachment={(id) =>
-              setAttachments((prev) => prev.filter((item) => item.id !== id))
-            }
+            onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((item) => item.id !== id))}
             onRemoveReviewComment={removeReviewComment}
             onClearReviewComments={clearReviewComments}
           />
@@ -690,9 +678,9 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               placeholder={
                 placeholder ??
                 (isRunning
-                  ? isZh
-                    ? "Agent 回答中，输入消息按 Enter 随时插话引导…"
-                    : "Agent is replying — press Enter to steer…"
+                  ? midTurnSendMode === "queue"
+                    ? (isZh ? "Agent 回答中，按 Enter 加入排队（Ctrl+Enter 立即插队）…" : "Replying — Enter to queue, Ctrl+Enter to steer…")
+                    : (isZh ? "Agent 回答中，按 Enter 随时插队引导…" : "Replying — press Enter to steer…")
                   : translate(locale, "composerPlaceholder"))
               }
               className="max-h-[200px] min-h-[32px] flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-[22px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
@@ -712,14 +700,14 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 {canSubmit && (
                   <button
                     type="button"
-                    data-testid="composer-steer-btn"
+                    data-testid={midTurnSendMode === "queue" ? "composer-queue-btn" : "composer-steer-btn"}
                     onClick={() => void handleSubmit()}
                     disabled={submitting}
-                    title={isZh ? "插话发送（Enter）" : "Steer agent (Enter)"}
-                    aria-label={isZh ? "插话发送" : "Steer agent"}
+                    title={midTurnSendMode === "queue" ? (isZh ? "加入排队（Enter）" : "Queue message (Enter)") : (isZh ? "插队发送（Enter）" : "Steer agent (Enter)")}
+                    aria-label={midTurnSendMode === "queue" ? (isZh ? "加入排队" : "Queue message") : (isZh ? "插队发送" : "Steer agent")}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    <CornerDownLeft className="h-4 w-4" />
+                    {midTurnSendMode === "queue" ? <ListPlus className="h-4 w-4" /> : <CornerDownLeft className="h-4 w-4" />}
                   </button>
                 )}
                 <button
