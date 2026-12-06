@@ -129,32 +129,22 @@ function providerToDraft(provider: ModelProviderSummary): ProviderDraft {
   };
 }
 
+const SLOT_LABELS: Record<ModelSlotId, { zh: string; en: string; zhDesc: string; enDesc: string }> = {
+  main: { zh: "主默认模型 (main)", en: "Main model (session default)", zhDesc: "新会话启动时的默认模型，默认写入用户级 ~/.pi/agent/settings.json（不污染项目仓库；项目级独立覆盖可在项目配置页设置）", enDesc: "Default model for new sessions, saved to user-level ~/.pi/agent/settings.json (keeps project repos clean; set per-project overrides in Project settings)" },
+  dream: { zh: "记忆整理模型 (dream)", en: "Dream consolidation", zhDesc: "从历史会话提炼持久化记忆，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "Extracts durable memories; falls back to session model (.pi/equaxis.json)" },
+  advisor: { zh: "高危决策建议 (advisor)", en: "Recommendation advisor", zhDesc: "辅助高风险决策建议，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "High-risk decision advisor; falls back to session model (.pi/equaxis.json)" },
+  planner: { zh: "架构规划模型 (planner)", en: "Architecture planner", zhDesc: "Plan Mode 与复杂任务拆解模型，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "Plan Mode and complex decomposition model; falls back to session model (.pi/equaxis.json)" },
+  worker: { zh: "Swarm 执行模型 (worker)", en: "Swarm worker", zhDesc: "Swarm 协同子智能体默认模型，留空则跟随当前会话主模型 (.pi/equaxis.json)", enDesc: "Default model for Swarm worker agents; falls back to session model (.pi/equaxis.json)" }
+};
+
 function getSlotTitle(slot: ModelSlotId, isZh: boolean): string {
-  switch (slot) {
-    case "main":
-      return isZh ? "主默认模型 (main)" : "Main model (session default)";
-    case "dream":
-      return isZh ? "记忆整理模型 (dream)" : "Dream consolidation";
-    case "advisor":
-      return isZh ? "高危决策建议 (advisor)" : "Recommendation advisor";
-  }
+  const entry = SLOT_LABELS[slot];
+  return entry ? (isZh ? entry.zh : entry.en) : slot;
 }
 
 function getSlotDesc(slot: ModelSlotId, isZh: boolean): string {
-  switch (slot) {
-    case "main":
-      return isZh
-        ? "新会话启动时的默认模型，默认写入用户级 ~/.pi/agent/settings.json（不污染项目仓库；项目级独立覆盖可在项目配置页设置）"
-        : "Default model for new sessions, saved to user-level ~/.pi/agent/settings.json (keeps project repos clean; set per-project overrides in Project settings)";
-    case "dream":
-      return isZh
-        ? "从历史会话提炼持久化记忆，留空则跟随当前会话主模型 (.pi/equaxis.json)"
-        : "Extracts durable memories; falls back to session model (.pi/equaxis.json)";
-    case "advisor":
-      return isZh
-        ? "辅助高风险决策建议，留空则跟随当前会话主模型 (.pi/equaxis.json)"
-        : "High-risk decision advisor; falls back to session model (.pi/equaxis.json)";
-  }
+  const entry = SLOT_LABELS[slot];
+  return entry ? (isZh ? entry.zhDesc : entry.enDesc) : "";
 }
 
 export const ModelsTab: React.FC = () => {
@@ -596,13 +586,9 @@ export const ModelsTab: React.FC = () => {
               <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 {slot.configured && slot.provider ? (
                   <ProviderIcon
-                    providerId={slot.provider}
-                    name={slotProv?.name}
-                    api={slotProv?.api}
-                    baseUrl={slotProv?.baseUrl}
-                    size="sm"
-                    showBadgeFrame
-                    className="mt-0.5"
+                    providerId={slot.provider} modelId={slot.model ?? undefined}
+                    name={slotProv?.name} api={slotProv?.api} baseUrl={slotProv?.baseUrl}
+                    size="sm" showBadgeFrame className="mt-0.5"
                   />
                 ) : (
                   <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">
@@ -708,12 +694,9 @@ export const ModelsTab: React.FC = () => {
             icon={
               settings.code.fallbackProvider ? (
                 <ProviderIcon
-                  providerId={settings.code.fallbackProvider}
-                  name={providerMap.get(settings.code.fallbackProvider)?.name}
-                  api={providerMap.get(settings.code.fallbackProvider)?.api}
-                  baseUrl={providerMap.get(settings.code.fallbackProvider)?.baseUrl}
-                  size="sm"
-                  showBadgeFrame
+                  providerId={settings.code.fallbackProvider} modelId={settings.code.fallbackModel}
+                  name={providerMap.get(settings.code.fallbackProvider)?.name} api={providerMap.get(settings.code.fallbackProvider)?.api}
+                  baseUrl={providerMap.get(settings.code.fallbackProvider)?.baseUrl} size="sm" showBadgeFrame
                 />
               ) : (
                 <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">

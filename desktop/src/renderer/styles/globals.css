@@ -521,6 +521,8 @@ html.light[data-accent="amber"] {
   .eq-pane-enter,
   .eq-mini-pane-enter,
   .animate-equaxis-pulse,
+  .animate-eq-bee-hover,
+  .animate-eq-bee-wing,
   .eq-mark-thinking .eq-mark-arch-left,
   .eq-mark-thinking .eq-mark-arch-right,
   .eq-mark-thinking .eq-mark-dot-left,
@@ -543,6 +545,8 @@ html[data-motion="reduced"] .eq-backdrop-enter,
 html[data-motion="reduced"] .eq-pane-enter,
 html[data-motion="reduced"] .eq-mini-pane-enter,
 html[data-motion="reduced"] .animate-equaxis-pulse,
+html[data-motion="reduced"] .animate-eq-bee-hover,
+html[data-motion="reduced"] .animate-eq-bee-wing,
 html[data-motion="reduced"] .eq-mark-thinking *,
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,
@@ -618,6 +622,27 @@ kbd,
 
 .animate-equaxis-pulse {
   animation: equaxis-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Swarm 像素小蜜蜂轻量悬浮与振翅动效 */
+@keyframes eqBeeHover {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-1.5px); }
+}
+
+@keyframes eqBeeWing {
+  0%, 100% { transform: translateY(0px) scaleY(1); }
+  50% { transform: translateY(-0.6px) scaleY(0.84); }
+}
+
+.animate-eq-bee-hover {
+  animation: eqBeeHover 1.6s ease-in-out infinite;
+}
+
+.animate-eq-bee-wing {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: eqBeeWing 0.28s steps(2, end) infinite;
 }
 
 /* Markdown & Shiki styling */
@@ -806,4 +831,68 @@ html.light .equaxis-editor-textarea-hl::selection {
 
 .xterm {
   padding: 6px 10px;
+}
+
+/* 思考强度分段滑块 */
+.eq-thinking-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.eq-thinking-slider:focus {
+  outline: none;
+}
+
+.eq-thinking-slider::-webkit-slider-runnable-track {
+  height: 20px;
+  background: transparent;
+  border: none;
+}
+
+.eq-thinking-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border-radius: 9999px;
+  background: var(--accent-primary);
+  border: 2px solid var(--bg-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.eq-thinking-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+
+.eq-thinking-slider:active::-webkit-slider-thumb,
+.eq-thinking-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px var(--accent-soft), 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.eq-thinking-slider::-moz-range-track {
+  height: 20px;
+  background: transparent;
+  border: none;
+}
+
+.eq-thinking-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--accent-primary);
+  border: 2px solid var(--bg-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.eq-thinking-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }

@@ -51,7 +51,8 @@ const VALID_SECONDARY_PANES = new Set<string>([
   "terminal",
   "preview",
   "sidechat",
-  "inspector"
+  "inspector",
+  "swarm"
 ]);
 
 export const THEME_STORAGE_KEY = "equaxis.desktop.theme";

@@ -129,6 +129,7 @@ export async function agentSendOperation(
     permissionMode: PermissionMode;
     reviewComments?: InlineReviewComment[];
     images?: PromptImageAttachment[];
+    streamingBehavior?: "steer" | "followUp";
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
     executionEnv?: ExecutionEnv;
@@ -302,15 +303,32 @@ export async function agentSendOperation(
     projectOverrides
   });
 
-  const streamingBehavior = runtime.isRunning ? "steer" : undefined;
+  let streamingBehavior =
+    params.streamingBehavior ?? (runtime.isRunning || runtime.inFlightPrompts > 0 ? "steer" : undefined);
   const rpcImages = sanitizePromptImages(params.images);
   runtime.inFlightPrompts += 1;
   try {
-    const result = await runtime.backend.prompt({
-      message: outgoing,
-      images: rpcImages.length > 0 ? rpcImages : undefined,
-      streamingBehavior
-    });
+    let result: { disposition?: string };
+    try {
+      result = await runtime.backend.prompt({
+        message: outgoing,
+        images: rpcImages.length > 0 ? rpcImages : undefined,
+        streamingBehavior
+      });
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      if (!streamingBehavior && /already processing|specify streamingBehavior/i.test(msg)) {
+        streamingBehavior = "steer";
+        runtime.isRunning = true;
+        result = await runtime.backend.prompt({
+          message: outgoing,
+          images: rpcImages.length > 0 ? rpcImages : undefined,
+          streamingBehavior
+        });
+      } else {
+        throw firstErr;
+      }
+    }
     return {
       accepted: true,
       disposition: result.disposition ?? "started"

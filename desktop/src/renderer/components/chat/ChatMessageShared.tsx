@@ -37,6 +37,7 @@ import {
   NerdSandboxShieldIcon,
   NerdToolIcon
 } from "../NerdIcons";
+import { isSwarmToolName, SwarmToolOpenPill } from "../swarm/SwarmLaunchCard";
 
 const McpAppSandboxView = React.lazy(() =>
   import("../McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
@@ -231,6 +232,7 @@ export const SharedToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: Verb
         </button>
 
         <div className="flex shrink-0 items-center gap-2.5">
+          {isSwarmToolName(tool.name) && <SwarmToolOpenPill tool={tool} isZh={isZh} />}
           {toolFileTarget ? (
             <button
               type="button"

@@ -27,11 +27,13 @@ import { listCheckpoints } from "#sandbox/workspace-guard";
 export const CODE_INDEX_SCHEMA_VERSION = 1;
 
 const SUPPORTED_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]);
+// 移除对 desktop 的硬编码排除，允许检索工作区全部前后端 TS/JS 源码（测试与临时产物仍按常规忽略）
 const IGNORED_DIRECTORIES = new Set([
   ".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage",
-  ".pytest_cache", "__pycache__", "vendor", "desktop"
+  ".pytest_cache", "__pycache__", "vendor"
 ]);
-const DEFAULT_INCLUDE_DIRS = ["src"];
+// 默认扫描核心源码、协议/沙盒包、桌面端源码以及内置扩展目录
+const DEFAULT_INCLUDE_DIRS = ["src", "packages", "desktop/src", ".pi/extensions"];
 const DEFAULT_MAX_FILES = 2000;
 const DEFAULT_MAX_SYMBOLS = 20000;
 const DEFAULT_MAX_CALLS = 50000;
@@ -53,8 +55,8 @@ function isFile(filePath) {
 }
 
 /**
- * Collect source files under `includeDirs` (default ["src"]), sorted,
- * deduplicated, capped at `maxFiles`. Mirrors ast-tools.mjs collection.
+ * 收集 `includeDirs`（默认 ["src", "packages", "desktop/src", ".pi/extensions"]）下的源文件，
+ * 按路径排序去重并受 `maxFiles` 上限约束（行为与 ast-tools.mjs 保持一致）。
  */
 export function collectIndexFiles(cwd, { includeDirs = DEFAULT_INCLUDE_DIRS, maxFiles = DEFAULT_MAX_FILES } = {}) {
   const roots = includeDirs.length ? includeDirs.map((dir) => path.resolve(cwd, dir)) : [cwd];

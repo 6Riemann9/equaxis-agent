@@ -108,6 +108,8 @@ test("formatPermissionModeStatus, buildPlanConfirmationOptions, and selection pa
   assert.equal(planMsg?.customType, "equaxis-plan-mode");
   assert.equal(planMsg?.display, false);
   assert.match(planMsg?.content ?? "", /<equaxis_plan_mode>/);
+  assert.match(planMsg?.content ?? "", /todo_write/);
+  assert.match(planMsg?.content ?? "", /verification criteria/i);
 
   let currentEnv = "plan";
   const ctrl = createPermissionModeController({ readEnvMode: () => currentEnv });

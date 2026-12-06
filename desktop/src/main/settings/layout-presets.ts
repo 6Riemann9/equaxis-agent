@@ -12,7 +12,8 @@ const VALID_WORKSPACE_PANES = new Set<WorkspacePaneId>([
   "terminal",
   "preview",
   "sidechat",
-  "inspector"
+  "inspector",
+  "swarm"
 ]);
 
 const BUILTIN_LAYOUT_PRESET_IDS = new Set([

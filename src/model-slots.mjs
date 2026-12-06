@@ -10,6 +10,8 @@
  *   dream   — memory dream consolidation (memory.dream.provider/model);
  *             falls back to the session model when unavailable
  *   advisor — recommendation advisor (advisor.provider/model); same fallback
+ *   planner — Plan Mode dedicated planner (plan.planner.provider/model); same fallback
+ *   worker  — Swarm Worker default model (swarm.worker.provider/model); same fallback
  *
  * The catalog is the bundled pi-ai providers (dist/providers/data/*.json,
  * e.g. anthropic, deepseek) overlaid by the user's own
@@ -59,6 +61,25 @@ export const MODEL_SLOTS = [
     providerKey: "advisor.provider",
     modelKey: "advisor.model",
     fallback: "session"
+  },
+  // Plan Mode 只读规划阶段与 Swarm Worker 默认执行槽位（未配置时回退到主会话模型）
+  {
+    id: "planner",
+    label: "Plan mode planner",
+    file: "equaxis",
+    description: "Read-only exploration & planning model in Plan Mode (plan.planner)",
+    providerKey: "plan.planner.provider",
+    modelKey: "plan.planner.model",
+    fallback: "session"
+  },
+  {
+    id: "worker",
+    label: "Swarm worker",
+    file: "equaxis",
+    description: "Default execution model for Swarm parallel workers (swarm.worker)",
+    providerKey: "swarm.worker.provider",
+    modelKey: "swarm.worker.model",
+    fallback: "session"
   }
 ];
 
@@ -70,8 +91,22 @@ export function getSlot(id) {
 function providerModels(entry) {
   const models = entry?.models;
   if (!Array.isArray(models)) return [];
+  const defaultApi = typeof entry?.api === "string" && entry.api.trim() ? entry.api.trim() : undefined;
   return models
-    .map((model) => ({ id: String(model?.id ?? ""), name: typeof model?.name === "string" ? model.name : null }))
+    .map((model) => {
+      const api = typeof model?.api === "string" && model.api.trim() ? model.api.trim() : defaultApi;
+      const tlm =
+        model?.thinkingLevelMap && typeof model.thinkingLevelMap === "object" && !Array.isArray(model.thinkingLevelMap)
+          ? model.thinkingLevelMap
+          : undefined;
+      return {
+        id: String(model?.id ?? ""),
+        name: typeof model?.name === "string" ? model.name : null,
+        ...(typeof model?.reasoning === "boolean" ? { reasoning: model.reasoning } : {}),
+        ...(tlm ? { thinkingLevelMap: tlm } : {}),
+        ...(api ? { api } : {})
+      };
+    })
     .filter((model) => model.id);
 }
 
@@ -122,7 +157,7 @@ export function loadBuiltinCatalog() {
       continue;
     }
     const models = new Map();
-    for (const apiEntry of Object.values(parsed ?? {})) {
+    for (const [apiKey, apiEntry] of Object.entries(parsed ?? {})) {
       if (typeof apiEntry !== "object" || apiEntry === null) continue;
       for (const [key, value] of Object.entries(apiEntry)) {
         if (
@@ -132,7 +167,17 @@ export function loadBuiltinCatalog() {
           value.id &&
           (value.id === key || key.endsWith(`:${value.id}`))
         ) {
-          models.set(value.id, { name: typeof value.name === "string" ? value.name : null });
+          const api = typeof value.api === "string" && value.api.trim() ? value.api.trim() : apiKey;
+          const tlm =
+            value.thinkingLevelMap && typeof value.thinkingLevelMap === "object" && !Array.isArray(value.thinkingLevelMap)
+              ? value.thinkingLevelMap
+              : undefined;
+          models.set(value.id, {
+            name: typeof value.name === "string" ? value.name : null,
+            ...(typeof value.reasoning === "boolean" ? { reasoning: value.reasoning } : {}),
+            ...(tlm ? { thinkingLevelMap: tlm } : {}),
+            ...(api ? { api } : {})
+          });
         }
       }
     }
@@ -415,7 +460,7 @@ function writeLayerFile(filePath, layer) {
  *   `$PI_CODING_AGENT_DIR/settings.json`) so setting a default never pollutes project repos;
  *   pass `scope: "project"` to explicitly write `<cwd>/.pi/settings.json` with strict
  *   provider validation.
- * - `dream` / `advisor` slots write only the project layer in `layers.projectPath`.
+ * - `dream` / `advisor` / `planner` / `worker` slots write only the project layer in `layers.projectPath`.
  */
 export function applyModelSlot({
   slotId,

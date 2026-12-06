@@ -14,6 +14,7 @@ import type {
   SlashCommandItem,
   ToolExecutionCard
 } from "../shared/protocol.js";
+import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
 import {
   formatCredentialHint,
   formatToolOutput,
@@ -27,9 +28,15 @@ import {
   type AgentBackendStartOptions,
   type AgentBackendState
 } from "./agent-backend.js";
+import {
+  routeEquaxisStatusEvent,
+  type ParsedStructuredApprovalPayload,
+  type StructuredApprovalEventPayload,
+  type StructuredApprovalResolvedPayload
+} from "./equaxis-event-router.js";
 import { importRepoModule, killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 import { buildPiRpcCliArgs } from "./pi-cli-args.js";
-import { ManagedPiRpcClient } from "./pi-rpc-transport.js";
+import { ManagedPiRpcClient, type ManagedPiRpcModelInfo } from "./pi-rpc-transport.js";
 
 export interface PiRpcClientInstance {
   process?: {
@@ -67,15 +74,7 @@ export interface PiRpcClientInstance {
     sessionId?: string;
     sessionName?: string;
   }>;
-  getAvailableModels(): Promise<
-    Array<{
-      provider: string;
-      id: string;
-      name?: string;
-      contextWindow?: number;
-      reasoning?: boolean;
-    }>
-  >;
+  getAvailableModels(): Promise<ManagedPiRpcModelInfo[]>;
   getCommands(): Promise<Array<{ name: string; description?: string; source?: string }>>;
 }
 
@@ -108,43 +107,11 @@ interface PendingApprovalDialogEntry {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-export interface StructuredApprovalEventPayload {
-  version: number;
-  kind: "approval.request" | "sandbox.escalation";
-  approvalId: string;
-  toolCallId?: string;
-  toolName: string;
-  risk: "low" | "medium" | "high" | "blocked";
-  reason: string;
-  summary: string;
-  isEscalation: boolean;
-  escalationKind?: string;
-  blockedTarget?: string;
-  currentTier?: string;
-  requestedTier?: string;
-  ruleId?: string;
-  allowHint?: string;
-  timeoutMs?: number;
-  sessionSignature?: string;
-  rememberForSession: boolean;
-  createdAt: string;
-}
-
-export interface StructuredApprovalResolvedPayload {
-  version: number;
-  kind: "approval.resolved";
-  approvalId: string;
-  toolCallId?: string;
-  toolName?: string;
-  outcome: ApprovalOutcome;
-  reason: string;
-  rememberForSession?: boolean;
-  resolvedAt: string;
-}
-
-export type ParsedStructuredApprovalPayload =
-  | StructuredApprovalEventPayload
-  | StructuredApprovalResolvedPayload;
+export type {
+  ParsedStructuredApprovalPayload,
+  StructuredApprovalEventPayload,
+  StructuredApprovalResolvedPayload
+};
 
 interface ApprovalEventsProtocolModule {
   APPROVAL_PROTOCOL_VERSION: number;
@@ -1028,21 +995,31 @@ export class PiRpcAdapter implements AgentBackend {
 
     const startSeqBefore = this.agentStartCounter;
     const settledSeqBefore = this.settledCounter;
+    let effectiveBehavior = params.streamingBehavior ?? (this.isRunning ? "steer" : undefined);
     try {
-      const disposition = await this.rpc.prompt(
-        params.message,
-        params.images,
-        params.streamingBehavior
-      );
-      if (disposition === "started") {
+      let disposition: string;
+      try {
+        disposition = await this.rpc.prompt(params.message, params.images, effectiveBehavior);
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        if (!effectiveBehavior && /already processing|specify streamingBehavior/i.test(firstMsg)) {
+          effectiveBehavior = "steer";
+          this.isRunning = true;
+          disposition = await this.rpc.prompt(params.message, params.images, effectiveBehavior);
+        } else {
+          throw firstErr;
+        }
+      }
+      if (disposition === "started" || Boolean(effectiveBehavior)) {
         const alreadySettled = this.settledCounter > settledSeqBefore;
         const alreadyStarted = this.agentStartCounter > startSeqBefore;
         if (alreadySettled) {
-          if (!alreadyStarted) {
+          if (!effectiveBehavior && !alreadyStarted) {
             this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
           }
-          this.isRunning = false;
-          this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+          if (!this.isRunning) {
+            this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+          }
         } else {
           this.isRunning = true;
           this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
@@ -1050,9 +1027,12 @@ export class PiRpcAdapter implements AgentBackend {
       }
       return { disposition };
     } catch (err) {
-      this.isRunning = false;
-      this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
       const raw = err instanceof Error ? err.message : String(err);
+      const alreadyBusy = /already processing|specify streamingBehavior/i.test(raw);
+      if (!alreadyBusy) {
+        this.isRunning = false;
+        this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+      }
       const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
       this.emit({ sessionId: this.sessionId, type: "error", message: formatted });
       throw new Error(formatted);
@@ -1161,7 +1141,9 @@ export class PiRpcAdapter implements AgentBackend {
       id: String(m.id),
       name: String(m.name ?? m.id),
       contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : undefined,
-      reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined
+      reasoning: typeof m.reasoning === "boolean" ? m.reasoning : undefined,
+      ...(typeof m.api === "string" && m.api.trim() ? { api: m.api.trim() } : {}),
+      ...(typeof m.reasoning === "boolean" || m.thinkingLevelMap ? { thinkingLevels: resolveSupportedThinkingLevels(m) } : {})
     }));
   }
 
@@ -1484,30 +1466,29 @@ export class PiRpcAdapter implements AgentBackend {
       const reqId = String(raw.id ?? "");
       const method = String(raw.method ?? "");
       if (method === "setStatus") {
-        const statusKey = typeof raw.statusKey === "string" ? raw.statusKey : "";
         const protocol = resolveApprovalProtocol(this.explicitRepoRoot);
-        if (statusKey === protocol.EQUAXIS_PROTOCOL_EVENT_STATUS_KEY) {
+        const routed = routeEquaxisStatusEvent({
+          statusKey: raw.statusKey,
+          statusText: raw.statusText,
+          sessionId,
+          approvalDecoder: protocol
+        });
+        if (routed.route === "clear_approvals") {
+          this.clearStagedStructuredEvents();
+        } else if (routed.route === "approval_resolved") {
+          this.handleStructuredApprovalResolved(routed.payload);
+        } else if (routed.route === "approval_staged") {
           this.pruneStagedStructuredEvents();
-          const rawText = raw.statusText;
-          if (typeof rawText !== "string" || !rawText.trim()) {
-            this.clearStagedStructuredEvents();
-            return;
+          const existingIdx = this.stagedStructuredEvents.findIndex(
+            (entry) => entry.event.approvalId === routed.payload.approvalId
+          );
+          if (existingIdx !== -1) {
+            this.stagedStructuredEvents.splice(existingIdx, 1);
           }
-          const parsed = protocol.parseStructuredApprovalStatus(statusKey, rawText);
-          if (parsed && parsed.kind === "approval.resolved") {
-            this.handleStructuredApprovalResolved(parsed);
-            return;
-          }
-          if (parsed) {
-            const existingIdx = this.stagedStructuredEvents.findIndex(
-              (entry) => entry.event.approvalId === parsed.approvalId
-            );
-            if (existingIdx !== -1) {
-              this.stagedStructuredEvents.splice(existingIdx, 1);
-            }
-            this.stagedStructuredEvents.push({ event: parsed, receivedAt: Date.now() });
-            this.pruneStagedStructuredEvents();
-          }
+          this.stagedStructuredEvents.push({ event: routed.payload, receivedAt: Date.now() });
+          this.pruneStagedStructuredEvents();
+        } else if (routed.route === "agent_event") {
+          this.emit(routed.event);
         }
         return;
       }

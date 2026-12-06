@@ -148,6 +148,17 @@ test("listModelSlots: valid pair reports known; broken pair reports the error; f
   assert.equal(advisor.configured, false);
   assert.equal(advisor.fallback, "main/session model");
 
+  // 新增 planner 与 worker 槽位默认零配置回退到主会话模型
+  const planner = slots.find((s) => s.slot === "planner");
+  assert.ok(planner, "planner slot must be listed");
+  assert.equal(planner.configured, false);
+  assert.equal(planner.fallback, "main/session model");
+
+  const worker = slots.find((s) => s.slot === "worker");
+  assert.ok(worker, "worker slot must be listed");
+  assert.equal(worker.configured, false);
+  assert.equal(worker.fallback, "main/session model");
+
   // A broken pair surfaces as an error, not a crash.
   const brokenRoot = fixtureProject({ provider: "ghost-provider", model: "nope" });
   const brokenLayers = loadEquaxisConfigLayers(brokenRoot);
@@ -186,6 +197,36 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
   const cleared = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
   assert.equal(cleared.memory.dream.provider, undefined);
   assert.equal(cleared.memory.dream.model, undefined);
+
+  // planner 与 worker 槽位支持写入与清空 plan.planner / swarm.worker 并通过配置校验
+  for (const [slotId, section, sub] of [
+    ["planner", "plan", "planner"],
+    ["worker", "swarm", "worker"]
+  ]) {
+    const freshLayers = loadEquaxisConfigLayers(root);
+    applyModelSlot({
+      slotId,
+      provider: "magpie",
+      model: "deepworks/Kimi-K3",
+      cwd: root,
+      layers: freshLayers,
+      homeDir: home
+    });
+    const saved = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
+    assert.equal(saved[section][sub].provider, "magpie");
+    assert.equal(saved[section][sub].model, "deepworks/Kimi-K3");
+
+    const loaded = loadEquaxisConfigLayers(root);
+    const slotRow = listModelSlots({ effective: loaded.effective, piSettings: {}, catalog: loadModelCatalog(home) })
+      .find((s) => s.slot === slotId);
+    assert.equal(slotRow?.configured, true);
+    assert.equal(slotRow?.resolved, "magpie/deepworks/Kimi-K3");
+
+    applyModelSlot({ slotId, clear: true, cwd: root, layers: loaded, homeDir: home });
+    const afterClear = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
+    assert.equal(afterClear[section][sub].provider, undefined);
+    assert.equal(afterClear[section][sub].model, undefined);
+  }
 });
 
 test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目仓库），并支持显式 project 覆盖与私有服务商校验", (t) => {

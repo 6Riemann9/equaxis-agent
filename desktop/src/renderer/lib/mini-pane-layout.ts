@@ -2,7 +2,7 @@
  * 左右双侧单列自动整理悬浮轨的纯函数布局与辅助工具（零 DOM/React 依赖）。
  */
 
-export type MiniPaneId = "diff" | "files" | "terminal" | "preview" | "sidechat" | "inspector";
+export type MiniPaneId = "diff" | "files" | "terminal" | "preview" | "sidechat" | "inspector" | "swarm";
 export type MiniPaneRailSide = "left" | "right";
 
 export interface MiniRailState {
@@ -136,6 +136,8 @@ export function getMiniPaneExpandedHeight(
       return 184;
     case "files":
       return options?.filePeeking ? 212 : 172;
+    case "swarm":
+      return 192;
   }
 }
 

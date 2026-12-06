@@ -120,6 +120,7 @@ const [
 const {
   buildTrayMenuTemplate,
   buildTrayTooltip,
+  createDesktopTrayMenuHandlers,
   createTrayRefreshController,
   formatBackgroundElapsed
 } = trayControllerMod;
@@ -935,4 +936,115 @@ test("renderer WebSocketEventBus 游标追踪、重连 resume 去重、仅 curso
   assert.equal(getRequests[0].url, "/api/background-tasks");
   assert.equal(getRequests[1].url, "/api/events/delta?since=2&sessionId=s1");
   assert.equal(getRequests[0].token, "tok-ws-test");
+});
+
+test("buildTrayMenuTemplate 与 createDesktopTrayMenuHandlers 支持版本头、快捷指令、视图子菜单、偏好开关与任务直达", () => {
+  const dispatched = [];
+  const patches = [];
+  let refreshCount = 0;
+  let currentSettings = {
+    system: {
+      keepComputerAwake: false,
+      runOnStartup: true,
+      closeBehavior: "tray"
+    }
+  };
+
+  const handlers = createDesktopTrayMenuHandlers({
+    showWindow: () => {},
+    hideWindow: () => {},
+    quit: () => {},
+    dispatchAppAction: (action) => {
+      dispatched.push(action);
+    },
+    approve: () => {},
+    deny: () => {},
+    refreshTasks: () => {
+      refreshCount += 1;
+    },
+    getSettings: () => currentSettings,
+    updateSettings: async (patch) => {
+      patches.push(patch);
+    }
+  });
+
+  const snap = {
+    managedByHub: true,
+    sessions: [
+      {
+        sessionId: "sess-tray-ext-1",
+        cwd: "d:/repo",
+        name: "Refactor API",
+        isRunning: true,
+        pendingApprovalCount: 0,
+        elapsedMs: 12000,
+        detached: false
+      }
+    ],
+    pendingApprovals: [],
+    pendingApprovalCount: 0,
+    totalRunning: 1,
+    totalPendingApprovals: 0,
+    latestCursor: 1,
+    updatedAt: new Date().toISOString()
+  };
+
+  const template = buildTrayMenuTemplate(snap, handlers, {
+    appVersion: "1.5.0",
+    keepComputerAwake: false,
+    runOnStartup: true,
+    closeToTray: true
+  });
+
+  const labels = template.map((item) => item.label).filter(Boolean);
+  assert.ok(labels.includes("Equaxis Desktop v1.5.0 · Hub 常驻"));
+  assert.ok(labels.includes("新建会话"));
+  assert.ok(labels.includes("切换工作视图"));
+  assert.ok(labels.includes("打开命令面板"));
+  assert.ok(labels.includes("偏好设置…"));
+  assert.ok(labels.includes("模型与服务商…"));
+  assert.ok(labels.includes("偏好与系统"));
+  assert.ok(labels.includes("显示窗口"));
+  assert.ok(labels.includes("隐藏窗口"));
+  assert.ok(labels.includes("退出"));
+
+  // 验证工作视图子菜单与偏好 checkbox 开关
+  const routeMenu = template.find((item) => item.label === "切换工作视图");
+  assert.equal(routeMenu?.type, "submenu");
+  assert.equal(routeMenu?.submenu?.length, 5);
+  routeMenu.submenu.find((item) => item.label.includes("Code"))?.click?.();
+
+  const prefMenu = template.find((item) => item.label === "偏好与系统");
+  assert.equal(prefMenu?.type, "submenu");
+  const awakeItem = prefMenu?.submenu?.find((item) => item.label === "保持电脑唤醒");
+  const startupItem = prefMenu?.submenu?.find((item) => item.label === "开机自动启动");
+  const closeTrayItem = prefMenu?.submenu?.find((item) => item.label === "关闭窗口最小化到托盘");
+  assert.equal(awakeItem?.type, "checkbox");
+  assert.equal(awakeItem?.checked, false);
+  assert.equal(startupItem?.checked, true);
+  assert.equal(closeTrayItem?.checked, true);
+
+  // 点击各类菜单项验证动作派发与设置更新
+  template.find((item) => item.label?.includes("Refactor API"))?.click?.();
+  template.find((item) => item.label === "新建会话")?.click?.();
+  template.find((item) => item.label === "打开命令面板")?.click?.();
+  template.find((item) => item.label === "模型与服务商…")?.click?.();
+  prefMenu?.submenu?.find((item) => item.label === "刷新后台状态")?.click?.();
+  prefMenu?.submenu?.find((item) => item.label === "检查更新…")?.click?.();
+  awakeItem?.click?.();
+  closeTrayItem?.click?.();
+
+  assert.equal(refreshCount, 1);
+  assert.deepEqual(dispatched, [
+    { type: "switch_route", route: "code" },
+    { type: "select_session", sessionId: "sess-tray-ext-1", cwd: "d:/repo" },
+    { type: "new_session" },
+    { type: "open_command_palette" },
+    { type: "open_settings", tab: "models" },
+    { type: "check_updates" }
+  ]);
+  assert.deepEqual(patches, [
+    { system: { keepComputerAwake: true } },
+    { system: { closeBehavior: "quit" } }
+  ]);
 });

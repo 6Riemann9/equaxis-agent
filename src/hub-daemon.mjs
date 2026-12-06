@@ -336,6 +336,22 @@ export function createHubDaemonManager(options = {}) {
     });
   }
 
+  async function callSwarmRoute(method, pathname, params = {}, timeoutMs = 20_000) {
+    if (ownedServer?.swarm) {
+      return await ownedServer.swarm(pathname, params);
+    }
+    if (method === "GET") {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(params ?? {})) {
+        if (v === undefined || v === null || v === "") continue;
+        qs.set(k, Array.isArray(v) ? v.join(",") : String(v));
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return await lifecycle.requestControl("GET", `${pathname}${suffix}`, undefined, timeoutMs);
+    }
+    return await lifecycle.requestControl("POST", pathname, params, timeoutMs);
+  }
+
   return {
     stateDir,
     host: effectiveHost,
@@ -361,6 +377,19 @@ export function createHubDaemonManager(options = {}) {
     getEvents,
     listApprovals,
     resolveApproval,
+    listSwarms: (projectRoot) => callSwarmRoute("GET", "/swarms", { projectRoot }),
+    getSwarmOverview: (params) => callSwarmRoute("GET", "/swarms/overview", params),
+    swarmModels: (projectRoot) => callSwarmRoute("GET", "/swarms/models", { projectRoot }),
+    swarmReadBoard: (params) => callSwarmRoute("GET", "/swarms/board", params),
+    swarmWorktreeDiff: (params) => callSwarmRoute("GET", "/swarms/worktree/diff", params),
+    swarmAdd: (params) => callSwarmRoute("POST", "/swarms/add", params, 30_000),
+    swarmPost: (params) => callSwarmRoute("POST", "/swarms/post", params, 15_000),
+    swarmWait: (params) =>
+      callSwarmRoute("POST", "/swarms/wait", params, Math.max(15_000, Number(params?.timeoutMs ?? 60_000) + 5000)),
+    swarmSwitchModel: (params) => callSwarmRoute("POST", "/swarms/model", params, 20_000),
+    swarmKill: (params) => callSwarmRoute("POST", "/swarms/kill", params, 20_000),
+    swarmSetTitle: (params) => callSwarmRoute("POST", "/swarms/title", params, 10_000),
+    swarmWorktreeMerge: (params) => callSwarmRoute("POST", "/swarms/worktree/merge", params, 20_000),
     rotateLog: storage.rotateLog,
     appendLog: storage.appendLog,
     ensureToken: storage.ensureToken,

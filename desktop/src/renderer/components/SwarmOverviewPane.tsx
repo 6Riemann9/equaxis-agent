@@ -1,0 +1,289 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { AlertTriangle } from "lucide-react";
+import type {
+  SwarmOverviewSnapshot,
+  SwarmWorkerCard,
+  SwarmWorktreeDiffResult,
+  SwarmWorktreeMergeResult
+} from "@shared/protocol";
+import type { Locale } from "../lib/i18n";
+import { findSessionForSwarmWorker } from "../lib/swarm-sessions";
+import { useDesktopStore } from "../store/useDesktopStore";
+import { SwarmBoardFeed } from "./swarm/SwarmBoardFeed";
+import { SwarmHiveGraph } from "./swarm/SwarmHiveGraph";
+import {
+  SwarmEmptyState,
+  SwarmOverviewHeader,
+  SwarmPlanSection,
+  type SwarmViewTab
+} from "./swarm/SwarmPlanSection";
+import { SwarmRosterList } from "./swarm/SwarmRosterList";
+import { SwarmWorktreeDrawer } from "./swarm/SwarmWorktreeDrawer";
+
+export type { SwarmViewTab };
+
+export interface SwarmOverviewPaneProps {
+  /** 可选外部覆盖快照与语言，便于无远程环境或 SSR 独立测试 */
+  overview?: SwarmOverviewSnapshot | null;
+  diff?: SwarmWorktreeDiffResult | null;
+  locale?: Locale;
+  initialTab?: SwarmViewTab;
+}
+
+/** Equaxis Swarm 四视图协同看板（概览 + 消息板 + 像素小蜜蜂名册 + 蜂巢关系图） */
+export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
+  overview: overviewProp,
+  diff: diffProp,
+  locale: localeProp,
+  initialTab = "overview"
+}) => {
+  const storeLocale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
+  const models = useDesktopStore((s) => s.models);
+  const sessions = useDesktopStore((s) => s.sessions);
+  const swarmsById = useDesktopStore((s) => s.swarmsById);
+  const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
+  const selectedWorkerDiff = useDesktopStore((s) => s.selectedWorkerDiff);
+  const swarmLoading = useDesktopStore((s) => s.swarmLoading);
+  const swarmError = useDesktopStore((s) => s.swarmError);
+
+  const setActiveSwarmId = useDesktopStore((s) => s.setActiveSwarmId);
+  const clearSelectedWorkerDiff = useDesktopStore((s) => s.clearSelectedWorkerDiff);
+  const loadSwarmsList = useDesktopStore((s) => s.loadSwarmsList);
+  const loadSwarmOverview = useDesktopStore((s) => s.loadSwarmOverview);
+  const postSwarmMessage = useDesktopStore((s) => s.postSwarmMessage);
+  const switchSwarmWorkerModel = useDesktopStore((s) => s.switchSwarmWorkerModel);
+  const killSwarmWorker = useDesktopStore((s) => s.killSwarmWorker);
+  const loadSwarmWorktreeDiff = useDesktopStore((s) => s.loadSwarmWorktreeDiff);
+  const mergeSwarmWorktree = useDesktopStore((s) => s.mergeSwarmWorktree);
+  const selectSession = useDesktopStore((s) => s.selectSession);
+  const refreshSessions = useDesktopStore((s) => s.refreshSessions);
+
+  const locale = localeProp ?? storeLocale;
+  const isZh = locale === "zh";
+
+  const [viewTab, setViewTab] = useState<SwarmViewTab>(initialTab);
+  const [boardDraft, setBoardDraft] = useState("");
+  const [sendingBoard, setSendingBoard] = useState(false);
+  const [switchingWorker, setSwitchingWorker] = useState<string | null>(null);
+  const [killingWorker, setKillingWorker] = useState<string | null>(null);
+  const [dirtyKillWarnWorker, setDirtyKillWarnWorker] = useState<string | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [merging, setMerging] = useState(false);
+  const [mergeResult, setMergeResult] = useState<SwarmWorktreeMergeResult | null>(null);
+
+  const swarmList = useMemo(
+    () =>
+      Object.values(swarmsById).sort((a, b) =>
+        (b.updatedAt || "").localeCompare(a.updatedAt || "")
+      ),
+    [swarmsById]
+  );
+
+  const activeSwarm =
+    overviewProp !== undefined
+      ? overviewProp
+      : (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? swarmList[0] ?? null;
+
+  const activeDiff = diffProp !== undefined ? diffProp : selectedWorkerDiff;
+
+  useEffect(() => {
+    if (overviewProp !== undefined) return;
+    if (swarmList.length === 0) void loadSwarmsList(cwd || undefined);
+  }, [cwd, loadSwarmsList, overviewProp, swarmList.length]);
+
+  const handleRefresh = async () => {
+    if (activeSwarm?.swarmId) await loadSwarmOverview(activeSwarm.swarmId, cwd || undefined);
+    else await loadSwarmsList(cwd || undefined);
+  };
+
+  const handleSwitchModel = async (workerName: string, model: string) => {
+    if (!activeSwarm) return;
+    setSwitchingWorker(workerName);
+    try {
+      await switchSwarmWorkerModel({ swarmId: activeSwarm.swarmId, workerName, model, cwd: cwd || undefined });
+    } finally {
+      setSwitchingWorker(null);
+    }
+  };
+
+  const handleKillWorker = async (workerName: string, force = false) => {
+    if (!activeSwarm) return;
+    setKillingWorker(workerName);
+    try {
+      const res = await killSwarmWorker({ swarmId: activeSwarm.swarmId, workerName, force, cwd: cwd || undefined });
+      if (res.blockedByDirty) setDirtyKillWarnWorker(workerName);
+      else if (res.ok) setDirtyKillWarnWorker((prev) => (prev === workerName ? null : prev));
+    } finally {
+      setKillingWorker(null);
+    }
+  };
+
+  const handleInspectDiff = async (workerName: string) => {
+    if (!activeSwarm) return;
+    setMergeResult(null);
+    setDiffLoading(true);
+    try {
+      await loadSwarmWorktreeDiff({ swarmId: activeSwarm.swarmId, workerName, cwd: cwd || undefined });
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const handleMergeWorktree = async (workerName: string, dryRun = false) => {
+    if (!activeSwarm) return;
+    setMerging(true);
+    try {
+      const res = await mergeSwarmWorktree({ swarmId: activeSwarm.swarmId, workerName, dryRun, cwd: cwd || undefined });
+      setMergeResult(res);
+      if (res?.merged) setDirtyKillWarnWorker((prev) => (prev === workerName ? null : prev));
+    } finally {
+      setMerging(false);
+    }
+  };
+
+  const handleSendMessage = async (text: string) => {
+    if (!activeSwarm) return;
+    setSendingBoard(true);
+    try {
+      const posted = await postSwarmMessage({ swarmId: activeSwarm.swarmId, text, agent: "human", cwd: cwd || undefined });
+      if (posted) setBoardDraft("");
+    } finally {
+      setSendingBoard(false);
+    }
+  };
+
+  const handleMentionWorker = (workerName: string) => {
+    const prefix = `@${workerName} `;
+    setBoardDraft((prev) => (prev.startsWith(prefix) ? prev : prev.trim() ? `${prefix}${prev}` : prefix));
+  };
+
+  const handleOpenWorkerSession = async (worker: SwarmWorkerCard) => {
+    const findMatch = (list: typeof sessions) => findSessionForSwarmWorker(list, worker, activeSwarm?.swarmId);
+    let target = findMatch(useDesktopStore.getState().sessions);
+    if (!target) {
+      await refreshSessions();
+      target = findMatch(useDesktopStore.getState().sessions);
+    }
+    if (target) await selectSession(target);
+  };
+
+  if (!activeSwarm) {
+    return <SwarmEmptyState locale={locale} loading={swarmLoading} onRefresh={() => void handleRefresh()} />;
+  }
+
+  const rosterNode = (
+    <SwarmRosterList
+      workers={activeSwarm.workers}
+      availableModels={models}
+      locale={locale}
+      selectedDiffWorker={activeDiff?.workerName ?? null}
+      switchingWorker={switchingWorker}
+      killingWorker={killingWorker}
+      dirtyKillWarningWorker={dirtyKillWarnWorker}
+      onSwitchModel={(name, model) => void handleSwitchModel(name, model)}
+      onInspectDiff={(name) => void handleInspectDiff(name)}
+      onKillWorker={(name, force) => void handleKillWorker(name, force)}
+      onMentionWorker={(name) => {
+        handleMentionWorker(name);
+        if (viewTab === "members") setViewTab("board");
+      }}
+      onOpenWorkerSession={(worker) => void handleOpenWorkerSession(worker)}
+      hasWorkerSession={(worker) => Boolean(worker.sessionId || findSessionForSwarmWorker(sessions, worker, activeSwarm.swarmId))}
+    />
+  );
+
+  const boardNode = (
+    <SwarmBoardFeed
+      messages={activeSwarm.board ?? []}
+      workers={activeSwarm.workers}
+      headSeq={activeSwarm.headSeq}
+      locale={locale}
+      sending={sendingBoard}
+      draft={boardDraft}
+      onChangeDraft={setBoardDraft}
+      onSendMessage={(text) => void handleSendMessage(text)}
+    />
+  );
+
+  const diffDrawerNode = (activeDiff || diffLoading) && (
+    <SwarmWorktreeDrawer
+      diff={activeDiff}
+      loading={diffLoading}
+      merging={merging}
+      mergeResult={mergeResult}
+      locale={locale}
+      onClose={() => {
+        setMergeResult(null);
+        clearSelectedWorkerDiff();
+      }}
+      onRefreshDiff={(name) => void handleInspectDiff(name)}
+      onMergeWorktree={(name, dryRun) => void handleMergeWorktree(name, dryRun)}
+    />
+  );
+
+  return (
+    <div data-testid="swarm-overview-pane" className="@container flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <SwarmOverviewHeader
+        activeSwarm={activeSwarm}
+        swarmList={swarmList}
+        viewTab={viewTab}
+        locale={locale}
+        swarmLoading={swarmLoading}
+        onSelectSwarm={setActiveSwarmId}
+        onChangeTab={setViewTab}
+        onRefresh={() => void handleRefresh()}
+      />
+
+      {/* 主体滚动区 */}
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+        {activeSwarm.costBrakeTriggered && (
+          <div
+            data-testid="swarm-cost-brake-banner"
+            className="flex items-center gap-2 rounded-xl border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              {isZh ? "Swarm 费用已触发预算熔断（Cost Brake），新派发与自动唤醒已暂停。" : "Swarm cost brake triggered; new spawns and wakeups are paused."}
+            </span>
+          </div>
+        )}
+        {swarmError && (
+          <div className="flex items-center gap-2 rounded-xl border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-3 py-2 text-[11.5px] text-[var(--status-warn)]">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{swarmError}</span>
+          </div>
+        )}
+
+        {viewTab === "overview" && (
+          <>
+            <SwarmPlanSection plan={activeSwarm.plan} locale={locale} />
+            {diffDrawerNode}
+            <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-[minmax(280px,1fr)_minmax(300px,1.05fr)]">
+              {rosterNode}
+              {boardNode}
+            </div>
+          </>
+        )}
+        {viewTab === "board" && boardNode}
+        {viewTab === "members" && (
+          <>
+            {diffDrawerNode}
+            {rosterNode}
+          </>
+        )}
+        {viewTab === "graph" && (
+          <SwarmHiveGraph
+            overview={activeSwarm}
+            locale={locale}
+            onMentionWorker={(name) => {
+              handleMentionWorker(name);
+              setViewTab("board");
+            }}
+            onInspectWorkerSession={(worker) => void handleOpenWorkerSession(worker)}
+          />
+        )}
+      </div>
+    </div>
+  );
+};

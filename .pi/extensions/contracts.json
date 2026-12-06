@@ -697,6 +697,116 @@
         "tools": 0,
         "notes": "Equaxis TUI 品牌视觉、Twilight/Celadon 双主题发现、状态栏与快捷键速查扩展；RPC 与无头模式静默零开销"
       }
+    },
+    {
+      "id": "task-todos",
+      "entry": "task-todos.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "trace",
+        "status"
+      ],
+      "requires": [],
+      "provides": [
+        "tool:todo_write",
+        "tool:task_update",
+        "tool:task_list",
+        "command:tasks",
+        "event:session_start",
+        "event:session_tree",
+        "event:session_compact",
+        "event:before_agent_start",
+        "event:agent_before_settle",
+        "event:session_shutdown"
+      ],
+      "promptImpact": {
+        "systemPromptChars": 0,
+        "tools": 3,
+        "notes": "内置持久化 Todos/Task Graph，仅在压缩或恢复且存在未完成任务时尾部追加 <equaxis_active_tasks> 复诵"
+      }
+    },
+    {
+      "id": "code-intelligence",
+      "entry": "code-intelligence.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "trace",
+        "status"
+      ],
+      "requires": [
+        "core:policy"
+      ],
+      "provides": [
+        "tool:multi_edit",
+        "tool:lsp_query",
+        "event:tool_call",
+        "event:tool_result",
+        "event:session_start",
+        "event:session_shutdown"
+      ],
+      "promptImpact": {
+        "systemPromptChars": 0,
+        "tools": 2,
+        "notes": "原子多处编辑与惰性常驻 LSP 查询，并在编辑成功后增量附加新增 Error 诊断且保持 isError=false"
+      }
+    },
+    {
+      "id": "context-hygiene",
+      "entry": "context-hygiene.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "trace",
+        "status"
+      ],
+      "requires": [],
+      "provides": [
+        "event:tool_result",
+        "event:session_before_compact",
+        "event:session_start",
+        "event:session_shutdown"
+      ],
+      "promptImpact": {
+        "systemPromptChars": 0,
+        "tools": 0,
+        "notes": "大工具输出溢写转储与压缩前 6 轮前巨型输出裁剪，保护上下文密度"
+      }
+    },
+    {
+      "id": "swarm",
+      "entry": "swarm.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "trace",
+        "status"
+      ],
+      "requires": [
+        "core:policy"
+      ],
+      "provides": [
+        "tool:swarm",
+        "tool:post_message",
+        "tool:read_board",
+        "tool:swarm_wait",
+        "event:turn_end",
+        "event:session_shutdown"
+      ],
+      "promptImpact": {
+        "systemPromptChars": 0,
+        "tools": 4,
+        "notes": "Antigravity 范式 Equaxis Swarm 多智能体协同，基于 Hub 常驻会话与 lazy 控制面按需启动"
+      }
     }
   ]
 }

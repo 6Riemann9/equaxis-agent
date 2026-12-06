@@ -102,3 +102,37 @@ test("pickRecommendedDefaultModel 优先挑选主力对话模型并支持兜底"
 
   assert.equal(pickRecommendedDefaultModel("deepseek", []), null);
 });
+
+test("resolveProviderIconMeta 支持按具体 modelId / modelName 识别聚合网关底层真实厂商", () => {
+  const cases = [
+    { modelId: "auto/glm-5.3-flash", modelName: "GLM-5.3-Flash · routing group", expected: "zhipu" },
+    { modelId: "tokenhub-deepexios/GLM-5.3", modelName: "GLM-5.3 · 公司", expected: "zhipu" },
+    { modelId: "auto/deepseek-v4-pro", modelName: "DeepSeek V4 Pro · routing group", expected: "deepseek" },
+    { modelId: "deepseek/deepseek-flash", modelName: "DeepSeek-V4.1-Flash · DeepSeek", expected: "deepseek" },
+    { modelId: "auto/kimi-k3", modelName: "Kimi K3 · routing group", expected: "moonshot" },
+    { modelId: "auto/kimi-k3.1-pro", modelName: "Kimi K3.1 Pro · routing group", expected: "moonshot" },
+    { modelId: "auto/claude-opus-5", modelName: "Claude Opus 5 · routing group", expected: "anthropic" },
+    { modelId: "xindu/claude-fable-5", modelName: "Claude Fable 5 · xindu", expected: "anthropic" },
+    { modelId: "mizurisu/gpt-6.2-astra", modelName: "GPT-6.2 Astra · mizurisu", expected: "openai" },
+    { modelId: "codex/gpt-6-luna", modelName: "GPT-6-Luna · ChatGPT", expected: "openai" },
+    { modelId: "mizurisu/gemini-4-argon", modelName: "Gemini 4 Argon · mizurisu", expected: "google" },
+    { modelId: "tokenhub-deepexios/Qwen-3.8-Max", modelName: "Qwen-3.8-Max · 公司", expected: "qwen" },
+    { modelId: "tokenhub-deepexios/Deepexi-E-Pro-2.0", modelName: "Deepexi-E-Pro-2.0 · 公司", expected: "deepexi" },
+    { modelId: "tokenhub-deepexios/Auto", modelName: "Auto · 公司", expected: "router" },
+    { modelId: "meta-llama/llama-3.3-70b", modelName: "Llama 3.3 70B", expected: "meta" },
+    { modelId: "doubao-1-5-pro", modelName: "Doubao 1.5 Pro", expected: "doubao" },
+    { modelId: "step-2-16k", modelName: "Step 2 16K", expected: "stepfun" }
+  ];
+
+  for (const c of cases) {
+    const meta = resolveProviderIconMeta("magpie", {
+      modelId: c.modelId,
+      modelName: c.modelName
+    });
+    assert.equal(meta.kind, c.expected, `期望 ${c.modelId} 识别为 ${c.expected}，实际 ${meta.kind}`);
+  }
+
+  // 不传具体模型信息时，magpie 服务商本身依然保持 gateway 徽标
+  assert.equal(resolveProviderIconMeta("magpie").kind, "gateway");
+  assert.equal(resolveProviderIconMeta("magpie").monogram, "MA");
+});

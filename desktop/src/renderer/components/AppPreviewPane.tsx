@@ -587,11 +587,11 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   );
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="@container flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Compact Browser-Style Control Bar */}
-      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2.5 py-1.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2.5 py-1.5">
         {/* Globe Options Dropdown */}
-        <div ref={menuRef} className="relative shrink-0">
+        <div ref={menuRef} className="relative order-1 shrink-0">
           <button
             type="button"
             data-testid="preview-globe-menu-btn"
@@ -746,7 +746,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         <div
           role="tablist"
           aria-label={isZh ? "预览模式" : "Preview mode"}
-          className="flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+          className="order-1 flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
         >
           <button
             type="button"
@@ -755,18 +755,17 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             data-testid="preview-mode-web-btn"
             onClick={() => {
               setSurfaceMode("web");
-              if (activePreviewMcpApp) {
-                clearPreviewMcpApp?.();
-              }
+              if (activePreviewMcpApp) clearPreviewMcpApp?.();
             }}
-            className={`flex h-full items-center gap-1 rounded px-2 font-medium transition ${
+            className={`flex h-full items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition ${
               surfaceMode === "web"
                 ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
           >
             <Globe className="h-3 w-3 shrink-0" />
-            <span className="hidden md:inline">{isZh ? "网页预览" : "Web"}</span>
+            <span className="hidden @[500px]:inline">{isZh ? "网页预览" : "Web"}</span>
+            <span className="@[500px]:hidden">{isZh ? "网页" : "Web"}</span>
           </button>
           <button
             type="button"
@@ -774,14 +773,15 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             aria-selected={surfaceMode === "mcp-app"}
             data-testid="preview-mode-mcp-app-btn"
             onClick={() => setSurfaceMode("mcp-app")}
-            className={`flex h-full items-center gap-1 rounded px-2 font-medium transition ${
+            className={`flex h-full items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition ${
               surfaceMode === "mcp-app"
                 ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
           >
             <ShieldCheck className="h-3 w-3 shrink-0" />
-            <span>{isZh ? "MCP App 沙箱" : "MCP App"}</span>
+            <span className="hidden @[500px]:inline">{isZh ? "MCP App 沙箱" : "MCP App"}</span>
+            <span className="@[500px]:hidden">MCP</span>
           </button>
         </div>
 
@@ -790,7 +790,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             {/* Address Bar Pill */}
             <form
               onSubmit={(e) => void handleNavigateSubmit(e)}
-              className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs focus-within:border-[var(--accent-primary)]/60"
+              className="order-3 flex h-7 w-full min-w-0 basis-full items-center gap-1.5 overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs focus-within:border-[var(--accent-primary)]/60 @[860px]:order-2 @[860px]:w-auto @[860px]:basis-0 @[860px]:flex-1"
             >
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
@@ -829,7 +829,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               {previewState?.mode === "static" && previewState?.targetPath ? (
                 <span
                   title={previewState.targetPath}
-                  className="hidden max-w-[140px] shrink-0 truncate rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)] md:inline"
+                  className="hidden max-w-[140px] shrink-0 truncate rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)] @[420px]:inline"
                 >
                   {previewState.targetPath}
                 </span>
@@ -856,7 +856,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             </form>
 
             {/* Right Controls: Start/Stop, Viewport, Refresh, Feed Logs */}
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="order-2 ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1 @[860px]:order-3 @[860px]:ml-0">
               {isRunning || isStarting ? (
                 <button
                   type="button"
@@ -865,7 +865,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   className="flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition hover:bg-[var(--status-danger)]/20"
                 >
                   <Square className="h-3 w-3 fill-current" />
-                  <span className="hidden sm:inline">{isZh ? "停止" : "Stop"}</span>
+                  <span className="hidden @[560px]:inline">{isZh ? "停止" : "Stop"}</span>
                 </button>
               ) : (
                 <button
@@ -876,7 +876,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   className="flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Play className="h-3 w-3 fill-current" />
-                  <span className="hidden sm:inline">{isZh ? "启动" : "Start"}</span>
+                  <span className="hidden @[560px]:inline">{isZh ? "启动" : "Start"}</span>
                 </button>
               )}
 
@@ -916,7 +916,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   className="flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary)]/20 disabled:opacity-40"
                 >
                   <Sparkles className="h-3 w-3 shrink-0" />
-                  <span>{isZh ? "Agent 自检" : "Agent Inspect"}</span>
+                  <span className="hidden @[640px]:inline">{isZh ? "Agent 自检" : "Agent Inspect"}</span>
                 </button>
               ) : null}
 
@@ -950,16 +950,16 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         ) : (
           <>
             {/* MCP App 沙箱模式顶部栏 */}
-            <div className="flex h-7 min-w-0 flex-1 items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px]">
+            <div className="order-3 flex h-7 w-full min-w-0 basis-full items-center justify-between gap-2 overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11px] @[780px]:order-2 @[780px]:w-auto @[780px]:basis-0 @[780px]:flex-1">
               <span className="truncate font-mono text-[var(--text-secondary)]">
                 {activeMcpResource.uri || "ui://"}
               </span>
-              <span className="hidden shrink-0 rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok)] sm:inline">
+              <span className="hidden shrink-0 rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok)] @[420px]:inline">
                 {isZh ? "CSP + Nonce 隔离" : "CSP + Nonce"}
               </span>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="order-2 ml-auto flex shrink-0 items-center gap-1 @[780px]:order-3 @[780px]:ml-0">
               {viewportSwitcher}
 
               <button
@@ -984,7 +984,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 }`}
               >
                 <Activity className="h-3 w-3 shrink-0" />
-                <span className="hidden sm:inline">
+                <span className="hidden @[540px]:inline">
                   {isZh ? `事件 (${mcpEvents.length})` : `Events (${mcpEvents.length})`}
                 </span>
               </button>

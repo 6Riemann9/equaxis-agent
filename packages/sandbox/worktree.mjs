@@ -1,11 +1,17 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { assertPathInside } from "./workspace-guard.mjs";
 
-function execGit(execImpl, args, cwd) {
+const MAX_DIFF_PATCH_CHARS = 256 * 1024;
+
+function execGit(execImpl, args, cwd, extraEnv) {
   return new Promise((resolve, reject) => {
-    execImpl("git", args, { cwd, windowsHide: true }, (error, stdout, stderr) => {
+    const opts = extraEnv
+      ? { cwd, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...extraEnv } }
+      : { cwd, windowsHide: true };
+    execImpl("git", args, opts, (error, stdout, stderr) => {
       if (error) {
         const detail = String(stderr ?? error?.message ?? error).trim().slice(0, 300);
         const wrapped = new Error(`git ${args.join(" ")}: ${detail || "failed"}`);
@@ -16,6 +22,46 @@ function execGit(execImpl, args, cwd) {
       }
     });
   });
+}
+
+function execGitAllowExit(execImpl, args, cwd, extraEnv) {
+  return new Promise((resolve) => {
+    const opts = {
+      cwd,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {})
+    };
+    execImpl("git", args, opts, (error, stdout, stderr) => {
+      const code = error
+        ? (typeof error.code === "number" ? error.code : Number.isInteger(error.status) ? error.status : 1)
+        : 0;
+      resolve({
+        code,
+        stdout: String(stdout ?? ""),
+        stderr: String(stderr ?? (error && code !== 1 ? error.message : "") ?? "")
+      });
+    });
+  });
+}
+
+/**
+ * 校验 Git 分支名称，防止 `-` 选项注入与非法引用字符。
+ */
+export function validateGitBranchName(rawBranch) {
+  const branch = String(rawBranch ?? "").trim();
+  if (
+    !branch ||
+    branch.startsWith("-") ||
+    branch.includes("..") ||
+    branch.includes("@{") ||
+    /[\s\0\r\n~^:?*[\]\\]/.test(branch) ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock")
+  ) {
+    throw new Error(`Invalid or unsafe git branch name: "${branch}"`);
+  }
+  return branch;
 }
 
 export function worktreePath(projectRoot, id) {
@@ -155,18 +201,7 @@ export async function createWorktree(projectRoot, id, options = {}) {
 
   let args;
   if (options.branch !== undefined && options.branch !== null && String(options.branch) !== "") {
-    const branch = String(options.branch).trim();
-    if (
-      !branch ||
-      branch.startsWith("-") ||
-      branch.includes("..") ||
-      branch.includes("@{") ||
-      /[\s\0\r\n~^:?*[\]\\]/.test(branch) ||
-      branch.endsWith(".") ||
-      branch.endsWith(".lock")
-    ) {
-      throw new Error(`Invalid or unsafe git branch name: "${branch}"`);
-    }
+    const branch = validateGitBranchName(options.branch);
     args = ["worktree", "add", "-b", branch, target];
   } else {
     args = ["worktree", "add", "--detach", target];
@@ -222,6 +257,14 @@ export async function removeWorktree(projectRoot, id, options = {}) {
   } catch {
     // ignore
   }
+  if (options.branch) {
+    try {
+      const safeBranch = validateGitBranchName(options.branch);
+      await execGitAllowExit(execImpl, ["branch", "-d", safeBranch], projectRoot);
+    } catch {
+      // catch-ok: 分支不存在或尚未合入时跳过删除，保留未合并提交
+    }
+  }
 }
 
 export async function prepareWorktreeSandbox(projectRoot, id, options = {}) {
@@ -232,4 +275,431 @@ export async function prepareWorktreeSandbox(projectRoot, id, options = {}) {
   } catch {
     return null;
   }
+}
+
+function resolveWorktreeTarget(projectRoot, targetOrId) {
+  const resolvedRoot = path.resolve(projectRoot);
+  const raw = String(targetOrId ?? "").trim();
+  if (!raw) throw new Error("worktree id or path is required");
+  if (path.isAbsolute(raw)) return path.resolve(raw);
+  const byId = worktreePath(resolvedRoot, raw);
+  if (fs.existsSync(byId)) return byId;
+  const byRel = path.resolve(resolvedRoot, raw);
+  if (fs.existsSync(byRel)) return byRel;
+  return byId;
+}
+
+function parseNumstatMap(stdout) {
+  const map = new Map();
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const insertions = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const deletions = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+    const filePath = parts.slice(2).join("\t").trim();
+    if (filePath) map.set(filePath, { insertions, deletions });
+  }
+  return map;
+}
+
+function parseNameStatusMap(stdout) {
+  const map = new Map();
+  const statusMap = { A: "added", M: "modified", D: "deleted", R: "renamed", C: "added", T: "modified" };
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 2) continue;
+    const code = parts[0].trim().charAt(0).toUpperCase();
+    const filePath = parts[parts.length - 1].trim();
+    if (filePath) map.set(filePath, statusMap[code] ?? "modified");
+  }
+  return map;
+}
+
+function addDiffEntries(targetMap, numstatOut, nameStatusOut, sourceFlag) {
+  const nums = parseNumstatMap(numstatOut);
+  const statuses = parseNameStatusMap(nameStatusOut);
+  for (const filePath of new Set([...nums.keys(), ...statuses.keys()])) {
+    const prev = targetMap.get(filePath) ?? {
+      path: filePath,
+      status: statuses.get(filePath) ?? "modified",
+      insertions: 0,
+      deletions: 0,
+      committed: false,
+      working: false
+    };
+    const stat = nums.get(filePath);
+    if (stat) {
+      prev.insertions += stat.insertions;
+      prev.deletions += stat.deletions;
+    }
+    if (statuses.has(filePath)) prev.status = statuses.get(filePath);
+    prev[sourceFlag] = true;
+    targetMap.set(filePath, prev);
+  }
+}
+
+function formatUntrackedDiffPreview(targetWorktree, relPath) {
+  try {
+    const { absPath } = assertPathInside(relPath, targetWorktree);
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile() || stat.size > 64 * 1024) {
+      return `diff --git a/${relPath} b/${relPath}\nnew file (${stat.size} bytes)\n`;
+    }
+    const content = fs.readFileSync(absPath, "utf8");
+    const lines = content.split(/\r?\n/);
+    const body = lines.map((l) => `+${l}`).join("\n");
+    return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${body}\n`;
+  } catch (err) {
+    return `diff --git a/${relPath} b/${relPath}\n[untracked preview unavailable: ${err instanceof Error ? err.message : String(err)}]\n`;
+  }
+}
+
+/**
+ * 采集指定 Worktree 相对基线分支的已提交变更、工作区未提交修改与未跟踪文件差异摘要。
+ */
+export async function diffWorktree(projectRoot, targetOrId, options = {}) {
+  const execImpl = options.execImpl ?? execFile;
+  const resolvedRoot = path.resolve(projectRoot);
+  const targetWorktree = resolveWorktreeTarget(resolvedRoot, targetOrId);
+  if (!fs.existsSync(targetWorktree)) {
+    throw new Error(`Worktree not found: ${targetWorktree}`);
+  }
+  if (!(await isGitRepository(targetWorktree, { execImpl }))) {
+    throw new Error(`Not a git worktree: ${targetWorktree}`);
+  }
+
+  const headSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
+  const rawBranch = (await execGit(execImpl, ["rev-parse", "--abbrev-ref", "HEAD"], targetWorktree)).stdout.trim();
+  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
+
+  const baseRef = options.baseBranch
+    ? validateGitBranchName(options.baseBranch)
+    : options.baseRef && options.baseRef !== "HEAD"
+      ? validateGitBranchName(options.baseRef)
+      : "HEAD";
+  let baseSha = null;
+  try {
+    baseSha = (await execGit(execImpl, ["rev-parse", "--verify", baseRef], resolvedRoot)).stdout.trim();
+  } catch (err) {
+    void err;
+    baseSha = null;
+  }
+
+  let aheadCommits = 0;
+  if (baseSha && headSha && baseSha !== headSha) {
+    const revList = await execGitAllowExit(execImpl, ["rev-list", "--count", `${baseSha}..${headSha}`], resolvedRoot);
+    if (revList.code === 0) {
+      aheadCommits = Number.parseInt(revList.stdout.trim(), 10) || 0;
+    }
+  }
+
+  const fileMap = new Map();
+  const patchParts = [];
+  const statParts = [];
+
+  if (baseSha && aheadCommits > 0) {
+    const [numRes, nameRes, diffRes, statRes] = await Promise.all([
+      execGit(execImpl, ["diff", "--numstat", `${baseSha}...${headSha}`], resolvedRoot),
+      execGit(execImpl, ["diff", "--name-status", `${baseSha}...${headSha}`], resolvedRoot),
+      execGit(execImpl, ["diff", `${baseSha}...${headSha}`], resolvedRoot),
+      execGit(execImpl, ["diff", "--stat", `${baseSha}...${headSha}`], resolvedRoot)
+    ]);
+    addDiffEntries(fileMap, numRes.stdout, nameRes.stdout, "committed");
+    if (diffRes.stdout.trim()) patchParts.push(diffRes.stdout);
+    if (statRes.stdout.trim()) statParts.push(statRes.stdout.trim());
+  }
+
+  const porcelainRes = await execGit(execImpl, ["status", "--porcelain", "-uall"], targetWorktree);
+  const statusLines = porcelainRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const untrackedFiles = [];
+  let hasTrackedWorkingChanges = false;
+  for (const line of statusLines) {
+    const rel = line.slice(3).trim();
+    if (line.startsWith("??")) {
+      if (rel) untrackedFiles.push(rel);
+    } else {
+      hasTrackedWorkingChanges = true;
+    }
+  }
+
+  if (hasTrackedWorkingChanges) {
+    const [numRes, nameRes, diffRes, statRes] = await Promise.all([
+      execGit(execImpl, ["diff", "--numstat", "HEAD"], targetWorktree),
+      execGit(execImpl, ["diff", "--name-status", "HEAD"], targetWorktree),
+      execGit(execImpl, ["diff", "HEAD"], targetWorktree),
+      execGit(execImpl, ["diff", "--stat", "HEAD"], targetWorktree)
+    ]);
+    addDiffEntries(fileMap, numRes.stdout, nameRes.stdout, "working");
+    if (diffRes.stdout.trim()) patchParts.push(diffRes.stdout);
+    if (statRes.stdout.trim()) statParts.push(statRes.stdout.trim());
+  }
+
+  for (const rel of untrackedFiles) {
+    if (!fileMap.has(rel)) {
+      fileMap.set(rel, {
+        path: rel,
+        status: "untracked",
+        insertions: 0,
+        deletions: 0,
+        committed: false,
+        working: true
+      });
+    }
+    patchParts.push(formatUntrackedDiffPreview(targetWorktree, rel));
+  }
+
+  const files = [...fileMap.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const totalIns = files.reduce((sum, f) => sum + f.insertions, 0);
+  const totalDel = files.reduce((sum, f) => sum + f.deletions, 0);
+  const dirty = statusLines.length > 0;
+  const hasChanges = dirty || aheadCommits > 0 || files.length > 0;
+  let patch = patchParts.join("\n");
+  if (patch.length > MAX_DIFF_PATCH_CHARS) {
+    patch = `${patch.slice(0, MAX_DIFF_PATCH_CHARS)}\n... [diff truncated at ${MAX_DIFF_PATCH_CHARS} chars]`;
+  }
+
+  const summary = !hasChanges
+    ? "No changes"
+    : `${files.length} file(s) changed (+${totalIns}/-${totalDel})${untrackedFiles.length ? `, ${untrackedFiles.length} untracked` : ""}${aheadCommits > 0 ? `, ${aheadCommits} commit(s) ahead` : ""}`;
+
+  return {
+    ok: true,
+    worktreePath: targetWorktree,
+    branch,
+    baseRef,
+    baseSha,
+    headSha,
+    dirty,
+    modified: statusLines.length - untrackedFiles.length,
+    untracked: untrackedFiles.length,
+    aheadCommits,
+    hasChanges,
+    files,
+    untrackedFiles,
+    stat: statParts.join("\n"),
+    patch,
+    summary
+  };
+}
+
+function parseModernMergeTreeConflicts(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  const conflictedSet = new Set();
+  const conflicts = [];
+  for (const line of lines) {
+    const stageMatch = /^\d{6}\s+[0-9a-f]+\s+[123]\t(.+)$/.exec(line);
+    if (stageMatch) {
+      conflictedSet.add(stageMatch[1].trim());
+      continue;
+    }
+    if (line.startsWith("CONFLICT")) {
+      conflicts.push(line.trim());
+      const inMatch = /Merge conflict in (.+)$/.exec(line) ?? /in (.+)$/.exec(line);
+      if (inMatch?.[1]) conflictedSet.add(inMatch[1].trim());
+    }
+  }
+  return { conflictedFiles: [...conflictedSet], conflicts };
+}
+
+async function runMergeTreePrecheck(execImpl, projectRoot, targetRef, sourceRef) {
+  const modern = await execGitAllowExit(execImpl, ["merge-tree", "--write-tree", targetRef, sourceRef], projectRoot);
+  const combinedErr = `${modern.stderr}\n${modern.stdout}`;
+  const unsupportedWriteTree =
+    modern.code > 1 && /(?:unknown|unrecognized)\s+option|usage:\s+git\s+merge-tree/i.test(combinedErr);
+
+  if (!unsupportedWriteTree) {
+    if (modern.code === 0) {
+      const treeSha = modern.stdout.split(/\r?\n/)[0]?.trim() || null;
+      return { ok: true, treeSha, conflictedFiles: [], conflicts: [] };
+    }
+    const parsed = parseModernMergeTreeConflicts(modern.stdout);
+    const conflicts = parsed.conflicts.length > 0
+      ? parsed.conflicts
+      : [modern.stderr.trim() || modern.stdout.trim() || "git merge-tree conflict"].filter(Boolean);
+    return { ok: false, treeSha: null, conflictedFiles: parsed.conflictedFiles, conflicts };
+  }
+
+  // 旧版 Git 回退：三方 merge-base + git merge-tree <base> <target> <source>
+  const baseRes = await execGitAllowExit(execImpl, ["merge-base", targetRef, sourceRef], projectRoot);
+  if (baseRes.code !== 0 || !baseRes.stdout.trim()) {
+    return { ok: false, treeSha: null, conflictedFiles: [], conflicts: ["Unable to compute merge-base for conflict precheck"] };
+  }
+  const baseSha = baseRes.stdout.trim();
+  const legacy = await execGitAllowExit(execImpl, ["merge-tree", baseSha, targetRef, sourceRef], projectRoot);
+  const conflictLines = legacy.stdout
+    .split(/\r?\n/)
+    .filter((l) => /^(?:changed in both|added in both|removed in both|<<<<<<<)/.test(l));
+  if (legacy.code !== 0 || conflictLines.length > 0) {
+    return {
+      ok: false,
+      treeSha: null,
+      conflictedFiles: [],
+      conflicts: conflictLines.length > 0 ? conflictLines : ["git merge-tree reported conflicts"]
+    };
+  }
+  return { ok: true, treeSha: null, conflictedFiles: [], conflicts: [] };
+}
+
+async function buildEphemeralDirtyCommit(execImpl, targetWorktree, commitMessage) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wt-precheck-"));
+  const tempIndex = path.join(tmpDir, "index");
+  try {
+    const headSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
+    const env = { GIT_INDEX_FILE: tempIndex };
+    await execGit(execImpl, ["read-tree", headSha], targetWorktree, env);
+    await execGit(execImpl, ["add", "-A"], targetWorktree, env);
+    const treeSha = (await execGit(execImpl, ["write-tree"], targetWorktree, env)).stdout.trim();
+    const commitSha = (await execGit(execImpl, ["commit-tree", treeSha, "-p", headSha, "-m", commitMessage], targetWorktree, env)).stdout.trim();
+    return commitSha;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * 安全合并 Worktree 分支到主分支：强制先执行 `git merge-tree` 无副作用冲突预检。
+ * 支持 `mode: "merge" | "squash" | "ff-only"`、`dryRun` 预检及 `autoCommit` 临时提交。
+ */
+export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, maybeOptions = {}) {
+  const opts = typeof branchOrOptions === "string"
+    ? { ...maybeOptions, branch: branchOrOptions }
+    : (branchOrOptions ?? {});
+  const execImpl = opts.execImpl ?? execFile;
+  const resolvedRoot = path.resolve(projectRoot);
+  if (!(await isGitRepository(resolvedRoot, { execImpl }))) {
+    throw new Error(`Not a git repository: ${resolvedRoot}`);
+  }
+
+  const targetWorktree = opts.worktreePath
+    ? path.resolve(opts.worktreePath)
+    : opts.id
+      ? worktreePath(resolvedRoot, opts.id)
+      : null;
+
+  let sourceBranch = opts.branch ? validateGitBranchName(opts.branch) : null;
+  let sourceHeadSha = null;
+  if (targetWorktree && fs.existsSync(targetWorktree)) {
+    const rawWtBranch = (await execGit(execImpl, ["rev-parse", "--abbrev-ref", "HEAD"], targetWorktree)).stdout.trim();
+    if (!sourceBranch && rawWtBranch && rawWtBranch !== "HEAD") {
+      sourceBranch = validateGitBranchName(rawWtBranch);
+    }
+    sourceHeadSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
+  }
+
+  if (!sourceBranch && !sourceHeadSha) {
+    throw new Error("mergeWorktreeBranch requires branch, id, or worktreePath");
+  }
+
+  const currentRootBranch = (await execGit(execImpl, ["rev-parse", "--abbrev-ref", "HEAD"], resolvedRoot)).stdout.trim();
+  const targetBranch = opts.targetBranch
+    ? validateGitBranchName(opts.targetBranch)
+    : currentRootBranch && currentRootBranch !== "HEAD"
+      ? currentRootBranch
+      : "HEAD";
+
+  const dryRun = opts.dryRun === true;
+  const autoCommit = opts.autoCommit === true;
+  const mode = opts.mode === "squash" || opts.mode === "ff-only" ? opts.mode : "merge";
+  const commitMessage = String(opts.commitMessage ?? `chore(swarm): merge ${sourceBranch ?? "worktree"}`).trim();
+
+  let sourceRef = sourceBranch ?? sourceHeadSha;
+  if (targetWorktree && fs.existsSync(targetWorktree)) {
+    const dirtyInfo = await inspectWorktreeDirty(targetWorktree, { execImpl });
+    if (dirtyInfo.dirty) {
+      if (!autoCommit) {
+        return {
+          ok: false,
+          merged: false,
+          dryRun,
+          precheckPassed: false,
+          conflicted: false,
+          conflicts: [],
+          conflictedFiles: [],
+          dirty: true,
+          dirtyFiles: dirtyInfo.files,
+          sourceBranch,
+          targetBranch,
+          error: "Worktree has uncommitted changes; commit them or pass autoCommit: true",
+          summary: `Worktree has ${dirtyInfo.files.length} uncommitted file(s)`
+        };
+      }
+      if (dryRun) {
+        sourceRef = await buildEphemeralDirtyCommit(execImpl, targetWorktree, commitMessage);
+      } else {
+        await execGit(execImpl, ["add", "-A"], targetWorktree);
+        await execGit(execImpl, ["commit", "-m", commitMessage], targetWorktree);
+        sourceHeadSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
+        sourceRef = sourceBranch ?? sourceHeadSha;
+      }
+    }
+  }
+
+  const precheck = await runMergeTreePrecheck(execImpl, resolvedRoot, targetBranch, sourceRef);
+  if (!precheck.ok) {
+    return {
+      ok: false,
+      merged: false,
+      dryRun,
+      precheckPassed: false,
+      conflicted: true,
+      conflicts: precheck.conflicts,
+      conflictedFiles: precheck.conflictedFiles,
+      sourceBranch,
+      targetBranch,
+      error: `Merge conflict precheck failed: ${precheck.conflictedFiles.join(", ") || precheck.conflicts[0] || "conflicts detected"}`,
+      summary: `Conflict precheck failed (${precheck.conflictedFiles.length || precheck.conflicts.length} conflict(s))`
+    };
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      merged: false,
+      dryRun: true,
+      precheckPassed: true,
+      conflicted: false,
+      conflicts: [],
+      conflictedFiles: [],
+      treeSha: precheck.treeSha,
+      mode,
+      sourceBranch,
+      targetBranch,
+      summary: `Clean merge precheck passed (${sourceBranch ?? sourceRef} -> ${targetBranch})`
+    };
+  }
+
+  if (opts.targetBranch && currentRootBranch !== targetBranch) {
+    await execGit(execImpl, ["checkout", targetBranch], resolvedRoot);
+  }
+
+  if (mode === "squash") {
+    await execGit(execImpl, ["merge", "--squash", sourceRef], resolvedRoot);
+    const staged = await execGitAllowExit(execImpl, ["diff", "--cached", "--quiet"], resolvedRoot);
+    if (staged.code === 1) {
+      await execGit(execImpl, ["commit", "-m", commitMessage], resolvedRoot);
+    }
+  } else if (mode === "ff-only") {
+    await execGit(execImpl, ["merge", "--ff-only", sourceRef], resolvedRoot);
+  } else {
+    await execGit(execImpl, ["merge", "--no-edit", "-m", commitMessage, sourceRef], resolvedRoot);
+  }
+
+  const mergeCommitSha = (await execGit(execImpl, ["rev-parse", "HEAD"], resolvedRoot)).stdout.trim();
+  return {
+    ok: true,
+    merged: true,
+    dryRun: false,
+    precheckPassed: true,
+    conflicted: false,
+    conflicts: [],
+    conflictedFiles: [],
+    treeSha: precheck.treeSha,
+    mergeCommitSha,
+    mode,
+    sourceBranch,
+    targetBranch,
+    summary: `Merged ${sourceBranch ?? sourceRef} into ${targetBranch} (${mergeCommitSha.slice(0, 8)})`
+  };
 }

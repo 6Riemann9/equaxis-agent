@@ -83,6 +83,19 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     triggers: ["high_risk_tool", "complex_plan", "result_review"],
     complexPlanStepThreshold: 4
   },
+  // Plan Mode 规划阶段与 Swarm Worker 执行阶段的默认模型槽位（留空则自动回退到主会话模型）
+  plan: {
+    planner: {
+      provider: "",
+      model: ""
+    }
+  },
+  swarm: {
+    worker: {
+      provider: "",
+      model: ""
+    }
+  },
   memory: {
     enabled: true,
     backend: "file",

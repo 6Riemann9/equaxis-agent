@@ -2,6 +2,7 @@ import {
   EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
   parseStructuredApprovalStatus
 } from "#protocol/approval-events";
+import { decodeWorkspaceEvent } from "#protocol/workspace-events";
 
 export function summarizeToolArgs(args) {
   if (!args || typeof args !== "object") return "";
@@ -136,4 +137,105 @@ export async function syncPermissionModeViaRpc(sendRpc, mode) {
   if (!hasModeCmd) return false;
   const resp = await sendRpc({ type: "prompt", message: `/mode ${mode}` }, 5000);
   return Boolean(resp?.success);
+}
+
+/**
+ * 若调用方未在 `--` 之前显式指定 `--tools`/`-t`/`--no-tools` 等标志，
+ * 默认补齐 `--tools +grep,+find,+ls` 以激活 Pi 原生代码检索铁三角。
+ */
+export function ensureDefaultSearchToolsFlag(args) {
+  let hasToolsFlag = false;
+  for (const flag of args) {
+    if (flag === "--") break;
+    if (
+      flag === "--tools" ||
+      flag.startsWith("--tools=") ||
+      flag === "-t" ||
+      flag === "--no-tools" ||
+      flag === "-nt" ||
+      flag === "--no-builtin-tools" ||
+      flag === "-nbt"
+    ) {
+      hasToolsFlag = true;
+      break;
+    }
+  }
+  if (hasToolsFlag) return args;
+  const dashIdx = args.indexOf("--");
+  if (dashIdx !== -1) {
+    args.splice(dashIdx, 0, "--tools", "+grep,+find,+ls");
+  } else {
+    args.push("--tools", "+grep,+find,+ls");
+  }
+  return args;
+}
+
+/**
+ * 解析 `extension_ui_request(method="setStatus")` 中的 `equaxis.event`：
+ * 区分审批元数据与工作区 todo/swarm/checkpoint 结构化事件。
+ */
+export function parseEquaxisStatusPayload(statusKey, statusText) {
+  if (statusKey !== "equaxis.event") return { kind: "ignored" };
+  const structured = parseStructuredStatusApproval(statusText);
+  if (structured) return { kind: "approval", structured };
+  const wsEvent = decodeWorkspaceEvent(statusKey, statusText);
+  if (wsEvent?.kind === "todo.snapshot" && wsEvent.graph) {
+    return { kind: "todo_updated", graph: wsEvent.graph };
+  }
+  if (wsEvent?.kind === "swarm.update") {
+    return {
+      kind: "swarm_updated",
+      overview: {
+        swarmId: wsEvent.swarmId,
+        ...(wsEvent.title ? { title: wsEvent.title } : {}),
+        ...(wsEvent.status ? { status: wsEvent.status } : {}),
+        workers: Array.isArray(wsEvent.workers) ? wsEvent.workers : [],
+        headSeq: 0,
+        updatedAt: wsEvent.createdAt || new Date().toISOString()
+      }
+    };
+  }
+  if (wsEvent?.kind === "swarm.board_message") {
+    return {
+      kind: "swarm_board_message",
+      swarmId: wsEvent.swarmId || "default",
+      message: {
+        seq: wsEvent.seq,
+        ...(wsEvent.swarmId ? { swarmId: wsEvent.swarmId } : {}),
+        agent: wsEvent.agent,
+        text: wsEvent.text,
+        createdAt: wsEvent.createdAt,
+        ...(Array.isArray(wsEvent.mentions) ? { mentions: wsEvent.mentions } : {}),
+        ...(wsEvent.msgKind ? { msgKind: wsEvent.msgKind } : {})
+      }
+    };
+  }
+  return { kind: "ignored" };
+}
+
+/** 判断错误信息是否源于 Pi RPC 在运行中拒绝无 streamingBehavior 的并发 prompt */
+export function isAlreadyProcessingError(errOrMsg) {
+  const msg = errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg ?? "");
+  return /already processing|specify streamingBehavior/i.test(msg);
+}
+
+/**
+ * 通过底层 RPC 发送 prompt，并在后台已运行但未显式指定 `streamingBehavior` 时自动回退为 `"steer"` 重试一次。
+ */
+export async function sendPromptRpcWithAutoSteer(sendRpc, params, isCurrentlyRunning = false) {
+  let streamingBehavior = params?.streamingBehavior || (isCurrentlyRunning ? "steer" : undefined);
+  const basePayload = {
+    type: "prompt",
+    message: String(params?.message ?? ""),
+    ...(Array.isArray(params?.images) && params.images.length > 0 ? { images: params.images } : {})
+  };
+  let resp = await sendRpc({
+    ...basePayload,
+    ...(streamingBehavior ? { streamingBehavior } : {})
+  });
+  if (!resp.success && !streamingBehavior && isAlreadyProcessingError(resp.error)) {
+    streamingBehavior = "steer";
+    resp = await sendRpc({ ...basePayload, streamingBehavior });
+  }
+  return { resp, streamingBehavior };
 }

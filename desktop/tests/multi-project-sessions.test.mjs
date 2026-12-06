@@ -376,7 +376,7 @@ function createStoreMockHarness(initial = {}) {
       };
     },
     sshHostsList: async () => [],
-    settingsGet: async () => null
+    settingsGet: async () => initial.settings ?? null
   };
 
   return {
@@ -909,5 +909,171 @@ test("f) reassignSession、createUnassignedSession、ws-reconnected 与 removePr
     assert.equal(state.recentWorkspaces[0], "D:\\work\\proj-b");
   } finally {
     globalThis.window = prevWindow;
+  }
+});
+
+test("g) 默认权限模式：启动/切换工作区/切换历史会话/项目设置同步始终保留全局与项目 Auto 默认，单会话修改独立记忆", async () => {
+  await loadStoreModule();
+  const importFreshStore = async (tag) =>
+    await import(`${pathToFileURL(storeOutfile).href}?v=${tag}`);
+
+  const sA1 = makeSessionInfo("sA-1", "D:\\work\\proj-a", { permissionMode: "default" });
+  const sA2 = makeSessionInfo("sA-2", "D:\\work\\proj-a", { permissionMode: "default" });
+  const sB1 = makeSessionInfo("sB-1", "D:\\work\\proj-b", { permissionMode: "default" });
+  const globalAutoSettings = {
+    version: 1,
+    profile: { displayName: "", avatar: "", workRole: "", globalInstructions: "" },
+    appearance: {
+      theme: "dark",
+      brandTheme: "obsidian",
+      accentColor: "teal",
+      locale: "zh",
+      interfaceFont: "sans",
+      responseFont: "sans",
+      transcriptTextSize: "medium",
+      motion: "system"
+    },
+    privacy: { redactDiagnostics: true, localTelemetryEnabled: true, checkUpdatesOnStart: false },
+    code: {
+      lightCodeTheme: "github-light-default",
+      darkCodeTheme: "github-dark-default",
+      codeFont: "",
+      codeFontSize: 13,
+      transcriptWidth: "narrow",
+      defaultTranscriptView: "normal",
+      midTurnSendMode: "queue",
+      defaultPermissionMode: "auto",
+      allowBypassInSandbox: false,
+      parallelWorkflows: false,
+      notifyAttention: false,
+      keepAwakeWhileWorking: true,
+      keepAwakeOnBattery: true,
+      promptSuggestions: true,
+      summaryAndNextSteps: true,
+      archiveInactiveSessions: "never",
+      worktreeLocation: "inside-project",
+      autoSwitchModels: true,
+      fallbackProvider: "",
+      fallbackModel: "",
+      outputStyle: "default"
+    },
+    cowork: { artifactsDir: "", trustedFolders: [], globalInstructions: "" },
+    system: {
+      runOnStartup: false,
+      quickEntryShortcut: "Ctrl+Alt+Space",
+      systemTray: true,
+      keepComputerAwake: false,
+      closeBehavior: "tray",
+      proxyMode: "system",
+      proxyUrl: "",
+      proxyBypassRules: ""
+    },
+    notifications: {
+      enabled: true,
+      nativeBanner: true,
+      soundEnabled: true,
+      soundPreset: "subtle",
+      onlyWhenUnfocused: true,
+      flashTaskbar: false,
+      events: { agentCompleted: true, approvalRequested: true, agentError: true, scheduleCompleted: true },
+      channels: { webhookUrl: "", ntfyUrl: "", telegramBotToken: "", telegramChatId: "" }
+    },
+    shortcuts: {},
+    browser: {},
+    voice: {},
+    layoutPresets: {}
+  };
+
+  // 1. Fresh initDesktop: 全局 defaultPermissionMode="auto"，即便工作区历史会话为 "default"，启动后也应保持 "auto"
+  const { useDesktopStore: store1 } = await importFreshStore("global-auto");
+  const h1 = createStoreMockHarness({
+    defaultCwd: "D:\\work\\proj-a",
+    allSessions: [sA1, sA2, sB1],
+    settings: globalAutoSettings,
+    sessionsReadImpl: async ({ sessionPath, permissionMode }) => {
+      const target = [sA1, sA2, sB1].find((s) => s.path === sessionPath);
+      return { session: { ...target, permissionMode: permissionMode ?? target.permissionMode }, messages: [] };
+    }
+  });
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    equaxis: h1.api,
+    addEventListener: () => {},
+    matchMedia: () => ({ addEventListener: () => {} })
+  };
+  try {
+    await store1.getState().initDesktop();
+    assert.equal(store1.getState().permissionMode, "auto", "启动后应自动应用全局 defaultPermissionMode=auto");
+    assert.equal(h1.calls.sessionsRead[0]?.permissionMode, "auto");
+
+    // 2. 同项目切到未手动改过权限的 sA2，仍保留全局 auto；手动把 sA1 切到 plan 后再切回 sA1 保留 plan、切到 sA2 保留 auto
+    await store1.getState().selectSession(sA2);
+    assert.equal(store1.getState().permissionMode, "auto");
+    await store1.getState().selectSession(sA1);
+    await store1.getState().setPermissionMode("plan");
+    assert.equal(store1.getState().permissionMode, "plan");
+    await store1.getState().selectSession(sA2);
+    assert.equal(store1.getState().permissionMode, "auto");
+    await store1.getState().selectSession(sA1);
+    assert.equal(store1.getState().permissionMode, "plan");
+
+    // 3. 保存项目默认权限覆盖 -> 立即应用；清空项目默认 -> 回落全局 auto
+    await store1.getState().syncProjectDefaultPermissionMode("acceptEdits", { applyToActive: true });
+    assert.equal(store1.getState().permissionMode, "acceptEdits");
+    await store1.getState().syncProjectDefaultPermissionMode(null, { applyToActive: true });
+    assert.equal(store1.getState().permissionMode, "auto");
+  } finally {
+    globalThis.window = prevWin;
+  }
+
+  // 4. Fresh initDesktop: 全局 default，但项目设置了 defaultPermissionMode="auto"，切换工作区后同样保留与回落
+  const { useDesktopStore: store2 } = await importFreshStore("proj-auto");
+  const projOverrideSettings = {
+    ...globalAutoSettings,
+    code: { ...globalAutoSettings.code, defaultPermissionMode: "default" }
+  };
+  const h2 = createStoreMockHarness({
+    defaultCwd: "D:\\work\\proj-a",
+    allSessions: [sA1, sB1],
+    settings: projOverrideSettings,
+    projectConfigs: {
+      "D:\\work\\proj-a": {
+        projectPath: "D:\\work\\proj-a",
+        exists: true,
+        equaxisConfigPath: "",
+        piSettingsPath: "",
+        hasEquaxisConfig: true,
+        hasPiSettings: true,
+        instructions: "",
+        defaultProvider: "",
+        defaultModel: "",
+        defaultPermissionMode: "auto",
+        runtimeProfile: "standard",
+        reliabilityMode: "enforce",
+        worktreeEnabled: true,
+        worktreeLocation: "project-local",
+        env: [],
+        availableModels: []
+      }
+    },
+    sessionsReadImpl: async ({ sessionPath, permissionMode }) => {
+      const target = [sA1, sB1].find((s) => s.path === sessionPath);
+      return { session: { ...target, permissionMode: permissionMode ?? target.permissionMode }, messages: [] };
+    }
+  });
+  globalThis.window = {
+    equaxis: h2.api,
+    addEventListener: () => {},
+    matchMedia: () => ({ addEventListener: () => {} })
+  };
+  try {
+    await store2.getState().initDesktop();
+    assert.equal(store2.getState().permissionMode, "auto", "启动时应优先应用项目 defaultPermissionMode=auto");
+    await store2.getState().switchWorkspace("D:\\work\\proj-b");
+    assert.equal(store2.getState().permissionMode, "default", "切到未配置默认权限的 proj-b 时应回落全局 default");
+    await store2.getState().switchWorkspace("D:\\work\\proj-a");
+    assert.equal(store2.getState().permissionMode, "auto", "切回 proj-a 并自动选中历史会话时应恢复 auto");
+  } finally {
+    globalThis.window = prevWin;
   }
 });

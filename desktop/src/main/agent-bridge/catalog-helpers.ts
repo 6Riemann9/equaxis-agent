@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ModelDescriptor, SlashCommandItem } from "../../shared/protocol.js";
+import { resolveSupportedThinkingLevels } from "../../shared/thinking-levels.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import {
   readConfiguredProviderIds,
@@ -33,7 +34,9 @@ export async function modelsListOperation(
       ...m,
       name: m.name || prev.name,
       contextWindow: m.contextWindow ?? prev.contextWindow,
-      reasoning: m.reasoning ?? prev.reasoning
+      reasoning: m.reasoning ?? prev.reasoning,
+      thinkingLevels: m.thinkingLevels ?? prev.thinkingLevels,
+      api: m.api ?? prev.api
     });
   };
 
@@ -63,15 +66,30 @@ export async function modelsListOperation(
       const modelSlots = await importRepoModule<{
         loadModelCatalog: (
           homeDir?: string
-        ) => Map<string, Map<string, { name?: string | null }>>;
+        ) => Map<
+          string,
+          Map<
+            string,
+            {
+              name?: string | null;
+              reasoning?: boolean;
+              thinkingLevelMap?: Record<string, string | null>;
+              api?: string;
+            }
+          >
+        >;
       }>("src/model-slots.mjs", ctx.repoRoot);
       const catalog = modelSlots.loadModelCatalog(homeDir);
       for (const [provider, models] of catalog.entries()) {
         for (const [id, info] of models.entries()) {
+          const hasCap = typeof info?.reasoning === "boolean" || Boolean(info?.thinkingLevelMap);
           addModel({
             provider,
             id,
-            name: info?.name || id
+            name: info?.name || id,
+            ...(typeof info?.reasoning === "boolean" ? { reasoning: info.reasoning } : {}),
+            ...(hasCap ? { thinkingLevels: resolveSupportedThinkingLevels(info) } : {}),
+            ...(info?.api ? { api: info.api } : {})
           });
         }
       }

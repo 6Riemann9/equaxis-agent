@@ -35,8 +35,12 @@ function buildFixtureUpstreamPrompt({ includeCustomDocs = false } = {}) {
 
 test("buildEquaxisSystemPrompt strips upstream Pi branding and keeps KV prefix byte-stable", () => {
   const upstreamPrompt = buildFixtureUpstreamPrompt({ includeCustomDocs: true });
-  assert.match(upstreamPrompt, /operating inside pi/i);
+  assert.match(upstreamPrompt, /(?:operating|running) inside pi/i);
   assert.match(upstreamPrompt, /Pi documentation \(/);
+  assert.equal(
+    stripPiBranding("You are an expert coding assistant operating inside pi, a coding agent harness."),
+    "You are Equaxis, an expert coding assistant."
+  );
 
   const first = buildEquaxisSystemPrompt(upstreamPrompt, { includeControls: true });
   const second = buildEquaxisSystemPrompt(upstreamPrompt, { includeControls: true });

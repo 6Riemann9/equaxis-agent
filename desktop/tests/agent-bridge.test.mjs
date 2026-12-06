@@ -67,8 +67,11 @@ test("EquaxisServices loads Harness snapshot, NativeMemoryCore stats/graph/entit
 
   const services = new EquaxisServices({ repoRoot });
   const versions = services.getVersions();
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const expectedPiVersion = rootPkg.dependencies?.["@earendil-works/pi-coding-agent"];
+  assert.ok(expectedPiVersion);
   assert.ok(versions.equaxisVersion.length > 0);
-  assert.equal(versions.piVersion, "1.3.0");
+  assert.equal(versions.piVersion, expectedPiVersion);
 
   // Harness snapshot against repoRoot
   const harness = await services.harnessSnapshot(repoRoot);
@@ -623,6 +626,63 @@ rl.on("line", (line) => {
   assert.deepEqual(entries[0].images, [
     { type: "image", data: "aGVsbG8=", mimeType: "image/png" }
   ]);
+});
+
+test("AgentBridge resolves session permissionMode from explicit session > project > global > default", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ab-perm-"));
+  const projGlobal = path.join(tempDir, "proj-global");
+  const projOverride = path.join(tempDir, "proj-override");
+  const projBypass = path.join(tempDir, "proj-bypass");
+  fs.mkdirSync(path.join(projGlobal, ".pi"), { recursive: true });
+  fs.mkdirSync(path.join(projOverride, ".pi"), { recursive: true });
+  fs.mkdirSync(path.join(projBypass, ".pi"), { recursive: true });
+
+  const settingsFile = path.join(tempDir, "desktop-settings.json");
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 1, code: { defaultPermissionMode: "auto" } }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(projOverride, ".pi", "equaxis.json"),
+    JSON.stringify({ desktop: { defaultPermissionMode: "acceptEdits" } }),
+    "utf8"
+  );
+  // 非沙箱环境下项目配置的 bypass 应被安全忽略并回退到全局 auto
+  fs.writeFileSync(
+    path.join(projBypass, ".pi", "equaxis.json"),
+    JSON.stringify({ desktop: { defaultPermissionMode: "bypass" } }),
+    "utf8"
+  );
+
+  const nativeClient = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
+  });
+  const services = new EquaxisServices({ repoRoot });
+  const bridge = new AgentBridge({ repoRoot, nativeClient, services, settingsFile });
+
+  t.after(async () => {
+    await bridge.dispose();
+    await nativeClient.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  assert.equal(bridge.getSessionPermissionMode("unseen-1", projGlobal), "auto");
+  assert.equal(bridge.getSessionPermissionMode("unseen-2", projOverride), "acceptEdits");
+  assert.equal(bridge.getSessionPermissionMode("unseen-3", projBypass), "auto");
+
+  // sessionsCreate 不传 permissionMode 时应继承全局/项目默认
+  const createdGlobal = await bridge.sessionsCreate({ cwd: projGlobal });
+  const createdProj = await bridge.sessionsCreate({ cwd: projOverride });
+  assert.equal(createdGlobal.session.permissionMode, "auto");
+  assert.equal(createdProj.session.permissionMode, "acceptEdits");
+
+  // 显式为单会话设置 plan 后应优先于项目与全局默认
+  await bridge.setPermissionMode({ sessionId: createdProj.session.id, cwd: projOverride, mode: "plan" });
+  assert.equal(bridge.getSessionPermissionMode(createdProj.session.id, projOverride), "plan");
+  assert.equal(bridge.getSessionPermissionMode("other-session", projOverride), "acceptEdits");
 });
 
 test("sanitizePromptImages accepts images up to 20 MB base64 and rejects payloads exceeding 28M chars", () => {

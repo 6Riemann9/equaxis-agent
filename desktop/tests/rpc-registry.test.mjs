@@ -23,7 +23,9 @@ const EXPECTED_DOMAINS = [
   "settings",
   "models",
   "projects",
-  "browser"
+  "browser",
+  "tasks",
+  "swarm"
 ];
 
 const ELECTRON_LOCAL_CHANNELS = [
@@ -40,6 +42,7 @@ const NON_RPC_API_MEMBERS = [
   "onPtyExit",
   "onAgentEvent",
   "onPreviewEvent",
+  "onAppAction",
   "windowAction",
   "openExternal",
   "openPath",

@@ -1,0 +1,259 @@
+import React, { useMemo, useState } from "react";
+import { AlertTriangle, CheckCircle2, Circle, Loader2, MinusCircle } from "lucide-react";
+import type { EquaxisTaskItem, EquaxisTaskStatus, SessionTaskGraph } from "@shared/protocol";
+import type { Locale } from "../lib/i18n";
+import { useDesktopStore } from "../store/useDesktopStore";
+import { NerdChevronIcon } from "./NerdIcons";
+
+export interface TodoProgressDockProps {
+  sessionId?: string | null;
+  widthClass?: string;
+  className?: string;
+  /** 可选外部覆盖任务图与语言，便于无 Store 独立渲染测试 */
+  graph?: SessionTaskGraph | null;
+  locale?: Locale;
+  defaultExpanded?: boolean;
+  defaultEvidenceExpanded?: boolean;
+}
+
+export interface TodoProgressStats {
+  completed: number;
+  total: number;
+  percent: number;
+  hasInProgress: boolean;
+  hasBlocked: boolean;
+  activeLabel: string;
+}
+
+const STATUS_META_MAP: Record<
+  EquaxisTaskStatus,
+  { zh: string; en: string; badgeCls: string; Icon: React.FC<{ className?: string }>; iconCls: string }
+> = {
+  in_progress: {
+    zh: "进行中",
+    en: "In Progress",
+    badgeCls: "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)]",
+    Icon: Loader2,
+    iconCls: "h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-primary)]"
+  },
+  completed: {
+    zh: "已完成",
+    en: "Completed",
+    badgeCls: "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]",
+    Icon: CheckCircle2,
+    iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]"
+  },
+  blocked: {
+    zh: "已阻塞",
+    en: "Blocked",
+    badgeCls: "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn)]",
+    Icon: AlertTriangle,
+    iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]"
+  },
+  cancelled: {
+    zh: "已取消",
+    en: "Cancelled",
+    badgeCls: "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]",
+    Icon: MinusCircle,
+    iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+  },
+  pending: {
+    zh: "待开始",
+    en: "Pending",
+    badgeCls: "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]",
+    Icon: Circle,
+    iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+  }
+};
+
+/** 计算任务图进度统计与折叠条摘要文案 */
+export function computeTodoProgressStats(graph: SessionTaskGraph, locale: Locale): TodoProgressStats {
+  const activeItems = graph.items.filter((item) => item.status !== "cancelled");
+  const pool = activeItems.length > 0 ? activeItems : graph.items;
+  const total = pool.length;
+  const completed = pool.filter((item) => item.status === "completed").length;
+  const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+  const inProgressItem = graph.items.find((item) => item.status === "in_progress");
+  const nextPendingItem = graph.items.find((item) => item.status === "pending");
+  const blockedItem = graph.items.find((item) => item.status === "blocked");
+
+  const activeLabel =
+    graph.focus?.trim() ||
+    inProgressItem?.title ||
+    nextPendingItem?.title ||
+    blockedItem?.title ||
+    graph.objective?.trim() ||
+    (locale === "zh" ? "全部任务已完成" : "All tasks completed");
+
+  return {
+    completed,
+    total,
+    percent,
+    hasInProgress: Boolean(inProgressItem),
+    hasBlocked: Boolean(blockedItem),
+    activeLabel
+  };
+}
+
+/**
+ * 停靠于 Chat 输入框正上方的实时任务进度条（Todos / Task Graph Dock）：
+ * 无任务图或条目为空时完全不渲染（零占位）；折叠态约 34px 高，点击可展开完整 Checklist。
+ */
+export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
+  sessionId,
+  widthClass = "max-w-[780px]",
+  className = "",
+  graph: graphProp,
+  locale: localeProp,
+  defaultExpanded = false,
+  defaultEvidenceExpanded = false
+}) => {
+  const storeLocale = useDesktopStore((s) => s.locale);
+  const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const taskGraphsBySession = useDesktopStore((s) => s.taskGraphsBySession);
+
+  const locale = localeProp ?? storeLocale;
+  const targetSessionId = sessionId === undefined ? activeSessionId : sessionId;
+  const graph =
+    graphProp !== undefined
+      ? graphProp
+      : targetSessionId
+        ? taskGraphsBySession[targetSessionId] ?? null
+        : null;
+
+  const [expanded, setExpanded] = useState(defaultExpanded);
+
+  const itemMap = useMemo(() => {
+    const map = new Map<string, EquaxisTaskItem>();
+    if (graph) {
+      for (const item of graph.items) map.set(item.id, item);
+    }
+    return map;
+  }, [graph]);
+
+  if (!graph || !Array.isArray(graph.items) || graph.items.length === 0) return null;
+
+  const isZh = locale === "zh";
+  const stats = computeTodoProgressStats(graph, locale);
+  const allCompleted = stats.total > 0 && stats.completed === stats.total;
+  const dotCls = stats.hasInProgress
+    ? "animate-equaxis-pulse bg-[var(--accent-primary)]"
+    : allCompleted
+      ? "bg-[var(--status-ok)]"
+      : stats.hasBlocked
+        ? "bg-[var(--status-warn)]"
+        : "bg-[var(--text-muted)]";
+
+  return (
+    <div
+      data-testid="todo-progress-dock"
+      className={`mx-auto w-full ${widthClass} rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/88 backdrop-blur-sm ${className}`}
+    >
+      <button
+        type="button"
+        data-testid="todo-progress-dock-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex h-[34px] w-full items-center justify-between gap-3 px-3 text-left text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]/75"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span data-testid="todo-progress-pulse-dot" className={`h-2 w-2 shrink-0 rounded-full ${dotCls}`} />
+          <span className="shrink-0 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+            {isZh ? "任务" : "Tasks"}
+          </span>
+          <span data-testid="todo-progress-summary" className="truncate font-medium text-[var(--text-primary)]">
+            {stats.activeLabel}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2.5">
+          <div className="hidden h-1.5 w-20 overflow-hidden rounded-full bg-[var(--bg-elevated)] sm:block">
+            <div
+              data-testid="todo-progress-bar"
+              className={`h-full rounded-full transition-all duration-200 ${
+                allCompleted ? "bg-[var(--status-ok)]" : "bg-[var(--accent-primary)]"
+              }`}
+              style={{ width: `${stats.percent}%` }}
+            />
+          </div>
+          <span data-testid="todo-progress-count" className="tabular-nums font-mono text-[11px] font-medium text-[var(--text-secondary)]">
+            {stats.completed}/{stats.total}
+          </span>
+          <NerdChevronIcon direction="down" className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 ${expanded ? "rotate-180" : ""}`} />
+        </div>
+      </button>
+
+      {expanded && (
+        <div data-testid="todo-progress-checklist" className="border-t border-[var(--border-subtle)] px-3 py-2">
+          {graph.objective && (
+            <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+              <span className="truncate font-medium text-[var(--text-primary)]">{graph.objective}</span>
+              <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">r{graph.revision}</span>
+            </div>
+          )}
+          <ul className="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+            {graph.items.map((item) => {
+              const meta = STATUS_META_MAP[item.status] ?? STATUS_META_MAP.pending;
+              const isMuted = item.status === "completed" || item.status === "cancelled";
+              const StatusIcon = meta.Icon;
+              const titleCls = isMuted
+                ? "text-[var(--text-muted)] line-through"
+                : item.status === "in_progress"
+                  ? "font-medium text-[var(--text-primary)]"
+                  : "text-[var(--text-primary)]";
+              return (
+                <li key={item.id} data-testid={`todo-item-${item.id}`} className="rounded-lg border border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/70 px-2.5 py-1.5 text-[11.5px]">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      <span className="mt-0.5"><StatusIcon className={meta.iconCls} /></span>
+                      <div className="min-w-0 flex-1">
+                        <div className={`leading-snug ${titleCls}`}>{item.title}</div>
+                        {(item.owner || item.blockedBy.length > 0) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            {item.owner && (
+                              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[var(--text-secondary)]">
+                                @{item.owner}
+                              </span>
+                            )}
+                            {item.blockedBy.length > 0 && (
+                              <span data-testid={`todo-deps-${item.id}`} className="inline-flex flex-wrap items-center gap-1 text-[var(--text-muted)]">
+                                <span>{isZh ? "前置:" : "Depends on:"}</span>
+                                {item.blockedBy.map((depId) => {
+                                  const dep = itemMap.get(depId);
+                                  const depCls = dep?.status === "completed"
+                                    ? "border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                                    : "border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
+                                  return (
+                                    <span key={depId} title={dep?.title ?? depId} className={`rounded border px-1.5 py-0.2 font-mono ${depCls}`}>
+                                      #{depId}
+                                    </span>
+                                  );
+                                })}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {item.evidence && (
+                          <details data-testid={`todo-evidence-${item.id}`} open={defaultEvidenceExpanded || undefined} className="mt-1.5 rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/80 px-2 py-1 text-[10.5px]">
+                            <summary className="cursor-pointer select-none font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                              {isZh ? "完成依据" : "Evidence"}
+                            </summary>
+                            <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                              {item.evidence}
+                            </pre>
+                          </details>
+                        )}
+                      </div>
+                    </div>
+                    <span data-testid={`todo-status-${item.id}`} className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${meta.badgeCls}`}>
+                      {isZh ? meta.zh : meta.en}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+};
