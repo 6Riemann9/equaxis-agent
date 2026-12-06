@@ -32,6 +32,7 @@ import {
   readInstalledPiVersion
 } from "../src/extension-compat.mjs";
 import { formatEquaxisBanner, shouldShowBanner } from "../src/cli-banner.mjs";
+import { resolveCliThemeArgs } from "../src/tui/equaxis-tui-view.mjs";
 import { detectTerminalCapabilities, renderCallout, renderErrorBox } from "../src/cli-terminal.mjs";
 import { HELP_TOPICS, renderCliHelp, renderCliVersion, renderSubcommandUsageError } from "../src/cli-help.mjs";
 import {
@@ -707,9 +708,18 @@ try {
   process.exit(1);
 }
 
+const themeArgs = resolveCliThemeArgs({
+  runtimeRoot,
+  cliArgs: cliArgsWithoutProfile,
+  loadsEquaxisTui,
+  isStructuredLaunch,
+  env: process.env,
+  agentDir: resolveCliPiAgentDir(process.env)
+});
+
 const result = spawnSync(
   process.execPath,
-  [piEntry, "--no-extensions", ...extensionArgs, ...modelArgs, ...forwardedCliArgs],
+  [piEntry, "--no-extensions", ...extensionArgs, ...themeArgs, ...modelArgs, ...forwardedCliArgs],
   { cwd: process.cwd(), env: process.env, stdio: "inherit" }
 );
 

@@ -14,7 +14,8 @@ import {
   renderEquaxisFooterLines,
   renderEquaxisHeaderLines,
   renderEquaxisHelpOverlayLines,
-  renderOnboardingWidgetLines
+  renderOnboardingWidgetLines,
+  resolveCliThemeArgs
 } from "../src/tui/equaxis-tui-view.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -162,6 +163,145 @@ test("harness-panel defaults to hidden, dashboard-command invalidates on offset,
       assert.doesNotThrow(() => JSON.parse(line), `non-JSON stdout line in RPC mode: ${line}`);
     }
     assert.ok(lines.some((l) => l.includes('"id":"std-rpc-1"') && l.includes('"success":true')));
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("resolveCliThemeArgs injects equaxis-twilight at frame-0 only for interactive TUI launches and respects overrides", () => {
+  const expectedThemesDir = path.join(repoRoot, ".pi", "themes");
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cli-theme-args-"));
+
+  try {
+    // 1. 无 settings.json 或默认为 dark 时注入 equaxis-twilight
+    const freshAgentDir = path.join(sandbox, "fresh-agent");
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: [],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: false,
+        env: {},
+        agentDir: freshAgentDir
+      }),
+      ["--theme", expectedThemesDir, "--use-theme", "equaxis-twilight"]
+    );
+
+    const darkAgentDir = path.join(sandbox, "dark-agent");
+    fs.mkdirSync(darkAgentDir, { recursive: true });
+    fs.writeFileSync(path.join(darkAgentDir, "settings.json"), JSON.stringify({ theme: "dark" }), "utf8");
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: [],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: false,
+        env: {},
+        agentDir: darkAgentDir
+      }),
+      ["--theme", expectedThemesDir, "--use-theme", "equaxis-twilight"]
+    );
+
+    // 2. EQUAXIS_THEME=celadon / light 映射至 equaxis-celadon
+    for (const alias of ["celadon", "equaxis-celadon", "light"]) {
+      assert.deepEqual(
+        resolveCliThemeArgs({
+          runtimeRoot: repoRoot,
+          cliArgs: [],
+          loadsEquaxisTui: true,
+          isStructuredLaunch: false,
+          env: { EQUAXIS_THEME: alias },
+          agentDir: darkAgentDir
+        }),
+        ["--theme", expectedThemesDir, "--use-theme", "equaxis-celadon"]
+      );
+    }
+
+    // 3. 显式传入 --use-theme 或 --use-theme=... 时不重复注入
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: ["--use-theme", "custom"],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: false,
+        env: { EQUAXIS_THEME: "celadon" },
+        agentDir: freshAgentDir
+      }),
+      ["--theme", expectedThemesDir]
+    );
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: ["--use-theme=custom"],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: false,
+        env: {},
+        agentDir: freshAgentDir
+      }),
+      ["--theme", expectedThemesDir]
+    );
+
+    // 4. 用户在 settings.json 中已显式保存非默认主题时不覆盖
+    const customAgentDir = path.join(sandbox, "custom-agent");
+    fs.mkdirSync(customAgentDir, { recursive: true });
+    fs.writeFileSync(path.join(customAgentDir, "settings.json"), JSON.stringify({ theme: "nord" }), "utf8");
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: [],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: false,
+        env: {},
+        agentDir: customAgentDir
+      }),
+      ["--theme", expectedThemesDir]
+    );
+
+    // 5. 结构化启动、非 TUI profile、--no-themes 以及缺少 .pi/themes 目录均返回空数组
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: [],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: true,
+        env: {},
+        agentDir: freshAgentDir
+      }),
+      []
+    );
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: [],
+        loadsEquaxisTui: false,
+        isStructuredLaunch: false,
+        env: {},
+        agentDir: freshAgentDir
+      }),
+      []
+    );
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: repoRoot,
+        cliArgs: ["--no-themes"],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: false,
+        env: {},
+        agentDir: freshAgentDir
+      }),
+      []
+    );
+    assert.deepEqual(
+      resolveCliThemeArgs({
+        runtimeRoot: sandbox,
+        cliArgs: [],
+        loadsEquaxisTui: true,
+        isStructuredLaunch: false,
+        env: {},
+        agentDir: freshAgentDir
+      }),
+      []
+    );
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

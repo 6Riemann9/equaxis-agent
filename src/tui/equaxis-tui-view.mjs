@@ -286,3 +286,61 @@ export function renderEquaxisHelpOverlayLines({ width = 72, theme } = {}) {
   ];
   return rows.map((line) => truncateAnsiWidth(line, safeWidth));
 }
+
+const THEME_SKIP_FLAGS = ["--no-themes", "--pi-help", "--export", "-h", "--help", "-v", "--version"];
+const THEME_ALIAS_MAP = new Map([
+  ["celadon", "equaxis-celadon"],
+  ["equaxis-celadon", "equaxis-celadon"],
+  ["light", "equaxis-celadon"],
+  ["twilight", "equaxis-twilight"],
+  ["equaxis-twilight", "equaxis-twilight"],
+  ["dark", "equaxis-twilight"]
+]);
+
+/**
+ * 解析交互式启动时直传给 Pi CLI 的首帧主题参数，避免启动首帧使用 Pi 内置默认主题造成边框与配色闪烁。
+ * @param {{ runtimeRoot?: string, cliArgs?: string[], loadsEquaxisTui?: boolean, isStructuredLaunch?: boolean, env?: Record<string, string | undefined>, agentDir?: string }} [options]
+ * @returns {string[]}
+ */
+export function resolveCliThemeArgs({
+  runtimeRoot = "",
+  cliArgs = [],
+  loadsEquaxisTui = false,
+  isStructuredLaunch = false,
+  env = process.env,
+  agentDir = ""
+} = {}) {
+  if (!loadsEquaxisTui || isStructuredLaunch) return [];
+  const hasFlag = (flag) => cliArgs.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+  if (THEME_SKIP_FLAGS.some((flag) => hasFlag(flag))) return [];
+
+  if (!runtimeRoot) return [];
+  const themesDir = path.join(runtimeRoot, ".pi", "themes");
+  if (!fs.existsSync(themesDir)) return [];
+
+  const args = ["--theme", themesDir];
+  if (hasFlag("--use-theme")) return args;
+
+  const rawEnvTheme = String(env?.EQUAXIS_THEME ?? "").trim();
+  if (rawEnvTheme) {
+    const resolvedTheme = THEME_ALIAS_MAP.get(rawEnvTheme.toLowerCase()) ?? rawEnvTheme;
+    args.push("--use-theme", resolvedTheme);
+    return args;
+  }
+
+  let savedTheme = "";
+  if (agentDir) {
+    try {
+      const rawSettings = fs.readFileSync(path.join(agentDir, "settings.json"), "utf8");
+      const parsed = JSON.parse(rawSettings);
+      savedTheme = typeof parsed?.theme === "string" ? parsed.theme.trim() : "";
+    } catch {
+      // catch-ok: settings.json 不存在或解析失败时回退至默认主题 equaxis-twilight
+    }
+  }
+
+  if (!savedTheme || ["dark", "system", "default"].includes(savedTheme.toLowerCase())) {
+    args.push("--use-theme", "equaxis-twilight");
+  }
+  return args;
+}
