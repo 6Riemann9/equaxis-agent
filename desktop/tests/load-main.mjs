@@ -54,7 +54,12 @@ export async function loadMainModule(name) {
         "projects-service.ts",
         "agent-bridge.ts",
         "desktop-runtime.ts",
-        "bridge-server.ts"
+        "bridge-server.ts",
+        "security-hardening.ts",
+        "workspace-trust-service.ts",
+        "updater-signature.ts",
+        "updater-installer.ts",
+        "credential-vault.ts"
       ].map((file) => path.join(desktopRoot, "src", "main", file));
 
       await build({

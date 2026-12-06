@@ -120,7 +120,7 @@ function readAndValidateHooksFile(filePath, scope) {
  * 相同 `id` 的项目级规则会覆盖全局规则，从而允许项目显式定制或禁用全局 Hook。
  *
  * @param {string} [cwd]
- * @param {{ homeDir?: string; globalConfigPath?: string; projectConfigPath?: string }} [options]
+ * @param {{ homeDir?: string; globalConfigPath?: string; projectConfigPath?: string; skipProject?: boolean }} [options]
  */
 export function loadHooksConfig(cwd = process.cwd(), options = {}) {
   const resolvedCwd = path.resolve(String(cwd || process.cwd()));
@@ -132,9 +132,10 @@ export function loadHooksConfig(cwd = process.cwd(), options = {}) {
     : projectHooksConfigPath(resolvedCwd);
 
   const globalLayer = readAndValidateHooksFile(globalPath, "global");
-  const projectLayer = path.resolve(globalPath) === path.resolve(projectPath)
-    ? { exists: false, hooks: [] }
-    : readAndValidateHooksFile(projectPath, "project");
+  const projectLayer =
+    options.skipProject || path.resolve(globalPath) === path.resolve(projectPath)
+      ? { exists: false, hooks: [] }
+      : readAndValidateHooksFile(projectPath, "project");
 
   const merged = [];
   const idToIndex = new Map();

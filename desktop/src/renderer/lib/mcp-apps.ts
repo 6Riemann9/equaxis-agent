@@ -19,9 +19,9 @@ export type McpAppAllowedMimeType = (typeof MCP_APP_ALLOWED_MIME_TYPES)[number];
  */
 export const MCP_APP_IFRAME_SANDBOX = "allow-scripts" as const;
 
-/** 强注入到沙箱文档 <head> 首部的严格内容安全策略（CSP） */
+/** 强注入到沙箱文档 <head> 首部的严格内容安全策略（CSP，仅含 <meta> 合法指令；frame-ancestors 由主进程响应头强制下发） */
 export const MCP_APP_STRICT_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'";
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
 
 /** MCP App HTML 资源最大体积上限（512 KB） */
 export const MCP_APP_MAX_HTML_BYTES = 512 * 1024;

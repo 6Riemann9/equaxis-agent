@@ -394,7 +394,236 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
         ctx.ui.notify("Session task graph cleared.", "info");
         return;
       }
+
+      if (!sub && (ctx as { mode?: string }).mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
+        // 路由级懒加载任务进度看板浮层组件
+        const [tuiMod, overlayMod, viewMod] = await Promise.all([
+          import("@earendil-works/pi-tui"),
+          import("../../src/tui/overlay-frame.mjs"),
+          import("../../src/tui/equaxis-tui-view.mjs")
+        ]);
+        await ctx.ui.custom<void>(
+          (tui, theme, _keybindings, done) =>
+            createTasksOverlayViewer({
+              getSnapshot: () => current.listTasks(),
+              theme,
+              done,
+              requestRender: () => tui.requestRender(),
+              matchesKey: tuiMod.matchesKey,
+              overlay: overlayMod,
+              view: viewMod
+            }),
+          { overlay: true, overlayOptions: { anchor: "center", width: "80%", minWidth: 56, maxHeight: "82%" } }
+        );
+        return;
+      }
+
       ctx.ui.notify(formatGraphOverview(current.getGraph()), "info");
     }
   });
+}
+
+type TaskFilterTab = "all" | "active" | "in_progress" | "ready";
+
+const TASK_STATUS_META: Record<TaskStatus, { icon: string; label: string; tone: string }> = {
+  completed: { icon: "✓", label: "已完成", tone: "success" },
+  in_progress: { icon: "●", label: "进行中", tone: "accent" },
+  pending: { icon: "○", label: "待处理", tone: "muted" },
+  blocked: { icon: "⊘", label: "已阻塞", tone: "warning" },
+  cancelled: { icon: "✕", label: "已取消", tone: "dim" }
+};
+
+function createTasksOverlayViewer({
+  getSnapshot,
+  theme,
+  done,
+  requestRender,
+  matchesKey,
+  overlay,
+  view
+}: {
+  getSnapshot: () => { graph: TaskGraphRecord; items: TaskItemRecord[]; counts: TaskCounts; readyItems: TaskItemRecord[] };
+  theme: ExtensionContext["ui"]["theme"];
+  done: () => void;
+  requestRender: () => void;
+  matchesKey: typeof import("@earendil-works/pi-tui").matchesKey;
+  overlay: typeof import("../../src/tui/overlay-frame.mjs");
+  view: typeof import("../../src/tui/equaxis-tui-view.mjs");
+}) {
+  let snapshot = getSnapshot();
+  let activeTab: TaskFilterTab = "all";
+  let selectedIndex = 0;
+  let scrollOffset = 0;
+  let tabRowY = -1;
+  let tabHits: Array<{ id: TaskFilterTab; startX: number; endX: number }> = [];
+  let rowHits: Array<{ index: number; y: number }> = [];
+
+  const filteredItems = (): TaskItemRecord[] => {
+    const items = snapshot.graph.items ?? [];
+    if (activeTab === "active") return items.filter((it) => it.status !== "completed" && it.status !== "cancelled");
+    if (activeTab === "in_progress") return items.filter((it) => it.status === "in_progress");
+    if (activeTab === "ready") return snapshot.readyItems ?? [];
+    return items;
+  };
+
+  return {
+    invalidate() {},
+    handleInput(data: string) {
+      if (matchesKey(data, "escape") || data === "q" || data === "Q") {
+        done();
+        return;
+      }
+      const order: TaskFilterTab[] = ["all", "active", "in_progress", "ready"];
+      const list = filteredItems();
+      if (matchesKey(data, "tab") || matchesKey(data, "right") || data === "l") {
+        activeTab = order[(order.indexOf(activeTab) + 1) % order.length];
+        selectedIndex = 0;
+        scrollOffset = 0;
+      } else if (matchesKey(data, "shift+tab") || matchesKey(data, "left") || data === "h") {
+        activeTab = order[(order.indexOf(activeTab) + order.length - 1) % order.length];
+        selectedIndex = 0;
+        scrollOffset = 0;
+      } else if (matchesKey(data, "up") || data === "k") {
+        selectedIndex = Math.max(0, selectedIndex - 1);
+      } else if (matchesKey(data, "down") || data === "j") {
+        selectedIndex = Math.min(Math.max(0, list.length - 1), selectedIndex + 1);
+      } else if (data === "r" || data === "R") {
+        snapshot = getSnapshot();
+      } else {
+        return;
+      }
+      requestRender();
+    },
+    handleMouse(event: { type?: string; button?: string; x?: number; y?: number; wheelDelta?: number }) {
+      if (!event) return undefined;
+      const list = filteredItems();
+      if (event.type === "wheel") {
+        const delta = Number(event.wheelDelta ?? 0);
+        if (delta < 0) selectedIndex = Math.max(0, selectedIndex - 1);
+        else if (delta > 0) selectedIndex = Math.min(Math.max(0, list.length - 1), selectedIndex + 1);
+        requestRender();
+        return { handled: true, render: true };
+      }
+      if ((event.type === "press" || event.type === "click") && event.button === "left") {
+        if (event.y === tabRowY) {
+          const hit = tabHits.find((tb) => Number(event.x) >= tb.startX && Number(event.x) <= tb.endX);
+          if (hit) {
+            activeTab = hit.id;
+            selectedIndex = 0;
+            scrollOffset = 0;
+            requestRender();
+            return { handled: true, render: true };
+          }
+        }
+        const rowHit = rowHits.find((r) => r.y === event.y);
+        if (rowHit) {
+          selectedIndex = rowHit.index;
+          requestRender();
+          return { handled: true, render: true };
+        }
+        return { handled: true };
+      }
+      return undefined;
+    },
+    render(width: number): string[] {
+      const safeWidth = Math.max(44, Math.floor(width));
+      const innerWidth = safeWidth - 4;
+      const t = view.defaultThemeAdapter(theme);
+      const { graph, counts, readyItems } = snapshot;
+      const percent = counts.total > 0 ? Math.round((counts.completed / counts.total) * 100) : 0;
+
+      const tabs: Array<{ id: TaskFilterTab; label: string; count: number }> = [
+        { id: "all", label: "全部", count: counts.total },
+        { id: "active", label: "未完成", count: counts.pending + counts.in_progress + counts.blocked },
+        { id: "in_progress", label: "进行中", count: counts.in_progress },
+        { id: "ready", label: "可执行", count: readyItems.length }
+      ];
+
+      tabHits = [];
+      let cursorX = 2;
+      tabs.forEach((tb, idx) => {
+        const w = view.visibleTuiWidth(`▸ ${tb.label}(${tb.count})`);
+        tabHits.push({ id: tb.id, startX: cursorX, endX: cursorX + w });
+        cursorX += w + (idx < tabs.length - 1 ? 3 : 0);
+      });
+
+      const bodyLines: string[] = [];
+      tabRowY = 1;
+      bodyLines.push(overlay.renderTabStrip({ tabs, activeId: activeTab, width: innerWidth, theme: t }));
+
+      const bar = view.renderContextProgressBar({ percent, width: 18, theme: t });
+      const statsLine = [
+        bar,
+        overlay.renderMetricBadge("进行中", counts.in_progress, counts.in_progress > 0 ? "accent" : "dim", t),
+        overlay.renderMetricBadge("待办", counts.pending, "muted", t),
+        overlay.renderMetricBadge("阻塞", counts.blocked, counts.blocked > 0 ? "warning" : "dim", t),
+        overlay.renderMetricBadge("修订", `v${graph.revision}`, "dim", t)
+      ].join(t.fg("dim", " · "));
+      bodyLines.push(overlay.fitOverlayWidth(statsLine, innerWidth));
+
+      if (graph.objective) {
+        bodyLines.push(overlay.fitOverlayWidth(view.truncateAnsiWidth(`${t.fg("muted", "目标:")} ${graph.objective}`, innerWidth), innerWidth));
+      }
+      if (graph.focus) {
+        bodyLines.push(overlay.fitOverlayWidth(view.truncateAnsiWidth(`${t.fg("accent", "聚焦:")} ${graph.focus}`, innerWidth), innerWidth));
+      }
+      bodyLines.push(overlay.fitOverlayWidth(t.fg("borderMuted", "─".repeat(innerWidth)), innerWidth));
+
+      const list = filteredItems();
+      rowHits = [];
+      if (list.length === 0) {
+        bodyLines.push(...overlay.renderEmptyState(
+          counts.total === 0 ? "当前会话暂无任务记录" : "当前筛选分类下暂无任务",
+          "Agent 在复杂步骤中会通过 todo_write 自动维护任务进度",
+          innerWidth,
+          t
+        ));
+      } else {
+        const clampedIdx = Math.max(0, Math.min(selectedIndex, list.length - 1));
+        selectedIndex = clampedIdx;
+        const maxRows = 12;
+        if (clampedIdx < scrollOffset) scrollOffset = clampedIdx;
+        if (clampedIdx >= scrollOffset + maxRows) scrollOffset = clampedIdx - maxRows + 1;
+        const page = list.slice(scrollOffset, scrollOffset + maxRows);
+
+        page.forEach((item, localIdx) => {
+          const idx = scrollOffset + localIdx;
+          const meta = TASK_STATUS_META[item.status] ?? TASK_STATUS_META.pending;
+          const ownerTag = item.owner && item.owner !== "main" ? t.fg("mdLink", ` @${item.owner}`) : "";
+          const left = `${t.fg(meta.tone, meta.icon)} ${t.fg("dim", item.id)} ${item.title}${ownerTag}`;
+          const deps = item.blockedBy?.length ? `${t.fg("warning", `前置:${item.blockedBy.join(",")}`)} ` : "";
+          const right = `${deps}${t.fg(meta.tone, meta.label)}`;
+          rowHits.push({ index: idx, y: 1 + bodyLines.length });
+          bodyLines.push(overlay.renderActiveAnchorRow({
+            text: left,
+            rightText: right,
+            selected: idx === clampedIdx,
+            width: innerWidth,
+            theme: t
+          }));
+        });
+
+        const cur = list[clampedIdx];
+        if (cur && (cur.evidence || cur.blockedBy?.length)) {
+          bodyLines.push(overlay.fitOverlayWidth(t.fg("borderMuted", "─".repeat(innerWidth)), innerWidth));
+          if (cur.blockedBy?.length) {
+            bodyLines.push(overlay.fitOverlayWidth(t.fg("warning", `依赖前置: ${cur.blockedBy.join(", ")}`), innerWidth));
+          }
+          if (cur.evidence) {
+            bodyLines.push(overlay.fitOverlayWidth(view.truncateAnsiWidth(`${t.fg("success", "完成证据:")} ${cur.evidence}`, innerWidth), innerWidth));
+          }
+        }
+      }
+
+      return overlay.renderOverlayBox({
+        width: safeWidth,
+        title: "Equaxis 任务进度看板",
+        subtitle: `会话 ${graph.sessionId}`,
+        badge: `${counts.completed}/${counts.total} 已完成`,
+        bodyLines,
+        footerHint: "Tab/←→ 切分类 · ↑↓ 选任务 · R 刷新 · Q/Esc 关闭",
+        theme: t
+      });
+    }
+  };
 }

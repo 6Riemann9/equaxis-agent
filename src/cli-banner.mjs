@@ -1,7 +1,14 @@
 /**
  * Equaxis CLI 品牌横幅与启动显示判定。
- * 使用无边框双轴菱形几何徽标（◇─◈─◇）替代旧版 ASCII 字符画，并兼容 Truecolor / 256 色 / ASCII / NO_COLOR。
+ * 默认使用官方双拱翡翠核实心象限图标 + 2 号 3D 立体阴影大字组合（方案 3 旗舰 / 方案 2 均衡），
+ * 并按终端列宽与能力自动兼容 Truecolor / 256 色 / ASCII / NO_COLOR。
  */
+import {
+  composeLogoLockupLines,
+  renderAsciiSlantLines,
+  renderOfficialQuadIconLines,
+  renderShadowWordmarkLines
+} from "./cli-logo-art.mjs";
 import { createTerminalStyle, detectTerminalCapabilities } from "./cli-terminal.mjs";
 
 const SUPPRESS_BANNER_FLAGS = new Set([
@@ -61,7 +68,7 @@ export function formatEquaxisBanner({
   const effectiveCaps =
     unicode === undefined ? resolvedCaps : { ...resolvedCaps, unicode: Boolean(unicode) };
   const s = createTerminalStyle(effectiveCaps);
-  const useCompact = Boolean(compact) || effectiveCaps.columns < 60;
+  const useCompact = Boolean(compact) || effectiveCaps.columns < 56;
   const metaParts = ["reliable agent runtime"];
   if (version) metaParts.push(`v${version}`);
   if (profile) metaParts.push(profile);
@@ -73,17 +80,56 @@ export function formatEquaxisBanner({
     return `  ${mark}  ${s.muted(subtitle)}\n`;
   }
 
-  if (effectiveCaps.unicode) {
-    const l1 = `    ${s.borderMuted("╱")}${s.brand("◇")}${s.borderMuted("╲")}`;
-    const l2 = `   ${s.brand("◇")}${s.borderMuted("─")}${s.accent("◈")}${s.borderMuted("─")}${s.brand("◇")}   ${s.bold("E Q U A X I S")}`;
-    const l3 = `    ${s.borderMuted("╲")}${s.brand("◇")}${s.borderMuted("╱")}    ${s.muted(subtitle)}`;
-    return `${l1}\n${l2}\n${l3}\n`;
+  if (!effectiveCaps.unicode) {
+    if (effectiveCaps.columns >= 50) {
+      const rows = renderAsciiSlantLines({ colorMode: effectiveCaps.color }).map((line) => `  ${line}`);
+      rows.push(`  ${s.bold("E Q U A X I S")}  ${s.muted(subtitle)}`);
+      return `${rows.join("\n")}\n`;
+    }
+    const mark = `${s.brand("<")}${s.borderMuted("-")}${s.accent("o")}${s.borderMuted("-")}${s.brand(">")}   ${s.bold("E Q U A X I S")}`;
+    return `  ${mark}\n  ${s.muted(subtitle)}\n`;
   }
 
-  const l1 = `    ${s.borderMuted("/")}${s.brand("*")}${s.borderMuted("\\")}`;
-  const l2 = `   ${s.brand("<")}${s.borderMuted("-")}${s.accent("o")}${s.borderMuted("-")}${s.brand(">")}   ${s.bold("E Q U A X I S")}`;
-  const l3 = `    ${s.borderMuted("\\")}${s.brand("*")}${s.borderMuted("/")}    ${s.muted(subtitle)}`;
-  return `${l1}\n${l2}\n${l3}\n`;
+  if (effectiveCaps.columns >= 78) {
+    const iconLines = renderOfficialQuadIconLines({ variant: "17x8", colorMode: effectiveCaps.color });
+    const wordmarkLines = renderShadowWordmarkLines({ colorMode: effectiveCaps.color });
+    const topLine = `${s.bold("E Q U A X I S")}  ${s.muted("reliable agent runtime")}`;
+    const bottomLine = [
+      version ? s.accent(`v${version}`) : "",
+      profile ? s.muted(profile) : "",
+      s.dim("/equaxis-help")
+    ]
+      .filter(Boolean)
+      .join(s.dim(" · "));
+    const rows = composeLogoLockupLines({
+      variant: "flagship",
+      iconLines,
+      wordmarkLines,
+      topLine,
+      bottomLine,
+      leftPad: " ",
+      gap: "   "
+    });
+    return `${rows.join("\n")}\n`;
+  }
+
+  if (effectiveCaps.columns >= 72) {
+    const iconLines = renderOfficialQuadIconLines({ variant: "14x6", colorMode: effectiveCaps.color });
+    const wordmarkLines = renderShadowWordmarkLines({ colorMode: effectiveCaps.color });
+    const rows = composeLogoLockupLines({
+      variant: "balanced",
+      iconLines,
+      wordmarkLines,
+      leftPad: " ",
+      gap: "  "
+    });
+    rows.push(` ${s.bold("E Q U A X I S")}  ${s.muted(subtitle)}`);
+    return `${rows.join("\n")}\n`;
+  }
+
+  const rows = renderShadowWordmarkLines({ colorMode: effectiveCaps.color }).map((line) => ` ${line}`);
+  rows.push(` ${s.bold("E Q U A X I S")}  ${s.muted(subtitle)}`);
+  return `${rows.join("\n")}\n`;
 }
 
 /**

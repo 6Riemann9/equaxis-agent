@@ -503,13 +503,81 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     await services.dispose();
   });
 
+  async function loadMemoryPanelSnapshot() {
+    const status = memoryPort.status() as Record<string, unknown>;
+    const health = memoryPort.inspectHealth() as Record<string, unknown>;
+    const hits = (await memoryPort.search("", { limit: 50 })) as Array<Record<string, unknown>>;
+    const items = [...hits];
+    const idxView = memoryPort.executeToolCommand({ command: "view", path: "MEMORY.md" }) as {
+      ok?: boolean;
+      kind?: string;
+      content?: string;
+      age?: { label?: string };
+    };
+    if (idxView?.ok && idxView.kind === "file" && typeof idxView.content === "string") {
+      items.unshift({
+        id: "MEMORY.md",
+        path: "MEMORY.md",
+        name: "MEMORY.md（长期记忆索引）",
+        type: "index",
+        area: "index",
+        description: "项目持久化记忆总览索引",
+        content: idxView.content,
+        age: idxView.age,
+        score: 1
+      });
+    }
+    return { status, health, items };
+  }
+
+  function formatMemoryTextSummary(status: Record<string, unknown>, health: Record<string, unknown>): string {
+    const warnings = Array.isArray(health.warnings) ? (health.warnings as string[]) : [];
+    const lines = [
+      `Equaxis 记忆系统 (${String(status.backend ?? "file")} · ${health.initialized ? "已初始化" : "未初始化"})`,
+      `笔记: ${Number(status.notesCount ?? 0)} · Wiki: ${Number(status.wikiCount ?? 0)} · 实体: ${Number(status.totalEntities ?? 0)} · 关系: ${Number(status.totalFacts ?? 0)}`,
+      `索引 MEMORY.md: ${Number(health.indexLines ?? 0)} 行 / ${Number(health.indexBytes ?? 0)} B${health.indexTruncated ? " (已截断)" : ""}`,
+      `Dream 状态: 最近整理 ${String(status.lastDreamAt ?? "暂无")} · 待整理新会话 ${Number(status.newSessionsSinceDream ?? 0)}`
+    ];
+    if (warnings.length > 0) lines.push(`健康告警: ${warnings.join("；")}`);
+    return lines.join("\n");
+  }
+
   pi.registerCommand("memory", {
-    description: "Show Equaxis file-based memory status and health",
-    handler: async (_args, ctx: ExtensionContext) => {
+    description: "Show Equaxis file-based memory status, search, and dream panel",
+    handler: async (args, ctx: ExtensionContext) => {
       latestCtx = ctx;
-      const health = memoryPort.inspectHealth();
-      const status = memoryPort.status();
-      ctx.ui.notify(JSON.stringify({ status, health }, null, 2), "info");
+      if (ctx?.cwd && ctx.cwd !== services.cwd) {
+        memoryPort = buildPort(ctx.cwd);
+      }
+      const trimmed = String(args ?? "").trim();
+      if (!trimmed && (ctx as { mode?: string }).mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
+        // 路由级懒加载记忆与知识浮层
+        const { MemoryOverlayPanel } = await import("../../src/tui/memory-panel.mjs");
+        const initial = await loadMemoryPanelSnapshot();
+        await ctx.ui.custom<void>(
+          (tui, theme, _keybindings, done) =>
+            new MemoryOverlayPanel({
+              ...initial,
+              theme,
+              done,
+              requestRender: () => tui.requestRender(),
+              onSearch: async (query: string) => (await memoryPort.search(query, { limit: 50 })) as MemorySearchHit[],
+              onTriggerDream: async () => {
+                const outcome = (await memoryPort.dream({ force: true })) as DreamOutcome;
+                updateStatus(ctx);
+                const snap = await loadMemoryPanelSnapshot();
+                return { outcome, ...snap };
+              },
+              onRefresh: loadMemoryPanelSnapshot
+            }),
+          { overlay: true, overlayOptions: { anchor: "center", width: "88%", minWidth: 64, maxHeight: "86%" } }
+        );
+        return;
+      }
+
+      const health = memoryPort.inspectHealth() as Record<string, unknown>;
+      const status = memoryPort.status() as Record<string, unknown>;
+      ctx.ui.notify(formatMemoryTextSummary(status, health), "info");
     }
   });
 
@@ -541,7 +609,8 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       const ifDue = args.trim().split(/\s+/).includes("--if-due");
       const result = (await memoryPort.dream({ force: !ifDue })) as DreamOutcome;
       updateStatus(ctx);
-      ctx.ui.notify(JSON.stringify(result, null, 2), result.ran ? "info" : "warning");
+      const { formatDreamFeedbackText } = await import("../../src/tui/memory-panel.mjs");
+      ctx.ui.notify(formatDreamFeedbackText(result), result.ran ? "info" : "warning");
     }
   });
 }

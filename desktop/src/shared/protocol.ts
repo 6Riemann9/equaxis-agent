@@ -1435,6 +1435,7 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   openPath?(targetPath: string): Promise<void>;
   getPathForFile?(file: File): string | null;
   systemFlashAttention?(): Promise<void>;
+  registerMcpSandboxDoc?(html: string): Promise<string>;
 }
 
 export type RuntimeProfileId = "raw" | "minimal" | "standard" | "full";
@@ -1566,6 +1567,27 @@ export interface UpdateDownloadResult {
   reusedBytes: number;
   downloadedBytes: number;
   error?: string;
+}
+
+export interface UpdateInstallResult {
+  ok: boolean;
+  version: string;
+  channel: "stable" | "beta";
+  filePath: string;
+  launched: boolean;
+  willQuit: boolean;
+  mode?: string;
+  error?: string;
+}
+
+export interface WorkspaceTrustStatus {
+  cwd: string;
+  trusted: boolean;
+  reason: "trusted" | "untrusted" | "git_fingerprint_changed";
+  hasExecutableConfig: boolean;
+  riskItems: string[];
+  gitFingerprint: string | null;
+  trustedAt: string | null;
 }
 
 export interface DetectedBrowserEntry {

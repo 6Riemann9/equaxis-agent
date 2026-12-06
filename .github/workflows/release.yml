@@ -409,6 +409,17 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_KEY_VAULT_URI: ${{ secrets.AZURE_KEY_VAULT_URI }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+          AZURE_ACCOUNT_NAME: ${{ secrets.AZURE_ACCOUNT_NAME }}
+          SM_HOST: ${{ secrets.SM_HOST }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE: ${{ secrets.SM_CLIENT_CERT_FILE }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
         run: |
           RELEASE_TAG="${INPUT_TAG:-}"
           if [ -z "$RELEASE_TAG" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
@@ -449,6 +460,122 @@ jobs:
             echo "[signing-audit] Linux AppImage relies on SHA-256 / SHA-512 release manifest verification."
           fi
           npm --prefix desktop run ${{ matrix.distScript }}
+
+      - name: Verify Windows installer Authenticode signature
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_KEY_VAULT_URI: ${{ secrets.AZURE_KEY_VAULT_URI }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+          AZURE_ACCOUNT_NAME: ${{ secrets.AZURE_ACCOUNT_NAME }}
+          SM_HOST: ${{ secrets.SM_HOST }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE: ${{ secrets.SM_CLIENT_CERT_FILE }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+        run: |
+          $tag = "$($env:INPUT_TAG)".Trim()
+          if (-not $tag -and "$($env:GITHUB_REF)".StartsWith("refs/tags/")) {
+            $tag = "$($env:GITHUB_REF_NAME)".Trim()
+          }
+          $isStable = $tag -match '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
+          $hasPfx = (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK)) -and (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD))
+          $hasAzure = (-not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID)) -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID)) -and ((-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET)) -or (-not [string]::IsNullOrWhiteSpace($env:AZURE_FEDERATED_TOKEN_FILE)))
+          $hasDigiCert = (-not [string]::IsNullOrWhiteSpace($env:SM_HOST)) -and (-not [string]::IsNullOrWhiteSpace($env:SM_API_KEY)) -and (-not [string]::IsNullOrWhiteSpace($env:SM_CLIENT_CERT_FILE)) -and (-not [string]::IsNullOrWhiteSpace($env:SM_CLIENT_CERT_PASSWORD))
+          if (-not $isStable -and -not ($hasPfx -or $hasAzure -or $hasDigiCert)) {
+            Write-Host "[signing-audit] Prerelease/rehearsal without Windows signing credentials; skipping Get-AuthenticodeSignature enforcement."
+            exit 0
+          }
+          $installers = Get-ChildItem -Path "desktop/release" -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue
+          if (-not $installers -or $installers.Count -eq 0) {
+            Write-Error "No Windows *-setup.exe installers found under desktop/release"
+            exit 1
+          }
+          foreach ($exe in $installers) {
+            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+            Write-Host "[signing-audit] $($exe.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') {
+              Write-Error "Authenticode verification failed for $($exe.FullName): Status=$($sig.Status)"
+              exit 1
+            }
+          }
+
+      - name: Verify macOS bundle codesign, spctl & notarization stapler
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') && runner.os == 'macOS' && !inputs.skip_macos }}
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-}"
+          if [ -z "$RELEASE_TAG" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME:-}"
+          fi
+          IS_STABLE=false
+          if [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            IS_STABLE=true
+          fi
+          HAS_SIGNING=false
+          if [ -n "${CSC_LINK:-}" ] && [ -n "${CSC_KEY_PASSWORD:-}" ]; then
+            HAS_SIGNING=true
+          fi
+          HAS_NOTARIZE=false
+          if [ -n "${APPLE_API_KEY:-}" ] || { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; }; then
+            HAS_NOTARIZE=true
+          fi
+          if [ "$IS_STABLE" = false ] && [ "$HAS_SIGNING" = false ]; then
+            echo "[signing-audit] Prerelease/rehearsal without macOS CSC_LINK; skipping codesign/spctl/stapler enforcement."
+            exit 0
+          fi
+          TMP_APP_DIR=""
+          cleanup() {
+            if [ -n "$TMP_APP_DIR" ] && [ -d "$TMP_APP_DIR" ]; then
+              rm -rf "$TMP_APP_DIR"
+            fi
+          }
+          trap cleanup EXIT
+          APP_PATH=$(find desktop/release -maxdepth 3 -name "*.app" -print -quit || true)
+          if [ -z "$APP_PATH" ]; then
+            ZIP_PATH=$(find desktop/release -maxdepth 2 -name "*-mac-universal.zip" -print -quit || true)
+            if [ -n "$ZIP_PATH" ]; then
+              TMP_APP_DIR=$(mktemp -d)
+              ditto -x -k "$ZIP_PATH" "$TMP_APP_DIR"
+              APP_PATH=$(find "$TMP_APP_DIR" -maxdepth 2 -name "*.app" -print -quit || true)
+            fi
+          fi
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Could not locate packaged macOS .app bundle for signature verification." >&2
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          if [ "$IS_STABLE" = true ] || [ "$HAS_NOTARIZE" = true ]; then
+            spctl --assess --type exec --verbose "$APP_PATH"
+            DMG_FOUND=false
+            for dmg_path in desktop/release/*.dmg; do
+              [ -e "$dmg_path" ] || continue
+              DMG_FOUND=true
+              xcrun stapler validate "$dmg_path"
+            done
+            if [ "$DMG_FOUND" = false ]; then
+              echo "Error: Missing .dmg artifact for xcrun stapler validate." >&2
+              exit 1
+            fi
+          fi
 
       - name: Generate & verify Desktop aggregated CycloneDX SBOM
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
@@ -496,6 +623,7 @@ jobs:
           import crypto from "node:crypto";
           import fs from "node:fs";
           import path from "node:path";
+          import { verifyChangelogForTag } from "./desktop/scripts/verify-release-signing.mjs";
 
           const rawDir = "release-artifacts-raw";
           const outDir = "release-assets";
@@ -634,24 +762,19 @@ jobs:
           console.log(lines.join("\n"));
 
           const tag = process.env.TAG.trim();
-          const rawVer = tag.replace(/^v/, "");
-          const coreVer = rawVer.replace(/-.+$/, "");
+          const desktopPkg = JSON.parse(fs.readFileSync("desktop/package.json", "utf8"));
           const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
-          const matchChangelogSection = (sectionVer) => {
-            const escaped = sectionVer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            return changelog.match(new RegExp(`(?:^|\\n)## \\[${escaped}\\][^\\n]*\\r?\\n([\\s\\S]*?)(?=\\r?\\n## \\[|$)`));
-          };
-          let matchedVer = rawVer;
-          let match = matchChangelogSection(rawVer);
-          if (!match && coreVer !== rawVer) {
-            match = matchChangelogSection(coreVer);
-            if (match) matchedVer = coreVer;
-          }
-          if (match) {
-            const notesHeading = matchedVer === rawVer ? rawVer : `${rawVer} (${coreVer})`;
-            fs.writeFileSync("/tmp/release-notes.md", `## [${notesHeading}]\n${match[1].trim()}\n`, "utf8");
-            console.log(`Extracted CHANGELOG section [${matchedVer}] for ${tag}`);
-          }
+          const changelogNotes = verifyChangelogForTag({
+            changelogText: changelog,
+            tag,
+            manifestVersion: desktopPkg.version
+          });
+          fs.writeFileSync(
+            "/tmp/release-notes.md",
+            `## [${changelogNotes.notesHeading}]\n${changelogNotes.notesBody}\n`,
+            "utf8"
+          );
+          console.log(`Extracted CHANGELOG section [${changelogNotes.matchedVersion}] for ${tag}`);
           EOF
 
       - name: Verify release signing, metadata & SHA256SUMS gate
@@ -663,6 +786,9 @@ jobs:
           EXTRA_ARGS=()
           if [ "${SKIP_MACOS:-false}" = "true" ]; then
             EXTRA_ARGS+=(--skip-macos)
+          fi
+          if [[ "$TAG" != *-* ]]; then
+            EXTRA_ARGS+=(--require-signed)
           fi
           node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag "$TAG" "${EXTRA_ARGS[@]}"
 
@@ -704,8 +830,16 @@ jobs:
             echo "Prerelease tag detected ($TAG); creating GitHub Release with --prerelease."
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; uploading/updating assets..."
-            gh release upload "$TAG" release-assets/* --clobber
+            echo "Release $TAG already exists; verifying existing assets to prevent overwrite..."
+            EXISTING_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            for asset_path in release-assets/*; do
+              asset_name=$(basename "$asset_path")
+              if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$asset_name"; then
+                echo "Error: Release $TAG already contains asset $asset_name; refusing overwrite." >&2
+                exit 1
+              fi
+            done
+            gh release upload "$TAG" release-assets/*
           elif [ -s /tmp/release-notes.md ]; then
             echo "Creating Release $TAG from CHANGELOG notes..."
             gh release create "$TAG" release-assets/* --title "Equaxis $TAG" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}"
@@ -715,9 +849,9 @@ jobs:
           fi
 
   publish-npm:
-    name: Publish npm package (optional on NPM_TOKEN)
+    name: Publish npm package (OIDC Trusted Publishing / NPM_TOKEN)
     needs: [verify-and-pack, publish-release]
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    if: (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (startsWith(inputs.tag, 'v') && !contains(inputs.tag, '-'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -734,13 +868,13 @@ jobs:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
 
-      - name: Publish tarball to npm when NPM_TOKEN is configured
+      - name: Publish tarball to npm via OIDC Trusted Publishing or NPM_TOKEN
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish cleanly."
-            exit 0
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN not provided; authenticating via npm OIDC Trusted Publishing."
+            unset NODE_AUTH_TOKEN
           fi
           npm publish release-assets/equaxis-agent-*.tgz --provenance --access public

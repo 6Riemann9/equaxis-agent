@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import type { EquaxisDesktopApi } from "@shared/protocol";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -104,6 +105,15 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     return buildSandboxedMcpAppDocument(resource, { nonce, theme });
   }, [validation.valid, resource, nonce, theme]);
 
+  const equaxisApi =
+    typeof window !== "undefined" ? (window as Window & { equaxis?: EquaxisDesktopApi }).equaxis : undefined;
+  const registerSandboxDoc =
+    equaxisApi?.isElectron && typeof equaxisApi.registerMcpSandboxDoc === "function"
+      ? equaxisApi.registerMcpSandboxDoc
+      : undefined;
+  const [sandboxUrl, setSandboxUrl] = useState<string | null>(null);
+  const [sandboxProtocolFailed, setSandboxProtocolFailed] = useState(false);
+
   const [frameHeight, setFrameHeight] = useState<number>(MCP_APP_DEFAULT_HEIGHT);
   const [bridgeReady, setBridgeReady] = useState(false);
   const [reportedTitle, setReportedTitle] = useState<string | null>(null);
@@ -119,6 +129,32 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     setReportedTitle(null);
     setLastNotice(null);
   }, [nonce]);
+
+  useEffect(() => {
+    if (!sandboxedHtml || typeof registerSandboxDoc !== "function") {
+      setSandboxUrl(null);
+      setSandboxProtocolFailed(false);
+      return;
+    }
+    let cancelled = false;
+    setSandboxUrl(null);
+    setSandboxProtocolFailed(false);
+    void registerSandboxDoc(sandboxedHtml)
+      .then((url) => {
+        if (!cancelled) {
+          setSandboxUrl(typeof url === "string" && url.startsWith("equaxis-sandbox://") ? url : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSandboxUrl(null);
+          setSandboxProtocolFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sandboxedHtml, registerSandboxDoc]);
 
   useEffect(() => {
     if (!validation.valid) {
@@ -305,19 +341,42 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
         </div>
       ) : null}
 
-      {/* 隔离渲染区域：仅启用 allow-scripts，并通过 srcDoc 注入强 CSP 与 nonce 桥接 */}
+      {/* 隔离渲染区域：在 Electron 中经独立 equaxis-sandbox:// 协议加载以彻底摆脱父窗口 script-src 'self' 继承，降级回退 srcDoc */}
       <div className="relative w-full bg-[var(--bg-canvas)]">
-        <iframe
-          ref={iframeRef}
-          key={`${validation.normalizedUri}-${nonce}`}
-          data-testid="mcp-app-sandbox-iframe"
-          title={displayTitle || "MCP App Sandbox"}
-          sandbox={MCP_APP_IFRAME_SANDBOX}
-          srcDoc={sandboxedHtml}
-          referrerPolicy="no-referrer"
-          style={{ height: `${frameHeight}px` }}
-          className="block w-full border-0 bg-white transition-[height] duration-150 ease-out"
-        />
+        {typeof registerSandboxDoc === "function" && !sandboxProtocolFailed ? (
+          sandboxUrl ? (
+            <iframe
+              ref={iframeRef}
+              key={`${validation.normalizedUri}-${nonce}`}
+              data-testid="mcp-app-sandbox-iframe"
+              title={displayTitle || "MCP App Sandbox"}
+              sandbox={MCP_APP_IFRAME_SANDBOX}
+              src={sandboxUrl}
+              referrerPolicy="no-referrer"
+              style={{ height: `${frameHeight}px` }}
+              className="block w-full border-0 bg-white transition-[height] duration-150 ease-out"
+            />
+          ) : (
+            <div
+              style={{ height: `${frameHeight}px` }}
+              className="flex w-full items-center justify-center bg-white text-xs text-slate-400"
+            >
+              {isZh ? "正在初始化隔离沙箱…" : "Initializing isolated sandbox…"}
+            </div>
+          )
+        ) : (
+          <iframe
+            ref={iframeRef}
+            key={`${validation.normalizedUri}-${nonce}`}
+            data-testid="mcp-app-sandbox-iframe"
+            title={displayTitle || "MCP App Sandbox"}
+            sandbox={MCP_APP_IFRAME_SANDBOX}
+            srcDoc={sandboxedHtml}
+            referrerPolicy="no-referrer"
+            style={{ height: `${frameHeight}px` }}
+            className="block w-full border-0 bg-white transition-[height] duration-150 ease-out"
+          />
+        )}
       </div>
     </div>
   );

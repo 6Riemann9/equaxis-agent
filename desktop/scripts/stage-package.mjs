@@ -330,6 +330,143 @@ function pruneNodeModulesDevFiles(dir) {
   return { removedFiles, removedBytes };
 }
 
+function computePathByteSize(targetPath) {
+  let total = 0;
+  const stack = [targetPath];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    const stat = fs.lstatSync(current);
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+        stack.push(path.join(current, entry.name));
+      }
+    } else if (stat.isFile()) {
+      total += stat.size;
+    }
+  }
+  return total;
+}
+
+function collectPiTuiNativeDirs(nodeModulesDir) {
+  const results = [];
+  if (!fs.existsSync(nodeModulesDir)) return results;
+
+  const stack = [nodeModulesDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      // catch-ok: 遍历时遇到不可读或失效目录跳过，避免中断整棵依赖树扫描。
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === ".bin") continue;
+      const fullPath = path.join(current, entry.name);
+      if (entry.name === "@earendil-works") {
+        const piTuiNative = path.join(fullPath, "pi-tui", "native");
+        if (fs.existsSync(piTuiNative)) {
+          results.push(piTuiNative);
+        }
+        const nestedPiTui = path.join(fullPath, "pi-tui", "node_modules");
+        if (fs.existsSync(nestedPiTui)) {
+          stack.push(nestedPiTui);
+        }
+        const piCodingAgentDeps = path.join(fullPath, "pi-coding-agent", "node_modules");
+        if (fs.existsSync(piCodingAgentDeps)) {
+          stack.push(piCodingAgentDeps);
+        }
+        continue;
+      }
+      if (entry.name.startsWith("@")) {
+        for (const scopedChild of fs.readdirSync(fullPath, { withFileTypes: true })) {
+          if (!scopedChild.isDirectory()) continue;
+          const nestedMods = path.join(fullPath, scopedChild.name, "node_modules");
+          if (fs.existsSync(nestedMods)) {
+            stack.push(nestedMods);
+          }
+        }
+      } else {
+        const nestedMods = path.join(fullPath, "node_modules");
+        if (fs.existsSync(nestedMods)) {
+          stack.push(nestedMods);
+        }
+        if (entry.name === "node_modules") {
+          stack.push(fullPath);
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
+/**
+ * 按目标平台与架构精确裁剪 `@earendil-works/pi-tui/native` 预编译目录及源码构建脚本，
+ * 避免跨平台残留与 macOS universal 打包阶段 `@electron/universal` 原生插件碰撞。
+ *
+ * @param {string} nodeModulesDir
+ * @param {{ targetPlatform?: string; targetArch?: string | null }} [options]
+ */
+export function pruneForeignNativePrebuilds(
+  nodeModulesDir,
+  { targetPlatform = process.platform, targetArch = process.arch } = {}
+) {
+  let removedEntries = 0;
+  let removedBytes = 0;
+  if (!fs.existsSync(nodeModulesDir)) {
+    return { removedEntries, removedBytes };
+  }
+
+  const normalizedPlatform = String(targetPlatform || process.platform).trim().toLowerCase();
+  const normalizedArch = normalizeTargetArch(targetArch) ?? process.arch;
+  const nativeDirs = collectPiTuiNativeDirs(nodeModulesDir);
+
+  const removeEntry = (entryPath) => {
+    if (!fs.existsSync(entryPath)) return;
+    removedBytes += computePathByteSize(entryPath);
+    fs.rmSync(entryPath, { recursive: true, force: true });
+    removedEntries += 1;
+  };
+
+  for (const nativeDir of nativeDirs) {
+    for (const platEntry of fs.readdirSync(nativeDir, { withFileTypes: true })) {
+      const platPath = path.join(nativeDir, platEntry.name);
+      if (!platEntry.isDirectory()) continue;
+      if (platEntry.name !== normalizedPlatform) {
+        removeEntry(platPath);
+        continue;
+      }
+
+      // 清理当前平台下的源码目录与编译脚本，仅保留运行时所需 prebuilds
+      removeEntry(path.join(platPath, "src"));
+      removeEntry(path.join(platPath, "build.mjs"));
+
+      const prebuildsDir = path.join(platPath, "prebuilds");
+      if (!fs.existsSync(prebuildsDir)) continue;
+
+      for (const archEntry of fs.readdirSync(prebuildsDir, { withFileTypes: true })) {
+        if (!archEntry.isDirectory()) continue;
+        const archDirPath = path.join(prebuildsDir, archEntry.name);
+        if (normalizedPlatform === "darwin" && normalizedArch === "universal") {
+          if (archEntry.name !== "darwin-arm64" && archEntry.name !== "darwin-x64") {
+            removeEntry(archDirPath);
+          }
+        } else {
+          const expectedArchDir = `${normalizedPlatform}-${normalizedArch}`;
+          if (archEntry.name !== expectedArchDir) {
+            removeEntry(archDirPath);
+          }
+        }
+      }
+    }
+  }
+
+  return { removedEntries, removedBytes };
+}
+
 function copyTree(src, dst) {
   if (!fs.existsSync(src)) {
     throw new Error(`Required runtime source missing: ${src}`);
@@ -483,6 +620,14 @@ export function stageDesktopResources(options = {}) {
     const pruned = pruneNodeModulesDevFiles(path.join(runtimeOutDir, "node_modules"));
     console.log(
       `Pruned ${pruned.removedFiles} source-map/type-declaration files (${(pruned.removedBytes / (1024 * 1024)).toFixed(2)} MB) from runtime/node_modules`
+    );
+    const effectiveNativeArch = targetArch ?? (targetPlatform === "darwin" ? "universal" : process.arch);
+    const prunedPrebuilds = pruneForeignNativePrebuilds(path.join(runtimeOutDir, "node_modules"), {
+      targetPlatform,
+      targetArch: effectiveNativeArch
+    });
+    console.log(
+      `Pruned ${prunedPrebuilds.removedEntries} foreign native prebuild/src entries (${(prunedPrebuilds.removedBytes / 1024).toFixed(1)} KB) for ${targetPlatform}/${effectiveNativeArch}`
     );
   }
 

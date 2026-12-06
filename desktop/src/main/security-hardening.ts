@@ -1,0 +1,242 @@
+const DEFAULT_APP_SCHEME = "equaxis";
+const DEFAULT_APP_HOST = "app";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const ALLOWED_MAIN_ORIGIN_PERMISSIONS = new Set(["notifications", "clipboard-sanitized-write"]);
+
+export interface TrustedOriginOptions {
+  isPackaged?: boolean;
+  env?: NodeJS.ProcessEnv;
+  appScheme?: string;
+}
+
+export interface WindowOpenRateLimitOptions {
+  maxPerMinute?: number;
+  now?: () => number;
+  openExternal: (url: string) => void | Promise<void>;
+  isAllowedOrigin?: (url: string) => boolean;
+}
+
+export interface IpcSenderEventLike {
+  sender?: unknown;
+  senderFrame?: { url?: string | null } | null;
+}
+
+export interface AssertIpcSenderOptions extends TrustedOriginOptions {
+  getMainWindow?: () => {
+    isDestroyed?: () => boolean;
+    webContents?: { mainFrame?: unknown };
+  } | null;
+}
+
+/**
+ * 校验给定 URL 是否为合法本地开发服务器环回地址（仅限 http/https + loopback 主机）。
+ */
+export function isAllowedLoopbackDevUrl(rawUrl: string | undefined | null): string | null {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    // catch-ok: 开发 URL 解析失败时 Fail-Closed 返回 null。
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+  const cleanHost = parsed.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  if (!LOOPBACK_HOSTS.has(cleanHost)) return null;
+  return parsed.toString();
+}
+
+/**
+ * 解析主窗口入口 URL：
+ * - 打包态（`isPackaged === true`）彻底忽略一切 DEV_URL 环境变量，强制加载 `equaxis://app/index.html`；
+ * - 未打包开发态仅接受经环回地址校验的开发服务器 URL，异常值一律安全回退。
+ */
+export function resolveMainWindowEntryUrl(options: TrustedOriginOptions = {}): string {
+  const appScheme = options.appScheme || DEFAULT_APP_SCHEME;
+  const packagedEntry = `${appScheme}://${DEFAULT_APP_HOST}/index.html`;
+  if (options.isPackaged) {
+    return packagedEntry;
+  }
+  const env = options.env ?? process.env;
+  const rawDevUrl = env.EQUAXIS_DEV_URL?.trim() || env.VITE_DEV_SERVER_URL?.trim() || "";
+  const safeDevUrl = isAllowedLoopbackDevUrl(rawDevUrl);
+  if (safeDevUrl) {
+    return safeDevUrl;
+  }
+  if (rawDevUrl) {
+    console.warn(`[Equaxis Security] Rejected unsafe dev server URL; falling back to ${packagedEntry}`);
+  }
+  return packagedEntry;
+}
+
+/**
+ * 判断 URL 是否归属于受信任的 Equaxis 桌面应用主源（`equaxis://app/` 或开发态允许的 loopback dev origin）。
+ */
+export function isTrustedAppOrigin(rawUrl: string | undefined | null, options: TrustedOriginOptions = {}): boolean {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    // catch-ok: 非法 URL 一律视为不可信来源。
+    return false;
+  }
+  const appScheme = (options.appScheme || DEFAULT_APP_SCHEME).toLowerCase();
+  if (parsed.protocol === `${appScheme}:` && parsed.hostname.toLowerCase() === DEFAULT_APP_HOST) {
+    return true;
+  }
+  if (!options.isPackaged) {
+    const env = options.env ?? process.env;
+    const rawDevUrl = env.EQUAXIS_DEV_URL?.trim() || env.VITE_DEV_SERVER_URL?.trim() || "";
+    const safeDevUrl = isAllowedLoopbackDevUrl(rawDevUrl);
+    if (safeDevUrl && parsed.origin === new URL(safeDevUrl).origin) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 安装会话级权限请求与权限检查拦截器（Fail-Closed）。
+ */
+export function installSessionPermissionHandlers(
+  targetSession: {
+    setPermissionRequestHandler?: (
+      handler: (webContents: unknown, permission: string, callback: (granted: boolean) => void, details: any) => void
+    ) => void;
+    setPermissionCheckHandler?: (
+      handler: (webContents: unknown, permission: string, requestingOrigin: string, details: any) => boolean
+    ) => void;
+  } | null | undefined,
+  options: TrustedOriginOptions & { isVoiceMediaAllowed?: () => boolean } = {}
+): void {
+  if (!targetSession) return;
+
+  const isPermissionPermitted = (originUrl: string | undefined | null, permission: string): boolean => {
+    if (!isTrustedAppOrigin(originUrl, options)) {
+      return false;
+    }
+    if (ALLOWED_MAIN_ORIGIN_PERMISSIONS.has(permission)) {
+      return true;
+    }
+    if (permission === "media") {
+      return Boolean(options.isVoiceMediaAllowed?.());
+    }
+    return false;
+  };
+
+  if (typeof targetSession.setPermissionCheckHandler === "function") {
+    targetSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+      const origin =
+        requestingOrigin ||
+        details?.securityOrigin ||
+        details?.requestingUrl ||
+        (webContents as { getURL?: () => string })?.getURL?.() ||
+        "";
+      return isPermissionPermitted(origin, permission);
+    });
+  }
+
+  if (typeof targetSession.setPermissionRequestHandler === "function") {
+    targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const origin =
+        details?.securityOrigin ||
+        details?.requestingUrl ||
+        (webContents as { getURL?: () => string })?.getURL?.() ||
+        "";
+      callback(isPermissionPermitted(origin, permission));
+    });
+  }
+}
+
+/**
+ * 创建带可信来源校验与每分钟频率上限的 `setWindowOpenHandler`，阻止预览页弹窗泛滥或外域劫持。
+ */
+export function createRateLimitedWindowOpenHandler(
+  options: WindowOpenRateLimitOptions
+): (details: { url: string; referrer?: { url?: string }; frameName?: string }) => { action: "deny" } {
+  const maxPerMinute = options.maxPerMinute ?? 10;
+  const now = options.now ?? (() => Date.now());
+  const recentTimestamps: number[] = [];
+
+  return (details) => {
+    const rawUrl = typeof details?.url === "string" ? details.url.trim() : "";
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      // catch-ok: 非法 window.open 目标 URL 直接拒绝。
+      return { action: "deny" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { action: "deny" };
+    }
+    if (options.isAllowedOrigin && details.referrer?.url && !options.isAllowedOrigin(details.referrer.url)) {
+      return { action: "deny" };
+    }
+
+    const currentMs = now();
+    while (recentTimestamps.length > 0 && currentMs - recentTimestamps[0] >= 60_000) {
+      recentTimestamps.shift();
+    }
+    if (recentTimestamps.length >= maxPerMinute) {
+      console.warn(`[Equaxis Security] Rate-limited excessive window.open (${maxPerMinute}/min): ${parsed.origin}`);
+      return { action: "deny" };
+    }
+    recentTimestamps.push(currentMs);
+    void options.openExternal(parsed.toString());
+    return { action: "deny" };
+  };
+}
+
+/**
+ * 安装全局 WebContents 导航/重定向隔离守卫，阻断主文档劫持跳转至非应用主源。
+ */
+export function installWebContentsNavigationGuards(
+  targetApp: { on?: (...args: any[]) => any } | null | undefined,
+  options: TrustedOriginOptions = {}
+): void {
+  if (!targetApp || typeof targetApp.on !== "function") return;
+
+  targetApp.on("web-contents-created", (_event: unknown, contents: {
+    getType?: () => string;
+    on?: (...args: any[]) => any;
+  }) => {
+    if (!contents || typeof contents.on !== "function") return;
+    if (typeof contents.getType === "function" && contents.getType() !== "window") {
+      return;
+    }
+    const guardNav = (navEvent: { preventDefault?: () => void }, targetUrl: string) => {
+      if (!isTrustedAppOrigin(targetUrl, options)) {
+        navEvent?.preventDefault?.();
+      }
+    };
+    contents.on("will-navigate", guardNav);
+    contents.on("will-redirect", guardNav);
+  });
+}
+
+/**
+ * IPC 调用方来源帧强校验：拦截任何来自外域、预览页、MCP 沙箱或非主窗口主帧的 `equaxis:*` 调用。
+ */
+export function assertTrustedIpcSender(
+  event: IpcSenderEventLike | undefined | null,
+  options: AssertIpcSenderOptions = {}
+): void {
+  const frameUrl = event?.senderFrame?.url;
+  if (!isTrustedAppOrigin(frameUrl, options)) {
+    throw new Error(`Untrusted IPC sender blocked: ${String(frameUrl ?? "<missing-sender-frame>")}`);
+  }
+  const mainWindow = options.getMainWindow?.() ?? null;
+  if (mainWindow && !mainWindow.isDestroyed?.() && mainWindow.webContents) {
+    if (event?.sender && event.sender !== mainWindow.webContents) {
+      throw new Error("Untrusted IPC sender blocked: non-main WebContents");
+    }
+    if (mainWindow.webContents.mainFrame && event?.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error("Untrusted IPC sender blocked: non-main frame");
+    }
+  }
+}

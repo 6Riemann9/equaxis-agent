@@ -1,0 +1,205 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
+import { checkExtensionContracts, extensionPaths } from "../src/extension-compat.mjs";
+import { runDoctor } from "../src/runtime-doctor.mjs";
+import { profileExtensionSelection } from "../src/runtime-profiles.mjs";
+import { runStartupPreflight } from "../src/startup-preflight.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("CLI entry lazy-loads non-hotpath modules and supports fast --version / --help paths", () => {
+  const entryPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const entrySrc = fs.readFileSync(entryPath, "utf8");
+  const lines = entrySrc.split(/\r?\n/);
+  assert.ok(lines.length <= 800, `scripts/equaxis.mjs 超过 800 行上限 (${lines.length})`);
+
+  const topStaticImports = lines.filter((line) => line.startsWith("import "));
+  assert.ok(topStaticImports.length <= 10, `顶层静态 import 应 <= 10，实际 ${topStaticImports.length}`);
+
+  const topBlock = entrySrc.slice(0, entrySrc.indexOf("const packageRoot"));
+  for (const forbiddenTopImport of [
+    "#observability",
+    "runtime-doctor.mjs",
+    "setup.mjs",
+    "protocol-regression.mjs",
+    "version-store.mjs",
+    "config-migration.mjs",
+    "resource-provider-registry.mjs",
+    "session-teleport.mjs",
+    "cli-formatters.mjs",
+    "equaxis-tui-plugins.mjs",
+    "equaxis-tui-view.mjs",
+    "startup-preflight.mjs",
+    "model-slots.mjs",
+    "cli-help.mjs",
+    "cli-banner.mjs"
+  ]) {
+    assert.equal(topBlock.includes(forbiddenTopImport), false, `顶层不应静态导入 ${forbiddenTopImport}`);
+  }
+
+  const verRaw = execFileSync(process.execPath, [entryPath, "--version", "--json"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  const verJson = JSON.parse(verRaw);
+  assert.equal(verJson.name, "equaxis");
+  assert.ok(verJson.version);
+
+  const helpText = execFileSync(process.execPath, [entryPath, "--help"], {
+    cwd: repoRoot,
+    env: { ...process.env, NO_COLOR: "1" },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.match(helpText, /Core & Health/);
+  assert.match(helpText, /equaxis \[prompt\]/);
+});
+
+test("startup-preflight matches doctor prefix checks and loadEquaxisConfigLayers cache invalidates cleanly", (t) => {
+  const preflight = runStartupPreflight({ projectRoot: repoRoot, cwd: repoRoot });
+  const doctor = runDoctor({ projectRoot: repoRoot, cwd: repoRoot });
+  assert.equal(preflight.checks.length, 7);
+  assert.deepEqual(
+    preflight.checks.map((c) => c.id),
+    doctor.checks.slice(0, 7).map((c) => c.id)
+  );
+  assert.equal(preflight.ok, true);
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cfg-cache-"));
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+
+  const globalCfgPath = path.join(sandbox, "global-config.json");
+  const projectCfgDir = path.join(sandbox, "proj", ".pi");
+  const projectCfgPath = path.join(projectCfgDir, "equaxis.json");
+  fs.mkdirSync(projectCfgDir, { recursive: true });
+  fs.writeFileSync(projectCfgPath, JSON.stringify({ schemaVersion: 1, memory: { recallLimit: 5 } }), "utf8");
+
+  const first = loadEquaxisConfigLayers(path.join(sandbox, "proj"), { globalConfigPath: globalCfgPath });
+  assert.equal(first.effective.memory.recallLimit, 5);
+  // 修改返回对象的内部字段不得污染缓存副本
+  first.effective.memory.recallLimit = 999;
+
+  const second = loadEquaxisConfigLayers(path.join(sandbox, "proj"), { globalConfigPath: globalCfgPath });
+  assert.equal(second.effective.memory.recallLimit, 5);
+
+  // 更新文件长度与时间戳，缓存必须自动失效
+  fs.writeFileSync(
+    projectCfgPath,
+    JSON.stringify({ schemaVersion: 1, memory: { recallLimit: 11 }, ui: { theme: "obsidian" } }),
+    "utf8"
+  );
+  const third = loadEquaxisConfigLayers(path.join(sandbox, "proj"), { globalConfigPath: globalCfgPath });
+  assert.equal(third.effective.memory.recallLimit, 11);
+  assert.equal(third.effective.ui.theme, "obsidian");
+});
+
+test("standard profile slims active tool schema by >45% and tool_search activates deferred tools on demand", async (t) => {
+  const {
+    SessionManager,
+    SettingsManager,
+    createAgentSessionFromServices,
+    createAgentSessionServices
+  } = await import("@earendil-works/pi-coding-agent");
+  const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+
+  const cfg = loadEquaxisConfigLayers(repoRoot).effective;
+  const contracts = checkExtensionContracts({
+    projectRoot: repoRoot,
+    manifestPath: path.resolve(repoRoot, cfg.extensions.manifest)
+  });
+  const sel = profileExtensionSelection("standard", cfg.extensions);
+  const extPaths = extensionPaths(repoRoot, contracts.manifest, sel);
+  assert.equal(extPaths.length, 12, "standard profile 默认应精确加载 12 个扩展");
+
+  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-slim-agent-"));
+  t.after(async () => {
+    await resetTelemetryHubs();
+    fs.rmSync(agentSandbox, { recursive: true, force: true });
+  });
+
+  const sm = SettingsManager.inMemory({ quietStartup: true }, { projectTrusted: false });
+  const services = await createAgentSessionServices({
+    cwd: repoRoot,
+    agentDir: agentSandbox,
+    settingsManager: sm,
+    modelRuntimeSignal: AbortSignal.timeout(5000),
+    resourceLoaderOptions: {
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      additionalExtensionPaths: extPaths
+    }
+  });
+  const { session } = await createAgentSessionFromServices({
+    services,
+    sessionManager: SessionManager.inMemory(repoRoot)
+  });
+  try {
+    await session.bindExtensions({ mode: "rpc" });
+
+    const allTools = session.getAllTools();
+    const allToolNames = new Set(allTools.map((tool) => tool.name));
+    const activeBefore = new Set(session.getActiveToolNames());
+
+    // 验证标准核心活跃自定义工具
+    for (const activeTool of ["bash", "memory", "tool_search", "multi_edit", "todo_write", "task_update", "task_list"]) {
+      assert.equal(activeBefore.has(activeTool), true, `核心工具 ${activeTool} 应默认保持活跃`);
+    }
+
+    // 验证低频工具默认未进入活跃列表，但已全部注册可供检索激活
+    const deferredTools = [
+      "swarm",
+      "post_message",
+      "read_board",
+      "swarm_wait",
+      "skill_search",
+      "skill_list",
+      "skill_learn",
+      "skill_install",
+      "lsp_query",
+      "settings_panel"
+    ];
+    for (const deferred of deferredTools) {
+      assert.equal(allToolNames.has(deferred), true, `${deferred} 应存在于已注册工具池中`);
+      assert.equal(activeBefore.has(deferred), false, `${deferred} 默认不应预注入模型上下文`);
+    }
+
+    // 量化校验：活跃工具 Schema 字符数控制在 10,500 chars 以内（瘦身前为 20,085 chars）
+    let activeSchemaChars = 0;
+    for (const tool of allTools) {
+      if (activeBefore.has(tool.name)) {
+        activeSchemaChars += JSON.stringify({
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters
+        }).length;
+      }
+    }
+    assert.ok(activeSchemaChars < 10_500, `活跃工具 Schema (${activeSchemaChars} chars) 应显著小于 10,500 chars`);
+
+    // 实际调用 tool_search 验证自动激活闭环
+    const loadedExts = services.resourceLoader.getExtensions().extensions;
+    const catalogExt = loadedExts.find((ext) => path.basename(ext.path) === "tool-catalog.ts");
+    const toolSearch = catalogExt?.tools.get("tool_search")?.definition;
+    assert.ok(toolSearch, "已加载扩展中应包含 tool_search 工具定义");
+
+    const swarmRes = await toolSearch.execute("slim-search-1", { query: "swarm board", limit: 5 });
+    assert.ok(swarmRes.details.activated.includes("swarm"));
+    assert.equal(session.getActiveToolNames().includes("swarm"), true);
+
+    const lspRes = await toolSearch.execute("slim-search-2", { query: "lsp_query", limit: 5 });
+    assert.ok(lspRes.details.activated.includes("lsp_query"));
+    assert.equal(session.getActiveToolNames().includes("lsp_query"), true);
+  } finally {
+    await session.dispose();
+    await services.modelRuntime.dispose?.();
+  }
+});

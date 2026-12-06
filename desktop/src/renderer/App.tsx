@@ -3,6 +3,7 @@ import { AlertCircle, AlertTriangle, RefreshCw, X } from "lucide-react";
 import { ChatModeView } from "./components/ChatModeView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
+import type { WorkspaceTrustStatus } from "@shared/protocol";
 import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
 import { orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
@@ -33,6 +34,9 @@ const ShortcutCheatsheetModal = React.lazy(() =>
 const CommandPalette = React.lazy(() =>
   import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
 );
+const WorkspaceTrustModal = React.lazy(() =>
+  import("./components/WorkspaceTrustModal").then((m) => ({ default: m.WorkspaceTrustModal }))
+);
 
 const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "customize"] as const;
 type RouteKey = (typeof ROUTE_ORDER)[number];
@@ -59,6 +63,9 @@ export const App: React.FC = () => {
   const applyProjectBoundLayoutPreset = useDesktopStore((s) => s.applyProjectBoundLayoutPreset);
 
   const [draggingSidebar, setDraggingSidebar] = useState(false);
+  const [trustPromptStatus, setTrustPromptStatus] = useState<WorkspaceTrustStatus | null>(null);
+  const [trustSubmitting, setTrustSubmitting] = useState(false);
+  const dismissedUntrustedCwdsRef = useRef<Set<string>>(new Set());
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0
       ? window.innerWidth
@@ -88,6 +95,30 @@ export const App: React.FC = () => {
   useEffect(() => {
     void initDesktop();
   }, [initDesktop]);
+
+  useEffect(() => {
+    const cleanCwd = typeof cwd === "string" ? cwd.trim() : "";
+    if (!cleanCwd) return;
+    let cancelled = false;
+    const api = getDesktopClient();
+    if (typeof api.workspaceTrustStatus !== "function") return;
+    void api
+      .workspaceTrustStatus({ cwd: cleanCwd })
+      .then((res) => {
+        if (cancelled) return;
+        if (res && res.hasExecutableConfig && !res.trusted && !dismissedUntrustedCwdsRef.current.has(res.cwd)) {
+          setTrustPromptStatus(res);
+        } else {
+          setTrustPromptStatus(null);
+        }
+      })
+      .catch(() => {
+        // catch-ok: 信任探针异常时不阻塞工作台首屏渲染。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cwd]);
 
   // 响应系统托盘等主进程下发的跨端导航/操作指令
   useEffect(() => {
@@ -445,6 +476,28 @@ export const App: React.FC = () => {
         {commandPaletteOpen ? <CommandPalette /> : null}
         {shortcutCheatsheetOpen ? <ShortcutCheatsheetModal /> : null}
         {settingsOpen ? <SettingsModal /> : null}
+        {trustPromptStatus ? (
+          <WorkspaceTrustModal
+            locale={locale}
+            status={trustPromptStatus}
+            submitting={trustSubmitting}
+            onKeepRestricted={() => {
+              dismissedUntrustedCwdsRef.current.add(trustPromptStatus.cwd);
+              setTrustPromptStatus(null);
+            }}
+            onTrust={() => {
+              if (trustSubmitting) return;
+              setTrustSubmitting(true);
+              void getDesktopClient()
+                .workspaceTrustSet({ cwd: trustPromptStatus.cwd, trusted: true })
+                .then(() => {
+                  dismissedUntrustedCwdsRef.current.delete(trustPromptStatus.cwd);
+                  setTrustPromptStatus(null);
+                })
+                .finally(() => setTrustSubmitting(false));
+            }}
+          />
+        ) : null}
       </Suspense>
     </div>
   );

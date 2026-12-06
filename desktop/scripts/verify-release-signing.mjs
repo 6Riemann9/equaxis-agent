@@ -768,6 +768,10 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
     ["APPLE_ID", "缺少 APPLE_ID 公证凭据变量"],
     ["APPLE_API_KEY", "缺少 APPLE_API_KEY 公证凭据变量"],
     ["--mode signing-gate", "缺少 --mode signing-gate 正式 tag 签名硬门禁分流检查"],
+    ["Get-AuthenticodeSignature", "缺少 Windows 安装包产物级 Get-AuthenticodeSignature 验证"],
+    ["codesign --verify", "缺少 macOS 产物级 codesign --verify 验证"],
+    ["xcrun stapler validate", "缺少 macOS 公证凭证 xcrun stapler validate 验证"],
+    ["--require-signed", "缺少稳定发布态 --require-signed 门禁参数"],
     ["--prerelease", "缺少预发布 --prerelease 标记处理"],
     ["latest*.yml", "缺少 latest*.yml 更新元数据收集"],
     ["*.blockmap", "缺少 *.blockmap 增量差分文件收集"],
@@ -780,6 +784,10 @@ export function verifyReleaseWorkflowConfig(workflowYamlText) {
     ["id-token: write", "缺少 job 级 OIDC id-token: write 权限"],
     ["attestations: write", "缺少 job 级 attestations: write 权限"]
   ];
+
+  if (/gh\s+release\s+upload[^\n]*--clobber/.test(workflowYamlText)) {
+    errors.push("release.yml 禁止在 gh release upload 中使用 --clobber 覆盖已发布资产");
+  }
 
   for (const [needle, msg] of requiredSnippets) {
     if (!workflowYamlText.includes(needle)) {
@@ -954,6 +962,138 @@ export function verifyReleaseArtifactsDirectory({
   };
 }
 
+function isValidIsoDateString(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const parsed = new Date(`${dateStr}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === dateStr;
+}
+
+/**
+ * 解析并校验 CHANGELOG.md 与目标发布 Tag / 清单版本的一致性，防止预发布静默回退旧核心版本。
+ * @param {{ changelogText: string; tag?: string | null; manifestVersion?: string | null }} options
+ */
+export function verifyChangelogForTag({ changelogText, tag = null, manifestVersion = null } = {}) {
+  if (typeof changelogText !== "string" || !changelogText.trim()) {
+    throw new Error("CHANGELOG.md 内容为空");
+  }
+
+  const lines = changelogText.split(/\r?\n/);
+  const sections = [];
+  let current = null;
+  for (const line of lines) {
+    const headingMatch = /^## \[([^\]]+)\](.*)$/.exec(line);
+    if (headingMatch) {
+      if (current) {
+        current.body = current.bodyLines.join("\n").trim();
+        sections.push(current);
+      }
+      const ver = headingMatch[1].trim();
+      const tail = headingMatch[2] ?? "";
+      const dateMatch = /^\s+-\s+(\d{4}-\d{2}-\d{2})(?:\s|$)/.exec(tail);
+      const date = dateMatch && isValidIsoDateString(dateMatch[1]) ? dateMatch[1] : null;
+      current = { version: ver, date, hasDate: Boolean(date), bodyLines: [], body: "" };
+      continue;
+    }
+    if (current) {
+      current.bodyLines.push(line);
+    }
+  }
+  if (current) {
+    current.body = current.bodyLines.join("\n").trim();
+    sections.push(current);
+  }
+
+  const normalizedTag = typeof tag === "string" ? tag.trim() : "";
+  const normalizedManifest = typeof manifestVersion === "string" ? manifestVersion.trim() : "";
+
+  if (normalizedTag) {
+    const parsed = parseReleaseTag(normalizedTag);
+    if (!parsed.valid) {
+      throw new Error(`发布 Tag 格式非法: "${normalizedTag}"`);
+    }
+
+    if (parsed.isStable) {
+      if (normalizedManifest && parsed.fullVersion !== normalizedManifest) {
+        throw new Error(`稳定发布 Tag (${normalizedTag}) 与清单版本 (${normalizedManifest}) 不一致`);
+      }
+      const exact = sections.find((s) => s.version === parsed.fullVersion);
+      if (!exact) {
+        throw new Error(`CHANGELOG.md 缺少稳定发布版本 [${parsed.fullVersion}] 章节`);
+      }
+      if (!exact.hasDate) {
+        throw new Error(`CHANGELOG.md 版本 [${parsed.fullVersion}] 必须包含合法日期 (## [${parsed.fullVersion}] - YYYY-MM-DD)`);
+      }
+      if (!exact.body) {
+        throw new Error(`CHANGELOG.md 版本 [${parsed.fullVersion}] 发布说明正文为空`);
+      }
+      return {
+        matchedVersion: exact.version,
+        date: exact.date,
+        isFallbackToCore: false,
+        notesHeading: `${exact.version} - ${exact.date}`,
+        notesBody: exact.body
+      };
+    }
+
+    const exactPre = sections.find((s) => s.version === parsed.fullVersion);
+    if (exactPre) {
+      if (!exactPre.body) {
+        throw new Error(`CHANGELOG.md 预发布版本 [${parsed.fullVersion}] 正文为空`);
+      }
+      return {
+        matchedVersion: exactPre.version,
+        date: exactPre.date,
+        isFallbackToCore: false,
+        notesHeading: exactPre.date ? `${exactPre.version} - ${exactPre.date}` : exactPre.version,
+        notesBody: exactPre.body
+      };
+    }
+
+    if (normalizedManifest && parsed.coreVersion !== normalizedManifest) {
+      throw new Error(
+        `预发布 Tag (${normalizedTag}) 核心版本 ${parsed.coreVersion} 与当前清单版本 ${normalizedManifest} 不一致，拒绝回退旧版 CHANGELOG`
+      );
+    }
+    const coreEntry = sections.find((s) => s.version === parsed.coreVersion);
+    if (!coreEntry) {
+      throw new Error(
+        `CHANGELOG.md 既无 [${parsed.fullVersion}] 也无当前周期核心版本 [${parsed.coreVersion}]，禁止误用旧版变更说明`
+      );
+    }
+    if (!coreEntry.body) {
+      throw new Error(`CHANGELOG.md 核心版本 [${parsed.coreVersion}] 正文为空`);
+    }
+    return {
+      matchedVersion: coreEntry.version,
+      date: coreEntry.date,
+      isFallbackToCore: true,
+      notesHeading: `${parsed.fullVersion} (${parsed.coreVersion})`,
+      notesBody: coreEntry.body
+    };
+  }
+
+  if (!normalizedManifest) {
+    throw new Error("校验 CHANGELOG.md 时必须提供 tag 或 manifestVersion");
+  }
+  const entry = sections.find((s) => s.version === normalizedManifest);
+  if (!entry) {
+    throw new Error(`CHANGELOG.md 缺少当前版本 [${normalizedManifest}] 章节`);
+  }
+  if (!entry.hasDate) {
+    throw new Error(`CHANGELOG.md 版本 [${normalizedManifest}] 必须包含合法日期 (## [${normalizedManifest}] - YYYY-MM-DD)`);
+  }
+  if (!entry.body) {
+    throw new Error(`CHANGELOG.md 版本 [${normalizedManifest}] 正文为空`);
+  }
+  return {
+    matchedVersion: entry.version,
+    date: entry.date,
+    isFallbackToCore: false,
+    notesHeading: `${entry.version} - ${entry.date}`,
+    notesBody: entry.body
+  };
+}
+
 function assertTagMatchesManifestVersion(rawTag, manifestVersion) {
   const parsed = parseReleaseTag(rawTag);
   if (!parsed.valid) {
@@ -1026,6 +1166,19 @@ export function runReleaseSigningVerification({
     assertTagMatchesManifestVersion(normalizedTag, desktopVersion);
   }
 
+  const changelogPath = path.join(repoRoot, "CHANGELOG.md");
+  let changelogReport = null;
+  if (fs.existsSync(changelogPath) || path.resolve(repoRoot) === defaultRepoRoot) {
+    if (!fs.existsSync(changelogPath)) {
+      throw new Error(`缺少 CHANGELOG.md: ${changelogPath}`);
+    }
+    changelogReport = verifyChangelogForTag({
+      changelogText: fs.readFileSync(changelogPath, "utf8"),
+      tag: normalizedTag || null,
+      manifestVersion: desktopVersion
+    });
+  }
+
   const buildReport = verifyDesktopBuildConfig(
     desktopPkg,
     { owner: "6Riemann9", repo: "equaxis-agent" },
@@ -1061,6 +1214,7 @@ export function runReleaseSigningVerification({
     mode,
     version: desktopVersion,
     tag: normalizedTag || null,
+    changelog: changelogReport,
     build: buildReport,
     release: releaseReport,
     signingGate: normalizedTag ? evaluateSigningGate({ tag: normalizedTag, platform, env }) : null

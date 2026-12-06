@@ -23,6 +23,19 @@ export {
   validateEquaxisConfig
 };
 
+const CONFIG_LAYERS_CACHE = new Map();
+const MAX_CONFIG_CACHE_ENTRIES = 32;
+
+function statFingerprint(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    // catch-ok: 配置文件缺失或不可访问时按 missing 指纹处理，跳过缓存误命中。
+    return "missing";
+  }
+}
+
 function parseJson(filePath) {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -48,21 +61,42 @@ function readOptionalJson(cwd, relativePath) {
  *   which caches per process and reads different env vars per platform)
  */
 export function loadEquaxisConfigLayers(cwd, options = {}) {
+  const resolvedCwd = path.resolve(cwd);
   const globalPath = options.globalConfigPath ?? globalEquaxisConfigPath();
+  const projectPath = path.join(resolvedCwd, UNIFIED_CONFIG_FILE);
+  const bundledPath = path.join(ownPackageRoot(import.meta.url), UNIFIED_CONFIG_FILE);
+  const legacyRelPath = path.join(resolvedCwd, LEGACY_RELIABILITY_FILE);
+  const legacyMemPath = path.join(resolvedCwd, LEGACY_MEMORY_FILE);
+
+  const cacheKey = [
+    resolvedCwd,
+    globalPath,
+    statFingerprint(globalPath),
+    statFingerprint(projectPath),
+    statFingerprint(bundledPath),
+    statFingerprint(legacyRelPath),
+    statFingerprint(legacyMemPath)
+  ].join("|");
+
+  const cached = CONFIG_LAYERS_CACHE.get(cacheKey);
+  if (cached) {
+    CONFIG_LAYERS_CACHE.delete(cacheKey);
+    CONFIG_LAYERS_CACHE.set(cacheKey, cached);
+    return structuredClone(cached);
+  }
+
   const globalCustom = fs.existsSync(globalPath) ? parseJson(globalPath) : {};
-  const projectPath = path.join(cwd, UNIFIED_CONFIG_FILE);
   const projectCustom = fs.existsSync(projectPath)
     ? parseJson(projectPath)
     : {
-        reliability: readOptionalJson(cwd, LEGACY_RELIABILITY_FILE),
-        memory: readOptionalJson(cwd, LEGACY_MEMORY_FILE)
+        reliability: readOptionalJson(resolvedCwd, LEGACY_RELIABILITY_FILE),
+        memory: readOptionalJson(resolvedCwd, LEGACY_MEMORY_FILE)
       };
   // The bundled package config (.pi/equaxis.json inside the installed
   // package) carries installation defaults such as runtime.profile=full. For
   // global installs serving a data-only workspace, the workspace's own
   // .pi/equaxis.json is the PROJECT layer — without the bundled layer in
   // between, those installation defaults would silently drop out.
-  const bundledPath = path.join(ownPackageRoot(import.meta.url), UNIFIED_CONFIG_FILE);
   const sameAsProject = path.resolve(bundledPath) === path.resolve(projectPath);
   const bundledCustom = !sameAsProject && fs.existsSync(bundledPath) ? parseJson(bundledPath) : {};
   const bundledMigrated = migrateEquaxisConfig(bundledCustom ?? {}, bundledPath);
@@ -78,7 +112,7 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
     ),
     projectPath
   );
-  return {
+  const result = {
     defaults: DEFAULT_EQUAXIS_CONFIG,
     bundled: bundledCustom,
     global: globalCustom,
@@ -88,6 +122,13 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
     globalPath,
     projectPath
   };
+  CONFIG_LAYERS_CACHE.set(cacheKey, result);
+  while (CONFIG_LAYERS_CACHE.size > MAX_CONFIG_CACHE_ENTRIES) {
+    const oldestKey = CONFIG_LAYERS_CACHE.keys().next().value;
+    if (oldestKey === undefined) break;
+    CONFIG_LAYERS_CACHE.delete(oldestKey);
+  }
+  return structuredClone(result);
 }
 
 export function loadEquaxisConfig(cwd) {

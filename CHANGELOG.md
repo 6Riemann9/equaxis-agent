@@ -2,7 +2,7 @@
 
 All notable changes to Equaxis are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow [SemVer](https://semver.org/).
 
-## [1.5.0] — 可用性稳定化：CLI 凭据与子命令治理、审批/权限硬化、Windows 进程/沙箱与更新可靠性
+## [1.5.0] - 2026-12-06 — 可用性稳定化：CLI 凭据与子命令治理、审批/权限硬化、Windows 进程/沙箱与更新可靠性
 
 ### CLI 凭据对齐、本地子命令与一键更新/初始化
 - **CLI 凭据与 `PI_CODING_AGENT_DIR` 统一（`scripts/equaxis.mjs`、`src/cli-subcommands.mjs`、`docs/PROVIDER.md`）**：未显式设定 `PI_CODING_AGENT_DIR` 时与 Equaxis Desktop 对齐使用默认用户代理目录（`<home>/.pi/agent`），已设定时一致透传；修复仅检查 4 个环境变量导致的 `"no provider key found"` 误报，改为优先按 `defaultMain?.provider` 调用 `hasCredentials`，并全面兼容 `/login` 写入的 `auth.json`、`PI_CODING_AGENT_DIR/auth.json`、项目 `.pi/auth.json`、`models.json` 及主流 Provider Key 环境变量。
@@ -19,6 +19,13 @@ All notable changes to Equaxis are documented here. Format follows [Keep a Chang
 - **Playwright 真实 Electron 7 大稳定性场景（`desktop/tests/e2e/electron-resilience-m5.spec.ts`、`desktop/tests/e2e/mock-agent-cli.mjs`）**：新增断流恢复、后端崩溃（Exit 17 + stderr 可见）、中止失败不锁死 UI、快速切会话隔离、中途切换权限模式、IME 回车防误发与退出清理零残留端到端测试；同步修复 `AgentBridge` 传入 `loadPiModule` 绕过 `ManagedPiRpcClient` 的回归与 `selectSession`/`setSplitSessionId` 用空磁盘结果覆写内存对话的缺陷。
 - **超大文件模块化拆分与行数棘轮（`scripts/check-file-size.mjs`、`scripts/file-size-baseline.json`）**：将 `src/hub-daemon.mjs`（3729→338 行）、`desktop/src/main/agent-bridge.ts`（2476→698 行）与 `desktop/src/main/desktop-runtime.ts`（2349→701 行）拆分为内聚子模块并保持导出兼容与全仓行数棘轮约束。
 - **协议单一事实源构建期打包（`desktop/scripts/protocol-alias.mjs`、`desktop/src/main/{teleport-service,settings/hooks}.ts`）**：通过 esbuild alias 与 `.d.ts` 类型声明将 `#protocol/teleport` 与 `#protocol/hooks-schema` 直接静态编译内联，彻底移除 `FALLBACK_SECRET_RULES`、`createRequire`/`importRepoModule` 动态探测及手工校验兜底副本，并在 `npm run check` 全量启用 `--strict-lockfile`、错误可见性与文件行数棘轮门禁。
+
+### Multi-Agent Swarm、CLI/TUI 2.0、Desktop 沙箱重构与发版工程闭环
+- **Multi-Agent Swarm 与持久化任务清单（PR #121 / Todos & Swarm）**：新增 Swarm 协作消息板、工作树隔离/Diff/合并与桌面端 `swarm*` / `tasks*` RPC 领域面板，支撑多智能体协作编排与状态持久化。
+- **Pi 运行时升级至 `1.8.0` 与版本协同机制（PR #128, #130）**：锁定对齐 `@earendil-works/pi-{coding-agent,ai,tui}` 至 `1.8.0`，新增 `scripts/bump-pi.mjs` 半自动升级与契约区间校验工具。
+- **CLI / TUI 2.0 界面与 Windows Terminal 标题守卫（`src/tui/equaxis-terminal-title.mjs`、`scripts/equaxis.mjs`）**：焕新 CLI/TUI 2.0 品牌与配色布局，根治 Windows Terminal 标签页显示 `pi` 问题并修复跨目录查找项目根误命中宿主配置的边界。
+- **Equaxis Desktop 独立沙箱协议与交互体验打磨**：新增 `desktop/src/main/mcp-sandbox-protocol.ts`（`equaxis-sandbox://` 协议）彻底清零 MCP App 沙箱 CSP 控制台报错；上线四时段自适应欢迎语与防连撞轮换（`welcome-copy.ts`、`useDayPeriod.ts`）以及完整自动更新通道/安装重启闭环（`updater-channel.ts`、`updater-installer.ts`、`systemInstallUpdate`）。
+- **发版工程化、三端版本对齐与签名门禁加固**：新增统一版本递增工具 `scripts/bump-version.mjs`（`npm run release:bump`）对齐根包、桌面端与 Rust 核心至 `1.5.0`；收紧 `CHANGELOG.md` / Tag 强一致门禁（`verifyChangelogForTag`），按平台与架构裁剪 macOS universal 冗余原生 prebuild，并在 `.github/workflows/release.yml` 补全产物级签名/公证校验、`--require-signed`、npm OIDC 发布与防 `--clobber` 覆盖保护。
 
 ## [1.0.0] — 三端版本统一、桌面工作台全栈演进、Windows AppContainer 断网与 1.0 发行工程化
 

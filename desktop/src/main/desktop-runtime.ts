@@ -26,6 +26,7 @@ import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-ru
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
 import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
 import { EquaxisServices } from "./equaxis-services.js";
+import { getDesktopWorkspaceTrustStatus, setDesktopWorkspaceTrust } from "./workspace-trust-service.js";
 import { NativeClient } from "./native-client.js";
 import type { NotificationTestTarget } from "./notifications-service.js";
 import { PreviewManager } from "./preview-manager.js";
@@ -93,7 +94,8 @@ export class DesktopRuntime implements DesktopRpcApi {
       appVersion,
       settingsFile: this.paths.settingsFile,
       autoUpdaterOptions: options.autoUpdaterOptions,
-      legacyFetchImpl: options.notificationFetchImpl
+      legacyFetchImpl: options.notificationFetchImpl,
+      updaterInstallDeps: options.updaterInstallDeps
     });
 
     this.nativeClient = new NativeClient({ desktopRoot: this.desktopRoot, repoRoot: this.repoRoot });
@@ -653,6 +655,20 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async systemDownloadUpdate(params?: { channel?: "stable" | "beta"; requireSha256?: boolean; baseFilePath?: string }): Promise<P.UpdateDownloadResult> {
     return await this.updateController.downloadUpdate(params);
+  }
+
+  async systemInstallUpdate(params?: { channel?: "stable" | "beta" }): Promise<P.UpdateInstallResult> {
+    return await this.updateController.installUpdate(params);
+  }
+
+  async workspaceTrustStatus(params?: { cwd?: string }): Promise<P.WorkspaceTrustStatus> {
+    const target = params?.cwd ? this.workspaceAuth.assertAuthorizedWorkspace(params.cwd) : this.workspaceAuth.getActiveWorkspaceCwd();
+    return getDesktopWorkspaceTrustStatus(target, { settingsFile: this.paths.settingsFile });
+  }
+
+  async workspaceTrustSet(params: { cwd: string; trusted: boolean }): Promise<P.WorkspaceTrustStatus> {
+    const target = this.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+    return setDesktopWorkspaceTrust(target, Boolean(params.trusted), { settingsFile: this.paths.settingsFile });
   }
 
   async invokeRpc(method: string, params: unknown): Promise<unknown> {

@@ -333,6 +333,11 @@ export function registerHarnessCommands(pi, deps) {
     handler: async (args, ctx) => {
       const cwd = getWorkspace();
       const tokens = args.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0 && ctx?.mode === "tui" && ctx?.hasUI && typeof ctx.ui?.custom === "function") {
+        const { openModelsCenterOverlay } = await import("../tui/models-center.mjs");
+        await openModelsCenterOverlay(ctx, pi);
+        return;
+      }
       const { loadEquaxisConfigLayers } = await import("../equaxis-config.mjs");
       const { applyModelSlot, describeProviderModels, listModelSlots } = await import("../model-slots.mjs");
       const {

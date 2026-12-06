@@ -519,8 +519,8 @@ export function applyModelSlot({
       ? path.join(path.resolve(cwd), ".pi", "settings.json")
       : resolveUserPiSettingsPath(homeDir, env);
     const settings = readPiSettingsSafe(settingsPath) ?? {};
-    let next = setAtPath(settings, slot.providerKey, clear ? undefined : provider);
-    next = setAtPath(next, slot.modelKey, clear ? undefined : model);
+    let next = setAtPath(settings, slot.providerKey, clear ? undefined : provider, { pruneEmptyParents: false });
+    next = setAtPath(next, slot.modelKey, clear ? undefined : model, { pruneEmptyParents: false });
     writeLayerFile(settingsPath, next);
     return {
       slot: slotId,
@@ -542,8 +542,8 @@ export function applyModelSlot({
   // discipline config-edit.mjs uses.
   const filePath = layers.projectPath;
   const current = layers.project ?? {};
-  let next = setAtPath(current, slot.providerKey, clear ? undefined : provider);
-  next = setAtPath(next, slot.modelKey, clear ? undefined : model);
+  let next = setAtPath(current, slot.providerKey, clear ? undefined : provider, { pruneEmptyParents: false });
+  next = setAtPath(next, slot.modelKey, clear ? undefined : model, { pruneEmptyParents: false });
   const candidate = mergeConfig(DEFAULT_EQUAXIS_CONFIG, migrateEquaxisConfig(next ?? {}, filePath) ?? {});
   validateEquaxisConfig(candidate, filePath);
   writeLayerFile(filePath, next);

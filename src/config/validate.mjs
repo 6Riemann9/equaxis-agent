@@ -227,6 +227,15 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     assertNumber(config.memory.segmentation.threshold, configPath, "memory.segmentation.threshold", 0, 1);
     assertInteger(config.memory.segmentation.maxSegmentChars, configPath, "memory.segmentation.maxSegmentChars", 100, 100_000);
   }
+  if (config.memory.sideQuery !== undefined) {
+    assertRecord(config.memory.sideQuery, configPath, "memory.sideQuery");
+    assertBoolean(config.memory.sideQuery.enabled, configPath, "memory.sideQuery.enabled");
+    for (const field of ["provider", "model"]) {
+      if (config.memory.sideQuery[field] !== undefined && (typeof config.memory.sideQuery[field] !== "string" || config.memory.sideQuery[field].includes("\0"))) {
+        throw configError(configPath, `memory.sideQuery.${field}`, "must be a string");
+      }
+    }
+  }
 
   assertRecord(config.skills, configPath, "skills");
   assertBoolean(config.skills.enabled, configPath, "skills.enabled");
@@ -454,8 +463,8 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     // 兼容 mergeConfig 浅合并导致的局部覆写：仅补齐缺失字段，不修改冻结对象
     if (!Object.isFrozen(piCfg)) {
       if (piCfg.enabled === undefined) piCfg.enabled = true;
-      if (piCfg.mode === undefined) piCfg.mode = "warn";
-      if (piCfg.minSeverity === undefined) piCfg.minSeverity = "medium";
+      if (piCfg.mode === undefined) piCfg.mode = "block";
+      if (piCfg.minSeverity === undefined) piCfg.minSeverity = "high";
     }
   }
 
@@ -532,6 +541,29 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
         if (config.swarm.worker[field] !== undefined && (typeof config.swarm.worker[field] !== "string" || config.swarm.worker[field].includes("\0"))) {
           throw configError(configPath, `swarm.worker.${field}`, "must be a string");
         }
+      }
+    }
+  }
+
+  // 校验 TUI 外观样式、主题与外部扩展白名单配置
+  if (config.ui !== undefined) {
+    assertRecord(config.ui, configPath, "ui");
+    if (config.ui.builtinTui !== undefined) {
+      assertBoolean(config.ui.builtinTui, configPath, "ui.builtinTui");
+    }
+    if (config.ui.style !== undefined && !["rounded", "minimal"].includes(config.ui.style)) {
+      throw configError(configPath, "ui.style", "must be rounded or minimal");
+    }
+    if (config.ui.toolCards !== undefined) {
+      assertBoolean(config.ui.toolCards, configPath, "ui.toolCards");
+    }
+    if (config.ui.theme !== undefined && (typeof config.ui.theme !== "string" || config.ui.theme.includes("\0"))) {
+      throw configError(configPath, "ui.theme", "must be a string");
+    }
+    if (config.ui.externalExtensions !== undefined) {
+      assertNonEmptyStringArray(config.ui.externalExtensions, configPath, "ui.externalExtensions");
+      if (config.ui.externalExtensions.some((item) => item.includes("\0"))) {
+        throw configError(configPath, "ui.externalExtensions", "must not contain null bytes");
       }
     }
   }

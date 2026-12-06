@@ -233,14 +233,15 @@ test("generate-sbom.mjs --verify intercepts tampered hashes, versions, dangling 
 test("generate-sbom enforces tri-manifest and lockfile version alignment", (t) => {
   const fixtureRepo = makeTempDir(t, "equaxis-sbom-align-");
   copyManifestFixtureRepo(fixtureRepo);
+  const expectedVersion = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8")).version;
 
   // 未篡改前对齐校验通过
-  assert.equal(assertTriManifestVersionAlignment(fixtureRepo).version, "1.0.0");
+  assert.equal(assertTriManifestVersionAlignment(fixtureRepo).version, expectedVersion);
 
   // 修改 Cargo.toml 版本制造漂移
   const cargoTomlPath = path.join(fixtureRepo, "crates", "equaxis-native", "Cargo.toml");
   const originalCargo = fs.readFileSync(cargoTomlPath, "utf8");
-  fs.writeFileSync(cargoTomlPath, originalCargo.replace('version = "1.0.0"', 'version = "1.0.1"'));
+  fs.writeFileSync(cargoTomlPath, originalCargo.replace(/^version\s*=\s*"[^"]+"/m, 'version = "99.0.1"'));
   assert.throws(
     () => generateSbomDocument({ repoRoot: fixtureRepo, target: "npm" }),
     /三端清单版本未对齐/

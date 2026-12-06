@@ -58,7 +58,8 @@ const api: EquaxisDesktopApi = {
       return null;
     }
   },
-  systemFlashAttention: () => ipcRenderer.invoke("equaxis:systemFlashAttention")
+  systemFlashAttention: () => ipcRenderer.invoke("equaxis:systemFlashAttention"),
+  registerMcpSandboxDoc: (html) => ipcRenderer.invoke("equaxis:registerMcpSandboxDoc", html)
 };
 
 contextBridge.exposeInMainWorld("equaxis", api);

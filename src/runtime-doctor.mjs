@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { createFileMemoryPort } from "#memory";
 import {
-  createBasicRuntimeChecks,
   createDoctorRegistry,
   formatDoctorReport,
   resolveOtlpConfig,
@@ -13,15 +12,13 @@ import {
 import { detectCurrentSandbox } from "#sandbox/probe";
 import { describeProcessCleanup } from "#sandbox/process-tree";
 import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
-import { loadEquaxisConfig } from "./equaxis-config.mjs";
-import { checkExtensionContracts, readInstalledPiVersion } from "./extension-compat.mjs";
+import { checkExtensionContracts } from "./extension-compat.mjs";
 import { hasCredentials } from "./model-slots.mjs";
 import { resolveCliHomeDir } from "./cli-subcommands.mjs";
 import { discoverProtocolAdapters, summarizeProtocolAdapters } from "./protocol-adapters.mjs";
-import { isRuntimeProfile, profileExtensionSelection } from "./runtime-profiles.mjs";
-import { ownPackageRoot, resolveRuntimeRoot } from "./runtime-root.mjs";
+import { buildPreflightContext, createPreflightProbes, runStartupPreflight } from "./startup-preflight.mjs";
 
-export { formatDoctorReport };
+export { formatDoctorReport, runStartupPreflight };
 
 const ENV_PROVIDER_KEYS = [
   "DEEPSEEK_API_KEY",
@@ -100,140 +97,10 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
 }
 
 function buildContext(options = {}) {
-  const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
-  const cwd = path.resolve(options.cwd ?? projectRoot);
-  const env = options.env ?? process.env;
-  const packageRoot = ownPackageRoot(import.meta.url);
-  const runtimeRoot = options.runtimeRoot
-    ? path.resolve(options.runtimeRoot)
-    : resolveRuntimeRoot(projectRoot, packageRoot);
-  const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
-  const nodeVersion = options.nodeVersion ?? process.versions.node;
-  const piVersion =
-    options.piVersion ??
-    readInstalledPiVersion(runtimeRoot) ??
-    readInstalledPiVersion(packageRoot);
-
   return {
-    projectRoot,
-    cwd,
-    env,
-    packageRoot,
-    runtimeRoot,
-    spawnSyncImpl,
-    nodeVersion,
-    piVersion,
-    piEntryOverride: options.piEntry,
-    preloadedUnifiedConfig: options.unifiedConfig ?? null,
-    unifiedConfig: null,
-    extensionContracts: null
+    ...buildPreflightContext(options),
+    spawnSyncImpl: options.spawnSyncImpl ?? spawnSync
   };
-}
-
-function registerPreflightProbes(registry, ctx) {
-  for (const probe of createBasicRuntimeChecks()) {
-    registry.register(probe.id, probe.name, probe.checkFn, probe.category);
-  }
-
-  registry.register(
-    "runtime-files",
-    "Runtime files",
-    (c) => {
-      const missing = [];
-      if (!fs.existsSync(path.join(c.runtimeRoot, ".pi", "extensions", "contracts.json"))) {
-        missing.push(".pi/extensions/contracts.json");
-      }
-      for (const pkg of ["protocol", "sandbox", "observability", "memory"]) {
-        if (!fs.existsSync(path.join(c.packageRoot, "packages", pkg, "index.mjs"))) {
-          missing.push(`packages/${pkg}/index.mjs`);
-        }
-      }
-      return {
-        ok: missing.length === 0,
-        detail: missing.length === 0 ? "contracts and core packages present" : `missing: ${missing.join(", ")}`
-      };
-    },
-    "runtime"
-  );
-
-  registry.register(
-    "unified-config",
-    "Unified config",
-    (c) => {
-      c.unifiedConfig = c.preloadedUnifiedConfig ?? loadEquaxisConfig(c.projectRoot);
-      return {
-        ok: true,
-        detail: `schema=${c.unifiedConfig.schemaVersion}; profile=${c.unifiedConfig.runtime?.profile}; mode=${c.unifiedConfig.reliability?.mode}`
-      };
-    },
-    "config"
-  );
-
-  registry.register(
-    "runtime-profile",
-    "Runtime profile",
-    (c) => {
-      if (!c.unifiedConfig) return { ok: false, detail: "skipped because unified config failed" };
-      const profile = c.unifiedConfig.runtime?.profile;
-      if (!isRuntimeProfile(profile)) {
-        return { ok: false, detail: `unknown profile: ${String(profile)}` };
-      }
-      const selection = profileExtensionSelection(profile, c.unifiedConfig.extensions ?? {});
-      const detail =
-        selection === null
-          ? `${profile} (no Equaxis extensions loaded)`
-          : `${profile} (${selection.enabled.length ? selection.enabled.join(", ") : "all manifest extensions"})`;
-      return { ok: true, detail };
-    },
-    "runtime"
-  );
-
-  registry.register(
-    "extension-contracts",
-    "Extension contracts",
-    (c) => {
-      if (!c.unifiedConfig) return { ok: false, detail: "skipped because unified config failed" };
-      const manifestRel = c.unifiedConfig.extensions?.manifest ?? ".pi/extensions/contracts.json";
-      const report = checkExtensionContracts({
-        projectRoot: c.runtimeRoot,
-        manifestPath: path.resolve(c.runtimeRoot, manifestRel),
-        piVersion: c.piVersion
-      });
-      c.extensionContracts = report;
-      const warnings = report.warnings?.length ?? 0;
-      const detail = report.ok
-        ? `Pi ${report.piVersion ?? "unknown"}; ${report.contracts.length} contracts${warnings ? `; ${warnings} warnings` : ""}`
-        : report.errors.map((e) => e.message).join("; ");
-      return { ok: report.ok, detail };
-    },
-    "extensions"
-  );
-
-  registry.register(
-    "pi-dependency",
-    "Pi dependency",
-    (c) => {
-      const piEntry =
-        c.piEntryOverride ??
-        path.join(c.runtimeRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
-      const fallbackEntry = path.join(
-        c.packageRoot,
-        "node_modules",
-        "@earendil-works",
-        "pi-coding-agent",
-        "dist",
-        "cli.js"
-      );
-      const present = Boolean(c.piVersion) && (fs.existsSync(piEntry) || fs.existsSync(fallbackEntry));
-      return {
-        ok: present,
-        detail: present ? `installed (${c.piVersion})` : "run npm install"
-      };
-    },
-    "runtime"
-  );
-
-  void ctx;
 }
 
 /**
@@ -242,7 +109,9 @@ function registerPreflightProbes(registry, ctx) {
 export function createEquaxisDoctorRegistry(options = {}) {
   const registry = createDoctorRegistry();
   const ctx = buildContext(options);
-  registerPreflightProbes(registry, ctx);
+  for (const probe of createPreflightProbes()) {
+    registry.register(probe.id, probe.name, probe.checkFn, probe.category);
+  }
 
   registry.register(
     "provider-credentials",
@@ -368,22 +237,47 @@ export function createEquaxisDoctorRegistry(options = {}) {
     "observability"
   );
 
-  return { registry, ctx };
-}
+  registry.register(
+    "project-auth-leak",
+    "Workspace plaintext credentials",
+    ({ cwd, projectRoot }) => {
+      const safeCwd = path.resolve(cwd || process.cwd());
+      const roots = Array.from(new Set([safeCwd, path.resolve(projectRoot || safeCwd)]));
+      const candidates = [
+        path.join(".pi", "auth.json"),
+        path.join(".equaxis", "credentials", "openai.key")
+      ];
+      const leaked = [];
+      for (const root of roots) {
+        for (const rel of candidates) {
+          const full = path.join(root, rel);
+          try {
+            if (fs.existsSync(full) && fs.statSync(full).isFile() && fs.statSync(full).size > 0) {
+              const raw = fs.readFileSync(full, "utf8").trim();
+              if (raw && raw !== "{}") {
+                leaked.push(rel.replace(/\\/g, "/"));
+              }
+            }
+          } catch {
+            // catch-ok: 无法读取的文件不误报泄漏，由常规权限检查处理。
+          }
+        }
+      }
+      if (leaked.length > 0) {
+        return {
+          ok: false,
+          detail: `HIGH RISK: plaintext credential file in workspace (${leaked.join(", ")}); move to ~/.pi/agent/auth.json and rotate keys`
+        };
+      }
+      return {
+        ok: true,
+        detail: "no workspace-local plaintext auth files detected"
+      };
+    },
+    "credentials"
+  );
 
-/**
- * 同步启动预检（仅检查 Node、工作区、核心包与扩展契约、统一配置、Pi 依赖）。
- */
-export function runStartupPreflight(options = {}) {
-  const registry = createDoctorRegistry();
-  const ctx = buildContext(options);
-  registerPreflightProbes(registry, ctx);
-  const report = registry.runAll(ctx);
-  return {
-    ...report,
-    unifiedConfig: ctx.unifiedConfig,
-    extensionContracts: ctx.extensionContracts
-  };
+  return { registry, ctx };
 }
 
 /**

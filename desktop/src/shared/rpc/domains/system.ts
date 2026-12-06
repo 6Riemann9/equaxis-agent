@@ -8,7 +8,9 @@ import type {
   NotificationDispatchResult,
   SshHostEntry,
   UpdateCheckResult,
-  UpdateDownloadResult
+  UpdateDownloadResult,
+  UpdateInstallResult,
+  WorkspaceTrustStatus
 } from "../../protocol.js";
 
 /** 系统启动、工作区切换、SSH 主机、后台任务、增量游标、通知与更新检查领域 RPC 方法列表 */
@@ -21,6 +23,9 @@ export const SYSTEM_RPC_METHODS = [
   "notificationsTest",
   "systemCheckUpdates",
   "systemDownloadUpdate",
+  "systemInstallUpdate",
+  "workspaceTrustStatus",
+  "workspaceTrustSet",
   "backgroundTasksSnapshot",
   "backgroundApprovalResolve",
   "agentEventsDelta"
@@ -67,6 +72,25 @@ export interface SystemRpcSchema {
       baseFilePath?: string;
     };
     result: UpdateDownloadResult;
+  };
+  systemInstallUpdate: {
+    params?: {
+      channel?: "stable" | "beta";
+    };
+    result: UpdateInstallResult;
+  };
+  workspaceTrustStatus: {
+    params?: {
+      cwd?: string;
+    };
+    result: WorkspaceTrustStatus;
+  };
+  workspaceTrustSet: {
+    params: {
+      cwd: string;
+      trusted: boolean;
+    };
+    result: WorkspaceTrustStatus;
   };
   backgroundTasksSnapshot: {
     params?: {

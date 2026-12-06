@@ -114,6 +114,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "swarm",
     label: "Swarm Control",
+    defaultActive: false,
     description:
       "Coordinate multi-agent swarm workers sharing a message board: status, models, add (single/pool/tasks/fork/worktree), model (in-place hot switch), kill (guarded against unmerged worktree), title, diff, and conflict-prechecked merge.",
     promptSnippet: "Manage Equaxis swarm workers, models, and worktrees",
@@ -248,6 +249,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "post_message",
     label: "Post Board Message",
+    defaultActive: false,
     description: "Post a message onto the shared swarm board. Mention peers with @name or @all to wake them like a doorbell.",
     promptSnippet: "Post a message to the swarm board",
     parameters: Type.Object({
@@ -271,6 +273,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "read_board",
     label: "Read Board",
+    defaultActive: false,
     description: "Read swarm message board entries oldest first (supports since cursor or explicit seqs).",
     promptSnippet: "Read the swarm message board",
     parameters: Type.Object({
@@ -290,6 +293,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "swarm_wait",
     label: "Swarm Wait",
+    defaultActive: false,
     description: "Park cleanly until a board message arrives after `since` (zero-token wait). Set mentions_only=false to listen to all posts.",
     promptSnippet: "Wait for swarm board notifications",
     parameters: Type.Object({
@@ -356,6 +360,57 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
         const res = await swarmClient.setTitle({ swarmId: envSwarmId, title: nextTitle });
         broadcastOverview(ctx, (res as { overview?: SwarmOverviewView }).overview);
         ctx.ui.notify(`Swarm title updated to: ${nextTitle}`, "info");
+        return;
+      }
+
+      if (!trimmed && (ctx as { mode?: string }).mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
+        // 路由级懒加载 Swarm 协同浮层，确保扩展注册阶段零额外开销
+        const { SwarmOverlayPanel } = await import("../../src/tui/swarm-panel.mjs");
+        const fetchSnapshot = async () => {
+          const [ovRes, boardRes] = await Promise.all([
+            swarmClient.overview(envSwarmId),
+            swarmClient.readBoard({ swarmId: envSwarmId, limit: 50 }).catch(() => ({ messages: [] }))
+          ]);
+          const overview = (ovRes as { overview?: SwarmOverviewView & { recentBoard?: unknown[] } }).overview;
+          broadcastOverview(ctx, overview);
+          const board = Array.isArray((boardRes as { messages?: unknown[] })?.messages)
+            ? (boardRes as { messages: unknown[] }).messages
+            : (overview?.recentBoard ?? []);
+          return { overview, board };
+        };
+        const initial = await fetchSnapshot();
+        await ctx.ui.custom<void>(
+          (tui, theme, _keybindings, done) =>
+            new SwarmOverlayPanel({
+              overview: initial.overview,
+              board: initial.board,
+              swarmId: envSwarmId,
+              theme,
+              done,
+              requestRender: () => tui.requestRender(),
+              onRefresh: fetchSnapshot,
+              onSendMessage: async (text: string) => {
+                const postRes = await swarmClient.post({ swarmId: envSwarmId, agent: envAgent, text });
+                broadcastBoardMessage(ctx, envSwarmId, postRes.message);
+                const snap = await fetchSnapshot();
+                return { ...snap, wokeAgents: postRes.wokeAgents };
+              },
+              onWakeWorker: async (workerName: string) => {
+                const postRes = await swarmClient.post({
+                  swarmId: envSwarmId,
+                  agent: envAgent,
+                  text: `@${workerName} 请恢复当前协同任务并汇报进展`
+                });
+                broadcastBoardMessage(ctx, envSwarmId, postRes.message);
+                return await fetchSnapshot();
+              },
+              onKillWorker: async (workerName: string, force: boolean) => {
+                await swarmClient.kill({ swarmId: envSwarmId, callerAgent: envAgent, name: workerName, force });
+                return await fetchSnapshot();
+              }
+            }),
+          { overlay: true, overlayOptions: { anchor: "center", width: "86%", minWidth: 64, maxHeight: "85%" } }
+        );
         return;
       }
 

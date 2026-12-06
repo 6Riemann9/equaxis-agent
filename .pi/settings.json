@@ -1,5 +1,7 @@
 {
   "defaultThinkingLevel": "off",
+  "quietStartup": "header",
+  "fullscreenExitOutput": "resume-hint",
   "compaction": {
     "enabled": true,
     "reserveTokens": 100000,

@@ -255,16 +255,16 @@ test("release command fails the package contents gate when .pi files are missing
   assert.ok(packStep.detail.includes(".pi/equaxis.json"));
 });
 
-test("package version 1.0.0 matches desktop and Rust native manifest without setup-python.mjs", () => {
+test("package version 1.5.0 matches desktop and Rust native manifest without setup-python.mjs", () => {
   const repoRoot = path.resolve(import.meta.dirname, "..");
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
   const cargoToml = fs.readFileSync(path.join(repoRoot, "crates", "equaxis-native", "Cargo.toml"), "utf8");
   const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 
-  assert.equal(rootPkg.version, "1.0.0");
-  assert.equal(desktopPkg.version, "1.0.0");
-  assert.equal(cargoVersion, "1.0.0");
+  assert.equal(rootPkg.version, "1.5.0");
+  assert.equal(desktopPkg.version, "1.5.0");
+  assert.equal(cargoVersion, "1.5.0");
   assert.equal(rootPkg.scripts?.["equaxis:minimal"], "node scripts/equaxis.mjs --profile minimal");
   assert.equal(rootPkg.scripts?.["equaxis:full"], "node scripts/equaxis.mjs --profile full");
   assert.equal(rootPkg.scripts?.["eval:bench"], "node scripts/eval-benchmark.mjs");

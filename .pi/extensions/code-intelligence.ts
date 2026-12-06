@@ -249,6 +249,7 @@ export default function codeIntelligenceExtension(
   pi.registerTool({
     name: "lsp_query",
     label: "LSP Query",
+    defaultActive: false,
     description:
       "Query a lazy workspace+language persistent LSP session (TS/JS, Rust, Python) for definition, references, hover, symbols, or diagnostics.",
     promptSnippet: "Query persistent LSP for definition, references, hover, symbols, or diagnostics",

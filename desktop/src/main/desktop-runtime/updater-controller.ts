@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { UpdateCheckResult, UpdateDownloadResult } from "../../shared/protocol.js";
+import type { UpdateCheckResult, UpdateDownloadResult, UpdateInstallResult } from "../../shared/protocol.js";
 import {
   AutoUpdaterError,
   DEFAULT_GITHUB_OWNER,
@@ -11,6 +11,11 @@ import {
   type UpdateCheckResult as AutoUpdaterCheckResult
 } from "../auto-updater.js";
 import { checkDesktopUpdates, type NotificationDispatchDeps } from "../notifications-service.js";
+import {
+  executeStagedUpdateInstall,
+  type StagedUpdateRecord,
+  type UpdaterInstallDeps
+} from "../updater-installer.js";
 import type { EquaxisAutoUpdaterOptions } from "./types.js";
 
 export function readDesktopPackageVersion(desktopRoot: string): string {
@@ -28,28 +33,32 @@ export function readDesktopPackageVersion(desktopRoot: string): string {
       err instanceof Error ? err.message : String(err)
     );
   }
-  return "1.0.0";
+  return "1.5.0";
 }
 
 export class DesktopUpdateController {
   private readonly autoUpdaters = new Map<UpdateChannel, EquaxisAutoUpdater>();
   private readonly cachedUpdateChecks = new Map<UpdateChannel, AutoUpdaterCheckResult>();
+  private readonly stagedDownloads = new Map<UpdateChannel, StagedUpdateRecord>();
   private lastCheckedUpdateChannel: UpdateChannel = "stable";
   private readonly appVersion: string;
   private readonly settingsFile: string;
   private readonly autoUpdaterOptions?: Partial<EquaxisAutoUpdaterOptions>;
   private readonly legacyFetchImpl?: NotificationDispatchDeps["fetchImpl"];
+  private readonly updaterInstallDeps?: UpdaterInstallDeps;
 
   constructor(params: {
     appVersion: string;
     settingsFile: string;
     autoUpdaterOptions?: Partial<EquaxisAutoUpdaterOptions>;
     legacyFetchImpl?: NotificationDispatchDeps["fetchImpl"];
+    updaterInstallDeps?: UpdaterInstallDeps;
   }) {
     this.appVersion = params.appVersion;
     this.settingsFile = params.settingsFile;
     this.autoUpdaterOptions = params.autoUpdaterOptions;
     this.legacyFetchImpl = params.legacyFetchImpl;
+    this.updaterInstallDeps = params.updaterInstallDeps;
     if (params.autoUpdaterOptions?.channel !== undefined) {
       try {
         this.lastCheckedUpdateChannel = normalizeUpdateChannel(params.autoUpdaterOptions.channel);
@@ -110,6 +119,7 @@ export class DesktopUpdateController {
 
       const owner = this.autoUpdaterOptions?.owner ?? DEFAULT_GITHUB_OWNER;
       const repo = this.autoUpdaterOptions?.repo ?? DEFAULT_GITHUB_REPO;
+      const hasArtifact = Boolean(result.artifact.url);
       const tag = result.latestVersion.startsWith("v")
         ? result.latestVersion
         : `v${result.latestVersion}`;
@@ -119,16 +129,19 @@ export class DesktopUpdateController {
         currentVersion: result.currentVersion,
         latestVersion: result.latestVersion,
         hasUpdate: result.updateAvailable,
-        releaseUrl: `https://github.com/${owner}/${repo}/releases/tag/${tag}`,
+        releaseUrl:
+          hasArtifact || result.updateAvailable
+            ? `https://github.com/${owner}/${repo}/releases/tag/${tag}`
+            : `https://github.com/${owner}/${repo}/releases`,
         ...(result.releaseDate
           ? { publishedAt: result.releaseDate, releaseDate: result.releaseDate }
           : {}),
         checkedAt,
         channel: result.channel,
-        artifactUrl: result.artifactUrl,
-        artifactName: result.artifact.url,
+        ...(result.artifactUrl ? { artifactUrl: result.artifactUrl } : {}),
+        ...(result.artifact.url ? { artifactName: result.artifact.url } : {}),
         blockmapAvailable: Boolean(result.blockmapUrl),
-        expectedSha512Base64: result.expectedSha512Base64,
+        ...(result.expectedSha512Base64 ? { expectedSha512Base64: result.expectedSha512Base64 } : {}),
         ...(result.expectedSha256Hex
           ? { expectedSha256Hex: result.expectedSha256Hex }
           : {})
@@ -173,6 +186,14 @@ export class DesktopUpdateController {
         ...(params?.baseFilePath ? { baseFilePath: params.baseFilePath } : {}),
         ...(params?.requireSha256 !== undefined ? { requireSha256: params.requireSha256 } : {})
       });
+      this.stagedDownloads.set(channel, {
+        version: downloaded.version,
+        channel: downloaded.channel,
+        filePath: downloaded.filePath,
+        byteLength: downloaded.byteLength,
+        sha256Hex: downloaded.sha256Hex,
+        sha512Base64: downloaded.sha512Base64
+      });
       return {
         ok: true,
         version: downloaded.version,
@@ -186,6 +207,7 @@ export class DesktopUpdateController {
         downloadedBytes: downloaded.downloadedBytes
       };
     } catch (err) {
+      this.stagedDownloads.delete(channel);
       return {
         ok: false,
         version: latestVersion,
@@ -197,6 +219,48 @@ export class DesktopUpdateController {
         differentialUsed: false,
         reusedBytes: 0,
         downloadedBytes: 0,
+        error: this.formatAutoUpdaterError(err)
+      };
+    }
+  }
+
+  async installUpdate(params?: { channel?: "stable" | "beta" }): Promise<UpdateInstallResult> {
+    let channel: UpdateChannel = this.lastCheckedUpdateChannel;
+    let staged: StagedUpdateRecord | undefined;
+    try {
+      channel = normalizeUpdateChannel(
+        params?.channel ??
+          this.autoUpdaterOptions?.channel ??
+          this.lastCheckedUpdateChannel ??
+          "stable"
+      );
+      staged = this.stagedDownloads.get(channel);
+      if (!staged) {
+        return {
+          ok: false,
+          version: "",
+          channel,
+          filePath: "",
+          launched: false,
+          willQuit: false,
+          error: "[ERR_STAGED_UPDATE_MISSING] 当前尚未下载并校验更新安装包，请先下载后再安装升级"
+        };
+      }
+      const downloadDir =
+        this.autoUpdaterOptions?.downloadDir ?? path.join(path.dirname(this.settingsFile), "updates");
+      return executeStagedUpdateInstall({
+        record: staged,
+        downloadDir,
+        deps: this.updaterInstallDeps
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        version: staged?.version ?? "",
+        channel,
+        filePath: staged?.filePath ?? "",
+        launched: false,
+        willQuit: false,
         error: this.formatAutoUpdaterError(err)
       };
     }
