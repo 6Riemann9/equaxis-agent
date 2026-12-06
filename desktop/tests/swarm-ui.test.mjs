@@ -75,6 +75,12 @@ async function loadCompiledModules() {
               'export { SwarmRosterList } from "./src/renderer/components/swarm/SwarmRosterList.tsx";',
               'export { SwarmBoardFeed } from "./src/renderer/components/swarm/SwarmBoardFeed.tsx";',
               'export { SwarmWorktreeDrawer } from "./src/renderer/components/swarm/SwarmWorktreeDrawer.tsx";',
+              'export { PixelBeeAvatar, getBeeVisualProfile } from "./src/renderer/components/swarm/PixelBeeAvatar.tsx";',
+              'export { SwarmHiveGraph } from "./src/renderer/components/swarm/SwarmHiveGraph.tsx";',
+              'export { SwarmMessageActionBanner, SwarmWorkerSessionBanner, isSwarmToolName } from "./src/renderer/components/swarm/SwarmLaunchCard.tsx";',
+              'export { SidebarSwarmBucket } from "./src/renderer/components/sidebar/SidebarSwarmBucket.tsx";',
+              'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession } from "./src/renderer/lib/swarm-sessions.ts";',
+              'export { buildSidebarProjectGroups } from "./src/renderer/lib/sidebar-projects.ts";',
               'export { computeDropTarget, getZoneLabel } from "./src/renderer/lib/pane-drop-target.ts";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
               'export { createSwarmSlice } from "./src/renderer/store/slices/swarm-slice.ts";',
@@ -271,14 +277,29 @@ test("800 行基线棘轮与关键文件行数限制全部严格达标", () => {
     ["desktop/src/renderer/store/slices/swarm-slice.ts", 240],
     ["desktop/src/renderer/lib/pane-drop-target.ts", 220],
     ["desktop/src/renderer/components/SwarmOverviewPane.tsx", 350],
+    ["desktop/src/renderer/components/SessionSidebar.tsx", 800],
+    ["desktop/src/renderer/components/ComposerBox.tsx", 800],
+    ["desktop/src/renderer/components/swarm/PixelBeeAvatar.tsx", 800],
+    ["desktop/src/renderer/components/swarm/SwarmHiveGraph.tsx", 800],
+    ["desktop/src/renderer/components/swarm/SwarmLaunchCard.tsx", 800],
     ["desktop/src/renderer/components/swarm/SwarmRosterList.tsx", 800],
+    ["desktop/src/renderer/components/swarm/SwarmPlanSection.tsx", 800],
     ["desktop/src/renderer/components/swarm/SwarmBoardFeed.tsx", 800],
-    ["desktop/src/renderer/components/swarm/SwarmWorktreeDrawer.tsx", 800]
+    ["desktop/src/renderer/components/swarm/SwarmWorktreeDrawer.tsx", 800],
+    ["desktop/src/renderer/components/sidebar/SidebarSwarmBucket.tsx", 800],
+    ["desktop/src/renderer/components/workspace/WorkspaceRightMenu.tsx", 800],
+    ["desktop/src/renderer/lib/swarm-sessions.ts", 800]
   ];
   for (const [relPath, maxLimit] of limits) {
     const lines = readLinesCount(relPath);
     assert.ok(lines > 0 && lines < maxLimit, `${relPath} (${lines}) 必须在 1..${maxLimit - 1} 行以内`);
   }
+
+  const rightMenuSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "workspace", "WorkspaceRightMenu.tsx"),
+    "utf8"
+  );
+  assert.equal(/<select[\s>]/i.test(rightMenuSrc), false, "WorkspaceRightMenu 严禁使用原生 <select>");
 
   const sizeReport = checkFileSizes({
     repoRoot,
@@ -666,4 +687,169 @@ test("useDesktopStore swarm-slice 实时消费 swarm_updated / swarm_board_messa
       globalThis.window = prevWindow;
     }
   }
+});
+
+test("PixelBeeAvatar 差异化视觉、SwarmHiveGraph 蜂巢视图、SwarmLaunchCard 与侧边栏 Swarm 子会话隔离", async () => {
+  const { uiMod } = await loadCompiledModules();
+  const {
+    PixelBeeAvatar,
+    getBeeVisualProfile,
+    SwarmOverviewPane,
+    SwarmMessageActionBanner,
+    SwarmWorkerSessionBanner,
+    isSwarmToolName,
+    SidebarSwarmBucket,
+    parseSwarmWorkerSession,
+    findSessionForSwarmWorker,
+    buildSidebarProjectGroups
+  } = uiMod;
+
+  // 1. Coordinator 为皇冠蜂王，同组连号 Worker 颜色/配饰均不相同
+  const queen = getBeeVisualProfile("coordinator");
+  assert.equal(queen.isQueen, true);
+  assert.equal(queen.accessory, "crown");
+  assert.equal(queen.paletteId, "queen");
+
+  const beeNames = ["snake-engine-1", "snake-engine-2", "snake-visual-1", "snake-audio-1", "verifier"];
+  const profiles = beeNames.map((n) => getBeeVisualProfile(n));
+  assert.notEqual(profiles[0].paletteId, profiles[1].paletteId);
+  assert.notEqual(profiles[0].accessory, profiles[1].accessory);
+  assert.ok(new Set(profiles.map((p) => `${p.paletteId}:${p.accessory}`)).size >= 4);
+
+  const killedBeeHtml = renderToStaticMarkup(
+    React.createElement(PixelBeeAvatar, { name: "verifier", state: "killed", size: 24, framed: true })
+  );
+  assert.match(killedBeeHtml, /data-testid="pixel-bee-verifier"/);
+  assert.match(killedBeeHtml, /grayscale/);
+
+  // 2. 蜂巢关系图与团队协调者卡片 SSR 验证
+  const graphHtml = renderToStaticMarkup(
+    React.createElement(SwarmOverviewPane, {
+      overview: makeSampleSwarm(),
+      locale: "zh",
+      initialTab: "graph"
+    })
+  );
+  assert.match(graphHtml, /data-testid="swarm-hive-graph"/);
+  assert.match(graphHtml, /data-testid="swarm-graph-mode-hive"/);
+  assert.match(graphHtml, /data-testid="pixel-bee-coordinator"/);
+  assert.match(graphHtml, /<polygon /);
+
+  // 3. 对话流「打开 Swarm UI」直达卡片与子会话顶部防迷路条
+  assert.equal(isSwarmToolName("swarm"), true);
+  assert.equal(isSwarmToolName("swarm_wait"), true);
+  assert.equal(isSwarmToolName("read"), false);
+
+  const launchHtml = renderToStaticMarkup(
+    React.createElement(SwarmMessageActionBanner, {
+      isZh: true,
+      tools: [
+        {
+          id: "t-swarm-1",
+          name: "swarm",
+          status: "done",
+          argsSummary: '{"action":"add","swarmId":"swarm-wave2-demo","name":"snake-engine-1"}'
+        }
+      ]
+    })
+  );
+  assert.match(launchHtml, /data-testid="chat-swarm-launch-card"/);
+  assert.match(launchHtml, /data-testid="chat-open-swarm-ui-btn"/);
+  assert.match(launchHtml, /打开 Swarm UI/);
+
+  const parsedWorker = parseSwarmWorkerSession({
+    id: "sess-bee-1",
+    name: 'You are "snake-visual-2" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+    firstMessage: 'You are "snake-visual-2" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).'
+  });
+  assert.deepEqual(parsedWorker, {
+    workerName: "snake-visual-2",
+    swarmId: "default",
+    parent: "coordinator",
+    depth: 1
+  });
+
+  const workerBannerHtml = renderToStaticMarkup(
+    React.createElement(SwarmWorkerSessionBanner, {
+      parsed: parsedWorker,
+      returnTarget: {
+        id: "main-sess-1",
+        path: "/tmp/main.jsonl",
+        cwd: repoRoot,
+        createdAt: "2026-12-06T00:00:00Z",
+        updatedAt: "2026-12-06T00:10:00Z"
+      },
+      isZh: true,
+      onReturnMain: () => {}
+    })
+  );
+  assert.match(workerBannerHtml, /data-testid="swarm-worker-session-banner"/);
+  assert.match(workerBannerHtml, /@snake-visual-2/);
+  assert.match(workerBannerHtml, /data-testid="swarm-worker-return-main-btn"/);
+
+  // 4. 侧边栏过滤隔离 Swarm Worker 会话并收敛进 SidebarSwarmBucket
+  const mixedSessions = [
+    {
+      id: "main-sess-1",
+      path: path.join(repoRoot, ".pi/s-main.jsonl"),
+      cwd: repoRoot,
+      name: "帮我开swarm做一个高端的贪吃蛇",
+      firstMessage: "帮我开swarm做一个高端的贪吃蛇",
+      createdAt: "2026-12-06T00:00:00Z",
+      updatedAt: "2026-12-06T00:20:00Z",
+      isRunning: false
+    },
+    {
+      id: "swarm-default-snake-visual-2",
+      path: path.join(repoRoot, ".pi/s-bee1.jsonl"),
+      cwd: repoRoot,
+      name: 'You are "snake-visual-2" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+      firstMessage: 'You are "snake-visual-2" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+      createdAt: "2026-12-06T00:01:00Z",
+      updatedAt: "2026-12-06T00:19:00Z",
+      isRunning: true
+    }
+  ];
+  const groups = buildSidebarProjectGroups({
+    registeredProjects: [
+      { id: "proj-1", path: repoRoot, name: "equaxis-agent", exists: true, pinned: false, lastOpenedAt: Date.now() }
+    ],
+    sessions: mixedSessions,
+    activeCwd: repoRoot,
+    sessionGroupBy: "project",
+    isZh: true
+  });
+  assert.equal(groups[0]?.items.length, 1);
+  assert.equal(groups[0]?.items[0]?.id, "main-sess-1");
+  assert.equal(groups[0]?.totalCount, 1);
+  assert.equal(groups[0]?.swarmItems?.length, 1);
+  assert.equal(groups[0]?.swarmRunningCount, 1);
+  assert.equal(
+    findSessionForSwarmWorker(mixedSessions, { name: "snake-visual-2" }, "default")?.id,
+    "swarm-default-snake-visual-2"
+  );
+
+  const bucketClosedHtml = renderToStaticMarkup(
+    React.createElement(SidebarSwarmBucket, {
+      groupKey: "proj-1",
+      swarmItems: groups[0].swarmItems,
+      activeSessionId: "main-sess-1",
+      isZh: true,
+      onSelectSession: () => {}
+    })
+  );
+  assert.match(bucketClosedHtml, /data-testid="sidebar-swarm-bucket-proj-1"/);
+  assert.equal(bucketClosedHtml.includes("sidebar-swarm-item-"), false, "默认应折叠不直接展开");
+
+  const bucketOpenHtml = renderToStaticMarkup(
+    React.createElement(SidebarSwarmBucket, {
+      groupKey: "proj-1",
+      swarmItems: groups[0].swarmItems,
+      activeSessionId: "swarm-default-snake-visual-2",
+      isZh: true,
+      onSelectSession: () => {}
+    })
+  );
+  assert.match(bucketOpenHtml, /data-testid="sidebar-swarm-item-swarm-default-snake-visual-2"/);
+  assert.match(bucketOpenHtml, /@snake-visual-2/);
 });

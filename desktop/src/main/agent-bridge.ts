@@ -437,6 +437,7 @@ export class AgentBridge {
     permissionMode: PermissionMode;
     reviewComments?: InlineReviewComment[];
     images?: PromptImageAttachment[];
+    streamingBehavior?: "steer" | "followUp";
     model?: { provider: string; modelId: string };
     thinkingLevel?: string;
     executionEnv?: ExecutionEnv;

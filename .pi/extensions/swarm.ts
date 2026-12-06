@@ -299,17 +299,29 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
       timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 300000, description: "Wait timeout in ms" })),
       swarmId: Type.Optional(Type.String({ description: "Swarm namespace id" }))
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const swarmClient = ensureClient(ctx);
       const swarmId = params.swarmId?.trim() || envSwarmId;
-      const res = await swarmClient.wait({
-        swarmId,
-        agent: envAgent,
-        since: params.since,
-        mentionsOnly: params.mentions_only ?? true,
-        block: params.block ?? true,
-        timeoutMs: params.timeoutMs
-      });
+      let res: unknown;
+      try {
+        res = await swarmClient.wait(
+          {
+            swarmId,
+            agent: envAgent,
+            since: params.since,
+            mentionsOnly: params.mentions_only ?? true,
+            block: params.block ?? true,
+            timeoutMs: params.timeoutMs
+          },
+          { signal }
+        );
+      } catch (err) {
+        if (signal?.aborted || (err && typeof err === "object" && (err as { name?: string }).name === "AbortError")) {
+          const abortedPayload = { ok: true, aborted: true, swarmId, messages: [] };
+          return textResult(abortedPayload, abortedPayload);
+        }
+        throw err;
+      }
       if (ctx?.ui) {
         const ov = await swarmClient.overview(swarmId).catch(() => null);
         if (ov?.overview) broadcastOverview(ctx, ov.overview as SwarmOverviewView);
@@ -327,6 +339,40 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
       await ensureClient(ctx).recordUsage({ swarmId: envSwarmId, agent: envAgent, costUsd: costTotal });
     } catch {
       // catch-ok: Swarm 成本上报失败不得中断 Pi 正常回合结算
+    }
+  });
+
+  pi.registerCommand?.("swarm", {
+    description: "Inspect Equaxis Swarm overview/workers or update swarm title: [status] | title <name>",
+    handler: async (args, ctx) => {
+      const swarmClient = ensureClient(ctx);
+      const trimmed = args.trim();
+      if (trimmed.toLowerCase().startsWith("title ")) {
+        const nextTitle = trimmed.slice(6).trim();
+        if (!nextTitle) {
+          ctx.ui.notify("Usage: /swarm title <new title>", "warning");
+          return;
+        }
+        const res = await swarmClient.setTitle({ swarmId: envSwarmId, title: nextTitle });
+        broadcastOverview(ctx, (res as { overview?: SwarmOverviewView }).overview);
+        ctx.ui.notify(`Swarm title updated to: ${nextTitle}`, "info");
+        return;
+      }
+
+      const ov = await swarmClient.overview(envSwarmId);
+      const overview = (ov as { overview?: SwarmOverviewView & { headSeq?: number; totalCostUsd?: number } }).overview;
+      broadcastOverview(ctx, overview);
+      const workers = overview?.workers ?? [];
+      const activeCount = workers.filter((w) => w.state === "working" || w.state === "waiting").length;
+      const summary = overview
+        ? `Swarm "${overview.title || overview.swarmId}": ${activeCount}/${workers.length} active, headSeq #${overview.headSeq ?? 0}`
+        : `Swarm "${envSwarmId}" ready.`;
+      ctx.ui.notify(
+        trimmed && trimmed.toLowerCase() !== "status"
+          ? `${summary} — Send "/swarm ${trimmed}" in chat to dispatch worker bees.`
+          : summary,
+        "info"
+      );
     }
   });
 

@@ -662,3 +662,67 @@ await manager.startForeground({ handleSignals: true });
   );
   assert.equal(childrenDead, true, "Hub /stop must terminate all managed session process trees");
 });
+
+test("sendPromptRpcWithAutoSteer 在运行中自动补充 steer 重试，且 requestJson 支持 AbortSignal 立即中断长请求", async (t) => {
+  const { sendPromptRpcWithAutoSteer } = await import("../src/hub-daemon/rpc-helpers.mjs");
+  const { requestJson } = await import("../src/hub-daemon/http-utils.mjs");
+
+  // 1. 当 isCurrentlyRunning=false 但底层返回 already processing 错误时自动以 steer 重试一次
+  const sentPayloads = [];
+  const resAutoRetry = await sendPromptRpcWithAutoSteer(
+    async (payload) => {
+      sentPayloads.push(payload);
+      if (!payload.streamingBehavior) {
+        return {
+          success: false,
+          error: "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+        };
+      }
+      return { success: true, data: { disposition: "steered" } };
+    },
+    { message: "请补充异常处理" },
+    false
+  );
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(sentPayloads[0].streamingBehavior, undefined);
+  assert.equal(sentPayloads[1].streamingBehavior, "steer");
+  assert.equal(resAutoRetry.streamingBehavior, "steer");
+  assert.equal(resAutoRetry.resp.success, true);
+
+  // 2. 已知运行中时首包即直接附带 steer
+  const runningPayloads = [];
+  await sendPromptRpcWithAutoSteer(
+    async (payload) => {
+      runningPayloads.push(payload);
+      return { success: true, data: { disposition: "steered" } };
+    },
+    { message: "继续" },
+    true
+  );
+  assert.equal(runningPayloads.length, 1);
+  assert.equal(runningPayloads[0].streamingBehavior, "steer");
+
+  // 3. requestJson 在阻塞响应期间触发 AbortSignal 应立即以 AbortError 退出
+  const server = http.createServer((_req, _res) => {
+    // 模拟 swarm_wait 阻塞长连接不立即返回
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address();
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 40);
+
+  await assert.rejects(
+    () =>
+      requestJson({
+        host: "127.0.0.1",
+        port: addr.port,
+        method: "POST",
+        reqPath: "/swarms/wait",
+        body: { since: 1 },
+        timeoutMs: 30_000,
+        signal: ac.signal
+      }),
+    (err) => err?.name === "AbortError"
+  );
+});

@@ -337,7 +337,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await expect(panel).toContainText(/持有端：CLI|Holder:\s*CLI/);
       await expect(window.getByTestId("teleport-seq-badge")).toContainText("seq #1");
       await expect(window.getByTestId("teleport-command-text")).toContainText(
-        `equaxis teleport ${sessionId} --to cli`
+        new RegExp(`(?:equaxis|node\\s+.+scripts[\\\\/]equaxis\\.mjs"?) teleport ${sessionId} --to cli`)
       );
       await expect(window.getByTestId("teleport-notice")).toContainText(/已接力至 CLI|Teleported/);
       await expect(window.getByTestId("teleport-release-btn")).toBeEnabled();

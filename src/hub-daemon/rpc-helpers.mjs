@@ -173,3 +173,30 @@ export function parseEquaxisStatusPayload(statusKey, statusText) {
   }
   return { kind: "ignored" };
 }
+
+/** 判断错误信息是否源于 Pi RPC 在运行中拒绝无 streamingBehavior 的并发 prompt */
+export function isAlreadyProcessingError(errOrMsg) {
+  const msg = errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg ?? "");
+  return /already processing|specify streamingBehavior/i.test(msg);
+}
+
+/**
+ * 通过底层 RPC 发送 prompt，并在后台已运行但未显式指定 `streamingBehavior` 时自动回退为 `"steer"` 重试一次。
+ */
+export async function sendPromptRpcWithAutoSteer(sendRpc, params, isCurrentlyRunning = false) {
+  let streamingBehavior = params?.streamingBehavior || (isCurrentlyRunning ? "steer" : undefined);
+  const basePayload = {
+    type: "prompt",
+    message: String(params?.message ?? ""),
+    ...(Array.isArray(params?.images) && params.images.length > 0 ? { images: params.images } : {})
+  };
+  let resp = await sendRpc({
+    ...basePayload,
+    ...(streamingBehavior ? { streamingBehavior } : {})
+  });
+  if (!resp.success && !streamingBehavior && isAlreadyProcessingError(resp.error)) {
+    streamingBehavior = "steer";
+    resp = await sendRpc({ ...basePayload, streamingBehavior });
+  }
+  return { resp, streamingBehavior };
+}

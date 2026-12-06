@@ -128,9 +128,17 @@ export function requestJson({
   reqPath = "/",
   token = null,
   body = undefined,
-  timeoutMs = 3000
+  timeoutMs = 3000,
+  signal = undefined
 }) {
   return new Promise((resolve, reject) => {
+    const createAbortError = () =>
+      Object.assign(new Error("Request aborted"), { name: "AbortError", code: "ABORT_ERR" });
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+
     const connectHost =
       host === "0.0.0.0" || host === "::" ? "127.0.0.1" : normalizeHostname(host);
     const hostHeader = `${formatHostForUrl(connectHost)}:${port}`;
@@ -146,6 +154,26 @@ export function requestJson({
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = String(Buffer.byteLength(payload));
     }
+
+    let settled = false;
+    let onAbort = null;
+    const cleanup = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const safeResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const safeReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
 
     const req = http.request(
       {
@@ -167,20 +195,30 @@ export function requestJson({
           } catch {
             json = null;
           }
-          resolve({
+          safeResolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
             text,
             json
           });
         });
+        res.on("error", safeReject);
       }
     );
+
+    onAbort = () => {
+      const err = createAbortError();
+      req.destroy(err);
+      safeReject(err);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     req.on("timeout", () => {
       req.destroy(new Error(`Request timeout after ${timeoutMs}ms (${method} ${reqPath})`));
     });
-    req.on("error", reject);
+    req.on("error", safeReject);
     if (payload !== null) req.write(payload);
     req.end();
   });

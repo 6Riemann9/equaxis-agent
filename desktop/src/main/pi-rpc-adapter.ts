@@ -995,21 +995,31 @@ export class PiRpcAdapter implements AgentBackend {
 
     const startSeqBefore = this.agentStartCounter;
     const settledSeqBefore = this.settledCounter;
+    let effectiveBehavior = params.streamingBehavior ?? (this.isRunning ? "steer" : undefined);
     try {
-      const disposition = await this.rpc.prompt(
-        params.message,
-        params.images,
-        params.streamingBehavior
-      );
-      if (disposition === "started") {
+      let disposition: string;
+      try {
+        disposition = await this.rpc.prompt(params.message, params.images, effectiveBehavior);
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        if (!effectiveBehavior && /already processing|specify streamingBehavior/i.test(firstMsg)) {
+          effectiveBehavior = "steer";
+          this.isRunning = true;
+          disposition = await this.rpc.prompt(params.message, params.images, effectiveBehavior);
+        } else {
+          throw firstErr;
+        }
+      }
+      if (disposition === "started" || Boolean(effectiveBehavior)) {
         const alreadySettled = this.settledCounter > settledSeqBefore;
         const alreadyStarted = this.agentStartCounter > startSeqBefore;
         if (alreadySettled) {
-          if (!alreadyStarted) {
+          if (!effectiveBehavior && !alreadyStarted) {
             this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
           }
-          this.isRunning = false;
-          this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+          if (!this.isRunning) {
+            this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+          }
         } else {
           this.isRunning = true;
           this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
@@ -1017,9 +1027,12 @@ export class PiRpcAdapter implements AgentBackend {
       }
       return { disposition };
     } catch (err) {
-      this.isRunning = false;
-      this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
       const raw = err instanceof Error ? err.message : String(err);
+      const alreadyBusy = /already processing|specify streamingBehavior/i.test(raw);
+      if (!alreadyBusy) {
+        this.isRunning = false;
+        this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+      }
       const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
       this.emit({ sessionId: this.sessionId, type: "error", message: formatted });
       throw new Error(formatted);

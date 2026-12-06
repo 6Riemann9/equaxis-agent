@@ -1175,6 +1175,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             : never
           : never;
         promptPrefix?: string;
+        streamingBehavior?: "steer" | "followUp";
       }
     ): Promise<boolean> => {
       flushPendingDeltas();
@@ -1206,6 +1207,10 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       }
 
       const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
+      const wasRunning = Boolean(
+        activeSessionRecord?.isRunning || get().streamingSessionIds.includes(sessionId!)
+      );
+      const streamingBehavior = opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
       const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
       const permissionMode = get().permissionMode;
       const displayText =
@@ -1276,6 +1281,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           permissionMode,
           reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
           ...(promptImages ? { images: promptImages } : {}),
+          ...(streamingBehavior ? { streamingBehavior } : {}),
           ...(activeModel
             ? { model: { provider: activeModel.provider, modelId: activeModel.id } }
             : {}),
@@ -1292,12 +1298,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
             text: reasonText,
             timestamp: Date.now()
           };
-          lastEventAtBySession.delete(sessionId!);
+          if (!wasRunning) lastEventAtBySession.delete(sessionId!);
           set((state) => {
-            const nextSessions = state.sessions.map((s) =>
-              s.id === sessionId ? { ...s, isRunning: false } : s
-            );
-            const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
+            const nextSessions = wasRunning
+              ? state.sessions
+              : state.sessions.map((s) => (s.id === sessionId ? { ...s, isRunning: false } : s));
+            const nextStreamingIds = wasRunning
+              ? state.streamingSessionIds
+              : removeStreamingId(state.streamingSessionIds, sessionId!);
             const cache = commitSessionCacheUpdate({
               state,
               sessionId: sessionId!,
@@ -1327,12 +1335,14 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
           text: reasonText,
           timestamp: Date.now()
         };
-        lastEventAtBySession.delete(sessionId!);
+        if (!wasRunning) lastEventAtBySession.delete(sessionId!);
         set((state) => {
-          const nextSessions = state.sessions.map((s) =>
-            s.id === sessionId ? { ...s, isRunning: false } : s
-          );
-          const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
+          const nextSessions = wasRunning
+            ? state.sessions
+            : state.sessions.map((s) => (s.id === sessionId ? { ...s, isRunning: false } : s));
+          const nextStreamingIds = wasRunning
+            ? state.streamingSessionIds
+            : removeStreamingId(state.streamingSessionIds, sessionId!);
           const cache = commitSessionCacheUpdate({
             state,
             sessionId: sessionId!,

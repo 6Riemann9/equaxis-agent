@@ -145,12 +145,140 @@ function mapTeleportError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+export interface TeleportCliPrefixOptions {
+  repoRoot?: string;
+  envPath?: string;
+  platform?: NodeJS.Platform;
+  existsSyncImpl?: (targetPath: string) => boolean;
+}
+
+/**
+ * 以零子进程方式扫描 PATH，探测全局命令（如 `equaxis`）是否已安装。
+ */
+export function isCommandInPath(
+  commandName: string,
+  options: Omit<TeleportCliPrefixOptions, "repoRoot"> = {}
+): boolean {
+  const trimmedName = commandName.trim();
+  if (!trimmedName) {
+    return false;
+  }
+  const platform = options.platform ?? process.platform;
+  const existsSyncImpl = options.existsSyncImpl ?? fs.existsSync;
+  const rawEnvPath = options.envPath ?? process.env.PATH ?? process.env.Path ?? "";
+  if (!rawEnvPath) {
+    return false;
+  }
+
+  const isWin = platform === "win32";
+  const delimiter = isWin ? ";" : ":";
+  const pathApi = isWin ? path.win32 : path.posix;
+  const candidates = isWin
+    ? [`${trimmedName}.cmd`, `${trimmedName}.exe`, `${trimmedName}.ps1`, `${trimmedName}.bat`, trimmedName]
+    : [trimmedName];
+
+  for (const segment of rawEnvPath.split(delimiter)) {
+    const dir = segment.replace(/^"+|"+$/g, "").trim();
+    if (!dir) {
+      continue;
+    }
+    for (const fileName of candidates) {
+      try {
+        if (existsSyncImpl(pathApi.join(dir, fileName))) {
+          return true;
+        }
+      } catch {
+        // catch-ok: PATH 目录不可读或无权限时跳过当前候选路径
+      }
+    }
+  }
+  return false;
+}
+
+function quoteCliScriptPath(scriptPath: string): string {
+  if (/[\s"'`$&|;<>()]/.test(scriptPath)) {
+    return `"${scriptPath.replaceAll('"', '\\"')}"`;
+  }
+  return scriptPath;
+}
+
+/**
+ * 解析跨端接力 CLI 命令前缀：
+ * 优先使用全局 `equaxis`；若本机未全局安装且能定位仓库 `scripts/equaxis.mjs`，
+ * 则智能回退为可直接执行的 `node <scriptPath>`。
+ */
+export function resolveTeleportCliPrefix(options: TeleportCliPrefixOptions = {}): string {
+  if (isCommandInPath("equaxis", options)) {
+    return "equaxis";
+  }
+
+  const platform = options.platform ?? process.platform;
+  const existsSyncImpl = options.existsSyncImpl ?? fs.existsSync;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+
+  let candidateRoot: string | null = null;
+  if (options.repoRoot !== undefined) {
+    candidateRoot = options.repoRoot.trim() || null;
+  } else {
+    const envRoot = process.env.EQUAXIS_REPO_ROOT?.trim();
+    if (envRoot) {
+      candidateRoot = envRoot;
+    } else {
+      const resolved = resolveRepoRoot();
+      candidateRoot = resolved && resolved.trim() ? resolved : null;
+    }
+  }
+
+  if (candidateRoot) {
+    const scriptPath = pathApi.join(candidateRoot, "scripts", "equaxis.mjs");
+    try {
+      if (existsSyncImpl(scriptPath)) {
+        return `node ${quoteCliScriptPath(scriptPath)}`;
+      }
+    } catch {
+      // catch-ok: 脚本存在性探测异常时回退为默认 CLI 命令名
+    }
+  }
+
+  return "equaxis";
+}
+
+function rewriteTeleportCommandPrefix(command: string, cliPrefix: string): string {
+  if (!cliPrefix || cliPrefix === "equaxis") {
+    return command;
+  }
+  if (command.startsWith("equaxis ")) {
+    return `${cliPrefix}${command.slice("equaxis".length)}`;
+  }
+  if (command === "equaxis") {
+    return cliPrefix;
+  }
+  return command;
+}
+
+function rewriteTeleportCommandsMap(
+  commands: Record<TeleportTarget, string>,
+  cliPrefix: string
+): Record<TeleportTarget, string> {
+  if (!cliPrefix || cliPrefix === "equaxis") {
+    return commands;
+  }
+  const rewritten: Partial<Record<TeleportTarget, string>> = {};
+  for (const [target, cmd] of Object.entries(commands) as Array<[TeleportTarget, string]>) {
+    rewritten[target] = rewriteTeleportCommandPrefix(cmd, cliPrefix);
+  }
+  return rewritten as Record<TeleportTarget, string>;
+}
+
 export interface TeleportServiceOptions {
   stateDir?: string;
   leaseMs?: number;
   now?: () => number;
   isPidAliveImpl?: (pid: number) => boolean;
   repoRoot?: string;
+  envPath?: string;
+  platform?: NodeJS.Platform;
+  existsSyncImpl?: (targetPath: string) => boolean;
 }
 
 /**
@@ -228,6 +356,10 @@ export class TeleportService {
   private readonly defaultLeaseMs: number;
   private readonly nowImpl: () => number;
   private readonly isPidAliveImpl: (pid: number) => boolean;
+  private readonly repoRoot?: string;
+  private readonly envPath?: string;
+  private readonly platform?: NodeJS.Platform;
+  private readonly existsSyncImpl?: (targetPath: string) => boolean;
 
   constructor(options: TeleportServiceOptions = {}) {
     this.stateDir = path.resolve(options.stateDir || resolveDefaultTeleportStateDir());
@@ -241,6 +373,19 @@ export class TeleportService {
     }
     this.nowImpl = options.now ?? Date.now;
     this.isPidAliveImpl = options.isPidAliveImpl ?? isPidAlive;
+    this.repoRoot = options.repoRoot;
+    this.envPath = options.envPath;
+    this.platform = options.platform;
+    this.existsSyncImpl = options.existsSyncImpl;
+  }
+
+  private resolveCliPrefix(): string {
+    return resolveTeleportCliPrefix({
+      repoRoot: this.repoRoot,
+      envPath: this.envPath,
+      platform: this.platform,
+      existsSyncImpl: this.existsSyncImpl
+    });
   }
 
   async getStatus(sessionId: string): Promise<TeleportLockState> {
@@ -314,8 +459,11 @@ export class TeleportService {
         now: this.nowImpl,
         isPidAliveImpl: this.isPidAliveImpl
       });
+      const cliPrefix = this.resolveCliPrefix();
       return {
         ...result,
+        command: rewriteTeleportCommandPrefix(result.command, cliPrefix),
+        commands: rewriteTeleportCommandsMap(result.commands, cliPrefix),
         code: "OK"
       };
     } catch (error) {
@@ -377,6 +525,7 @@ export class TeleportService {
       ) {
         const latest = error.lock ?? (await this.getStatus(sessionId));
         const effectiveCwd = cwd ?? latest.cwd;
+        const cliPrefix = this.resolveCliPrefix();
         return {
           ok: false,
           code: error.code as "TELEPORT_SEQ_CONFLICT" | "TELEPORT_LOCK_HELD",
@@ -388,17 +537,23 @@ export class TeleportService {
           expectedSeq,
           actualSeq: latest.seq,
           staleRecovered: false,
-          command: buildTeleportCommand({
-            sessionId,
-            to: target,
-            expectedSeq: latest.seq,
-            cwd: effectiveCwd
-          }),
-          commands: teleportProtocol.buildCommandsForAllTargets({
-            sessionId,
-            expectedSeq: latest.seq,
-            cwd: effectiveCwd
-          }),
+          command: rewriteTeleportCommandPrefix(
+            buildTeleportCommand({
+              sessionId,
+              to: target,
+              expectedSeq: latest.seq,
+              cwd: effectiveCwd
+            }),
+            cliPrefix
+          ),
+          commands: rewriteTeleportCommandsMap(
+            teleportProtocol.buildCommandsForAllTargets({
+              sessionId,
+              expectedSeq: latest.seq,
+              cwd: effectiveCwd
+            }),
+            cliPrefix
+          ),
           lock: latest
         };
       }
