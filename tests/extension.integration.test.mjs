@@ -15,7 +15,7 @@ import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-extension-it-"));
+const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-extension-it-")));
 const prevEquaxisHome = process.env.EQUAXIS_HOME;
 process.env.EQUAXIS_HOME = path.join(workspace, ".equaxis-home");
 

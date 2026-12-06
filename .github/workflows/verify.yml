@@ -364,13 +364,13 @@ jobs:
         id: playwright-artifacts
         shell: bash
         run: |
-          node -e '
-            const fs = require("node:fs");
-            const os = require("node:os");
-            const path = require("node:path");
-            const dir = path.join(os.tmpdir(), "equaxis-playwright-e2e-results");
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `dir=${dir}\n`);
-          '
+          node <<'EOF'
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+          const dir = path.join(os.tmpdir(), "equaxis-playwright-e2e-results");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `dir=${dir}\n`);
+          EOF
 
       - name: Upload Playwright E2E failure traces & screenshots
         if: failure() && (runner.os == 'Linux' || runner.os == 'Windows')

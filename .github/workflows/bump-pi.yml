@@ -65,14 +65,14 @@ jobs:
           fi
           REPORT=$(node "${ARGS[@]}")
           echo "$REPORT"
-          node -e '
-            const fs = require("node:fs");
-            const r = JSON.parse(process.argv[1]);
-            const out = process.env.GITHUB_OUTPUT;
-            fs.appendFileSync(out, `has_update=${Boolean(r.hasUpdate)}\n`);
-            fs.appendFileSync(out, `current_version=${r.currentVersion || ""}\n`);
-            fs.appendFileSync(out, `target_version=${r.targetVersion || ""}\n`);
-          ' "$REPORT"
+          BUMP_REPORT="$REPORT" node <<'EOF'
+          const fs = require("node:fs");
+          const r = JSON.parse(process.env.BUMP_REPORT || "{}");
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `has_update=${Boolean(r.hasUpdate)}\n`);
+          fs.appendFileSync(out, `current_version=${r.currentVersion || ""}\n`);
+          fs.appendFileSync(out, `target_version=${r.targetVersion || ""}\n`);
+          EOF
 
       - name: Exit early when Pi is already up to date
         if: steps.check.outputs.has_update != 'true'
@@ -201,28 +201,28 @@ jobs:
 
           BODY_FILE="$(mktemp)"
           trap 'rm -f "$BODY_FILE"' EXIT
-          node -e '
-            const fs = require("node:fs");
-            const e = process.env;
-            const body = [
-              `自动化 Pi 内核升级提案：**\`${e.CURRENT_VER}\` -> \`${e.TARGET_VER}\`**`,
-              "",
-              "### 变更包清单",
-              `- \`@earendil-works/pi-coding-agent\`: \`${e.TARGET_VER}\``,
-              `- \`@earendil-works/pi-ai\`: \`${e.TARGET_VER}\``,
-              `- \`@earendil-works/pi-tui\`: \`${e.TARGET_VER}\``,
-              "",
-              "### 预检结果（Runner: ubuntu-latest）",
-              "| 检查项 | 状态 |",
-              "| --- | --- |",
-              `| \`npm run check\` | \`${e.OUTCOME_CHECK}\` |`,
-              `| \`npm test\` | \`${e.OUTCOME_CORE}\` |`,
-              `| \`npm run test:protocols\` | \`${e.OUTCOME_PROTOCOLS}\` |`,
-              `| Desktop typecheck & test | \`${e.OUTCOME_DESKTOP}\` |`,
-              ""
-            ].join("\n");
-            fs.writeFileSync(process.argv[1], body, "utf8");
-          ' "$BODY_FILE"
+          BUMP_BODY_FILE="$BODY_FILE" node <<'EOF'
+          const fs = require("node:fs");
+          const e = process.env;
+          const body = [
+            `自动化 Pi 内核升级提案：**\`${e.CURRENT_VER}\` -> \`${e.TARGET_VER}\`**`,
+            "",
+            "### 变更包清单",
+            `- \`@earendil-works/pi-coding-agent\`: \`${e.TARGET_VER}\``,
+            `- \`@earendil-works/pi-ai\`: \`${e.TARGET_VER}\``,
+            `- \`@earendil-works/pi-tui\`: \`${e.TARGET_VER}\``,
+            "",
+            "### 预检结果（Runner: ubuntu-latest）",
+            "| 检查项 | 状态 |",
+            "| --- | --- |",
+            `| \`npm run check\` | \`${e.OUTCOME_CHECK}\` |`,
+            `| \`npm test\` | \`${e.OUTCOME_CORE}\` |`,
+            `| \`npm run test:protocols\` | \`${e.OUTCOME_PROTOCOLS}\` |`,
+            `| Desktop typecheck & test | \`${e.OUTCOME_DESKTOP}\` |`,
+            ""
+          ].join("\n");
+          fs.writeFileSync(e.BUMP_BODY_FILE, body, "utf8");
+          EOF
 
           if [ "$ALL_PASS" != "true" ]; then
             gh label create "needs-attention" --color "D93F0B" --description "Automated update requires manual attention" --force || true

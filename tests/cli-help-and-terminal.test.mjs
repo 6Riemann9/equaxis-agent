@@ -146,7 +146,7 @@ test("scripts/equaxis.mjs intercepts help, version, status, pure JSON, and incom
   }
 
   // `equaxis model set dream ...` inside an external dir must write to <cwd>/.pi/equaxis.json, never packageRoot
-  const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ext-cwd-"));
+  const externalDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ext-cwd-")));
   try {
     const setRes = JSON.parse(
       execFileSync(
@@ -155,7 +155,7 @@ test("scripts/equaxis.mjs intercepts help, version, status, pure JSON, and incom
         { cwd: externalDir, env: { ...process.env, NO_COLOR: "1" }, encoding: "utf8", windowsHide: true }
       )
     );
-    assert.ok(path.resolve(setRes.file).startsWith(path.resolve(externalDir)));
+    assert.ok(fs.realpathSync(setRes.file).startsWith(externalDir));
   } finally {
     fs.rmSync(externalDir, { recursive: true, force: true });
   }
