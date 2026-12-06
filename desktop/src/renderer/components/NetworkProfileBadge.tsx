@@ -58,7 +58,7 @@ export const NetworkProfileBadgeView: React.FC<NetworkProfileBadgeViewProps> = (
 };
 
 export const NetworkProfileBadge: React.FC<{ showWhenOnline?: boolean }> = ({ showWhenOnline }) => {
-  const profile = useDesktopStore((s) => s.settings.system.networkProfile ?? "online");
+  const profile = useDesktopStore((s) => s.settings?.system?.networkProfile ?? "online");
   const locale = useDesktopStore((s) => s.locale);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   return (

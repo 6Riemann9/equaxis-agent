@@ -33,7 +33,7 @@ export const ComposerModelMenu: React.FC<{
   const projectDefaultModel = useDesktopStore((s) => s.projectDefaultModel);
   const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
   const networkProfile = useDesktopStore((s) =>
-    normalizeNetworkProfile(s.settings.system.networkProfile)
+    normalizeNetworkProfile(s.settings?.system?.networkProfile)
   );
   const setModel = useDesktopStore((s) => s.setModel);
   const setThinkingLevel = useDesktopStore((s) => s.setThinkingLevel);
@@ -364,7 +364,7 @@ export const ComposerModelButton: React.FC<{
   const activeModel = useDesktopStore((s) => s.activeModel);
   const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
   const isOffline = useDesktopStore(
-    (s) => normalizeNetworkProfile(s.settings.system.networkProfile) === "offline"
+    (s) => normalizeNetworkProfile(s.settings?.system?.networkProfile) === "offline"
   );
   const t = useT(locale);
 
