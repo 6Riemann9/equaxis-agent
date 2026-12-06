@@ -1,72 +1,78 @@
-# Equaxis Memory 架构（文件式记忆栈）
+# Equaxis 记忆系统与 M14 会话全文检索
 
-Equaxis `packages/memory/` 基于 Anthropic Engineering *《The components of agent memory》* 设计原则构建，采用纯 Node.js 原生 ESM 与本地 Markdown 文件系统：零 Python、零 ONNX、零向量数据库、零独立图数据库。
+**适用版本**：Equaxis `1.5.0` · 纯 Node.js 实现（无任何 Python 依赖或外部进程桥接）
 
-## 四层文件系统记忆栈
+Equaxis 采用完全基于 Node.js 的本地双轨记忆与检索架构：由微内核包 `#memory`（[packages/memory/index.mjs](../packages/memory/index.mjs)）承担结构化长期记忆管理，并与桌面端 M14 引擎的 **SQLite FTS5 `trigram` 会话全文检索**协同工作，确保知识持久化、可溯源且严格隔离在本地隐私边界内。
 
-默认存储位置按仓全局隔离并锚定 Git 公共根（所有 worktree 自动共享，不污染工作区）：
+---
 
-```text
-~/.equaxis/projects/<repo-slug>-<hash12>/memory/
-├── MEMORY.md              # Layer 4: 导航索引（Session 启动加载，硬限 200 行 / 25 KB）
-├── notes/*.md             # Layer 2: 任务期间沉淀的结构化笔记（YAML frontmatter 闭集 4 分类）
-├── wiki/*.md              # Layer 3: Dreaming 编译产出的交叉引用 Markdown Wiki（[[wikilink]] / .md 链接）
-├── transcripts/*.jsonl    # Layer 1: 按会话仅追加、自动凭据脱敏的交互 Ground Truth
-├── .dream-state.json      # 离线 Dreaming 状态账本（上次运行时间、周期与统计）
-└── .dream.lock            # 原子排他锁（O_EXCL + PID 存活 / 超时自愈）
-```
+## 1. 纯 Node.js 四层文件记忆架构（`#memory`）
 
-> 可通过 `.pi/equaxis.json` 的 `memory.storage: "workspace"`（或显式 `memory.rootDir`）切换至工作区内目录。
+长期记忆存储完全基于本地文件系统与纯 Node.js ESM 模块构建，核心规范由契约层 [memory-port.mjs](../packages/protocol/memory-port.mjs) 定义，并按以下 4 个层次组织：
 
-## 闭集 4 类记忆（YAML Frontmatter）
+| 层次 | 存储位置 / 载体 | 负责模块 | 核心职责 |
+| --- | --- | --- | --- |
+| **第 1 层：入口索引** | `MEMORY.md` | [store.mjs](../packages/memory/store.mjs) | 轻量级记忆总目录，保存核心指针、最近归纳摘要与主题导航 |
+| **第 2 层：分类笔记** | `notes/` | [store.mjs](../packages/memory/store.mjs) | 按闭集类型落盘的结构化长期知识条目（支持增删改查与增量合并） |
+| **第 3 层：概念图谱** | `wiki/` | [wiki-graph.mjs](../packages/memory/wiki-graph.mjs) | 维护实体关系、双向链接与跨话题概念交叉索引 |
+| **第 4 层：对话转录** | `transcripts/` | [transcripts.mjs](../packages/memory/transcripts.mjs) | 保存历史回合压缩转录与原始事实溯源记录 |
 
-所有笔记顶部 `<= 30` 行使用精简 YAML frontmatter 声明元数据：
+### 闭集记忆类型与工具接口（`memory_20250818`）
 
-| `type` | 语义 | 适用内容 |
-|---|---|---|
-| `user` | 用户画像与偏好 | 编码风格、响应语言、常用工作流偏好 |
-| `feedback` | 纠正与行为规范 | 用户指出的避免事项、已验证有效的工作法 |
-| `project` | 项目上下文与决策 | 进行中的重构目标、模块边界、发布约束 |
-| `reference` | 外部资源指引 | 文档地址、外部追踪面板、共享仓库位置 |
+在 `#protocol/memory-port` 中，所有持久化长期记忆严格限定在以下 4 种闭集类型（`MEMORY_TYPES`）：
 
-## 单一模型工具：`memory`（`memory_20250818` 六命令）
+- `user`：用户偏好、习惯、称谓与长期协作规范；
+- `feedback`：用户明确给出的行为纠偏、风格指令或禁令；
+- `project`：当前仓库架构、分支约束、环境条件与关键设计决策；
+- `reference`：常用外部文档路径、命令规范与可复用技术参考。
 
-`.pi/extensions/memory.ts` 收口为单一 `memory` 工具，直接映射 Anthropic 标准文件记忆命令：
+扩展 `.pi/extensions/memory.ts` 通过 `validateMemoryCommandInput` 与 `assertMemoryPort` 对模型暴露兼容 `memory_20250818` 规范的 6 项原子命令（`MEMORY_COMMANDS`）：`view`、`create`、`str_replace`、`insert`、`delete`、`rename`，并受到 `MEMORY_LIMITS` 长度与配额约束。
 
-| 命令 | 风险级别 | 说明 |
-|---|---|---|
-| `view` | `low`（Plan Mode 允许） | 查看目录两层列表，或带行号读取指定文件（支持 `view_range`；超 1 天附加陈旧提醒） |
-| `create` | `medium` | 创建新笔记或 Wiki 页（内置路径牢笼与明文凭据拒写） |
-| `str_replace` | `medium` | 唯一匹配原文替换（0 命中或多命中均拒绝并标出行号） |
-| `insert` | `medium` | 在指定行号处插入文本 |
-| `delete` | `medium` | 删除指定笔记或子目录（禁止删除根目录） |
-| `rename` | `medium` | 重命名或跨子目录移动记忆文件 |
+---
 
-## Just-in-Time 检索与 `memoryAge` 新鲜度规则
+## 2. 检索召回与后台 Dreaming 巩固
 
-1. **启动轻量索引**：`before_agent_start` 仅在已存在索引或笔记时注入 `<equaxis_memory>`，强制附带一条提示——*记忆只是过往线索而非实时真相，依赖前需核对当前代码与 Git 状态*。
-2. **零 Embedding 检索**：`searchMemories` 对 `name`、`description`、`tags` 与正文执行中英双语词法/BM25 排序；`findRelevantMemories` 支持轻量 `sideQuery` 仅浏览标题摘要挑选最多 **5** 篇关联笔记，未配置或异常时自动降级为确定性词法检索。
-3. **相对鲜度标签（`memoryAge`）**：超过 1 天的记忆自动标注 `N days ago` 与陈旧校验警告。
+### 2.1 双语 BM25 + `sideQuery` JIT 召回
 
-## 三门禁 · 四阶段离线 Dreaming
+[retriever.mjs](../packages/memory/retriever.mjs) 实现纯本地零矢量库依赖的高效检索：
 
-- **三道自动门禁**：距上次整合 `>= 24h`（`minIntervalHours`）且累积新会话 `>= 5` 个（`minNewSessions`），并成功获取原子 `.dream.lock` 后才在后台触发；亦可由用户运行 `/memory-dream` 立即触发（`/memory-dream --if-due` 按门禁触发）。
-- **四个阶段**：
-  1. **Orient**：盘点 `MEMORY.md`、笔记数量与 Wiki 断链。
-  2. **Gather**：自 `transcripts/*.jsonl` 提取近期新增会话作为事实基准（Ground Truth）。
-  3. **Consolidate**：执行可选轻量模型整合与确定性去重（完全重复笔记仅留最新一份，标记未锚定具体日历的相对日期表述）；整合期间严格禁止写入代码工作区。
-  4. **Prune & Index**：按 `User / Feedback / Project / Reference / Wiki` 分组重建 `MEMORY.md`（保留 `<!-- equaxis:pinned:start -->` 置顶段），严格保证 `<= 200` 行与 `<= 25 KB`。
+- **中英双语分词与 BM25 排序**：结合英文词干与中文切词对 `notes/`、`wiki/` 与 `MEMORY.md` 执行相关性评分；
+- **`sideQuery` JIT 即时注入**：在每回合上下文组装阶段按当前任务相关性即时召回最匹配记忆片段（避免将整个历史记忆库全量塞入提示词）；
+- **新鲜度感知（`memoryAge`）**：评估记忆条目的修改时间与陈旧度，提示模型核验早年项目记忆是否仍与当前代码一致。
 
-## 运维命令
+### 2.2 三重门禁、四阶段 Dreaming 记忆巩固
 
-| 命令 | 用途 |
-|---|---|
-| `/memory` | 查看记忆目录、笔记/Wiki 统计、索引占满度与健康探针 |
-| `/memory-search <query>` | 执行本地中英双语词法检索 |
-| `/memory-dream [--if-due]` | 立即或按门禁运行 4 阶段整理并重建 `MEMORY.md` |
+[dreamer.mjs](../packages/memory/dreamer.mjs) 基于 `DREAM_DEFAULTS` 实现受控的记忆自整理（Dreaming）机制：
 
-## 安全护栏
+1. **三重触发门禁**：依次校验距上次整理的时间间隔、新增对话/事件积累阈值以及并发锁状态，防止高频重复梳理或并发写冲突；
+2. **四阶段整理流程**：
+   - **收集（Collect）**：扫描近期新增 `transcripts/` 与待归档笔记；
+   - **归并（Consolidate）**：提取跨回合重复事实与纠正指令并入对应 `notes/`；
+   - **剪枝（Prune）**：清理过时、冲突或被新事实替代的冗余记录；
+   - **重建（Refresh）**：同步更新 `wiki/` 概念图谱与 `MEMORY.md` 入口索引。
 
-- **严格路径牢笼**：`assertMemoryPathInside` 阻断 `..` 穿越、NUL 字节、盘符/UNC、NTFS ADS 流（`:`）、段尾点/空格以及符号链接/Junction 逃逸；`view`、状态统计、检索与图谱构建在目录未初始化时保持零磁盘写入副作用。
-- **凭据硬阻断**：`src/policy.mjs` 与 `packages/memory/secrets.mjs` 双层拦截裸 API Key / Token / 私钥写入，并在记录 `transcripts/*.jsonl` 前自动脱敏。
-- **Plan Mode 只读边界**：`desktop/src/main/permission-modes.ts` 仅放行 `memory` 工具的 `view` 命令，阻止所有变更命令。
+---
+
+## 3. M14 会话全文检索层（SQLite FTS5）
+
+除长期项目记忆外，Equaxis v1.5.0 在桌面端引入了高性能 M14 会话全文检索层（[session-index.ts](../desktop/src/main/session-index.ts)、[session-index-fts.ts](../desktop/src/main/session-index-fts.ts) 与 [session-index-service.ts](../desktop/src/main/session-index-service.ts)），用于毫秒级检索海量历史对话与工具输出：
+
+- **索引存储路径与零原生编译加载**：
+  - 主索引库落盘于用户主目录 `~/.equaxis/session-index.sqlite`；
+  - 通过 `loadNodeSqliteModule()` 动态调用 `createRequire("node:sqlite")` 使用 Node.js 内置 SQLite 引擎，无需外部编译模块；若极端受限环境中内置模块不可用，自动降级为同目录下的 `.json` 回退索引。
+- **FTS5 `trigram` 架构与自动同步触发器**：
+  - 在 `session-index-fts.ts` 中定义基于 SQLite **FTS5 `trigram`** 分词器的虚拟表及 `INSERT` / `UPDATE` / `DELETE` 自动同步触发器；
+  - 单条会话提取的索引文本上限扩展至 `MAX_SEARCH_TEXT_LENGTH = 65_536`（64 KB），覆盖长对话与复杂代码块上下文。
+- **`>= 3` / `< 3` 混合查询与 BM25 加权摘要**：
+  - `buildFtsTrigramQuery` 根据查询串长度自动切换策略：长度 **`>= 3`** 字符时使用 FTS5 `trigram` `MATCH` 匹配并结合列权重执行 BM25 排序与 Snippet 上下文摘录；长度 **`< 3`** 字符（如 1–2 个汉字或短变量名）时自动回退至 SQL `LIKE` 精确子串检索，保证短词与代码片段 100% 可召回。
+- **后台线程构建与增量监听**：
+  - 单例 `SessionIndexStore` 通过 Node `worker_threads` 卸载启动 `session-index-worker.mjs` 在独立线程内完成会话 JSONL 扫描与入库；
+  - 主进程对会话目录挂载 **`500ms` 防抖**的 `fs.watch` 监听器，会话写入、Rewind 回溯或 Fork 分叉后自动增量重建索引，全程不阻塞 Electron UI。
+
+---
+
+## 4. 隐私安全与存储隔离边界
+
+- **路径越狱守卫（Path Jail）**：[paths.mjs](../packages/memory/paths.mjs) 与 [scanner.mjs](../packages/memory/scanner.mjs) 校验所有记忆文件的读写路径，严格锁定在目标项目/用户记忆根目录内，拦截 `..` 遍历与符号链接越狱。
+- **自动凭据脱敏（Secret Redaction）**：[secrets.mjs](../packages/memory/secrets.mjs) 复用 `#protocol` 共享正则与规则集（[packages/protocol/secrets.mjs](../packages/protocol/secrets.mjs)），在任何内容写入长期记忆或转录前自动识别并脱敏 API Token、密钥串及连接凭据。
+- **检索与持久化的隐私隔离**：M14 会话全文索引固定隔离保存在用户本地 `~/.equaxis/` 目录下，永不上传任何远端索引服务；未经过显式归纳的敏感工具原始输出不会自动污染项目长期 `MEMORY.md` / `notes/`。

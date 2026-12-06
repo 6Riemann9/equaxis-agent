@@ -12,20 +12,20 @@ assignees: ""
 
 ## Reproduction
 
-<!-- Exact commands, config snippets, and the trace lines if available. Run `npm run doctor` and paste the summary. -->
+<!-- Exact commands, config snippets, and trace lines if available. Run `npm run doctor` and paste the summary. -->
 
-```powershell
+```text
 
 ```
 
 ## Environment
 
-- OS / version:
-- Node version (`node -v`):
-- Python version (`python --version`):
-- Equaxis version (`npm ls -g equaxis-agent` or commit):
-- Pi version (from `equaxis --doctor`):
-- `.pi/equaxis.json` profile / relevant sections (redact secrets):
+- OS & Shell (e.g. Windows 11 PowerShell 7 / macOS / Ubuntu bash):
+- Node.js version (`node -v`, requires `>=22.19.0`):
+- Equaxis version / Profile (e.g. `1.5.0`, `standard` / `full`):
+- Surface (`CLI` / `TUI` / `Equaxis Desktop` / `Companion` / `Hub Daemon`):
+- Pi version (from `npm run doctor`):
+- `.pi/equaxis.json` relevant sections (redact secrets):
 
 ## Additional context
 

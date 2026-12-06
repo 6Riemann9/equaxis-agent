@@ -1,4 +1,4 @@
-// 运行时 Profile 扩展选择策略（遵循 docs/ARCHITECTURE_REDUCTION_DIRECTIVE.md）。
+// 运行时 Profile 扩展选择策略（遵循 docs/ARCHITECTURE.md）。
 // Profile 仅决定加载哪些扩展，不重复实现治理策略：
 //
 //   raw      - 0 个 Equaxis 扩展（纯 Pi 基线）

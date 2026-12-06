@@ -6,7 +6,7 @@ import { discoverProtocolAdapters } from "./protocol-adapters.mjs";
 
 /**
  * Protocol regression suite. These files are the intended protocol coverage
- * (see docs/FILE_ARCHITECTURE.md); a checkout that has not written them yet
+ * (see docs/ARCHITECTURE.md); a checkout that has not written them yet
  * must not fail the gate — the run is reported as skipped instead of silently
  * green or permanently red.
  */
