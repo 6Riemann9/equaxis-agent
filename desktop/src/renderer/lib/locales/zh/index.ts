@@ -1,4 +1,6 @@
 import { zhA11y } from "./a11y";
+import { zhCcsChat } from "./ccs-chat";
+import { zhCcsComposer } from "./ccs-composer";
 import { zhChat } from "./chat";
 import { zhChatTools } from "./chat-tools";
 import { zhCommon } from "./common";
@@ -16,6 +18,8 @@ export const zhMessages = {
   ...zhA11y,
   ...zhWorkspace,
   ...zhChat,
+  ...zhCcsChat,
+  ...zhCcsComposer,
   ...zhChatTools,
   ...zhPreview,
   ...zhHooks,
@@ -26,6 +30,8 @@ export const zhMessages = {
 
 export {
   zhA11y,
+  zhCcsChat,
+  zhCcsComposer,
   zhChat,
   zhChatTools,
   zhCommon,
