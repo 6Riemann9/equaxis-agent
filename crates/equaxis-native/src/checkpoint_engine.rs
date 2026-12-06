@@ -210,11 +210,7 @@ fn shadow_repo_lock(shadow_dir: &Path) -> Arc<Mutex<()>> {
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = path_guard::strip_windows_verbatim(shadow_dir);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
 fn elapsed_ms_rounded(start: Instant) -> f64 {
@@ -242,7 +238,7 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {
@@ -250,15 +246,10 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (idx, word_bytes) in block.chunks_exact(4).enumerate() {
-            w[idx] = u32::from_be_bytes([
-                word_bytes[0],
-                word_bytes[1],
-                word_bytes[2],
-                word_bytes[3],
-            ]);
+        for (idx, &word_bytes) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[idx] = u32::from_be_bytes(word_bytes);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -682,7 +673,8 @@ fn run_shadow_checked(
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
 ) -> Result<GitRunOutput, String> {
-    let cmd = prepare_shadow_git_command(current_dir, Some(shadow_dir), work_tree, index_file, args);
+    let cmd =
+        prepare_shadow_git_command(current_dir, Some(shadow_dir), work_tree, index_file, args);
     let out = execute_git(cmd, stdin_bytes, MAX_META_OUTPUT_BYTES, args)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1482,14 +1474,10 @@ pub fn checkpoint_diff(params: CheckpointDiffParams) -> Result<CheckpointDiffRes
     let _worktree_idx_guard;
     let (diff_scope_args, temp_idx_path): (Vec<String>, Option<PathBuf>) =
         if let Some(ref tm) = to_meta {
-            (
-                vec![from_meta.commit.clone(), tm.commit.clone()],
-                None,
-            )
+            (vec![from_meta.commit.clone(), tm.commit.clone()], None)
         } else {
             ensure_shadow_repo(&canon_cwd, &shadow_dir)?;
-            let candidates =
-                collect_workspace_candidates(&canon_cwd, &shadow_dir, max_file_bytes)?;
+            let candidates = collect_workspace_candidates(&canon_cwd, &shadow_dir, max_file_bytes)?;
             let idx_guard = TempIndexGuard::new(&shadow_dir);
             stage_candidates_to_temp_index(
                 &canon_cwd,
@@ -1687,7 +1675,10 @@ pub fn checkpoint_restore(
             if let Ok(meta) = fs::symlink_metadata(&safe_target) {
                 if !meta.is_dir() || meta.file_type().is_symlink() {
                     fs::remove_file(&safe_target).map_err(|e| {
-                        format!("Failed to remove post-checkpoint file '{}': {}", rel_slash, e)
+                        format!(
+                            "Failed to remove post-checkpoint file '{}': {}",
+                            rel_slash, e
+                        )
                     })?;
                     if let Some(parent) = safe_target.parent() {
                         parent_dirs_to_prune.insert(parent.to_path_buf());
@@ -1698,7 +1689,7 @@ pub fn checkpoint_restore(
 
         // 按路径深度降序清理空父目录
         let mut sorted_dirs: Vec<PathBuf> = parent_dirs_to_prune.into_iter().collect();
-        sorted_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+        sorted_dirs.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
         for dir in sorted_dirs {
             prune_empty_ancestors(&canon_cwd, &dir, shadow_rel.as_deref());
         }
@@ -1867,10 +1858,18 @@ mod tests {
         assert!(Path::new(&s1.shadow_dir).join("info/exclude").is_file());
 
         // 2. 模拟 Shell / Agent 对工作区进行增、删、改（含新子目录）
-        fs::write(ws.path.join("src/main.txt"), "line1\nline2-edited\nline3-added\n").unwrap();
+        fs::write(
+            ws.path.join("src/main.txt"),
+            "line1\nline2-edited\nline3-added\n",
+        )
+        .unwrap();
         fs::remove_file(ws.path.join("delete_me.txt")).unwrap();
         fs::create_dir_all(ws.path.join("extra_dir/sub")).unwrap();
-        fs::write(ws.path.join("extra_dir/sub/new.txt"), "post-snapshot file\n").unwrap();
+        fs::write(
+            ws.path.join("extra_dir/sub/new.txt"),
+            "post-snapshot file\n",
+        )
+        .unwrap();
 
         // 3. 对比 s1 与当前工作区
         let diff_wt = checkpoint_diff(CheckpointDiffParams {
@@ -1886,8 +1885,14 @@ mod tests {
         assert_eq!(diff_wt.to, None);
         assert!(diff_wt.added >= 3);
         assert!(diff_wt.removed >= 2);
-        assert!(diff_wt.files.iter().any(|f| f.path == "src/main.txt" && f.status == "modified"));
-        assert!(diff_wt.files.iter().any(|f| f.path == "delete_me.txt" && f.status == "deleted"));
+        assert!(diff_wt
+            .files
+            .iter()
+            .any(|f| f.path == "src/main.txt" && f.status == "modified"));
+        assert!(diff_wt
+            .files
+            .iter()
+            .any(|f| f.path == "delete_me.txt" && f.status == "deleted"));
         assert!(diff_wt
             .files
             .iter()
@@ -2003,7 +2008,14 @@ mod tests {
         fs::write(ws.path.join("tracked.txt"), "unstaged-content\n").unwrap();
 
         // 创建所有必须被 exclude 的目录及内容（刻意不写入 .gitignore，验证影子仓库 info/exclude 生效）
-        for dir in ["node_modules/pkg", "target/debug", "dist", "build", ".next", ".pi/runtime/state"] {
+        for dir in [
+            "node_modules/pkg",
+            "target/debug",
+            "dist",
+            "build",
+            ".next",
+            ".pi/runtime/state",
+        ] {
             fs::create_dir_all(ws.path.join(dir)).unwrap();
             fs::write(ws.path.join(dir).join("keep.dat"), "must-survive").unwrap();
         }
@@ -2043,8 +2055,12 @@ mod tests {
         })
         .expect("restore");
 
-        assert!(restore_res.restored_files.contains(&"tracked.txt".to_string()));
-        assert!(restore_res.deleted_files.contains(&"agent_temp.txt".to_string()));
+        assert!(restore_res
+            .restored_files
+            .contains(&"tracked.txt".to_string()));
+        assert!(restore_res
+            .deleted_files
+            .contains(&"agent_temp.txt".to_string()));
         assert!(!ws.path.join("agent_temp.txt").exists());
 
         // 所有忽略目录及其后续新增文件必须完好无损
@@ -2070,7 +2086,10 @@ mod tests {
             run_user_git(&ws.path, &["rev-parse", "--abbrev-ref", "HEAD"]),
             branch_before
         );
-        assert_eq!(run_user_git(&ws.path, &["status", "--porcelain"]), status_before);
+        assert_eq!(
+            run_user_git(&ws.path, &["status", "--porcelain"]),
+            status_before
+        );
         assert_eq!(run_user_git(&ws.path, &["diff", "--cached"]), staged_before);
         assert_eq!(run_user_git(&ws.path, &["reflog"]), reflog_before);
     }
@@ -2265,7 +2284,10 @@ mod tests {
         .expect("restore morph");
 
         assert!(ws.path.join("morph").is_file());
-        assert_eq!(fs::read_to_string(ws.path.join("morph")).unwrap(), "was-file\n");
+        assert_eq!(
+            fs::read_to_string(ws.path.join("morph")).unwrap(),
+            "was-file\n"
+        );
         assert!(ws.path.join("dir_morph").is_dir());
         assert_eq!(
             fs::read_to_string(ws.path.join("dir_morph/inner.txt")).unwrap(),

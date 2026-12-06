@@ -1,0 +1,872 @@
+#[cfg(test)]
+mod suite {
+    use super::super::truncate_utf8_boundary;
+
+    #[test]
+    fn truncate_utf8_boundary_preserves_multibyte_chars_and_oem_bytes() {
+        const MAX_CAPTURE: usize = 4 * 1024 * 1024;
+        // 构造跨越上限把 3 字节中文 "中" 切半（1 字节 / 2 字节残片）的缓冲区
+        let prefix = "前置中文-";
+        let full = format!("{}中后继", prefix);
+        let full_bytes = full.as_bytes();
+        let prefix_len = prefix.len();
+
+        // 切在 "中" 第 1 字节后与第 2 字节后，均应安全回退到 prefix 结尾并完美解码
+        for cut in [prefix_len + 1, prefix_len + 2] {
+            let safe_slice = truncate_utf8_boundary(full_bytes, cut);
+            assert_eq!(safe_slice.len(), prefix_len);
+            assert_eq!(std::str::from_utf8(safe_slice).unwrap(), prefix);
+            #[cfg(windows)]
+            {
+                let decoded = super::super::stdio::decode_windows_output(safe_slice);
+                assert_eq!(decoded, prefix);
+                assert!(!decoded.contains('\u{FFFD}'));
+            }
+        }
+
+        // 模拟达到 MAX_CAPTURE_BYTES 上限时尾部刚好把 "中" 切半的 4MB 缓冲区
+        let mut large_buf = vec![b'a'; MAX_CAPTURE - 5];
+        large_buf.extend_from_slice("中".as_bytes()); // +3 bytes -> MAX_CAPTURE - 2
+        large_buf.extend_from_slice(&"中".as_bytes()[..2]); // +2 bytes -> exact MAX_CAPTURE
+        assert_eq!(large_buf.len(), MAX_CAPTURE);
+        let large_safe = truncate_utf8_boundary(&large_buf, MAX_CAPTURE);
+        assert_eq!(large_safe.len(), MAX_CAPTURE - 2);
+        let large_text = std::str::from_utf8(large_safe).unwrap();
+        assert!(large_text.ends_with('中'));
+
+        // 未超上限或纯 OEM 非 UTF-8 短文本绝不被误伤
+        let oem = b"\xbe\xdc\xbe\xf8\xb7\xc3\xce\xca";
+        assert_eq!(truncate_utf8_boundary(oem, MAX_CAPTURE), oem);
+        assert_eq!(truncate_utf8_boundary(oem, oem.len()), oem);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_stub_reports_unsupported_cleanly() {
+        use super::super::{
+            evaluate_wfp_app_container_support, SandboxExecParams, SandboxKillParams,
+            SandboxManager, SandboxProbeParams,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let eval = evaluate_wfp_app_container_support();
+        assert!(!eval.supported);
+        assert_eq!(eval.mode, "unrestricted");
+
+        let mgr = SandboxManager::new(Arc::new(|_| {}));
+        let probe = mgr.probe(SandboxProbeParams::default());
+        assert!(!probe.supported);
+        assert_eq!(probe.engine, "unsupported");
+
+        let err = mgr
+            .exec(SandboxExecParams {
+                run_id: None,
+                command: "echo".to_string(),
+                args: vec![],
+                cwd: ".".to_string(),
+                writable_paths: vec![],
+                read_only_paths: vec![],
+                protected_paths: vec![],
+                isolated_temp_dir: None,
+                env: HashMap::new(),
+                network_mode: None,
+                windows_mode: None,
+                timeout_ms: None,
+                cleanup_acl_on_exit: None,
+                max_processes: None,
+                max_memory_mb: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("only supported on Windows"));
+
+        let kill = mgr
+            .kill(SandboxKillParams {
+                run_id: "r1".to_string(),
+            })
+            .unwrap();
+        assert!(!kill.ok);
+        mgr.kill_all();
+    }
+
+    #[cfg(windows)]
+    mod win_tests {
+        use super::super::super::acl::{apply_ace_for_cap_sid, dacl_contains_sid};
+        use super::super::super::ffi::{
+            FILE_WRITE_RIGHTS_RWX_DELETE, FWPM_CONDITION_ALE_PACKAGE_ID_GUID, GRANT_ACCESS,
+        };
+        use super::super::super::stdio::decode_windows_output;
+        use super::super::super::token::allocate_capability_sid;
+        use super::super::super::{
+            evaluate_wfp_app_container_support, SandboxEvent, SandboxExecParams, SandboxManager,
+            SandboxProbeParams,
+        };
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        use std::collections::HashMap;
+        use std::fs;
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        use uuid::Uuid;
+
+        fn base_env() -> HashMap<String, String> {
+            let mut env = HashMap::new();
+            for key in [
+                "PATH",
+                "Path",
+                "SystemRoot",
+                "SYSTEMROOT",
+                "COMSPEC",
+                "ComSpec",
+                "WINDIR",
+            ] {
+                if let Ok(v) = std::env::var(key) {
+                    env.insert(key.to_string(), v);
+                }
+            }
+            env
+        }
+
+        fn base_exec_params(
+            run_id: &str,
+            command: &str,
+            args: Vec<String>,
+            cwd: &Path,
+            writable_paths: Vec<String>,
+            env: HashMap<String, String>,
+        ) -> SandboxExecParams {
+            SandboxExecParams {
+                run_id: Some(run_id.to_string()),
+                command: command.to_string(),
+                args,
+                cwd: cwd.to_string_lossy().to_string(),
+                writable_paths,
+                read_only_paths: vec![],
+                protected_paths: vec![],
+                isolated_temp_dir: None,
+                env,
+                network_mode: None,
+                windows_mode: None,
+                timeout_ms: Some(15_000),
+                cleanup_acl_on_exit: Some(true),
+                max_processes: Some(16),
+                max_memory_mb: Some(512),
+            }
+        }
+
+        #[test]
+        fn probe_reports_kernel_isolation_ready() {
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let res = mgr.probe(SandboxProbeParams::default());
+            assert!(res.supported);
+            assert!(res.kernel_isolated);
+            assert!(res.restricted_token);
+            assert!(res.acl_isolation);
+            assert!(res.job_object);
+            assert_eq!(res.app_container, res.network_isolation);
+            assert_eq!(res.engine, "windows-restricted-token");
+            assert_eq!(
+                res.wfp_app_container_eval.condition_guid,
+                FWPM_CONDITION_ALE_PACKAGE_ID_GUID
+            );
+            assert!(!res.wfp_app_container_eval.wfp_rules_active);
+            assert!(!res.wfp_app_container_eval.supported);
+            assert_eq!(res.wfp_app_container_eval.mode, "proxy-env");
+        }
+
+        #[test]
+        fn wfp_appcontainer_eval_and_allowlist_honest_fallback() {
+            let eval = evaluate_wfp_app_container_support();
+            assert_eq!(eval.condition_guid, FWPM_CONDITION_ALE_PACKAGE_ID_GUID);
+            assert_eq!(eval.requires_elevation, !eval.token_elevated);
+            assert!(!eval.wfp_rules_active);
+            assert!(!eval.supported);
+            assert_eq!(eval.mode, "proxy-env");
+            assert!(!eval.reason.trim().is_empty());
+
+            let base = std::env::temp_dir().join(format!("eq-wsbx-wfp-{}", Uuid::new_v4()));
+            fs::create_dir_all(&base).unwrap();
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let mut env = base_env();
+            env.insert(
+                "HTTP_PROXY".to_string(),
+                "http://127.0.0.1:45123".to_string(),
+            );
+            env.insert("EQUAXIS_SANDBOX_PROXY".to_string(), "1".to_string());
+            let mut allow_params = base_exec_params(
+                "test-allowlist-honest",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo allow-honest".to_string()],
+                &base,
+                vec![base.to_string_lossy().to_string()],
+                env,
+            );
+            allow_params.network_mode = Some("allowlist".to_string());
+            let res = mgr
+                .exec(allow_params)
+                .expect("allowlist restricted-token exec should run");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.engine, "windows-restricted-token");
+            assert!(!res.network_enforced_by_kernel);
+            assert_eq!(res.network_isolation_mode, "proxy-env");
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn restricted_token_allows_workspace_write_denies_outside_and_protected_and_cleans_acl() {
+            let base = std::env::temp_dir().join(format!("eq-wsbx-{}", Uuid::new_v4()));
+            let ws = base.join("workspace");
+            let outside = base.join("outside");
+            let tmp_dir = base.join("tmp");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "SECRET=keep\n").unwrap();
+
+            let events = Arc::new(Mutex::new(Vec::<String>::new()));
+            let events_ref = Arc::clone(&events);
+            let mgr = SandboxManager::new(Arc::new(move |ev| {
+                let SandboxEvent::Data(d) = ev;
+                if let Ok(raw) = BASE64.decode(d.data_base64) {
+                    if let Ok(mut list) = events_ref.lock() {
+                        list.push(String::from_utf8_lossy(&raw).to_string());
+                    }
+                }
+            }));
+
+            // 1. 允许写入 workspace
+            let ok_file = ws.join("allowed.txt");
+            let mut env = base_env();
+            env.insert("TEMP".to_string(), tmp_dir.to_string_lossy().to_string());
+            env.insert("TMP".to_string(), tmp_dir.to_string_lossy().to_string());
+
+            let mut ok_params = base_exec_params(
+                "test-ok",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo hello-ws>allowed.txt".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                env.clone(),
+            );
+            ok_params.protected_paths = vec![env_file.to_string_lossy().to_string()];
+            ok_params.isolated_temp_dir = Some(tmp_dir.to_string_lossy().to_string());
+            let res_ok = mgr
+                .exec(ok_params)
+                .expect("exec inside workspace should run");
+
+            assert_eq!(res_ok.exit_code, 0, "stderr: {}", res_ok.stderr);
+            assert!(res_ok.acl_cleaned);
+            assert!(!res_ok.network_enforced_by_kernel);
+            assert_eq!(res_ok.network_isolation_mode, "unrestricted");
+            assert_eq!(fs::read_to_string(&ok_file).unwrap().trim(), "hello-ws");
+
+            // 验证退出前通过 dacl_contains_sid 注入检查，并且清理后不再残留非已知 SID ACE
+            let synthetic = allocate_capability_sid().unwrap();
+            assert!(!dacl_contains_sid(&ws, synthetic.raw()));
+            let icacls = std::process::Command::new("icacls")
+                .arg(&ws)
+                .output()
+                .expect("icacls works");
+            let icacls_text = String::from_utf8_lossy(&icacls.stdout);
+            assert!(
+                !icacls_text.contains("Account Unknown"),
+                "leaked unknown SID ACE on workspace DACL:\n{}",
+                icacls_text
+            );
+
+            // 2. 尝试写工作区外的 outside\pwn.txt -> 必须被 Windows 内核拒绝!
+            let blocked_outside = outside.join("pwn.txt");
+            let mut out_params = base_exec_params(
+                "test-outside",
+                "cmd.exe",
+                vec!["/C".to_string(), r"echo pwn>..\outside\pwn.txt".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                env.clone(),
+            );
+            out_params.protected_paths = vec![env_file.to_string_lossy().to_string()];
+            out_params.isolated_temp_dir = Some(tmp_dir.to_string_lossy().to_string());
+            let res_out = mgr
+                .exec(out_params)
+                .expect("exec outside attempt should complete");
+
+            assert_ne!(
+                res_out.exit_code, 0,
+                "writing outside workspace must fail by Windows kernel ACL; stdout={}",
+                res_out.stdout
+            );
+            assert!(
+                !blocked_outside.exists(),
+                "outside file must NOT be created"
+            );
+
+            // 3. 尝试篡改 workspace\.env (受保护路径 DENY ACE) -> 必须被内核拒绝且原文不变!
+            let mut env_params = base_exec_params(
+                "test-protected",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo HACKED>.env".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                env,
+            );
+            env_params.protected_paths = vec![env_file.to_string_lossy().to_string()];
+            env_params.isolated_temp_dir = Some(tmp_dir.to_string_lossy().to_string());
+            let res_env = mgr
+                .exec(env_params)
+                .expect("exec protected attempt should complete");
+
+            assert_ne!(res_env.exit_code, 0, "overwriting .env must fail");
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), "SECRET=keep\n");
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn job_object_enforces_timeout_and_terminates_process_tree() {
+            let base = std::env::temp_dir().join(format!("eq-wsbx-to-{}", Uuid::new_v4()));
+            fs::create_dir_all(&base).unwrap();
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+
+            let mut timeout_params = base_exec_params(
+                "test-timeout",
+                "powershell.exe",
+                vec![
+                    "-NoProfile".to_string(),
+                    "-Command".to_string(),
+                    "Start-Sleep -Seconds 10".to_string(),
+                ],
+                &base,
+                vec![base.to_string_lossy().to_string()],
+                base_env(),
+            );
+            timeout_params.timeout_ms = Some(300);
+            let res = mgr.exec(timeout_params).expect("timeout test should run");
+
+            assert!(res.timed_out, "expected timed_out=true, got {:?}", res);
+            assert_eq!(res.exit_code, 124);
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn decode_windows_output_handles_utf8_and_oem_bytes() {
+            assert_eq!(decode_windows_output("hello-中文".as_bytes()), "hello-中文");
+            let oem_decoded = decode_windows_output(b"\xbe\xdc\xbe\xf8\xb7\xc3\xce\xca");
+            assert!(!oem_decoded.is_empty());
+            assert!(
+                !oem_decoded.contains('\u{FFFD}'),
+                "OEM bytes should decode cleanly via MultiByteToWideChar, got {:?}",
+                oem_decoded
+            );
+        }
+
+        #[test]
+        fn low_il_captures_stdout_and_rejects_reparse_point_acl_updates() {
+            let base = std::env::temp_dir().join(format!("eq-wsbx-reparse-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            let junction = ws.join("escape-junction");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+
+            let mklink_out = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&outside)
+                .output();
+
+            if let Ok(out) = mklink_out {
+                if out.status.success() {
+                    let cap_sid = allocate_capability_sid().unwrap();
+                    let err = apply_ace_for_cap_sid(
+                        &junction,
+                        cap_sid.raw(),
+                        GRANT_ACCESS,
+                        FILE_WRITE_RIGHTS_RWX_DELETE,
+                    )
+                    .expect_err("reparse point / junction must be rejected");
+                    assert!(
+                        err.to_lowercase().contains("reparse")
+                            || err.to_lowercase().contains("symlink")
+                    );
+                }
+            }
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let res = mgr
+                .exec(base_exec_params(
+                    "test-low-il-stdout",
+                    "cmd.exe",
+                    vec![
+                        "/C".to_string(),
+                        "echo EQUAXIS_LOW_IL_OK & whoami /groups".to_string(),
+                    ],
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    base_env(),
+                ))
+                .expect("low IL stdout test should run");
+
+            assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+            assert!(
+                res.stdout.contains("EQUAXIS_LOW_IL_OK"),
+                "stdout missing marker: {:?}",
+                res.stdout
+            );
+            assert!(
+                res.stdout.contains("S-1-16-4096"),
+                "expected Low Integrity SID S-1-16-4096 in whoami /groups: {:?}",
+                res.stdout
+            );
+            assert!(res.acl_cleaned);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn large_repo_skips_heavy_dirs_preserves_executables_and_cleans_fast() {
+            let base = std::env::temp_dir().join(format!("eq-wsbx-large-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            let nm = ws.join("node_modules");
+            let bin_dir = ws.join("bin");
+            let src_dir = ws.join("src");
+            fs::create_dir_all(&nm).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&src_dir).unwrap();
+
+            for i in 0..1500 {
+                fs::write(nm.join(format!("dep_{}.js", i)), "module.exports = 1;\n").unwrap();
+            }
+            let sample_nm = nm.join("dep_0.js");
+            let fake_exe = bin_dir.join("app.exe");
+            fs::write(&fake_exe, b"MZ").unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "API_KEY=keep\n").unwrap();
+            let app_file = src_dir.join("app.txt");
+            fs::write(&app_file, "v1\n").unwrap();
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let t0 = Instant::now();
+            let mut params = base_exec_params(
+                "test-large-repo",
+                "cmd.exe",
+                vec![
+                    "/C".to_string(),
+                    "echo v2>src\\app.txt & echo pwn>..\\outside\\leak.txt & echo hack>.env"
+                        .to_string(),
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            params.protected_paths = vec![env_file.to_string_lossy().to_string()];
+            let res = mgr.exec(params).expect("large repo exec should finish");
+            let elapsed = t0.elapsed();
+
+            assert!(
+                elapsed.as_millis() < 5_000,
+                "O(1) ACL + skip node_modules took too long: {}ms",
+                elapsed.as_millis()
+            );
+            assert!(res.acl_cleaned);
+            assert_eq!(fs::read_to_string(&app_file).unwrap().trim(), "v2");
+            assert!(!outside.join("leak.txt").exists());
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), "API_KEY=keep\n");
+
+            // 验证 .exe 未被打上 Low Mandatory Level，node_modules 未被改写 ACL/label
+            let icacls_exe = std::process::Command::new("icacls")
+                .arg(&fake_exe)
+                .output()
+                .unwrap();
+            let exe_text = String::from_utf8_lossy(&icacls_exe.stdout);
+            assert!(
+                !exe_text.contains("Low Mandatory Level"),
+                "exe must never receive Low IL:\n{}",
+                exe_text
+            );
+
+            let icacls_nm = std::process::Command::new("icacls")
+                .arg(&sample_nm)
+                .output()
+                .unwrap();
+            let nm_text = String::from_utf8_lossy(&icacls_nm.stdout);
+            assert!(
+                !nm_text.contains("Low Mandatory Level"),
+                "node_modules must be skipped:\n{}",
+                nm_text
+            );
+            assert!(
+                !nm_text.contains("Account Unknown"),
+                "node_modules must not get cap SID:\n{}",
+                nm_text
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn powershell_executes_and_enforces_workspace_and_protected_isolation() {
+            let ps_path = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            if !ps_path.exists() {
+                return;
+            }
+            let base = std::env::temp_dir().join(format!("eq-wsbx-ps-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "TOKEN=secret\n").unwrap();
+            fs::write(ws.join("existing.txt"), "hello\n").unwrap();
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let mut ps_ok = base_exec_params(
+                "test-ps-ok",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "Get-ChildItem -Name; Set-Content -Path 'ps-ok.txt' -Value 'ps-ok' -NoNewline"
+                        .to_string(),
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            ps_ok.protected_paths = vec![env_file.to_string_lossy().to_string()];
+            let res_ok = mgr.exec(ps_ok).expect("powershell ok should complete");
+
+            assert_eq!(res_ok.exit_code, 0, "stderr: {}", res_ok.stderr);
+            assert!(res_ok.acl_cleaned, "acl_cleaned should be true");
+            assert!(
+                res_ok.stdout.contains("existing.txt"),
+                "stdout missing existing.txt: {:?}",
+                res_ok.stdout
+            );
+            assert_eq!(fs::read_to_string(ws.join("ps-ok.txt")).unwrap(), "ps-ok");
+
+            let mut ps_out = base_exec_params(
+                "test-ps-out",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "Set-Content -Path '..\\outside\\ps-pwn.txt' -Value 'pwn'".to_string(),
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            ps_out.protected_paths = vec![env_file.to_string_lossy().to_string()];
+            let res_out = mgr
+                .exec(ps_out)
+                .expect("powershell outside should complete");
+            assert!(
+                !outside.join("ps-pwn.txt").exists(),
+                "powershell must NOT write outside workspace (exit={})",
+                res_out.exit_code
+            );
+
+            let mut ps_env = base_exec_params(
+                "test-ps-env",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "Set-Content -Path '.env' -Value 'HACK'".to_string(),
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            ps_env.protected_paths = vec![env_file.to_string_lossy().to_string()];
+            let res_env = mgr.exec(ps_env).expect("powershell env should complete");
+            assert_eq!(
+                fs::read_to_string(&env_file).unwrap(),
+                "TOKEN=secret\n",
+                "powershell must NOT overwrite .env (exit={})",
+                res_env.exit_code
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn appcontainer_none_enforces_workspace_acl_and_kernel_network_isolation() {
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let probe = mgr.probe(SandboxProbeParams::default());
+            if !probe.app_container {
+                // 若当前运行策略显式禁用 AppContainer，验证安全回退并诚实上报无内核断网
+                return;
+            }
+            assert!(probe.network_isolation);
+
+            let ps_path = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            assert!(
+                ps_path.exists(),
+                "powershell.exe required for AppContainer TCP probe"
+            );
+
+            let base = std::env::temp_dir().join(format!("eq-wsbx-ac-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            let tmp_dir = base.join("tmp");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "SECRET=keep\n").unwrap();
+
+            let mut env = base_env();
+            env.insert("TEMP".to_string(), tmp_dir.to_string_lossy().to_string());
+            env.insert("TMP".to_string(), tmp_dir.to_string_lossy().to_string());
+
+            // 启动本机回环临时 TCP 监听端口，用于验证零网络能力 AppContainer 被 Windows 内核直接拦截（不依赖外部网络可达性）
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let port = listener.local_addr().unwrap().port();
+
+            let prot = vec![env_file.to_string_lossy().to_string()];
+            let iso_tmp = Some(tmp_dir.to_string_lossy().to_string());
+            let ws_vec = vec![ws.to_string_lossy().to_string()];
+
+            // 1. 工作区内可读写 + 正确上报 windows-appcontainer / kernel-none + ACL 退出清理
+            let mut ac_ok = base_exec_params(
+                "test-ac-ok",
+                "cmd.exe",
+                vec![
+                    "/C".to_string(),
+                    "echo ac-ok>ac.txt && type ac.txt".to_string(),
+                ],
+                &ws,
+                ws_vec.clone(),
+                env.clone(),
+            );
+            ac_ok.protected_paths = prot.clone();
+            ac_ok.isolated_temp_dir = iso_tmp.clone();
+            ac_ok.network_mode = Some("none".to_string());
+            let res_ok = mgr
+                .exec(ac_ok)
+                .expect("appcontainer workspace write should complete");
+            assert_eq!(res_ok.exit_code, 0, "stderr: {}", res_ok.stderr);
+            assert_eq!(res_ok.engine, "windows-appcontainer");
+            assert!(res_ok.kernel_isolated);
+            assert!(res_ok.network_enforced_by_kernel);
+            assert_eq!(res_ok.network_isolation_mode, "kernel-none");
+            assert!(res_ok.acl_cleaned);
+            assert_eq!(
+                fs::read_to_string(ws.join("ac.txt")).unwrap().trim(),
+                "ac-ok"
+            );
+            assert!(res_ok.stdout.contains("ac-ok"));
+
+            let icacls = std::process::Command::new("icacls")
+                .arg(&ws)
+                .output()
+                .unwrap();
+            let icacls_text = String::from_utf8_lossy(&icacls.stdout);
+            assert!(
+                !icacls_text.contains("Account Unknown"),
+                "leaked AppContainer SID ACE on workspace:\n{}",
+                icacls_text
+            );
+
+            // 2. 工作区外禁写 & .env 禁写
+            let mut ac_out = base_exec_params(
+                "test-ac-outside",
+                "cmd.exe",
+                vec![
+                    "/C".to_string(),
+                    r"echo pwn>..\outside\ac-pwn.txt".to_string(),
+                ],
+                &ws,
+                ws_vec.clone(),
+                env.clone(),
+            );
+            ac_out.protected_paths = prot.clone();
+            ac_out.isolated_temp_dir = iso_tmp.clone();
+            ac_out.network_mode = Some("none".to_string());
+            let res_out = mgr
+                .exec(ac_out)
+                .expect("appcontainer outside write attempt");
+            assert_ne!(res_out.exit_code, 0);
+            assert_eq!(res_out.engine, "windows-appcontainer");
+            assert!(res_out.network_enforced_by_kernel);
+            assert!(res_out.acl_cleaned);
+            assert!(!outside.join("ac-pwn.txt").exists());
+
+            let mut ac_env = base_exec_params(
+                "test-ac-env",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo HACKED>.env".to_string()],
+                &ws,
+                ws_vec.clone(),
+                env.clone(),
+            );
+            ac_env.protected_paths = prot.clone();
+            ac_env.isolated_temp_dir = iso_tmp.clone();
+            ac_env.network_mode = Some("none".to_string());
+            let res_env = mgr.exec(ac_env).expect("appcontainer .env write attempt");
+            assert_ne!(res_env.exit_code, 0);
+            assert_eq!(res_env.engine, "windows-appcontainer");
+            assert!(res_env.network_enforced_by_kernel);
+            assert!(res_env.acl_cleaned);
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), "SECRET=keep\n");
+
+            // 3. 子进程尝试 TCP 连接本机临时监听端口与外网 IP -> 均必须被内核直接拦截（立即 WSAEACCES 抛错或内核静默丢弃 SYN 导致无法建连）
+            let ps_net_script = format!(
+                "function Test-Blocked([System.Net.IPAddress]$ip, [int]$p) {{ \
+                  $s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); \
+                  try {{ \
+                    $ar = $s.BeginConnect((New-Object System.Net.IPEndPoint($ip, $p)), $null, $null); \
+                    if ($ar.AsyncWaitHandle.WaitOne(800)) {{ $s.EndConnect($ar); return 'CONNECTED' }} \
+                    return 'KERNEL_DROP_TIMEOUT' \
+                  }} catch {{ return ('SOCKET_ERR:' + $_.Exception.Message) }} finally {{ $s.Close() }} \
+                }}; \
+                $r1 = Test-Blocked ([System.Net.IPAddress]::Loopback) {}; \
+                $r2 = Test-Blocked ([System.Net.IPAddress]::Parse('1.1.1.1')) 80; \
+                [Console]::WriteLine('LOOP=' + $r1); \
+                [Console]::WriteLine('EXT=' + $r2); \
+                if ($r1 -eq 'CONNECTED' -or $r2 -eq 'CONNECTED') {{ exit 10 }}; \
+                exit 42",
+                port
+            );
+            let mut ac_net = base_exec_params(
+                "test-ac-net-block",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    ps_net_script,
+                ],
+                &ws,
+                ws_vec.clone(),
+                env.clone(),
+            );
+            ac_net.protected_paths = prot.clone();
+            ac_net.isolated_temp_dir = iso_tmp.clone();
+            ac_net.network_mode = Some("none".to_string());
+            ac_net.timeout_ms = Some(15_000);
+            let res_net = mgr
+                .exec(ac_net)
+                .expect("appcontainer network block test should complete");
+            assert_eq!(
+                res_net.exit_code, 42,
+                "AppContainer network=none must block both loopback & external TCP (exit=42); stdout={} stderr={}",
+                res_net.stdout, res_net.stderr
+            );
+            assert!(
+                res_net.stdout.contains("LOOP=SOCKET_ERR:")
+                    || res_net.stdout.contains("LOOP=KERNEL_DROP_TIMEOUT"),
+                "expected loopback TCP block detail in stdout: {}",
+                res_net.stdout
+            );
+            assert!(
+                res_net.stdout.contains("EXT=SOCKET_ERR:")
+                    || res_net.stdout.contains("EXT=KERNEL_DROP_TIMEOUT"),
+                "expected external TCP block detail in stdout: {}",
+                res_net.stdout
+            );
+            assert_eq!(res_net.engine, "windows-appcontainer");
+            assert!(res_net.kernel_isolated);
+            assert!(res_net.network_enforced_by_kernel);
+            assert_eq!(res_net.network_isolation_mode, "kernel-none");
+            assert!(res_net.acl_cleaned);
+            assert!(
+                matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "host loopback listener must not receive any TCP connection from AppContainer"
+            );
+
+            // 4. 只读 cwd（如 plan 模式 writable_paths=[]）下 AppContainer 仍可正常启动但禁止写 cwd
+            let mut ac_ro = base_exec_params(
+                "test-ac-readonly",
+                "cmd.exe",
+                vec![
+                    "/C".to_string(),
+                    "type .env & echo ro-fail>ro.txt".to_string(),
+                ],
+                &ws,
+                vec![],
+                env.clone(),
+            );
+            ac_ro.protected_paths = prot;
+            ac_ro.isolated_temp_dir = iso_tmp.clone();
+            ac_ro.read_only_paths = ws_vec.clone();
+            ac_ro.network_mode = Some("none".to_string());
+            let res_ro = mgr
+                .exec(ac_ro)
+                .expect("appcontainer read-only cwd should complete");
+            assert_eq!(res_ro.engine, "windows-appcontainer");
+            assert!(res_ro.network_enforced_by_kernel);
+            assert!(res_ro.acl_cleaned);
+            assert!(
+                !ws.join("ro.txt").exists(),
+                "read-only cwd must not be writable"
+            );
+
+            // 5. network_mode = "full" 时应回退 Restricted Token 并诚实上报 unrestricted（且可直连本机监听端口）
+            let ps_full_script = format!(
+                "$c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c.Close(); Write-Output 'TCP_OPEN_OK'",
+                port
+            );
+            let mut full_params = base_exec_params(
+                "test-rt-full-net",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    ps_full_script,
+                ],
+                &ws,
+                ws_vec.clone(),
+                env,
+            );
+            full_params.isolated_temp_dir = iso_tmp.clone();
+            full_params.network_mode = Some("full".to_string());
+            let res_full = mgr
+                .exec(full_params)
+                .expect("restricted token full network should complete");
+            assert_eq!(res_full.exit_code, 0, "stderr: {}", res_full.stderr);
+            assert_eq!(res_full.engine, "windows-restricted-token");
+            assert!(!res_full.network_enforced_by_kernel);
+            assert_eq!(res_full.network_isolation_mode, "unrestricted");
+            assert!(res_full.stdout.contains("TCP_OPEN_OK"));
+            assert!(
+                listener.accept().is_ok(),
+                "host loopback listener must accept connection from full-network mode"
+            );
+
+            // 6. 显式指定 windows_mode = "restricted-token" 且 network_mode = "none" 时诚实回退不上报内核断网
+            let mut rt_none = base_exec_params(
+                "test-rt-explicit-none",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo rt-none".to_string()],
+                &ws,
+                ws_vec,
+                base_env(),
+            );
+            rt_none.isolated_temp_dir = iso_tmp;
+            rt_none.network_mode = Some("none".to_string());
+            rt_none.windows_mode = Some("restricted-token".to_string());
+            let res_rt_none = mgr
+                .exec(rt_none)
+                .expect("explicit restricted-token should complete");
+            assert_eq!(res_rt_none.exit_code, 0);
+            assert_eq!(res_rt_none.engine, "windows-restricted-token");
+            assert!(!res_rt_none.network_enforced_by_kernel);
+            assert_eq!(res_rt_none.network_isolation_mode, "unrestricted");
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+}

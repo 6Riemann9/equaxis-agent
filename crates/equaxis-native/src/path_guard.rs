@@ -271,7 +271,10 @@ pub fn resolve_sandboxed_existing_path(root: &Path, rel_path: &str) -> Result<Pa
 
 /// Resolve a relative path inside `root` that may not exist yet, while still rejecting
 /// traversal and intermediate/dangling symlink escapes.
-pub fn resolve_sandboxed_path_allow_missing(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+pub fn resolve_sandboxed_path_allow_missing(
+    root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
     let canon_root = canonical_path(root)?;
     let clean_rel = validate_non_empty_rel_path(rel_path)?;
     let target = canon_root.join(&clean_rel);
@@ -396,10 +399,7 @@ pub fn sync_worktree_includes(
 
         let normalized = line.replace('\\', "/");
         let is_negated = normalized.starts_with('!');
-        let pattern_body = normalized
-            .strip_prefix('!')
-            .unwrap_or(&normalized)
-            .trim();
+        let pattern_body = normalized.strip_prefix('!').unwrap_or(&normalized).trim();
 
         if pattern_body.contains("node_modules") {
             allow_node_modules = true;
@@ -546,12 +546,8 @@ pub fn sync_worktree_includes(
             })?;
         }
 
-        fs::copy(&safe_src, &safe_dst).map_err(|e| {
-            format!(
-                "Failed to copy worktree include '{}': {}",
-                rel_str, e
-            )
-        })?;
+        fs::copy(&safe_src, &safe_dst)
+            .map_err(|e| format!("Failed to copy worktree include '{}': {}", rel_str, e))?;
 
         if copied_seen.insert(rel_str.clone()) {
             copied_includes.push(rel_str);
@@ -664,11 +660,7 @@ mod tests {
         let missing_resolved =
             resolve_sandboxed_path_allow_missing(&root_guard.path, "src/new_dir/new_file.txt")
                 .unwrap();
-        assert!(missing_resolved.ends_with(
-            Path::new("src")
-                .join("new_dir")
-                .join("new_file.txt")
-        ));
+        assert!(missing_resolved.ends_with(Path::new("src").join("new_dir").join("new_file.txt")));
 
         // Attempt direct traversal
         assert!(resolve_sandboxed_existing_path(&root_guard.path, "../outside").is_err());
@@ -681,7 +673,8 @@ mod tests {
         #[cfg(unix)]
         let symlink_created = std::os::unix::fs::symlink(&outside_secret, &link_path).is_ok();
         #[cfg(windows)]
-        let symlink_created = std::os::windows::fs::symlink_file(&outside_secret, &link_path).is_ok();
+        let symlink_created =
+            std::os::windows::fs::symlink_file(&outside_secret, &link_path).is_ok();
 
         if symlink_created {
             let res = resolve_sandboxed_existing_path(&root_guard.path, "escape_link.txt");
