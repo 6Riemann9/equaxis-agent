@@ -3,7 +3,23 @@
  */
 
 import type { ConnectorPolicyMap, PermissionMode } from "./governance.js";
+import type { NetworkProfile } from "../network-profile.js";
 import type { BrowserMode } from "./updates-browser.js";
+
+export type { NetworkProfile };
+export type {
+  SshWorkspaceBootstrapProbe,
+  SshWorkspaceChannel,
+  SshWorkspaceConnectParams,
+  SshWorkspaceListFilesParams,
+  SshWorkspaceListFilesResult,
+  SshWorkspacePtyMeta,
+  SshWorkspaceRemoteFileEntry,
+  SshWorkspaceState,
+  SshWorkspaceStatus,
+  SshWorkspaceTransitionRecord,
+  SshWorkspaceTunnelStatus
+} from "./ssh-workspace.js";
 
 export type TopNavMode = "chat" | "code";
 
@@ -181,6 +197,8 @@ export interface DesktopSystemSettings {
   proxyMode: ProxyMode;
   proxyUrl: string;
   proxyBypassRules: string;
+  /** 网络运行配置（online | low-bandwidth | offline，默认 online） */
+  networkProfile?: NetworkProfile;
 }
 
 export type NotificationSoundPreset = "subtle" | "bell" | "none";

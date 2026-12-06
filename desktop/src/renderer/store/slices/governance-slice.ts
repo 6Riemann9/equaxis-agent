@@ -80,7 +80,8 @@ export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
     closeBehavior: "tray",
     proxyMode: "system",
     proxyUrl: "",
-    proxyBypassRules: "localhost;127.0.0.1;[::1]"
+    proxyBypassRules: "localhost;127.0.0.1;[::1]",
+    networkProfile: "online"
   },
   notifications: {
     enabled: true,

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isLocalModelProvider, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import type {
   AgentStreamEvent,
   ApprovalItem,
@@ -11,8 +12,10 @@ import type {
 import type { AgentBackendKind } from "../agent-backend.js";
 import { readDesktopSettings } from "../desktop-settings.js";
 import type { EquaxisServices } from "../equaxis-services.js";
+import { readDefaultMainModel } from "../model-config-service.js";
 import type { NativeClient } from "../native-client.js";
 import { validatePermissionModeChange } from "../permission-modes.js";
+import { readUserProviderBaseUrls } from "./catalog-helpers.js";
 import {
   buildRuntimeSnapshotForCwd,
   validateExecutionEnv,
@@ -190,6 +193,25 @@ export async function agentSendOperation(
     userSkillsDir: ctx.userSkillsDir,
     piAgentHomeDir: ctx.piAgentHomeDir
   });
+  const networkPolicy = resolveNetworkProfilePolicy(desktopSettings.system.networkProfile);
+  if (!networkPolicy.allowCloudModels) {
+    const targetProvider =
+      params.model?.provider ??
+      prevSessionModel?.provider ??
+      readDefaultMainModel(params.cwd, ctx.piAgentHomeDir)?.provider;
+    if (targetProvider) {
+      const baseUrl = readUserProviderBaseUrls(ctx.piAgentHomeDir).get(targetProvider);
+      if (!isLocalModelProvider({ provider: targetProvider, baseUrl })) {
+        if (prevSessionModel) ctx.sessionModels.set(params.sessionId, prevSessionModel);
+        else ctx.sessionModels.delete(params.sessionId);
+        if (prevSessionThinking) ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
+        else ctx.sessionThinkingLevels.delete(params.sessionId);
+        throw new Error(
+          `[ERR_OFFLINE_PROFILE] Remote model provider "${targetProvider}" is blocked while system.networkProfile is 'offline'`
+        );
+      }
+    }
+  }
   const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
   const prevRuntime = ctx.runtimes.get(params.sessionId) ?? null;
   const coordinatorCtx = ctx.getRuntimeCoordinatorContext();
@@ -210,6 +232,7 @@ export async function agentSendOperation(
     browserConfigSignature: browserSnapshot.signature,
     browserConfigJson: browserSnapshot.json,
     runtimeConfigSignature,
+    networkProfile: desktopSettings.system.networkProfile,
     model: params.model,
     thinkingLevel: params.thinkingLevel
   });

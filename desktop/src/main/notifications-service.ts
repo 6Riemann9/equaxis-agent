@@ -1,5 +1,7 @@
+import { resolveNetworkProfilePolicy } from "../shared/network-profile.js";
 import type {
   DesktopSettings,
+  NetworkProfile,
   NotificationDispatchInput,
   NotificationDispatchResult,
   NotificationEventType,
@@ -360,9 +362,19 @@ export function isNewerSemver(candidate: string, current: string): boolean {
 export async function checkDesktopUpdates(options: {
   currentVersion: string;
   fetchImpl?: typeof fetch;
+  networkProfile?: NetworkProfile;
 }): Promise<UpdateCheckResult> {
   const currentVersion = cleanText(options.currentVersion, 32) || "0.0.0";
   const checkedAt = new Date().toISOString();
+  if (!resolveNetworkProfilePolicy(options.networkProfile).allowAutoUpdateCheck) {
+    return {
+      ok: false,
+      currentVersion,
+      hasUpdate: false,
+      checkedAt,
+      error: "[ERR_OFFLINE_PROFILE] Auto-update checks are disabled while system.networkProfile is 'offline'"
+    };
+  }
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
   if (typeof fetchImpl !== "function") {

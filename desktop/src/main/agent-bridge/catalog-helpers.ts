@@ -12,6 +12,27 @@ import {
 import { importRepoModule } from "../paths.js";
 import type { ManagedSessionRuntime } from "./types.js";
 
+/** 读取 `~/.pi/agent/models.json` 中每个自定义服务商配置的 `baseUrl`（用于判定是否为本地服务商）。 */
+export function readUserProviderBaseUrls(homeDir: string = os.homedir()): Map<string, string> {
+  const result = new Map<string, string>();
+  try {
+    const file = path.join(path.resolve(homeDir), ".pi", "agent", "models.json");
+    if (!fs.existsSync(file)) return result;
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as {
+      providers?: Record<string, { baseUrl?: unknown }>;
+    };
+    const providers = raw?.providers && typeof raw.providers === "object" ? raw.providers : {};
+    for (const [providerId, cfg] of Object.entries(providers)) {
+      if (typeof cfg?.baseUrl === "string" && cfg.baseUrl.trim()) {
+        result.set(providerId, cfg.baseUrl.trim());
+      }
+    }
+  } catch {
+    // catch-ok: 读取 models.json baseUrl 失败时不阻断模型列表展示
+  }
+  return result;
+}
+
 export async function modelsListOperation(
   ctx: {
     repoRoot: string;
@@ -102,11 +123,19 @@ export async function modelsListOperation(
   }
 
   // 始终叠加用户最新在 ~/.pi/agent/models.json 新增/修改的自定义模型（无需重启运行中 Agent）
+  const providerBaseUrls = readUserProviderBaseUrls(homeDir);
   const userModels = readUserDefinedModels(homeDir);
   const userDefinedKeys = new Set<string>();
   for (const userModel of userModels) {
     userDefinedKeys.add(`${userModel.provider}::${userModel.id}`);
-    addModel(userModel);
+    const baseUrl = providerBaseUrls.get(userModel.provider);
+    addModel(baseUrl ? { ...userModel, baseUrl } : userModel);
+  }
+  for (const [key, item] of merged.entries()) {
+    if (!item.baseUrl) {
+      const baseUrl = providerBaseUrls.get(item.provider);
+      if (baseUrl) merged.set(key, { ...item, baseUrl });
+    }
   }
 
   // 读取已完成配置的服务商与工作区默认主模型，确保默认模型与自定义模型永不被尾部截断丢弃

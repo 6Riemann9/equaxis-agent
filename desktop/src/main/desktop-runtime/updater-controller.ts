@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import type { UpdateCheckResult, UpdateDownloadResult, UpdateInstallResult } from "../../shared/protocol.js";
+import { readDesktopSettings } from "../desktop-settings.js";
 import {
   AutoUpdaterError,
   DEFAULT_GITHUB_OWNER,
@@ -91,6 +93,21 @@ export class DesktopUpdateController {
   }
 
   async checkUpdates(params?: { channel?: "stable" | "beta" }): Promise<UpdateCheckResult> {
+    const nowFn = this.autoUpdaterOptions?.now ?? (() => new Date());
+    const checkedAt = nowFn().toISOString();
+    const networkProfile = readDesktopSettings(this.settingsFile).system.networkProfile ?? "online";
+    const policy = resolveNetworkProfilePolicy(networkProfile);
+    if (!policy.allowAutoUpdateCheck) {
+      return {
+        ok: false,
+        currentVersion: this.autoUpdaterOptions?.currentVersion ?? this.appVersion,
+        hasUpdate: false,
+        channel: normalizeUpdateChannel(params?.channel ?? this.autoUpdaterOptions?.channel ?? "stable"),
+        checkedAt,
+        error: "[ERR_OFFLINE_PROFILE] Auto-update checks are disabled while system.networkProfile is 'offline'"
+      };
+    }
+
     // 兼容仅注入 notificationFetchImpl 返回旧式 GitHub /releases/latest JSON Mock 的测试场景
     const useLegacyCheckOnly =
       !params?.channel &&
@@ -101,12 +118,11 @@ export class DesktopUpdateController {
     if (useLegacyCheckOnly) {
       return await checkDesktopUpdates({
         currentVersion: this.appVersion,
-        fetchImpl: this.legacyFetchImpl
+        fetchImpl: this.legacyFetchImpl,
+        networkProfile
       });
     }
 
-    const nowFn = this.autoUpdaterOptions?.now ?? (() => new Date());
-    const checkedAt = nowFn().toISOString();
     let channel: UpdateChannel = this.lastCheckedUpdateChannel;
     try {
       channel = normalizeUpdateChannel(
@@ -165,6 +181,22 @@ export class DesktopUpdateController {
     baseFilePath?: string;
   }): Promise<UpdateDownloadResult> {
     let channel: UpdateChannel = this.lastCheckedUpdateChannel;
+    const networkProfile = readDesktopSettings(this.settingsFile).system.networkProfile ?? "online";
+    if (!resolveNetworkProfilePolicy(networkProfile).allowAutoUpdateCheck) {
+      return {
+        ok: false,
+        version: "",
+        channel: normalizeUpdateChannel(params?.channel ?? this.autoUpdaterOptions?.channel ?? channel),
+        filePath: "",
+        byteLength: 0,
+        sha256Hex: "",
+        sha512Base64: "",
+        differentialUsed: false,
+        reusedBytes: 0,
+        downloadedBytes: 0,
+        error: "[ERR_OFFLINE_PROFILE] Auto-update download is disabled while system.networkProfile is 'offline'"
+      };
+    }
     let latestVersion = "";
     try {
       channel = normalizeUpdateChannel(

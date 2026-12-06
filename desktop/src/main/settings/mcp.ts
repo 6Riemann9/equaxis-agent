@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { McpConfigData, McpServerEntry } from "../../shared/protocol.js";
+import { isRemoteMcpTarget, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
+import type { McpConfigData, McpServerEntry, NetworkProfile } from "../../shared/protocol.js";
 import { atomicWriteJsonFile } from "../desktop-extras.js";
 import { defaultMcpServersPath, readJsonObjectSafe } from "./shared.js";
 
@@ -222,4 +223,120 @@ export function saveMcpServers(
   });
 
   return readMcpConfig(cwd, userMcpFile);
+}
+
+export interface McpProbeResult {
+  name: string;
+  transport: "stdio" | "http";
+  remote: boolean;
+  ok: boolean;
+  skipped: boolean;
+  latencyMs: number;
+  reason?: string;
+  statusCode?: number;
+  error?: string;
+}
+
+/**
+ * 探测单个 MCP 服务可用性：当 `networkProfile === "offline"` 且目标为远端 HTTP 服务时零超时快速短路，不发起网络请求。
+ */
+export async function probeMcpServer(
+  server: McpServerEntry,
+  options: {
+    networkProfile?: NetworkProfile;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  } = {}
+): Promise<McpProbeResult> {
+  const remote = isRemoteMcpTarget(server);
+  const policy = resolveNetworkProfilePolicy(options.networkProfile);
+  if (server.transport !== "http" || !server.url) {
+    return {
+      name: server.name,
+      transport: server.transport,
+      remote: false,
+      ok: server.enabled,
+      skipped: !server.enabled,
+      latencyMs: 0,
+      ...(server.enabled ? {} : { reason: "disabled" })
+    };
+  }
+  if (!server.enabled) {
+    return {
+      name: server.name,
+      transport: "http",
+      remote,
+      ok: false,
+      skipped: true,
+      latencyMs: 0,
+      reason: "disabled"
+    };
+  }
+  if (remote && !policy.allowRemoteMcpProbe) {
+    return {
+      name: server.name,
+      transport: "http",
+      remote: true,
+      ok: false,
+      skipped: true,
+      latencyMs: 0,
+      reason: "offline_profile",
+      error: "[ERR_OFFLINE_PROFILE] Remote MCP probe skipped while networkProfile is 'offline'"
+    };
+  }
+
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    return {
+      name: server.name,
+      transport: "http",
+      remote,
+      ok: false,
+      skipped: false,
+      latencyMs: 0,
+      error: "Fetch API unavailable"
+    };
+  }
+
+  const timeoutMs = Math.max(200, options.timeoutMs ?? (policy.remoteProbeTimeoutMs || 5_000));
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetchImpl(server.url, { method: "HEAD", signal: controller.signal });
+    return {
+      name: server.name,
+      transport: "http",
+      remote,
+      ok: res.ok || res.status < 500,
+      skipped: false,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      statusCode: res.status
+    };
+  } catch (err) {
+    return {
+      name: server.name,
+      transport: "http",
+      remote,
+      ok: false,
+      skipped: false,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      error: err instanceof Error ? err.message : String(err)
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 批量探活 MCP 配置列表（在离线配置下自动跳过所有非本机 HTTP 服务）。 */
+export async function probeRemoteMcpServers(
+  servers: McpServerEntry[],
+  options: {
+    networkProfile?: NetworkProfile;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  } = {}
+): Promise<McpProbeResult[]> {
+  return await Promise.all(servers.map((server) => probeMcpServer(server, options)));
 }

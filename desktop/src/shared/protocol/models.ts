@@ -14,6 +14,7 @@ export interface ModelDescriptor {
   reasoning?: boolean;
   thinkingLevels?: ThinkingLevel[];
   api?: string;
+  baseUrl?: string;
 }
 
 export interface SlashCommandItem {

@@ -9,6 +9,10 @@ import type {
   NotificationDispatchInput,
   NotificationDispatchResult,
   SshHostEntry,
+  SshWorkspaceConnectParams,
+  SshWorkspaceListFilesParams,
+  SshWorkspaceListFilesResult,
+  SshWorkspaceStatus,
   StartupTraceSnapshot,
   SystemDiagnosticsSnapshot,
   UpdateCheckResult,
@@ -23,6 +27,10 @@ export const SYSTEM_RPC_METHODS = [
   "pickDirectory",
   "switchWorkspace",
   "sshHostsList",
+  "sshWorkspaceConnect",
+  "sshWorkspaceDisconnect",
+  "sshWorkspaceStatus",
+  "sshWorkspaceListFiles",
   "notificationsDispatch",
   "notificationsTest",
   "systemCheckUpdates",
@@ -55,6 +63,26 @@ export interface SystemRpcSchema {
   sshHostsList: {
     params: void;
     result: SshHostEntry[];
+  };
+  sshWorkspaceConnect: {
+    params: SshWorkspaceConnectParams;
+    result: SshWorkspaceStatus;
+  };
+  sshWorkspaceDisconnect: {
+    params?: {
+      reason?: string;
+    };
+    result: SshWorkspaceStatus;
+  };
+  sshWorkspaceStatus: {
+    params?: {
+      checkHealth?: boolean;
+    };
+    result: SshWorkspaceStatus;
+  };
+  sshWorkspaceListFiles: {
+    params?: SshWorkspaceListFilesParams;
+    result: SshWorkspaceListFilesResult;
   };
   notificationsDispatch: {
     params: NotificationDispatchInput;
