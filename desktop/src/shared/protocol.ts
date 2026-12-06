@@ -27,6 +27,7 @@ export * from "./protocol/companion.js";
 export * from "./protocol/fs-git.js";
 export * from "./protocol/governance.js";
 export * from "./protocol/hooks.js";
+export * from "./protocol/marketplace.js";
 export * from "./protocol/memory.js";
 export * from "./protocol/models.js";
 export * from "./protocol/pr.js";

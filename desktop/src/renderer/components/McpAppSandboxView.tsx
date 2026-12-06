@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import {
   buildSandboxedMcpAppDocument,
+  createMcpAppActionBridge,
+  createMcpAppDevStateStore,
   formatMcpAppBytes,
   MCP_APP_DEFAULT_HEIGHT,
   MCP_APP_IFRAME_SANDBOX,
@@ -22,10 +24,15 @@ import {
   MCP_APP_STRICT_CSP,
   parseMcpAppBridgeMessage,
   validateMcpAppResource,
+  type McpAppActionBridgePolicy,
+  type McpAppActionBridgeResult,
   type McpAppBridgeMessage,
+  type McpAppDevAppState,
+  type McpAppDevStateStore,
   type McpAppNotifyLevel,
   type McpAppResourceInput
 } from "../lib/mcp-apps";
+import { McpAppDevInspector, type McpAppPendingConfirmation } from "./McpAppDevInspector";
 
 export interface McpAppSandboxViewProps extends Partial<{ isZh: boolean }> {
   /** 待隔离渲染的 MCP App（ui://）资源 */
@@ -39,8 +46,18 @@ export interface McpAppSandboxViewProps extends Partial<{ isZh: boolean }> {
   maxHeight?: number;
   /** 紧凑模式（省略扩展安全详情栏） */
   compact?: boolean;
+  /** 是否开启受控双向 mcp:action 授权桥（默认关闭，维持既有只读隔离） */
+  enableActionBridge?: boolean;
+  /** 是否显示开发态热重载调试面板（默认关闭） */
+  devMode?: boolean;
+  /** 双向授权桥策略配置 */
+  bridgePolicy?: McpAppActionBridgePolicy;
+  /** 可选外部开发态状态存储（便于多视图或测试注入） */
+  devStateStore?: McpAppDevStateStore;
   /** 通过 nonce 与 source 双重校验后的桥接事件回调 */
   onBridgeMessage?: (message: McpAppBridgeMessage) => void;
+  /** 双向动作桥执行/拦截结果回调 */
+  onActionResult?: (result: McpAppActionBridgeResult) => void;
   /** 资源校验失败时的回调 */
   onValidationError?: (errors: string[]) => void;
   className?: string;
@@ -78,7 +95,12 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
   minHeight = MCP_APP_MIN_HEIGHT,
   maxHeight = MCP_APP_MAX_HEIGHT,
   compact = false,
+  enableActionBridge = false,
+  devMode = false,
+  bridgePolicy,
+  devStateStore,
   onBridgeMessage,
+  onActionResult,
   onValidationError,
   className = ""
 }) => {
@@ -89,9 +111,17 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
   const t = createTranslator(effectiveLocale);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const onBridgeMessageRef = useRef(onBridgeMessage);
+  const onActionResultRef = useRef(onActionResult);
   const onValidationErrorRef = useRef(onValidationError);
   onBridgeMessageRef.current = onBridgeMessage;
+  onActionResultRef.current = onActionResult;
   onValidationErrorRef.current = onValidationError;
+
+  const fallbackDevStoreRef = useRef<McpAppDevStateStore | null>(null);
+  if (!fallbackDevStoreRef.current) {
+    fallbackDevStoreRef.current = createMcpAppDevStateStore();
+  }
+  const activeDevStore = devStateStore ?? fallbackDevStoreRef.current;
 
   const validation = useMemo(
     () => validateMcpAppResource(resource),
@@ -109,6 +139,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     return buildSandboxedMcpAppDocument(resource, { nonce, theme });
   }, [validation.valid, resource, nonce, theme]);
 
+  const appUri = validation.normalizedUri || resource.uri || "default";
   const equaxisApi =
     typeof window !== "undefined" ? (window as Window & { equaxis?: EquaxisDesktopApi }).equaxis : undefined;
   const registerSandboxDoc =
@@ -126,13 +157,43 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     level: McpAppNotifyLevel;
     message: string;
   } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    info: McpAppPendingConfirmation;
+    resolve: (approved: boolean) => void;
+  } | null>(null);
+  const [devStateSnapshot, setDevStateSnapshot] = useState<McpAppDevAppState>(() =>
+    activeDevStore.beginReload(appUri, reloadEpoch, nonce)
+  );
 
   useEffect(() => {
     setFrameHeight(MCP_APP_DEFAULT_HEIGHT);
     setBridgeReady(false);
     setReportedTitle(null);
     setLastNotice(null);
-  }, [nonce]);
+    setPendingConfirm((prev) => {
+      if (prev) prev.resolve(false);
+      return null;
+    });
+    setDevStateSnapshot(activeDevStore.beginReload(appUri, reloadEpoch, nonce));
+  }, [nonce, appUri, reloadEpoch, activeDevStore]);
+
+  const actionBridge = useMemo(() => {
+    if (!enableActionBridge) return null;
+    return createMcpAppActionBridge({
+      ...bridgePolicy,
+      devStateStore: bridgePolicy?.devStateStore ?? activeDevStore,
+      confirmAction:
+        bridgePolicy?.confirmAction ??
+        ((req) =>
+          new Promise<boolean>((resolve) => {
+            const id = req.requestId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            setPendingConfirm({
+              info: { id, action: req.action, origin: req.origin, params: req.params },
+              resolve
+            });
+          }))
+    });
+  }, [enableActionBridge, bridgePolicy, activeDevStore]);
 
   useEffect(() => {
     if (!sandboxedHtml || typeof registerSandboxDoc !== "function") {
@@ -187,6 +248,18 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
         if (parsed.title) {
           setReportedTitle(parsed.title);
         }
+        if (devMode || enableActionBridge) {
+          activeDevStore.recordLog(appUri, { reloadEpoch, kind: "ready", summary: parsed.title || appUri });
+          const restored = activeDevStore.getSnapshot(appUri);
+          if (restored) {
+            try {
+              frameWindow.postMessage({ type: "mcp:dev:restoreState", nonce, reloadEpoch, state: restored }, "*");
+            } catch {
+              // catch-ok: sandbox frame may be unloading during hot reload
+            }
+          }
+          setDevStateSnapshot(activeDevStore.getState(appUri));
+        }
       } else if (parsed.type === "mcp:resize") {
         const lower = Math.max(MCP_APP_MIN_HEIGHT, minHeight);
         const upper = Math.min(MCP_APP_MAX_HEIGHT, maxHeight);
@@ -194,6 +267,31 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
         setFrameHeight(clamped);
       } else if (parsed.type === "mcp:notify") {
         setLastNotice({ level: parsed.level, message: parsed.message });
+        if (devMode) {
+          activeDevStore.recordLog(appUri, { reloadEpoch, kind: "notify", summary: `[${parsed.level}] ${parsed.message}` });
+          setDevStateSnapshot(activeDevStore.getState(appUri));
+        }
+      } else if (parsed.type === "mcp:action") {
+        if (actionBridge) {
+          void actionBridge
+            .handleBridgeEvent({
+              data: event.data,
+              origin: event.origin,
+              expectedNonce: nonce,
+              appUri,
+              targetWindow: frameWindow
+            })
+            .then((res) => {
+              if (res) {
+                onActionResultRef.current?.(res);
+                if (devMode) setDevStateSnapshot(activeDevStore.getState(appUri));
+              }
+            });
+        } else if (devMode) {
+          activeDevStore.applyActionUpdate(appUri, parsed.action, parsed.params, reloadEpoch);
+          activeDevStore.recordLog(appUri, { reloadEpoch, kind: "action", summary: parsed.action, detail: parsed.params });
+          setDevStateSnapshot(activeDevStore.getState(appUri));
+        }
       }
 
       onBridgeMessageRef.current?.(parsed);
@@ -203,7 +301,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     return () => {
       window.removeEventListener("message", handleWindowMessage);
     };
-  }, [validation.valid, nonce, minHeight, maxHeight]);
+  }, [validation.valid, nonce, minHeight, maxHeight, actionBridge, devMode, enableActionBridge, appUri, reloadEpoch, activeDevStore]);
 
   if (!validation.valid) {
     return (
@@ -213,9 +311,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
       >
         <div className="flex items-center gap-2 font-semibold">
           <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>
-            {t("vm.mcpApp.blocked")}
-          </span>
+          <span>{t("vm.mcpApp.blocked")}</span>
         </div>
         <ul className="list-disc space-y-1 pl-5 text-[11px] leading-relaxed">
           {validation.errors.map((err) => (
@@ -262,9 +358,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
             className="inline-flex items-center gap-1 rounded-md border border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)]"
           >
             <ShieldCheck className="h-3 w-3 shrink-0" />
-            <span>
-              {t("vm.mcpApp.sandboxedBadge", { sandbox: MCP_APP_IFRAME_SANDBOX })}
-            </span>
+            <span>{t("vm.mcpApp.sandboxedBadge", { sandbox: MCP_APP_IFRAME_SANDBOX })}</span>
           </span>
 
           {!compact ? (
@@ -281,11 +375,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
                 className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
                 <span>{t("vm.mcpApp.policy")}</span>
-                {showSecurityDetails ? (
-                  <ChevronUp className="h-3 w-3" />
-                ) : (
-                  <ChevronDown className="h-3 w-3" />
-                )}
+                {showSecurityDetails ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
               </button>
             </>
           ) : null}
@@ -300,9 +390,7 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="font-medium text-[var(--text-primary)]">{displayTitle}</span>
-            <span>
-              {t("vm.mcpApp.isolationDesc")}
-            </span>
+            <span>{t("vm.mcpApp.isolationDesc")}</span>
           </div>
           <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[10px] text-[var(--text-muted)] break-all">
             CSP: {MCP_APP_STRICT_CSP}
@@ -375,6 +463,25 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
           />
         )}
       </div>
+
+      <McpAppDevInspector
+        locale={effectiveLocale}
+        reloadEpoch={reloadEpoch}
+        nonce={nonce}
+        enableActionBridge={enableActionBridge}
+        devMode={devMode}
+        devState={devStateSnapshot}
+        pendingConfirmation={pendingConfirm?.info ?? null}
+        onResolveConfirmation={(approved) => {
+          setPendingConfirm((prev) => {
+            if (prev) prev.resolve(approved);
+            return null;
+          });
+        }}
+        onClearLogs={() => {
+          setDevStateSnapshot(activeDevStore.clearLogs(appUri));
+        }}
+      />
     </div>
   );
 };
