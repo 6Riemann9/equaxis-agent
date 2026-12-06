@@ -93,6 +93,7 @@ export function buildPkzipArchive(entries: ZipArchiveEntryInput[]): Buffer {
     central.writeUInt32LE(compressedBytes.length, 20);
     central.writeUInt32LE(rawBytes.length, 24);
     central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE(0x20, 38);
     central.writeUInt32LE(offset, 42);
     nameBytes.copy(central, 46);
     centralParts.push(central);

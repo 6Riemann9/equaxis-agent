@@ -211,11 +211,18 @@ rl.on("line", (line) => {
     binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
   });
   const services = new EquaxisServices({ repoRoot });
+  const piHomeDir = path.join(tempDir, "pi-home");
+  fs.mkdirSync(piHomeDir, { recursive: true });
   const bridge = new AgentBridge({
     repoRoot,
     nativeClient,
     services,
     connectorPoliciesFile: policiesFile,
+    settingsFile: path.join(tempDir, "desktop-settings.json"),
+    hooksGlobalFile: path.join(tempDir, "hooks.json"),
+    mcpServersFile: path.join(tempDir, "mcp-servers.json"),
+    userSkillsDir: path.join(tempDir, "skills"),
+    piAgentHomeDir: piHomeDir,
     cliPath: mockCliPath
   });
 

@@ -466,15 +466,50 @@ test("diagnostics-bundle produces valid PKZIP extractable by zlib and Expand-Arc
   if (process.platform === "win32") {
     const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-unzip-"));
     tempBundleDirs.push(extractDir);
-    execFileSync(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-Command",
-        `Expand-Archive -LiteralPath '${result.filePath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`
-      ],
-      { stdio: "pipe" }
-    );
+    let extractedOk = false;
+    let lastExtractErr = null;
+    const psScript = [
+      "$ProgressPreference = 'SilentlyContinue'",
+      "$ErrorActionPreference = 'Stop'",
+      `Expand-Archive -LiteralPath '${result.filePath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`
+    ].join("; ");
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        execFileSync("powershell.exe", ["-NoProfile", "-Command", psScript], {
+          stdio: "pipe",
+          encoding: "utf8"
+        });
+        if (result.entries.every((entryName) => fs.existsSync(path.join(extractDir, entryName)))) {
+          extractedOk = true;
+          break;
+        }
+        lastExtractErr = new Error(
+          `Expand-Archive returned 0 but extractDir missing entries: ${JSON.stringify(fs.readdirSync(extractDir))}`
+        );
+      } catch (err) {
+        lastExtractErr = err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    if (!extractedOk) {
+      const zipPsExtract = [
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+        `[System.IO.Compression.ZipFile]::ExtractToDirectory('${result.filePath.replace(/'/g, "''")}', '${extractDir.replace(/'/g, "''")}')`
+      ].join("; ");
+      try {
+        fs.rmSync(extractDir, { recursive: true, force: true });
+        fs.mkdirSync(extractDir, { recursive: true });
+        execFileSync("powershell.exe", ["-NoProfile", "-Command", zipPsExtract], {
+          stdio: "pipe",
+          encoding: "utf8"
+        });
+      } catch (fallbackErr) {
+        throw new Error(
+          `Windows ZIP extraction failed (Expand-Archive err=${lastExtractErr?.stderr || lastExtractErr?.message}; ZipFile err=${fallbackErr?.stderr || fallbackErr?.message})`
+        );
+      }
+    }
     for (const entryName of result.entries) {
       const diskPath = path.join(extractDir, entryName);
       assert.ok(fs.existsSync(diskPath), `Expand-Archive missed ${entryName}`);

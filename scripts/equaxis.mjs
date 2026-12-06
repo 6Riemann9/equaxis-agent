@@ -260,14 +260,11 @@ function parseJsonArg(value, fallback = {}) {
   }
 }
 
-function printJson(value) {
-  console.log(JSON.stringify(value, null, 2));
-}
-
+const flushStreamWrite = (stream, text) => new Promise((r) => (!stream || stream.writableEnded || stream.writableDestroyed ? r() : stream.write(text, () => r())));
+function printJson(value) { console.log(JSON.stringify(value, null, 2)); }
 async function writeFormatted(wantsJson, value, formatterName, { stream = process.stdout, streamCaps = caps } = {}) {
-  if (wantsJson) { printJson(value); return; }
-  const formatters = await import("../src/cli-formatters.mjs");
-  stream.write(formatters[formatterName](value, { caps: streamCaps }));
+  const text = wantsJson ? `${JSON.stringify(value, null, 2)}\n` : (await import("../src/cli-formatters.mjs"))[formatterName](value, { caps: streamCaps });
+  await flushStreamWrite(stream, text);
 }
 
 async function buildDoctorReportNow() {
