@@ -113,9 +113,7 @@ export const ProjectDetailTab: React.FC = () => {
   const refreshProjects = useDesktopStore((s) => s.refreshProjects);
   const refreshModels = useDesktopStore((s) => s.refreshModels);
   const syncProjectDefaultModel = useDesktopStore((s) => s.syncProjectDefaultModel);
-  const syncProjectDefaultPermissionMode = useDesktopStore(
-    (s) => s.syncProjectDefaultPermissionMode
-  );
+  const syncProjectDefaultPermissionMode = useDesktopStore((s) => s.syncProjectDefaultPermissionMode);
   const addProject = useDesktopStore((s) => s.addProject);
   const updateProject = useDesktopStore((s) => s.updateProject);
   const removeProject = useDesktopStore((s) => s.removeProject);
@@ -262,9 +260,7 @@ export const ProjectDetailTab: React.FC = () => {
         } else {
           await syncProjectDefaultModel(null, { applyToActive: false });
         }
-        await syncProjectDefaultPermissionMode(updated.defaultPermissionMode || null, {
-          applyToActive: true
-        });
+        await syncProjectDefaultPermissionMode(updated.defaultPermissionMode || null, { applyToActive: true });
       }
       setSaveNotice(isZh ? "已保存并校验项目配置 (.pi/equaxis.json)" : "Project config validated & saved");
     } catch (err) {
@@ -685,22 +681,12 @@ export const ProjectDetailTab: React.FC = () => {
             <SettingRow
               icon={<Shield className="h-4 w-4 text-[var(--accent-primary)]" />}
               title={isZh ? "项目默认权限模式" : "Project Default Permission Mode"}
-              description={
-                isZh
-                  ? "保存后及打开该项目时自动应用，留空则沿用全局默认（非沙箱环境自动拦截 bypass）"
-                  : "Auto-applied on save & project open; leave empty to inherit global default (bypass blocked off-sandbox)"
-              }
+              description={isZh ? "保存后及打开该项目时自动应用，留空则沿用全局默认（非沙箱环境自动拦截 bypass）" : "Auto-applied on save & project open; leave empty to inherit global default (bypass blocked off-sandbox)"}
               control={
                 <SelectControl
                   value={draft.defaultPermissionMode}
                   options={permissionOptions}
-                  onChange={(val) =>
-                    setDraft({
-                      ...draft,
-                      defaultPermissionMode:
-                        val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val
-                    })
-                  }
+                  onChange={(val) => setDraft({ ...draft, defaultPermissionMode: val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val })}
                   className="min-w-[220px]"
                 />
               }
