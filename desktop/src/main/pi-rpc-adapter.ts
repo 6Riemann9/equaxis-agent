@@ -1013,12 +1013,13 @@ export class PiRpcAdapter implements AgentBackend {
       if (disposition === "started" || Boolean(effectiveBehavior)) {
         const alreadySettled = this.settledCounter > settledSeqBefore;
         const alreadyStarted = this.agentStartCounter > startSeqBefore;
-        if (alreadySettled && !effectiveBehavior) {
-          if (!alreadyStarted) {
+        if (alreadySettled) {
+          if (!effectiveBehavior && !alreadyStarted) {
             this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
           }
-          this.isRunning = false;
-          this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+          if (!this.isRunning) {
+            this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+          }
         } else {
           this.isRunning = true;
           this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
