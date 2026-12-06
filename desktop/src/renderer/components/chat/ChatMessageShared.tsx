@@ -29,7 +29,7 @@ import type {
 import { formatElapsedCompact } from "../../lib/agent-activity";
 import { resolveChatFileTarget } from "../../lib/chat-file-links";
 import { splitTextByFindQuery, type ChatFindSection } from "../../lib/chat-find";
-import { translate, type Locale } from "../../lib/i18n";
+import { type Locale, type TranslatorFn, useT } from "../../lib/i18n";
 import { extractMcpAppResourcesFromToolOutput, type McpAppResourceInput } from "../../lib/mcp-apps";
 import { computeNextAutoFollowState } from "../../lib/scroll-follow";
 import { useDesktopStore } from "../../store/useDesktopStore";
@@ -48,6 +48,13 @@ import { PaneErrorBoundary } from "../ui/PaneErrorBoundary";
 const McpAppSandboxView = React.lazy(() =>
   import("../McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
 );
+
+function resolveSharedLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
+  if (locale) return locale;
+  if (legacyIsZh === true) return "zh";
+  if (legacyIsZh === false) return "en";
+  return undefined;
+}
 
 /** 高亮展示匹配页内搜索关键词的纯文本片段 */
 export const HighlightedText: React.FC<{
@@ -88,6 +95,7 @@ export const SharedAttachmentImageButton: React.FC<{
   name: string;
   locale: Locale;
 }> = ({ src, name, locale }) => {
+  const t = useT(locale);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   return (
     <>
@@ -95,8 +103,8 @@ export const SharedAttachmentImageButton: React.FC<{
         type="button"
         data-testid="chat-attachment-image-btn"
         onClick={() => setLightboxOpen(true)}
-        aria-label={translate(locale, "chatTools.openImageLightbox", { name })}
-        title={translate(locale, "chatTools.openImageLightbox", { name })}
+        aria-label={t("chatTools.openImageLightbox", { name })}
+        title={t("chatTools.openImageLightbox", { name })}
         className="inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pl-1 pr-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]"
       >
         <img src={src} alt={name} className="h-7 w-7 shrink-0 rounded-md object-cover" />
@@ -136,6 +144,7 @@ export const SharedThinkingFold: React.FC<{
   charsText
 }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const t = useT(locale);
   const preferExpanded =
     Boolean(streaming) || verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose";
   const [open, setOpen] = useState(preferExpanded);
@@ -223,16 +232,16 @@ export const SharedThinkingFold: React.FC<{
       <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/75">
         <button type="button" onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium">
           <EquaxisMark className="h-4 w-4 shrink-0" thinking={Boolean(streaming)} />
-          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>{titleText ?? translate(locale, "thinkingLabel")}</span>
+          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>{titleText ?? t("thinkingLabel")}</span>
         </button>
         <div className="flex shrink-0 items-center gap-2">
           {open && streaming && !autoFollow && (
             <button type="button" data-testid="thinking-follow-btn" onClick={handleResumeFollow} className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20">
-              {followText ?? translate(locale, "chatTools.thinkingFollow")}
+              {followText ?? t("chatTools.thinkingFollow")}
             </button>
           )}
           <button type="button" onClick={() => setOpen((v) => !v)} className="inline-flex items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]">
-            <span>{charsText ?? translate(locale, "chatTools.thinkingChars", { count: thinking.length })}</span>
+            <span>{charsText ?? t("chatTools.thinkingChars", { count: thinking.length })}</span>
             <NerdChevronIcon direction="down" className={`h-3.5 w-3.5 transition-transform duration-150 ${open ? "rotate-180" : ""}`} />
           </button>
         </div>
@@ -253,7 +262,12 @@ export const SharedThinkingFold: React.FC<{
   );
 };
 
-export const CopyMessageButton: React.FC<{ text: string; isZh: boolean }> = ({ text, isZh }) => {
+export const CopyMessageButton: React.FC<{ text: string; locale?: Locale } & Partial<{ isZh: boolean }>> = ({
+  text,
+  isZh,
+  locale
+}) => {
+  const t = useT(resolveSharedLocale(locale, isZh));
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -279,18 +293,18 @@ export const CopyMessageButton: React.FC<{ text: string; isZh: boolean }> = ({ t
     <button
       type="button"
       onClick={handleCopy}
-      title={copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制消息内容" : "Copy response"}
+      title={copied ? t("ccs.chat.copied") : t("ccs.chat.copyResponse")}
       className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
     >
       {copied ? (
         <>
           <Check className="h-3 w-3 text-[var(--status-ok)]" />
-          <span className="text-[var(--status-ok)]">{isZh ? "已复制" : "Copied"}</span>
+          <span className="text-[var(--status-ok)]">{t("ccs.chat.copied")}</span>
         </>
       ) : (
         <>
           <Copy className="h-3 w-3" />
-          <span>{isZh ? "复制" : "Copy"}</span>
+          <span>{t("ccs.chat.copy")}</span>
         </>
       )}
     </button>
@@ -299,10 +313,11 @@ export const CopyMessageButton: React.FC<{ text: string; isZh: boolean }> = ({ t
 
 const InlineToolMcpAppCard: React.FC<{
   resource: McpAppResourceInput;
-  isZh: boolean;
+  locale: Locale;
   theme: "dark" | "light";
   onOpenInPreview: (resource: McpAppResourceInput) => void;
-}> = ({ resource, isZh, theme, onOpenInPreview }) => {
+}> = ({ resource, locale, theme, onOpenInPreview }) => {
+  const t = useT(locale);
   const [collapsed, setCollapsed] = useState(false);
   const cleanTitle = resource.title?.trim();
   const displayTitle = cleanTitle || resource.uri;
@@ -318,11 +333,7 @@ const InlineToolMcpAppCard: React.FC<{
           data-testid="chat-inline-mcp-app-toggle"
           aria-expanded={!collapsed}
           onClick={() => setCollapsed((v) => !v)}
-          title={
-            collapsed
-              ? isZh ? "展开内联 MCP App" : "Expand inline MCP App"
-              : isZh ? "收起内联 MCP App" : "Collapse inline MCP App"
-          }
+          title={collapsed ? t("ccs.chat.expandMcpApp") : t("ccs.chat.collapseMcpApp")}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
         >
           <NerdChevronIcon
@@ -344,7 +355,7 @@ const InlineToolMcpAppCard: React.FC<{
             onClick={() => setCollapsed((v) => !v)}
             className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            {collapsed ? (isZh ? "展开" : "Show") : isZh ? "收起" : "Hide"}
+            {collapsed ? t("ccs.chat.show") : t("ccs.chat.hide")}
           </button>
           <button
             type="button"
@@ -353,15 +364,15 @@ const InlineToolMcpAppCard: React.FC<{
             className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
           >
             <Maximize2 className="h-2.5 w-2.5 shrink-0" />
-            <span>{isZh ? "在预览窗格中展开" : "Expand in Preview"}</span>
+            <span>{t("ccs.chat.expandInPreview")}</span>
           </button>
         </div>
       </div>
 
       {!collapsed && (
-        <PaneErrorBoundary paneId="mcp-app-inline" isZh={isZh} compact resetKey={resource.uri}>
+        <PaneErrorBoundary paneId="mcp-app-inline" isZh={locale === "zh"} compact resetKey={resource.uri}>
           <Suspense fallback={null}>
-            <McpAppSandboxView resource={resource} isZh={isZh} theme={theme} compact maxHeight={420} />
+            <McpAppSandboxView resource={resource} isZh={locale === "zh"} theme={theme} compact maxHeight={420} />
           </Suspense>
         </PaneErrorBoundary>
       )}
@@ -386,7 +397,7 @@ export const SharedToolCard: React.FC<{
   const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
   const openMcpAppInPreview = useDesktopStore((s) => s.openMcpAppInPreview);
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [expanded, setExpanded] = useState(tool.status === "error" || verbosity === "verbose");
   const mountTimeRef = useRef<number>(Date.now());
   const [now, setNow] = useState<number>(() => Date.now());
@@ -429,10 +440,10 @@ export const SharedToolCard: React.FC<{
         : "text-[var(--text-muted)]";
   const statusText =
     tool.status === "running"
-      ? translate(locale, "toolRunning")
+      ? t("toolRunning")
       : tool.status === "error"
-        ? translate(locale, "toolError")
-        : translate(locale, "toolDone");
+        ? t("toolError")
+        : t("toolDone");
 
   return (
     <div className="py-0.5">
@@ -460,7 +471,7 @@ export const SharedToolCard: React.FC<{
         </button>
 
         <div className="flex shrink-0 items-center gap-2.5">
-          {isSwarmToolName(tool.name) && <SwarmToolOpenPill tool={tool} isZh={isZh} />}
+          {isSwarmToolName(tool.name) && <SwarmToolOpenPill tool={tool} locale={locale} />}
           {toolFileTarget ? (
             <button
               type="button"
@@ -476,7 +487,7 @@ export const SharedToolCard: React.FC<{
               ) : (
                 <NerdFileIcon fileName={toolFileTarget.relPath} className="h-3 w-3" />
               )}
-              <span>{toolFileTarget.isHtml ? (isZh ? "预览" : "Preview") : isZh ? "打开" : "Open"}</span>
+              <span>{toolFileTarget.isHtml ? t("ccs.chat.preview") : t("ccs.chat.open")}</span>
             </button>
           ) : null}
           {tool.status === "running" ? (
@@ -503,7 +514,7 @@ export const SharedToolCard: React.FC<{
         <InlineToolMcpAppCard
           key={`${res.uri}-${idx}`}
           resource={res}
-          isZh={isZh}
+          locale={locale}
           theme={theme}
           onOpenInPreview={openMcpAppInPreview}
         />
@@ -520,7 +531,7 @@ export const SharedToolCard: React.FC<{
         <div className="ml-3 mt-1 border-l-2 border-[var(--status-ok)]/40 pl-3">
           <div className="flex items-center gap-2 rounded-lg bg-[var(--bg-input)]/70 px-3 py-2 font-mono text-[11px] text-[var(--text-muted)]">
             <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--status-ok)]" />
-            <span>{isZh ? "等待命令输出…" : "Waiting for command output…"}</span>
+            <span>{t("ccs.chat.waitingOutput")}</span>
           </div>
         </div>
       )}
@@ -533,16 +544,18 @@ export const PlanConfirmCard: React.FC<{
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onRefinePlan: () => void;
-}> = ({ locale, onExecuteAuto, onExecuteStep, onRefinePlan }) => (
+}> = ({ locale, onExecuteAuto, onExecuteStep, onRefinePlan }) => {
+  const t = useT(locale);
+  return (
   <div className="mt-4 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/75 p-3.5">
     <div className="flex items-start gap-2.5">
       <NerdSandboxShieldIcon className="mt-0.5 h-4 w-4 text-[var(--status-warn)]" />
       <div className="flex-1">
         <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-          {translate(locale, "planConfirmTitle")}
+          {t("planConfirmTitle")}
         </div>
         <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-          {translate(locale, "planConfirmDesc")}
+          {t("planConfirmDesc")}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <button
@@ -551,14 +564,14 @@ export const PlanConfirmCard: React.FC<{
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
           >
             <Play className="h-3 w-3" />
-            {translate(locale, "planExecAuto")}
+            {t("planExecAuto")}
           </button>
           <button
             type="button"
             onClick={onExecuteStep}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
-            {translate(locale, "planExecStep")}
+            {t("planExecStep")}
           </button>
           <button
             type="button"
@@ -566,26 +579,26 @@ export const PlanConfirmCard: React.FC<{
             className="inline-flex items-center gap-1.5 rounded-lg border border-transparent px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <MessageSquarePlus className="h-3 w-3" />
-            {translate(locale, "planAddFeedback")}
+            {t("planAddFeedback")}
           </button>
         </div>
       </div>
     </div>
   </div>
-);
+  );
+};
 
-function formatApprovalRiskBadge(risk: string | undefined, locale: string) {
+function formatApprovalRiskBadge(risk: string | undefined, t: TranslatorFn) {
   const normalized = String(risk ?? "high").toLowerCase();
-  const isZh = locale === "zh";
   switch (normalized) {
     case "blocked":
-      return { label: isZh ? "已阻断" : "BLOCKED", cls: "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]" };
+      return { label: t("ccs.approvals.blocked"), cls: "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]" };
     case "low":
-      return { label: isZh ? "低风险" : "LOW", cls: "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]" };
+      return { label: t("ccs.approvals.low"), cls: "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]" };
     case "medium":
-      return { label: isZh ? "中风险" : "MEDIUM", cls: "border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] text-[var(--status-warn)]" };
+      return { label: t("ccs.approvals.medium"), cls: "border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] text-[var(--status-warn)]" };
     default:
-      return { label: isZh ? "高风险" : "HIGH", cls: "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]" };
+      return { label: t("ccs.approvals.high"), cls: "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]" };
   }
 }
 
@@ -604,9 +617,9 @@ export const InlineApprovalsBar: React.FC<{
   onResolveApproval,
   onRevokeSessionRule
 }) => {
+  const t = useT(locale);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const isZh = locale === "zh";
 
   const hasTimedApprovals = approvals.some((a) => (a.timeoutMs ?? 0) > 0);
   useEffect(() => {
@@ -624,7 +637,7 @@ export const InlineApprovalsBar: React.FC<{
       className="shrink-0 space-y-2 border-t border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-4 py-2.5"
     >
       {approvals.map((item) => {
-        const riskBadge = formatApprovalRiskBadge(item.risk, locale);
+        const riskBadge = formatApprovalRiskBadge(item.risk, t);
         const canRememberSession =
           item.rememberForSession !== false &&
           !item.isEscalation &&
@@ -653,7 +666,7 @@ export const InlineApprovalsBar: React.FC<{
                   </span>
                   {item.isEscalation && (
                     <span className="rounded border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
-                      {isZh ? "沙箱提权" : "ESCALATION"}
+                      {t("ccs.approvals.escalation")}
                     </span>
                   )}
                   {item.ruleId && (
@@ -663,7 +676,7 @@ export const InlineApprovalsBar: React.FC<{
                   )}
                   {item.timeoutMs !== undefined && (
                     <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
-                      {item.timeoutMs === 0 ? (isZh ? "不超时" : "No timeout") : `${remainingSec ?? 0}s`}
+                      {item.timeoutMs === 0 ? t("ccs.approvals.noTimeout") : `${remainingSec ?? 0}s`}
                     </span>
                   )}
                 </div>
@@ -671,7 +684,7 @@ export const InlineApprovalsBar: React.FC<{
                 <button
                   type="button"
                   onClick={() => setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
-                  title={isExpanded ? (isZh ? "收起完整摘要" : "Collapse summary") : (isZh ? "展开完整摘要" : "Expand summary")}
+                  title={isExpanded ? t("ccs.approvals.collapseSummary") : t("ccs.approvals.expandSummary")}
                   className={`mt-0.5 block w-full text-left font-mono text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] ${
                     isExpanded ? "whitespace-pre-wrap break-all" : "truncate"
                   }`}
@@ -683,7 +696,7 @@ export const InlineApprovalsBar: React.FC<{
                 )}
                 {item.allowHint && (
                   <div className="mt-1 rounded bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                    {isZh ? "放行建议：" : "Allow hint: "}
+                    {t("ccs.approvals.allowHintPrefix")}
                     {item.allowHint}
                   </div>
                 )}
@@ -697,7 +710,7 @@ export const InlineApprovalsBar: React.FC<{
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18"
               >
                 <Check className="h-3 w-3" />
-                {isZh ? "批准" : "Approve"}
+                {t("ccs.approvals.approve")}
               </button>
               {canRememberSession && (
                 <button
@@ -706,7 +719,7 @@ export const InlineApprovalsBar: React.FC<{
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
                 >
                   <ShieldCheck className="h-3 w-3" />
-                  {isZh ? "允许本会话" : "Allow Session"}
+                  {t("ccs.approvals.allowSession")}
                 </button>
               )}
               <button
@@ -715,7 +728,7 @@ export const InlineApprovalsBar: React.FC<{
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15"
               >
                 <X className="h-3 w-3" />
-                {isZh ? "拒绝" : "Deny"}
+                {t("ccs.approvals.deny")}
               </button>
             </div>
           </div>
@@ -730,7 +743,7 @@ export const InlineApprovalsBar: React.FC<{
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)]">
               <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              {isZh ? "本会话已放行规则" : "Session Allow Rules"}
+              {t("ccs.approvals.sessionRules")}
             </span>
             {sessionApprovalRules.map((rule) => (
               <span
@@ -740,8 +753,8 @@ export const InlineApprovalsBar: React.FC<{
                 <span>{rule.signature}</span>
                 <button
                   type="button"
-                  aria-label={translate(locale, "a11y.revokeSessionRule")}
-                  title={translate(locale, "a11y.revokeSessionRule")}
+                  aria-label={t("a11y.revokeSessionRule")}
+                  title={t("a11y.revokeSessionRule")}
                   onClick={() => void onRevokeSessionRule({ id: rule.id })}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                 >
@@ -755,7 +768,7 @@ export const InlineApprovalsBar: React.FC<{
             onClick={() => void onRevokeSessionRule({})}
             className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
           >
-            {isZh ? "全部撤销" : "Clear all"}
+            {t("ccs.approvals.clearAll")}
           </button>
         </div>
       )}

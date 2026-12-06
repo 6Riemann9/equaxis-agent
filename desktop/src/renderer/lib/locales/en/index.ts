@@ -1,4 +1,6 @@
 import { enA11y } from "./a11y";
+import { enCcsChat } from "./ccs-chat";
+import { enCcsComposer } from "./ccs-composer";
 import { enChat } from "./chat";
 import { enChatTools } from "./chat-tools";
 import { enCommon } from "./common";
@@ -21,6 +23,8 @@ export const enMessages = {
   ...enA11y,
   ...enWorkspace,
   ...enChat,
+  ...enCcsChat,
+  ...enCcsComposer,
   ...enChatTools,
   ...enPreview,
   ...enHooks,
@@ -35,6 +39,8 @@ export const enMessages = {
 
 export {
   enA11y,
+  enCcsChat,
+  enCcsComposer,
   enChat,
   enChatTools,
   enCommon,

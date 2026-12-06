@@ -43,9 +43,8 @@ const TerminalPane = React.lazy(() =>
 );
 
 const SideChatMiniContent: React.FC<{
-  isZh: boolean;
   onRestore: () => void;
-}> = ({ isZh, onRestore }) => {
+}> = ({ onRestore }) => {
   const t = useT();
   const sideChatMessages = useDesktopStore((s) => s.sideChatMessages);
   const sideChatLoading = useDesktopStore((s) => s.sideChatLoading);
@@ -83,12 +82,9 @@ const SideChatMiniContent: React.FC<{
         {visibleMessages.length === 0 ? (
           <div className="space-y-1.5">
             <div className="text-[10px] text-[var(--text-muted)]">
-              {isZh ? "独立瞬时便签，不污染主会话：" : "Isolated scratchpad (ephemeral):"}
+              {t("ccs.mini.sideChatIntro")}
             </div>
-            {(isZh
-              ? ["概括当前分支与改动", "解释最近问题或报错"]
-              : ["Summarize branch & changes", "Explain recent issue"]
-            ).map((chip) => (
+            {[t("ccs.mini.sideChatChip1"), t("ccs.mini.sideChatChip2")].map((chip) => (
               <button
                 key={chip}
                 type="button"
@@ -117,7 +113,7 @@ const SideChatMiniContent: React.FC<{
         {sideChatLoading && (
           <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
             <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-primary)]" />
-            <span>{isZh ? "思考中..." : "Thinking..."}</span>
+            <span>{t("ccs.mini.thinking")}</span>
           </div>
         )}
       </div>
@@ -128,7 +124,7 @@ const SideChatMiniContent: React.FC<{
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={sideChatIme.onKeyDown}
-          placeholder={isZh ? "快速提问 (Enter 发送)..." : "Ask side note..."}
+          placeholder={t("ccs.mini.sideChatPlaceholder")}
           className="min-w-0 flex-1 bg-transparent text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
         {sideChatMessages.length > 0 && (
@@ -157,7 +153,7 @@ const SideChatMiniContent: React.FC<{
           onClick={onRestore}
           className="shrink-0 pl-0.5 text-[10px] text-[var(--accent-primary)] hover:underline"
         >
-          {isZh ? "展开" : "Open"}
+          {t("ccs.mini.open")}
         </button>
       </div>
     </div>
@@ -165,11 +161,10 @@ const SideChatMiniContent: React.FC<{
 };
 
 const FilesMiniContent: React.FC<{
-  isZh: boolean;
   peekingPath: string | null;
   onChangePeekingPath: (relPath: string | null) => void;
   onRestore: () => void;
-}> = ({ isZh, peekingPath, onChangePeekingPath, onRestore }) => {
+}> = ({ peekingPath, onChangePeekingPath, onRestore }) => {
   const t = useT();
   const cwd = useDesktopStore((s) => s.cwd);
   const gitDiff = useDesktopStore((s) => s.gitDiff);
@@ -253,22 +248,22 @@ const FilesMiniContent: React.FC<{
         >
           <div className="flex h-6 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/55 px-2 text-[10.5px]">
             <button ref={backBtnRef} type="button" onClick={() => onChangePeekingPath(null)} className="inline-flex shrink-0 items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-              <ArrowLeft className="h-3 w-3" /><span>{isZh ? "返回" : "Back"}</span>
+              <ArrowLeft className="h-3 w-3" /><span>{t("ccs.mini.back")}</span>
             </button>
             <span className="min-w-0 flex-1 truncate text-center font-mono font-medium text-[var(--text-primary)]">{peekDisplayName}</span>
             <button type="button" onClick={() => void openFileEditor(peekingPath)} className="shrink-0 font-medium text-[var(--accent-primary)] hover:underline">
-              {isZh ? "打开编辑" : "Edit"}
+              {t("ccs.mini.openEdit")}
             </button>
           </div>
           <div className="min-h-0 flex-1 overflow-auto p-1.5 font-mono text-[10px] leading-[1.45]">
             {peekLoading ? (
-              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{isZh ? "读取源码中..." : "Loading file..."}</div>
+              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{t("ccs.mini.loadingFile")}</div>
             ) : peekError ? (
               <div className="p-2 text-[var(--status-danger)]">{peekError}</div>
             ) : activeBinary ? (
-              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{isZh ? "二进制文件，请在完整编辑器查看" : "Binary file"}</div>
+              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{t("ccs.mini.binaryFile")}</div>
             ) : lines.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{isZh ? "空文件" : "Empty file"}</div>
+              <div className="flex h-full items-center justify-center text-[var(--text-muted)]">{t("ccs.mini.emptyFile")}</div>
             ) : (
               lines.map((line, i) => (
                 <div key={i} className="flex whitespace-pre text-[var(--text-primary)]">
@@ -286,7 +281,7 @@ const FilesMiniContent: React.FC<{
           {recentFiles.length > 0 && (
             <div className="space-y-1">
               <div className="px-0.5 text-[9.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
-                {isZh ? "近期改动文件" : "Recently changed"}
+                {t("ccs.mini.recentlyChanged")}
               </div>
               {recentFiles.map((f) => {
                 const { name, dir } = splitPathDisplay(f.path);
@@ -317,12 +312,12 @@ const FilesMiniContent: React.FC<{
           <div className="space-y-1">
             {recentFiles.length > 0 && sortedNodes.length > 0 && (
               <div className="px-0.5 pt-0.5 text-[9.5px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
-                {isZh ? "项目目录" : "Workspace"}
+                {t("ccs.mini.workspace")}
               </div>
             )}
             {sortedNodes.length === 0 ? (
               <div className="py-3 text-center text-[var(--text-muted)]">
-                {isZh ? "目录树加载中..." : "Loading tree..."}
+                {t("ccs.mini.loadingTree")}
               </div>
             ) : (
               sortedNodes.map((node) => (
@@ -351,13 +346,13 @@ const FilesMiniContent: React.FC<{
         </div>
 
         <div className="mt-1.5 flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)]/60 pt-1 text-[10.5px] text-[var(--text-muted)]">
-          <span>{isZh ? `顶层 ${fileTree.length} 项` : `${fileTree.length} item(s)`}</span>
+          <span>{t("ccs.mini.topItemsCount", { count: fileTree.length })}</span>
           <button
             type="button"
             onClick={onRestore}
             className="font-medium text-[var(--accent-primary)] hover:underline"
           >
-            {isZh ? "打开编辑器" : "Open editor"}
+            {t("ccs.mini.openEditor")}
           </button>
         </div>
       </div>
@@ -375,6 +370,7 @@ export interface MiniPaneRailProps {
 
 export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = null }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const t = useT(locale);
   const openPanes = useDesktopStore((s) => s.openPanes);
   const minimizedPanes = useDesktopStore((s) => s.minimizedPanes);
   const previewState = useDesktopStore((s) => s.previewState);
@@ -401,7 +397,6 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
     setRailState
   });
 
-  const isZh = locale === "zh";
   const isMultiPane = openPanes.length > 1;
   const previewRunning =
     previewState?.status === "running" && Boolean(previewState?.url);
@@ -530,15 +525,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
       <aside
         data-testid={`mini-pane-rail-${side}`}
         style={{ width: railWidth }}
-        aria-label={
-          side === "left"
-            ? isZh
-              ? "左侧悬浮预览小窗栏"
-              : "Left floating preview rail"
-            : isZh
-              ? "右侧悬浮预览小窗栏"
-              : "Right floating preview rail"
-        }
+        aria-label={side === "left" ? t("ccs.mini.leftRailAria") : t("ccs.mini.rightRailAria")}
         className={`pointer-events-none absolute bottom-2.5 flex flex-col ${
           side === "left" ? "left-2.5" : "right-2.5"
         } ${isMultiPane ? "top-[46px]" : "top-2.5"}`}
@@ -547,7 +534,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
           side={side}
           paneCount={panes.length}
           anyExpanded={anyExpanded}
-          isZh={isZh}
+          locale={locale}
           onToggleAll={() => toggleSidePanes(panes, anyExpanded)}
           onCloseAll={() => closeSidePanes(panes)}
         />
@@ -599,7 +586,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                     miniPaneId={miniPaneId}
                     side={side}
                     isCollapsed={isCollapsed}
-                    isZh={isZh}
+                    locale={locale}
                     hasDiffChanges={hasDiffChanges}
                     addedCount={addedCount}
                     removedCount={removedCount}
@@ -625,14 +612,14 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                   {!isCollapsed && (
                     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/55">
                       {miniPaneId === "terminal" && (
-                        <PaneErrorBoundary paneId="mini-terminal" isZh={isZh} compact>
+                        <PaneErrorBoundary paneId="mini-terminal" isZh={locale === "zh"} compact>
                           <Suspense fallback={null}>
                             <TerminalPane compact onRestore={() => restoreMinimizedPane("terminal")} />
                           </Suspense>
                         </PaneErrorBoundary>
                       )}
                       {miniPaneId === "preview" && (
-                        <PaneErrorBoundary paneId="mini-preview" isZh={isZh} compact>
+                        <PaneErrorBoundary paneId="mini-preview" isZh={locale === "zh"} compact>
                           <Suspense fallback={null}>
                             <AppPreviewPane compact onRestore={() => restoreMinimizedPane("preview")} />
                           </Suspense>
@@ -643,7 +630,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                           files={gitDiff?.files ?? []}
                           addedCount={addedCount}
                           removedCount={removedCount}
-                          isZh={isZh}
+                          locale={locale}
                           expandedPath={expandedDiffPath}
                           onToggleExpandPath={(p) =>
                             setExpandedDiffPath((prev) => (prev === p ? null : p))
@@ -653,19 +640,17 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                       )}
                       {miniPaneId === "inspector" && (
                         <ContextMiniContent
-                          isZh={isZh}
+                          locale={locale}
                           onRestore={() => restoreMinimizedPane("inspector")}
                         />
                       )}
                       {miniPaneId === "sidechat" && (
                         <SideChatMiniContent
-                          isZh={isZh}
                           onRestore={() => restoreMinimizedPane("sidechat")}
                         />
                       )}
                       {miniPaneId === "files" && (
                         <FilesMiniContent
-                          isZh={isZh}
                           peekingPath={peekingFilePath}
                           onChangePeekingPath={setPeekingFilePath}
                           onRestore={() => restoreMinimizedPane("files")}
@@ -673,7 +658,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
                       )}
                       {miniPaneId === "swarm" && (
                         <SwarmMiniContent
-                          isZh={isZh}
+                          locale={locale}
                           onRestore={() => restoreMinimizedPane("swarm")}
                         />
                       )}
@@ -714,7 +699,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
           miniDrag={miniDrag}
           dropZoneWidth={dropZoneWidth}
           isMultiPane={isMultiPane}
-          isZh={isZh}
+          locale={locale}
         />
       )}
     </div>
