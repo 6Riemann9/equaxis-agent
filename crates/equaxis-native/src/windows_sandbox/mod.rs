@@ -1,0 +1,245 @@
+mod types;
+
+pub use types::*;
+
+#[cfg(windows)]
+mod acl;
+#[cfg(windows)]
+mod ffi;
+#[cfg(windows)]
+mod handles;
+#[cfg(windows)]
+mod job_object;
+#[cfg(windows)]
+mod policy;
+#[cfg(windows)]
+mod process;
+#[cfg(windows)]
+mod stdio;
+#[cfg(windows)]
+mod token;
+#[cfg(windows)]
+mod wfp;
+
+#[cfg(windows)]
+mod imp {
+    use super::job_object::terminate_job_raw;
+    use super::process::{exec_app_container, exec_restricted_token};
+    use super::token::{lookup_local_account, probe_app_container_support};
+    use super::types::{
+        SandboxEventSink, SandboxExecParams, SandboxExecResult, SandboxKillParams,
+        SandboxKillResult, SandboxProbeParams, SandboxProbeResult,
+    };
+    use super::wfp::evaluate_wfp_app_container_with_ac;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use uuid::Uuid;
+
+    pub use super::wfp::evaluate_wfp_app_container_support;
+
+    pub struct SandboxManager {
+        sink: SandboxEventSink,
+        active_jobs: Mutex<HashMap<String, (isize, Arc<AtomicBool>)>>,
+    }
+
+    impl SandboxManager {
+        pub fn new(sink: SandboxEventSink) -> Self {
+            Self {
+                sink,
+                active_jobs: Mutex::new(HashMap::new()),
+            }
+        }
+
+        pub fn probe(&self, params: SandboxProbeParams) -> SandboxProbeResult {
+            let user = params
+                .elevated_user
+                .unwrap_or_else(|| "equaxis-sandbox".to_string());
+            let elevated_ready = lookup_local_account(&user);
+            let app_container = probe_app_container_support();
+            let network_isolation = app_container;
+            let wfp_app_container_eval = evaluate_wfp_app_container_with_ac(app_container);
+            let detail = match (app_container, elevated_ready) {
+                (true, true) => format!(
+                    "Windows Restricted Token + AppContainer (network=none) + NTFS ACL + Job Object ready (elevated user '{}' configured)",
+                    user
+                ),
+                (true, false) => {
+                    "Windows Restricted Token + AppContainer (network=none) + NTFS ACL + Job Object ready".to_string()
+                }
+                (false, true) => format!(
+                    "Windows Restricted Token + NTFS ACL + Job Object ready (AppContainer unavailable; elevated user '{}' configured)",
+                    user
+                ),
+                (false, false) => {
+                    "Windows Restricted Token + NTFS ACL + Job Object ready (AppContainer unavailable)".to_string()
+                }
+            };
+            SandboxProbeResult {
+                supported: true,
+                platform: "win32",
+                engine: "windows-restricted-token",
+                kernel_isolated: true,
+                restricted_token: true,
+                acl_isolation: true,
+                job_object: true,
+                app_container,
+                network_isolation,
+                wfp_app_container_eval,
+                elevated_user: user,
+                elevated_user_ready: elevated_ready,
+                detail,
+            }
+        }
+
+        pub fn exec(&self, params: SandboxExecParams) -> Result<SandboxExecResult, String> {
+            let start = Instant::now();
+            let run_id = params
+                .run_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("wsbx-{}", &Uuid::new_v4().to_string()[..12]));
+
+            if params.command.trim().is_empty() {
+                return Err("sandbox.exec: command is required".to_string());
+            }
+            let cwd_path = Path::new(&params.cwd);
+            if !cwd_path.is_dir() {
+                return Err(format!("sandbox.exec: cwd does not exist: {}", params.cwd));
+            }
+
+            if let Some(ref tmp_dir) = params.isolated_temp_dir {
+                fs::create_dir_all(tmp_dir)
+                    .map_err(|e| format!("Failed creating isolatedTempDir {}: {}", tmp_dir, e))?;
+            }
+
+            let want_app_container = params.network_mode.as_deref() == Some("none")
+                && params.windows_mode.as_deref() != Some("restricted-token");
+            if want_app_container {
+                match exec_app_container(
+                    &self.sink,
+                    &self.active_jobs,
+                    &params,
+                    cwd_path,
+                    &run_id,
+                    start,
+                ) {
+                    Ok(result) => return Ok(result),
+                    Err(_err) => {
+                        #[cfg(test)]
+                        eprintln!("[windows_sandbox] AppContainer fallback reason: {}", _err);
+                    }
+                }
+                // AppContainer 因环境策略或可执行 ACL 不可用时，安全回退原有 Restricted Token 路径并诚实上报无内核断网
+            }
+
+            exec_restricted_token(&self.sink, &self.active_jobs, &params, run_id, start)
+        }
+
+        pub fn kill(&self, params: SandboxKillParams) -> Result<SandboxKillResult, String> {
+            let entry = {
+                let map = self.active_jobs.lock().map_err(|e| e.to_string())?;
+                map.get(&params.run_id)
+                    .map(|(h, flag)| (*h, Arc::clone(flag)))
+            };
+            if let Some((job_isize, flag)) = entry {
+                flag.store(true, Ordering::SeqCst);
+                terminate_job_raw(job_isize, 137);
+                return Ok(SandboxKillResult {
+                    ok: true,
+                    run_id: params.run_id,
+                });
+            }
+            Ok(SandboxKillResult {
+                ok: false,
+                run_id: params.run_id,
+            })
+        }
+
+        pub fn kill_all(&self) {
+            if let Ok(mut map) = self.active_jobs.lock() {
+                for (_, (job_isize, flag)) in map.drain() {
+                    flag.store(true, Ordering::SeqCst);
+                    terminate_job_raw(job_isize, 137);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::types::{
+        SandboxEventSink, SandboxExecParams, SandboxExecResult, SandboxKillParams,
+        SandboxKillResult, SandboxProbeParams, SandboxProbeResult, WfpAppContainerEval,
+    };
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn evaluate_wfp_app_container_support() -> WfpAppContainerEval {
+        WfpAppContainerEval {
+            supported: false,
+            prerequisites_met: false,
+            requires_elevation: false,
+            token_elevated: false,
+            bfe_service_running: false,
+            wfp_api_available: false,
+            ale_package_id_supported: false,
+            app_container_supported: false,
+            wfp_rules_active: false,
+            condition_guid: "71bc78fa-f17c-4997-a602-6abb261f351c",
+            mode: "unrestricted",
+            reason: "Windows WFP AppContainer SID filtering is only available on Windows"
+                .to_string(),
+        }
+    }
+
+    pub struct SandboxManager;
+
+    impl SandboxManager {
+        pub fn new(_sink: SandboxEventSink) -> Self {
+            Self
+        }
+
+        pub fn probe(&self, params: SandboxProbeParams) -> SandboxProbeResult {
+            SandboxProbeResult {
+                supported: false,
+                platform: std::env::consts::OS,
+                engine: "unsupported",
+                kernel_isolated: false,
+                restricted_token: false,
+                acl_isolation: false,
+                job_object: false,
+                app_container: false,
+                network_isolation: false,
+                wfp_app_container_eval: evaluate_wfp_app_container_support(),
+                elevated_user: params
+                    .elevated_user
+                    .unwrap_or_else(|| "equaxis-sandbox".to_string()),
+                elevated_user_ready: false,
+                detail: "windows_sandbox module is only available on Windows".to_string(),
+            }
+        }
+
+        pub fn exec(&self, _params: SandboxExecParams) -> Result<SandboxExecResult, String> {
+            Err("windows_sandbox is only supported on Windows".to_string())
+        }
+
+        pub fn kill(&self, params: SandboxKillParams) -> Result<SandboxKillResult, String> {
+            Ok(SandboxKillResult {
+                ok: false,
+                run_id: params.run_id,
+            })
+        }
+
+        pub fn kill_all(&self) {}
+    }
+}
+
+#[allow(unused_imports)]
+pub use imp::{evaluate_wfp_app_container_support, SandboxManager};
+
+#[cfg(test)]
+mod tests;

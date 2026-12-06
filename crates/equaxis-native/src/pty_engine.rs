@@ -186,10 +186,9 @@ mod win_job {
         pub(super) fn create_kill_on_close() -> Result<Self, String> {
             let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
             if handle.is_null() {
-                return Err(format!(
-                    "CreateJobObjectW failed (win32={})",
-                    unsafe { GetLastError() }
-                ));
+                return Err(format!("CreateJobObjectW failed (win32={})", unsafe {
+                    GetLastError()
+                }));
             }
             let job = Self { handle };
             let mut ext_limits = JobobjectExtendedLimitInformation::default();
@@ -218,11 +217,9 @@ mod win_job {
             }
             let proc_raw = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
             if proc_raw.is_null() {
-                return Err(format!(
-                    "OpenProcess({}) failed (win32={})",
-                    pid,
-                    unsafe { GetLastError() }
-                ));
+                return Err(format!("OpenProcess({}) failed (win32={})", pid, unsafe {
+                    GetLastError()
+                }));
             }
             let proc = OwnedProcessHandle(proc_raw);
             let ok = unsafe { AssignProcessToJobObject(self.handle, proc.0) };
@@ -337,6 +334,7 @@ pub struct PtyManager {
 }
 
 /// 剥离 Windows `std::fs::canonicalize` 产生的 `\\?\` 或 `\\?\UNC\` 扩展路径前缀。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn strip_unc_verbatim_prefix(raw: &str) -> String {
     if let Some(rest) = raw
         .strip_prefix(r"\\?\UNC\")
@@ -350,6 +348,7 @@ pub(crate) fn strip_unc_verbatim_prefix(raw: &str) -> String {
     raw.to_string()
 }
 
+#[cfg(windows)]
 fn has_windows_drive_prefix(path_str: &str) -> bool {
     let bytes = path_str.as_bytes();
     bytes.len() >= 3
@@ -387,6 +386,7 @@ pub(crate) fn select_pty_spawn_cwd(requested_cwd: &str, validated_canon_cwd: &Pa
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn find_exe_in_path_var(exe_name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
     for dir in std::env::split_paths(path_var) {
@@ -398,6 +398,7 @@ fn find_exe_in_path_var(exe_name: &str, path_var: Option<&OsStr>) -> Option<Path
     None
 }
 
+#[cfg(windows)]
 fn command_exists_in_path(exe_name: &str) -> bool {
     let path_os = std::env::var_os("PATH");
     find_exe_in_path_var(exe_name, path_os.as_deref()).is_some()
@@ -405,7 +406,10 @@ fn command_exists_in_path(exe_name: &str) -> bool {
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn is_wsl_bash_shim(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let lower = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
     lower.ends_with(r"\system32\bash.exe")
         || lower.ends_with(r"\syswow64\bash.exe")
         || lower.contains(r"\windowsapps\bash.exe")
@@ -468,10 +472,7 @@ fn resolve_git_bash_from(
         }
     }
 
-    Err(
-        "Git Bash (bash.exe) not found in PATH, standard Git directories, or Scoop"
-            .to_string(),
-    )
+    Err("Git Bash (bash.exe) not found in PATH, standard Git directories, or Scoop".to_string())
 }
 
 #[cfg(windows)]
@@ -490,7 +491,10 @@ fn resolve_git_bash() -> Result<String, String> {
         fallbacks.push(git_root.join("usr").join("bin").join("bash.exe"));
     }
     if let Some(scoop) = std::env::var_os("SCOOP") {
-        let git_root = PathBuf::from(scoop).join("apps").join("git").join("current");
+        let git_root = PathBuf::from(scoop)
+            .join("apps")
+            .join("git")
+            .join("current");
         fallbacks.push(git_root.join("bin").join("bash.exe"));
         fallbacks.push(git_root.join("usr").join("bin").join("bash.exe"));
     }
@@ -528,8 +532,10 @@ fn resolve_shell(requested: Option<&str>) -> Result<String, String> {
                             return Ok(found.to_string_lossy().into_owned());
                         }
                         if let Some(pf) = std::env::var_os("ProgramFiles") {
-                            let candidate =
-                                PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe");
+                            let candidate = PathBuf::from(pf)
+                                .join("PowerShell")
+                                .join("7")
+                                .join("pwsh.exe");
                             if candidate.is_file() {
                                 return Ok(candidate.to_string_lossy().into_owned());
                             }
@@ -793,10 +799,7 @@ impl PtyManager {
                 }
                 reader_done_reader.store(true, Ordering::Release);
 
-                let code = exit_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .ok()
-                    .flatten();
+                let code = exit_rx.recv_timeout(Duration::from_secs(2)).ok().flatten();
                 (sink_reader)(PtyEvent::Exit(PtyExitPayload {
                     id: id_reader,
                     code,
@@ -954,14 +957,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut collected = Vec::<u8>::new();
         let mut saw_exit = false;
-        let mut sent_command = false;
         let mut replied_dsr = false;
 
         // On Windows ConPTY (PSEUDOCONSOLE_INHERIT_CURSOR), OpenConsole emits `\x1b[6n` on startup
         // and expects a Cursor Position Report (`\x1b[1;1R`) from the terminal emulator before
         // running shell input. Give ConPTY a short window to emit DSR, then send the test command.
         #[cfg(not(windows))]
-        {
+        let mut sent_command = {
             manager
                 .resize(PtyResizeParams {
                     id: spawned.id.clone(),
@@ -975,8 +977,10 @@ mod tests {
                     data_base64: STANDARD.encode(cmd_text.as_bytes()),
                 })
                 .expect("write pty");
-            sent_command = true;
-        }
+            true
+        };
+        #[cfg(windows)]
+        let mut sent_command = false;
 
         let command_send_at = Instant::now() + Duration::from_millis(400);
 
@@ -1162,17 +1166,12 @@ mod tests {
             );
             assert_eq!(selected, PathBuf::from(r"Z:\mapped\project"));
 
-            let selected_unc_raw = select_pty_spawn_cwd(
-                "Z:/mapped/sub/",
-                Path::new(r"\\fileserver\share\sub"),
-            );
+            let selected_unc_raw =
+                select_pty_spawn_cwd("Z:/mapped/sub/", Path::new(r"\\fileserver\share\sub"));
             assert_eq!(selected_unc_raw, PathBuf::from(r"Z:\mapped\sub"));
 
             // 包含 .. 或非驱动器相对路径时退回剥离 \\?\ 后的规范路径
-            let fallback = select_pty_spawn_cwd(
-                ".",
-                Path::new(r"\\?\C:\Users\dev\repo"),
-            );
+            let fallback = select_pty_spawn_cwd(".", Path::new(r"\\?\C:\Users\dev\repo"));
             assert_eq!(fallback, PathBuf::from(r"C:\Users\dev\repo"));
         }
     }

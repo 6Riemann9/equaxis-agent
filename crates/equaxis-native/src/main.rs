@@ -162,22 +162,18 @@ fn dispatch_request(
         "git.status" => to_json(git_engine::git_status(decode_params(params)?)?),
         "git.diff" => to_json(git_engine::git_diff(decode_params(params)?)?),
         "git.worktrees" => to_json(git_engine::git_worktrees(decode_params(params)?)?),
-        "git.worktree.create" => {
-            to_json(git_engine::git_worktree_create(decode_params(params)?)?)
-        }
-        "git.worktree.remove" => {
-            to_json(git_engine::git_worktree_remove(decode_params(params)?)?)
-        }
+        "git.worktree.create" => to_json(git_engine::git_worktree_create(decode_params(params)?)?),
+        "git.worktree.remove" => to_json(git_engine::git_worktree_remove(decode_params(params)?)?),
         "git.discard" => to_json(git_engine::git_discard(decode_params(params)?)?),
         "git.discardHunk" => to_json(git_engine::git_discard_hunk(decode_params(params)?)?),
-        "checkpoint.snapshot" => {
-            to_json(checkpoint_engine::checkpoint_snapshot(decode_params(params)?)?)
-        }
+        "checkpoint.snapshot" => to_json(checkpoint_engine::checkpoint_snapshot(decode_params(
+            params,
+        )?)?),
         "checkpoint.list" => to_json(checkpoint_engine::checkpoint_list(decode_params(params)?)?),
         "checkpoint.diff" => to_json(checkpoint_engine::checkpoint_diff(decode_params(params)?)?),
-        "checkpoint.restore" => {
-            to_json(checkpoint_engine::checkpoint_restore(decode_params(params)?)?)
-        }
+        "checkpoint.restore" => to_json(checkpoint_engine::checkpoint_restore(decode_params(
+            params,
+        )?)?),
         "pty.spawn" => to_json(pty.spawn(decode_params(params)?)?),
         "pty.write" => to_json(pty.write(decode_params(params)?)?),
         "pty.resize" => to_json(pty.resize(decode_params(params)?)?),
@@ -227,14 +223,12 @@ fn truncate_log_preview(raw: &str, max_chars: usize) -> String {
         .collect();
     let trimmed = single_line.trim();
     let mut out = String::new();
-    let mut count = 0usize;
-    for ch in trimmed.chars() {
+    for (count, ch) in trimmed.chars().enumerate() {
         if count >= max_chars {
             out.push_str("...");
             return out;
         }
         out.push(ch);
-        count += 1;
     }
     out
 }
@@ -346,10 +340,7 @@ fn spawn_rpc_worker_pool(
     writer: RpcWriter,
     pty: Arc<PtyManager>,
     sandbox: Arc<SandboxManager>,
-) -> (
-    mpsc::SyncSender<RpcJob>,
-    Vec<std::thread::JoinHandle<()>>,
-) {
+) -> (mpsc::SyncSender<RpcJob>, Vec<std::thread::JoinHandle<()>>) {
     let (tx, rx) = mpsc::sync_channel::<RpcJob>(MAX_RPC_QUEUE);
     let shared_rx = Arc::new(Mutex::new(rx));
     let mut handles = Vec::with_capacity(MAX_RPC_WORKERS);
@@ -472,9 +463,9 @@ mod tests {
     fn sandbox_probe_matches_protocol_shape() {
         let pty = test_pty();
         let sbx = test_sandbox();
-        let val = dispatch_request("sandbox.probe", Value::Null, &pty, &sbx)
-            .expect("sandbox.probe ok");
-        assert_eq!(val["engine"].is_string(), true);
+        let val =
+            dispatch_request("sandbox.probe", Value::Null, &pty, &sbx).expect("sandbox.probe ok");
+        assert!(val["engine"].is_string());
         assert_eq!(val["supported"], Value::Bool(cfg!(windows)));
         assert_eq!(val["kernelIsolated"], Value::Bool(cfg!(windows)));
     }
@@ -486,10 +477,12 @@ mod tests {
         let err = dispatch_request("nope.method", Value::Null, &pty, &sbx).unwrap_err();
         assert!(err.contains("Unknown method"));
 
-        let bad_params = dispatch_request("fs.read", serde_json::json!({}), &pty, &sbx).unwrap_err();
+        let bad_params =
+            dispatch_request("fs.read", serde_json::json!({}), &pty, &sbx).unwrap_err();
         assert!(bad_params.contains("Invalid params"));
 
-        let bad_write = dispatch_request("fs.write", serde_json::json!({}), &pty, &sbx).unwrap_err();
+        let bad_write =
+            dispatch_request("fs.write", serde_json::json!({}), &pty, &sbx).unwrap_err();
         assert!(bad_write.contains("Invalid params"));
     }
 
