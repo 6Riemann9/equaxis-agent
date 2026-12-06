@@ -485,7 +485,7 @@ export function createNetworkFilterProxy({
           clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
         }
       } catch {
-        // ignore
+        // catch-ok: 客户端 socket 可能已提前关闭，尽力回写 502 即可
       }
       cleanupPair();
     });
@@ -656,7 +656,7 @@ export function createNetworkFilterProxy({
         try {
           sock.destroy();
         } catch {
-          // ignore
+          // catch-ok: 关闭代理时尽力销毁残留连接 socket
         }
       }
       activeSockets.clear();
@@ -766,7 +766,7 @@ export async function startUnixSocketProxyBridge(options = {}) {
           try {
             udsServer.close();
           } catch {
-            // ignore
+            // catch-ok: 启动失败回滚时尽力关闭 UDS 监听句柄
           }
           reject(err);
         }
@@ -811,7 +811,7 @@ export async function startUnixSocketProxyBridge(options = {}) {
           try {
             sock.destroy();
           } catch {
-            // ignore
+            // catch-ok: 关闭桥接服务时尽力销毁活动连接 socket
           }
         }
         activeBridgeSockets.clear();
@@ -829,14 +829,14 @@ export async function startUnixSocketProxyBridge(options = {}) {
           try {
             fs.rmSync(socketPath, { force: true });
           } catch {
-            // ignore
+            // catch-ok: 关闭时尽力移除本地 UDS socket 文件
           }
         }
         if (ownsDir && socketDir) {
           try {
             fs.rmSync(socketDir, { recursive: true, force: true });
           } catch {
-            // ignore
+            // catch-ok: 关闭时尽力清理临时 socket 目录
           }
         }
       }
@@ -849,14 +849,14 @@ export async function startUnixSocketProxyBridge(options = {}) {
       try {
         fs.rmSync(socketPath, { force: true });
       } catch {
-        // ignore
+        // catch-ok: 启动或收尾异常时尽力移除残留 UDS socket 文件
       }
     }
     if (ownsDir && socketDir) {
       try {
         fs.rmSync(socketDir, { recursive: true, force: true });
       } catch {
-        // ignore
+        // catch-ok: 启动或收尾异常时尽力移除临时 socket 目录
       }
     }
     throw err;

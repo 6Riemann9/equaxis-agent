@@ -67,7 +67,7 @@ function readInitialPaneLayout() {
       return validateAndNormalizeLayout(JSON.parse(raw));
     }
   } catch {
-    // 忽略本地存储读取异常
+    // catch-ok: localStorage 不可用或布局 JSON 损坏时回退默认布局
   }
   return createDefaultLayout();
 }
@@ -76,7 +76,7 @@ export function persistPaneLayout(layout: ReturnType<typeof createDefaultLayout>
   try {
     localStorage.setItem(PANE_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
   } catch {
-    // 忽略存储配额等异常
+    // catch-ok: localStorage 不可用或配额超限时静默跳过布局持久化
   }
 }
 
@@ -106,7 +106,7 @@ function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
   try {
     localStorage.setItem(MINIMIZED_PANES_STORAGE_KEY, JSON.stringify(panes));
   } catch {
-    // 忽略存储配额等异常
+    // catch-ok: localStorage 不可用或配额超限时跳过最小化面板持久化
   }
 }
 
@@ -115,7 +115,7 @@ export function readInitialThemePreference(): ThemePreference {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === "system" || saved === "light" || saved === "dark") return saved;
   } catch {
-    // 忽略本地存储异常
+    // catch-ok: localStorage 不可用时回退默认深色主题
   }
   return "dark";
 }
@@ -125,7 +125,7 @@ export function readInitialBrandTheme(): BrandThemeId {
     const saved = localStorage.getItem(BRAND_THEME_STORAGE_KEY);
     if (saved === "obsidian" || saved === "celadon" || saved === "atelier") return saved;
   } catch {
-    // 忽略本地存储异常
+    // catch-ok: localStorage 不可用时回退默认品牌主题
   }
   return "obsidian";
 }
@@ -135,7 +135,7 @@ export function readInitialLocale(): Locale {
     const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
     if (saved === "zh" || saved === "en") return saved;
   } catch {
-    // 忽略本地存储异常
+    // catch-ok: localStorage 不可用时回退默认中文语言
   }
   return "zh";
 }
@@ -145,7 +145,7 @@ function readInitialVerbosity(): VerbosityMode {
     const saved = localStorage.getItem(VERBOSITY_STORAGE_KEY);
     if (saved === "normal" || saved === "verbose" || saved === "summary") return saved;
   } catch {
-    // 忽略本地存储异常
+    // catch-ok: localStorage 不可用时回退默认输出详细度
   }
   return "normal";
 }
@@ -445,7 +445,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
       try {
         localStorage.setItem(VERBOSITY_STORAGE_KEY, verbosity);
       } catch {
-        // 忽略本地存储异常
+        // catch-ok: localStorage 不可用或配额超限时跳过 verbosity 持久化
       }
       set({ verbosity });
     },

@@ -778,7 +778,7 @@ export class SessionIndexStore {
         try {
           db.close();
         } catch {
-          // 忽略失败连接关闭异常
+          // catch-ok: SQLite 初始化失败回滚时尽力关闭半开连接句柄
         }
       }
       this.db = null;
@@ -849,7 +849,7 @@ export class SessionIndexStore {
     try {
       atomicWriteJsonFile(this.jsonFallbackPath, doc);
     } catch {
-      // 磁盘只读等异常场景仍保留内存索引，不阻断上层业务
+      // catch-ok: 磁盘只读等异常场景保留内存索引兜底，不阻断上层会话索引读写
     }
   }
 
@@ -871,7 +871,7 @@ export class SessionIndexStore {
       try {
         this.db.close();
       } catch {
-        // 忽略关闭异常
+        // catch-ok: 关闭索引库时尽力释放 SQLite 句柄
       }
       this.db = null;
     }
@@ -955,7 +955,7 @@ export class SessionIndexStore {
       try {
         this.db.exec("ROLLBACK");
       } catch {
-        // 忽略回滚失败
+        // catch-ok: 事务异常回滚时可能已由 SQLite 自动回滚，保留原始错误上抛
       }
       throw err;
     }

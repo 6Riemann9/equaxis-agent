@@ -108,7 +108,7 @@ function pauseSyncMs(ms) {
   try {
     Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
   } catch {
-    // 环境禁用 SharedArrayBuffer 时跳过阻塞等待
+    // catch-ok: 环境禁用 SharedArrayBuffer 时跳过阻塞等待
   }
 }
 
@@ -193,7 +193,7 @@ function ensurePrivateDir(dirPath) {
     try {
       fs.chmodSync(dirPath, 0o700);
     } catch {
-      // 忽略受限父目录权限变更失败
+      // catch-ok: 受限父目录或文件系统不支持 chmod 时忽略权限同步失败
     }
   }
 }
@@ -438,7 +438,7 @@ function atomicWriteJson(filePath, data) {
       try {
         fs.chmodSync(tmpPath, 0o600);
       } catch {
-        // 忽略权限同步失败
+        // catch-ok: 临时文件权限同步尽力而为，不阻断原子替换流程
       }
     }
     runWithFsRetry(() => fs.renameSync(tmpPath, filePath));
@@ -446,14 +446,14 @@ function atomicWriteJson(filePath, data) {
       try {
         fs.chmodSync(filePath, 0o600);
       } catch {
-        // 忽略权限同步失败
+        // catch-ok: 目标文件权限同步尽力而为，文件已完成原子写入
       }
     }
   } catch (error) {
     try {
       fs.rmSync(tmpPath, { force: true });
     } catch {
-      // 清理临时文件尽力而为
+      // catch-ok: 写入失败回滚时尽力清理临时文件，保留原始错误上抛
     }
     throw error;
   }
@@ -473,7 +473,7 @@ function writeExclusiveLockFile(lockFile, lockPayload) {
     try {
       fs.chmodSync(lockFile, 0o600);
     } catch {
-      // 忽略权限同步失败
+      // catch-ok: 锁文件权限收紧尽力而为，不影响排他锁语义
     }
   }
 }
@@ -509,7 +509,7 @@ async function acquireTxLock(txLockFile, { nowImpl, isPidAliveImpl }) {
         try {
           fs.unlinkSync(txLockFile);
         } catch {
-          // 尽力释放短事务锁
+          // catch-ok: 释放短事务锁尽力而为，并发或已清理场景可安全忽略
         }
       };
     } catch (error) {
@@ -539,7 +539,7 @@ async function acquireTxLock(txLockFile, { nowImpl, isPidAliveImpl }) {
           fs.unlinkSync(txLockFile);
           continue;
         } catch {
-          // 其他并发方可能已清理
+          // catch-ok: 其他并发方可能已先清理过期事务锁
         }
       }
       if (nowImpl() >= deadline) {
