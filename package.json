@@ -95,7 +95,7 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0",
     "acorn": "^8.17.0",
-    "effect": "^3.22.6",
+    "effect": "^4.2.0",
     "firecrawl": "^4.58.0",
     "typebox": "^1.1.38"
   },
