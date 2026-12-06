@@ -61,26 +61,23 @@ test("Pi 原生检索铁三角：scripts/equaxis.mjs 默认追加 --tools +grep,
   assert.ok(!noToolsArgs.includes("+grep,+find,+ls"));
 });
 
-test("runtime-profiles & tool-catalog: 去档位化开箱满血核心集合与内置工具目录完整", () => {
+test("runtime-profiles & tool-catalog: 默认精简核心集合与按需扩展目录完整", () => {
   const standard = RUNTIME_PROFILES.standard;
   assert.deepEqual(standard.extensionIds, [
     "sandbox",
-    "harness-panel",
     "equaxis-tui",
     "settings-panel",
-    "dashboard-command",
-    "ast-tools",
     "tool-catalog",
     "memory",
     "skills",
-    "code-graph",
     "task-todos",
     "code-intelligence",
     "context-hygiene",
     "swarm"
   ]);
-  assert.equal(standard.extensionIds.includes("tool-scheduler"), false);
-  assert.equal(standard.extensionIds.includes("protocol-tools"), false);
+  for (const offloaded of ["ast-tools", "code-graph", "harness-panel", "dashboard-command", "tool-scheduler", "protocol-tools"]) {
+    assert.equal(standard.extensionIds.includes(offloaded), false, `${offloaded} 应下沉至 full 或按需开启`);
+  }
 
   assert.deepEqual(RUNTIME_PROFILES.raw.extensionIds, []);
   assert.deepEqual(RUNTIME_PROFILES.minimal.extensionIds, ["harness-panel", "dashboard-command"]);

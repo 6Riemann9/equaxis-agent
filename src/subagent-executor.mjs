@@ -204,7 +204,7 @@ const PI_TOOL_ALIAS = {
           cwd: runCwd,
           projectRoot,
           tier: requestedTier,
-          fallbackAllowed: isolation.fallbackAllowed !== false,
+          fallbackAllowed: isolation.fallbackAllowed === true,
           writablePaths: [runCwd],
           readOnlyPaths: [projectRoot],
           protectedPaths: Array.isArray(isolation.protectedPaths) ? isolation.protectedPaths : [],

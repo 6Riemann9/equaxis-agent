@@ -5,6 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { buildNoReleaseUpdateCheckResult, resolveChannelMetadataFetch } from "./updater-channel.js";
 
 /** 支持的桌面端自动更新发布通道 */
 export const UPDATE_CHANNELS = ["stable", "beta"] as const;
@@ -21,7 +22,6 @@ export const DEFAULT_TRUSTED_UPDATE_HOSTS = [
 
 export const DEFAULT_GITHUB_OWNER = "6Riemann9";
 export const DEFAULT_GITHUB_REPO = "equaxis-agent";
-
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_BLOCKMAP_COMPRESSED_BYTES = 16 * 1024 * 1024;
 const MAX_BLOCKMAP_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
@@ -45,7 +45,7 @@ export type AutoUpdaterErrorCode =
   | "ERR_SIZE_MISMATCH"
   | "ERR_DELTA_BLOCK_MISMATCH"
   | "ERR_INVALID_BLOCKMAP"
-  | "ERR_HTTP_STATUS";
+  | "ERR_HTTP_STATUS" | "ERR_SIGNATURE_MISMATCH";
 
 export class AutoUpdaterError extends Error {
   readonly code: AutoUpdaterErrorCode;
@@ -1330,19 +1330,18 @@ export class EquaxisAutoUpdater {
     this.status = "checking";
     this.lastError = null;
     try {
-      const metadataFilename = resolveMetadataFilename(this.platform, this.channel);
-      const baseUrl = this.buildReleaseAssetBaseUrl(options.tag);
-      const metadataUrl = `${baseUrl}/${metadataFilename}`;
-
-      const metaRes = await fetchTrustedResource(metadataUrl, {
-        owner: this.owner,
-        repo: this.repo,
-        allowedHosts: this.allowedHosts,
-        maxBytes: MAX_MANIFEST_BYTES,
-        fetchImpl: this.fetchImpl,
-        resolveHostImpl: this.resolveHostImpl
+      const resolved = await resolveChannelMetadataFetch({
+        channel: this.channel, platform: this.platform, owner: this.owner, repo: this.repo,
+        tag: options.tag, allowedHosts: this.allowedHosts, maxManifestBytes: MAX_MANIFEST_BYTES,
+        fetchImpl: this.fetchImpl, resolveHostImpl: this.resolveHostImpl
       });
-      const manifest = parseUpdateManifestYaml(metaRes.bytes.toString("utf8"));
+      if (resolved.noReleaseYet) {
+        this.lastCheckedAt = this.now().toISOString();
+        this.availableVersion = null;
+        this.status = "up-to-date";
+        return buildNoReleaseUpdateCheckResult(this.channel, this.currentVersion, resolved.metadataUrl);
+      }
+      const { metadataUrl, manifest } = resolved;
 
       const versionGate = assertNoDowngrade(this.currentVersion, manifest.version, {
         allowSameVersion: true,

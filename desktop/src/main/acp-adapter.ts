@@ -203,7 +203,7 @@ export class AcpAdapter implements AgentBackend {
     this.clientInfo = options.clientInfo ?? {
       name: "equaxis-desktop",
       title: "Equaxis Desktop",
-      version: "1.0.0"
+      version: "1.5.0"
     };
     this.isSandboxedFn = options.isSandboxed ?? (() => Boolean(options.sandboxed));
     this.spawnImpl = options.spawnImpl ?? spawn;

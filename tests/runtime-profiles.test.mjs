@@ -8,17 +8,15 @@ test("profile extension sets follow the architecture reduction directive", () =>
   assert.ok(minimal.enabled.includes("harness-panel"));
   assert.ok(!minimal.enabled.includes("memory"));
   assert.ok(!minimal.enabled.includes("web-crawler"));
-  // standard: 开箱满血核心编码集，移除静态空壳 tool-scheduler 与 mock 化的 protocol-tools
+  // standard: 轻量默认编码核心集（将 ast-tools / code-graph / harness-panel / dashboard-command 下沉至 full 或显式按需开启）
   const standard = profileExtensionSelection("standard");
   for (const id of [
     "sandbox",
-    "harness-panel",
-    "dashboard-command",
-    "ast-tools",
+    "equaxis-tui",
+    "settings-panel",
     "tool-catalog",
     "memory",
     "skills",
-    "code-graph",
     "task-todos",
     "code-intelligence",
     "context-hygiene",
@@ -26,9 +24,22 @@ test("profile extension sets follow the architecture reduction directive", () =>
   ]) {
     assert.ok(standard.enabled.includes(id), id);
   }
-  for (const id of ["tool-scheduler", "protocol-tools", "subagent-engine", "web-crawler", "desktop-command"]) {
+  for (const id of [
+    "ast-tools",
+    "code-graph",
+    "harness-panel",
+    "dashboard-command",
+    "tool-scheduler",
+    "protocol-tools",
+    "subagent-engine",
+    "web-crawler",
+    "desktop-command"
+  ]) {
     assert.ok(!standard.enabled.includes(id), id);
   }
+  const withCodeGraph = profileExtensionSelection("standard", { enabled: ["ast-tools", "code-graph"] });
+  assert.ok(withCodeGraph.enabled.includes("ast-tools"));
+  assert.ok(withCodeGraph.enabled.includes("code-graph"));
   // full: empty enabled list means "every manifest contract".
   assert.deepEqual(profileExtensionSelection("full"), { enabled: [] });
   // raw: no Equaxis extensions at all.

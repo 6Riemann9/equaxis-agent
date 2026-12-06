@@ -73,7 +73,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     toolRouting: { enabled: true, maxCandidates: 5 },
     costBrake: { enabled: true, maxSessionCostUsd: 2.0, warnAtFraction: 0.8 },
     commandAllowlist: { enabled: true, extraCommands: [] },
-    promptInjection: { enabled: true, mode: "warn", minSeverity: "medium" }
+    promptInjection: { enabled: true, mode: "block", minSeverity: "high" }
   },
   advisor: {
     enabled: false,
@@ -123,6 +123,11 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
       enabled: true,
       threshold: 0.75,
       maxSegmentChars: 3000
+    },
+    sideQuery: {
+      enabled: false,
+      provider: "",
+      model: ""
     }
   },
   compaction: {
@@ -209,7 +214,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   sandbox: {
     enabled: true,
     defaultTier: "os-sandbox",
-    fallbackAllowed: true,
+    fallbackAllowed: false,
     network: {
       policy: "allowlist",
       allowedHosts: [
@@ -218,7 +223,6 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
         "files.pythonhosted.org",
         "github.com",
         "api.github.com",
-        "raw.githubusercontent.com",
         "crates.io",
         "static.crates.io"
       ]
@@ -273,6 +277,14 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     defaultPermissionMode: "",
     worktreeLocation: "project-local",
     env: {}
+  },
+  // 交互式 CLI / TUI 视觉风格、工具卡片与第三方 Pi 扩展插件兼容配置
+  ui: {
+    builtinTui: true,
+    style: "rounded",
+    toolCards: true,
+    theme: "",
+    externalExtensions: []
   }
 });
 

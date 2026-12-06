@@ -641,7 +641,10 @@
       "requires": [],
       "provides": [
         "tool:settings_panel",
-        "command:settings"
+        "command:config",
+        "command:models",
+        "command:customize",
+        "command:equaxis-settings"
       ],
       "promptImpact": {
         "systemPromptChars": 0,
@@ -686,16 +689,24 @@
         "event:resources_discover",
         "event:session_start",
         "event:model_select",
+        "event:thinking_level_select",
+        "event:turn_start",
+        "event:turn_end",
         "event:agent_start",
         "event:agent_end",
         "event:session_shutdown",
+        "command:cmd",
+        "command:theme",
+        "command:tui",
+        "command:help",
         "command:equaxis-theme",
+        "command:equaxis-tui",
         "command:equaxis-help"
       ],
       "promptImpact": {
         "systemPromptChars": 0,
         "tools": 0,
-        "notes": "Equaxis TUI 品牌视觉、Twilight/Celadon 双主题发现、状态栏与快捷键速查扩展；RPC 与无头模式静默零开销"
+        "notes": "Equaxis TUI 2.0：圆角双栏欢迎卡/编辑器、无脏底色工具卡片、6 套高定主题实时预览与外部插件兼容让位；RPC 与无头模式静默零开销"
       }
     },
     {
@@ -799,6 +810,7 @@
         "tool:post_message",
         "tool:read_board",
         "tool:swarm_wait",
+        "command:swarm",
         "event:turn_end",
         "event:session_shutdown"
       ],

@@ -32,7 +32,8 @@ const ELECTRON_LOCAL_CHANNELS = [
   "equaxis:windowAction",
   "equaxis:openExternal",
   "equaxis:openPath",
-  "equaxis:systemFlashAttention"
+  "equaxis:systemFlashAttention",
+  "equaxis:registerMcpSandboxDoc"
 ];
 
 const NON_RPC_API_MEMBERS = [
@@ -47,7 +48,8 @@ const NON_RPC_API_MEMBERS = [
   "openExternal",
   "openPath",
   "getPathForFile",
-  "systemFlashAttention"
+  "systemFlashAttention",
+  "registerMcpSandboxDoc"
 ];
 
 const tmpBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), `equaxis-rpc-registry-${process.pid}-`));
@@ -312,15 +314,29 @@ test("main/index.ts registerIpcHandlers 注册通道与 DESKTOP_RPC_METHODS 1:1 
   ]);
   assert.deepEqual([...registeredHandlers.keys()].sort(), [...expectedChannels].sort());
 
-  // 逐个验证所有注册通道均可正确路由回 runtime.invokeRpc
+  // 逐个验证可信主源 senderFrame 调用所有注册通道均可正确路由回 runtime.invokeRpc
+  const trustedFrame = { url: "equaxis://app/index.html" };
+  const trustedEvent = { senderFrame: trustedFrame };
   for (const method of DESKTOP_RPC_METHODS) {
     const handler = registeredHandlers.get(`equaxis:${method}`);
     assert.equal(typeof handler, "function");
     const sampleParams = { sampleFor: method };
-    const result = await handler({}, sampleParams);
+    const result = await handler(trustedEvent, sampleParams);
     assert.deepEqual(result, { handledMethod: method, params: sampleParams });
   }
   assert.equal(invocations.length, DESKTOP_RPC_METHODS.length);
+
+  // M13-5: 伪造跨源 / 预览源 / MCP 沙箱 / 空 senderFrame / 子帧调用 equaxis:fsWrite 必须被拒绝
+  const fsWriteHandler = registeredHandlers.get("equaxis:fsWrite");
+  for (const badEvent of [
+    {},
+    { senderFrame: null },
+    { senderFrame: { url: "https://evil.test/" } },
+    { senderFrame: { url: "http://127.0.0.1:9999/preview" } },
+    { senderFrame: { url: "equaxis-sandbox://doc/1" } }
+  ]) {
+    await assert.rejects(() => fsWriteHandler(badEvent, { path: "evil.txt", content: "x" }), /Untrusted IPC sender blocked/);
+  }
 });
 
 test("preload/index.ts CJS 打包产物与 DESKTOP_RPC_METHODS 一致且兼容 Electron contextBridge", async (t) => {

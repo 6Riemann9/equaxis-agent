@@ -128,7 +128,8 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     "intentGate",
     "compaction",
     "sandbox",
-    "desktop"
+    "desktop",
+    "ui"
   ];
   const SUB_SECTIONS = [
     ["providers", "thinking"],
@@ -296,6 +297,19 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
         ...(base.desktop?.env ?? {}),
         ...(normalizedCustom.desktop?.env ?? {})
       }
+    },
+    ui: {
+      ...(base.ui ?? {
+        builtinTui: true,
+        style: "rounded",
+        toolCards: true,
+        theme: "",
+        externalExtensions: []
+      }),
+      ...(normalizedCustom.ui ?? {}),
+      externalExtensions: Array.isArray(normalizedCustom.ui?.externalExtensions)
+        ? [...normalizedCustom.ui.externalExtensions]
+        : [...(base.ui?.externalExtensions ?? [])]
     }
   };
 }

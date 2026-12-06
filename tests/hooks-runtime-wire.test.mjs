@@ -23,6 +23,7 @@ import {
   projectHooksConfigPath,
   saveHooksConfig
 } from "../src/hooks-engine.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VALID_HOOK_EVENTS = new Set(HOOK_LIFECYCLE_EVENTS);
@@ -342,6 +343,7 @@ test("no global/project hooks.json produces zero side effects, no-op return valu
 
 test("hooks bridge hits cache on unchanged mtimeMs and hot-reloads on config change, recovery, and removal", async (t) => {
   const { homeDir, workspace } = setupIsolatedWorkspace(t, "equaxis-hooks-reload-");
+  trustWorkspace(workspace, { homeDir });
 
   const projectCfg = projectHooksConfigPath(workspace);
   const { calls, spawnImpl } = createMockSpawnRecorder();
@@ -506,6 +508,7 @@ test("reliability-harness drives all 5 lifecycle hooks in order, persists deskto
   assert.equal(fs.existsSync(defaultHooksLogPath(workspace)), false);
 
   // 写入跨平台 Node Hook 脚本：记录事件序列与收到的脱敏 stdin payload
+  trustWorkspace(workspace, { homeDir });
   const recordsFile = path.join(root, "hook-invocations.jsonl");
   const hookScript = path.join(root, "lifecycle-hook.mjs");
   fs.writeFileSync(
@@ -729,6 +732,7 @@ test("PreToolUse blocks tool_call on non-zero exit or timeout when onFailure=blo
   let lastMtimeMs = 0;
 
   // 4a. PreToolUse 非零退出 + onFailure: "block" -> 真实阻断 tool_call 并记审计
+  trustWorkspace(workspace, { homeDir });
   lastMtimeMs = writeConfigWithDistinctMtime(
     cfgPath,
     {
@@ -924,6 +928,7 @@ test("before_agent_start keeps systemPrompt byte-stable with UserPromptSubmit ho
   await modeCmd("enforce", ctx);
 
   // 挂载往 stdout/stderr 打印动态随机内容的 UserPromptSubmit Hook
+  trustWorkspace(workspace);
   saveHooksConfig(
     workspace,
     {
@@ -997,6 +1002,7 @@ test("real --mode rpc --profile minimal subprocess maintains zero non-JSON stdou
 
   // 场景 B：挂载会输出非 JSON 杂散文本的 SessionStart / SessionShutdown Hooks，验证 RPC 协议流零污染且落盘
   const withHooksEnv = setupIsolatedWorkspace(t, "equaxis-rpc-hooks-");
+  trustWorkspace(withHooksEnv.workspace, { homeDir: withHooksEnv.homeDir });
 
   const noisyHookScript = path.join(withHooksEnv.root, "noisy-hook.mjs");
   fs.writeFileSync(

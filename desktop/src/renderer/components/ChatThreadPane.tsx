@@ -4,6 +4,8 @@ import { AlertCircle, ArrowDown, Lock, X } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { translate } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
+import { useDayPeriod } from "../lib/useDayPeriod";
+import { pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } from "../lib/swarm-sessions";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
@@ -415,6 +417,19 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const [stickToBottom, setStickToBottom] = useState(true);
   const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const outerStickRef = useRef(true);
+  const fallbackGreetingSeedRef = useRef(`code-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const dayPeriod = useDayPeriod();
+  const welcomeTitle = useMemo(
+    () =>
+      pickSessionWelcomeGreeting({
+        mode: "code",
+        locale: locale === "en" ? "en" : "zh",
+        sessionId: targetSessionId,
+        fallbackSeed: fallbackGreetingSeedRef.current,
+        period: dayPeriod
+      }),
+    [locale, targetSessionId, dayPeriod]
+  );
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
 
@@ -626,7 +641,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               </div>
 
               <h1 className="font-display-equaxis mb-6 text-center text-[26px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[30px]">
-                {locale === "zh" ? "今天打算构建什么？" : "What are we building?"}
+                {welcomeTitle}
               </h1>
 
               {/* Centered Equaxis Workbench Composer */}

@@ -48,6 +48,7 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 	let lastRenderAt = 0;
 	let renderTimer: ReturnType<typeof setTimeout> | null = null;
 	let renderDirty = false;
+	let shuttingDown = false;
 
 	function clearRenderTimer() {
 		if (renderTimer) {
@@ -58,6 +59,7 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 	}
 
 	function scheduleRender(ctx: ExtensionContext) {
+		if (shuttingDown) return;
 		lastCtx = ctx;
 		if (!ctx.hasUI) return;
 		const now = Date.now();
@@ -72,7 +74,7 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 		const waitMs = Math.max(10, RENDER_THROTTLE_MS - (now - lastRenderAt));
 		renderTimer = setTimeout(() => {
 			renderTimer = null;
-			if (!renderDirty || !lastCtx) return;
+			if (shuttingDown || !renderDirty || !lastCtx) return;
 			renderDirty = false;
 			lastRenderAt = Date.now();
 			render(lastCtx);
@@ -230,6 +232,7 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (event, ctx) => {
+		shuttingDown = false;
 		services.configure(ctx.cwd);
 		lastCtx = ctx;
 		ensureSubscribed();
@@ -251,15 +254,17 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 		emit(ctx, "resources_discover", { kind: "lifecycle", level: "debug", reason: event.reason }),
 	);
 	pi.on("session_shutdown", async (event, ctx) => {
+		shuttingDown = true;
 		clearRenderTimer();
+		unsubscribe?.();
+		unsubscribe = null;
+		subscribedHub = null;
+		lastCtx = null;
 		if (activeLlmSpan) {
 			activeLlmSpan.end({ status: "error", statusMessage: "session_shutdown" });
 			activeLlmSpan = null;
 		}
-		emit(ctx, "session_shutdown", { kind: "lifecycle", reason: event.reason });
-		unsubscribe?.();
-		unsubscribe = null;
-		subscribedHub = null;
+		services.trace.record(ctx, "session_shutdown", { kind: "lifecycle", reason: event.reason });
 		await services.telemetry.flush();
 		await services.dispose();
 	});

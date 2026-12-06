@@ -78,7 +78,8 @@ test("沙箱常量严格锁定最小权限且禁用 allow-same-origin / 导航 /
     "img-src data: blob:",
     "font-src data:",
     "connect-src 'none'",
-    "frame-ancestors 'none'",
+    "frame-src 'none'",
+    "object-src 'none'",
     "form-action 'none'",
     "base-uri 'none'"
   ]) {
@@ -87,6 +88,11 @@ test("沙箱常量严格锁定最小权限且禁用 allow-same-origin / 导航 /
       `MCP_APP_STRICT_CSP 缺少策略指令：${directive}`
     );
   }
+  assert.equal(
+    /frame-ancestors/i.test(mod.MCP_APP_STRICT_CSP),
+    false,
+    "<meta> CSP 不得包含规范禁止的 frame-ancestors 指令"
+  );
 });
 
 test("validateMcpAppResource 严格校验 ui:// URI 并拦截非托管协议与控制字符", async () => {
@@ -460,4 +466,62 @@ test("BUILTIN_MCP_APP_SAMPLES 全部通过安全校验与沙箱文档构建，�
   assert.match(previewPaneSrc, /data-testid="preview-mode-mcp-app-btn"/);
   assert.match(previewPaneSrc, /data-testid="preview-agent-inspect-btn"/);
   assert.match(previewPaneSrc, /<McpAppSandboxView/);
+});
+
+test("mcp-sandbox-protocol 提供独立隔离协议响应、严格安全头、404 拦截与 FIFO 容量上限", async () => {
+  const protoOut = path.join(tempOutDir, "mcp-sandbox-protocol.mjs");
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "main", "mcp-sandbox-protocol.ts")],
+    outfile: protoOut,
+    bundle: true,
+    splitting: false,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    logLevel: "silent"
+  });
+  const protoMod = await import(pathToFileURL(protoOut).href);
+  const store = protoMod.createMcpSandboxStore(2);
+
+  const url1 = store.register("<html><body>one</body></html>");
+  assert.match(url1, /^equaxis-sandbox:\/\/mcp\/[0-9a-f-]{36}\.html$/i);
+
+  const okRes = store.resolve(url1);
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.body, "<html><body>one</body></html>");
+  assert.match(okRes.headers["Content-Security-Policy"], /script-src 'unsafe-inline'/);
+  assert.match(okRes.headers["Content-Security-Policy"], /frame-ancestors equaxis:/);
+  assert.match(okRes.headers["Content-Security-Policy"], /connect-src 'none'/);
+  assert.equal(okRes.headers["X-Content-Type-Options"], "nosniff");
+
+  // 非法协议/路径/空文档/超限拦截
+  assert.equal(store.resolve("equaxis-sandbox://evil/123.html").status, 404);
+  assert.equal(store.resolve("equaxis-sandbox://mcp/not-a-uuid.html").status, 404);
+  assert.throws(() => store.register("   "), /non-empty/);
+  assert.throws(() => store.register("x".repeat(protoMod.MCP_SANDBOX_MAX_HTML_BYTES + 1)), /exceeds limit/);
+
+  // 验证 FIFO 淘汰
+  const url2 = store.register("<html><body>two</body></html>");
+  const url3 = store.register("<html><body>three</body></html>");
+  assert.equal(store.size(), 2);
+  assert.equal(store.resolve(url1).status, 404);
+  assert.equal(store.resolve(url2).status, 200);
+  assert.equal(store.resolve(url3).status, 200);
+
+  // 协议 handle 注册桥接可用
+  let registeredScheme = "";
+  let registeredHandler = null;
+  protoMod.registerMcpSandboxProtocol(
+    {
+      handle(scheme, fn) {
+        registeredScheme = scheme;
+        registeredHandler = fn;
+      }
+    },
+    store
+  );
+  assert.equal(registeredScheme, "equaxis-sandbox");
+  const resp = await registeredHandler(new Request(url2));
+  assert.equal(resp.status, 200);
+  assert.equal(await resp.text(), "<html><body>two</body></html>");
 });

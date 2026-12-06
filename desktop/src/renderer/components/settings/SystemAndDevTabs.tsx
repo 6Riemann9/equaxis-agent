@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cloud,
-  Download,
   ExternalLink,
   FolderOpen,
   Globe,
@@ -29,6 +28,7 @@ import type {
   StorageStatsData,
   UpdateCheckResult,
   UpdateDownloadResult,
+  UpdateInstallResult,
   WindowCloseBehavior,
   WorkbenchShortcutActionId
 } from "@shared/protocol";
@@ -48,6 +48,7 @@ import {
   SettingSection,
   ToggleSwitch
 } from "./SettingsPrimitives";
+import { SystemUpdateSection } from "./SystemUpdateSection";
 import { VoiceSettingsSection } from "./VoiceSettingsSection";
 
 function formatBytes(bytes: number): string {
@@ -102,6 +103,8 @@ export const SystemTab: React.FC = () => {
   const [checkingUpdatesLocal, setCheckingUpdatesLocal] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [downloadResult, setDownloadResult] = useState<UpdateDownloadResult | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installResult, setInstallResult] = useState<UpdateInstallResult | null>(null);
 
   const effectiveUpdateStatus = localUpdateStatus ?? storeUpdateStatus;
   const isCheckingUpdates = checkingUpdatesLocal || storeCheckingUpdates;
@@ -202,6 +205,7 @@ export const SystemTab: React.FC = () => {
     if (isCheckingUpdates) return;
     setCheckingUpdatesLocal(true);
     setDownloadResult(null);
+    setInstallResult(null);
     try {
       const res = await api.systemCheckUpdates({ channel: updateChannel });
       setLocalUpdateStatus(res);
@@ -227,6 +231,7 @@ export const SystemTab: React.FC = () => {
     const targetChannel = effectiveUpdateStatus?.channel ?? updateChannel;
     setDownloadingUpdate(true);
     setDownloadResult(null);
+    setInstallResult(null);
     try {
       const res = await api.systemDownloadUpdate({ channel: targetChannel });
       setDownloadResult(res);
@@ -249,6 +254,29 @@ export const SystemTab: React.FC = () => {
     }
   };
 
+  const handleInstallUpdate = async () => {
+    if (installingUpdate) return;
+    const targetChannel = downloadResult?.channel ?? effectiveUpdateStatus?.channel ?? updateChannel;
+    setInstallingUpdate(true);
+    setInstallResult(null);
+    try {
+      const res = await api.systemInstallUpdate({ channel: targetChannel });
+      setInstallResult(res);
+    } catch (err) {
+      setInstallResult({
+        ok: false,
+        version: downloadResult?.version ?? effectiveUpdateStatus?.latestVersion ?? "",
+        channel: targetChannel,
+        filePath: downloadResult?.filePath ?? "",
+        launched: false,
+        willQuit: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <SettingSection title={isZh ? "应用与系统集成" : "App settings"}>
@@ -265,14 +293,15 @@ export const SystemTab: React.FC = () => {
           control={
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                v{bootstrap?.equaxisVersion ?? "1.0.0"}
+                v{bootstrap?.equaxisVersion ?? "1.5.0"}
               </span>
               <SegmentedControl<"stable" | "beta">
                 value={updateChannel}
-                disabled={isCheckingUpdates || downloadingUpdate}
+                disabled={isCheckingUpdates || downloadingUpdate || installingUpdate}
                 onChange={(channel) => {
                   setUpdateChannel(channel);
                   setDownloadResult(null);
+                  setInstallResult(null);
                 }}
                 options={[
                   { value: "stable", label: isZh ? "稳定版 (stable)" : "Stable" },
@@ -297,158 +326,21 @@ export const SystemTab: React.FC = () => {
           }
         />
 
-        {effectiveUpdateStatus && (
-          <div
-            data-testid="system-update-status"
-            className="space-y-2.5 bg-[var(--bg-canvas)]/45 px-4 py-3 text-[12px]"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {effectiveUpdateStatus.ok ? (
-                effectiveUpdateStatus.hasUpdate ? (
-                  <>
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-[var(--accent-primary)]">
-                        <CheckCircle2 className="h-4 w-4 shrink-0" />
-                        <span className="font-medium">
-                          {isZh
-                            ? `发现新版本 v${effectiveUpdateStatus.latestVersion}（当前 v${effectiveUpdateStatus.currentVersion}）`
-                            : `New version v${effectiveUpdateStatus.latestVersion} available (current v${effectiveUpdateStatus.currentVersion})`}
-                        </span>
-                        {effectiveUpdateStatus.channel && (
-                          <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px]">
-                            {effectiveUpdateStatus.channel}
-                          </span>
-                        )}
-                        {effectiveUpdateStatus.blockmapAvailable && (
-                          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                            {isZh ? "支持块差分" : "Delta blockmap"}
-                          </span>
-                        )}
-                      </div>
-                      {(effectiveUpdateStatus.artifactName || effectiveUpdateStatus.expectedSha256Hex) && (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-6 font-mono text-[10.5px] text-[var(--text-muted)]">
-                          {effectiveUpdateStatus.artifactName && (
-                            <span>{effectiveUpdateStatus.artifactName}</span>
-                          )}
-                          {effectiveUpdateStatus.expectedSha256Hex && (
-                            <span className="truncate">
-                              SHA-256: {effectiveUpdateStatus.expectedSha256Hex.slice(0, 16)}…
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        data-testid="system-download-update-btn"
-                        disabled={downloadingUpdate}
-                        onClick={() => void handleDownloadUpdate()}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                      >
-                        {downloadingUpdate ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <Download className="h-3 w-3" />
-                        )}
-                        <span>
-                          {downloadingUpdate
-                            ? isZh
-                              ? "正在下载并校验..."
-                              : "Downloading & verifying..."
-                            : isZh
-                              ? "下载并校验更新包"
-                              : "Download & verify update"}
-                        </span>
-                      </button>
-                      {effectiveUpdateStatus.releaseUrl && (
-                        <button
-                          type="button"
-                          onClick={() => void api.openExternal?.(effectiveUpdateStatus.releaseUrl!)}
-                          className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15"
-                        >
-                          <span>{isZh ? "查看 Release" : "Open Release"}</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </button>
-                      )}
-                    </div>
-                  </>
-                ) : (
-                  <div className="flex items-center gap-2 text-[var(--status-ok)]">
-                    <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    <span>
-                      {isZh
-                        ? `当前已是最新版本 (v${effectiveUpdateStatus.currentVersion}${effectiveUpdateStatus.channel ? ` · ${effectiveUpdateStatus.channel}` : ""})`
-                        : `You are up to date (v${effectiveUpdateStatus.currentVersion}${effectiveUpdateStatus.channel ? ` · ${effectiveUpdateStatus.channel}` : ""})`}
-                    </span>
-                  </div>
-                )
-              ) : (
-                <div className="flex items-center gap-2 text-[var(--text-secondary)]">
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--status-warn)]" />
-                  <span>
-                    {isZh
-                      ? `检查更新失败：${effectiveUpdateStatus.error ?? "网络不可达"}`
-                      : `Update check failed: ${effectiveUpdateStatus.error ?? "network error"}`}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {downloadResult && (
-              downloadResult.ok ? (
-                <div
-                  data-testid="system-update-download-result"
-                  className="space-y-1.5 rounded-lg border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-3 py-2 text-[11.5px]"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-[var(--status-ok)]">
-                      {isZh
-                        ? `v${downloadResult.version} (${downloadResult.channel}) 更新包已通过双摘要校验并暂存，运行安装包或重启即可完成升级`
-                        : `Verified v${downloadResult.version} (${downloadResult.channel}) update staged; run the installer or restart to apply`}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void api.openPath?.(downloadResult.filePath)}
-                      className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
-                    >
-                      <FolderOpen className="h-3 w-3" />
-                      <span>{isZh ? "打开暂存文件" : "Open staged file"}</span>
-                    </button>
-                  </div>
-                  <div className="space-y-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
-                    <div className="break-all">SHA-256: {downloadResult.sha256Hex}</div>
-                    <div>
-                      {isZh ? "下载模式" : "Transfer"}:{" "}
-                      {downloadResult.differentialUsed
-                        ? isZh
-                          ? "块差分增量"
-                          : "Differential delta"
-                        : isZh
-                          ? "全量校验下载"
-                          : "Full verified download"}{" "}
-                      · {isZh ? "复用" : "reused"} {formatBytes(downloadResult.reusedBytes)} ·{" "}
-                      {isZh ? "实际下载" : "downloaded"} {formatBytes(downloadResult.downloadedBytes)} ·{" "}
-                      {isZh ? "总大小" : "total"} {formatBytes(downloadResult.byteLength)}
-                    </div>
-                    <div className="break-all">
-                      {isZh ? "暂存位置" : "Staged path"}: {downloadResult.filePath}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div
-                  data-testid="system-update-download-error"
-                  className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--status-danger)]"
-                >
-                  {isZh
-                    ? `更新包下载或校验失败：${downloadResult.error ?? "未知错误"}`
-                    : `Update download or verification failed: ${downloadResult.error ?? "unknown error"}`}
-                </div>
-              )
-            )}
-          </div>
-        )}
+        <SystemUpdateSection
+          isZh={isZh}
+          updateStatus={effectiveUpdateStatus}
+          downloadResult={downloadResult}
+          installResult={installResult}
+          downloadingUpdate={downloadingUpdate}
+          installingUpdate={installingUpdate}
+          canOpenExternal={Boolean(api.openExternal)}
+          canOpenPath={Boolean(api.openPath)}
+          formatBytes={formatBytes}
+          onDownloadUpdate={() => void handleDownloadUpdate()}
+          onInstallUpdate={() => void handleInstallUpdate()}
+          onOpenExternal={(url) => void api.openExternal?.(url)}
+          onOpenPath={(targetPath) => void api.openPath?.(targetPath)}
+        />
 
         <SettingRow
           title={isZh ? "开机时自动启动" : "Run on startup"}

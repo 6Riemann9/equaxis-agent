@@ -475,7 +475,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 transformOrigin: "top left"
               }}
               className="pointer-events-none border-0 bg-white"
-              sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
+              sandbox="allow-scripts allow-forms allow-same-origin" allow=""
             />
           </div>
         </div>
@@ -1026,7 +1026,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   src={previewState.url}
                   title="App Live Preview"
                   className="h-full w-full border-0 bg-white"
-                  sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
+                  sandbox="allow-scripts allow-forms allow-same-origin" allow=""
                 />
               </div>
             ) : (

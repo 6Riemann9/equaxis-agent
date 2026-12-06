@@ -10,6 +10,7 @@ import {
   loadHooksConfig,
   projectHooksConfigPath
 } from "../hooks-engine.mjs";
+import { isWorkspaceTrusted, normalizeWorkspaceTrustPath, trustWorkspace } from "../workspace-trust.mjs";
 
 const VALID_HOOK_EVENTS = new Set(HOOK_LIFECYCLE_EVENTS);
 const DEFAULT_PROMPT_SUMMARY_CHARS = 400;
@@ -239,11 +240,16 @@ export function createRuntimeHooksBridge(options = {}) {
   let cachedHasEnabled = false;
   let cachedError = null;
   let disposed = false;
+  let lastProjectBlockedByTrust = false;
+  const requireWorkspaceTrust = options.requireWorkspaceTrust !== false;
+  const trustFileOverride = options.trustFile;
+  const trustEvaluator = typeof options.trustEvaluator === "function" ? options.trustEvaluator : isWorkspaceTrusted;
 
   const stats = {
     loads: 0,
     cacheHits: 0,
-    runs: 0
+    runs: 0,
+    trustBlockedLoads: 0
   };
 
   function clearCachedEngine() {
@@ -315,30 +321,47 @@ export function createRuntimeHooksBridge(options = {}) {
 
     // 两份配置均不存在时零开销直接返回 no-op，不创建任何目录或日志文件
     if (!globalStat.exists && !projectStat.exists) {
+      lastProjectBlockedByTrust = false;
       clearCachedEngine();
-      return { ready: false, error: null, paths };
+      return { ready: false, error: null, projectHooksBlockedByTrust: false, paths };
     }
 
-    const signature = `${paths.globalPath}=${globalStat.sig}|${paths.projectPath}=${projectStat.sig}|${paths.logFile}`;
+    let skipProject = false;
+    if (projectStat.exists && requireWorkspaceTrust) {
+      const trustRes = trustEvaluator(paths.cwd, {
+        homeDir: paths.homeDir,
+        env: paths.env,
+        ...(trustFileOverride ? { trustFile: trustFileOverride } : {})
+      });
+      if (!trustRes?.trusted) {
+        skipProject = true;
+      }
+    }
+    lastProjectBlockedByTrust = skipProject;
+
+    const signature = `${paths.globalPath}=${globalStat.sig}|${paths.projectPath}=${projectStat.sig}|skipProject=${skipProject ? 1 : 0}|${paths.logFile}`;
     if (signature === cachedSignature) {
       stats.cacheHits += 1;
+      if (skipProject) stats.trustBlockedLoads += 1;
       if (cachedError) {
-        return { ready: false, error: cachedError, paths };
+        return { ready: false, error: cachedError, projectHooksBlockedByTrust: skipProject, paths };
       }
       if (!cachedHasEnabled || !engine) {
-        return { ready: false, error: null, paths };
+        return { ready: false, error: null, projectHooksBlockedByTrust: skipProject, paths };
       }
-      return { ready: true, error: null, paths };
+      return { ready: true, error: null, projectHooksBlockedByTrust: skipProject, paths };
     }
 
     // 配置文件首次加载或 mtime/尺寸变化时执行轻量热重载
     stats.loads += 1;
+    if (skipProject) stats.trustBlockedLoads += 1;
     let loaded;
     try {
       loaded = loadHooksConfig(paths.cwd, {
         homeDir: paths.homeDir,
         globalConfigPath: paths.globalPath,
-        projectConfigPath: paths.projectPath
+        projectConfigPath: paths.projectPath,
+        skipProject
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -359,7 +382,7 @@ export function createRuntimeHooksBridge(options = {}) {
           );
         }
       }
-      return { ready: false, error: message, paths };
+      return { ready: false, error: message, projectHooksBlockedByTrust: skipProject, paths };
     }
 
     const hasEnabled = Array.isArray(loaded.hooks) && loaded.hooks.some((rule) => rule.enabled);
@@ -368,7 +391,7 @@ export function createRuntimeHooksBridge(options = {}) {
       cachedSignature = signature;
       cachedHasEnabled = false;
       cachedError = null;
-      return { ready: false, error: null, paths };
+      return { ready: false, error: null, projectHooksBlockedByTrust: skipProject, paths };
     }
 
     const nextConfigDoc = { version: loaded.version, hooks: loaded.hooks };
@@ -395,7 +418,7 @@ export function createRuntimeHooksBridge(options = {}) {
     cachedSignature = signature;
     cachedHasEnabled = true;
     cachedError = null;
-    return { ready: true, error: null, paths };
+    return { ready: true, error: null, projectHooksBlockedByTrust: skipProject, paths };
   }
 
   /**
@@ -424,9 +447,11 @@ export function createRuntimeHooksBridge(options = {}) {
 
     const state = ensureActiveEngine(event, callOptions?.cwd);
     if (!state.ready || !engine) {
-      return state.error
-        ? { ...createNoopHookResult(event), error: state.error }
-        : createNoopHookResult(event);
+      const base = createNoopHookResult(event);
+      if (state.projectHooksBlockedByTrust) {
+        base.projectHooksBlockedByTrust = true;
+      }
+      return state.error ? { ...base, error: state.error } : base;
     }
 
     stats.runs += 1;
@@ -443,6 +468,7 @@ export function createRuntimeHooksBridge(options = {}) {
       matchedCount: outcome.matchedCount,
       blocked: Boolean(outcome.blocked),
       reason: outcome.reason ?? null,
+      ...(state.projectHooksBlockedByTrust ? { projectHooksBlockedByTrust: true } : {}),
       results: outcome.results
     };
   }
@@ -476,6 +502,8 @@ export function createRuntimeHooksBridge(options = {}) {
       runs: stats.runs,
       active: Boolean(engine),
       disposed,
+      lastProjectBlockedByTrust,
+      trustBlockedLoads: stats.trustBlockedLoads,
       cwd: paths.cwd,
       globalConfigPath: paths.globalPath,
       projectConfigPath: paths.projectPath,
@@ -535,11 +563,16 @@ export function createHarnessHooksRunner(options) {
   const { getDefaultCwd, trace, blockToolCall, blockedRisk = "blocked" } = options;
   /** @type {ReturnType<typeof createRuntimeHooksBridge> | null} */
   let bridge = null;
+  const promptedUntrustedCwds = new Set();
 
   const resolveCwd = (ctx) => ctx?.cwd || getDefaultCwd();
   const ensureBridge = (targetCwd) => {
     if (!bridge) {
-      bridge = createRuntimeHooksBridge({ cwd: targetCwd });
+      bridge = createRuntimeHooksBridge({
+        cwd: targetCwd,
+        requireWorkspaceTrust: options.requireWorkspaceTrust,
+        trustFile: options.trustFile
+      });
     } else if (targetCwd) {
       bridge.configure({ cwd: targetCwd });
     }
@@ -556,7 +589,32 @@ export function createHarnessHooksRunner(options) {
    */
   async function run(ctx, hookEvent, context, hookCwd, extraTrace = {}) {
     try {
-      const outcome = await ensureBridge(hookCwd).runEvent(hookEvent, context, { cwd: hookCwd });
+      let outcome = await ensureBridge(hookCwd).runEvent(hookEvent, context, { cwd: hookCwd });
+      if (outcome.projectHooksBlockedByTrust) {
+        const trustKey = normalizeWorkspaceTrustPath(hookCwd).storageKey;
+        if (!promptedUntrustedCwds.has(trustKey)) {
+          promptedUntrustedCwds.add(trustKey);
+          if (ctx?.hasUI && typeof ctx?.ui?.confirm === "function") {
+            const approved = await ctx.ui.confirm(
+              "Equaxis 工作区信任确认",
+              `工作区 ${hookCwd} 包含项目级 .pi/hooks.json，首次启用前需确认信任；拒绝将继续跳过项目钩子。是否信任此工作区？`
+            );
+            if (approved) {
+              trustWorkspace(hookCwd, {
+                source: "cli-ui-confirm",
+                ...(options.trustFile ? { trustFile: options.trustFile } : {})
+              });
+              trace(ctx, "workspace_trusted", { kind: "trust", cwd: hookCwd, hookEvent });
+              outcome = await ensureBridge(hookCwd).runEvent(hookEvent, context, { cwd: hookCwd });
+            } else {
+              trace(ctx, "hooks_untrusted_workspace_denied", { kind: "hooks", hookEvent, cwd: hookCwd, ...extraTrace });
+              ctx.ui.notify?.(`已按安全策略跳过未受信工作区 ${hookCwd} 的项目级 Hooks。`, "warning");
+            }
+          } else {
+            trace(ctx, "hooks_blocked_untrusted_workspace", { kind: "hooks", hookEvent, cwd: hookCwd, ...extraTrace });
+          }
+        }
+      }
       if (outcome.error && ctx) {
         trace(ctx, "hooks_config_error", { kind: "hooks", hookEvent, error: outcome.error, ...extraTrace });
       }

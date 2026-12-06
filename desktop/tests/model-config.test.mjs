@@ -19,6 +19,7 @@ const {
 } = await loadMainModule("model-config-service");
 const { updateProjectConfig } = await loadMainModule("projects-service");
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
+const { buildDecryptedVaultEnv, vaultEnvVarNameForProvider } = await loadMainModule("credential-vault");
 
 function makeFixtureDirs(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-model-cfg-"));
@@ -664,4 +665,107 @@ test("readUserDefinedModels 从 models.json 正确解析 thinkingLevelMap 与 ap
   assert.equal(claude?.api, "anthropic-messages");
   assert.deepEqual(auto?.thinkingLevels, ["off"]);
   assert.equal(auto?.api, "openai-completions");
+});
+
+test("M13-7: safeStorageImpl 启用时 API Key 密文落盘、兼容 Pi ReadOnlyAuthStorage 并支持历史明文平滑升级", async (t) => {
+  const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const authJsonPath = path.join(homeDir, ".pi", "agent", "auth.json");
+  const secretKey = ["sk", "vault", "secret", "9988xyz7766"].join("-");
+
+  // 构造模拟 safeStorage：XOR 混淆，保证磁盘明文不可见且可逆加解密
+  const mockSafeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (plain) => Buffer.from(Buffer.from(plain, "utf8").map((b) => b ^ 0x5a)),
+    decryptString: (buf) => Buffer.from(buf.map((b) => b ^ 0x5a)).toString("utf8")
+  };
+
+  // 1) 写入加密凭据
+  const snap = await upsertModelProvider(
+    cwd,
+    {
+      id: "safe-gw",
+      name: "Safe Gateway",
+      api: "openai-completions",
+      baseUrl: "https://safe.example.com/v1",
+      apiKey: secretKey,
+      models: [{ id: "m-1", name: "M1" }]
+    },
+    { homeDir, env: {}, repoRoot, settingsFile, safeStorageImpl: mockSafeStorage }
+  );
+
+  const diskText = fs.readFileSync(authJsonPath, "utf8");
+  assert.equal(diskText.includes(secretKey), false, "磁盘 auth.json 绝不可含 API Key 明文");
+  const diskDoc = JSON.parse(diskText);
+  assert.equal(diskDoc["safe-gw"].storage, "equaxis-safe-storage");
+  assert.equal(diskDoc["safe-gw"].key, `\${${vaultEnvVarNameForProvider("safe-gw")}}`);
+  assert.equal(typeof diskDoc["safe-gw"].encryptedKey, "string");
+
+  // 2) 使用真实 @earendil-works/pi-coding-agent ReadOnlyAuthStorage 验证格式 100% 兼容且凭据可读
+  const authStorageUrl = pathToFileURL(
+    path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "core", "auth-storage.js")
+  ).href;
+  const { ReadOnlyAuthStorage } = await import(authStorageUrl);
+  const loadedAuth = new ReadOnlyAuthStorage(authJsonPath);
+  loadedAuth.load();
+  const vaultEnv = buildDecryptedVaultEnv(authJsonPath, mockSafeStorage);
+  assert.equal(vaultEnv[vaultEnvVarNameForProvider("safe-gw")], secretKey);
+
+  const prevEnvVal = process.env[vaultEnvVarNameForProvider("safe-gw")];
+  process.env[vaultEnvVarNameForProvider("safe-gw")] = vaultEnv[vaultEnvVarNameForProvider("safe-gw")];
+  try {
+    const resolvedByPi = await loadedAuth.read("safe-gw");
+    assert.equal(resolvedByPi?.key, secretKey);
+  } finally {
+    if (prevEnvVal === undefined) delete process.env[vaultEnvVarNameForProvider("safe-gw")];
+    else process.env[vaultEnvVarNameForProvider("safe-gw")] = prevEnvVal;
+  }
+
+  // 3) getModelsConfigSnapshot 在有/无 safeStorage 时均能正确脱敏而不泄露占位符
+  const gw = snap.providers.find((p) => p.id === "safe-gw");
+  assert.equal(gw?.hasApiKey, true);
+  assert.equal(gw?.apiKeySource, "auth.json");
+  assert.match(gw?.apiKeyMask ?? "", /^sk-va••••7766$/);
+
+  const lockedSnap = await getModelsConfigSnapshot(cwd, {
+    homeDir,
+    env: {},
+    repoRoot,
+    settingsFile,
+    safeStorageImpl: null
+  });
+  const lockedGw = lockedSnap.providers.find((p) => p.id === "safe-gw");
+  assert.equal(lockedGw?.hasApiKey, true);
+  assert.equal(lockedGw?.apiKeyMask, "Encrypted");
+
+  // 4) 兼容读取旧明文条目并在再次保存时自动升级为密文存储
+  const legacyKey = ["sk", "legacy", "plain", "123456"].join("-");
+  fs.writeFileSync(
+    authJsonPath,
+    JSON.stringify({ "legacy-gw": { type: "api_key", key: legacyKey } }),
+    "utf8"
+  );
+  const legacySnap = await getModelsConfigSnapshot(cwd, {
+    homeDir,
+    env: {},
+    repoRoot,
+    settingsFile,
+    safeStorageImpl: mockSafeStorage
+  });
+  assert.equal(legacySnap.providers.find((p) => p.id === "legacy-gw")?.hasApiKey, true);
+
+  await upsertModelProvider(
+    cwd,
+    {
+      id: "legacy-gw",
+      name: "Legacy Upgraded",
+      api: "openai-completions",
+      baseUrl: "https://legacy.example.com/v1",
+      apiKey: legacyKey,
+      models: [{ id: "m-leg", name: "Legacy Model" }]
+    },
+    { homeDir, env: {}, repoRoot, settingsFile, safeStorageImpl: mockSafeStorage }
+  );
+  const upgradedText = fs.readFileSync(authJsonPath, "utf8");
+  assert.equal(upgradedText.includes(legacyKey), false);
+  assert.equal(JSON.parse(upgradedText)["legacy-gw"].storage, "equaxis-safe-storage");
 });

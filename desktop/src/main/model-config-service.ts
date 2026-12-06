@@ -18,6 +18,13 @@ import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import { readDefaultMainModel, resolveUserSettingsFilePath } from "./project-model-guard.js";
+import {
+  decodeAuthEntryApiKey,
+  encodeEncryptedApiKeyEntry,
+  resolveDefaultSafeStorage,
+  tightenWindowsAclBestEffort,
+  type SafeStorageLike
+} from "./credential-vault.js";
 
 export { readDefaultMainModel };
 
@@ -120,6 +127,7 @@ export interface ModelConfigServiceOptions {
   repoRoot?: string;
   settingsFile?: string;
   fetchImpl?: typeof fetch;
+  safeStorageImpl?: SafeStorageLike | null;
 }
 
 interface RawModelsJsonDoc {
@@ -201,7 +209,8 @@ function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOption
     settingsFile: options.settingsFile ?? defaultSettingsPath(),
     repoRoot: options.repoRoot ?? resolveRepoRoot(),
     env,
-    fetchImpl: options.fetchImpl ?? fetch
+    fetchImpl: options.fetchImpl ?? fetch,
+    safeStorageImpl: options.safeStorageImpl !== undefined ? options.safeStorageImpl : resolveDefaultSafeStorage()
   };
 }
 
@@ -248,8 +257,9 @@ function writeAuthDocAtomic(authJsonPath: string, doc: Record<string, unknown>):
   try {
     fs.chmodSync(authJsonPath, 0o600);
   } catch {
-    // Windows ACLs may ignore POSIX mode bits cleanly
+    // catch-ok: Windows ACL 忽略 POSIX chmod，紧接着由 icacls 收紧独占权限。
   }
+  tightenWindowsAclBestEffort(authJsonPath);
 }
 
 /**
@@ -271,7 +281,8 @@ function resolveProviderCredential(
   providerId: string,
   authDoc: Record<string, unknown>,
   modelsEntry: Record<string, unknown> | undefined,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  safeStorageImpl: SafeStorageLike | null = null
 ): {
   hasApiKey: boolean;
   apiKeySource: "auth.json" | "models.json" | "env" | null;
@@ -281,41 +292,32 @@ function resolveProviderCredential(
 } {
   const envVarName = resolveEnvVarName(providerId);
 
-  const authEntry = authDoc[providerId];
-  if (authEntry && typeof authEntry === "object" && !Array.isArray(authEntry)) {
-    const rec = authEntry as Record<string, unknown>;
-    const type = typeof rec.type === "string" ? rec.type : "";
-    const keyVal =
-      typeof rec.key === "string" && rec.key.trim()
-        ? rec.key.trim()
-        : typeof rec.token === "string" && rec.token.trim()
-          ? rec.token.trim()
-          : "";
-    if (keyVal) {
+  const decodedAuth = decodeAuthEntryApiKey(authDoc[providerId], safeStorageImpl);
+  if (decodedAuth.kind === "api_key") {
+    if (decodedAuth.key) {
       return {
         hasApiKey: true,
         apiKeySource: "auth.json",
-        apiKeyMask: maskApiKey(keyVal),
-        rawKey: keyVal,
+        apiKeyMask: maskApiKey(decodedAuth.key),
+        rawKey: decodedAuth.key,
         envVarName
       };
     }
-    if (type === "oauth" || rec.access) {
+    if (decodedAuth.encryptedLocked) {
       return {
         hasApiKey: true,
         apiKeySource: "auth.json",
-        apiKeyMask: "OAuth",
+        apiKeyMask: "Encrypted",
         rawKey: null,
         envVarName
       };
     }
-  } else if (typeof authEntry === "string" && authEntry.trim()) {
-    const keyVal = authEntry.trim();
+  } else if (decodedAuth.kind === "oauth") {
     return {
       hasApiKey: true,
       apiKeySource: "auth.json",
-      apiKeyMask: maskApiKey(keyVal),
-      rawKey: keyVal,
+      apiKeyMask: "OAuth",
+      rawKey: null,
       envVarName
     };
   }
@@ -625,7 +627,8 @@ export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDesc
  */
 export function readConfiguredProviderIds(
   homeDir: string = os.homedir(),
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  safeStorageImpl: SafeStorageLike | null = resolveDefaultSafeStorage()
 ): Set<string> {
   const agentDir = path.join(path.resolve(homeDir), ".pi", "agent");
   const modelsDoc = readUserModelsDoc(path.join(agentDir, "models.json"));
@@ -641,7 +644,7 @@ export function readConfiguredProviderIds(
   for (const id of Object.keys(authDoc)) {
     if (
       PROVIDER_ID_RE.test(id) &&
-      resolveProviderCredential(id, authDoc, modelsDoc.providers[id], env).hasApiKey
+      resolveProviderCredential(id, authDoc, modelsDoc.providers[id], env, safeStorageImpl).hasApiKey
     ) {
       configured.add(id);
     }
@@ -711,7 +714,7 @@ export async function getModelsConfigSnapshot(
   for (const id of allProviderIds) {
     const builtinMeta = BUILTIN_PROVIDER_MAP.get(id);
     const customEntry = modelsDoc.providers[id];
-    const cred = resolveProviderCredential(id, authDoc, customEntry, paths.env);
+    const cred = resolveProviderCredential(id, authDoc, customEntry, paths.env, paths.safeStorageImpl);
     const builtinModelsMap = builtinCatalog.get(id);
     const customModels = parseModelEntriesFromRaw(customEntry);
     const isCustomDefined = Boolean(customEntry);
@@ -929,10 +932,10 @@ export async function upsertModelProvider(
       writeAuthDocAtomic(paths.authJsonPath, authDoc);
     }
   } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
-    authDoc[id] = {
-      type: "api_key",
-      key: input.apiKey.trim()
-    };
+    const trimmedKey = input.apiKey.trim();
+    authDoc[id] = paths.safeStorageImpl?.isEncryptionAvailable()
+      ? encodeEncryptedApiKeyEntry(id, trimmedKey, paths.safeStorageImpl)
+      : { type: "api_key", key: trimmedKey };
     writeAuthDocAtomic(paths.authJsonPath, authDoc);
   }
 
@@ -1041,7 +1044,7 @@ export async function testModelProviderConnection(
 
   const endpoint = buildProbeEndpoint(cleanBaseUrl, api);
   const storedCred = providerId
-    ? resolveProviderCredential(providerId, authDoc, existingEntry, paths.env)
+    ? resolveProviderCredential(providerId, authDoc, existingEntry, paths.env, paths.safeStorageImpl)
     : { rawKey: null };
 
   const rawKey =

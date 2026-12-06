@@ -529,7 +529,8 @@ function createHttpBridgeClient(): EquaxisDesktopApi {
       const legacyPath = (file as File & { path?: unknown }).path;
       return typeof legacyPath === "string" && legacyPath.trim() ? legacyPath.trim() : null;
     },
-    systemFlashAttention: async () => {}
+    systemFlashAttention: async () => {},
+    registerMcpSandboxDoc: undefined
   };
 }
 

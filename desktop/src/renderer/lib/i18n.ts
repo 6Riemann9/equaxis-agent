@@ -77,7 +77,7 @@ const MESSAGES = {
     emptyTree: "目录为空或尚未加载",
 
     // Chat / Workspace
-    welcomeTitle: "今天打算构建什么？",
+    welcomeTitle: "准备写点什么？",
     welcomeSubtitle: "Rust 原生文件/Git/PTY 引擎 × Equaxis 智能体运行时 × 确定性安全护栏",
     checkEngineOk: "Rust 原生引擎在线",
     checkEngineDown: "Rust 引擎离线（请先构建 desktop/native）",
@@ -112,7 +112,7 @@ const MESSAGES = {
     copied: "已复制",
     queuedReviewComments: "待发送行内评审",
     clearAll: "清空",
-    composerPlaceholder: "输入指令，@ 引用文件，/ 调用命令...",
+    composerPlaceholder: "描述改动，@ 引用文件，/ 调用命令…",
     send: "发送",
     stop: "中止",
     compact: "压缩上下文",
@@ -354,7 +354,7 @@ const MESSAGES = {
     emptyTree: "Directory is empty or loading",
 
     // Chat / Workspace
-    welcomeTitle: "What are we building today?",
+    welcomeTitle: "Ready when you are.",
     welcomeSubtitle: "Rust Native FS/Git/PTY Engine × Equaxis Agent Runtime × Deterministic Guardrails",
     checkEngineOk: "Rust Native Engine Ready",
     checkEngineDown: "Rust Engine Unavailable (build desktop/native)",
@@ -389,7 +389,7 @@ const MESSAGES = {
     copied: "Copied",
     queuedReviewComments: "Queued Review Comments",
     clearAll: "Clear",
-    composerPlaceholder: "Ask Equaxis... Type @ for files, / for commands",
+    composerPlaceholder: "Describe a change, @ for files, / for commands…",
     send: "Send",
     stop: "Stop",
     compact: "Compact Context",

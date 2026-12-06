@@ -235,6 +235,7 @@ async function ensureSkillMcpServers(
   pi.registerTool({
     name: "skill_search",
     label: "Skill Search",
+    defaultActive: false,
     description: "Search procedural skills (SKILL.md) relevant to a task and return their rendered content.",
     promptSnippet: "Find skills matching a task",
     promptGuidelines: [
@@ -283,6 +284,7 @@ async function ensureSkillMcpServers(
   pi.registerTool({
     name: "skill_list",
     label: "Skill List",
+    defaultActive: false,
     description: "List available procedural skills with their name, description, and triggers.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
@@ -309,6 +311,7 @@ async function ensureSkillMcpServers(
   pi.registerTool({
     name: "skill_learn",
     label: "Skill Learn",
+    defaultActive: false,
     description: "Create or update a procedural skill (SKILL.md) through the versioned candidate & delete-only review gate under the Equaxis skills directory.",
     parameters: Type.Object({
       name: Type.String({ minLength: 1, description: "Unique skill name (lowercase, hyphens)" }),
@@ -405,6 +408,7 @@ async function ensureSkillMcpServers(
   pi.registerTool({
     name: "skill_install",
     label: "Skill Install",
+    defaultActive: false,
     description:
       "Install a skill from a GitHub repository (google/skills pattern): fetch SKILL.md from owner/repo/path/to/skill (or a github.com URL), normalize it, and deploy it through the versioned candidate lifecycle (delete-only review gate + rollback trail). The installed skill keeps source/evidence provenance and the new metadata (category/dontUse/related) when present.",
     parameters: Type.Object({
@@ -440,8 +444,15 @@ async function ensureSkillMcpServers(
 
   pi.registerCommand("skills", {
     description: "Show Equaxis skill status and registered skills",
-    handler: async (_args, ctx) => {
+    handler: async (args, ctx) => {
       syncWorkspace(ctx);
+      if (!String(args ?? "").trim() && (ctx as { mode?: string }).mode === "tui" && ctx.hasUI && typeof ctx.ui?.custom === "function") {
+        const { openCustomizeCenterOverlay } = await import("../../src/tui/customize-center.mjs");
+        await openCustomizeCenterOverlay(ctx, pi, { initialTab: "skills", cwd: ctx.cwd });
+        syncWorkspace(ctx);
+        updateStatus(ctx, loadSkills().length);
+        return;
+      }
       const skills = loadSkills();
       const views: SkillView[] = skills.map((s) => ({
         name: s.name,

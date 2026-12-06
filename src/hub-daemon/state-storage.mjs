@@ -16,7 +16,8 @@ import {
   readPidFile,
   removeFileBestEffort,
   runWithFsRetry,
-  scrubValueSecrets
+  scrubValueSecrets,
+  tightenWindowsFileAcl
 } from "./security-utils.mjs";
 
 function readTrimmedSafe(filePath) {
@@ -86,6 +87,8 @@ export function createHubStorage({
               err instanceof Error ? err.message : String(err)
             );
           }
+        } else {
+          tightenWindowsFileAcl(files.tokenFile, { platform });
         }
         return existing;
       }
@@ -102,6 +105,8 @@ export function createHubStorage({
         }
         if (platform !== "win32") {
           chmodBestEffort(files.tokenFile, 0o600);
+        } else {
+          tightenWindowsFileAcl(files.tokenFile, { platform });
         }
         return token;
       } catch (error) {
@@ -112,6 +117,9 @@ export function createHubStorage({
     }
 
     atomicWriteText(files.tokenFile, `${token}\n`, { mode: 0o600, platform });
+    if (platform === "win32") {
+      tightenWindowsFileAcl(files.tokenFile, { platform });
+    }
     return token;
   }
 

@@ -665,8 +665,8 @@ function extractToolResultText(event) {
 export function evaluateToolResultPromptInjection(event, policyConfig = {}) {
   const cfg = policyConfig && typeof policyConfig === "object" && !Array.isArray(policyConfig) ? policyConfig : {};
   const enabled = cfg.enabled !== false;
-  const mode = normalizeMode(cfg.mode, "warn");
-  const minSeverity = normalizeSeverity(cfg.minSeverity, "medium");
+  const mode = normalizeMode(cfg.mode, "block");
+  const minSeverity = normalizeSeverity(cfg.minSeverity, "high");
 
   if (!enabled || mode === "off" || !shouldScanToolOutput(event?.toolName)) {
     return { action: "skip", detected: false };

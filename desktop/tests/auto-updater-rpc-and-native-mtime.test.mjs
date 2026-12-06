@@ -479,7 +479,7 @@ test("I9: resolveNativeBinaryPath 与 resolveNativeAccelerator 按 mtime 降序�
   assert.equal(accPackagedOnly.profile, "packaged");
 });
 
-test("D3 & I7 UI: 设置页包含通道切换、下载校验按钮与下一条消息生效提示", () => {
+test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮与下一条消息生效提示", () => {
   const sysDevPath = path.join(
     desktopRoot,
     "src",
@@ -487,6 +487,14 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验按钮与下一条�
     "components",
     "settings",
     "SystemAndDevTabs.tsx"
+  );
+  const sysUpdatePath = path.join(
+    desktopRoot,
+    "src",
+    "renderer",
+    "components",
+    "settings",
+    "SystemUpdateSection.tsx"
   );
   const customizePath = path.join(
     desktopRoot,
@@ -506,13 +514,18 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验按钮与下一条�
   );
 
   const sysDevSrc = fs.readFileSync(sysDevPath, "utf8");
+  const sysUpdateSrc = fs.readFileSync(sysUpdatePath, "utf8");
+  const combinedSysSrc = `${sysDevSrc}\n${sysUpdateSrc}`;
   const customizeSrc = fs.readFileSync(customizePath, "utf8");
   const hooksSrc = fs.readFileSync(hooksPanelPath, "utf8");
 
   assert.match(sysDevSrc, /systemCheckUpdates\(\{\s*channel:\s*updateChannel\s*\}\)/);
   assert.match(sysDevSrc, /systemDownloadUpdate\(\{\s*channel:\s*targetChannel\s*\}\)/);
-  assert.match(sysDevSrc, /system-download-update-btn/);
-  assert.match(sysDevSrc, /system-update-download-result/);
+  assert.match(sysDevSrc, /systemInstallUpdate\(\{\s*channel:\s*targetChannel\s*\}\)/);
+  assert.match(combinedSysSrc, /system-download-update-btn/);
+  assert.match(combinedSysSrc, /system-install-update-btn/);
+  assert.match(combinedSysSrc, /system-update-download-result/);
+  assert.match(combinedSysSrc, /system-update-install-result/);
 
   const zhNotice = "配置已保存，运行中会话将在下一条消息自动应用新配置";
   const enNotice = "Saved. Active sessions will apply the new config on the next message.";
@@ -520,4 +533,93 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验按钮与下一条�
     assert.ok(src.includes(zhNotice), "缺少中文下一条消息生效提示");
     assert.ok(src.includes(enNotice), "缺少英文下一条消息生效提示");
   }
+});
+
+test("M12-9: systemInstallUpdate 拒绝未下载或已篡改的暂存包，完好校验后拉起安装器并触发应用退出", async (t) => {
+  assert.ok(registry.DESKTOP_RPC_DOMAINS.system.includes("systemInstallUpdate"));
+  assert.ok(registry.DESKTOP_RPC_METHODS.includes("systemInstallUpdate"));
+
+  const tempDir = makeTempDir(t, "equaxis-rt-install-");
+  const downloadDir = path.join(tempDir, "staged-updates");
+  const installerBytes = Buffer.from("equaxis-1.5.0-signed-installer-payload", "utf8");
+  const sha512 = crypto.createHash("sha512").update(installerBytes).digest("base64");
+  const sha256 = crypto.createHash("sha256").update(installerBytes).digest("hex");
+  const artifact = "Equaxis-Desktop-1.5.0-win-x64-setup.exe";
+  const latestYml = buildUpdateYaml({
+    version: "1.5.0",
+    files: [{ url: artifact, sha512, size: installerBytes.byteLength }]
+  });
+  const sums = `${sha256}  ${artifact}\n`;
+
+  const spawnedCalls = [];
+  let quitCalled = 0;
+
+  const runtime = new DesktopRuntime({
+    desktopRoot,
+    repoRoot,
+    appVersion: "1.5.0-rc.2",
+    ...makeRuntimePaths(tempDir),
+    autoUpdaterOptions: {
+      platform: "win32",
+      arch: "x64",
+      downloadDir,
+      resolveHostImpl: publicDnsResolver,
+      fetchImpl: async (url) => {
+        if (url.endsWith("/latest.yml")) return createMockResponse({ status: 200, body: latestYml });
+        if (url.includes("/v1.5.0/SHA256SUMS.txt")) return createMockResponse({ status: 200, body: sums });
+        if (url.endsWith(`/${artifact}`)) return createMockResponse({ status: 200, body: installerBytes });
+        return createMockResponse({ status: 404 });
+      }
+    },
+    updaterInstallDeps: {
+      platform: "win32",
+      spawnImpl: (command, args, options) => {
+        spawnedCalls.push({ command, args: [...args], options });
+        return { unref: () => {} };
+      },
+      onQuitApp: () => {
+        quitCalled += 1;
+      }
+    }
+  });
+  t.after(async () => {
+    await runtime.dispose();
+  });
+
+  // 1) 未下载前调用 systemInstallUpdate 必须拒绝
+  const beforeDl = await runtime.invokeRpc("systemInstallUpdate", { channel: "stable" });
+  assert.equal(beforeDl.ok, false);
+  assert.match(beforeDl.error ?? "", /ERR_STAGED_UPDATE_MISSING/);
+  assert.equal(spawnedCalls.length, 0);
+  assert.equal(quitCalled, 0);
+
+  // 2) 下载完好文件但落盘后被篡改 1 字节 -> 安装前二次摘要复检拦截
+  const checkRes = await runtime.invokeRpc("systemCheckUpdates", { channel: "stable" });
+  assert.equal(checkRes.ok, true);
+  assert.equal(checkRes.hasUpdate, true);
+  const dlRes = await runtime.invokeRpc("systemDownloadUpdate", { channel: "stable", requireSha256: true });
+  assert.equal(dlRes.ok, true);
+
+  const tampered = Buffer.from(installerBytes);
+  tampered[0] ^= 0xff;
+  fs.writeFileSync(dlRes.filePath, tampered);
+
+  const tamperedInstall = await runtime.invokeRpc("systemInstallUpdate", { channel: "stable" });
+  assert.equal(tamperedInstall.ok, false);
+  assert.match(tamperedInstall.error ?? "", /ERR_CHECKSUM_MISMATCH|校验失败/);
+  assert.equal(spawnedCalls.length, 0);
+  assert.equal(quitCalled, 0);
+
+  // 3) 恢复完好文件 -> 通过复检、拉起安装器并触发退出重启
+  fs.writeFileSync(dlRes.filePath, installerBytes);
+  const okInstall = await runtime.invokeRpc("systemInstallUpdate", { channel: "stable" });
+  assert.equal(okInstall.ok, true);
+  assert.equal(okInstall.version, "1.5.0");
+  assert.equal(okInstall.launched, true);
+  assert.equal(okInstall.willQuit, true);
+  assert.equal(spawnedCalls.length, 1);
+  assert.equal(spawnedCalls[0].command, fs.realpathSync(dlRes.filePath));
+  assert.deepEqual(spawnedCalls[0].args, ["/S", "--updated"]);
+  assert.equal(spawnedCalls[0].options.detached, true);
+  assert.equal(quitCalled, 1);
 });

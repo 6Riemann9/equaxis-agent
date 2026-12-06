@@ -189,23 +189,52 @@ export function buildPlanConfirmationOptions(sandboxed = false) {
   return options;
 }
 
+const MODE_ZH_DESCRIPTIONS = Object.freeze({
+  default: "常规操作放行，高风险命令与敏感路径写入需审批确认",
+  acceptEdits: "自动放行工作区内文件编辑；受保护路径与高风险 Bash 仍需审批",
+  plan: "强制只读探索，拦截一切写入与变更命令，输出执行计划待确认",
+  auto: "受确定性安全策略与成本熔断保护的低摩擦自治执行",
+  dontAsk: "严格无头拒批：仅放行只读与低风险白名单操作，需审批项自动拒绝",
+  bypass: "仅限隔离沙箱内跳过常规审批拦截（仍拦截明文密钥泄露）"
+});
+
 /**
- * 构造 /mode 交互选择菜单的 6 档选项文本与对应模式。
+ * 构造 /mode 交互选择菜单的 6 档选项文本与对应模式（简体中文标题与安全语义说明，保留测试兼容标签）。
  * @param {string | null | undefined} currentMode
  * @param {boolean} [sandboxed]
+ * @param {{ allowBypassInSandbox?: boolean }} [options]
  */
-export function buildModeSelectOptions(currentMode = "default", sandboxed = false) {
+export function buildModeSelectOptions(currentMode = "default", sandboxed = false, options = {}) {
   const isSandboxed = Boolean(sandboxed);
+  const allowBypassInSandbox = Boolean(options?.allowBypassInSandbox);
   const activeId = isValidPermissionMode(currentMode) ? currentMode : null;
   return PERMISSION_MODES.map((item) => {
-    const tags = [];
-    if (item.id === activeId) tags.push("current");
-    if (item.requiresSandbox && !isSandboxed) tags.push("sandbox required");
-    const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+    const isCurrent = item.id === activeId;
+    const isBypassBlocked = Boolean(item.requiresSandbox && !isSandboxed);
+    const titleZh = item.labelZh || item.label;
+    const tagParts = [];
+    if (isCurrent) tagParts.push("[当前]", "[current]");
+    if (isBypassBlocked) {
+      const policyNote = allowBypassInSandbox
+        ? "策略拦截：当前非隔离宿主机环境"
+        : "策略拦截：非隔离沙箱且未启用 allowBypassInSandbox";
+      tagParts.push(`[${policyNote}]`, "[sandbox required]");
+    } else if (item.requiresSandbox) {
+      tagParts.push("[隔离沙箱可用]");
+    }
+    const suffix = tagParts.length > 0 ? ` ${tagParts.join(" ")}` : "";
+    const descZh = isBypassBlocked
+      ? allowBypassInSandbox
+        ? "受策略拦截：当前处于宿主机非隔离环境，需先进入 bwrap/container/os-sandbox 隔离沙箱"
+        : "受策略拦截：当前处于非隔离沙箱环境且未启用 allowBypassInSandbox，宿主机强制禁止跳过审批"
+      : (MODE_ZH_DESCRIPTIONS[item.id] ?? item.descriptionZh ?? item.description);
     return {
       id: item.id,
       mode: item.id,
-      label: `${item.id} — ${item.label} (${item.labelZh})${suffix}: ${item.description}`
+      titleZh,
+      descriptionZh: descZh,
+      blocked: isBypassBlocked,
+      label: `${item.id} — ${titleZh}（${item.label}）${suffix}：${descZh}`
     };
   });
 }
@@ -385,7 +414,7 @@ export function registerPermissionModeCommand(pi, deps) {
       const q = String(prefix ?? "").trim().toLowerCase();
       return PERMISSION_MODES
         .filter((item) => item.id.toLowerCase().startsWith(q))
-        .map((item) => ({ value: item.id, label: `${item.id} — ${item.label}` }));
+        .map((item) => ({ value: item.id, label: `${item.id} — ${item.labelZh} (${item.label})` }));
     },
     handler: async (args, ctx) => {
       const sandboxed = Boolean(isSandboxed?.());
@@ -394,16 +423,25 @@ export function registerPermissionModeCommand(pi, deps) {
 
       if (!rawArg) {
         if (canUseInteractiveSelect(ctx, { allowRpc: true })) {
-          const choices = buildModeSelectOptions(currentMode, sandboxed);
-          const currentLabel = currentMode ?? "default (unset)";
+          const cfg = getConfig?.();
+          const allowBypassInSandbox = Boolean(
+            cfg?.reliability?.allowBypassInSandbox ??
+            cfg?.reliability?.approval?.allowBypassInSandbox ??
+            cfg?.sandbox?.allowBypassInSandbox
+          );
+          const choices = buildModeSelectOptions(currentMode, sandboxed, { allowBypassInSandbox });
+          const activeMeta = getPermissionModeMeta(currentMode ?? "default");
+          const currentLabel = currentMode ? `${activeMeta.labelZh} (${currentMode})` : `${activeMeta.labelZh} (默认未锁定)`;
+          const envBadge = sandboxed ? "隔离沙箱" : "宿主机";
           let selected;
           try {
             selected = await ctx.ui.select(
-              `Select Equaxis permission mode (current: ${currentLabel})`,
+              `选择 Equaxis 权限模式（当前：${currentLabel} · 环境：${envBadge}）`,
               choices.map((item) => item.label),
               ctx?.signal ? { signal: ctx.signal } : undefined
             );
           } catch {
+            // catch-ok: 用户取消交互权限选择器时静默退出不报错
             return;
           }
           if (!selected) return;

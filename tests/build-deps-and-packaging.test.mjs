@@ -361,9 +361,9 @@ test("I3: pi-* 三包精确锁定同一版本且 assertPiPackageVersions 拦截�
   assert.equal(assertPiPackageVersions(lockRoot, { strictLockfile: true }).ok, true);
 });
 
-test("I8 & I9: desktop Electron 升级至 ^37.6.0、verify.yml 覆盖 Node 22.19.0 下限、dist 脚本前置构建且分架构打包", () => {
+test("I8 & I9: desktop Electron 升级至受支持稳定版 (>=45)、verify.yml 覆盖 Node 22.19.0 下限、dist 脚本前置构建且分架构打包", () => {
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
-  assert.equal(desktopPkg.devDependencies?.electron, "^37.6.0");
+  assert.match(String(desktopPkg.devDependencies?.electron ?? ""), /^\^(?:4[5-9]|[5-9]\d)\./);
 
   for (const scriptName of ["dist:dir", "dist:win:x64", "dist:win:arm64", "dist:mac", "dist:linux"]) {
     const cmd = desktopPkg.scripts?.[scriptName] ?? "";

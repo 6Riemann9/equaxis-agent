@@ -14,9 +14,21 @@ import type {
   DesktopSettings
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
+import { createAppIcon, createTrayIcon, resolveAppIconFilePath, resolveNotificationIconPath } from "./app-icons.js";
 import {
-  createAppIcon, createTrayIcon, resolveAppIconFilePath, resolveNotificationIconPath
-} from "./app-icons.js";
+  MCP_SANDBOX_SCHEME,
+  MCP_SANDBOX_SCHEME_PRIVILEGE,
+  registerMcpSandboxDoc,
+  registerMcpSandboxProtocol
+} from "./mcp-sandbox-protocol.js";
+import {
+  assertTrustedIpcSender,
+  createRateLimitedWindowOpenHandler,
+  installSessionPermissionHandlers,
+  installWebContentsNavigationGuards,
+  isTrustedAppOrigin,
+  resolveMainWindowEntryUrl
+} from "./security-hardening.js";
 import { registerWindowsAppUserModelMetadata, resolveWindowsRelaunchCommand } from "./windows-aumid.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
@@ -72,14 +84,9 @@ if (!process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT) {
   protocol.registerSchemesAsPrivileged([
     {
       scheme: APP_SCHEME,
-      privileges: {
-        standard: true,
-        secure: true,
-        supportFetchAPI: true,
-        corsEnabled: true,
-        stream: true
-      }
-    }
+      privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true }
+    },
+    MCP_SANDBOX_SCHEME_PRIVILEGE
   ]);
 }
 
@@ -89,8 +96,8 @@ const DESKTOP_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
-  "frame-src http://127.0.0.1:* http://localhost:* http://[::1]:* https://127.0.0.1:* https://localhost:* https://[::1]:*",
-  "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* ws://127.0.0.1:* ws://localhost:* ws://[::1]:*",
+  `frame-src ${MCP_SANDBOX_SCHEME}: http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*`,
+  "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*",
   "object-src 'none'",
   "base-uri 'self'"
 ].join("; ");
@@ -150,76 +157,49 @@ export function registerIpcHandlers(
   runtime: DesktopRuntime,
   getMainWindow: () => BrowserWindow | null
 ): void {
-  // 基于单源声明式注册表统一注册全部 RPC IPC 通道，消除手工维护列表的漂移风险
-  for (const method of DESKTOP_RPC_METHODS) {
-    ipcMain.handle(`equaxis:${method}`, async (_event, params) => {
-      return await runtime.invokeRpc(method, params);
+  const isPackaged = Boolean((app as { isPackaged?: boolean } | undefined)?.isPackaged);
+  const handleTrusted = (channel: string, handler: (...args: any[]) => unknown) => {
+    ipcMain.handle(channel, async (event, ...args) => {
+      assertTrustedIpcSender(event, { getMainWindow, isPackaged, env: process.env, appScheme: APP_SCHEME });
+      return await handler(...args);
     });
+  };
+  for (const method of DESKTOP_RPC_METHODS) {
+    handleTrusted(`equaxis:${method}`, (params) => runtime.invokeRpc(method, params));
   }
-
-  ipcMain.handle("equaxis:windowAction", async (_event, action: "minimize" | "maximize" | "close") => {
+  handleTrusted("equaxis:windowAction", (action: "minimize" | "maximize" | "close") => {
     const win = getMainWindow();
     if (!win || win.isDestroyed()) return;
     if (action === "minimize") win.minimize();
-    else if (action === "maximize") {
-      if (win.isMaximized()) win.unmaximize();
-      else win.maximize();
-    } else if (action === "close") {
-      win.close();
-    }
+    else if (action === "maximize") { if (win.isMaximized()) win.unmaximize(); else win.maximize(); }
+    else if (action === "close") win.close();
   });
-
-  ipcMain.handle("equaxis:openExternal", async (_event, rawUrl: string) => {
+  handleTrusted("equaxis:openExternal", async (rawUrl: string) => {
     const parsed = new URL(String(rawUrl));
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error(`Blocked non-HTTP external URL: ${parsed.protocol}`);
     }
     await shell.openExternal(parsed.toString());
   });
-
-  ipcMain.handle("equaxis:openPath", async (_event, rawTargetPath: string) => {
+  handleTrusted("equaxis:openPath", async (rawTargetPath: string) => {
     const raw = typeof rawTargetPath === "string" ? rawTargetPath.trim() : "";
-    if (!raw || raw.includes("\0")) {
-      throw new Error("Target path is required");
-    }
+    if (!raw || raw.includes("\0")) throw new Error("Target path is required");
     const target = path.resolve(raw);
     const settings = await runtime.settingsGet();
-    const allowedRoots = [
-      defaultEquaxisHomeDir(),
-      runtime.defaultCwd,
-      settings.cowork.artifactsDir,
-      ...runtime.getAuthorizedWorkspaceRoots()
-    ]
-      .filter(Boolean)
-      .map((r) => path.resolve(r));
-
-    const isAllowed = allowedRoots.some((root) => {
-      const rel = path.relative(root, target);
-      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-    });
-    if (!isAllowed) {
+    const allowedRoots = [defaultEquaxisHomeDir(), runtime.defaultCwd, settings.cowork.artifactsDir, ...runtime.getAuthorizedWorkspaceRoots()]
+      .filter(Boolean).map((r) => path.resolve(r));
+    if (!allowedRoots.some((root) => { const rel = path.relative(root, target); return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)); })) {
       throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
     }
-    if (!fs.existsSync(target)) {
-      throw new Error(`Target path does not exist: ${raw}`);
-    }
-    const st = fs.statSync(target);
-    if (st.isFile()) {
-      shell.showItemInFolder(target);
-    } else {
-      const openErr = await shell.openPath(target);
-      if (openErr) {
-        throw new Error(openErr);
-      }
-    }
+    if (!fs.existsSync(target)) throw new Error(`Target path does not exist: ${raw}`);
+    if (fs.statSync(target).isFile()) shell.showItemInFolder(target);
+    else { const openErr = await shell.openPath(target); if (openErr) throw new Error(openErr); }
   });
-
-  ipcMain.handle("equaxis:systemFlashAttention", async () => {
+  handleTrusted("equaxis:systemFlashAttention", () => {
     const win = getMainWindow();
-    if (win && !win.isDestroyed() && !win.isFocused()) {
-      win.flashFrame(true);
-    }
+    if (win && !win.isDestroyed() && !win.isFocused()) win.flashFrame(true);
   });
+  handleTrusted("equaxis:registerMcpSandboxDoc", (html: string) => registerMcpSandboxDoc(html));
 }
 
 interface E2eIsolationConfig {
@@ -690,7 +670,7 @@ export async function bootstrapElectronApp(): Promise<void> {
     try {
       tray.setToolTip(buildTrayTooltip(snapshot));
       const appVersion = typeof (app as { getVersion?: () => string }).getVersion === "function"
-        ? (app as { getVersion: () => string }).getVersion() : "1.0.0";
+        ? (app as { getVersion: () => string }).getVersion() : "1.5.0";
       const handlers = createDesktopTrayMenuHandlers({
         showWindow: () => showOrCreateWindow(),
         hideWindow: () => { mainWindow?.hide(); },
@@ -858,6 +838,7 @@ export async function bootstrapElectronApp(): Promise<void> {
   const runtime = new DesktopRuntime({
     ...e2eConfig.runtimeOptions,
     desktopRoot,
+    updaterInstallDeps: { onQuitApp: () => quitLifecycle.onTrayQuit() },
     onSettingsChanged: (nextSettings) => {
       applySystemSettings(nextSettings);
     },
@@ -990,12 +971,13 @@ export async function bootstrapElectronApp(): Promise<void> {
       }
     });
 
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      if (url.startsWith("http://") || url.startsWith("https://")) {
-        void shell.openExternal(url);
-      }
-      return { action: "deny" };
-    });
+    win.webContents.setWindowOpenHandler(
+      createRateLimitedWindowOpenHandler({
+        maxPerMinute: 10,
+        openExternal: (url) => shell.openExternal(url),
+        isAllowedOrigin: (url) => isTrustedAppOrigin(url, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME })
+      })
+    );
 
     if (!appIcon.isEmpty()) {
       win.setIcon(appIcon);
@@ -1062,12 +1044,12 @@ export async function bootstrapElectronApp(): Promise<void> {
     });
 
     mainWindow = win;
-    const devUrl = process.env.EQUAXIS_DEV_URL?.trim() || process.env.VITE_DEV_SERVER_URL?.trim();
-    if (devUrl) {
-      await win.loadURL(devUrl);
-    } else {
-      await win.loadURL(`${APP_SCHEME}://app/index.html`);
-    }
+    const entryUrl = resolveMainWindowEntryUrl({
+      isPackaged: Boolean(app?.isPackaged),
+      env: process.env,
+      appScheme: APP_SCHEME
+    });
+    await win.loadURL(entryUrl);
 
     if (!startHidden && !win.isDestroyed() && !win.isVisible()) {
       revealWindow();
@@ -1147,13 +1129,22 @@ export async function bootstrapElectronApp(): Promise<void> {
   }
 
   registerEquaxisProtocol(rendererDistDir);
+  registerMcpSandboxProtocol(protocol);
+  installSessionPermissionHandlers(session?.defaultSession, {
+    isPackaged: Boolean(app?.isPackaged),
+    env: process.env,
+    appScheme: APP_SCHEME,
+    isVoiceMediaAllowed: () => Boolean(currentSettings.voice?.enabled)
+  });
+  installWebContentsNavigationGuards(app, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME });
   registerIpcHandlers(runtime, () => mainWindow);
 
   applySystemSettings(await runtime.settingsGet());
 
   let wasOpenedAsHidden = false;
   try {
-    wasOpenedAsHidden = Boolean(app.getLoginItemSettings?.()?.wasOpenedAsHidden);
+    const loginItem = app.getLoginItemSettings?.() as { wasOpenedAsHidden?: boolean } | undefined;
+    wasOpenedAsHidden = Boolean(loginItem?.wasOpenedAsHidden);
   } catch {
     wasOpenedAsHidden = false;
   }

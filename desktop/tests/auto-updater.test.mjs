@@ -1140,3 +1140,310 @@ test("isStableReleaseTag 与 evaluateSigningGate 边界条件、--tag 动态解�
     /WIN_CSC_LINK/
   );
 });
+
+test("仓库仅有 prerelease 时 stable 返回无更新而非 404，beta 通过 API 检出最新 rc/beta", async (t) => {
+  const workDir = makeTempDir(t, "equaxis-channel-api-");
+  const rcBytes = Buffer.from("equaxis-v1.5.0-rc1-installer", "utf8");
+  const rcSha512 = crypto.createHash("sha512").update(rcBytes).digest("base64");
+  const rcSha256 = crypto.createHash("sha256").update(rcBytes).digest("hex");
+  const rcArtifact = "Equaxis-Desktop-1.5.0-rc.1-win-x64-setup.exe";
+  const rcYaml = buildUpdateYaml({
+    version: "1.5.0-rc.1",
+    files: [{ url: rcArtifact, sha512: rcSha512, size: rcBytes.byteLength }]
+  });
+  const rcSums = `${rcSha256}  ${rcArtifact}\n`;
+
+  const prereleaseOnlyFetch = async (url) => {
+    if (url.endsWith("/releases/latest/download/latest.yml")) {
+      return createMockResponse({ status: 404, body: "Not Found" });
+    }
+    if (url === "https://api.github.com/repos/6Riemann9/equaxis-agent/releases/latest") {
+      return createMockResponse({ status: 404, body: '{"message":"Not Found"}' });
+    }
+    if (url === "https://api.github.com/repos/6Riemann9/equaxis-agent/releases?per_page=10") {
+      return createMockResponse({
+        status: 200,
+        body: JSON.stringify([
+          { tag_name: "v1.5.0-rc.1", prerelease: true, draft: false },
+          { tag_name: "v1.5.0-beta.2", prerelease: true, draft: false }
+        ])
+      });
+    }
+    if (url.endsWith("/releases/download/v1.5.0-rc.1/beta.yml")) {
+      return createMockResponse({ status: 404, body: "Not Found" });
+    }
+    if (url.endsWith("/releases/download/v1.5.0-rc.1/latest.yml")) {
+      return createMockResponse({ status: 200, body: rcYaml });
+    }
+    if (url.endsWith("/releases/download/v1.5.0-rc.1/SHA256SUMS.txt")) {
+      return createMockResponse({ status: 200, body: rcSums });
+    }
+    return createMockResponse({ status: 404, body: "Not Found" });
+  };
+
+  // 1) stable 通道仅有 prerelease 时不得 404 崩溃，应优雅报告已是最新
+  const stableUpdater = new EquaxisAutoUpdater({
+    currentVersion: "1.5.0-rc.1",
+    channel: "stable",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "dl-stable"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: prereleaseOnlyFetch
+  });
+  const stableRes = await stableUpdater.checkForUpdates();
+  assert.equal(stableRes.updateAvailable, false);
+  assert.equal(stableUpdater.getState().status, "up-to-date");
+
+  // 2) beta 通道从 /releases?per_page=10 选取更高 rc 版本并回退拉取 latest.yml
+  const betaUpdater = new EquaxisAutoUpdater({
+    currentVersion: "1.4.0",
+    channel: "beta",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "dl-beta"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: prereleaseOnlyFetch
+  });
+  const betaRes = await betaUpdater.checkForUpdates();
+  assert.equal(betaRes.updateAvailable, true);
+  assert.equal(betaRes.latestVersion, "1.5.0-rc.1");
+  assert.equal(betaRes.expectedSha256Hex, rcSha256);
+});
+
+async function compileUpdaterSecurityModules() {
+  const outDir = path.join(tmpBuildDir, "sig-suite");
+  fs.mkdirSync(outDir, { recursive: true });
+  await build({
+    entryPoints: [
+      path.join(desktopRoot, "src", "main", "updater-signature.ts"),
+      path.join(desktopRoot, "src", "main", "updater-installer.ts")
+    ],
+    outdir: outDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    splitting: false,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    external: ["electron"],
+    logLevel: "silent"
+  });
+  const sigMod = await import(pathToFileURL(path.join(outDir, "updater-signature.mjs")).href);
+  const instMod = await import(pathToFileURL(path.join(outDir, "updater-installer.mjs")).href);
+  return { ...sigMod, ...instMod };
+}
+
+test("M13-6: verifySha256SumsSignature 支持 Ed25519 / Minisign 验签并拦截单字节篡改与错误密钥", async () => {
+  const { verifySha256SumsSignature } = await compileUpdaterSecurityModules();
+  const sumsContent = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Equaxis-Desktop-1.5.0-win-x64-setup.exe\n";
+  const sumsBuf = Buffer.from(sumsContent, "utf8");
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const { publicKey: wrongPublicKey } = crypto.generateKeyPairSync("ed25519");
+  const pemPub = publicKey.export({ type: "spki", format: "pem" }).toString("utf8");
+  const wrongPemPub = wrongPublicKey.export({ type: "spki", format: "pem" }).toString("utf8");
+  const spkiDer = publicKey.export({ type: "spki", format: "der" });
+  const rawPub32 = spkiDer.subarray(spkiDer.byteLength - 32);
+
+  // 1) 标准 Ed25519 PEM 与 32 字节裸公钥均应校验通过
+  const sigBase64 = crypto.sign(null, sumsBuf, privateKey).toString("base64");
+  assert.deepEqual(
+    verifySha256SumsSignature({ sumsBytes: sumsBuf, signatureText: sigBase64, publicKey: pemPub }),
+    { ok: true, format: "ed25519" }
+  );
+  assert.deepEqual(
+    verifySha256SumsSignature({ sumsBytes: sumsContent, signatureText: sigBase64, publicKey: rawPub32 }),
+    { ok: true, format: "ed25519" }
+  );
+
+  // 单字节篡改或错误公钥必须抛出 ERR_SIGNATURE_MISMATCH
+  const tamperedBuf = Buffer.from(sumsBuf);
+  tamperedBuf[0] = tamperedBuf[0] === 0x61 ? 0x62 : 0x61;
+  assert.throws(
+    () => verifySha256SumsSignature({ sumsBytes: tamperedBuf, signatureText: sigBase64, publicKey: pemPub }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+  assert.throws(
+    () => verifySha256SumsSignature({ sumsBytes: sumsBuf, signatureText: sigBase64, publicKey: wrongPemPub }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+
+  // 2) Minisign "ED" (BLAKE2b-512 prehash + trusted comment + KeyID) 校验与防篡改
+  const keyId = Buffer.from("0102030405060708", "hex");
+  const minisignPubText = [
+    "untrusted comment: minisign public key 0807060504030201",
+    Buffer.concat([Buffer.from("Ed", "ascii"), keyId, rawPub32]).toString("base64")
+  ].join("\n");
+  const prehashed = crypto.createHash("blake2b512").update(sumsBuf).digest();
+  const mainSig = crypto.sign(null, prehashed, privateKey);
+  const trustedComment = "timestamp:1760000000\tfile:SHA256SUMS.txt";
+  const globalSig = crypto.sign(null, Buffer.concat([mainSig, Buffer.from(trustedComment, "utf8")]), privateKey);
+  const minisigText = [
+    "untrusted comment: signature from equaxis release key",
+    Buffer.concat([Buffer.from("ED", "ascii"), keyId, mainSig]).toString("base64"),
+    `trusted comment: ${trustedComment}`,
+    globalSig.toString("base64")
+  ].join("\n");
+
+  assert.deepEqual(
+    verifySha256SumsSignature({ sumsBytes: sumsBuf, signatureText: minisigText, publicKey: minisignPubText }),
+    { ok: true, format: "minisign" }
+  );
+
+  // KeyID 不匹配或篡改 trusted comment 均应拒绝
+  const mismatchKeyPubText = [
+    "untrusted comment: wrong keyid",
+    Buffer.concat([Buffer.from("Ed", "ascii"), Buffer.from("ffffffffffffffff", "hex"), rawPub32]).toString("base64")
+  ].join("\n");
+  assert.throws(
+    () => verifySha256SumsSignature({ sumsBytes: sumsBuf, signatureText: minisigText, publicKey: mismatchKeyPubText }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+  assert.throws(
+    () =>
+      verifySha256SumsSignature({
+        sumsBytes: sumsBuf,
+        signatureText: minisigText.replace("1760000000", "1760000001"),
+        publicKey: minisignPubText
+      }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+});
+
+test("M13-6: verifyInstallerCodeSignature 校验证书身份且 executeStagedUpdateInstall 拒签时绝不拉起安装器", async (t) => {
+  const { verifyInstallerCodeSignature, executeStagedUpdateInstall } = await compileUpdaterSecurityModules();
+  const workDir = makeTempDir(t, "equaxis-sig-exec-");
+  const dlDir = path.join(workDir, "updates");
+  fs.mkdirSync(dlDir, { recursive: true });
+  const installerPath = path.join(dlDir, "Equaxis-Desktop-1.5.0-win-x64-setup.exe");
+  const bytes = Buffer.from("MZ-fake-signed-installer-payload", "utf8");
+  fs.writeFileSync(installerPath, bytes);
+  const sha256Hex = crypto.createHash("sha256").update(bytes).digest("hex");
+  const sha512Base64 = crypto.createHash("sha512").update(bytes).digest("base64");
+
+  // 1) 未开启策略时保持向后兼容跳过
+  assert.deepEqual(
+    verifyInstallerCodeSignature({ filePath: installerPath, platform: "win32" }),
+    { verified: false, skipped: true, reason: "policy-not-enforced" }
+  );
+
+  // 2) Windows Valid + 指纹匹配通过；NotSigned 或指纹不一致抛出 ERR_SIGNATURE_MISMATCH
+  const winPass = verifyInstallerCodeSignature({
+    filePath: installerPath,
+    platform: "win32",
+    policy: {
+      requireCodeSignature: true,
+      expectedWindowsThumbprints: ["ab cd ef 12 34 56 78 90"],
+      expectedWindowsSubjectContains: ["CN=Equaxis Labs"],
+      execFileImpl: (_cmd, _args, env) => {
+        assert.equal(env?.EQUAXIS_VERIFY_TARGET, installerPath);
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            Status: "Valid",
+            Subject: "CN=Equaxis Labs, O=Equaxis, C=US",
+            Thumbprint: "ABCDEF1234567890"
+          }),
+          stderr: ""
+        };
+      }
+    }
+  });
+  assert.equal(winPass.verified, true);
+  assert.equal(winPass.thumbprint, "ABCDEF1234567890");
+
+  assert.throws(
+    () =>
+      verifyInstallerCodeSignature({
+        filePath: installerPath,
+        platform: "win32",
+        policy: {
+          requireCodeSignature: true,
+          expectedWindowsThumbprints: ["0000000000000000"],
+          execFileImpl: () => ({
+            status: 0,
+            stdout: JSON.stringify({ Status: "Valid", Subject: "CN=Other", Thumbprint: "ABCDEF1234567890" }),
+            stderr: ""
+          })
+        }
+      }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+
+  // 3) macOS codesign 验证 TeamIdentifier 匹配与拒签
+  const macPass = verifyInstallerCodeSignature({
+    filePath: "/tmp/Equaxis-1.5.0.dmg",
+    platform: "darwin",
+    policy: {
+      requireCodeSignature: true,
+      expectedMacTeamIds: ["TEAM998877"],
+      execFileImpl: (_cmd, args) => {
+        if (args[0] === "--verify") return { status: 0, stdout: "", stderr: "valid on disk" };
+        return {
+          status: 0,
+          stdout: "",
+          stderr: "Authority=Developer ID Application: Equaxis (TEAM998877)\nTeamIdentifier=TEAM998877\n"
+        };
+      }
+    }
+  });
+  assert.equal(macPass.verified, true);
+  assert.equal(macPass.teamId, "TEAM998877");
+
+  assert.throws(
+    () =>
+      verifyInstallerCodeSignature({
+        filePath: "/tmp/Equaxis-1.5.0.dmg",
+        platform: "darwin",
+        policy: {
+          requireCodeSignature: true,
+          expectedMacTeamIds: ["TEAM998877"],
+          execFileImpl: (_cmd, args) =>
+            args[0] === "--verify"
+              ? { status: 0, stdout: "", stderr: "" }
+              : { status: 0, stdout: "", stderr: "TeamIdentifier=EVILTEAM00\n" }
+        }
+      }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+
+  // 4) executeStagedUpdateInstall 验签失败时 spawnImpl 必须 0 次调用且不触发 onQuitApp
+  let spawnCalls = 0;
+  let quitCalls = 0;
+  assert.throws(
+    () =>
+      executeStagedUpdateInstall({
+        record: {
+          version: "1.5.0",
+          channel: "stable",
+          filePath: installerPath,
+          byteLength: bytes.byteLength,
+          sha256Hex,
+          sha512Base64
+        },
+        downloadDir: dlDir,
+        deps: {
+          platform: "win32",
+          spawnImpl: () => {
+            spawnCalls += 1;
+            return {};
+          },
+          onQuitApp: () => {
+            quitCalls += 1;
+          },
+          signaturePolicy: {
+            requireCodeSignature: true,
+            execFileImpl: () => ({
+              status: 0,
+              stdout: JSON.stringify({ Status: "NotSigned", Subject: "", Thumbprint: "" }),
+              stderr: ""
+            })
+          }
+        }
+      }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+  assert.equal(spawnCalls, 0);
+  assert.equal(quitCalls, 0);
+});

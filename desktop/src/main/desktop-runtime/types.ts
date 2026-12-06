@@ -4,6 +4,7 @@ import type {
   VoiceTranscribeResult
 } from "../../shared/protocol.js";
 import type { AutoUpdaterOptions } from "../auto-updater.js";
+import type { UpdaterInstallDeps } from "../updater-installer.js";
 import type { SideChatCliRunner } from "../desktop-extras.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
 import type { NotificationDispatchDeps } from "../notifications-service.js";
@@ -61,4 +62,5 @@ export interface DesktopRuntimeOptions {
   teleportStateDir?: string;
   teleportService?: TeleportService;
   autoUpdaterOptions?: Partial<EquaxisAutoUpdaterOptions>;
+  updaterInstallDeps?: UpdaterInstallDeps;
 }

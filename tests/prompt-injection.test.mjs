@@ -205,8 +205,8 @@ test("config defaults, partial overrides, invalid config rejection, and schema c
   assert.deepEqual(PROMPT_INJECTION_SEVERITIES, ["low", "medium", "high"]);
   assert.deepEqual(DEFAULT_EQUAXIS_CONFIG.reliability.promptInjection, {
     enabled: true,
-    mode: "warn",
-    minSeverity: "medium"
+    mode: "block",
+    minSeverity: "high"
   });
 
   const ws = makeTmpWorkspace(t);
@@ -215,14 +215,14 @@ test("config defaults, partial overrides, invalid config rejection, and schema c
   // 局部覆写可正常加载并补齐默认值
   fs.writeFileSync(
     path.join(ws, ".pi", "equaxis.json"),
-    JSON.stringify({ schemaVersion: 1, reliability: { promptInjection: { mode: "block" } } }),
+    JSON.stringify({ schemaVersion: 1, reliability: { promptInjection: { mode: "warn" } } }),
     "utf8"
   );
   const loaded = loadEquaxisConfig(ws);
   assert.deepEqual(loaded.reliability.promptInjection, {
     enabled: true,
-    mode: "block",
-    minSeverity: "medium"
+    mode: "warn",
+    minSeverity: "high"
   });
 
   // 非法参数必须拒绝

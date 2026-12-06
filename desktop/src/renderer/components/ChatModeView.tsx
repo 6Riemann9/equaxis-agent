@@ -6,6 +6,8 @@ import {
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
+import { useDayPeriod } from "../lib/useDayPeriod";
+import { getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatMarkdownContent } from "./ChatMarkdownContent";
@@ -313,6 +315,20 @@ export const ChatModeView: React.FC = () => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const outerStickRef = useRef(true);
+  const fallbackGreetingSeedRef = useRef(`chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const dayPeriod = useDayPeriod();
+  const welcomeLocale = isZh ? "zh" : "en";
+  const welcomeTitle = useMemo(
+    () =>
+      pickSessionWelcomeGreeting({
+        mode: "chat",
+        locale: welcomeLocale,
+        sessionId: activeSessionId,
+        fallbackSeed: fallbackGreetingSeedRef.current,
+        period: dayPeriod
+      }),
+    [welcomeLocale, activeSessionId, dayPeriod]
+  );
   const outerProgrammaticRef = useRef(false);
   const outerLastScrollTopRef = useRef(0);
 
@@ -406,7 +422,7 @@ export const ChatModeView: React.FC = () => {
       mode="chat"
       showEnvBar={false}
       textareaRef={composerTextareaRef}
-      placeholder={isZh ? "输入问题..." : "Ask anything..."}
+      placeholder={getWelcomePlaceholder("chat", welcomeLocale)}
       onSubmitted={() => {
         outerStickRef.current = true;
         outerProgrammaticRef.current = true;
@@ -426,7 +442,7 @@ export const ChatModeView: React.FC = () => {
           </div>
 
           <h1 className="font-display-equaxis mb-7 text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
-            {isZh ? "今天想探讨点什么？" : "How can I help you today?"}
+            {welcomeTitle}
           </h1>
 
           {composerNode}

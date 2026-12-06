@@ -145,7 +145,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       isolation: {
         enabled: iso.enabled !== false,
         tier: resolvedTier,
-        fallbackAllowed: iso.fallbackAllowed ?? sbxCfg.fallbackAllowed ?? true,
+        fallbackAllowed: iso.fallbackAllowed ?? sbxCfg.fallbackAllowed ?? false,
         network: iso.network ?? sbxCfg.network?.policy ?? "allowlist",
         allowedHosts: iso.allowedHosts ?? sbxCfg.network?.allowedHosts ?? [],
         protectedPaths: iso.protectedPaths ?? protectPaths,

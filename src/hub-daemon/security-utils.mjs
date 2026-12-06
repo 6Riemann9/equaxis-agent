@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -322,6 +323,41 @@ export function ensurePrivateDir(dirPath, { platform = process.platform } = {}) 
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   if (platform !== "win32") {
     chmodBestEffort(dirPath, 0o700);
+  }
+}
+
+/**
+ * Windows 下调用 `icacls` 移除父目录权限继承并将关键凭据文件收敛为当前用户完全控制权限。
+ */
+export function tightenWindowsFileAcl(
+  targetPath,
+  { platform = process.platform, spawnSyncImpl = spawnSync, username } = {}
+) {
+  if (platform !== "win32" || !targetPath) {
+    return { ok: false, skipped: true };
+  }
+  let user = typeof username === "string" ? username.trim() : "";
+  if (!user) {
+    try {
+      user = String(os.userInfo().username ?? "").trim();
+    } catch {
+      // catch-ok: 无操作系统用户信息上下文时跳过 ACL 收缩。
+      return { ok: false, skipped: true };
+    }
+  }
+  if (!user) {
+    return { ok: false, skipped: true };
+  }
+  try {
+    const res = spawnSyncImpl("icacls", [targetPath, "/inheritance:r", "/grant:r", `${user}:(F)`], {
+      encoding: "utf8",
+      windowsHide: true,
+      shell: false
+    });
+    return { ok: res?.status === 0 };
+  } catch {
+    // catch-ok: 部分虚拟或非 NTFS 文件系统不支持 icacls 时静默保留既有写入结果。
+    return { ok: false };
   }
 }
 

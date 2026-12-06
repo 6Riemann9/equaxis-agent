@@ -8,6 +8,7 @@ import type {
 } from "../../shared/protocol.js";
 import type { AgentBackend, AgentBackendFactoryContext } from "../agent-backend.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
+import { buildDecryptedVaultEnv } from "../credential-vault.js";
 import type {
   InMemorySessionRecord,
   ManagedSessionRuntime,
@@ -60,6 +61,7 @@ export interface RuntimeCoordinatorContext {
 export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, string | undefined> {
   const backendEnv: Record<string, string | undefined> = {
     ...process.env,
+    ...buildDecryptedVaultEnv(),
     ...params.projectEnv,
     EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
     EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,

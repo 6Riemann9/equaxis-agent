@@ -19,6 +19,21 @@ const ANSI_256 = Object.freeze({
   accent: 115, success: 114, warning: 180, error: 174, info: 110, dim: 240, borderMuted: 239
 });
 
+// Pi 1.8.0 ThemeColor 合法前景色令牌白名单，避免向 theme.fg() 透传非法 token（如 "info"）引发异常。
+const PI_VALID_FG_TOKENS = new Set([
+  "accent", "border", "borderAccent", "borderMuted", "success", "error", "warning",
+  "muted", "dim", "text", "thinkingText", "toolTitle", "toolOutput",
+  "mdHeading", "mdLink", "mdLinkUrl", "mdCode", "mdCodeBlock", "mdQuote",
+  "toolDiffAdded", "toolDiffRemoved", "toolDiffContext", "bashMode"
+]);
+const PI_FG_TOKEN_ALIAS = Object.freeze({ info: "mdLink", brand: "accent" });
+
+function resolveSafeThemeToken(name) {
+  const key = String(name ?? "");
+  const mapped = PI_FG_TOKEN_ALIAS[key] ?? key;
+  return PI_VALID_FG_TOKENS.has(mapped) ? mapped : "text";
+}
+
 function symbolFor(level) {
   return STATUS_SYMBOLS[String(level ?? "")] ?? STATUS_SYMBOLS.info;
 }
@@ -36,7 +51,15 @@ function colorFor(level) {
 export function makeUiKit({ color = true, theme = null } = {}) {
   const ansi = (name, text) => `\x1b[38;5;${ANSI_256[name] ?? ANSI_256.info}m${text}\x1b[0m`;
   const paint = (name, text) => {
-    if (theme) return theme.fg(name, text);
+    if (theme) {
+      const safeToken = resolveSafeThemeToken(name);
+      try {
+        return theme.fg(safeToken, String(text ?? ""));
+      } catch {
+        // catch-ok: 当上游 Pi Theme 缺少或拒绝某语义色令牌时降级输出纯文本，防止整屏崩溃。
+        return String(text ?? "");
+      }
+    }
     return color ? ansi(name, text) : String(text);
   };
   return {

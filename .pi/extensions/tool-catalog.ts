@@ -26,6 +26,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     try {
       tools = getAllTools.call(pi) ?? [];
     } catch {
+      // catch-ok: 运行期暂未暴露 MCP 工具列表时安全回退空列表。
       return [];
     }
     const queryTokens = String(query ?? "").toLowerCase().split(/[^a-z0-9_.-]+/).filter((token) => token.length > 1);
@@ -73,6 +74,18 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     return "extension";
   }
 
+  function getActiveToolSet(api: ExtensionAPI): Set<string> | null {
+    const getter = (api as unknown as { getActiveTools?: () => string[] }).getActiveTools;
+    if (typeof getter !== "function") return null;
+    try {
+      const list = getter.call(api);
+      return Array.isArray(list) ? new Set(list) : null;
+    } catch {
+      // catch-ok: 旧版或受限运行期未实现 getActiveTools 时安全降级，不影响工具搜索。
+      return null;
+    }
+  }
+
   /** 动态索引 Pi 运行时已注册的非 MCP 扩展/内置工具，补全静态 9 工具目录的盲区。 */
   function liveExtensionCandidates(
     query: string,
@@ -87,8 +100,10 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     try {
       tools = getAllTools.call(pi) ?? [];
     } catch {
+      // catch-ok: 运行期暂未暴露工具列表时安全回退空列表。
       return [];
     }
+    const activeSet = getActiveToolSet(pi);
     const queryTokens = String(query ?? "").toLowerCase().split(/[^a-z0-9_.-]+/).filter((token) => token.length > 1);
     const candidates: Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> = [];
     for (const tool of tools) {
@@ -105,31 +120,54 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
         if (ns.toLowerCase().includes(token)) score += 1;
       }
       if (score === 0 && queryTokens.length) continue;
+      const isDeferred = tool.exposure === "deferred" || (activeSet !== null && !activeSet.has(tool.name));
       candidates.push({
         name: tool.name,
         namespace: ns,
         summary: String(tool.description ?? `Registered tool ${tool.name}`).slice(0, 160),
         score,
-        kind: tool.exposure === "deferred" ? "deferred" : "extension"
+        kind: isDeferred ? "deferred" : "extension"
       });
     }
     return candidates.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
   }
 
-  /** Deferred-load semantics: activate matched MCP tools (additive only) so
-   * the model can call them on the next turn. Unknown/hidden names are
-   * ignored by the kernel; failures degrade to a no-op. */
-  function activateMatchedMcpTools(api: ExtensionAPI, candidates: Array<{ name: string; kind: string }>): string[] {
+  /**
+   * 按需增量激活匹配的工具（覆盖 MCP 与 defaultActive: false 的延迟扩展工具）：
+   * 仅对存在于 getAllTools()、非 hidden 且尚未激活的工具调用 setActiveTools。
+   */
+  function activateMatchedTools(api: ExtensionAPI, candidates: Array<{ name: string; kind: string }>): string[] {
     if (!candidates.length) return [];
-    const controller = api as unknown as { getActiveTools?: () => string[]; setActiveTools?: (names: string[]) => void };
+    const controller = api as unknown as {
+      getAllTools?: () => Array<{ name: string; exposure?: string }>;
+      getActiveTools?: () => string[];
+      setActiveTools?: (names: string[]) => void;
+    };
     if (typeof controller.getActiveTools !== "function" || typeof controller.setActiveTools !== "function") return [];
     try {
       const active = controller.getActiveTools.call(api) ?? [];
-      const additions = candidates.map((candidate) => candidate.name).filter((name) => !active.includes(name));
+      const activeSet = new Set(active);
+      const allTools = typeof controller.getAllTools === "function" ? (controller.getAllTools.call(api) ?? []) : [];
+      const activatableNames = new Set(
+        allTools.filter((tool) => tool?.name && tool.exposure !== "hidden").map((tool) => tool.name)
+      );
+      const additions: string[] = [];
+      for (const candidate of candidates) {
+        if (!candidate?.name || activeSet.has(candidate.name)) continue;
+        // 兼容未提供 getAllTools 的轻量运行期 mock：此时仍对 mcp/deferred 候选放行。
+        const canActivate =
+          activatableNames.size > 0
+            ? activatableNames.has(candidate.name)
+            : candidate.kind === "mcp" || candidate.kind === "deferred";
+        if (canActivate && !additions.includes(candidate.name)) {
+          additions.push(candidate.name);
+        }
+      }
       if (!additions.length) return [];
       controller.setActiveTools.call(api, [...active, ...additions]);
       return additions;
     } catch {
+      // catch-ok: 运行期不支持动态激活工具或测试 mock 受限时安全降级为空激活列表。
       return [];
     }
   }
@@ -144,11 +182,12 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
   pi.registerTool<typeof ToolSearchSchema, Record<string, unknown>>({
     name: "tool_search",
     label: "Tool Search",
-    description: "Search the smallest relevant set of available tools before choosing an unfamiliar tool.",
-    promptSnippet: "Find candidate tools by task, namespace, or capability",
+    description:
+      "Search and auto-activate deferred Equaxis & MCP tools on demand (including swarm, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, and MCP tools).",
+    promptSnippet: "Find and activate deferred Equaxis/MCP tools by task or capability",
     promptGuidelines: [
-      "Use tool_search when more than one tool could satisfy the request or the required tool is unfamiliar.",
-      "Prefer the highest-scoring candidate, then inspect its full schema before execution."
+      "Specialty tools (swarm, lsp_query, skill_search/list/learn/install, settings_panel, ast_*, code_graph_*, MCP tools) start deferred to keep context slim; call tool_search to activate them before use.",
+      "Prefer the highest-scoring candidate, then call the newly activated tool on the next turn."
     ],
     parameters: ToolSearchSchema,
     async execute(_toolCallId, params) {
@@ -158,7 +197,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
       if (!init.ok) {
         const fallbackExt = liveExtensionCandidates(params.query, params.namespace, new Set(mcpResults.map((item) => item.name)));
         const merged = [...mcpResults, ...fallbackExt].slice(0, limit);
-        const activated = activateMatchedMcpTools(pi, merged.filter((item) => item.kind === "mcp" || item.kind === "deferred"));
+        const activated = activateMatchedTools(pi, merged);
         return {
           content: [{
             type: "text",
@@ -200,7 +239,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
           (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name)
       );
       const merged = [...mcpResults, ...rankedTools].slice(0, limit);
-      const activated = activateMatchedMcpTools(pi, merged.filter((item) => item.kind === "mcp" || item.kind === "deferred"));
+      const activated = activateMatchedTools(pi, merged);
       return {
         content: [{ type: "text", text: JSON.stringify({ query: params.query, candidates: merged, activated }, null, 2) }],
         details: {

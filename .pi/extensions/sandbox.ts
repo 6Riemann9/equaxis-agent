@@ -110,7 +110,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     }
 
     let tier = tierOverride ?? cfg.defaultTier ?? "os-sandbox";
-    let fallbackAllowed = cfg.fallbackAllowed !== false;
+    let fallbackAllowed = cfg.fallbackAllowed === true;
     let desktopSshHost: string | null = null;
 
     if (rawExecEnv === "ssh") {
@@ -243,9 +243,14 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       escalated?: boolean;
     };
   }) => {
+    const degradedToHost = spec.tier !== "host" && result.effectiveTier === "host";
+    if (degradedToHost && latestCtx) {
+      services.status.set(latestCtx, "sandbox", `sbx:${spec.tier}->host(degraded)`);
+    }
     services.trace.record(latestCtx, "sandbox_exec", {
       requestedTier: spec.tier,
       effectiveTier: result.effectiveTier,
+      degradedToHost,
       network: spec.network,
       networkEnforcedByKernel: Boolean(result.networkEnforcedByKernel),
       networkIsolationMode: result.networkIsolationMode ?? null,

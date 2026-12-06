@@ -8,6 +8,7 @@ import {
   evaluateSigningGate,
   isStableReleaseTag,
   runReleaseSigningVerification,
+  verifyChangelogForTag,
   verifyReleaseWorkflowConfig
 } from "../desktop/scripts/verify-release-signing.mjs";
 
@@ -744,6 +745,8 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   assert.equal(packageStep.env.APPLE_API_KEY, "${{ secrets.APPLE_API_KEY }}");
   assert.equal(packageStep.env.APPLE_API_KEY_ID, "${{ secrets.APPLE_API_KEY_ID }}");
   assert.equal(packageStep.env.APPLE_API_ISSUER, "${{ secrets.APPLE_API_ISSUER }}");
+  assert.equal(packageStep.env.AZURE_TENANT_ID, "${{ secrets.AZURE_TENANT_ID }}");
+  assert.equal(packageStep.env.SM_HOST, "${{ secrets.SM_HOST }}");
   assert.equal(packageStep.env.INPUT_TAG, "${{ inputs.tag }}");
   assert.equal(packageStep.env.GITHUB_REF, "${{ github.ref }}");
   assert.equal(packageStep.env.GITHUB_REF_NAME, "${{ github.ref_name }}");
@@ -784,12 +787,18 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   assert.ok(publishRuns.includes("SHA256SUMS.txt"));
   assert.ok(publishRuns.includes("verify-release-signing.mjs --mode release"));
   assert.ok(publishRuns.includes("--tag \"$TAG\"") || publishRuns.includes("--tag '$TAG'"));
-  assert.ok(publishRuns.includes("coreVer"), "publish-release must fall back to core SemVer in CHANGELOG.md");
+  assert.ok(publishRuns.includes("verifyChangelogForTag"), "publish-release must validate CHANGELOG.md via verifyChangelogForTag");
   assert.ok(publishRuns.includes("--prerelease"), "publish-release must pass --prerelease for prerelease tags");
   assert.ok(
-    (publishNpm.if ?? "").includes("!contains(github.ref_name, '-')"),
-    "publish-npm must skip prerelease tags containing '-'"
+    (publishNpm.if ?? "").includes("!contains(github.ref_name, '-')") &&
+      (publishNpm.if ?? "").includes("startsWith(inputs.tag, 'v')"),
+    "publish-npm must support both tag push and dispatch inputs.tag while skipping prerelease tags containing '-'"
   );
+  assert.ok(desktopRuns.includes("Get-AuthenticodeSignature"));
+  assert.ok(desktopRuns.includes("codesign --verify"));
+  assert.ok(desktopRuns.includes("xcrun stapler validate"));
+  assert.ok(publishRuns.includes("--require-signed"));
+  assert.equal(/gh\s+release\s+upload[^\n]*--clobber/.test(publishRuns), false);
 });
 
 test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and least-privilege permissions", () => {
@@ -870,17 +879,25 @@ test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and
     assert.ok(subjectPath.includes(requiredPattern), `attest subject-path missing ${requiredPattern}`);
   }
 
-  // 5. publish-npm 在 job 级声明 id-token: write 且使用 npm publish --provenance
+  // 5. publish-npm 在 job 级声明 id-token: write 且使用 npm publish --provenance（支持 OIDC，禁止静默 exit 0）
   assert.deepEqual(publishNpm.permissions, {
     contents: "read",
     "id-token": "write"
   });
   const publishNpmRuns = publishNpm.steps.map((s) => s.run ?? "").join("\n");
   assert.match(publishNpmRuns, /npm publish[^\n]*--provenance/);
+  assert.equal(publishNpmRuns.includes("exit 0"), false, "publish-npm must not silently exit 0 without publishing");
 
-  // 6. verifyReleaseWorkflowConfig 必须能拦截缺失 SBOM/provenance 或顶层权限越权
+  // 6. verifyReleaseWorkflowConfig 必须能拦截缺失 SBOM/provenance/签名检验、顶层权限越权或 --clobber
   const rawRelease = release.raw;
   verifyReleaseWorkflowConfig(rawRelease);
+  assert.throws(
+    () =>
+      verifyReleaseWorkflowConfig(
+        rawRelease.replace("gh release upload \"$TAG\" release-assets/*", "gh release upload \"$TAG\" release-assets/* --clobber")
+      ),
+    /--clobber/
+  );
   assert.throws(
     () => verifyReleaseWorkflowConfig(rawRelease.replaceAll("actions/attest-build-provenance@v2", "actions/noop@v1")),
     /attest-build-provenance/
@@ -970,6 +987,66 @@ test("verify-release-signing enforces fail-closed gate on stable tags and allows
     }
   );
   assert.match(rcCliOut, /release-signing: OK/);
+});
+
+test("verifyChangelogForTag enforces dated stable entries and blocks stale fallback on mismatched prerelease", () => {
+  const datedChangelog = [
+    "# Changelog",
+    "",
+    "## [1.5.0] - 2026-12-06 — GA",
+    "- Stable notes.",
+    "",
+    "## [1.0.0] - 2026-12-01 — Old",
+    "- Old notes.",
+    ""
+  ].join("\n");
+
+  const stableOk = verifyChangelogForTag({
+    changelogText: datedChangelog,
+    tag: "v1.5.0",
+    manifestVersion: "1.5.0"
+  });
+  assert.equal(stableOk.matchedVersion, "1.5.0");
+  assert.equal(stableOk.date, "2026-12-06");
+  assert.equal(stableOk.isFallbackToCore, false);
+
+  // 稳定版缺少日期必须拦截
+  const undatedChangelog = "# Changelog\n\n## [1.5.0] — No Date\n- Notes.\n";
+  assert.throws(
+    () => verifyChangelogForTag({ changelogText: undatedChangelog, tag: "v1.5.0", manifestVersion: "1.5.0" }),
+    /合法日期/
+  );
+
+  // 预发布 v1.5.0-rc.1 面对只有旧版 1.0.0 的 CHANGELOG 必须拦截，不得静默回退
+  const staleOnlyChangelog = "# Changelog\n\n## [1.0.0] - 2026-12-01\n- Old notes.\n";
+  assert.throws(
+    () => verifyChangelogForTag({ changelogText: staleOnlyChangelog, tag: "v1.5.0-rc.1", manifestVersion: "1.5.0" }),
+    /禁止误用旧版|不一致/
+  );
+  assert.throws(
+    () => verifyChangelogForTag({ changelogText: staleOnlyChangelog, tag: "v1.5.0-rc.1", manifestVersion: "1.0.0" }),
+    /不一致/
+  );
+
+  // 预发布 v1.5.0-rc.1 在 manifestVersion=1.5.0 且存在 [1.5.0] 章节时允许同周期回退
+  const rcFallbackOk = verifyChangelogForTag({
+    changelogText: datedChangelog,
+    tag: "v1.5.0-rc.1",
+    manifestVersion: "1.5.0"
+  });
+  assert.equal(rcFallbackOk.matchedVersion, "1.5.0");
+  assert.equal(rcFallbackOk.isFallbackToCore, true);
+  assert.equal(rcFallbackOk.notesHeading, "1.5.0-rc.1 (1.5.0)");
+
+  // 若存在精确预发布章节则优先命中
+  const exactRcChangelog = `# Changelog\n\n## [1.5.0-rc.1] - 2026-12-05\n- RC1 notes.\n\n## [1.5.0] - 2026-12-06\n- GA notes.\n`;
+  const rcExactOk = verifyChangelogForTag({
+    changelogText: exactRcChangelog,
+    tag: "v1.5.0-rc.1",
+    manifestVersion: "1.5.0"
+  });
+  assert.equal(rcExactOk.matchedVersion, "1.5.0-rc.1");
+  assert.equal(rcExactOk.isFallbackToCore, false);
 });
 
 test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 100755 git mode", () => {

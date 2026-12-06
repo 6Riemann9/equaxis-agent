@@ -103,12 +103,18 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
     return path.join(path.resolve(services.paths.workspace), config.rootDir, "index.json");
   }
 
-  function readIndexStatusMeta(): { builtAt?: string; stats?: CodeGraphStats } | null {
+  function readIndexStatusMeta(): { builtAt?: string; stats?: CodeGraphStats | null } | null {
     try {
-      const raw = JSON.parse(fs.readFileSync(indexFile(), "utf8")) as { schemaVersion?: number; builtAt?: string; stats?: CodeGraphStats };
+      const target = indexFile();
+      const stat = fs.statSync(target);
+      if (stat.size > 512 * 1024) {
+        return { builtAt: stat.mtime.toISOString(), stats: null };
+      }
+      const raw = JSON.parse(fs.readFileSync(target, "utf8")) as { schemaVersion?: number; builtAt?: string; stats?: CodeGraphStats };
       if (!raw || raw.schemaVersion !== 1 || !raw.stats) return null;
       return raw;
     } catch {
+      // catch-ok: 索引文件尚不存在或损坏时按未构建状态安全回退。
       return null;
     }
   }
@@ -185,6 +191,7 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "code_graph_query",
     label: "Code Graph Query",
+    defaultActive: false,
     description:
       "Query the workspace code knowledge graph. Kinds: callers/callees of a symbol (by name or file::Name id), importers/exports of a file, find symbols by name, impact closure (what transitively depends on a symbol or file), dead_code report from entry roots, edit_overlay (recently edited files from checkpoints with symbols that have no static callers). Rebuilds the index when stale.",
     promptSnippet: "Query the code graph",
@@ -222,6 +229,7 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "code_graph_rebuild",
     label: "Code Graph Rebuild",
+    defaultActive: false,
     description: "Force a full rebuild of the workspace code knowledge graph index.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<RebuildDetails>> {

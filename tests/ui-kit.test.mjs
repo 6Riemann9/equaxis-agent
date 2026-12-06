@@ -76,3 +76,28 @@ test("ansiKit is a convenience factory", () => {
   assert.equal(ansiKit(false).colored, false);
   assert.equal(ansiKit(true).colored, true);
 });
+
+test("theme mode maps info/unknown tokens safely against strict Pi 1.8.0 ThemeColor tokens", async () => {
+  const { THEME_TOKENS } = await import("@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme-tokens.js").catch(() => ({
+    THEME_TOKENS: null
+  }));
+  const validFgTokens = new Set(
+    THEME_TOKENS
+      ? Object.entries(THEME_TOKENS).filter(([, v]) => v?.slot === "foreground").map(([k]) => k)
+      : ["accent", "success", "warning", "error", "muted", "dim", "text", "mdLink"]
+  );
+  const strictTheme = {
+    fg(token, text) {
+      if (!validFgTokens.has(token)) throw new Error(`Unknown theme color: ${token}`);
+      return `[${token}:${text}]`;
+    },
+    bold: (text) => `**${text}**`
+  };
+  const kit = makeUiKit({ theme: strictTheme });
+  assert.doesNotThrow(() => kit.paint("info", "details"));
+  assert.doesNotThrow(() => kit.badge("READY", "info"));
+  assert.doesNotThrow(() => kit.status("info", "msg"));
+  assert.doesNotThrow(() => kit.paint("nonexistent-token", "fallback"));
+  assert.equal(kit.paint("info", "ok"), "[mdLink:ok]");
+  assert.equal(kit.paint("nonexistent-token", "ok"), "[text:ok]");
+});

@@ -41,6 +41,7 @@ export default function astToolsExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ast_inspect",
     label: "AST Inspect",
+    defaultActive: false,
     description: "Inspect a TypeScript or JavaScript symbol, definition, and rename capability at a source position.",
     promptSnippet: "Inspect a JavaScript or TypeScript symbol at a file position",
     parameters: Type.Object({ ...PositionFields, scope: ScopeField }),
@@ -61,6 +62,7 @@ export default function astToolsExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "ast_rename",
     label: "AST Rename",
+    defaultActive: false,
     description: "Preview or safely apply a TypeScript or JavaScript symbol rename. Applying requires fresh hash evidence from preview.",
     promptSnippet: "Preview or apply a hash-checked AST symbol rename",
     promptGuidelines: [

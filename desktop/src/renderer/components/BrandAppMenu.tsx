@@ -97,7 +97,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
     sidebarView === "cowork" || sidebarView === "scheduled" || sidebarView === "customize"
       ? sidebarView
       : topMode;
-  const version = updateStatus?.currentVersion || bootstrap?.equaxisVersion || "1.0.0";
+  const version = updateStatus?.currentVersion || bootstrap?.equaxisVersion || "1.5.0";
   const engineOnline = Boolean(bootstrap?.engineHealth?.ok || harnessSnapshot?.ok);
 
   const switchRoute = (route: (typeof WORKSPACE_ROUTES)[number]["id"]) => {
@@ -274,7 +274,10 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
             type="button"
             role="menuitem"
             data-testid="brand-menu-toggle-locale"
-            onClick={() => toggleLocale()}
+            onClick={() => {
+              toggleLocale();
+              setOpen(false);
+            }}
             className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
           >
             <span className="flex items-center gap-2">
