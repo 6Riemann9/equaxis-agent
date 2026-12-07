@@ -500,6 +500,31 @@ function collectGitWatchedPaths(cwd) {
   return watched;
 }
 
+function resolveLinkedWorktreeMainRoot(canonicalPath, storageKey) {
+  if (!canonicalPath || !fs.existsSync(canonicalPath)) return null;
+  const gitDirs = resolveGitDirectories(canonicalPath);
+  if (!gitDirs || gitDirs.repoKey !== storageKey || gitDirs.gitDir === gitDirs.commonDir) {
+    return null;
+  }
+  if (path.basename(gitDirs.commonDir).toLowerCase() !== ".git") {
+    return null;
+  }
+  const backlinkInfo = readSmallTextCached(path.join(gitDirs.gitDir, "gitdir"), 4096);
+  const backlinkRaw = typeof backlinkInfo.text === "string" ? backlinkInfo.text.trim() : "";
+  if (!backlinkInfo.exists || !backlinkRaw) {
+    return null;
+  }
+  const resolvedBacklink = path.resolve(gitDirs.gitDir, backlinkRaw);
+  const expectedDotGit = path.join(canonicalPath, ".git");
+  if (
+    normalizeWorkspaceTrustPath(resolvedBacklink).storageKey !==
+    normalizeWorkspaceTrustPath(expectedDotGit).storageKey
+  ) {
+    return null;
+  }
+  return normalizeWorkspaceTrustPath(path.dirname(gitDirs.commonDir));
+}
+
 /**
  * 检查工作区是否已获用户显式信任，并校核 Git 指纹一致性。
  *
@@ -525,7 +550,16 @@ export function isWorkspaceTrusted(cwd, options = {}) {
   const currentFingerprint =
     options.gitFingerprint !== undefined ? options.gitFingerprint : computeWorkspaceGitFingerprint(canonicalPath);
   const store = readTrustStore(storePath);
-  const record = store.entries[storageKey] ?? null;
+  let record = store.entries[storageKey] ?? null;
+  let inheritedFrom = null;
+  if (!record || typeof record !== "object") {
+    const linkedMain = resolveLinkedWorktreeMainRoot(canonicalPath, storageKey);
+    const mainRecord = linkedMain ? store.entries[linkedMain.storageKey] : null;
+    if (mainRecord && typeof mainRecord === "object") {
+      record = mainRecord;
+      inheritedFrom = linkedMain.canonicalPath;
+    }
+  }
 
   let result;
   if (!record || typeof record !== "object") {
@@ -551,11 +585,12 @@ export function isWorkspaceTrusted(cwd, options = {}) {
   } else {
     result = {
       trusted: true,
-      reason: "trusted",
+      reason: inheritedFrom ? "trusted_via_main_worktree" : "trusted",
       canonicalPath,
       storageKey,
       trustFile: storePath,
       gitFingerprint: currentFingerprint,
+      ...(inheritedFrom ? { inheritedFrom } : {}),
       record
     };
   }

@@ -628,7 +628,9 @@ export function createHarnessHooksRunner(options) {
         const trustKey = normalizeWorkspaceTrustPath(hookCwd).storageKey;
         if (!promptedUntrustedCwds.has(trustKey)) {
           promptedUntrustedCwds.add(trustKey);
-          if (ctx?.hasUI && typeof ctx?.ui?.confirm === "function") {
+          const argv = process.argv.slice(2);
+          const isRpcMode = options.isRpcMode ?? argv.some((a, i) => a === "--mode=rpc" || (a === "--mode" && argv[i + 1] === "rpc"));
+          if (!isRpcMode && ctx?.hasUI && typeof ctx?.ui?.confirm === "function") {
             const approved = await ctx.ui.confirm(
               "Equaxis 工作区信任确认",
               `工作区 ${hookCwd} 包含项目级 .pi/hooks.json，首次启用前需确认信任；拒绝将继续跳过项目钩子。是否信任此工作区？`
@@ -645,7 +647,8 @@ export function createHarnessHooksRunner(options) {
               ctx.ui.notify?.(`已按安全策略跳过未受信工作区 ${hookCwd} 的项目级 Hooks。`, "warning");
             }
           } else {
-            trace(ctx, "hooks_blocked_untrusted_workspace", { kind: "hooks", hookEvent, cwd: hookCwd, ...extraTrace });
+            trace(ctx, "hooks_blocked_untrusted_workspace", { kind: "hooks", hookEvent, cwd: hookCwd, ...(isRpcMode ? { rpcMode: true } : {}), ...extraTrace });
+            if (isRpcMode && ctx?.hasUI) ctx.ui.notify?.(`已按安全策略跳过未受信工作区 ${hookCwd} 的项目级 Hooks。`, "warning");
           }
         }
       }
