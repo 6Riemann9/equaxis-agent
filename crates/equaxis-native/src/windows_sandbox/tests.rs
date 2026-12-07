@@ -98,8 +98,8 @@ mod suite {
         use super::super::super::stdio::{decode_windows_output, StreamingOutputDecoder};
         use super::super::super::token::allocate_capability_sid;
         use super::super::super::{
-            evaluate_wfp_app_container_support, SandboxEvent, SandboxExecParams,
-            SandboxKillParams, SandboxManager, SandboxProbeParams,
+            evaluate_wfp_app_container_support, SandboxEvent, SandboxExecParams, SandboxKillParams,
+            SandboxManager, SandboxProbeParams,
         };
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
         use std::collections::HashMap;
@@ -952,7 +952,9 @@ mod suite {
                 vec![base.to_string_lossy().to_string()],
                 base_env(),
             );
-            let res = mgr.exec(params).expect("powershell parser error should run");
+            let res = mgr
+                .exec(params)
+                .expect("powershell parser error should run");
             assert_ne!(res.exit_code, 0);
             assert!(!res.stderr.contains('\u{FFFD}'), "stderr={:?}", res.stderr);
             assert!(!res.stderr.contains('λ'), "stderr={:?}", res.stderr);
@@ -962,8 +964,16 @@ mod suite {
             for raw in recorded.iter() {
                 let text = std::str::from_utf8(raw)
                     .expect("each streamed SandboxEvent::Data chunk must be valid UTF-8");
-                assert!(!text.contains('\u{FFFD}'), "stream chunk had U+FFFD: {:?}", text);
-                assert!(!text.contains('λ'), "stream chunk had λ misdecode: {:?}", text);
+                assert!(
+                    !text.contains('\u{FFFD}'),
+                    "stream chunk had U+FFFD: {:?}",
+                    text
+                );
+                assert!(
+                    !text.contains('λ'),
+                    "stream chunk had λ misdecode: {:?}",
+                    text
+                );
             }
 
             let _ = fs::remove_dir_all(&base);
@@ -1058,7 +1068,9 @@ mod suite {
                 env_file.to_string_lossy().to_string(),
                 git_dir.to_string_lossy().to_string(),
             ];
-            let res_iso = mgr.exec(iso_params).expect("isolation script should complete");
+            let res_iso = mgr
+                .exec(iso_params)
+                .expect("isolation script should complete");
             assert_eq!(
                 res_iso.exit_code, 0,
                 "stdout={} stderr={}",
@@ -1090,7 +1102,9 @@ mod suite {
                 base_env(),
             );
             job_params.timeout_ms = Some(250);
-            let res_job = mgr.exec(job_params).expect("job timeout test should complete");
+            let res_job = mgr
+                .exec(job_params)
+                .expect("job timeout test should complete");
             assert!(res_job.timed_out);
             assert_eq!(res_job.exit_code, 124);
             assert!(res_job.acl_cleaned);
@@ -1126,7 +1140,9 @@ mod suite {
                 vec![base.to_string_lossy().to_string()],
                 base_env(),
             );
-            let res = mgr.exec(params).expect("pre-cancelled exec should return cleanly");
+            let res = mgr
+                .exec(params)
+                .expect("pre-cancelled exec should return cleanly");
             assert!(res.aborted, "expected aborted=true, got {:?}", res);
             assert_eq!(res.exit_code, 137);
             assert!(res.acl_cleaned);
@@ -1160,7 +1176,9 @@ mod suite {
                 if delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
-                let _ = mgr_kill.kill(SandboxKillParams { run_id: run_id_kill });
+                let _ = mgr_kill.kill(SandboxKillParams {
+                    run_id: run_id_kill,
+                });
                 let race_res = exec_handle
                     .join()
                     .unwrap()

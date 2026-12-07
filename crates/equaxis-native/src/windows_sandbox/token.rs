@@ -331,7 +331,10 @@ pub(super) fn query_user_sid_bytes(token: *mut c_void) -> Result<Vec<u8>, String
     }
     let sid_len = unsafe { GetLengthSid(entry.sid) } as usize;
     if sid_len == 0 || sid_len > 68 {
-        return Err(format!("TokenUser returned unexpected SID length {}", sid_len));
+        return Err(format!(
+            "TokenUser returned unexpected SID length {}",
+            sid_len
+        ));
     }
     let mut owned = vec![0u8; sid_len];
     if unsafe { CopySid(sid_len as u32, owned.as_mut_ptr() as *mut c_void, entry.sid) } == 0 {

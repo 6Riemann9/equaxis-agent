@@ -257,8 +257,13 @@ export function createSandboxSession(options = {}) {
         }
       }
 
-      const stdoutDecoder = createManagedStreamDecoder({ platform });
-      const stderrDecoder = createManagedStreamDecoder({ platform });
+      const decoderOpts = {
+        platform,
+        fallbackEncoding: execOpts.fallbackEncoding ?? options.fallbackEncoding,
+        locale: execOpts.locale ?? options.locale
+      };
+      const stdoutDecoder = createManagedStreamDecoder(decoderOpts);
+      const stderrDecoder = createManagedStreamDecoder(decoderOpts);
 
       const emitDecoded = (decoder, rawChunk, append) => {
         const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk));

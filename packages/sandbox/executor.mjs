@@ -399,6 +399,8 @@ export async function executeInSandbox(
     existsSyncImpl,
     baseEnv = process.env,
     allowTunFakeIp,
+    fallbackEncoding,
+    locale,
     signal,
     toolCallId
   } = {}
@@ -557,8 +559,8 @@ export async function executeInSandbox(
           }
         }
 
-        const stdoutDecoder = createManagedStreamDecoder({ platform });
-        const stderrDecoder = createManagedStreamDecoder({ platform });
+        const stdoutDecoder = createManagedStreamDecoder({ platform, fallbackEncoding, locale });
+        const stderrDecoder = createManagedStreamDecoder({ platform, fallbackEncoding, locale });
 
         const emitDecodedChunk = (decoder, rawChunk, append) => {
           const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk));

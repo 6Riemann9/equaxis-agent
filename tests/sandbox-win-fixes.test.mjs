@@ -97,6 +97,7 @@ test("BUG-003: createManagedStreamDecoder 与 session/executor 正确处理跨 c
       command: "echo",
       args: ["test"],
       platform: "win32",
+      fallbackEncoding: "cp936",
       probeImpl: async () => ({
         platform: "win32",
         currentlySandboxed: false,
@@ -112,6 +113,26 @@ test("BUG-003: createManagedStreamDecoder 与 session/executor 正确处理跨 c
   assert.equal(execRes.stderr.includes("\uFFFD"), false);
   assert.equal(execRes.stderr.includes("λ"), false);
   assert.equal(onDataExecutor.join("").includes("\uFFFD"), false);
+
+  // 4. 在 en-US 宿主机下显式传入 locale: "zh-CN" 时同样可穿透 executor 解码 GBK
+  const execLocaleRes = await executeInSandbox(
+    createSandboxSpec({ cwd: ws, projectRoot: ws, tier: "host", network: "full" }),
+    {
+      command: "echo",
+      args: ["test"],
+      platform: "win32",
+      locale: "zh-CN",
+      probeImpl: async () => ({
+        platform: "win32",
+        currentlySandboxed: false,
+        tiers: [],
+        byTier: { host: { tier: "host", engine: "host", available: true, kernelIsolated: false } }
+      }),
+      spawnImpl: createGbkStreamSpawn()
+    }
+  );
+  assert.equal(execLocaleRes.stdout, "正常UTF8✅");
+  assert.match(execLocaleRes.stderr, /所在位置 行:4 字符: 8/);
 });
 
 test("BUG-009: NetworkFilterProxy 区分 TUN Fake-IP (198.18.0.0/15) 与私网 SSRF，且 classifySandboxDenial 不被旁路拒连劫持主错因", async () => {
