@@ -8,7 +8,10 @@ import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import {
   EQUAXIS_IDENTITY_AND_CONTROLS,
+  EQUAXIS_TOOL_CONTROL_LINES,
   buildEquaxisSystemPrompt,
+  compactColdStartSkillsSection,
+  resolvePromptToolNames,
   stripPiBranding
 } from "../src/harness/system-prompt.mjs";
 
@@ -155,4 +158,81 @@ test("reliability-harness before_agent_start rewrites upstream Pi system prompt 
     ctx
   );
   assert.equal(cleanCustomRes, undefined);
+});
+
+test("BUG-016: tool_search and tool_schedule controls render strictly based on active/deferred tools", () => {
+  const minimalPrompt = buildFixtureUpstreamPrompt();
+  const minimalOut = buildEquaxisSystemPrompt(minimalPrompt, { includeControls: true });
+  assert.equal(minimalOut.includes("tool_schedule"), false);
+  assert.equal(minimalOut.includes("tool_search"), false);
+
+  const searchOnlyPrompt = `${minimalPrompt.replace(
+    "- bash: Execute commands",
+    "- bash: Execute commands\n- tool_search: Discover deferred tools"
+  )}\n<rules>\nSpecialty tools (swarm, lsp_query, skill_search) start deferred.\n</rules>`;
+  const searchOnlyOut = buildEquaxisSystemPrompt(searchOnlyPrompt, { includeControls: true });
+  assert.equal(searchOnlyOut.includes(EQUAXIS_TOOL_CONTROL_LINES.tool_search), true);
+  assert.equal(searchOnlyOut.includes("tool_schedule"), false);
+  assert.deepEqual([...resolvePromptToolNames(searchOnlyPrompt)].includes("tool_search"), true);
+
+  const scheduledOut = buildEquaxisSystemPrompt(minimalPrompt, {
+    includeControls: true,
+    deferredTools: ["tool_schedule", "tool_search"]
+  });
+  assert.equal(scheduledOut.includes(EQUAXIS_TOOL_CONTROL_LINES.tool_search), true);
+  assert.equal(scheduledOut.includes(EQUAXIS_TOOL_CONTROL_LINES.tool_schedule), true);
+});
+
+test("BUG-016: compactColdStartSkillsSection caps cold-start global skills while keeping prefix byte-stable", () => {
+  const globalSkillBlocks = Array.from({ length: 29 }, (_, idx) => {
+    const topic = idx === 17 ? "equaxis-demo edits minimal checklist" : `unrelated domain workflow ${idx}`;
+    return [
+      "  <skill>",
+      `    <name>global-skill-${String(idx).padStart(2, "0")}</name>`,
+      `    <description>Extensive verbose documentation for ${topic}: ${"detail ".repeat(55)}</description>`,
+      `    <location>C:/Users/demo/.agents/skills/global-skill-${idx}/SKILL.md</location>`,
+      "  </skill>"
+    ].join("\n");
+  }).join("\n");
+
+  const projectSkillBlock = [
+    "  <skill>",
+    "    <name>repo-local-check</name>",
+    "    <description>Workspace specific release checklist</description>",
+    "    <location>/workspace/equaxis-demo/.pi/skills/repo-local-check/SKILL.md</location>",
+    "  </skill>"
+  ].join("\n");
+
+  const upstream = [
+    buildFixtureUpstreamPrompt(),
+    "<skills>",
+    "The following skills provide specialized instructions for specific tasks.",
+    "<available_skills>",
+    projectSkillBlock,
+    globalSkillBlocks,
+    "</available_skills>",
+    "</skills>",
+    "<cwd>\n/workspace/equaxis-demo\n</cwd>"
+  ].join("\n\n");
+
+  assert.ok(upstream.length > 14000);
+  const first = buildEquaxisSystemPrompt(upstream, { includeControls: true });
+  const second = buildEquaxisSystemPrompt(upstream, { includeControls: true });
+  assert.equal(first, second, "budgeted prompt must remain byte-stable across calls");
+  assert.ok(first.length < 7000, `expected compacted prompt < 7000 chars, got ${first.length}`);
+
+  const prefixBeforeSkills = (text) => text.slice(0, text.indexOf("<skills>"));
+  const sanitizedFull = stripPiBranding(upstream);
+  assert.equal(prefixBeforeSkills(first), prefixBeforeSkills(sanitizedFull));
+
+  assert.equal(first.includes("<name>repo-local-check</name>"), true, "project-local skill must be preserved");
+  assert.equal(first.includes("<name>global-skill-17</name>"), true, "project_context relevant global skill should rank first");
+  assert.match(first, /<omitted_global_skills count="\d+"/);
+
+  const offPrompt = compactColdStartSkillsSection(upstream, { globalSkillsPolicy: "off" });
+  assert.equal(offPrompt.includes("repo-local-check"), true);
+  assert.equal(offPrompt.includes("global-skill-00"), false);
+
+  const fullPrompt = compactColdStartSkillsSection(upstream, { globalSkillsPolicy: "full" });
+  assert.equal(fullPrompt, upstream);
 });

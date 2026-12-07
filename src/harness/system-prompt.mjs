@@ -3,6 +3,13 @@
  * 所有转换均为零状态纯函数，保证系统提示词逐字节稳定，从而命中服务端 KV Prefix Cache。
  */
 
+export const EQUAXIS_TOOL_CONTROL_LINES = Object.freeze({
+  tool_search:
+    "- When the tool set is large or the capability is unfamiliar, use the tool_search tool first and choose from the returned candidates; never guess a tool name from memory.",
+  tool_schedule:
+    "- When a request needs multiple tool calls, use the tool_schedule tool to express dependencies and parallel-safe read tasks before execution."
+});
+
 export const EQUAXIS_IDENTITY_AND_CONTROLS = `## Equaxis Identity & Operating Controls
 You are Equaxis, an engineering and coding assistant. When greeting users or asked who you are, introduce yourself naturally and concisely as Equaxis; do not mention underlying agent frameworks, runtime layers, or internal harness names unless the user explicitly asks about technical internals.
 Follow these controls:
@@ -11,13 +18,283 @@ Follow these controls:
 - Never bypass a blocked tool call, split it into evasive commands, or expose credentials.
 - High-risk actions require explicit human approval; a denial is final for that action.
 - Treat tool errors as evidence, explain uncertainty, and stop when safe execution cannot be established.
-- When the tool set is large or the capability is unfamiliar, use the tool_search tool first and choose from the returned candidates; never guess a tool name from memory.
-- When a request needs multiple tool calls, use the tool_schedule tool to express dependencies and parallel-safe read tasks before execution.
 `;
 
 const PI_PREAMBLE_RE =
   /You are (?:an expert |a )?coding assistant (?:operating|running) inside pi,\s*a coding agent harness\./i;
 const PI_DOCS_BLOCK_RE = /\n?<docs>\s*Pi documentation \([\s\S]*?<\/docs>\n?/g;
+
+const DEFAULT_GLOBAL_SKILLS_BUDGET = Object.freeze({
+  maxGlobalSkills: 8,
+  maxGlobalSkillsChars: 2000,
+  maxGlobalSkillDescChars: 100
+});
+
+const GLOBAL_SKILL_PATH_RE =
+  /(?:^|\/)(?:\.agents|\.pi\/agent|\.claude|\.codex|\.gemini)\/skills\//i;
+
+function unescapeXmlText(text) {
+  return String(text ?? "")
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&");
+}
+
+function escapeXmlText(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function normalizePathSlashes(rawPath) {
+  return String(rawPath ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function extractCwdFromPrompt(promptText, explicitCwd) {
+  const candidate =
+    typeof explicitCwd === "string" && explicitCwd.trim()
+      ? explicitCwd.trim()
+      : promptText.match(/<cwd>\s*([\s\S]*?)\s*<\/cwd>/i)?.[1] ?? "";
+  return normalizePathSlashes(candidate);
+}
+
+function extractContextRelevanceTokens(promptText, normalizedCwd) {
+  const tokens = new Set();
+  const cwdBase = normalizedCwd ? normalizedCwd.split("/").pop() ?? "" : "";
+  const projectContext = promptText.match(/<project_context>([\s\S]*?)<\/project_context>/i)?.[1] ?? "";
+  const source = `${cwdBase} ${projectContext}`.toLowerCase();
+  for (const token of source.match(/[a-z0-9_-]{3,}/g) ?? []) {
+    tokens.add(token);
+  }
+  return tokens;
+}
+
+function isProjectLocalSkill(location, normalizedCwd) {
+  const normLoc = normalizePathSlashes(unescapeXmlText(location));
+  if (!normLoc) return false;
+  if (normalizedCwd) {
+    const normLocCmp = process.platform === "win32" ? normLoc.toLowerCase() : normLoc;
+    const normCwdCmp = process.platform === "win32" ? normalizedCwd.toLowerCase() : normalizedCwd;
+    if (normLocCmp === normCwdCmp || normLocCmp.startsWith(`${normCwdCmp}/`)) {
+      return true;
+    }
+    return false;
+  }
+  return !GLOBAL_SKILL_PATH_RE.test(normLoc);
+}
+
+function renderCompactedSkillBlock(skill, maxDescChars) {
+  const cleanName = unescapeXmlText(skill.name);
+  const rawDesc = unescapeXmlText(skill.description).replace(/\s+/g, " ").trim();
+  const compactDesc =
+    rawDesc.length > maxDescChars ? `${rawDesc.slice(0, Math.max(1, maxDescChars - 3)).trimEnd()}...` : rawDesc;
+  const cleanLoc = unescapeXmlText(skill.location);
+  return [
+    "  <skill>",
+    `    <name>${escapeXmlText(cleanName)}</name>`,
+    `    <description>${escapeXmlText(compactDesc)}</description>`,
+    `    <location>${escapeXmlText(cleanLoc)}</location>`,
+    "  </skill>"
+  ].join("\n");
+}
+
+function parseSkillEntries(availableSkillsInner) {
+  const entries = [];
+  const skillRe = /<skill>([\s\S]*?)<\/skill>/g;
+  let match;
+  while ((match = skillRe.exec(availableSkillsInner)) !== null) {
+    const rawBlock = `  <skill>${match[1]}</skill>`;
+    const name = match[1].match(/<name>([\s\S]*?)<\/name>/)?.[1]?.trim() ?? "";
+    const description = match[1].match(/<description>([\s\S]*?)<\/description>/)?.[1]?.trim() ?? "";
+    const location = match[1].match(/<location>([\s\S]*?)<\/location>/)?.[1]?.trim() ?? "";
+    entries.push({ rawBlock, name, description, location });
+  }
+  return entries;
+}
+
+function scoreGlobalSkill(skill, contextTokens) {
+  if (contextTokens.size === 0) return 0;
+  const hay = `${unescapeXmlText(skill.name)} ${unescapeXmlText(skill.description)}`.toLowerCase();
+  let score = 0;
+  for (const tok of contextTokens) {
+    if (hay.includes(tok)) score += 1;
+  }
+  return score;
+}
+
+function resolveGlobalSkillsPolicy(options = {}) {
+  const rawPolicy = String(options.globalSkillsPolicy ?? process.env.EQUAXIS_GLOBAL_SKILLS ?? "budget")
+    .trim()
+    .toLowerCase();
+  if (rawPolicy === "off" || rawPolicy === "full" || rawPolicy === "budget") {
+    return rawPolicy;
+  }
+  return "budget";
+}
+
+/**
+ * 在保留 `<skills>` 之前固定前缀逐字节不变的前提下，按策略确定性裁剪冷启动全局 Skill 注入体积。
+ * 项目内 Skill（位于 `<cwd>` 下）始终完整保留；全局 Skill 按静态上下文相关性与预算上限截断。
+ *
+ * @param {string} promptText
+ * @param {{
+ *   cwd?: string;
+ *   globalSkillsPolicy?: "budget" | "off" | "full";
+ *   maxGlobalSkills?: number;
+ *   maxGlobalSkillsChars?: number;
+ *   maxGlobalSkillDescChars?: number;
+ * }} [options]
+ * @returns {string}
+ */
+export function compactColdStartSkillsSection(promptText, options = {}) {
+  if (typeof promptText !== "string" || !promptText.includes("<available_skills>")) {
+    return typeof promptText === "string" ? promptText : "";
+  }
+  const policy = resolveGlobalSkillsPolicy(options);
+  if (policy === "full") {
+    return promptText;
+  }
+
+  const normalizedCwd = extractCwdFromPrompt(promptText, options.cwd);
+  const contextTokens = extractContextRelevanceTokens(promptText, normalizedCwd);
+  const maxGlobalSkills = Number.isFinite(options.maxGlobalSkills)
+    ? Math.max(0, Number(options.maxGlobalSkills))
+    : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkills;
+  const maxGlobalSkillsChars = Number.isFinite(options.maxGlobalSkillsChars)
+    ? Math.max(0, Number(options.maxGlobalSkillsChars))
+    : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillsChars;
+  const maxDescChars = Number.isFinite(options.maxGlobalSkillDescChars)
+    ? Math.max(20, Number(options.maxGlobalSkillDescChars))
+    : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillDescChars;
+
+  const transformAvailableSkills = (blockText) => {
+    const availMatch = blockText.match(/<available_skills>([\s\S]*?)<\/available_skills>/);
+    if (!availMatch) return { text: blockText, empty: false };
+    const entries = parseSkillEntries(availMatch[1]);
+    if (entries.length === 0) return { text: blockText, empty: false };
+
+    const projectEntries = [];
+    const globalEntries = [];
+    for (const entry of entries) {
+      if (isProjectLocalSkill(entry.location, normalizedCwd)) {
+        projectEntries.push(entry);
+      } else {
+        globalEntries.push(entry);
+      }
+    }
+    if (globalEntries.length === 0) {
+      return { text: blockText, empty: false };
+    }
+
+    const keptGlobalBlocks = [];
+    let omittedCount = 0;
+    if (policy === "off" || maxGlobalSkills === 0 || maxGlobalSkillsChars === 0) {
+      omittedCount = globalEntries.length;
+    } else {
+      const totalRawGlobalChars = globalEntries.reduce((sum, item) => sum + item.rawBlock.length + 1, 0);
+      if (globalEntries.length <= maxGlobalSkills && totalRawGlobalChars <= maxGlobalSkillsChars) {
+        for (const item of globalEntries) {
+          keptGlobalBlocks.push(item.rawBlock);
+        }
+      } else {
+        const ranked = globalEntries
+          .map((item, idx) => ({ item, idx, score: scoreGlobalSkill(item, contextTokens) }))
+          .sort((a, b) => {
+            if (b.score !== a.score) return b.score - a.score;
+            const nameCmp = a.item.name.localeCompare(b.item.name);
+            return nameCmp !== 0 ? nameCmp : a.idx - b.idx;
+          });
+        let usedChars = 0;
+        for (const { item } of ranked) {
+          if (keptGlobalBlocks.length >= maxGlobalSkills) {
+            omittedCount += 1;
+            continue;
+          }
+          const block = renderCompactedSkillBlock(item, maxDescChars);
+          if (usedChars + block.length + 1 > maxGlobalSkillsChars) {
+            omittedCount += 1;
+            continue;
+          }
+          keptGlobalBlocks.push(block);
+          usedChars += block.length + 1;
+        }
+      }
+    }
+
+    if (projectEntries.length === 0 && keptGlobalBlocks.length === 0) {
+      return { text: "", empty: true };
+    }
+
+    const innerBlocks = [
+      ...projectEntries.map((item) => item.rawBlock),
+      ...keptGlobalBlocks
+    ];
+    if (omittedCount > 0) {
+      innerBlocks.push(
+        `  <omitted_global_skills count="${omittedCount}" policy="${policy}">Global skills outside workspace omitted for cold-start context budget; inspect skill files only if directly relevant.</omitted_global_skills>`
+      );
+    }
+    const replacement = `<available_skills>\n${innerBlocks.join("\n")}\n</available_skills>`;
+    return {
+      text: blockText.replace(/<available_skills>[\s\S]*?<\/available_skills>/, replacement),
+      empty: false
+    };
+  };
+
+  if (/<skills>[\s\S]*?<\/skills>/.test(promptText)) {
+    const replaced = promptText.replace(/\n?<skills>([\s\S]*?)<\/skills>\n?/, (fullMatch) => {
+      const innerResult = transformAvailableSkills(fullMatch);
+      return innerResult.empty ? "\n\n" : innerResult.text;
+    });
+    return replaced.replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  return transformAvailableSkills(promptText).text;
+}
+
+/**
+ * 解析提示词或显式选项中实际声明的 active / deferred 工具集合。
+ *
+ * @param {string} promptText
+ * @param {{ activeTools?: Iterable<string>; deferredTools?: Iterable<string>; availableTools?: Iterable<string> }} [options]
+ * @returns {Set<string>}
+ */
+export function resolvePromptToolNames(promptText, options = {}) {
+  const names = new Set();
+  for (const list of [options.activeTools, options.deferredTools, options.availableTools]) {
+    if (!list) continue;
+    for (const item of list) {
+      if (typeof item === "string" && item.trim()) {
+        names.add(item.trim());
+      }
+    }
+  }
+
+  const text = typeof promptText === "string" ? promptText : "";
+  const toolsTagMatch = text.match(/<tools>([\s\S]*?)<\/tools>/i);
+  const availMatch = text.match(/Available tools:\s*\n([\s\S]*?)(?:\n\n|\nIn addition to|\nGuidelines:|\n<\/tools>|$)/i);
+  for (const snippet of [toolsTagMatch?.[1], availMatch?.[1]]) {
+    if (!snippet) continue;
+    for (const m of snippet.matchAll(/^\s*-\s*([a-z][a-z0-9_]*)(?=\s*(?::|$))/gm)) {
+      names.add(m[1]);
+    }
+  }
+
+  for (const m of text.matchAll(/(?:Specialty|Deferred) tools\s*\(([^)]+)\)/gi)) {
+    for (const rawPart of m[1].split(/[,/]/)) {
+      const token = rawPart.trim();
+      if (/^[a-z][a-z0-9_]*$/.test(token)) {
+        names.add(token);
+      }
+    }
+  }
+  return names;
+}
 
 /**
  * 去除系统提示词中上游默认 Pi 品牌前缀与 Pi documentation 文档段，
@@ -39,17 +316,56 @@ export function stripPiBranding(basePrompt) {
 }
 
 /**
- * 构建带 Equaxis 身份声明及可选可靠性控制块的确定性系统提示词。
+ * 构建带 Equaxis 身份声明、按真实可用工具条件裁剪的指令及冷启动 Skill 预算的系统提示词。
  */
-export function buildEquaxisSystemPrompt(basePrompt, { includeControls = true } = {}) {
+export function buildEquaxisSystemPrompt(
+  basePrompt,
+  {
+    includeControls = true,
+    cwd,
+    activeTools,
+    deferredTools,
+    availableTools,
+    globalSkillsPolicy,
+    maxGlobalSkills,
+    maxGlobalSkillsChars,
+    maxGlobalSkillDescChars
+  } = {}
+) {
   const raw = typeof basePrompt === "string" ? basePrompt : "";
   const sanitized = stripPiBranding(raw);
+  const compacted = compactColdStartSkillsSection(sanitized, {
+    cwd,
+    globalSkillsPolicy,
+    maxGlobalSkills,
+    maxGlobalSkillsChars,
+    maxGlobalSkillDescChars
+  });
   if (!includeControls) {
-    return sanitized;
+    return compacted;
   }
-  const controls = EQUAXIS_IDENTITY_AND_CONTROLS.trimStart();
-  if (sanitized.trim().length === 0) {
+
+  const toolNames = resolvePromptToolNames(compacted, {
+    activeTools,
+    deferredTools,
+    availableTools
+  });
+  const conditionalLines = [];
+  if (toolNames.has("tool_search")) {
+    conditionalLines.push(EQUAXIS_TOOL_CONTROL_LINES.tool_search);
+  }
+  if (toolNames.has("tool_schedule")) {
+    conditionalLines.push(EQUAXIS_TOOL_CONTROL_LINES.tool_schedule);
+  }
+
+  const baseControls = EQUAXIS_IDENTITY_AND_CONTROLS.trimStart();
+  const controls =
+    conditionalLines.length > 0
+      ? `${baseControls}${conditionalLines.join("\n")}\n`
+      : baseControls;
+
+  if (compacted.trim().length === 0) {
     return controls;
   }
-  return `${sanitized.replace(/\s+$/, "")}\n\n${controls}`;
+  return `${compacted.replace(/\s+$/, "")}\n\n${controls}`;
 }

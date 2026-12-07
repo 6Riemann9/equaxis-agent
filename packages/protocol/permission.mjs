@@ -78,9 +78,13 @@ export const ISOLATED_SANDBOX_BACKENDS = Object.freeze([
 
 export const PLAN_READ_ONLY_TOOLS = new Set([
   "read", "grep", "find", "ls", "ast_inspect", "tool_search", "tool_schedule",
-  "advisor_consult", "web_crawl", "search", "crawl", "scrape",
+  "settings_panel", "web_search", "advisor_consult", "web_crawl", "search", "crawl", "scrape",
   "code_graph_query", "wiki_search", "wiki_graph", "goal_status",
-  "todo_write", "task_update", "task_list", "lsp_query", "read_board", "swarm_wait"
+  "todo_write", "task_update", "task_list", "lsp_query", "read_board", "swarm_wait",
+  "skill_search", "skill_list", "ask_user",
+  "subagent_list", "subagent_check", "subagent_messages", "subagent_wait",
+  "companion_list_teammates", "companion_task_status", "companion_logs",
+  "companion_artifacts", "companion_backends", "companion_topology"
 ]);
 
 const SHELL_TOOL_NAMES = new Set(["bash", "powershell", "pwsh"]);
@@ -622,8 +626,9 @@ export function evaluateDesktopPermissionMode({
     const isReadOnlyAstRename = name === "ast_rename" && safeInput.apply !== true;
     const isReadOnlyMemory = name === "memory" && safeInput.command === "view";
     const isInMemoryLsp = (name === "lsp_probe" || name === "dap_probe") && safeInput.mode !== "process";
+    const isReadOnlySwarm = name === "swarm" && (safeInput.action === "status" || safeInput.action === "models" || safeInput.action === "diff");
 
-    if (PLAN_READ_ONLY_TOOLS.has(name) || isReadOnlyAstRename || isReadOnlyMemory || isInMemoryLsp) {
+    if (PLAN_READ_ONLY_TOOLS.has(name) || isReadOnlyAstRename || isReadOnlyMemory || isInMemoryLsp || isReadOnlySwarm) {
       return {
         allowed: true,
         decision: "allow",
@@ -645,7 +650,7 @@ export function evaluateDesktopPermissionMode({
   }
 
   const isFileWriteTool =
-    name === "write" || name === "edit" || (name === "ast_rename" && safeInput.apply === true);
+    name === "write" || name === "edit" || name === "multi_edit" || (name === "ast_rename" && safeInput.apply === true);
   const externalWriteNeedsApproval = Boolean(
     isFileWriteTool && isOutsideWorkspace && safeClass.reason !== "external edit root auto-approved"
   );

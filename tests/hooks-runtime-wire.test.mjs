@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import {
+  boundValueForHook,
   createRuntimeHooksBridge,
   sanitizeHookToolInput,
   summarizePromptText,
@@ -1069,4 +1070,99 @@ test("real --mode rpc --profile minimal subprocess maintains zero non-JSON stdou
   assertDesktopCompatibleLogEntry(rpcLogs[1]);
   assert.match(rpcLogs[0].stdout, /NOISY_HOOK_STDOUT_SessionStart/);
   assert.match(rpcLogs[1].stdout, /NOISY_HOOK_STDOUT_SessionShutdown/);
+});
+
+test("BUG-014: boundValueForHook 保留共享兄弟引用并仅对真环引用标记 [CIRCULAR]", () => {
+  const sharedLeaf = { command: "git status", target: "README.md" };
+  const bounded = boundValueForHook(
+    {
+      primary: sharedLeaf,
+      secondary: sharedLeaf,
+      list: [sharedLeaf, sharedLeaf]
+    },
+    400
+  );
+  assert.equal(bounded.primary.command, "git status");
+  assert.equal(bounded.secondary.command, "git status");
+  assert.equal(bounded.list[0].target, "README.md");
+  assert.equal(bounded.list[1].target, "README.md");
+  assert.notEqual(bounded.secondary, "[CIRCULAR]");
+
+  const cyclic = { label: "root" };
+  cyclic.self = cyclic;
+  const cyclicOut = boundValueForHook(cyclic, 400);
+  assert.equal(cyclicOut.label, "root");
+  assert.equal(cyclicOut.self, "[CIRCULAR]");
+});
+
+test("BUG-017: hooks-bridge 无匹配启用事件的生命周期走快速路径，跳过冗余信任检查与引擎调度", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-hooks-fastpath-"));
+  const homeDir = path.join(root, "home");
+  const workspace = path.join(root, "repo");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  saveHooksConfig(
+    workspace,
+    {
+      version: 1,
+      hooks: [
+        {
+          id: "post-only",
+          name: "PostOnly",
+          event: "PostToolUse",
+          enabled: true,
+          matcher: "read",
+          command: "mock-node",
+          args: ["post.mjs"],
+          onFailure: "warn"
+        }
+      ]
+    },
+    { scope: "project", homeDir }
+  );
+
+  let trustCalls = 0;
+  let spawnCalls = 0;
+  const bridge = createRuntimeHooksBridge({
+    cwd: workspace,
+    homeDir,
+    trustEvaluator: () => {
+      trustCalls += 1;
+      return { trusted: true, reason: "trusted" };
+    },
+    spawnImpl: () => {
+      spawnCalls += 1;
+      const proc = new EventEmitter();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.stdin = new PassThrough();
+      process.nextTick(() => proc.emit("close", 0, null));
+      return proc;
+    }
+  });
+
+  const pre1 = await bridge.runEvent("PreToolUse", { toolName: "read" });
+  assert.equal(pre1.executed, 0);
+  assert.equal(trustCalls, 1);
+  assert.equal(bridge.getStats().loads, 1);
+  assert.equal(bridge.getStats().runs, 0);
+
+  for (let i = 0; i < 20; i += 1) {
+    const preHit = await bridge.runEvent("PreToolUse", { toolName: "read" });
+    assert.equal(preHit.executed, 0);
+  }
+  assert.equal(trustCalls, 1, "unhooked PreToolUse fast path must not re-run trustEvaluator");
+  assert.equal(bridge.getStats().cacheHits, 20);
+  assert.equal(bridge.getStats().runs, 0);
+  assert.equal(spawnCalls, 0);
+
+  const post1 = await bridge.runEvent("PostToolUse", { toolName: "read" });
+  assert.equal(post1.executed, 1);
+  assert.equal(trustCalls, 2);
+  assert.equal(bridge.getStats().runs, 1);
+  assert.equal(spawnCalls, 1);
 });

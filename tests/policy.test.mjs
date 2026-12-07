@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PLAN_READ_ONLY_TOOLS, evaluateDesktopPermissionMode } from "#protocol/permission";
 import {
   RISK,
+  TOOL_CLASSIFIER_REGISTRY,
   classifyBash,
   classifyToolCall,
   containsSecretLikeInput,
@@ -430,4 +432,198 @@ test("shouldBlockForLimits enforces the high-risk ceiling only for high-risk cal
     "the high-risk ceiling must not block non-high-risk calls"
   );
   assert.equal(shouldBlockForLimits({ toolCallsThisTurn: 1, highRiskCallsThisTurn: 9 }, CONFIG, { risk: RISK.LOW }), null);
+});
+
+// ---------------------------------------------------------------------------
+// BUG-012 & BUG-025 regressions
+// ---------------------------------------------------------------------------
+
+test("BUG-012: TOOL_CLASSIFIER_REGISTRY covers all built-in tools, contracts.json tools, and PLAN_READ_ONLY_TOOLS", () => {
+  const ws = process.cwd();
+  const sampleInputs = {
+    read: { path: "src/policy.mjs" },
+    grep: { pattern: "classifyToolCall", path: "src" },
+    find: { pattern: "*.mjs", path: "src" },
+    ls: { path: "src" },
+    web_search: { query: "equaxis policy" },
+    tool_search: { query: "swarm" },
+    tool_schedule: { tasks: [] },
+    settings_panel: { action: "open" },
+    swarm: { action: "status" },
+    read_board: {},
+    swarm_wait: { since: 0 },
+    post_message: { text: "status update" },
+    multi_edit: { edits: [{ path: "src/demo.mjs", oldText: "a", newText: "b" }] },
+    todo_write: { todos: [] },
+    task_create: { title: "demo" },
+    task_update: { id: "t1", status: "done" },
+    task_list: {},
+    ask_user: { question: "continue?" }
+  };
+
+  for (const toolName of PLAN_READ_ONLY_TOOLS) {
+    assert.equal(
+      TOOL_CLASSIFIER_REGISTRY.has(toolName),
+      true,
+      `PLAN_READ_ONLY_TOOLS member "${toolName}" must be registered in TOOL_CLASSIFIER_REGISTRY`
+    );
+    const input = sampleInputs[toolName] ?? { path: "src/policy.mjs", query: "demo" };
+    const classified = classifyToolCall(toolName, input, CONFIG, ws);
+    assert.notEqual(
+      classified.ruleId,
+      "policy.unregistered_tool",
+      `${toolName} must not fall back to unregistered_tool`
+    );
+    const expectedRisk = toolName === "web_crawl" || toolName === "crawl" || toolName === "scrape"
+      ? RISK.MEDIUM
+      : RISK.LOW;
+    assert.equal(classified.risk, expectedRisk, `${toolName} should classify as ${expectedRisk}`);
+    assert.equal(classified.approval, false, `${toolName} should not require approval`);
+
+    const planEval = evaluateDesktopPermissionMode({
+      mode: "plan",
+      toolName,
+      input,
+      classification: classified,
+      sandboxed: false,
+      isOutsideWorkspace: false
+    });
+    assert.equal(planEval.allowed, true, `${toolName} must be allowed in Plan mode`);
+  }
+
+  const contractsDoc = JSON.parse(
+    fs.readFileSync(path.join(ws, ".pi", "extensions", "contracts.json"), "utf8")
+  );
+  const declaredExtensionTools = new Set();
+  for (const ext of Object.values(contractsDoc.extensions ?? {})) {
+    for (const cap of ext.provides ?? []) {
+      if (typeof cap === "string" && cap.startsWith("tool:")) {
+        declaredExtensionTools.add(cap.slice("tool:".length));
+      }
+    }
+  }
+  assert.ok(declaredExtensionTools.size >= 10);
+  for (const extTool of declaredExtensionTools) {
+    assert.equal(
+      TOOL_CLASSIFIER_REGISTRY.has(extTool),
+      true,
+      `contracts.json declared tool "${extTool}" must exist in TOOL_CLASSIFIER_REGISTRY`
+    );
+    const res = classifyToolCall(extTool, sampleInputs[extTool] ?? { action: "status", path: "src/policy.mjs" }, CONFIG, ws);
+    assert.notEqual(res.ruleId, "policy.unregistered_tool");
+  }
+
+  // Mutating tools stay blocked in Plan mode
+  for (const [mutTool, mutInput] of [
+    ["write", { path: "src/a.mjs", content: "1" }],
+    ["multi_edit", { edits: [{ path: "src/a.mjs", oldText: "a", newText: "b" }] }],
+    ["task_create", { title: "x" }],
+    ["swarm", { action: "add", name: "helper", brief: "help" }],
+    ["post_message", { text: "hi" }],
+    ["skill_install", { source: "https://example.com/skill" }]
+  ]) {
+    const cls = classifyToolCall(mutTool, mutInput, CONFIG, ws);
+    const planEval = evaluateDesktopPermissionMode({
+      mode: "plan",
+      toolName: mutTool,
+      input: mutInput,
+      classification: cls,
+      sandboxed: false,
+      isOutsideWorkspace: false
+    });
+    assert.equal(planEval.allowed, false, `mutating ${mutTool} must be denied in Plan mode`);
+  }
+
+  // Unknown external / MCP tools still require explicit policy
+  assert.equal(classifyToolCall("mcp__github__list_issues", {}, CONFIG, ws).ruleId, "policy.unregistered_tool");
+});
+
+test("BUG-025: blocks host credential reads and glob scans in Default and Auto modes without breaking benign searches", () => {
+  const ws = makeTempDir("equaxis-cred-ws-");
+  const fakeHome = makeTempDir("equaxis-cred-home-");
+  const piAgentDir = path.join(fakeHome, ".pi", "agent");
+  const skillsDir = path.join(piAgentDir, "skills", "demo");
+  fs.mkdirSync(skillsDir, { recursive: true });
+  fs.writeFileSync(path.join(piAgentDir, "auth.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(skillsDir, "SKILL.md"), "# Demo skill", "utf8");
+
+  const linkedCredDir = path.join(ws, "linked-pi-agent");
+  try {
+    fs.symlinkSync(piAgentDir, linkedCredDir, process.platform === "win32" ? "junction" : "dir");
+  } catch {
+    // ignore if symlink creation restricted
+  }
+
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevHome = process.env.HOME;
+  process.env.USERPROFILE = fakeHome;
+  process.env.HOME = fakeHome;
+
+  try {
+    const blockedCalls = [
+      ["bash", { command: "cat ~/.pi/agent/auth.json" }],
+      ["bash", { command: 'grep -rn "token" ~/.ssh/' }],
+      ["bash", { command: 'ls -la ~/.aws && head ~/.gnupg/secring.kbx' }],
+      ["bash", { command: 'cat "$HOME/.docker/config.json"' }],
+      ["powershell", { command: 'Get-Content $env:USERPROFILE\\.pi\\agent\\auth.json' }],
+      ["powershell", { command: 'Get-ChildItem -Recurse "$env:USERPROFILE\\.pi\\agent\\**\\*.json"' }],
+      ["pwsh", { command: "type %USERPROFILE%\\.pi\\agent\\auth.json" }],
+      ["pwsh", { command: '$p = "$env:USERPROFILE\\.pi\\agent"; Get-Content "$p\\auth.json"' }],
+      ["powershell", { command: "Get-Content src/a.js, ~/.pi/agent/auth.json" }],
+      ["read", { path: "~/.pi/agent/auth.json" }],
+      ["read", { path: "$env:USERPROFILE\\.pi\\agent\\auth.json" }],
+      ["read", { path: "%USERPROFILE%\\.ssh\\id_rsa" }],
+      ["read", { path: path.join(piAgentDir, "auth.json") }],
+      ["grep", { pattern: "token", path: path.join(piAgentDir, "**", "*.json") }],
+      ["find", { pattern: "*.json", path: "~/.pi/agent" }],
+      ["ls", { path: "~/.aws" }],
+      ["edit", { path: "~/.pi/agent/auth.json", oldText: "a", newText: "b" }],
+      ["multi_edit", { edits: [{ path: "~/.ssh/authorized_keys", oldText: "a", newText: "b" }] }],
+      ...(fs.existsSync(linkedCredDir) ? [["read", { path: path.join(linkedCredDir, "auth.json") }]] : [])
+    ];
+
+    for (const [toolName, input] of blockedCalls) {
+      const cls = classifyToolCall(toolName, input, CONFIG, ws);
+      assert.equal(cls.risk, RISK.BLOCKED, `expected BLOCKED for ${toolName} ${JSON.stringify(input)}, got ${cls.risk} (${cls.ruleId})`);
+      assert.equal(cls.ruleId, "policy.credential_path_blocked");
+
+      for (const mode of ["default", "auto"]) {
+        const res = evaluateDesktopPermissionMode({
+          mode,
+          toolName,
+          input,
+          classification: cls,
+          sandboxed: false,
+          isOutsideWorkspace: true
+        });
+        assert.equal(res.allowed, false, `${mode} mode must deny ${toolName} ${JSON.stringify(input)}`);
+      }
+    }
+
+    // Benign searches mentioning credential filenames as regex/pattern or reading workspace/skills files must NOT be blocked
+    const benignSearch1 = classifyToolCall("bash", { command: 'rg "auth.json" src/' }, CONFIG, ws);
+    assert.equal(benignSearch1.risk, RISK.LOW, `rg pattern search should remain LOW, got ${benignSearch1.reason}`);
+
+    const benignSearch2 = classifyToolCall("bash", { command: 'grep -rn ".ssh" docs/' }, CONFIG, ws);
+    assert.equal(benignSearch2.risk, RISK.LOW);
+
+    const benignSkillRead = classifyToolCall("read", { path: path.join(skillsDir, "SKILL.md") }, CONFIG, ws);
+    assert.equal(benignSkillRead.risk, RISK.LOW, "explicit non-glob skill SKILL.md read should stay allowed");
+
+    const benignInlineEnv = classifyToolCall(
+      "bash",
+      { command: 'node -e "console.log(require(\'fs\').readFileSync(\'.env\',\'utf8\'))"' },
+      CONFIG,
+      ws
+    );
+    assert.equal(benignInlineEnv.risk, RISK.HIGH);
+    assert.equal(benignInlineEnv.approval, true);
+  } finally {
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
 });

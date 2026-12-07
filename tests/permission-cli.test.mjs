@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { PERMISSION_MODES, projectReliabilityConfigForMode } from "#protocol/permission";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { initialHarnessState, stripEquaxisControlTags, updateMissionFromPrompt } from "../src/harness/session-state.mjs";
 import {
   buildModeSelectOptions,
   buildPlanConfirmationOptions,
@@ -345,9 +346,53 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
   assert.equal(allowedAgain, undefined);
 
   const events = getExtensionTelemetrySink("reliability", workspace)?.query() ?? [];
-  assert.ok(events.some((e) => e.event === "permission_mode_changed" && e.data?.mode === "plan"));
-  assert.ok(events.some((e) => e.event === "permission_mode_changed" && e.data?.mode === "acceptEdits"));
-  assert.ok(events.some((e) => e.event === "permission_mode_rejected"));
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "permission_mode_changed" &&
+        e.data?.kind === "policy" &&
+        e.data?.permissionMode === "plan" &&
+        e.data?.mode !== "plan"
+    )
+  );
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "permission_mode_changed" &&
+        e.data?.kind === "policy" &&
+        e.data?.permissionMode === "acceptEdits" &&
+        e.data?.mode !== "acceptEdits"
+    )
+  );
+  assert.ok(events.some((e) => e.event === "permission_mode_rejected" && e.data?.kind === "policy"));
+});
+
+test("BUG-018: stripEquaxisControlTags & updateMissionFromPrompt strip <equaxis_plan_mode> template before recording objective", () => {
+  const wrappedPrompt = [
+    "<equaxis_plan_mode>",
+    "You are currently in **Plan Mode** (strict read-only exploration).",
+    "Rules:",
+    "- Do NOT modify files.",
+    "</equaxis_plan_mode>",
+    "",
+    "User request:",
+    "请排查 src/policy.mjs 的凭据目录放行漏洞并修复"
+  ].join("\n");
+
+  assert.equal(
+    stripEquaxisControlTags(wrappedPrompt),
+    "请排查 src/policy.mjs 的凭据目录放行漏洞并修复"
+  );
+  assert.equal(stripEquaxisControlTags("<equaxis_plan_mode>unclosed control tag only"), "");
+
+  const state = initialHarnessState("enforce");
+  updateMissionFromPrompt(state, wrappedPrompt);
+  assert.equal(state.mission.objective, "请排查 src/policy.mjs 的凭据目录放行漏洞并修复");
+  assert.equal(state.mission.objective.includes("<equaxis_plan_mode>"), false);
+  assert.equal(state.mission.status, "active");
+
+  const plainUserRequest = "User request: keep explicit user prefix when no control tags present";
+  assert.equal(stripEquaxisControlTags(plainUserRequest), plainUserRequest);
 });
 
 test("reliability-harness.ts stays within <= 350 lines architecture gate", () => {

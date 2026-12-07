@@ -203,9 +203,29 @@ export function currentModelFromContext(ctx) {
   };
 }
 
+const EQUAXIS_CONTROL_BLOCK_RE = /<(equaxis_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const EQUAXIS_UNCLOSED_CONTROL_TAIL_RE = /<equaxis_[a-z0-9_]+\b[^>]*>[\s\S]*$/gi;
+
+/**
+ * 剥离 `<equaxis_*>` 内部控制注入块及随之附带的 `User request:` 包装前缀，还原干净的用户任务文本。
+ *
+ * @param {string} promptText
+ * @returns {string}
+ */
+export function stripEquaxisControlTags(promptText) {
+  const raw = String(promptText ?? "");
+  let cleaned = raw
+    .replace(EQUAXIS_CONTROL_BLOCK_RE, "\n")
+    .replace(EQUAXIS_UNCLOSED_CONTROL_TAIL_RE, "");
+  if (cleaned !== raw) {
+    cleaned = cleaned.replace(/^\s*User request:\s*/i, "");
+  }
+  return cleaned.trim();
+}
+
 export function updateMissionFromPrompt(state, promptText) {
   if (containsSecretLikeInput({ content: promptText })) return;
-  const objective = String(promptText ?? "").trim().slice(0, 160);
+  const objective = stripEquaxisControlTags(promptText).slice(0, 160);
   if (objective && objective !== state.mission.objective) {
     state.mission.objective = objective;
     state.mission.startedAt = new Date().toISOString();

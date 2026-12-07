@@ -31,7 +31,7 @@ function truncateText(text, maxChars) {
   };
 }
 
-function boundValueForHook(value, maxStringChars, depth = 0, seen = new WeakSet()) {
+export function boundValueForHook(value, maxStringChars, depth = 0, seen = new WeakSet()) {
   if (value === null || value === undefined) return value;
   if (typeof value === "string") {
     return value.length > maxStringChars ? `${value.slice(0, maxStringChars)}...[truncated]` : value;
@@ -40,17 +40,20 @@ function boundValueForHook(value, maxStringChars, depth = 0, seen = new WeakSet(
   if (depth >= 6) return "[MAX_DEPTH]";
   if (seen.has(value)) return "[CIRCULAR]";
   seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.slice(0, 32).map((item) => boundValueForHook(item, maxStringChars, depth + 1, seen));
+    }
 
-  if (Array.isArray(value)) {
-    return value.slice(0, 32).map((item) => boundValueForHook(item, maxStringChars, depth + 1, seen));
+    const out = {};
+    const entries = Object.entries(value).slice(0, 40);
+    for (const [key, item] of entries) {
+      out[key] = boundValueForHook(item, maxStringChars, depth + 1, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-
-  const out = {};
-  const entries = Object.entries(value).slice(0, 40);
-  for (const [key, item] of entries) {
-    out[key] = boundValueForHook(item, maxStringChars, depth + 1, seen);
-  }
-  return out;
 }
 
 /**
@@ -237,7 +240,10 @@ export function createRuntimeHooksBridge(options = {}) {
 
   let engine = null;
   let cachedSignature = null;
+  let cachedFilesSig = null;
+  let cachedSkipProject = false;
   let cachedHasEnabled = false;
+  let cachedEnabledEvents = new Set();
   let cachedError = null;
   let disposed = false;
   let lastProjectBlockedByTrust = false;
@@ -255,7 +261,10 @@ export function createRuntimeHooksBridge(options = {}) {
   function clearCachedEngine() {
     engine = null;
     cachedSignature = null;
+    cachedFilesSig = null;
+    cachedSkipProject = false;
     cachedHasEnabled = false;
+    cachedEnabledEvents = new Set();
     cachedError = null;
   }
 
@@ -326,6 +335,20 @@ export function createRuntimeHooksBridge(options = {}) {
       return { ready: false, error: null, projectHooksBlockedByTrust: false, paths };
     }
 
+    const filesSig = `${paths.globalPath}=${globalStat.sig}|${paths.projectPath}=${projectStat.sig}|${paths.logFile}`;
+
+    // 配置签名未变、未跳过项目钩子且当前事件无已启用规则时，跳过信任复检与引擎执行
+    if (
+      filesSig === cachedFilesSig &&
+      !cachedError &&
+      !cachedSkipProject &&
+      (!cachedHasEnabled || !cachedEnabledEvents.has(event))
+    ) {
+      stats.cacheHits += 1;
+      lastProjectBlockedByTrust = false;
+      return { ready: false, error: null, projectHooksBlockedByTrust: false, paths };
+    }
+
     let skipProject = false;
     if (projectStat.exists && requireWorkspaceTrust) {
       const trustRes = trustEvaluator(paths.cwd, {
@@ -339,14 +362,14 @@ export function createRuntimeHooksBridge(options = {}) {
     }
     lastProjectBlockedByTrust = skipProject;
 
-    const signature = `${paths.globalPath}=${globalStat.sig}|${paths.projectPath}=${projectStat.sig}|skipProject=${skipProject ? 1 : 0}|${paths.logFile}`;
+    const signature = `${filesSig}|skipProject=${skipProject ? 1 : 0}`;
     if (signature === cachedSignature) {
       stats.cacheHits += 1;
       if (skipProject) stats.trustBlockedLoads += 1;
       if (cachedError) {
         return { ready: false, error: cachedError, projectHooksBlockedByTrust: skipProject, paths };
       }
-      if (!cachedHasEnabled || !engine) {
+      if (!cachedHasEnabled || !engine || !cachedEnabledEvents.has(event)) {
         return { ready: false, error: null, projectHooksBlockedByTrust: skipProject, paths };
       }
       return { ready: true, error: null, projectHooksBlockedByTrust: skipProject, paths };
@@ -367,7 +390,10 @@ export function createRuntimeHooksBridge(options = {}) {
       const message = error instanceof Error ? error.message : String(error);
       engine = null;
       cachedSignature = signature;
+      cachedFilesSig = filesSig;
+      cachedSkipProject = skipProject;
       cachedHasEnabled = false;
+      cachedEnabledEvents = new Set();
       cachedError = message;
       if (typeof options.onError === "function") {
         try {
@@ -385,11 +411,16 @@ export function createRuntimeHooksBridge(options = {}) {
       return { ready: false, error: message, projectHooksBlockedByTrust: skipProject, paths };
     }
 
-    const hasEnabled = Array.isArray(loaded.hooks) && loaded.hooks.some((rule) => rule.enabled);
+    const enabledRules = Array.isArray(loaded.hooks) ? loaded.hooks.filter((rule) => rule.enabled) : [];
+    const enabledEvents = new Set(enabledRules.map((rule) => rule.event));
+    const hasEnabled = enabledRules.length > 0;
     if (!hasEnabled) {
       engine = null;
       cachedSignature = signature;
+      cachedFilesSig = filesSig;
+      cachedSkipProject = skipProject;
       cachedHasEnabled = false;
+      cachedEnabledEvents = enabledEvents;
       cachedError = null;
       return { ready: false, error: null, projectHooksBlockedByTrust: skipProject, paths };
     }
@@ -416,9 +447,12 @@ export function createRuntimeHooksBridge(options = {}) {
     }
 
     cachedSignature = signature;
+    cachedFilesSig = filesSig;
+    cachedSkipProject = skipProject;
     cachedHasEnabled = true;
+    cachedEnabledEvents = enabledEvents;
     cachedError = null;
-    return { ready: true, error: null, projectHooksBlockedByTrust: skipProject, paths };
+    return { ready: enabledEvents.has(event), error: null, projectHooksBlockedByTrust: skipProject, paths };
   }
 
   /**
