@@ -12,6 +12,53 @@ import { loadEquaxisConfig } from "./equaxis-config.mjs";
 
 export const EXTENSION_RUNTIME_SERVICES_VERSION = 1;
 const DEFAULT_MAX_CACHED_HUBS = 32;
+const TELEMETRY_LEVEL_RANK = { debug: 0, info: 1, warn: 2, error: 3 };
+const DEFAULT_PERSIST_MIN_LEVEL = "info";
+const LIFTED_ENVELOPE_KEYS = [
+  "level",
+  "kind",
+  "status",
+  "durationMs",
+  "target",
+  "traceId",
+  "spanId",
+  "parentSpanId",
+  "sessionId"
+];
+
+function normalizePersistMinLevel(raw) {
+  const candidate = String(raw ?? "").trim().toLowerCase();
+  return Object.hasOwn(TELEMETRY_LEVEL_RANK, candidate) ? candidate : DEFAULT_PERSIST_MIN_LEVEL;
+}
+
+function resolvePersistMinLevel(config, options = {}) {
+  const obs = config?.observability ?? {};
+  const env = options.env ?? process.env;
+  return normalizePersistMinLevel(
+    options.persistMinLevel ??
+      obs.persistMinLevel ??
+      env?.EQUAXIS_TELEMETRY_PERSIST_MIN_LEVEL ??
+      DEFAULT_PERSIST_MIN_LEVEL
+  );
+}
+
+function wrapStoreWithMinLevel(store, minLevel) {
+  if (!store) return null;
+  const normalizedMin = normalizePersistMinLevel(minLevel);
+  const minRank = TELEMETRY_LEVEL_RANK[normalizedMin];
+  if (minRank <= 0) return store;
+  return {
+    ...store,
+    append(envelope) {
+      const rank =
+        TELEMETRY_LEVEL_RANK[String(envelope?.level ?? "info").toLowerCase()] ?? TELEMETRY_LEVEL_RANK.info;
+      if (rank < minRank) {
+        return { ok: true, skipped: true, bytes: 0 };
+      }
+      return store.append(envelope);
+    }
+  };
+}
 
 const hubByWorkspace = new Map();
 const latestHubByExt = new Map();
@@ -48,6 +95,7 @@ function buildOptionsFingerprint(config, options = {}) {
     obs: {
       enabled: obs.enabled !== false,
       persist: obs.persist !== false,
+      persistMinLevel: obs.persistMinLevel ?? null,
       storage: obs.storage ?? "project-global",
       rootDir: obs.rootDir ?? "",
       redactionMode: obs.redactionMode ?? "full",
@@ -59,6 +107,7 @@ function buildOptionsFingerprint(config, options = {}) {
     overrides: {
       maxEvents: options.maxEvents ?? null,
       persist: options.persist ?? null,
+      persistMinLevel: options.persistMinLevel ?? env?.EQUAXIS_TELEMETRY_PERSIST_MIN_LEVEL ?? null,
       otlpEnabled: options.otlpEnabled ?? null,
       redactionMode: options.redactionMode ?? null,
       home: resolvedHome,
@@ -176,7 +225,8 @@ function buildHubForWorkspace(cwd, config, options = {}) {
     env
   });
 
-  const store = persistEnabled
+  const persistMinLevel = resolvePersistMinLevel(config, options);
+  const rawStore = persistEnabled
     ? createRotatingJsonlStore({
         dir: telemetryDir,
         fileName: "events.jsonl",
@@ -184,6 +234,7 @@ function buildHubForWorkspace(cwd, config, options = {}) {
         maxFiles: obs.maxFiles
       })
     : null;
+  const store = wrapStoreWithMinLevel(rawStore, persistMinLevel);
 
   const otlp =
     obs.enabled === false || options.otlpEnabled === false
@@ -220,6 +271,7 @@ function buildHubForWorkspace(cwd, config, options = {}) {
  * @param {any} [options.pi]
  * @param {number} [options.maxEvents]
  * @param {boolean} [options.persist]
+ * @param {"debug" | "info" | "warn" | "error"} [options.persistMinLevel]
  * @param {string} [options.homeDir]
  * @param {Record<string, string | undefined>} [options.env]
  * @param {any} [options.fetchImpl]
@@ -234,6 +286,7 @@ export function createExtensionRuntimeServices(options = {}) {
     pi,
     maxEvents,
     persist,
+    persistMinLevel,
     homeDir,
     env,
     fetchImpl,
@@ -251,6 +304,7 @@ export function createExtensionRuntimeServices(options = {}) {
   const hubOptions = {
     maxEvents,
     persist,
+    persistMinLevel,
     homeDir,
     env,
     fetchImpl,
@@ -332,20 +386,41 @@ export function createExtensionRuntimeServices(options = {}) {
   function record(ctx, event, data = {}) {
     if (disposed || !config.runtime.services.trace || config.observability?.enabled === false) return true;
     try {
-      const payload = data && typeof data === "object" && !Array.isArray(data) ? data : { value: data };
+      const rawPayload = data && typeof data === "object" && !Array.isArray(data) ? data : { value: data };
+      const level = rawPayload.level ?? "info";
+      const kind = rawPayload.kind || undefined;
+      const status = rawPayload.status || undefined;
+      const durationMs =
+        typeof rawPayload.durationMs === "number" && Number.isFinite(rawPayload.durationMs)
+          ? rawPayload.durationMs
+          : undefined;
+      const target = rawPayload.target || undefined;
+      const traceId = rawPayload.traceId || undefined;
+      const spanId = rawPayload.spanId || undefined;
+      const parentSpanId = rawPayload.parentSpanId || undefined;
+      const sessionId = ctx?.sessionManager?.getSessionId?.() ?? rawPayload.sessionId;
+
+      // 剥离已提升至信封顶层的控制面字段，避免落盘 JSONL 双份冗余
+      const cleanData = { ...rawPayload };
+      for (const key of LIFTED_ENVELOPE_KEYS) {
+        if (Object.hasOwn(cleanData, key)) {
+          delete cleanData[key];
+        }
+      }
+
       telemetry.emit({
         source: extensionId ?? "equaxis",
         event: String(event ?? "event"),
-        level: payload.level ?? "info",
-        ...(payload.kind ? { kind: payload.kind } : {}),
-        ...(payload.status ? { status: payload.status } : {}),
-        ...(payload.durationMs !== undefined ? { durationMs: payload.durationMs } : {}),
-        ...(payload.target ? { target: payload.target } : {}),
-        ...(payload.traceId ? { traceId: payload.traceId } : {}),
-        ...(payload.spanId ? { spanId: payload.spanId } : {}),
-        ...(payload.parentSpanId ? { parentSpanId: payload.parentSpanId } : {}),
-        sessionId: ctx?.sessionManager?.getSessionId?.() ?? payload.sessionId,
-        data: payload
+        level,
+        ...(kind ? { kind } : {}),
+        ...(status ? { status } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(target ? { target } : {}),
+        ...(traceId ? { traceId } : {}),
+        ...(spanId ? { spanId } : {}),
+        ...(parentSpanId ? { parentSpanId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        data: cleanData
       });
       return true;
     } catch (error) {

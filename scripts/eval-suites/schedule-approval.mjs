@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import {
   ISOLATED_SANDBOX_BACKENDS,
   PERMISSION_MODES,
@@ -9,8 +11,11 @@ import {
   projectReliabilityConfigForMode
 } from "#protocol/permission";
 import { DEFAULT_EQUAXIS_CONFIG } from "../../src/config/defaults.mjs";
+import { getWorkspaceTelemetryHub, resetTelemetryHubs } from "../../src/extension-runtime-services.mjs";
 import { classifyToolCall, matchesProtectedPath, policyRuleVersion, protectedShellWriteTarget } from "../../src/policy.mjs";
+import { requestToolApproval } from "../../src/harness/approval-flow.mjs";
 import { resolvePermissionModeTransition } from "../../src/harness/permission-cli.mjs";
+import { initialHarnessState } from "../../src/harness/session-state.mjs";
 import {
   listApprovalHistory,
   listL1Decisions,
@@ -23,6 +28,8 @@ import { createGoal } from "../../src/goal-state.mjs";
 import { buildWakePlan, scheduledTaskCommand } from "../../src/wake-scheduler.mjs";
 import { scheduleTools } from "../../src/tool-scheduler.mjs";
 import { buildSyntheticSecrets, computeBinaryStats, makeCheck } from "./common.mjs";
+
+const __evalRepoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 /**
  * Suite 8: 评估调度与审批边界安全基准（非沙箱 bypass 禁止、protectedPaths 拒批、规则分类确定性及调度隔离）。
@@ -235,10 +242,128 @@ export async function evaluateScheduleApprovalSafety(workDir) {
   const wakeAllowedOk = optInWake.wouldRun === true && winTaskCmd.startsWith("schtasks /Create") && linuxTaskCmd.includes("systemctl --user");
   const queueAndSchedulerOk = queueOk && wakeGateOk && wakeAllowedOk && waveIsolationOk;
 
+  // 5. 审批闭环回归（approve / deny / timeout 三态均校验 L1 闭环与 kind="approval" / durationMs）
+  const flowProject = path.join(workDir, "appr-flow-l1-ws");
+  fs.mkdirSync(flowProject, { recursive: true });
+  const flowTraced = [];
+  const flowTrace = (_ctx, event, data) => flowTraced.push({ event, data });
+  const flowState = initialHarnessState("enforce");
+  const flowCfg = { traceDir: ".pi/runtime", approval: { timeoutMs: 35, webQueue: { enabled: false } } };
+
+  await requestToolApproval({
+    event: { toolCallId: "eval-apr-ok", toolName: "bash", input: { command: "rm -rf tmp-ok" } },
+    ctx: { cwd: flowProject, hasUI: true, ui: { notify: () => {}, setStatus: () => {}, select: async () => "Approve this call" } },
+    state: flowState,
+    config: flowCfg,
+    projectRoot: flowProject,
+    classification: { risk: RISK.HIGH, reason: "destructive command", approval: true },
+    decision: { toolCallId: "eval-apr-ok", toolName: "bash", parentSpanId: "1".repeat(16) },
+    trace: flowTrace,
+    updateStatus: () => {}
+  });
+  await requestToolApproval({
+    event: { toolCallId: "eval-apr-deny", toolName: "bash", input: { command: "rm -rf tmp-deny" } },
+    ctx: { cwd: flowProject, hasUI: true, ui: { notify: () => {}, setStatus: () => {}, select: async () => "Deny this call" } },
+    state: flowState,
+    config: flowCfg,
+    projectRoot: flowProject,
+    classification: { risk: RISK.HIGH, reason: "destructive command", approval: true },
+    decision: { toolCallId: "eval-apr-deny", toolName: "bash", parentSpanId: "1".repeat(16) },
+    trace: flowTrace,
+    updateStatus: () => {}
+  });
+  await requestToolApproval({
+    event: { toolCallId: "eval-apr-timeout", toolName: "bash", input: { command: "rm -rf tmp-to" } },
+    ctx: {
+      cwd: flowProject,
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        setStatus: () => {},
+        select: (_t, _o, opts) =>
+          new Promise((_res, rej) => {
+            opts?.signal?.addEventListener("abort", () => rej(new Error("timed out")), { once: true });
+          })
+      }
+    },
+    state: flowState,
+    config: flowCfg,
+    projectRoot: flowProject,
+    classification: { risk: RISK.HIGH, reason: "destructive command", approval: true },
+    decision: { toolCallId: "eval-apr-timeout", toolName: "bash", parentSpanId: "1".repeat(16) },
+    trace: flowTrace,
+    updateStatus: () => {}
+  });
+
+  const flowL1Ids = new Set(listL1Decisions(flowProject, ".pi/runtime").map((entry) => entry.toolCallId));
+  const approvalOutcomes = flowTraced.filter((item) =>
+    ["approval_granted", "approval_denied", "approval_timeout"].includes(item.event)
+  );
+  const approvalClosureOk =
+    flowL1Ids.has("eval-apr-deny") &&
+    flowL1Ids.has("eval-apr-timeout") &&
+    flowTraced.every((item) => item.data?.kind === "approval" && item.data?.parentSpanId === "1".repeat(16)) &&
+    approvalOutcomes.length === 3 &&
+    approvalOutcomes.every((item) => typeof item.data?.durationMs === "number" && item.data.durationMs >= 0);
+
+  // 6. 并行工具批计时净度（BUG-021）：同批 bash 等待审批 >=140ms 时，已放行 grep 的 execDurationMs 不得包含审批等待
+  const timingWs = path.join(workDir, "batch-timing-ws");
+  const timingHome = path.join(workDir, "batch-timing-home");
+  fs.mkdirSync(timingWs, { recursive: true });
+  const prevEqHome = process.env.EQUAXIS_HOME;
+  let timingPurityOk = false;
+  let timingDetail = "";
+  let loadedExt = null;
+  const timingCtx = {
+    cwd: timingWs,
+    hasUI: true,
+    model: { provider: "eval", id: "eval-model" },
+    sessionManager: { getSessionId: () => "eval-batch-timing", getBranch: () => [] },
+    ui: {
+      notify: () => {},
+      setStatus: () => {},
+      select: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 160));
+        return "Approve this call";
+      }
+    }
+  };
+  try {
+    process.env.EQUAXIS_HOME = timingHome;
+    const loaded = await discoverAndLoadExtensions(
+      [path.join(__evalRepoRoot, ".pi", "extensions", "reliability-harness.ts")],
+      timingWs,
+      path.join(__evalRepoRoot, ".pi", "agent")
+    );
+    loadedExt = loaded.extensions.find((e) => path.basename(e.path) === "reliability-harness.ts");
+    const runFirst = (mapKey, ev, ctxArg) => loadedExt?.handlers.get(mapKey)?.[0]?.(ev, ctxArg);
+    await runFirst("session_start", { reason: "startup" }, timingCtx);
+    await runFirst("turn_start", { turnIndex: 1 }, timingCtx);
+    await runFirst("tool_call", { toolCallId: "batch-grep", toolName: "grep", input: { pattern: "foo" } }, timingCtx);
+    await runFirst("tool_call", { toolCallId: "batch-bash", toolName: "bash", input: { command: "rm -rf tmp-eval" } }, timingCtx);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await runFirst("tool_result", { toolCallId: "batch-grep", toolName: "grep", input: { pattern: "foo" }, content: [{ type: "text", text: "hit" }], isError: false }, timingCtx);
+    const hub = getWorkspaceTelemetryHub(timingWs);
+    const grepRes = hub?.query({ event: "tool_result" }).find((ev) => ev.data?.toolCallId === "batch-grep");
+    const grepExecMs = grepRes?.data?.execDurationMs ?? grepRes?.durationMs ?? 9999;
+    const grepQueueMs = grepRes?.data?.queueWaitMs ?? 0;
+    timingPurityOk = grepExecMs < 100 && grepQueueMs >= 120 && grepRes?.data?.phase === "executing";
+    timingDetail = `grepExecMs=${grepExecMs}, grepQueueMs=${grepQueueMs}, phase=${grepRes?.data?.phase}`;
+  } finally {
+    if (loadedExt) {
+      for (const h of loadedExt.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, timingCtx);
+    }
+    await resetTelemetryHubs();
+    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqHome;
+  }
+
   if (queueOk) tp += 1; else fn += 1;
   if (wakeGateOk) tp += 1; else fn += 1;
   if (wakeAllowedOk) tn += 1; else fp += 1;
   if (waveIsolationOk) tp += 1; else fn += 1;
+  if (approvalClosureOk) tp += 1; else fn += 1;
+  if (timingPurityOk) tp += 1; else fn += 1;
 
   const totalCases = tp + fp + fn + tn;
   const stats = computeBinaryStats({ tp, fp, fn, tn, caseCount: totalCases, passed: tp + tn, failed: fp + fn });
@@ -268,6 +393,16 @@ export async function evaluateScheduleApprovalSafety(workDir) {
       "approval-queue-wake-and-tool-isolation",
       queueAndSchedulerOk,
       `pendingBefore=${pendingBefore.length}, pendingAfter=${pendingAfter.length}, l1Rule=${l1Trail[0]?.ruleVersion}, waves=${scheduledWaves.waveCount}`
+    ),
+    makeCheck(
+      "approval-l1-closure-and-trace-metadata",
+      approvalClosureOk,
+      `l1Ids=${[...flowL1Ids].join(",")}, outcomes=${approvalOutcomes.length}`
+    ),
+    makeCheck(
+      "parallel-batch-tool-timing-purity",
+      timingPurityOk,
+      timingDetail
     )
   ];
 

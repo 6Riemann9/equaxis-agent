@@ -62,15 +62,27 @@ export function createPrefixTracker({ windowSize = 10 } = {}) {
   function snapshot(prompt) {
     const current = String(prompt ?? "");
     const stats = stablePrefixStats(lastPrompt, current);
+    const isBaseline = stats.prevLength === 0;
     lastPrompt = current;
-    ring.push({ at: new Date().toISOString(), length: current.length, commonPrefixLength: stats.commonPrefixLength, stableRatio: stats.stableRatio });
-    if (ring.length > size) ring.shift();
+
+    if (!isBaseline) {
+      ring.push({
+        at: new Date().toISOString(),
+        length: current.length,
+        commonPrefixLength: stats.commonPrefixLength,
+        stableRatio: stats.stableRatio
+      });
+      if (ring.length > size) ring.shift();
+    }
+
     const ratios = ring.map((entry) => entry.stableRatio);
     return {
       ...stats,
+      stableRatio: isBaseline ? null : stats.stableRatio,
+      isBaseline,
       window: ring.length,
-      minStableRatio: ratios.length ? Math.min(...ratios) : 0,
-      avgStableRatio: ratios.length ? ratios.reduce((sum, value) => sum + value, 0) / ratios.length : 0
+      minStableRatio: ratios.length ? Math.min(...ratios) : null,
+      avgStableRatio: ratios.length ? ratios.reduce((sum, value) => sum + value, 0) / ratios.length : null
     };
   }
 

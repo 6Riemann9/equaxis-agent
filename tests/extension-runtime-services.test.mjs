@@ -155,3 +155,75 @@ test("TelemetryHub keys by optionsFingerprint, ref-counts dispose(), and evicts 
   await w2.dispose();
   await w3.dispose();
 });
+
+test("record() strips lifted envelope keys from data and defaults persistMinLevel to info", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-rt-hygiene-"));
+  const homeDir = path.join(root, ".equaxis-home");
+  t.after(async () => {
+    await resetTelemetryHubs();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const svcDefault = createExtensionRuntimeServices({ cwd: root, extensionId: "hygiene", homeDir });
+  svcDefault.trace.record(context("sess-hyg"), "debug_probe", {
+    level: "debug",
+    kind: "tool",
+    status: "ok",
+    durationMs: 12,
+    target: "read",
+    traceId: "a".repeat(32),
+    spanId: "b".repeat(16),
+    parentSpanId: "c".repeat(16),
+    sessionId: "sess-hyg",
+    toolName: "read",
+    note: "kept-in-data"
+  });
+  svcDefault.trace.record(context("sess-hyg"), "tool_result", {
+    level: "info",
+    kind: "tool",
+    status: "ok",
+    durationMs: 25,
+    target: "read",
+    traceId: "a".repeat(32),
+    spanId: "d".repeat(16),
+    parentSpanId: "c".repeat(16),
+    sessionId: "sess-hyg",
+    toolName: "read"
+  });
+
+  const inMem = svcDefault.telemetry.query();
+  assert.equal(inMem.length, 2, "debug + info events must both exist in in-memory ring buffer");
+  const diskLines = fs
+    .readFileSync(svcDefault.paths.telemetryFile, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  assert.equal(diskLines.length, 1, "default persistMinLevel=info must skip persisting debug noise to events.jsonl");
+  assert.equal(diskLines[0].event, "tool_result");
+  assert.equal(diskLines[0].durationMs, 25);
+  assert.equal(diskLines[0].status, "ok");
+  for (const lifted of ["level", "kind", "status", "durationMs", "target", "traceId", "spanId", "parentSpanId", "sessionId"]) {
+    assert.equal(Object.hasOwn(diskLines[0].data, lifted), false, `data must not duplicate lifted envelope key ${lifted}`);
+  }
+  assert.equal(diskLines[0].data.toolName, "read");
+  await svcDefault.dispose();
+
+  // persistMinLevel="debug" 允许按需放行 debug 落盘且生成独立指纹 Hub
+  const rootDbg = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-rt-dbg-"));
+  t.after(() => fs.rmSync(rootDbg, { recursive: true, force: true }));
+  const svcDebug = createExtensionRuntimeServices({
+    cwd: rootDbg,
+    extensionId: "hygiene-dbg",
+    homeDir,
+    persistMinLevel: "debug"
+  });
+  svcDebug.trace.record(context("sess-dbg"), "debug_probe", { level: "debug", step: 1 });
+  const dbgLines = fs
+    .readFileSync(svcDebug.paths.telemetryFile, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean);
+  assert.equal(dbgLines.length, 1);
+  await svcDebug.dispose();
+});

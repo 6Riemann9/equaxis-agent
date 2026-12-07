@@ -336,6 +336,9 @@ export function collectRepoCoverageLcov({ repoRoot = DEFAULT_REPO_ROOT, lcovOutP
         "--test",
         "--experimental-test-coverage",
         "--test-coverage-exclude=tests/**",
+        // Node 24 + Windows 下仅配置 file destination 的 lcov reporter 时可能异常返回 1，显式挂载 stdout 轻量 reporter
+        "--test-reporter=dot",
+        "--test-reporter-destination=stdout",
         "--test-reporter=lcov",
         `--test-reporter-destination=${lcovDest}`,
         ...testFiles

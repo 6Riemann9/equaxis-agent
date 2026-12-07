@@ -5,6 +5,8 @@ const BLOCKED_EVENTS = new Set([
   "loop_stop_triggered",
   "approval_denied",
   "approval_denied_rephrase",
+  "approval_timeout",
+  "approval_cancelled",
   "tool_validation_failed",
   "fork_blocked"
 ]);
@@ -46,6 +48,8 @@ export function computeMetricsSnapshot(events = [], { diagnostics = {}, redactio
   const snap = createEmptyMetricsSnapshot();
   const latencies = [];
   const toolOutcomesByCallId = new Map();
+  const blockedToolCallIds = new Set();
+  const abortedToolCallIds = new Set();
   const anonymousToolOutcomes = [];
   const sessionCumulative = new Map();
   const incrementalUsage = {
@@ -75,23 +79,30 @@ export function computeMetricsSnapshot(events = [], { diagnostics = {}, redactio
     const src = String(item.source ?? "unknown");
     snap.bySource[src] = (snap.bySource[src] ?? 0) + 1;
 
+    const data = item.data && typeof item.data === "object" ? item.data : {};
+    const callId = typeof data.toolCallId === "string" && data.toolCallId.trim() ? data.toolCallId.trim() : null;
+
     if (lvl === "error") snap.errorCount += 1;
     if (item.status === "blocked" || BLOCKED_EVENTS.has(item.event)) {
       snap.blockedCount += 1;
+      if (callId) {
+        blockedToolCallIds.add(callId);
+      }
     }
 
-    const data = item.data && typeof item.data === "object" ? item.data : {};
-
-    // 工具结果聚合（按 toolCallId 去重，避免 tool_result 与 tool_execution_end/tool_exec_end 重复计数）
+    // 工具结果聚合（按 toolCallId 去重；被策略/审批拦截的 toolCallId 仅计入 blockedCount，合法中止不计入 toolErrors）
     if (
       item.event === "tool_result" ||
       (item.kind === "tool" && (item.event === "tool_execution_end" || item.event === "tool_exec_end"))
     ) {
       const toolName = String(data.toolName ?? item.target ?? "unknown");
-      const isError = Boolean(data.isError ?? item.status === "error");
+      const isAborted = Boolean(data.aborted) || Boolean(callId && abortedToolCallIds.has(callId));
+      if (data.aborted && callId) {
+        abortedToolCallIds.add(callId);
+      }
+      const isError = isAborted ? false : Boolean(data.isError ?? item.status === "error");
       const rawLat = item.durationMs ?? data.durationMs;
       const durationMs = typeof rawLat === "number" && Number.isFinite(rawLat) && rawLat >= 0 ? rawLat : null;
-      const callId = typeof data.toolCallId === "string" && data.toolCallId.trim() ? data.toolCallId.trim() : null;
       const priority = item.event === "tool_result" ? 2 : 1;
 
       if (callId) {
@@ -146,15 +157,32 @@ export function computeMetricsSnapshot(events = [], { diagnostics = {}, redactio
       }
     }
 
-    // Prefix 稳定度聚合
+    // Prefix 稳定度聚合（排除第 0 轮冷启动基线与 null 值，避免 Number(null)===0 虚低均值与最小值）
     if (item.event === "prefix_stability" || item.kind === "prefix") {
-      const ratio = Number(data.stableRatio);
-      if (Number.isFinite(ratio) && ratio >= 0 && ratio <= 1) {
-        prefixCount += 1;
-        prefixSum += ratio;
-        prefixMin = prefixMin === null ? ratio : Math.min(prefixMin, ratio);
-        prefixLast = ratio;
+      const isColdBaseline =
+        data.isBaseline === true ||
+        data.stableRatio === null ||
+        data.stableRatio === undefined ||
+        (data.prevLength === 0 && Number(data.commonPrefixLength ?? 0) === 0 && Number(data.stableRatio) === 0);
+      if (!isColdBaseline && typeof data.stableRatio === "number" && Number.isFinite(data.stableRatio)) {
+        const ratio = data.stableRatio;
+        if (ratio >= 0 && ratio <= 1) {
+          prefixCount += 1;
+          prefixSum += ratio;
+          prefixMin = prefixMin === null ? ratio : Math.min(prefixMin, ratio);
+          prefixLast = ratio;
+        }
       }
+    }
+  }
+
+  // 已被拒批/策略拦截的 toolCallId 排除出 toolCalls / toolErrors / toolSuccessRate，避免后续 tool_exec_end 重复污损指标
+  for (const blockedCallId of blockedToolCallIds) {
+    toolOutcomesByCallId.delete(blockedCallId);
+  }
+  for (const [callId, outcome] of toolOutcomesByCallId.entries()) {
+    if (abortedToolCallIds.has(callId)) {
+      outcome.isError = false;
     }
   }
 

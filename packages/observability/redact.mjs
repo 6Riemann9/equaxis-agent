@@ -56,24 +56,29 @@ function redactRecursive(value, depth, seen, mode, stats, structuralKey = false)
   if (seen.has(value)) return "[CIRCULAR]";
   seen.add(value);
 
-  if (Array.isArray(value)) {
-    return value.map((item) => redactRecursive(item, depth + 1, seen, mode, stats, structuralKey));
-  }
-
-  const clean = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (mode !== "disabled" && SENSITIVE_KEY_RE.test(key) && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(key)) {
-      recordHit(stats, "sensitive_key");
-      clean[key] =
-        mode === "preview" && typeof item === "string"
-          ? previewSecret(item, "sensitive_key")
-          : "[REDACTED]";
-    } else {
-      const isStructural = STRUCTURAL_METADATA_KEYS.has(key);
-      clean[key] = redactRecursive(item, depth + 1, seen, mode, stats, isStructural);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactRecursive(item, depth + 1, seen, mode, stats, structuralKey));
     }
+
+    const clean = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (mode !== "disabled" && SENSITIVE_KEY_RE.test(key) && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(key)) {
+        recordHit(stats, "sensitive_key");
+        clean[key] =
+          mode === "preview" && typeof item === "string"
+            ? previewSecret(item, "sensitive_key")
+            : "[REDACTED]";
+      } else {
+        const isStructural = STRUCTURAL_METADATA_KEYS.has(key);
+        clean[key] = redactRecursive(item, depth + 1, seen, mode, stats, isStructural);
+      }
+    }
+    return clean;
+  } finally {
+    // 离开当前路径节点时从祖先集合退栈，避免无环共享引用（DAG）误报 "[CIRCULAR]"
+    seen.delete(value);
   }
-  return clean;
 }
 
 /**
