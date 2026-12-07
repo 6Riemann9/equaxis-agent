@@ -8,6 +8,7 @@ pub(super) const TOKEN_QUERY: u32 = 0x0008;
 pub(super) const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
 pub(super) const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
 pub(super) const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+pub(super) const TOKEN_USER_CLASS: u32 = 1;
 pub(super) const TOKEN_GROUPS_CLASS: u32 = 2;
 pub(super) const TOKEN_DEFAULT_DACL_CLASS: u32 = 6;
 pub(super) const TOKEN_LINKED_TOKEN_CLASS: u32 = 19;
@@ -340,6 +341,7 @@ extern "system" {
         lp_wide_char_str: *mut u16,
         cch_wide_char: i32,
     ) -> i32;
+    pub(super) fn IsDBCSLeadByteEx(code_page: u32, test_char: u8) -> i32;
     pub(super) fn CreateJobObjectW(
         lp_job_attributes: *const SecurityAttributes,
         lp_name: *const u16,

@@ -9,6 +9,7 @@ import {
   resolveProtectedTargets
 } from "./os-backends.mjs";
 import { killProcessTree, spawnTracked } from "./process-tree.mjs";
+import { createManagedStreamDecoder } from "./spawn-managed.mjs";
 
 function resolvePosix(target) {
   const normalized = String(target).replaceAll("\\", "/");
@@ -212,16 +213,25 @@ export function createContainerSession({
         else signal.addEventListener("abort", onAbort, { once: true });
       }
 
+      const stdoutDecoder = createManagedStreamDecoder({ platform: "linux" });
+      const stderrDecoder = createManagedStreamDecoder({ platform: "linux" });
+
       child.stdout?.on?.("data", (chunk) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-        stdout += buf.toString("utf8");
-        if (typeof onData === "function") onData(buf);
+        const decoded = stdoutDecoder.write(buf);
+        if (decoded) {
+          stdout += decoded;
+          if (typeof onData === "function") onData(Buffer.from(decoded, "utf8"));
+        }
       });
 
       child.stderr?.on?.("data", (chunk) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-        stderr += buf.toString("utf8");
-        if (typeof onData === "function") onData(buf);
+        const decoded = stderrDecoder.write(buf);
+        if (decoded) {
+          stderr += decoded;
+          if (typeof onData === "function") onData(Buffer.from(decoded, "utf8"));
+        }
       });
 
       child.once?.("error", (err) => {
@@ -234,6 +244,16 @@ export function createContainerSession({
       child.once?.("close", (code, sig) => {
         if (settled) return;
         settled = true;
+        const outTail = stdoutDecoder.end();
+        if (outTail) {
+          stdout += outTail;
+          if (typeof onData === "function") onData(Buffer.from(outTail, "utf8"));
+        }
+        const errTail = stderrDecoder.end();
+        if (errTail) {
+          stderr += errTail;
+          if (typeof onData === "function") onData(Buffer.from(errTail, "utf8"));
+        }
         cleanupListeners();
         resolve({
           exitCode: typeof code === "number" ? code : 1,
