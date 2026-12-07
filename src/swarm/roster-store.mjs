@@ -290,6 +290,38 @@ export function createRosterStore({
     return roster.members[cleanMember.name];
   }
 
+  function removeMember(name) {
+    load();
+    const target = String(name ?? "");
+    if (!target || target === "coordinator") {
+      throw new Error('Cannot remove "coordinator" from roster');
+    }
+    if (!Object.hasOwn(roster.members, target)) return false;
+    delete roster.members[target];
+    saveRoster();
+    return true;
+  }
+
+  function restoreMember(name, previousRecord = null) {
+    load();
+    const target = String(name ?? "");
+    if (!target || target === "coordinator") {
+      throw new Error('Cannot restore "coordinator" in roster');
+    }
+    if (previousRecord && typeof previousRecord === "object") {
+      roster.members[target] = {
+        ...previousRecord,
+        pendingMentions: Array.isArray(previousRecord.pendingMentions)
+          ? [...previousRecord.pendingMentions]
+          : []
+      };
+      saveRoster();
+      return roster.members[target];
+    }
+    removeMember(target);
+    return null;
+  }
+
   function setMemberState(name, nextState, patch = {}) {
     if (!SWARM_WORKER_STATES.includes(nextState)) throw new Error(`Invalid swarm member state: "${nextState}"`);
     const existing = getMember(name);
@@ -395,6 +427,7 @@ export function createRosterStore({
       ...(w.worktreePath ? { worktreePath: w.worktreePath } : {}),
       ...(w.worktreeBranch ? { worktreeBranch: w.worktreeBranch } : {}),
       ...(w.taskSummary ? { taskSummary: w.taskSummary } : {}),
+      ...(w.stoppedReason ? { stoppedReason: w.stoppedReason } : {}),
       waitSince: w.waitSince ?? null,
       lastReadSeq: w.lastReadSeq ?? 0,
       lastPostedSeq: w.lastPostedSeq ?? null,
@@ -451,6 +484,8 @@ export function createRosterStore({
     listWorkers,
     activeWorkerCount: () => listWorkers({ includeKilled: false }).length,
     upsertMember,
+    removeMember,
+    restoreMember,
     setMemberState,
     setCoordinatorContext,
     updateTitleAndPlan,

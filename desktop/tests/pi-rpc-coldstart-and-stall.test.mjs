@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
+
+const tmpBuildDir = fs.mkdtempSync(
+  path.join(os.tmpdir(), `equaxis-pi-rpc-coldstart-${process.pid}-`)
+);
+after(() => {
+  fs.rmSync(tmpBuildDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
+
+await build({
+  entryPoints: ["pi-rpc-transport.ts", "pi-rpc-adapter.ts"].map((file) =>
+    path.join(desktopRoot, "src", "main", file)
+  ),
+  outdir: tmpBuildDir,
+  outExtension: { ".js": ".mjs" },
+  bundle: true,
+  splitting: false,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+  logLevel: "silent"
+});
+
+const [{ ManagedPiRpcClient, sanitizeRpcStartupStderr }, { PiRpcAdapter }] = await Promise.all([
+  import(pathToFileURL(path.join(tmpBuildDir, "pi-rpc-transport.mjs")).href),
+  import(pathToFileURL(path.join(tmpBuildDir, "pi-rpc-adapter.mjs")).href)
+]);
+
+function makeTempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(async () => {
+    for (let i = 0; i < 15; i += 1) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+        return;
+      } catch (err) {
+        if (err?.code === "ENOENT" || i === 14) return;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    }
+  });
+  return dir;
+}
+
+test("BUG-026: ManagedPiRpcClient 冷启动 get_state 握手等待就绪，且匹配模型时跳过冗余 set_model 并清除良性警告", async (t) => {
+  const dir = makeTempDir(t, "equaxis-coldstart-");
+  const cliPath = path.join(dir, "slow-boot-cli.mjs");
+  const rpcLogPath = path.join(dir, "rpc.jsonl");
+
+  fs.writeFileSync(
+    cliPath,
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+process.stderr.write("Warning: No project session found with id abc-123\\n");
+setTimeout(() => {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("close", () => process.exit(0));
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    fs.appendFileSync(${JSON.stringify(rpcLogPath)}, line + "\\n", "utf8");
+    const cmd = JSON.parse(line);
+    if (cmd.type === "get_state") {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id,
+        type: "response",
+        command: "get_state",
+        success: true,
+        data: {
+          sessionId: "cold-1",
+          model: { provider: "openai", id: "gpt-5" },
+          thinkingLevel: "high"
+        }
+      }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+    }
+  });
+}, 180);
+`.trim(),
+    "utf8"
+  );
+
+  const adapter = new PiRpcAdapter({ repoRoot, cliPath });
+  const events = [];
+  adapter.onEvent((e) => events.push(e));
+  t.after(() => adapter.stop());
+
+  await adapter.start({
+    sessionId: "cold-1",
+    cwd: dir,
+    model: { provider: "openai", modelId: "gpt-5" },
+    thinkingLevel: "high"
+  });
+
+  const rpcCommands = fs
+    .readFileSync(rpcLogPath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l).type);
+  assert.deepEqual(rpcCommands, ["get_state"], "get_state 已返回一致模型与思考等级时应跳过冗余 set_model/set_thinking_level");
+  assert.equal(events.some((e) => e.type === "system_notice"), false);
+  await adapter.stop();
+
+  // 验证良性 stderr 清理，并验证 setModel 超时报错不向气泡透出原始 No project session found 警告
+  assert.equal(sanitizeRpcStartupStderr("Warning: No project session found with id xyz\nreal error"), "real error");
+
+  const proc = new EventEmitter();
+  proc.pid = 77777;
+  proc.stdin = { writable: true, destroyed: false, write() {}, destroy() {} };
+  proc.stdout = new PassThrough();
+  proc.stderr = new PassThrough();
+  const noisyAdapter = new PiRpcAdapter({
+    repoRoot,
+    loadPiModule: async () => ({
+      RpcClient: class {
+        process = proc;
+        onEvent() { return () => {}; }
+        getStderr() { return "Warning: No project session found with id xyz"; }
+        async start() {}
+        async stop() {}
+        async getState() { return {}; }
+        async setModel() {
+          throw new Error("Timeout waiting for response to set_model. Stderr: Warning: No project session found with id xyz");
+        }
+      }
+    })
+  });
+  const noisyEvents = [];
+  noisyAdapter.onEvent((e) => noisyEvents.push(e));
+  await noisyAdapter.start({
+    sessionId: "noisy-1",
+    cwd: dir,
+    model: { provider: "openai", modelId: "gpt-5" }
+  });
+  const warnNotice = noisyEvents.find((e) => e.type === "system_notice");
+  assert.ok(warnNotice);
+  assert.equal(warnNotice.message.includes("No project session found"), false);
+});
+
+test("BUG-026 & BUG-024: PiRpcAdapter 主进程短窗去重、TTFT 0-token 假死重连及工具暂停保护", async (t) => {
+  const promptCalls = [];
+  let emitFn = null;
+  const proc = new EventEmitter();
+  proc.pid = 88888;
+  proc.stdin = { writable: true, destroyed: false, write() {}, destroy() {} };
+
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    ttftTimeoutMs: 50,
+    streamIdleTimeoutMs: 120,
+    promptDedupWindowMs: 500,
+    loadPiModule: async () => ({
+      RpcClient: class {
+        process = proc;
+        onEvent(cb) {
+          emitFn = cb;
+          return () => { emitFn = null; };
+        }
+        getStderr() { return ""; }
+        async start() {}
+        async stop() {}
+        async getState() { return {}; }
+        async prompt(msg) {
+          promptCalls.push(msg);
+          queueMicrotask(() => {
+            emitFn?.({ type: "agent_start" });
+            emitFn?.({ type: "message_start", message: { role: "assistant" } });
+            if (promptCalls.length >= 2) {
+              emitFn?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "recovered" } });
+              emitFn?.({ type: "tool_execution_start", toolCallId: "tc-hold", toolName: "bash", args: { command: "echo hi" } });
+            }
+          });
+          return "started";
+        }
+        async abort() {}
+      }
+    })
+  });
+
+  const events = [];
+  adapter.onEvent((e) => events.push(e));
+  t.after(() => adapter.stop());
+  await adapter.start({ sessionId: "dedup-stall", cwd: process.cwd() });
+
+  // 1) 短窗重复发送去重
+  const first = await adapter.prompt({ message: "hello" });
+  const dup = await adapter.prompt({ message: "hello" });
+  assert.equal(first.disposition, "started");
+  assert.equal(dup.disposition, "deduplicated");
+  assert.equal(promptCalls.length, 1);
+
+  // 2) 第 1 次 0-token TTFT 假死触发中止并自动重试
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !events.some((e) => e.type === "text_delta" && e.delta === "recovered")) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(promptCalls.length, 2);
+  assert.ok(events.some((e) => e.type === "system_notice" && /stream_stalled/.test(e.message)));
+
+  // 3) 工具执行期间暂停 idle 超时，工具结束并静默超过 idleTimeoutMs 后触发 stream_stalled 错误且解锁状态
+  await new Promise((r) => setTimeout(r, 160));
+  assert.equal(events.some((e) => e.type === "error" && /stream_stalled/.test(e.message)), false);
+
+  emitFn?.({ type: "tool_execution_end", toolCallId: "tc-hold", isError: false, result: { content: [{ type: "text", text: "ok" }] } });
+  const errDeadline = Date.now() + 2000;
+  while (Date.now() < errDeadline && !events.some((e) => e.type === "error" && /stream_stalled/.test(e.message))) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(events.some((e) => e.type === "error" && /stream_stalled: stream idle timeout/.test(e.message)));
+  assert.equal(events.at(-1)?.type, "status");
+  assert.equal(events.at(-1)?.isRunning, false);
+
+  // 4) abort 后允许立即重发同内容
+  await adapter.abort();
+  const afterAbort = await adapter.prompt({ message: "hello" });
+  assert.equal(afterAbort.disposition, "started");
+});

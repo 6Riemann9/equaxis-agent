@@ -167,6 +167,7 @@ export function createDaemonLifecycleOps({
 
       const childEnv = {
         ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
         EQUAXIS_HUB_LAUNCH_TOKEN: launchToken
       };
 

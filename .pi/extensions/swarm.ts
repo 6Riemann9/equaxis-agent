@@ -117,7 +117,6 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     defaultActive: false,
     description:
       "Coordinate multi-agent swarm workers sharing a message board: status, models, add (single/pool/tasks/fork/worktree), model (in-place hot switch), kill (guarded against unmerged worktree), title, diff, and conflict-prechecked merge.",
-    promptSnippet: "Manage Equaxis swarm workers, models, and worktrees",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("status"),
@@ -167,6 +166,15 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
           const callerSessionId = ctx.sessionManager?.getSessionId?.() ?? undefined;
           const callerSessionFile = ctx.sessionManager?.getSessionFile?.() ?? undefined;
           const callerModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+          const activeSpan =
+            services.telemetry?.getActiveSpan?.("active-turn") ??
+            services.telemetry?.getActiveSpan?.("turn") ??
+            null;
+          const traceId =
+            activeSpan?.traceId ??
+            process.env.EQUAXIS_TRACE_ID?.trim() ??
+            services.hub?.defaultTraceId;
+          const spanId = activeSpan?.spanId ?? process.env.EQUAXIS_SPAN_ID?.trim();
           result = await swarmClient.add({
             swarmId,
             callerAgent: envAgent,
@@ -182,7 +190,8 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             fork: params.fork,
             model: params.model,
             title: params.title,
-            maxCostUsd: params.maxCostUsd
+            maxCostUsd: params.maxCostUsd,
+            ...(traceId || spanId ? { traceContext: { ...(traceId ? { traceId } : {}), ...(spanId ? { spanId } : {}) } } : {})
           });
           broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
           break;
@@ -251,7 +260,6 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     label: "Post Board Message",
     defaultActive: false,
     description: "Post a message onto the shared swarm board. Mention peers with @name or @all to wake them like a doorbell.",
-    promptSnippet: "Post a message to the swarm board",
     parameters: Type.Object({
       text: Type.String({ minLength: 1, description: "Message content (use @name or @all to wake sleeping agents)" }),
       swarmId: Type.Optional(Type.String({ description: "Swarm namespace id" }))
@@ -275,7 +283,6 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     label: "Read Board",
     defaultActive: false,
     description: "Read swarm message board entries oldest first (supports since cursor or explicit seqs).",
-    promptSnippet: "Read the swarm message board",
     parameters: Type.Object({
       swarmId: Type.Optional(Type.String({ description: "Swarm namespace id" })),
       since: Type.Optional(Type.Integer({ minimum: 0, description: "Return entries with seq > since" })),
@@ -295,7 +302,6 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     label: "Swarm Wait",
     defaultActive: false,
     description: "Park cleanly until a board message arrives after `since` (zero-token wait). Set mentions_only=false to listen to all posts.",
-    promptSnippet: "Wait for swarm board notifications",
     parameters: Type.Object({
       since: Type.Integer({ minimum: 0, description: "Highest board seq seen so far (messages with seq > since wake you)" }),
       mentions_only: Type.Optional(Type.Boolean({ description: "Wake only for @name / @all mentions (default true)" })),
@@ -332,6 +338,25 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
       }
       return textResult(res, res);
     }
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    services.configure(ctx?.cwd);
+    const workerAgent = process.env.EQUAXIS_SWARM_AGENT?.trim();
+    if (!workerAgent) return;
+    services.status.set(ctx, "swarm-worker", `swarm:${envSwarmId}/${workerAgent}`);
+    services.trace.record(ctx, "swarm_worker_session_start", {
+      kind: "lifecycle",
+      swarmId: envSwarmId,
+      agentName: workerAgent,
+      parent: process.env.EQUAXIS_SWARM_PARENT?.trim() || "coordinator",
+      depth: Number(process.env.EQUAXIS_SWARM_DEPTH || 1),
+      ...(process.env.EQUAXIS_TRACE_ID?.trim() ? { traceId: process.env.EQUAXIS_TRACE_ID.trim() } : {}),
+      ...(process.env.EQUAXIS_PARENT_SPAN_ID?.trim()
+        ? { parentSpanId: process.env.EQUAXIS_PARENT_SPAN_ID.trim() }
+        : {}),
+      cwd: ctx?.cwd
+    });
   });
 
   pi.on("turn_end", async (event, ctx) => {

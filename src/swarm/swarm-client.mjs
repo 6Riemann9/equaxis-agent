@@ -116,8 +116,22 @@ export function createSwarmClient({
       signal
     });
     if (res.status < 200 || res.status >= 300 || !res.json?.ok) {
-      const err = new Error(res.json?.error || `Hub swarm request failed (${method} ${reqPath}, HTTP ${res.status})`);
+      const baseMsg = res.json?.error || `Hub swarm request failed (${method} ${reqPath}, HTTP ${res.status})`;
+      const diag = res.json?.diagnostic && typeof res.json.diagnostic === "object" ? res.json.diagnostic : null;
+      const diagParts = [];
+      if (diag?.workerName && !baseMsg.includes(String(diag.workerName))) {
+        diagParts.push(`worker=${diag.workerName}`);
+      }
+      if (diag?.phase && !baseMsg.includes(String(diag.phase))) {
+        diagParts.push(`phase=${diag.phase}`);
+      }
+      if (Number.isInteger(diag?.exitCode) && !baseMsg.includes(`code=${diag.exitCode}`)) {
+        diagParts.push(`exitCode=${diag.exitCode}`);
+      }
+      const message = diagParts.length > 0 ? `${baseMsg} [${diagParts.join(", ")}]` : baseMsg;
+      const err = new Error(message);
       if (res.json?.code) err.code = res.json.code;
+      if (diag) err.diagnostic = diag;
       err.statusCode = res.status;
       throw err;
     }

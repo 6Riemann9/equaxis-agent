@@ -7,7 +7,38 @@ import { executeInSandbox } from "#sandbox/executor";
 import { buildSanitizedEnv } from "#sandbox/os-backends";
 import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
 import { diffWorktree, inspectWorktreeDirty, prepareWorktreeSandbox, removeWorktree } from "#sandbox/worktree";
+import { loadEquaxisConfig } from "./equaxis-config.mjs";
 import { loadModelCatalog, teammateModelArgs } from "./model-slots.mjs";
+
+export function resolveExternalApprovalPaths({ projectRoot, config }) {
+  const approval = config?.reliability?.approval;
+  const externalPolicy = String(approval?.externalEditPolicy ?? "prompt").trim().toLowerCase();
+  if (externalPolicy === "deny") {
+    return { writable: [], readOnly: [] };
+  }
+  const rawRoots = Array.isArray(approval?.externalEditRoots) ? approval.externalEditRoots : [];
+  const resolved = [];
+  for (const raw of rawRoots) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) continue;
+    const abs = trimmed === "<workspace>" ? path.resolve(projectRoot) : path.resolve(projectRoot, trimmed);
+    if (!resolved.includes(abs)) resolved.push(abs);
+  }
+  return externalPolicy === "auto"
+    ? { writable: resolved, readOnly: [] }
+    : { writable: [], readOnly: resolved };
+}
+
+function mergeUniqueSandboxPaths(basePaths = [], extraPaths = [], projectRoot = process.cwd()) {
+  const out = [];
+  for (const item of [...basePaths, ...extraPaths]) {
+    const trimmed = typeof item === "string" ? item.trim() : "";
+    if (!trimmed) continue;
+    const abs = path.resolve(projectRoot, trimmed);
+    if (!out.includes(abs)) out.push(abs);
+  }
+  return out;
+}
 
 function resolveSubagentTraceContext(baseEnv, optionsTrace, taskTrace) {
   const fromEnv = extractTraceEnv(baseEnv);
@@ -40,6 +71,7 @@ function prepareSubagentIsolation({ projectRoot, cwd, baseEnv, id, isolation = {
   );
   env.EQUAXIS_ISOLATED_RUN = "1";
   env.EQUAXIS_ISOLATION_OUTPUT_DIR = outputDir;
+  env.ELECTRON_RUN_AS_NODE = "1";
   injectTraceEnv(env, traceContext);
   return { cwd, env };
 }
@@ -199,14 +231,29 @@ const PI_TOOL_ALIAS = {
         ? isolation.tier
         : null;
       if (requestedTier && !options.spawnImpl) {
-        const sbxExtraEnv = injectTraceEnv({ ...(isolation.extraEnv ?? {}) }, traceContext);
+        const runtimeConfig = options.config ?? loadEquaxisConfig(projectRoot);
+        const policyPaths = resolveExternalApprovalPaths({ projectRoot, config: runtimeConfig });
+        const writablePaths = mergeUniqueSandboxPaths(
+          [runCwd],
+          [...(Array.isArray(isolation.writablePaths) ? isolation.writablePaths : []), ...policyPaths.writable],
+          projectRoot
+        );
+        const readOnlyPaths = mergeUniqueSandboxPaths(
+          [projectRoot],
+          [...(Array.isArray(isolation.readOnlyPaths) ? isolation.readOnlyPaths : []), ...policyPaths.readOnly],
+          projectRoot
+        );
+        const sbxExtraEnv = injectTraceEnv(
+          { ELECTRON_RUN_AS_NODE: "1", ...(isolation.extraEnv ?? {}) },
+          traceContext
+        );
         const sbxSpec = createSandboxSpec({
           cwd: runCwd,
           projectRoot,
           tier: requestedTier,
           fallbackAllowed: isolation.fallbackAllowed === true,
-          writablePaths: [runCwd],
-          readOnlyPaths: [projectRoot],
+          writablePaths,
+          readOnlyPaths,
           protectedPaths: Array.isArray(isolation.protectedPaths) ? isolation.protectedPaths : [],
           network: isolation.network ?? "allowlist",
           allowedHosts: isolation.allowedHosts ?? [],
@@ -249,8 +296,12 @@ const PI_TOOL_ALIAS = {
       } else {
 
       outcome = await new Promise((resolve, reject) => {
+        const hostEnv = injectTraceEnv({ ...baseEnv }, traceContext);
+        if (process.versions?.electron && !hostEnv.ELECTRON_RUN_AS_NODE) {
+          hostEnv.ELECTRON_RUN_AS_NODE = "1";
+        }
         const spawnOptions = isolation.enabled === false
-          ? { cwd: runCwd, env: injectTraceEnv({ ...baseEnv }, traceContext) }
+          ? { cwd: runCwd, env: hostEnv }
           : prepareSubagentIsolation({
               projectRoot,
               cwd: runCwd,

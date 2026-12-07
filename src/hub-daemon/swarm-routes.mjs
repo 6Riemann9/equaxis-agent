@@ -1,6 +1,6 @@
 import path from "node:path";
 import { createSwarmManager } from "../swarm/swarm-manager.mjs";
-import { createHubError } from "./security-utils.mjs";
+import { createHubError, sanitizeDiagnosticSummary } from "./security-utils.mjs";
 
 export const SWARM_GET_ROUTES = new Set([
   "/swarms",
@@ -25,23 +25,61 @@ export const SWARM_POST_ROUTES = new Set([
 
 export const ALL_SWARM_ROUTES = new Set([...SWARM_GET_ROUTES, ...SWARM_POST_ROUTES]);
 
+function buildSwarmDiagnostic(err, summary) {
+  return {
+    ...(err?.swarmPhase ? { phase: String(err.swarmPhase) } : {}),
+    ...(err?.workerName ? { workerName: String(err.workerName) } : {}),
+    ...(err?.sessionId ? { sessionId: String(err.sessionId) } : {}),
+    ...(err?.workspaceMode ? { workspaceMode: String(err.workspaceMode) } : {}),
+    ...(Number.isInteger(err?.exitCode) ? { exitCode: err.exitCode } : {}),
+    summary
+  };
+}
+
 function classifySwarmError(err) {
-  if (!err || typeof err !== "object" || Number.isInteger(err.statusCode)) return err;
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/^(Permission denied|Only coordinator)/i.test(msg)) {
-    return createHubError(msg, "EFORBIDDEN", { statusCode: 403 });
+  if (!err || typeof err !== "object") {
+    const summary = sanitizeDiagnosticSummary(err) || "Swarm operation failed";
+    return createHubError(summary, "ESWARMSPAWN", {
+      statusCode: 500,
+      publicMessage: summary,
+      diagnostic: { summary }
+    });
   }
-  if (/^(Unknown swarm worker|Cannot fork from)/i.test(msg)) {
-    return createHubError(msg, "ENOTFOUND", { statusCode: 404 });
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const summary = sanitizeDiagnosticSummary(rawMsg) || "Swarm operation failed";
+  const diagnostic = buildSwarmDiagnostic(err, summary);
+  if (Number.isInteger(err.statusCode)) {
+    if (!err.publicMessage) err.publicMessage = summary;
+    if (!err.diagnostic) err.diagnostic = diagnostic;
+    return err;
+  }
+  if (/^(Permission denied|Only coordinator)/i.test(rawMsg)) {
+    return createHubError(summary, "EFORBIDDEN", { statusCode: 403, publicMessage: summary, diagnostic });
+  }
+  if (/^(Unknown swarm worker|Cannot fork from)/i.test(rawMsg)) {
+    return createHubError(summary, "ENOTFOUND", { statusCode: 404, publicMessage: summary, diagnostic });
   }
   if (
     /required|Invalid|exceeded|already exists|not an active|working|killed|cost brake|dirty|unmerged|does not use worktree|conflict|Cannot kill/i.test(
-      msg
+      rawMsg
     )
   ) {
-    return createHubError(msg, "EBADREQUEST", { statusCode: 400 });
+    return createHubError(summary, "EBADREQUEST", { statusCode: 400, publicMessage: summary, diagnostic });
   }
-  return err;
+  if (/timed?\s*out|ETIMEOUT/i.test(rawMsg) || err.code === "ETIMEOUT") {
+    return createHubError(summary, "ETIMEOUT", { statusCode: 504, publicMessage: summary, diagnostic });
+  }
+  if (/worktree|\bgit\b/i.test(rawMsg) || err.swarmPhase === "create_worktree") {
+    return createHubError(summary, "ESWARMWORKTREE", { statusCode: 500, publicMessage: summary, diagnostic });
+  }
+  if (/Pi RPC process exited|code=\d+/i.test(rawMsg)) {
+    return createHubError(summary, "ERPCEXIT", { statusCode: 500, publicMessage: summary, diagnostic });
+  }
+  return createHubError(summary, typeof err.code === "string" ? err.code : "ESWARMSPAWN", {
+    statusCode: 500,
+    publicMessage: summary,
+    diagnostic
+  });
 }
 
 function parseOptionalInt(raw, name, { min = 0 } = {}) {

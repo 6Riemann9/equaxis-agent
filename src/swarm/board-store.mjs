@@ -251,6 +251,39 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
     return { ...entry, mentions: [...entry.mentions] };
   }
 
+  /**
+   * 原子回滚指定 seq 的消息（仅在成员孵化失败时清理未送达的孤立 brief）。
+   */
+  function rollbackMessage(seq) {
+    ensureLoaded();
+    const targetSeq = Number(seq);
+    if (!Number.isInteger(targetSeq) || targetSeq <= 0) return false;
+    const idx = cachedEntries.findIndex((item) => item.seq === targetSeq);
+    if (idx === -1) return false;
+    cachedEntries.splice(idx, 1);
+    headSeq = cachedEntries.reduce((max, item) => Math.max(max, item.seq), 0);
+    if (fs.existsSync(boardFile)) {
+      fs.mkdirSync(dir, { recursive: true });
+      const content =
+        cachedEntries.length > 0
+          ? `${cachedEntries.map((item) => JSON.stringify(item)).join("\n")}\n`
+          : "";
+      const tmpPath = `${boardFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, content, "utf8");
+        fs.renameSync(tmpPath, boardFile);
+      } catch (err) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // catch-ok: 回滚临时文件清理失败时不覆盖主回滚状态
+        }
+        throw err;
+      }
+    }
+    return true;
+  }
+
   function readBoard({ since, seqs, limit } = {}) {
     ensureLoaded();
     const resolvedLimit =
@@ -353,6 +386,7 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
     dir,
     boardFile,
     appendMessage,
+    rollbackMessage,
     readBoard,
     collectUnread,
     waitForMessage,
