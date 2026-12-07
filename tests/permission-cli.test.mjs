@@ -350,7 +350,8 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
     events.some(
       (e) =>
         e.event === "permission_mode_changed" &&
-        e.data?.kind === "policy" &&
+        e.kind === "policy" &&
+        e.data?.kind === undefined &&
         e.data?.permissionMode === "plan" &&
         e.data?.mode !== "plan"
     )
@@ -359,12 +360,20 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
     events.some(
       (e) =>
         e.event === "permission_mode_changed" &&
-        e.data?.kind === "policy" &&
+        e.kind === "policy" &&
+        e.data?.kind === undefined &&
         e.data?.permissionMode === "acceptEdits" &&
         e.data?.mode !== "acceptEdits"
     )
   );
-  assert.ok(events.some((e) => e.event === "permission_mode_rejected" && e.data?.kind === "policy"));
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === "permission_mode_rejected" &&
+        e.kind === "policy" &&
+        e.data?.kind === undefined
+    )
+  );
 });
 
 test("BUG-018: stripEquaxisControlTags & updateMissionFromPrompt strip <equaxis_plan_mode> template before recording objective", () => {
