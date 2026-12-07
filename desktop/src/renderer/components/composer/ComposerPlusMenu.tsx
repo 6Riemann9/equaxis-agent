@@ -15,7 +15,7 @@ import type {
 } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
-import { translate } from "../../lib/i18n";
+import { selectByLocale, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 const BUILTIN_CONNECTOR_ITEMS = [
@@ -49,7 +49,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
   const cwd = useDesktopStore((s) => s.cwd);
   const recentWorkspaces = useDesktopStore((s) => s.recentWorkspaces);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const connectorsOpenTimerRef = useRef<number | null>(null);
   const connectorsCloseTimerRef = useRef<number | null>(null);
@@ -203,8 +203,8 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
         type="button"
         data-testid="composer-plus-btn"
         onClick={onToggle}
-        aria-label={translate(locale, "a11y.composerPlusMenu")}
-        title={translate(locale, "a11y.composerPlusMenu")}
+        aria-label={t("a11y.composerPlusMenu")}
+        title={t("a11y.composerPlusMenu")}
         aria-expanded={isOpen}
         className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
           isOpen
@@ -233,7 +233,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
           >
             <span className="flex items-center gap-2.5">
               <Paperclip className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
-              <span>{isZh ? "添加文件或图片" : "Add files or photos"}</span>
+              <span>{t("ccs.composer.addFilesOrPhotos")}</span>
             </span>
             <span className="text-[11px] text-[var(--text-muted)]">
               {formatShortcutForDisplay("Mod+U")}
@@ -247,7 +247,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
           >
             <Folder className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
-            <span>{isZh ? "添加文件夹" : "Add folder"}</span>
+            <span>{t("ccs.composer.addFolder")}</span>
           </button>
 
           {folderInputOpen && (
@@ -266,7 +266,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                   autoFocus
                   value={folderPathDraft}
                   onChange={(e) => setFolderPathDraft(e.target.value)}
-                  placeholder={isZh ? "输入目录路径..." : "Folder path..."}
+                  placeholder={t("ccs.composer.folderPathPlaceholder")}
                   className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                 />
                 <button
@@ -274,7 +274,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                   disabled={!folderPathDraft.trim()}
                   className="h-7 shrink-0 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
                 >
-                  {isZh ? "添加" : "Add"}
+                  {t("ccs.composer.addBtn")}
                 </button>
               </form>
               {recentWorkspaces.length > 0 && (
@@ -307,7 +307,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
             >
               /
             </span>
-            <span>{isZh ? "斜杠命令" : "Slash commands"}</span>
+            <span>{t("ccs.composer.slashCommands")}</span>
           </button>
 
           <div
@@ -329,7 +329,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
             >
               <span className="flex items-center gap-2.5">
                 <Blocks className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
-                <span>{isZh ? "连接器" : "Connectors"}</span>
+                <span>{t("ccs.composer.connectors")}</span>
               </span>
               <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             </button>
@@ -347,11 +347,11 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                     </div>
                     {loadingConnectors && !mcpConfig ? (
                       <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
-                        {isZh ? "加载中..." : "Loading..."}
+                        {t("ccs.composer.loading")}
                       </div>
                     ) : !mcpConfig || mcpConfig.servers.length === 0 ? (
                       <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
-                        {isZh ? "暂无外部 MCP 服务" : "No MCP servers configured"}
+                        {t("ccs.composer.noMcpServers")}
                       </div>
                     ) : (
                       mcpConfig.servers.map((srv) => (
@@ -382,7 +382,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                     <div className="my-1 h-px bg-[var(--border-subtle)]" />
 
                     <div className="px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      {isZh ? "内置能力" : "Built-in tools"}
+                      {t("ccs.composer.builtinTools")}
                     </div>
                     {BUILTIN_CONNECTOR_ITEMS.map((item) => {
                       const enabled = connectorPolicies[item.id] !== "block";
@@ -401,7 +401,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                               }`}
                             />
                             <span className="truncate text-[var(--text-primary)]">
-                              {isZh ? item.labelZh : item.labelEn}
+                              {selectByLocale(locale, item.labelZh, item.labelEn)}
                             </span>
                           </span>
                           <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
@@ -422,7 +422,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                     }}
                     className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
-                    <span>{isZh ? "管理连接器…" : "Manage connectors…"}</span>
+                    <span>{t("ccs.composer.manageConnectors")}</span>
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
@@ -440,7 +440,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
           >
             <Plug className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
-            <span>{isZh ? "添加插件" : "Add plugins"}</span>
+            <span>{t("ccs.composer.addPlugins")}</span>
           </button>
         </div>
       )}

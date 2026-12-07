@@ -34,3 +34,8 @@ vendor/agent-memory/.pytest_cache/**
 **/*.out
 **/*.log
 *.tgz
+
+# Historical / non-runtime study docs
+docs/history/
+docs/history/**
+**/CHAPTER_7_MODEL_POST_TRAINING_STUDY_GUIDE.md

@@ -1,6 +1,7 @@
 import React from "react";
 import { ArrowLeft, LayoutGrid } from "lucide-react";
 import type { DesktopSessionInfo, ToolExecutionCard } from "@shared/protocol";
+import { useT, type Locale } from "../../lib/i18n";
 import type { ParsedSwarmWorkerSession } from "../../lib/swarm-sessions";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
@@ -38,11 +39,19 @@ function openSwarmOverviewPane(swarmId: string): void {
   void st.loadSwarmOverview(swarmId, st.cwd || undefined);
 }
 
+function resolveLaunchLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
+  if (locale) return locale;
+  if (legacyIsZh === true) return "zh";
+  if (legacyIsZh === false) return "en";
+  return undefined;
+}
+
 /** 嵌在 Swarm 工具卡片右侧的紧凑「打开 Swarm」胶囊按钮 */
 export const SwarmToolOpenPill: React.FC<{
   tool: Pick<ToolExecutionCard, "name" | "argsSummary" | "output">;
-  isZh: boolean;
-}> = ({ tool, isZh }) => {
+  locale?: Locale;
+} & Partial<{ isZh: boolean }>> = ({ tool, isZh, locale }) => {
+  const t = useT(resolveLaunchLocale(locale, isZh));
   const swarmId = extractSwarmIdFromTools([tool]);
   return (
     <button
@@ -52,11 +61,11 @@ export const SwarmToolOpenPill: React.FC<{
         e.stopPropagation();
         openSwarmOverviewPane(swarmId);
       }}
-      title={isZh ? "打开 Swarm 蜂巢看板" : "Open Swarm Hive UI"}
+      title={t("ccs.swarm.openTitle")}
       className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
     >
       <PixelBeeAvatar name="coordinator" size={13} />
-      <span>{isZh ? "打开 Swarm" : "Open Swarm"}</span>
+      <span>{t("ccs.swarm.openPill")}</span>
     </button>
   );
 };
@@ -64,8 +73,9 @@ export const SwarmToolOpenPill: React.FC<{
 /** 嵌在调用过 Swarm 的助手消息底部的直达卡片（展示彩色像素小蜜蜂团队 + 一键打开 Swarm UI） */
 export const SwarmMessageActionBanner: React.FC<{
   tools: readonly ToolExecutionCard[];
-  isZh: boolean;
-}> = ({ tools, isZh }) => {
+  locale?: Locale;
+} & Partial<{ isZh: boolean }>> = ({ tools, isZh, locale }) => {
+  const t = useT(resolveLaunchLocale(locale, isZh));
   const swarmsById = useDesktopStore((s) => s.swarmsById);
   const swarmId = extractSwarmIdFromTools(tools);
   const overview = swarmsById[swarmId] ?? Object.values(swarmsById)[0] ?? null;
@@ -87,7 +97,7 @@ export const SwarmMessageActionBanner: React.FC<{
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
             <span className="truncate">
-              {overview?.title || (isZh ? "Equaxis Swarm 蜂群协作" : "Equaxis Swarm")}
+              {overview?.title || t("ccs.swarm.cardTitle")}
             </span>
             {workers.length > 0 && (
               <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--accent-primary)]">
@@ -96,9 +106,7 @@ export const SwarmMessageActionBanner: React.FC<{
             )}
           </div>
           <div className="truncate text-[11px] text-[var(--text-muted)]">
-            {isZh
-              ? "查看实时像素小蜜蜂分工、蜂巢关系图、消息板与 Worktree 变更"
-              : "Inspect live pixel bees, hive graph, shared board & worktrees"}
+            {t("ccs.swarm.cardDesc")}
           </div>
         </div>
       </div>
@@ -110,7 +118,7 @@ export const SwarmMessageActionBanner: React.FC<{
         className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition-opacity hover:opacity-90 active:scale-[0.97]"
       >
         <LayoutGrid className="h-3.5 w-3.5" />
-        <span>{isZh ? "打开 Swarm UI" : "Open Swarm UI"}</span>
+        <span>{t("ccs.swarm.openUi")}</span>
       </button>
     </div>
   );
@@ -120,9 +128,10 @@ export const SwarmMessageActionBanner: React.FC<{
 export const SwarmWorkerSessionBanner: React.FC<{
   parsed: ParsedSwarmWorkerSession;
   returnTarget: DesktopSessionInfo | null;
-  isZh: boolean;
+  locale?: Locale;
   onReturnMain: (session: DesktopSessionInfo) => void;
-}> = ({ parsed, returnTarget, isZh, onReturnMain }) => {
+} & Partial<{ isZh: boolean }>> = ({ parsed, returnTarget, isZh, locale, onReturnMain }) => {
+  const t = useT(resolveLaunchLocale(locale, isZh));
   return (
     <div
       data-testid="swarm-worker-session-banner"
@@ -131,7 +140,7 @@ export const SwarmWorkerSessionBanner: React.FC<{
       <div className="flex min-w-0 items-center gap-2">
         <PixelBeeAvatar name={parsed.workerName} state="active" size={20} framed />
         <span className="truncate font-medium text-[var(--text-primary)]">
-          {isZh ? "正在查看 Swarm 子对话" : "Viewing Swarm Worker"}
+          {t("ccs.swarm.viewingWorker")}
         </span>
         <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10.5px] font-semibold text-[var(--accent-primary)]">
           @{parsed.workerName}
@@ -149,7 +158,7 @@ export const SwarmWorkerSessionBanner: React.FC<{
           className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
         >
           <LayoutGrid className="h-3 w-3 text-[var(--accent-primary)]" />
-          <span>{isZh ? "打开 Swarm UI" : "Swarm UI"}</span>
+          <span>{t("ccs.swarm.workerOpenUi")}</span>
         </button>
 
         {returnTarget && (
@@ -160,7 +169,7 @@ export const SwarmWorkerSessionBanner: React.FC<{
             className="inline-flex h-6.5 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:opacity-90"
           >
             <ArrowLeft className="h-3 w-3" />
-            <span>{isZh ? "返回主对话" : "Back to Main"}</span>
+            <span>{t("ccs.swarm.backToMain")}</span>
           </button>
         )}
       </div>

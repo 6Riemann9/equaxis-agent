@@ -3,6 +3,7 @@ import type {
   ChatMessageAttachment,
   PromptImageAttachment
 } from "@shared/protocol";
+import { createTranslator } from "./i18n";
 
 export const MAX_COMPOSER_ATTACHMENTS = 8;
 export const MAX_ATTACHMENT_FILE_BYTES = 20 * 1024 * 1024;
@@ -482,7 +483,7 @@ export async function readBrowserFilesToAttachments(
 ): Promise<{ added: ComposerAttachment[]; errors: string[] }> {
   const added: ComposerAttachment[] = [];
   const errors: string[] = [];
-  const isZh = locale === "zh";
+  const t = createTranslator(locale);
 
   let currentCount = existing.length;
   let totalBytes = existing.reduce((sum, item) => sum + getAttachmentSizeBytes(item), 0);
@@ -515,11 +516,7 @@ export async function readBrowserFilesToAttachments(
 
   for (const file of files) {
     if (currentCount >= MAX_COMPOSER_ATTACHMENTS) {
-      errors.push(
-        isZh
-          ? `最多附加 ${MAX_COMPOSER_ATTACHMENTS} 个文件或图片`
-          : `At most ${MAX_COMPOSER_ATTACHMENTS} attachments allowed`
-      );
+      errors.push(t("ccs.att.tooMany", { max: MAX_COMPOSER_ATTACHMENTS }));
       break;
     }
 
@@ -535,15 +532,11 @@ export async function readBrowserFilesToAttachments(
       }
       if (exceedsSingleLimit) {
         errors.push(
-          isZh
-            ? `${file.name} 超过 ${formatByteSize(MAX_ATTACHMENT_FILE_BYTES)} 上限且无法获取本地路径`
-            : `${file.name} exceeds ${formatByteSize(MAX_ATTACHMENT_FILE_BYTES)} limit and has no local path`
+          t("ccs.att.exceedsSingle", { name: file.name, limit: formatByteSize(MAX_ATTACHMENT_FILE_BYTES) })
         );
       } else {
         errors.push(
-          isZh
-            ? `${file.name} 超出总附件大小上限 (${formatByteSize(MAX_TOTAL_ATTACHMENT_BYTES)}) 且无法获取本地路径`
-            : `${file.name} exceeds total attachment limit (${formatByteSize(MAX_TOTAL_ATTACHMENT_BYTES)}) and has no local path`
+          t("ccs.att.exceedsTotal", { name: file.name, limit: formatByteSize(MAX_TOTAL_ATTACHMENT_BYTES) })
         );
       }
       continue;
@@ -555,9 +548,7 @@ export async function readBrowserFilesToAttachments(
         const commaIdx = dataUrl.indexOf(",");
         const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "";
         if (!base64) {
-          errors.push(
-            isZh ? `无法读取图片 ${file.name}` : `Failed to decode image ${file.name}`
-          );
+          errors.push(t("ccs.att.decodeImageFailed", { name: file.name }));
           continue;
         }
         added.push({
@@ -573,9 +564,7 @@ export async function readBrowserFilesToAttachments(
         currentCount += 1;
         totalBytes += file.size;
       } catch {
-        errors.push(
-          isZh ? `读取图片 ${file.name} 失败` : `Failed to read image ${file.name}`
-        );
+        errors.push(t("ccs.att.readImageFailed", { name: file.name }));
       }
       continue;
     }
@@ -585,11 +574,7 @@ export async function readBrowserFilesToAttachments(
         pushLocalPathRef(file, localPath, "binary");
         continue;
       }
-      errors.push(
-        isZh
-          ? `不支持二进制或未知格式文件: ${file.name}`
-          : `Unsupported binary or unknown file: ${file.name}`
-      );
+      errors.push(t("ccs.att.unsupportedBinary", { name: file.name }));
       continue;
     }
 
@@ -600,11 +585,7 @@ export async function readBrowserFilesToAttachments(
           pushLocalPathRef(file, localPath, "binary");
           continue;
         }
-        errors.push(
-          isZh
-            ? `跳过疑似二进制文件: ${file.name}`
-            : `Skipped binary-looking file: ${file.name}`
-        );
+        errors.push(t("ccs.att.skippedBinary", { name: file.name }));
         continue;
       }
       const truncated = rawText.length > MAX_TEXT_FILE_CHARS;
@@ -622,9 +603,7 @@ export async function readBrowserFilesToAttachments(
       currentCount += 1;
       totalBytes += file.size;
     } catch {
-      errors.push(
-        isZh ? `读取文件 ${file.name} 失败` : `Failed to read file ${file.name}`
-      );
+      errors.push(t("ccs.att.readFileFailed", { name: file.name }));
     }
   }
 

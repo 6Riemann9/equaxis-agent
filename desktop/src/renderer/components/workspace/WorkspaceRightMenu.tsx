@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw, StickyNote, Trash2 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
-import { useT } from "../../lib/i18n";
+import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import {
   NerdCodeWorkspaceIcon,
@@ -16,7 +16,7 @@ import { PixelBeeAvatar } from "../swarm/PixelBeeAvatar";
 export interface WorkspaceRightMenuProps {
   cwd: string;
   projectName: string;
-  isZh: boolean;
+  locale?: Locale;
   openPanes: WorkspacePaneId[];
   minimizedPanes: SecondaryPaneId[];
   hasSecondaryOpen: boolean;
@@ -41,7 +41,7 @@ type MenuSection = "panes" | "presets";
 export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
   cwd,
   projectName,
-  isZh,
+  locale,
   openPanes,
   minimizedPanes,
   hasSecondaryOpen,
@@ -55,7 +55,9 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
   togglePane,
   resetPaneLayout
 }) => {
-  const t = useT();
+  const storeT = useT();
+  const effectiveLocale: Locale = locale ?? storeT.locale;
+  const t = createTranslator(effectiveLocale);
   const customLayoutPresets = useDesktopStore((s) => s.customLayoutPresets);
   const projectLayoutBindings = useDesktopStore((s) => s.projectLayoutBindings);
   const activeLayoutPresetId = useDesktopStore((s) => s.activeLayoutPresetId);
@@ -179,7 +181,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
         data-state={menuOpen ? "open" : "closed"}
         aria-hidden={!menuOpen}
         inert={!menuOpen || undefined}
-        aria-label={isZh ? "工作区面板与布局" : "Workspace panes & presets"}
+        aria-label={t("vm.rightMenu.menuAria")}
         className="eq-popover-panel absolute right-0 top-full z-40 mt-1.5 w-76 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
@@ -194,7 +196,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
           >
-            {isZh ? "工作区面板" : "Panes"}
+            {t("vm.rightMenu.panesTab")}
           </button>
           <button
             type="button"
@@ -207,7 +209,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
             }`}
           >
             <LayoutTemplate className="h-3 w-3 text-[var(--accent-primary)]" />
-            <span>{isZh ? "布局预设" : "Presets"}</span>
+            <span>{t("vm.rightMenu.presetsTab")}</span>
             {boundPresetId && <Bookmark className="h-2.5 w-2.5 fill-current text-[var(--accent-primary)]" />}
           </button>
         </div>
@@ -251,7 +253,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                     <span className="flex items-center gap-1.5">
                       {isMinimized && (
                         <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
-                          {isZh ? "悬浮中" : "Floating"}
+                          {t("vm.rightMenu.floating")}
                         </span>
                       )}
                       {item.id === "diff" && hasDiffChanges && (
@@ -283,7 +285,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.98]"
                 >
                   <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>{isZh ? "重置分屏布局" : "Reset split layout"}</span>
+                  <span>{t("vm.rightMenu.resetSplit")}</span>
                 </button>
               </div>
             )}
@@ -292,7 +294,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
           <div data-testid="workspace-layout-presets-menu" className="text-[12px]">
             {cwd && (
               <div className="mb-1.5 flex items-center justify-between px-1 text-[10.5px] text-[var(--text-muted)]">
-                <span>{isZh ? "当前项目" : "Project"}</span>
+                <span>{t("vm.rightMenu.projectLabel")}</span>
                 <span className="max-w-[165px] truncate font-mono">{projectName}</span>
               </div>
             )}
@@ -308,7 +310,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 data-testid="layout-preset-name-input"
                 value={newPresetName}
                 onChange={(e) => setNewPresetName(e.target.value)}
-                placeholder={isZh ? "将当前分屏存为预设..." : "Save current layout as..."}
+                placeholder={t("vm.rightMenu.savePresetPlaceholder")}
                 className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-[11.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
               />
               <button
@@ -318,7 +320,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
                 <Plus className="h-3 w-3" />
-                <span>{isZh ? "保存" : "Save"}</span>
+                <span>{t("vm.rightMenu.save")}</span>
               </button>
             </form>
 
@@ -355,7 +357,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                           className="h-6 min-w-0 flex-1 rounded border border-[var(--accent-primary)] bg-[var(--bg-input)] px-1.5 text-[11px] text-[var(--text-primary)] outline-none"
                         />
                         <button type="submit" className="rounded bg-[var(--accent-primary)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent-ink)]">
-                          {isZh ? "确定" : "OK"}
+                          {t("vm.rightMenu.ok")}
                         </button>
                       </form>
                     ) : (
@@ -371,10 +373,10 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                         >
                           <div className="flex items-center gap-1.5">
                             <span className="truncate font-medium text-[var(--text-primary)]">
-                              {isZh ? preset.nameZh ?? preset.name : preset.name}
+                              {selectByLocale(t.locale, preset.nameZh ?? preset.name, preset.name)}
                             </span>
                             <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.2 text-[9.5px] text-[var(--text-muted)]">
-                              {preset.builtin ? (isZh ? "内置" : "Built-in") : isZh ? "自定义" : "Custom"}
+                              {preset.builtin ? t("vm.rightMenu.builtin") : t("vm.rightMenu.custom")}
                             </span>
                             {isActive && <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
                           </div>
@@ -439,10 +441,10 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <RotateCcw className="h-3 w-3" />
-                <span>{isZh ? "重置当前项目布局" : "Reset project layout"}</span>
+                <span>{t("vm.rightMenu.resetProjectLayout")}</span>
               </button>
               {boundPresetId && (
-                <span className="text-[10px] text-[var(--accent-primary)]">{isZh ? "已绑定默认" : "Bound"}</span>
+                <span className="text-[10px] text-[var(--accent-primary)]">{t("vm.rightMenu.bound")}</span>
               )}
             </div>
           </div>

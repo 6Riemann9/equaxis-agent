@@ -7,7 +7,7 @@ import type {
   SwarmWorktreeDiffResult,
   SwarmWorktreeMergeResult
 } from "@shared/protocol";
-import type { Locale } from "../lib/i18n";
+import { useT, type Locale } from "../lib/i18n";
 import { getDesktopClient } from "../lib/client";
 import { findSessionForSwarmWorker } from "../lib/swarm-sessions";
 import type { TaskGraphInput } from "../lib/task-tree-model";
@@ -69,7 +69,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   const refreshSessions = useDesktopStore((s) => s.refreshSessions);
 
   const locale = localeProp ?? storeLocale;
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const [viewTab, setViewTab] = useState<SwarmViewTab>(initialTab);
   const [boardDraft, setBoardDraft] = useState("");
@@ -286,7 +286,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
           >
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
-              {isZh ? "Swarm 费用已触发预算熔断（Cost Brake），新派发与自动唤醒已暂停。" : "Swarm cost brake triggered; new spawns and wakeups are paused."}
+              {t("vm.swarm.costBrakeBanner")}
             </span>
           </div>
         )}

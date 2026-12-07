@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Plug, Plus, Trash2 } from "lucide-react";
 import type { ToolPolicyDecision } from "@shared/protocol";
-import { useT } from "../../../lib/i18n";
+import { useT, type Locale } from "../../../lib/i18n";
 import { SegmentedControl } from "../SettingsPrimitives";
 import {
   normalizeServerToolRuleInput,
@@ -38,7 +38,11 @@ export const ConnectorServerPolicyCard: React.FC<{
   onRemoveCustomServer,
   onValidationError
 }) => {
-  const tLabel = useT();
+  let propLocale: Locale = "en";
+  if (isZh) {
+    propLocale = "zh";
+  }
+  const t = useT(propLocale);
   const [newToolInput, setNewToolInput] = useState("");
   const [newToolDecision, setNewToolDecision] = useState<ToolPolicyDecision>("ask");
 
@@ -102,7 +106,7 @@ export const ConnectorServerPolicyCard: React.FC<{
             </span>
             {toolOverrides.length > 0 && (
               <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
-                {toolOverrides.length} {isZh ? "条工具规则" : "overrides"}
+                {t("sx.connectors.toolOverridesCount", { count: toolOverrides.length })}
               </span>
             )}
           </div>
@@ -155,8 +159,8 @@ export const ConnectorServerPolicyCard: React.FC<{
               type="button"
               disabled={saving}
               onClick={() => onRemoveCustomServer(item.id)}
-              aria-label={tLabel("a11y.removeAllServerPolicies")}
-              title={tLabel("a11y.removeAllServerPolicies")}
+              aria-label={t("a11y.removeAllServerPolicies")}
+              title={t("a11y.removeAllServerPolicies")}
               className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -168,18 +172,12 @@ export const ConnectorServerPolicyCard: React.FC<{
       {expanded && (
         <div className="mt-3 ml-5 space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-            <span>
-              {isZh
-                ? `工具级覆写（优先级：${item.id}:tool > ${item.id} > ${item.id}:*）`
-                : `Tool-level overrides (priority: ${item.id}:tool > ${item.id} > ${item.id}:*)`}
-            </span>
+            <span>{t("sx.connectors.overridePriority", { serverId: item.id })}</span>
           </div>
 
           {toolOverrides.length === 0 ? (
             <div className="rounded-md border border-dashed border-[var(--border-subtle)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
-              {isZh
-                ? "暂未配置具体工具级覆写，所有工具将继承当前 Server 策略。"
-                : "No per-tool overrides configured; tools inherit the server-level decision."}
+              {t("sx.connectors.noOverrides")}
             </div>
           ) : (
             <div className="divide-y divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
@@ -194,12 +192,8 @@ export const ConnectorServerPolicyCard: React.FC<{
                     </span>
                     <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                       {rule.isWildcard
-                        ? isZh
-                          ? "通配"
-                          : "wildcard"
-                        : isZh
-                          ? "精确工具"
-                          : "tool"}
+                        ? t("sx.connectors.wildcardTag")
+                        : t("sx.connectors.toolTag")}
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -217,8 +211,8 @@ export const ConnectorServerPolicyCard: React.FC<{
                       type="button"
                       disabled={saving}
                       onClick={() => onDeleteToolRule(rule.key)}
-                      aria-label={tLabel("a11y.deleteToolRule")}
-                      title={tLabel("a11y.deleteToolRule")}
+                      aria-label={t("a11y.deleteToolRule")}
+                      title={t("a11y.deleteToolRule")}
                       className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-45"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -232,7 +226,7 @@ export const ConnectorServerPolicyCard: React.FC<{
           {quickTools.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] text-[var(--text-muted)]">
-                {isZh ? "快速填入：" : "Quick fill:"}
+                {t("sx.connectors.quickFill")}
               </span>
               {quickTools.map((t) => (
                 <button
@@ -255,11 +249,7 @@ export const ConnectorServerPolicyCard: React.FC<{
               value={newToolInput}
               onChange={(e) => setNewToolInput(e.target.value)}
               disabled={saving}
-              placeholder={
-                isZh
-                  ? `输入工具名或 *（如 ${item.id}:tool 或 *）`
-                  : `Tool name or * (e.g. ${item.id}:tool or *)`
-              }
+              placeholder={t("sx.connectors.toolInputPlaceholder", { serverId: item.id })}
               className="h-8 min-w-[180px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-50"
             />
             <SegmentedControl<ToolPolicyDecision>
@@ -278,7 +268,7 @@ export const ConnectorServerPolicyCard: React.FC<{
               className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{isZh ? "添加规则" : "Add"}</span>
+              <span>{t("sx.connectors.addRuleBtn")}</span>
             </button>
           </form>
         </div>

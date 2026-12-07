@@ -1,10 +1,17 @@
 import React from "react";
 import { CheckCircle2 } from "lucide-react";
+import { translate } from "../../../lib/i18n";
 
+/**
+ * 返回扩展配置保存后的下一条消息生效提示文案：
+ * - 中文："配置已保存，运行中会话将在下一条消息自动应用新配置"
+ * - 英文："Saved. Active sessions will apply the new config on the next message."
+ */
 export function getCustomizeNextMessageNotice(isZh: boolean): string {
-  return isZh
-    ? "配置已保存，运行中会话将在下一条消息自动应用新配置"
-    : "Saved. Active sessions will apply the new config on the next message.";
+  if (isZh) {
+    return translate("zh", "sx.customize.nextMessageNotice");
+  }
+  return translate("en", "sx.customize.nextMessageNotice");
 }
 
 export const SavedNoticeBanner: React.FC<{ message: string | null; testId: string }> = ({

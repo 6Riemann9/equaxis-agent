@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { DesktopSessionInfo } from "@shared/protocol";
+import { useT, type Locale } from "../../lib/i18n";
 import { parseSwarmWorkerSession } from "../../lib/swarm-sessions";
 import { PixelBeeAvatar } from "../swarm/PixelBeeAvatar";
 
@@ -27,6 +28,11 @@ export const SidebarSwarmBucket: React.FC<SidebarSwarmBucketProps> = ({
   autoExpand = false,
   onSelectSession
 }) => {
+  let propLocale: Locale = "en";
+  if (isZh) {
+    propLocale = "zh";
+  }
+  const t = useT(propLocale);
   const hasActiveChild = swarmItems.some((s) => s.id === activeSessionId);
   const [expanded, setExpanded] = useState(() => Boolean(autoExpand || hasActiveChild));
 
@@ -64,7 +70,7 @@ export const SidebarSwarmBucket: React.FC<SidebarSwarmBucketProps> = ({
           )}
           <PixelBeeAvatar name="coordinator" state={runningCount > 0 ? "active" : "waiting"} size={14} />
           <span className="truncate">
-            {isZh ? `Swarm 子对话` : `Swarm sub-chats`}
+            {t("sx.sidebar.swarmSubChats")}
           </span>
         </span>
 

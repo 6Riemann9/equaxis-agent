@@ -208,20 +208,70 @@ test("M15-7: Top-5 热点文件 isZh ? 已清零、行数收敛且纯图标按�
   }
 });
 
-test("M15-7: 全仓 i18n-ratchet 通过且 desktop/src 剩余 isZh ? 严格低于 1,000 处", () => {
+test("M17-11: 全仓 i18n-ratchet 与 strict 门禁全部 PASS 且 desktop/src isZh ? 彻底清零为 0", () => {
   const report = checkI18nRatchet({ repoRoot });
   assert.equal(report.ok, true, `i18n-ratchet 未通过：${JSON.stringify(report.violations)}`);
-  assert.ok(report.totalHits < 1000, `AST 'isZh ?' 计数 ${report.totalHits} 未低于 1000`);
-  assert.ok(
-    report.totalExactMatches < 1000,
-    `正则 'isZh ?' 计数 ${report.totalExactMatches} 未低于 1000`
-  );
+  assert.equal(report.totalHits, 0, `AST 'isZh ?' 必须已清零（当前 ${report.totalHits}）`);
+  assert.equal(report.totalExactMatches, 0, `正则 'isZh ?' 必须已清零（当前 ${report.totalExactMatches}）`);
+
+  const strictReport = checkI18nRatchet({ repoRoot, strict: true });
+  assert.equal(strictReport.ok, true, `i18n-ratchet --strict 未通过：${JSON.stringify(strictReport.violations)}`);
 
   const baselinePath = path.join(repoRoot, "scripts", "i18n-ratchet-baseline.json");
   assert.ok(fs.existsSync(baselinePath), "scripts/i18n-ratchet-baseline.json 必须存在");
   const baselineJson = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
-  assert.equal(baselineJson.totalHits, report.totalHits);
-  assert.equal(baselineJson.files["desktop/src/renderer/components/settings/PreferencesTabs.tsx"], undefined);
+  assert.equal(baselineJson.totalHits, 0);
+  assert.equal(baselineJson.totalExactMatches, 0);
+  assert.deepEqual(baselineJson.files, {});
+});
+
+test("M17-11: 支持动态注册第 3 语种词库（ja）含占位符替换、英文回退与严格卸载清理", async () => {
+  const { i18nMod } = await loadI18nModules();
+  const {
+    createTranslator,
+    listRegisteredLocales,
+    normalizeLocale,
+    registerLocaleHook,
+    registerLocaleMessages,
+    selectByLocale,
+    translate,
+    unregisterLocaleMessages,
+    useT
+  } = i18nMod;
+
+  assert.equal(typeof registerLocaleMessages, "function");
+  assert.throws(() => registerLocaleMessages("en", { settingsClose: "X" }), /Invalid extension locale/);
+  assert.throws(() => registerLocaleMessages("zh", { settingsClose: "X" }), /Invalid extension locale/);
+
+  registerLocaleMessages("ja", {
+    settingsClose: "閉じる",
+    "prefs.usage.tokensPerDayDesc": "過去 {days} 日間のモード別トークン統計"
+  });
+
+  try {
+    assert.ok(listRegisteredLocales().includes("ja"));
+    assert.equal(translate("ja", "settingsClose"), "閉じる");
+    assert.equal(
+      translate("ja", "prefs.usage.tokensPerDayDesc", { days: 14 }),
+      "過去 14 日間のモード別トークン統計"
+    );
+    // 未翻译键按扩展语种规则自动回退至英文词库，绝不泄露 key 名或未插值原文
+    const tJa = createTranslator("ja");
+    assert.equal(tJa.locale, "ja");
+    assert.equal(tJa("projects.headerTitle", { name: "equaxis" }), "Project · equaxis");
+    assert.equal(selectByLocale("ja", "中文", "English"), "English");
+
+    registerLocaleHook(() => "ja");
+    assert.equal(useT().locale, "ja");
+    assert.equal(useT()("settingsClose"), "閉じる");
+  } finally {
+    unregisterLocaleMessages("ja");
+    registerLocaleHook(() => "zh");
+  }
+
+  // 注销后未知语种保持向后兼容，回落为 zh
+  assert.equal(normalizeLocale("ja"), "zh");
+  assert.equal(listRegisteredLocales().includes("ja"), false);
 });
 
 test("M15-7: check-i18n-ratchet 阻断回退、支持严格模式与收紧更新基线", () => {

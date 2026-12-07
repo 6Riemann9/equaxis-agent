@@ -2,7 +2,7 @@ import React from "react";
 import { FileText, Folder, Paperclip, X } from "lucide-react";
 import type { ChatMessageAttachment, InlineReviewComment } from "@shared/protocol";
 import { type ComposerAttachment, formatByteSize } from "../../lib/composer-attachments";
-import { type Locale, translate } from "../../lib/i18n";
+import { type Locale, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { SharedAttachmentImageButton } from "../chat/ChatMessageShared";
 
@@ -30,7 +30,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
   onRemoveReviewComment,
   onClearReviewComments
 }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   if (attachments.length === 0 && activeComments.length === 0) return null;
 
   return (
@@ -50,7 +50,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             <span className="truncate font-medium">{att.name}</span>
             <button
               type="button"
-              aria-label={translate(locale, "a11y.removeImage", { name: att.name })}
+              aria-label={t("a11y.removeImage", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -68,7 +68,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             <span className="truncate font-medium">{att.name}</span>
             <button
               type="button"
-              aria-label={translate(locale, "a11y.removeFolder", { name: att.name })}
+              aria-label={t("a11y.removeFolder", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -88,11 +88,11 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
               {formatByteSize(att.size)}
             </span>
             <span className="shrink-0 rounded bg-[var(--bg-chrome)] px-1 py-0.5 text-[9.5px] text-[var(--text-muted)]">
-              {isZh ? "本地路径" : "Local path"}
+              {t("ccs.composer.localPathTag")}
             </span>
             <button
               type="button"
-              aria-label={translate(locale, "a11y.removeFileRef", { name: att.name })}
+              aria-label={t("a11y.removeFileRef", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -113,7 +113,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             </span>
             <button
               type="button"
-              aria-label={translate(locale, "a11y.removeAttachment", { name: att.name })}
+              aria-label={t("a11y.removeAttachment", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -135,7 +135,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
           <span className="truncate text-[var(--text-secondary)]">{rc.body}</span>
           <button
             type="button"
-            aria-label={translate(locale, "a11y.removeReviewComment", { target: `${rc.filePath}:${rc.line}` })}
+            aria-label={t("a11y.removeReviewComment", { target: `${rc.filePath}:${rc.line}` })}
             onClick={() => onRemoveReviewComment(rc.id)}
             className="ml-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >
@@ -150,7 +150,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
           onClick={onClearReviewComments}
           className="ml-auto text-[10.5px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
         >
-          {translate(locale, "clearAll")}
+          {t("clearAll")}
         </button>
       )}
     </div>
@@ -162,7 +162,7 @@ export const MessageAttachmentsList: React.FC<{
   attachments?: ChatMessageAttachment[];
 }> = ({ attachments }) => {
   const locale = useDesktopStore((s) => s.locale);
-  const isZh = locale === "zh";
+  const t = useT(locale);
   if (!attachments || attachments.length === 0) return null;
 
   return (
@@ -203,7 +203,7 @@ export const MessageAttachmentsList: React.FC<{
             )}
             {att.referenceOnly && (
               <span className="shrink-0 rounded bg-[var(--bg-chrome)] px-1 py-0.5 text-[9.5px] text-[var(--text-muted)]">
-                {isZh ? "本地路径" : "Local path"}
+                {t("ccs.composer.localPathTag")}
               </span>
             )}
           </span>

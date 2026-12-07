@@ -1,5 +1,6 @@
 import React from "react";
 import { ChevronsDownUp, ChevronsUpDown } from "lucide-react";
+import { useT, type Locale } from "../../lib/i18n";
 import type { MiniPaneRailSide } from "../../lib/mini-pane-layout";
 
 /**
@@ -9,10 +10,11 @@ export const MiniRailHeaderBar: React.FC<{
   side: MiniPaneRailSide;
   paneCount: number;
   anyExpanded: boolean;
-  isZh: boolean;
+  locale: Locale;
   onToggleAll: () => void;
   onCloseAll: () => void;
-}> = ({ side, paneCount, anyExpanded, isZh, onToggleAll, onCloseAll }) => {
+}> = ({ side, paneCount, anyExpanded, locale, onToggleAll, onCloseAll }) => {
+  const t = useT(locale);
   if (paneCount < 2) return null;
 
   return (
@@ -21,9 +23,9 @@ export const MiniRailHeaderBar: React.FC<{
       className="pointer-events-auto mb-2 flex h-[28px] shrink-0 items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/92 px-2.5 text-[10.5px] backdrop-blur-md"
     >
       <span className="font-medium text-[var(--text-secondary)]">
-        {isZh
-          ? `${side === "left" ? "左侧悬浮" : "右侧悬浮"} · ${paneCount}`
-          : `${side === "left" ? "Left" : "Right"} · ${paneCount}`}
+        {side === "left"
+          ? t("ccs.mini.leftSideCount", { count: paneCount })
+          : t("ccs.mini.rightSideCount", { count: paneCount })}
       </span>
       <div className="flex items-center gap-1">
         <button
@@ -35,12 +37,12 @@ export const MiniRailHeaderBar: React.FC<{
           {anyExpanded ? (
             <>
               <ChevronsDownUp className="h-3 w-3" />
-              <span>{isZh ? "全部折叠" : "Collapse all"}</span>
+              <span>{t("ccs.mini.collapseAll")}</span>
             </>
           ) : (
             <>
               <ChevronsUpDown className="h-3 w-3" />
-              <span>{isZh ? "全部展开" : "Expand all"}</span>
+              <span>{t("ccs.mini.expandAll")}</span>
             </>
           )}
         </button>
@@ -50,7 +52,7 @@ export const MiniRailHeaderBar: React.FC<{
           onClick={onCloseAll}
           className="rounded px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)]"
         >
-          {isZh ? "清空" : "Clear"}
+          {t("ccs.mini.clear")}
         </button>
       </div>
     </div>

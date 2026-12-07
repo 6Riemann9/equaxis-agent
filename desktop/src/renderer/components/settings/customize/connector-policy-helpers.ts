@@ -1,4 +1,5 @@
 import type { ConnectorPolicyMap, PermissionMode, ToolPolicyDecision } from "@shared/protocol";
+import { createTranslator, type Locale } from "../../../lib/i18n";
 
 const POLICY_KEY_RE =
   /^[A-Za-z0-9_][A-Za-z0-9._-]*(?:[:/](?:\*|[A-Za-z0-9_][A-Za-z0-9._-]*))?$/;
@@ -54,16 +55,22 @@ export function extractToolOverridesForServer(
   });
 }
 
+function resolveConnectorHelperLocale(localeOrIsZh: Locale | boolean): Locale {
+  if (localeOrIsZh === "zh" || localeOrIsZh === true) return "zh";
+  return "en";
+}
+
 export function normalizeServerToolRuleInput(
   serverId: string,
   rawInput: string,
-  isZh: boolean
+  localeOrIsZh: Locale | boolean
 ): { ok: true; key: string } | { ok: false; error: string } {
+  const t = createTranslator(resolveConnectorHelperLocale(localeOrIsZh));
   const trimmed = rawInput.trim();
   if (!trimmed) {
     return {
       ok: false,
-      error: isZh ? "请输入工具名或通配符 *" : "Please enter a tool name or *"
+      error: t("sx.connectors.ruleInputEmpty")
     };
   }
   let candidate = trimmed;
@@ -75,9 +82,7 @@ export function normalizeServerToolRuleInput(
     if (!ownsRule) {
       return {
         ok: false,
-        error: isZh
-          ? `规则前缀必须归属当前 Server（${serverId}:tool 或 ${serverId}:*）`
-          : `Rule must start with "${serverId}:" or "${serverId}/"`
+        error: t("sx.connectors.rulePrefixMismatch", { serverId })
       };
     }
   } else {
@@ -87,9 +92,7 @@ export function normalizeServerToolRuleInput(
   if (!isSafePolicyKey(candidate)) {
     return {
       ok: false,
-      error: isZh
-        ? `规则键名非法（禁止 ..、空白与控制字符，且长度 <= 140）：${candidate}`
-        : `Invalid policy key (no "..", whitespace or control chars, <= 140 chars): ${candidate}`
+      error: t("sx.connectors.ruleKeyInvalid", { candidate })
     };
   }
   return { ok: true, key: candidate };

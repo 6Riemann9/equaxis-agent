@@ -1,4 +1,6 @@
 import { zhA11y } from "./a11y";
+import { zhCcsChat } from "./ccs-chat";
+import { zhCcsComposer } from "./ccs-composer";
 import { zhChat } from "./chat";
 import { zhChatTools } from "./chat-tools";
 import { zhCommon } from "./common";
@@ -8,6 +10,10 @@ import { zhHooks } from "./hooks";
 import { zhPreview } from "./preview";
 import { zhProjects } from "./projects";
 import { zhSettings } from "./settings";
+import { zhSxSettings } from "./sx-settings";
+import { zhSxSidebar } from "./sx-sidebar";
+import { zhVmModals } from "./vm-modals";
+import { zhVmViews } from "./vm-views";
 import { zhWorkspace } from "./workspace";
 
 export const zhMessages = {
@@ -16,16 +22,24 @@ export const zhMessages = {
   ...zhA11y,
   ...zhWorkspace,
   ...zhChat,
+  ...zhCcsChat,
+  ...zhCcsComposer,
   ...zhChatTools,
   ...zhPreview,
   ...zhHooks,
   ...zhSettings,
+  ...zhSxSettings,
+  ...zhSxSidebar,
   ...zhProjects,
-  ...zhEvalBench
+  ...zhEvalBench,
+  ...zhVmViews,
+  ...zhVmModals
 } as const;
 
 export {
   zhA11y,
+  zhCcsChat,
+  zhCcsComposer,
   zhChat,
   zhChatTools,
   zhCommon,
@@ -35,5 +49,9 @@ export {
   zhPreview,
   zhProjects,
   zhSettings,
+  zhSxSettings,
+  zhSxSidebar,
+  zhVmModals,
+  zhVmViews,
   zhWorkspace
 };

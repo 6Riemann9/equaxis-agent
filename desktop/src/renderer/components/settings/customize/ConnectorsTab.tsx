@@ -6,6 +6,7 @@ import type {
   ToolPolicyDecision
 } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
+import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl } from "../SettingsPrimitives";
 import { ConnectorServerPolicyCard } from "./ConnectorServerPolicyCard";
@@ -25,7 +26,7 @@ export const ConnectorsTab: React.FC = () => {
   const permissionMode = useDesktopStore((s) => s.permissionMode);
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const api = getDesktopClient();
 
   const [query, setQuery] = useState("");
@@ -38,7 +39,7 @@ export const ConnectorsTab: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
-  const nextMessageNotice = getCustomizeNextMessageNotice(isZh);
+  const nextMessageNotice = getCustomizeNextMessageNotice(t.locale === "zh");
 
   useEffect(() => {
     void api
@@ -128,11 +129,7 @@ export const ConnectorsTab: React.FC = () => {
     const serverId = newServerName.trim();
     if (!serverId) return;
     if (!SERVER_ID_RE.test(serverId) || serverId.includes("..") || serverId.length > 140) {
-      setErrorMsg(
-        isZh
-          ? `Server 名称非法：仅允许字母、数字、._-（禁止 .. 与空白）：${serverId}`
-          : `Invalid server name (letters, digits, ._- only; no ".." or whitespace): ${serverId}`
-      );
+      setErrorMsg(t("sx.connectors.invalidServerName", { serverId }));
       return;
     }
     const ok = await persistPolicies({ ...policies, [serverId]: newServerDecision });
@@ -145,22 +142,22 @@ export const ConnectorsTab: React.FC = () => {
   const builtinTools = [
     {
       key: "builtin:web-search",
-      label: isZh ? "网页搜索" : "Web search",
+      label: t("sx.connectors.builtinWebSearch"),
       icon: <Globe className="h-4 w-4 text-[var(--accent-primary)]" />
     },
     {
       key: "builtin:web-fetch",
-      label: isZh ? "网页抓取" : "Web fetch",
+      label: t("sx.connectors.builtinWebFetch"),
       icon: <Link2 className="h-4 w-4 text-[var(--accent-primary)]" />
     },
     {
       key: "builtin:shell",
-      label: isZh ? "Shell 命令" : "Shell / Bash",
+      label: t("sx.connectors.builtinShell"),
       icon: <Terminal className="h-4 w-4 text-[var(--accent-primary)]" />
     },
     {
       key: "builtin:file-write",
-      label: isZh ? "工作区文件写入" : "File writes",
+      label: t("sx.connectors.builtinFileWrite"),
       icon: <Shield className="h-4 w-4 text-[var(--accent-primary)]" />
     }
   ].filter((item) => !query.trim() || item.label.toLowerCase().includes(query.trim().toLowerCase()));
@@ -293,11 +290,7 @@ export const ConnectorsTab: React.FC = () => {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={
-              isZh
-                ? "搜索内建工具、MCP Server 或工具规则..."
-                : "Search built-in tools, MCP servers, or tool rules..."
-            }
+            placeholder={t("sx.connectors.searchPlaceholder")}
             className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -317,7 +310,7 @@ export const ConnectorsTab: React.FC = () => {
       {/* Built-in tools section */}
       <section className="space-y-2.5">
         <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
-          {isZh ? "内建工具" : "Built-in tools"}
+          {t("sx.connectors.builtinHeading")}
         </h3>
         <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
           {builtinTools.map((tool) => {
@@ -338,9 +331,9 @@ export const ConnectorsTab: React.FC = () => {
                   value={current}
                   onChange={(val) => void setBuiltinPolicy(tool.key, val)}
                   options={[
-                    { value: "default", label: isZh ? "默认" : "Default" },
-                    { value: "ask", label: isZh ? "总是询问" : "Always ask" },
-                    { value: "block", label: isZh ? "禁止" : "Blocked" }
+                    { value: "default", label: t("sx.connectors.policyDefault") },
+                    { value: "ask", label: t("sx.connectors.policyAsk") },
+                    { value: "block", label: t("sx.connectors.policyBlock") }
                   ]}
                 />
               </div>
@@ -353,9 +346,7 @@ export const ConnectorsTab: React.FC = () => {
       <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
-            {isZh
-              ? "MCP Servers（支持按 Server 与按工具细粒度策略）"
-              : "MCP Servers (Server & per-tool policies)"}
+            {t("sx.connectors.mcpHeading")}
           </h3>
         </div>
 
@@ -367,11 +358,7 @@ export const ConnectorsTab: React.FC = () => {
             value={newServerName}
             onChange={(e) => setNewServerName(e.target.value)}
             disabled={saving}
-            placeholder={
-              isZh
-                ? "添加 MCP Server 策略（如 github、postgres）"
-                : "Add MCP server policy (e.g. github, postgres)"
-            }
+            placeholder={t("sx.connectors.addServerPlaceholder")}
             className="h-8 min-w-[200px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-50"
           />
           <SegmentedControl<ToolPolicyDecision>
@@ -390,7 +377,7 @@ export const ConnectorsTab: React.FC = () => {
             className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>{isZh ? "添加 Server" : "Add Server"}</span>
+            <span>{t("sx.connectors.addServerBtn")}</span>
           </button>
         </form>
 
@@ -409,7 +396,7 @@ export const ConnectorsTab: React.FC = () => {
                   toolOverrides={toolOverrides}
                   expanded={Boolean(expandedServers[srv.id])}
                   saving={saving}
-                  isZh={isZh}
+                  isZh={t.locale === "zh"}
                   onToggleExpand={() => toggleExpand(srv.id)}
                   onChangeServerDecision={(val) => void setConnectorDecision(srv.id, val)}
                   onUpsertToolRule={upsertToolRule}
@@ -426,7 +413,7 @@ export const ConnectorsTab: React.FC = () => {
       {/* Equaxis Runtime Connectors */}
       <section className="space-y-2.5">
         <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
-          {isZh ? "Equaxis 连接器与协议适配器" : "Equaxis Connectors & Protocol Bridges"}
+          {t("sx.connectors.runtimeHeading")}
         </h3>
         <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
           {filteredConnectors.map((conn) => {
@@ -442,7 +429,7 @@ export const ConnectorsTab: React.FC = () => {
                 toolOverrides={toolOverrides}
                 expanded={Boolean(expandedServers[conn.id])}
                 saving={saving}
-                isZh={isZh}
+                isZh={t.locale === "zh"}
                 onToggleExpand={() => toggleExpand(conn.id)}
                 onChangeServerDecision={(val) => void setConnectorDecision(conn.id, val)}
                 onUpsertToolRule={upsertToolRule}
