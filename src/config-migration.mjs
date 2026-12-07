@@ -35,6 +35,11 @@ function collectDeprecatedNotices(raw) {
       );
     }
   }
+  const rel = raw?.reliability;
+  if (rel && typeof rel === "object" && !Array.isArray(rel) && Object.hasOwn(rel, "eval")) {
+    deprecatedRemoved.push("reliability.eval");
+    notices.push("Removed obsolete reliability.eval fields (cohort, versionId).");
+  }
   return { deprecatedRemoved, notices };
 }
 

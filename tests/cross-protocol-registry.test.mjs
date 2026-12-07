@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CrossProtocolToolRegistry } from "../src/cross-protocol-registry.mjs";
+import { CrossProtocolToolRegistry } from "../src/protocol-adapters.mjs";
 
 const source = (id, protocol, names) => ({
   id, protocol, ttlMs: 1000,

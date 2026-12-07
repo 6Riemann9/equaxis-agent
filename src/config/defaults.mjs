@@ -54,10 +54,6 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     checkpoints: { enabled: true },
     trace: { maxFileBytes: 5 * 1024 * 1024, maxFiles: 3 },
     protectPaths: [".env", ".git/", "node_modules/", "*.pem", "*.key", ".pi/runtime/approvals/"],
-    eval: {
-      cohort: "",
-      versionId: ""
-    },
     approval: {
       highRiskBash: true,
       writesOutsideWorkspace: true,

@@ -302,7 +302,7 @@ test("rejects unknown keys in built-in config sections (DSH discipline)", (t) =>
   }
 });
 
-test("known keys including recent additions still load", (t) => {
+test("known keys including recent additions still load and legacy reliability.eval is ignored cleanly", (t) => {
   const root = workspace(t);
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
@@ -312,7 +312,7 @@ test("known keys including recent additions still load", (t) => {
   }));
   const config = loadConfig(root);
   assert.equal(config.unified.subagents.evidence.enabled, false);
-  assert.equal(config.unified.reliability.eval.cohort, "train");
+  assert.equal(config.unified.reliability.eval, undefined);
   assert.equal(config.unified.memory.segmentation.threshold, 0.7);
 });
 
