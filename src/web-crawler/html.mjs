@@ -4,6 +4,16 @@ export function compactWhitespace(text) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
 
+function stripHtmlTagsIteratively(raw, replacement = "") {
+  let cur = String(raw ?? "");
+  let prev;
+  do {
+    prev = cur;
+    cur = cur.replace(/<[^>]+>/g, replacement);
+  } while (cur !== prev);
+  return cur;
+}
+
 function decodeCodePoint(value, fallback) {
   return Number.isInteger(value) && value >= 0 && value <= 0x10ffff
     ? String.fromCodePoint(value)
@@ -138,7 +148,7 @@ function extractFirstTagBlock(source, tagName) {
     const closeStart = findNextTagBoundary(lower, closeToken, openEnd + 1);
     if (closeStart === -1) return "";
     const inner = source.slice(openEnd + 1, closeStart);
-    const plain = compactWhitespace(inner.replace(/<[^>]+>/g, " "));
+    const plain = compactWhitespace(stripHtmlTagsIteratively(inner, " "));
     if (plain.length >= 200) return inner;
     cursor = closeStart + closeToken.length;
   }
@@ -159,7 +169,7 @@ function extractMetaDescription(source) {
 }
 
 function formatLinkMarkdown(href, rawLabel, baseUrl) {
-  const label = compactWhitespace(decodeHtmlEntities(rawLabel.replace(/<[^>]+>/g, " ")));
+  const label = compactWhitespace(decodeHtmlEntities(stripHtmlTagsIteratively(rawLabel, " ")));
   if (!label) return "";
   try {
     const resolved = normalizeVisitUrl(new URL(decodeHtmlEntities(href).trim(), baseUrl));
@@ -183,7 +193,7 @@ function htmlToMarkdown(bodyWithoutHeadNoise, baseUrl) {
   let md = preferred.replace(/<pre\b([^>]*)>([\s\S]*?)<\/pre>/gi, (_full, attrs, inner) => {
     const langMatch = String(attrs ?? "").match(/language-([a-z0-9_+-]+)/i) ?? String(inner).match(/language-([a-z0-9_+-]+)/i);
     const lang = langMatch ? langMatch[1].toLowerCase() : "";
-    const codeText = decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, "")).replace(/^\n+|\n+$/g, "");
+    const codeText = decodeHtmlEntities(stripHtmlTagsIteratively(inner, "")).replace(/^\n+|\n+$/g, "");
     const token = `\n\n@@EQUAXIS_PRE_${fencedBlocks.length}@@\n\n`;
     fencedBlocks.push(`\`\`\`${lang}\n${codeText}\n\`\`\``);
     return token;
@@ -191,18 +201,18 @@ function htmlToMarkdown(bodyWithoutHeadNoise, baseUrl) {
 
   md = md
     .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_full, inner) => {
-      const inline = compactWhitespace(decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, "")));
+      const inline = compactWhitespace(decodeHtmlEntities(stripHtmlTagsIteratively(inner, "")));
       return inline ? `\`${inline}\`` : "";
     })
     .replace(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))[^>]*>([\s\S]*?)<\/a>/gi, (_m, q1, q2, q3, inner) =>
       formatLinkMarkdown(q1 ?? q2 ?? q3 ?? "", inner, baseUrl)
     )
     .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level, inner) => {
-      const heading = compactWhitespace(decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, " ")));
+      const heading = compactWhitespace(decodeHtmlEntities(stripHtmlTagsIteratively(inner, " ")));
       return heading ? `\n\n${"#".repeat(Number(level))} ${heading}\n\n` : "\n\n";
     })
     .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner) => {
-      const quote = compactWhitespace(decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, " ")));
+      const quote = compactWhitespace(decodeHtmlEntities(stripHtmlTagsIteratively(inner, " ")));
       return quote ? `\n\n> ${quote}\n\n` : "\n\n";
     })
     .replace(/<li\b[^>]*>/gi, "\n- ")
@@ -211,8 +221,8 @@ function htmlToMarkdown(bodyWithoutHeadNoise, baseUrl) {
     .replace(/<br\b[^>]*\/?>/gi, "\n")
     .replace(/<t[dh]\b[^>]*>/gi, " | ")
     .replace(/<\/tr>/gi, "\n")
-    .replace(/<\/?(?:p|div|section|article|header|main|table|thead|tbody|ul|ol|dl|dt|dd)\b[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, " ");
+    .replace(/<\/?(?:p|div|section|article|header|main|table|thead|tbody|ul|ol|dl|dt|dd)\b[^>]*>/gi, "\n");
+  md = stripHtmlTagsIteratively(md, " ");
 
   md = decodeHtmlEntities(md)
     .replace(/[ \t]+\n/g, "\n")
@@ -246,9 +256,10 @@ export function extractHtmlContent(html, baseUrl) {
   for (const tag of ["script", "style", "noscript", "template", "svg"]) {
     body = stripHtmlTagBlock(body, tag);
   }
-  const plainBody = body
-    .replace(/<(?:br|p|div|section|article|header|footer|main|li|tr|h[1-6])\b[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, " ");
+  const plainBody = stripHtmlTagsIteratively(
+    body.replace(/<(?:br|p|div|section|article|header|footer|main|li|tr|h[1-6])\b[^>]*>/gi, "\n"),
+    " "
+  );
   const text = compactWhitespace(decodeHtmlEntities(plainBody));
   const markdown = htmlToMarkdown(body, baseUrl);
   return { title, description, text, markdown, links };

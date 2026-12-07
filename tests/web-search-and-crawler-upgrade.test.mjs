@@ -164,10 +164,20 @@ test("searchWeb cascades Tavily -> DuckDuckGo (uddg unwrap) -> Bing (a1 unwrap) 
     </div>
   `;
 
+  const isTestHost = (rawUrl, domain) => {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      return host === domain || host.endsWith(`.${domain}`);
+    } catch {
+      return false;
+    }
+  };
+
   let ddgShouldChallenge = false;
   const fetchImpl = async (url) => {
     const href = String(url);
-    if (href.includes("api.tavily.com")) {
+    const parsed = new URL(href);
+    if (isTestHost(href, "api.tavily.com")) {
       return new Response(
         JSON.stringify({
           results: [{ title: "Tavily APCA", url: "https://tavily.example/apca", content: "Tavily snippet" }]
@@ -175,7 +185,7 @@ test("searchWeb cascades Tavily -> DuckDuckGo (uddg unwrap) -> Bing (a1 unwrap) 
         { status: 200, headers: { "content-type": "application/json" } }
       );
     }
-    if (href.includes("duckduckgo.com")) {
+    if (isTestHost(href, "duckduckgo.com")) {
       if (ddgShouldChallenge) {
         return new Response("<html><form class='captcha-form'>Please verify you are human</form></html>", {
           status: 429,
@@ -184,7 +194,7 @@ test("searchWeb cascades Tavily -> DuckDuckGo (uddg unwrap) -> Bing (a1 unwrap) 
       }
       return new Response(ddgHtml, { status: 200, headers: { "content-type": "text/html" } });
     }
-    if (href.includes("bing.com/search")) {
+    if (isTestHost(href, "bing.com") && parsed.pathname.startsWith("/search")) {
       return new Response(
         `<ol id="b_results"><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;u=a1${bingTargetB64}">Bing APCA Note</a></h2><div class="b_caption"><p>Decoded target link</p></div></li></ol>`,
         { status: 200, headers: { "content-type": "text/html" } }
@@ -234,22 +244,23 @@ test("searchWeb cascades Tavily -> DuckDuckGo (uddg unwrap) -> Bing (a1 unwrap) 
   // 4) Bing RSS XML 解析与 Wikipedia 多词 OR 放宽兜底
   const rssWikiFetch = async (u) => {
     const href = String(u);
-    if (href.includes("duckduckgo.com")) {
+    const parsed = new URL(href);
+    if (isTestHost(href, "duckduckgo.com")) {
       return new Response("<html>challenge</html>", { status: 202, headers: { "content-type": "text/html" } });
     }
-    if (href.includes("cn.bing.com") && href.includes("format=rss")) {
+    if (isTestHost(href, "cn.bing.com") && parsed.searchParams.get("format") === "rss") {
       return new Response(
         `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><item><title>APCA &amp; Dark Mode</title><link>https://rss.example/apca-guide</link><description>Contrast guide via &lt;b&gt;Bing RSS&lt;/b&gt;.</description><pubDate>Mon, 07 Dec 2026 03:00:00 GMT</pubDate></item></channel></rss>`,
         { status: 200, headers: { "content-type": "application/xml" } }
       );
     }
-    if (href.includes("bing.com")) {
+    if (isTestHost(href, "bing.com")) {
       return new Response(`<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>`, {
         status: 200,
         headers: { "content-type": "application/xml" }
       });
     }
-    if (href.includes("wikipedia.org/w/api.php")) {
+    if (isTestHost(href, "wikipedia.org") && parsed.pathname.startsWith("/w/api.php")) {
       const sr = new URL(href).searchParams.get("srsearch") ?? "";
       const hits = sr.includes(" OR ")
         ? [{ title: "Dark mode", snippet: "<span class='searchmatch'>Dark</span> mode UI" }]

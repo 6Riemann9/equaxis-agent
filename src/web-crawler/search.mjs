@@ -39,7 +39,13 @@ function readEnvOrDotEnv(name, options = {}) {
 }
 
 function stripTagsAndEntities(raw) {
-  return compactWhitespace(decodeHtmlEntities(String(raw ?? "").replace(/<[^>]+>/g, " ")));
+  let cur = String(raw ?? "");
+  let prev;
+  do {
+    prev = cur;
+    cur = cur.replace(/<[^>]+>/g, " ");
+  } while (cur !== prev);
+  return compactWhitespace(decodeHtmlEntities(cur));
 }
 
 function clampInt(value, min, max, fallback) {
@@ -63,11 +69,17 @@ function normalizeDomains(domains) {
   return out.slice(0, 8);
 }
 
+function isHostOrSubdomain(hostname, domain) {
+  const host = String(hostname ?? "").toLowerCase().replace(/\.+$/, "");
+  const cleanDomain = String(domain ?? "").toLowerCase().replace(/^\.+|\.+$/g, "");
+  return Boolean(host && cleanDomain && (host === cleanDomain || host.endsWith(`.${cleanDomain}`)));
+}
+
 function matchesDomainFilter(urlStr, domains) {
   if (!domains.length) return true;
   try {
-    const host = new URL(urlStr).hostname.toLowerCase().replace(/\.+$/, "");
-    return domains.some((d) => host === d || host.endsWith(`.${d}`));
+    const host = new URL(urlStr).hostname;
+    return domains.some((d) => isHostOrSubdomain(host, d));
   } catch {
     return false;
   }
@@ -89,12 +101,12 @@ export function unwrapRedirectResultUrl(rawHref) {
         ? new URL(decoded, "https://duckduckgo.com")
         : new URL(decoded);
 
-    if (parsed.hostname.endsWith("duckduckgo.com")) {
+    if (isHostOrSubdomain(parsed.hostname, "duckduckgo.com")) {
       if (parsed.pathname.startsWith("/y.js")) return "";
       const uddg = parsed.searchParams.get("uddg");
       if (uddg) return uddg;
     }
-    if (parsed.hostname.endsWith("bing.com") && parsed.pathname.startsWith("/ck/a")) {
+    if (isHostOrSubdomain(parsed.hostname, "bing.com") && parsed.pathname.startsWith("/ck/a")) {
       const encoded = parsed.searchParams.get("u") ?? "";
       if (encoded.startsWith("a1")) {
         const b64 = encoded.slice(2).replace(/-/g, "+").replace(/_/g, "/");
