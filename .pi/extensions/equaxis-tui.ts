@@ -387,7 +387,7 @@ export default function equaxisTuiExtension(pi: ExtensionAPI) {
       return;
     }
 
-    const profile = String(services.config?.runtime?.profile ?? "standard");
+    const profile = String(services.config?.runtime?.profile ?? "full");
     const permissionMode = String(services.config?.reliability?.mode ?? "enforce");
     const sandboxTier = String(services.config?.sandbox?.defaultTier ?? "");
     cachedGit.branch = readGitBranchSync(ctx.cwd);

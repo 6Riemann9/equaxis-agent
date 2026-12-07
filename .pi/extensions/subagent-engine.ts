@@ -327,6 +327,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_schedule",
     label: "Subagent Schedule",
+    defaultActive: false,
     description: "Declaratively schedule a DAG of subagents; independent nodes run in parallel, dependent nodes wait on their dependencies.",
     promptSnippet: "Schedule a graph of subagents with dependencies",
     promptGuidelines: [
@@ -364,6 +365,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_spawn",
     label: "Spawn Subagent",
+    defaultActive: false,
     description: "Spawn a single subagent in an isolated Equaxis JSON subprocess, optionally depending on other subagent ids.",
     promptSnippet: "Spawn one subagent",
     parameters: Type.Object({
@@ -415,6 +417,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_wait",
     label: "Wait for Subagents",
+    defaultActive: false,
     description: "Wait for one or more subagents to settle and return their final statuses and results. Consumes buffered auto-delivery so results are not delivered twice.",
     promptSnippet: "Wait for subagents to finish",
     parameters: Type.Object({
@@ -434,6 +437,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_list",
     label: "List Subagents",
+    defaultActive: false,
     description: "List all spawned subagents with their current status.",
     parameters: Type.Object({}),
     async execute() {
@@ -448,6 +452,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_cancel",
     label: "Cancel Subagents",
+    defaultActive: false,
     description: "Cancel one or more queued, blocked, or running subagents.",
     promptSnippet: "Cancel subagents",
     parameters: Type.Object({
@@ -466,6 +471,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_message",
     label: "Send Subagent Message",
+    defaultActive: false,
     description: "Deliver a message to another subagent's inbox (peer messaging).",
     promptSnippet: "Message a subagent",
     parameters: Type.Object({
@@ -484,6 +490,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_messages",
     label: "Read Subagent Messages",
+    defaultActive: false,
     description: "Read and drain messages queued for a subagent.",
     promptSnippet: "Read a subagent's inbox",
     parameters: Type.Object({
@@ -501,6 +508,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_check",
     label: "Check Subagent",
+    defaultActive: false,
     description: "Non-blocking check on a subagent's current status, attempts, and recent error. Use this to peek at progress without blocking on subagent_wait.",
     promptSnippet: "Check subagent progress",
     parameters: Type.Object({

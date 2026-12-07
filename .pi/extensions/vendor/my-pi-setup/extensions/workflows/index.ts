@@ -367,6 +367,7 @@ export default function workflows(pi: ExtensionAPI) {
   pi.registerTool({
     name: "workflow",
     label: "Workflow",
+    defaultActive: false,
     description: WORKFLOW_TOOL_DESCRIPTION,
     promptSnippet: WORKFLOW_PROMPT_SNIPPET,
     promptGuidelines: WORKFLOW_PROMPT_GUIDELINES,

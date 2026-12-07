@@ -80,7 +80,7 @@ const MAX_ENV_VALUE_LENGTH = 16_384;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]);
-const VALID_RUNTIME_PROFILES = new Set<RuntimeProfileId>(["raw", "minimal", "standard", "full"]);
+const VALID_RUNTIME_PROFILES = new Set<RuntimeProfileId>(["raw", "minimal", "full"]);
 const VALID_RELIABILITY_MODES = new Set<ReliabilityMode>(["enforce", "audit", "off"]);
 const VALID_EXTERNAL_EDIT_POLICIES = new Set<ExternalEditPolicy>(["prompt", "auto", "deny"]);
 const VALID_WORKTREE_LOCATIONS = new Set<WorktreeLocationMode>(["project-local", "global-root"]);
@@ -587,10 +587,10 @@ export async function getProjectConfig(params: {
   }
 
   const runtimeProfileRaw =
-    rawEquaxis.runtime?.profile ?? effective?.runtime?.profile ?? "standard";
+    rawEquaxis.runtime?.profile ?? effective?.runtime?.profile ?? "full";
   const runtimeProfile: RuntimeProfileId = VALID_RUNTIME_PROFILES.has(runtimeProfileRaw)
     ? runtimeProfileRaw
-    : "standard";
+    : "full";
 
   const reliabilityModeRaw =
     rawEquaxis.reliability?.mode ?? effective?.reliability?.mode ?? "enforce";

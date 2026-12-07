@@ -91,7 +91,7 @@ equaxis-agent/
                           +-----------------------+     +---------------------+
 ```
 
-### 3.1 Runtime Profiles 四档运行模式
+### 3.1 Runtime Profiles 三档运行模式
 
 通过 `EQUAXIS_PROFILE` 环境变量、`.pi/equaxis.json` 中的 `profile` 字段或 `--profile` 参数，[runtime-profiles.mjs](../src/runtime-profiles.mjs) 中的 `RUNTIME_PROFILES` 与 `profileExtensionSelection` 决定本次会话激活的扩展子集：
 
@@ -99,8 +99,7 @@ equaxis-agent/
 | --- | --- | --- |
 | `raw` | 纯上游基准模式 | `extensionIds: []`——不加载任何 Equaxis 扩展，仅运行原生 Pi `1.8.0`（对应 `npm run pi:raw`，即 `pi --no-extensions`） |
 | `minimal` | 极简安全验证环境 | 强制装载 `fatal` 核心（`provider`、`reliability`）+ `harness-panel`、`dashboard-command` |
-| `standard` | 默认生产配置 | 强制装载 `fatal` 核心 + `sandbox`、`equaxis-tui`、`settings-panel`、`tool-catalog`、`memory`、`skills`、`task-todos`、`code-intelligence`、`context-hygiene`、`swarm` |
-| `full` | 全能力工作台 | `extensionIds: null`——装载 `contracts.json` 中的全部 35 项扩展（仍受 `extensions.enabled` / `extensions.disabled` 叠加裁剪；非 `raw` 模式下 `fatal` 扩展始终启用） |
+| `full` | 默认全能力工作台（按需懒加载） | `extensionIds: null`——装载 `contracts.json` 中的全部 35 项扩展（专科工具统一 `defaultActive: false` + `tool_search` 按需激活；仍受 `extensions.enabled` / `extensions.disabled` 裁剪） |
 
 ### 3.2 分层配置与 Schema 校验
 

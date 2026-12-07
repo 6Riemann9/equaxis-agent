@@ -48,7 +48,7 @@ test("cli-terminal measures CJK double-width display columns accurately with ANS
 
 test("cli-help and cli-formatters produce grouped clean output", () => {
   const caps = { color: false, unicode: true, columns: 80, glyphs: detectTerminalCapabilities({ platform: "linux", env: {} }).glyphs };
-  const helpText = renderCliHelp(null, { version: "0.1.0", profile: "standard", caps });
+  const helpText = renderCliHelp(null, { version: "0.1.0", profile: "full", caps });
   assert.match(helpText, /Core & Health/);
   assert.match(helpText, /Models & Config/);
   assert.match(helpText, /--pi-help/);
@@ -63,7 +63,7 @@ test("cli-help and cli-formatters produce grouped clean output", () => {
   const prettyDoc = formatPrettyDoctorReport(
     {
       ok: false,
-      runtimeProfile: "standard",
+      runtimeProfile: "full",
       checks: [
         { id: "node", name: "Node.js", ok: true, detail: "v22.22.0", category: "environment" },
         { id: "provider-credentials", name: "Provider credentials", ok: false, detail: "none", category: "provider" }
@@ -77,7 +77,7 @@ test("cli-help and cli-formatters produce grouped clean output", () => {
   const prettyStatus = formatPrettyStatusReport(
     {
       version: "0.1.0",
-      profile: "standard",
+      profile: "full",
       profileSource: "config",
       projectRoot: repoRoot,
       runtimeRoot: repoRoot,

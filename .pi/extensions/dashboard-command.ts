@@ -189,7 +189,7 @@ export default function dashboardCommandExtension(pi: ExtensionAPI) {
 
     const doctor = runDoctor({ projectRoot: cwd, cwd, env: process.env });
     const cfg = services.config as Record<string, any>;
-    const profile = String(cfg?.runtime?.profile ?? "standard");
+    const profile = String(cfg?.runtime?.profile ?? "full");
     const selection = profileExtensionSelection(profile, cfg?.extensions ?? {});
     const activeExts = new Set<string>(selection ? selection.enabled : []);
     const disabledExts = new Set<string>(Array.isArray(cfg?.extensions?.disabled) ? cfg.extensions.disabled : []);

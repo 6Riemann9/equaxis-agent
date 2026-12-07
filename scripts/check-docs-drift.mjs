@@ -109,7 +109,7 @@ function checkPiBadgesAndVersion(readmeFiles, piVersion, violations) {
 
 function checkReadmeProfileTables(readmeFiles, runtimeProfiles, violations) {
   for (const { rel, content } of readmeFiles) {
-    for (const requiredProfile of ["raw", "minimal", "standard", "full"]) {
+    for (const requiredProfile of ["raw", "minimal", "full"]) {
       const row = extractMarkdownTableRow(content, requiredProfile);
       if (!row) {
         violations.push({
@@ -119,7 +119,7 @@ function checkReadmeProfileTables(readmeFiles, runtimeProfiles, violations) {
         });
         continue;
       }
-      if (requiredProfile === "minimal" || requiredProfile === "standard") {
+      if (requiredProfile === "minimal") {
         const expectedIds = runtimeProfiles?.[requiredProfile]?.extensionIds ?? [];
         for (const extId of expectedIds) {
           const tokenRe = new RegExp(`\`${escapeRegex(extId)}\``);

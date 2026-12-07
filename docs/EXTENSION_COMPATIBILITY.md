@@ -75,5 +75,5 @@ Equaxis 将全部 **35** 个内置及封装扩展登记于 `.pi/extensions/contr
 
 ## 5. Runtime Profile 与双向互通摘要
 
-- **按 Profile 自动裁剪**（[src/runtime-profiles.mjs](../src/runtime-profiles.mjs)）：`raw`（`0` 扩展，等价于纯 Pi `1.8.0` 基线）、`minimal`（2 个 `fatal` 核心 + `harness-panel` / `dashboard-command`）、`standard`（默认 12 项核心日用扩展）、`full`（全量 35 项清单扩展）。非 `raw` 模式下 `fatal` 扩展不可被 `.pi/equaxis.json` 中的 `extensions.disabled` 关闭。
+- **按 Profile 自动裁剪**（[src/runtime-profiles.mjs](../src/runtime-profiles.mjs)）：`raw`（`0` 扩展，等价于纯 Pi `1.8.0` 基线）、`minimal`（2 个 `fatal` 核心 + `harness-panel` / `dashboard-command`）、`full`（默认模式，加载全量 35 项清单扩展并对低频/专科工具按需懒加载激活）。非 `raw` 模式下 `fatal` 扩展不可被 `.pi/equaxis.json` 中的 `extensions.disabled` 关闭。
 - **向原生 Pi 暴露 Equaxis 扩展包**：根目录 `package.json` 的 `"pi": { "extensions": ["./.pi/extensions"] }` 允许标准 Pi 宿主直接挂载 Equaxis 扩展，所有 `degrade` 扩展在缺少 Equaxis 专属底座服务时按契约平稳降级。

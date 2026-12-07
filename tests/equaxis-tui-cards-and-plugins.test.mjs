@@ -665,11 +665,11 @@ test("slash autocomplete ranks clean core commands first without dropping legacy
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-tui-persist-"));
   t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
   fs.mkdirSync(path.join(sandbox, ".pi"), { recursive: true });
-  fs.writeFileSync(path.join(sandbox, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1, runtime: { profile: "standard" }, memory: { recallLimit: 7 } }, null, 2));
+  fs.writeFileSync(path.join(sandbox, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" }, memory: { recallLimit: 7 } }, null, 2));
   assert.equal(persistEquaxisUiPatch(sandbox, { style: "minimal" }).ok, true);
   assert.equal(persistEquaxisUiPatch(sandbox, { toolCards: false }).ok, true);
   const savedJson = JSON.parse(fs.readFileSync(path.join(sandbox, ".pi", "equaxis.json"), "utf8"));
-  assert.equal(savedJson.runtime.profile, "standard");
+  assert.equal(savedJson.runtime.profile, "full");
   assert.equal(savedJson.memory.recallLimit, 7);
   assert.equal(savedJson.ui.style, "minimal");
   assert.equal(savedJson.ui.toolCards, false);

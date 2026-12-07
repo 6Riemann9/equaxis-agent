@@ -235,6 +235,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
   pi.registerTool({
     name: "search",
     label: "Search Web",
+    defaultActive: false,
     description: SEARCH_TOOL_DESCRIPTION,
     promptSnippet: SEARCH_PROMPT_SNIPPET,
     promptGuidelines: SEARCH_PROMPT_GUIDELINES,
@@ -280,6 +281,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
   pi.registerTool({
     name: "crawl",
     label: "Crawl Website",
+    defaultActive: false,
     description: CRAWL_TOOL_DESCRIPTION,
     promptSnippet: CRAWL_PROMPT_SNIPPET,
     promptGuidelines: CRAWL_PROMPT_GUIDELINES,
@@ -361,6 +363,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
   pi.registerTool({
     name: "scrape",
     label: "Scrape Page",
+    defaultActive: false,
     description: SCRAPE_TOOL_DESCRIPTION,
     promptSnippet: SCRAPE_PROMPT_SNIPPET,
     promptGuidelines: SCRAPE_PROMPT_GUIDELINES,

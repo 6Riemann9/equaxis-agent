@@ -81,19 +81,19 @@ test("临时仓库破坏 README / README.zh-CN Profile 表会触发 checkDocsDri
   for (const readmeRel of ["README.md", "README.zh-CN.md"]) {
     const abs = path.join(dir, readmeRel);
     const original = fs.readFileSync(abs, "utf8");
-    const mutated = original.replace(/^(\|\s*`standard`[^\r\n]*)`swarm`([^\r\n]*)$/m, "$1`swarm-removed`$2");
-    assert.notEqual(mutated, original, `${readmeRel} should contain backticked swarm extension id in standard profile row`);
+    const mutated = original.replace(/^(\|\s*`minimal`[^\r\n]*)`harness-panel`([^\r\n]*)$/m, "$1`harness-panel-removed`$2");
+    assert.notEqual(mutated, original, `${readmeRel} should contain backticked harness-panel extension id in minimal profile row`);
     fs.writeFileSync(abs, mutated, "utf8");
   }
 
   const drift = await checkDocsDrift({ repoRoot: dir });
   assert.equal(drift.ok, false);
   assert.ok(
-    drift.violations.some((v) => v.rule === "readme-profile-drift" && v.file === "README.md" && v.message.includes("swarm")),
+    drift.violations.some((v) => v.rule === "readme-profile-drift" && v.file === "README.md" && v.message.includes("harness-panel")),
     JSON.stringify(drift.violations)
   );
   assert.ok(
-    drift.violations.some((v) => v.rule === "readme-profile-drift" && v.file === "README.zh-CN.md" && v.message.includes("swarm")),
+    drift.violations.some((v) => v.rule === "readme-profile-drift" && v.file === "README.zh-CN.md" && v.message.includes("harness-panel")),
     JSON.stringify(drift.violations)
   );
 });

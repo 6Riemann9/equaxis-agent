@@ -624,7 +624,7 @@ export const ProjectDetailTab: React.FC = () => {
               {debugOptionsOpen && (
                 <div className="mt-2.5 flex items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-base)] px-3 py-2">
                   <span className="text-[11px] text-[var(--text-secondary)]">{t("projects.runtimeProfileDebug")}</span>
-                  <SegmentedControl<RuntimeProfileId> value={draft.runtimeProfile} options={[{ value: "raw", label: "raw" }, { value: "minimal", label: "minimal" }, { value: "standard", label: "standard" }, { value: "full", label: "full" }]} onChange={(runtimeProfile) => setDraft({ ...draft, runtimeProfile })} />
+                  <SegmentedControl<RuntimeProfileId> value={draft.runtimeProfile} options={[{ value: "raw", label: "raw" }, { value: "minimal", label: "minimal" }, { value: "full", label: "full" }]} onChange={(runtimeProfile) => setDraft({ ...draft, runtimeProfile })} />
                 </div>
               )}
             </div>

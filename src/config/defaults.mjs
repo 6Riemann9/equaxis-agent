@@ -32,7 +32,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     }
   },
   runtime: {
-    profile: "standard",
+    profile: "full",
     services: { config: true, diagnostics: true, trace: true, status: true },
     gates: {
       enabled: true,

@@ -61,30 +61,15 @@ test("Pi 原生检索铁三角：scripts/equaxis.mjs 默认追加 --tools +grep,
   assert.ok(!noToolsArgs.includes("+grep,+find,+ls"));
 });
 
-test("runtime-profiles & tool-catalog: 默认精简核心集合与按需扩展目录完整", () => {
-  const standard = RUNTIME_PROFILES.standard;
-  assert.deepEqual(standard.extensionIds, [
-    "sandbox",
-    "equaxis-tui",
-    "settings-panel",
-    "tool-catalog",
-    "memory",
-    "skills",
-    "task-todos",
-    "code-intelligence",
-    "context-hygiene",
-    "swarm"
-  ]);
-  for (const offloaded of ["ast-tools", "code-graph", "harness-panel", "dashboard-command", "tool-scheduler", "protocol-tools"]) {
-    assert.equal(standard.extensionIds.includes(offloaded), false, `${offloaded} 应下沉至 full 或按需开启`);
-  }
-
+test("runtime-profiles & tool-catalog: 去 standard 化后默认 full 全量挂载且按需工具目录完整", () => {
+  assert.equal("standard" in RUNTIME_PROFILES, false, "standard profile 应已彻底移除");
   assert.deepEqual(RUNTIME_PROFILES.raw.extensionIds, []);
   assert.deepEqual(RUNTIME_PROFILES.minimal.extensionIds, ["harness-panel", "dashboard-command"]);
-  assert.ok(profileExtensionSelection("standard")?.enabled.includes("code-intelligence"));
+  assert.equal(RUNTIME_PROFILES.full.extensionIds, null);
+  assert.deepEqual(profileExtensionSelection("full"), { enabled: [] });
 
   const catalogNames = new Set(defaultToolCatalog.list().map((t) => t.name));
-  for (const requiredName of ["grep", "find", "ls", "multi_edit", "lsp_query", "todo_write", "task_update", "task_list", "swarm"]) {
+  for (const requiredName of ["grep", "find", "ls", "multi_edit", "lsp_query", "todo_write", "task_update", "task_list", "swarm", "web_search", "web_crawl"]) {
     assert.equal(catalogNames.has(requiredName), true, `defaultToolCatalog 缺少内置工具 ${requiredName}`);
   }
   const preview = defaultToolCatalog.contextPreview();
@@ -99,8 +84,10 @@ test("runtime-profiles & tool-catalog: 默认精简核心集合与按需扩展�
   assert.equal(commonNames.has("task_list"), true);
   assert.equal(commonNames.has("lsp_query") || tailNames.has("lsp_query"), true);
   assert.equal(commonNames.has("swarm") || tailNames.has("swarm"), true);
+  assert.equal(commonNames.has("web_search") || tailNames.has("web_search"), true);
   assert.ok(defaultToolCatalog.search("lsp_query", { limit: 5 }).some((t) => t.name === "lsp_query"));
   assert.ok(defaultToolCatalog.search("multi_edit", { limit: 5 }).some((t) => t.name === "multi_edit"));
+  assert.ok(defaultToolCatalog.search("web search", { limit: 5 }).some((t) => t.name === "web_search"));
 });
 
 test("code-index: 移除 desktop 硬编码排除并将默认扫描扩展到 src/packages/desktop/src/.pi/extensions", (t) => {

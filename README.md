@@ -82,7 +82,7 @@ Enforced by the TypeScript AST dependency gate in `scripts/check-arch-deps.mjs`:
 | `#memory` | `packages/memory/*` | Depends **only on `#protocol/*`**. Pure Node.js ESM 4-layer Markdown stack (`store`, `retriever`, `dreamer`, `wiki-graph`, `transcripts`, `scanner`, `secrets`, `paths`). |
 | `#observability` | `packages/observability/*` | Depends **only on `#protocol/*`**. `TelemetryHub` event/span bus, rotating JSONL store, `redactWithStats`, GenAI OTLP/HTTP exporter, `DoctorRegistry`, and diagnostic bundle builder. |
 
-#### 4 Runtime Profiles (`src/runtime-profiles.mjs` · `.pi/equaxis.json`)
+#### 3 Runtime Profiles (`src/runtime-profiles.mjs` · `.pi/equaxis.json`)
 
 Override per launch with `--profile <name>` or `EQUAXIS_PROFILE=<name>`:
 
@@ -90,8 +90,7 @@ Override per launch with `--profile <name>` or `EQUAXIS_PROFILE=<name>`:
 |---|---|---|
 | `raw` | `0` Equaxis extensions (`npm run pi:raw`) | Baseline upstream Pi `1.8.0` isolation & regression check |
 | `minimal` | Fatal governance core (`provider`, `reliability-harness`) + `harness-panel`, `dashboard-command` | Lowest startup footprint with full policy, approval, cost brake & trace enforcement |
-| `standard` *(default)* | `minimal` + `sandbox`, `equaxis-tui`, `settings-panel`, `tool-catalog`, `memory`, `skills`, `task-todos`, `code-intelligence`, `context-hygiene`, `swarm` | Everyday flagship coding profile with lazy tool activation |
-| `full` | All manifest-enabled extensions in `.pi/extensions/contracts.json` (adds `companion`, `subagent-engine`, `web-crawler`, `browser`, `code-graph`, `doc-wiki`, `goal-state`, `refine`, `tool-scheduler`, `protocol-tools`, `desktop-command`, `prefix-stability`, `intent-gate`, and bundled community tools) | Complete multi-agent, Companion, browser, AST/LSP & telemetry suite |
+| `full` *(default)* | All manifest-enabled extensions in `.pi/extensions/contracts.json` (`sandbox`, `equaxis-tui`, `settings-panel`, `tool-catalog`, `memory`, `skills`, `task-todos`, `code-intelligence`, `context-hygiene`, `swarm`, `web-crawler`, `browser`, `subagent-engine`, `companion`, `ast-tools`, `code-graph`, `doc-wiki`, `goal-state`, `refine`, `tool-scheduler`, `protocol-tools`, etc.) | Default production workspace with full capability and on-demand lazy tool activation (`defaultActive: false` + `tool_search`) |
 
 </details>
 

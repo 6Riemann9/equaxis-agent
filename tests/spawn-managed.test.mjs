@@ -428,7 +428,7 @@ test("ast-tools / hooks-engine / productization 危险启动点改造保持测�
     JSON.stringify({
       schemaVersion: 1,
       runtime: {
-        profile: "standard",
+        profile: "full",
         services: { config: true, diagnostics: true, trace: true, status: true },
         gates: {
           enabled: true,

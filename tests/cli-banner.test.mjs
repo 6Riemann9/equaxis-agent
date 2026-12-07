@@ -4,7 +4,7 @@ import { formatEquaxisBanner, shouldShowBanner } from "../src/cli-banner.mjs";
 import { stripAnsi, visibleLength } from "../src/cli-terminal.mjs";
 
 test("formatEquaxisBanner renders official quad emblem + 3D shadow wordmark with clean fallbacks", () => {
-  const plainUnicode = formatEquaxisBanner({ color: false, unicode: true, columns: 90, version: "0.1.0", profile: "standard" });
+  const plainUnicode = formatEquaxisBanner({ color: false, unicode: true, columns: 90, version: "0.1.0", profile: "full" });
   assert.doesNotMatch(plainUnicode, /\*\(\*\)/);
   assert.doesNotMatch(plainUnicode, /\x1b\[/);
   assert.doesNotMatch(plainUnicode, /◇─◈─◇/);
@@ -18,7 +18,7 @@ test("formatEquaxisBanner renders official quad emblem + 3D shadow wordmark with
     assert.ok(visibleLength(line) <= 90, `90-col banner line overflow: ${line}`);
   }
 
-  const balanced = formatEquaxisBanner({ color: false, unicode: true, columns: 74, version: "0.1.0", profile: "standard" });
+  const balanced = formatEquaxisBanner({ color: false, unicode: true, columns: 74, version: "0.1.0", profile: "full" });
   assert.match(balanced, /▗▄███▙▄/);
   assert.match(balanced, /███████╗/);
   for (const line of balanced.trimEnd().split("\n")) {
@@ -48,7 +48,7 @@ test("shouldShowBanner suppresses outer banner on non-TTY, structured flags, sub
   assert.equal(shouldShowBanner([], { isTTY: true, env: {}, suppressForTui: true }), false);
   assert.equal(shouldShowBanner([], { isTTY: false, env: {} }), false);
   assert.equal(shouldShowBanner([], { isTTY: true, env: { EQUAXIS_NO_BANNER: "1" } }), false);
-  assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "standard"], env: { TERM: "dumb" } }), true);
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "full"], env: { TERM: "dumb" } }), true);
   assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "doctor"] }), true);
 
   for (const args of [

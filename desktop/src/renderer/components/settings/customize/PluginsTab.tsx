@@ -85,7 +85,7 @@ export const PluginsTab: React.FC = () => {
 
         <div className="flex items-center gap-2 font-mono text-[11px]">
           <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[var(--text-secondary)]">
-            profile: <strong className="text-[var(--accent-primary)]">{data?.profile ?? "standard"}</strong>
+            profile: <strong className="text-[var(--accent-primary)]">{data?.profile ?? "full"}</strong>
           </span>
           <span
             title={cwd}

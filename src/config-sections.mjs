@@ -135,15 +135,14 @@ export const CONFIG_SECTIONS = [
         "限制会话切换器中展示的 provider/model 过滤模式；为空时展示完整可用模型目录。",
         ["enabledModels", "whitelist", "scope", "模型白名单", "过滤"], { file: "settings", hotReload: false }),
       field("runtime.profile", "扩展配置档位 (Profile)", "enum",
-        "选择启动时激活的扩展组合档位；变更后按 R 重载生效。",
-        ["profile", "runtime", "standard", "full", "minimal", "档位", "配置文件"], {
+        "选择启动时激活的扩展组合档位；默认 full（全量扩展配合按需懒加载），变更后重启或按 R 生效。",
+        ["profile", "runtime", "full", "minimal", "raw", "档位", "配置文件"], {
           hotReload: false,
-          options: ["raw", "minimal", "standard", "full"],
+          options: ["raw", "minimal", "full"],
           optionLabels: {
             raw: "raw（纯净 Pi 原生，零 Equaxis 扩展）",
             minimal: "minimal（仅安全基线与可靠性内核）",
-            standard: "standard（开箱标准全能编码环境）",
-            full: "full（全量扩展含伴侣/Wiki/实验能力）"
+            full: "full（默认：全量扩展 + 专科工具按需懒加载）"
           }
         }),
       field("providers.default", "Equaxis 默认服务商", "string",

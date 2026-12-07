@@ -21,7 +21,7 @@ test("defaults → global → project merge order and provenance", (t) => {
   }), "utf8");
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
-    runtime: { profile: "standard", services: { config: true, diagnostics: true, trace: true, status: true } },
+    runtime: { profile: "full", services: { config: true, diagnostics: true, trace: true, status: true } },
     extensions: { manifest: ".pi/extensions/contracts.json", enabled: [], disabled: [] },
     reliability: { mode: "audit", traceDir: ".pi/runtime" },
     memory: { enabled: true, pythonCommand: "python", rootDir: ".equaxis/memory", autoRecall: true, recallLimit: 9 }
@@ -32,6 +32,7 @@ test("defaults → global → project merge order and provenance", (t) => {
   // its result per process, so env-based redirection is not portable.
   const layers = loadEquaxisConfigLayers(root, { globalConfigPath });
   // project wins over global wins over defaults
+  assert.equal(layers.effective.runtime.profile, "full");
   assert.equal(layers.effective.memory.recallLimit, 9);
   assert.equal(getAtPath(layers.global, "memory.recallLimit"), 7);
   assert.equal(getAtPath(layers.project, "memory.recallLimit"), 9);
@@ -83,6 +84,7 @@ test("safety arrays union-merge instead of replacing defaults", (t) => {
     }
   }), "utf8");
   const config = loadEquaxisConfig(root);
+  assert.equal(config.runtime.profile, "full", "legacy standard profile auto-migrates to full");
   for (const entry of [".git/", "node_modules/", "*.pem", "*.key", ".env"]) {
     assert.ok(config.reliability.protectPaths.includes(entry), `default protectPath kept: ${entry}`);
   }
@@ -98,7 +100,7 @@ test("reliability.checkpoints is configurable and advisor.mode follows the valid
   // default: checkpoints enabled
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
-    runtime: { profile: "standard" },
+    runtime: { profile: "full" },
     extensions: { manifest: ".pi/extensions/contracts.json", enabled: [], disabled: [] }
   }), "utf8");
   assert.equal(loadEquaxisConfig(root).reliability.checkpoints.enabled, true);
@@ -106,7 +108,7 @@ test("reliability.checkpoints is configurable and advisor.mode follows the valid
   // explicitly disabled is a legal key now (previously rejected as unknown)
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
-    runtime: { profile: "standard" },
+    runtime: { profile: "full" },
     extensions: { manifest: ".pi/extensions/contracts.json", enabled: [], disabled: [] },
     reliability: { checkpoints: { enabled: false } },
     advisor: { mode: "block_on_negative" }
@@ -118,7 +120,7 @@ test("reliability.checkpoints is configurable and advisor.mode follows the valid
   // the schema's old advisor.mode value ("review") must not load
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
-    runtime: { profile: "standard" },
+    runtime: { profile: "full" },
     extensions: { manifest: ".pi/extensions/contracts.json", enabled: [], disabled: [] },
     advisor: { mode: "review" }
   }), "utf8");
@@ -128,7 +130,7 @@ test("reliability.checkpoints is configurable and advisor.mode follows the valid
 test("CONFIG_SECTIONS matches validator enums and exposes desktop.home", () => {
   const allRows = CONFIG_SECTIONS.flatMap((section) => section.keys);
   const byKey = Object.fromEntries(allRows.map((row) => [row.key, row]));
-  assert.deepEqual(byKey["runtime.profile"].options, ["raw", "minimal", "standard", "full"]);
+  assert.deepEqual(byKey["runtime.profile"].options, ["raw", "minimal", "full"]);
   assert.deepEqual(byKey["advisor.mode"].options, ["recommend", "block_on_negative"]);
   assert.deepEqual(byKey["memory.backend"].options, ["file", "unconfigured"]);
   assert.equal(byKey["desktop.home"].type, "string");

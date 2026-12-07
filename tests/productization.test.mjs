@@ -26,7 +26,7 @@ function workspace(t) {
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
     runtime: {
-      profile: "standard",
+      profile: "full",
       services: { config: true, diagnostics: true, trace: true, status: true },
       gates: { enabled: true, minBenchmarkPassRate: 0.8, maxReliabilityRegression: 0.02, maxUnitCostUsd: 0.05, maxLatencyMs: 30000, minImprovementDelta: 0.01 }
     },

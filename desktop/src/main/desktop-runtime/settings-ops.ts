@@ -239,7 +239,7 @@ export async function extensionsUpdateOperation(
   ctx: SettingsOpsContext,
   params: {
     cwd: string;
-    profile?: "raw" | "minimal" | "standard" | "full";
+    profile?: "raw" | "minimal" | "full";
     extensionId?: string;
     enabled?: boolean;
   }

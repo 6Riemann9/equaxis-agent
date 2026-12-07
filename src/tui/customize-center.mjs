@@ -40,7 +40,7 @@ export const EQUAXIS_BUILTIN_CONNECTORS = Object.freeze([
   { id: "memory-mcp", name: "文件记忆与 Wiki", desc: "跨会话结构化记忆检索与归档", defaultPolicy: "allow", tools: ["memory"] },
   { id: "rust-native", name: "Equaxis Rust 原生引擎", desc: "高性能文件树、全文检索、Diff 与 PTY", defaultPolicy: "allow", tools: ["fs.tree", "fs.search", "git.diff", "pty.spawn"] },
   { id: "browser", name: "托管 / CDP 浏览器", desc: "真实浏览器自动化、表单交互与截图", defaultPolicy: "ask", tools: ["browser_action"] },
-  { id: "web-crawler", name: "SSRF 防护网页抓取", desc: "带内网阻断与正文提纯的网页读取", defaultPolicy: "ask", tools: ["web_crawl", "web_fetch"] },
+  { id: "web-crawler", name: "SSRF 防护网页搜索与抓取", desc: "多引擎联网检索、代理/TUN 兼容与正文提纯", defaultPolicy: "ask", tools: ["web_search", "web_crawl", "web_fetch"] },
   { id: "companion", name: "Companion 协同扩展", desc: "多任务协同委派与动态工具发现", defaultPolicy: "allow", tools: ["companion_submit_task", "tool_search"] }
 ]);
 
@@ -112,7 +112,7 @@ export function loadPluginsState(options = {}) {
   const paths = resolveCustomizePaths(options);
   const layers = loadEquaxisConfigLayers(paths.cwd, { globalConfigPath: paths.globalConfigPath });
   const contracts = Array.isArray(readJsonSafe(paths.contractsPath)?.extensions) ? readJsonSafe(paths.contractsPath).extensions : [];
-  const profile = layers.effective?.runtime?.profile ?? "standard";
+  const profile = layers.effective?.runtime?.profile ?? "full";
   const enabledCfg = Array.isArray(layers.effective?.extensions?.enabled) ? layers.effective.extensions.enabled : [];
   const disabledCfg = Array.isArray(layers.effective?.extensions?.disabled) ? layers.effective.extensions.disabled : [];
   const selection = profileExtensionSelection(profile, { enabled: enabledCfg, disabled: disabledCfg });

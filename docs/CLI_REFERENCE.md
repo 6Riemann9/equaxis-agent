@@ -95,7 +95,6 @@ Profiles filter optional extensions (`degrade`). Unless `raw` is chosen, `fatal`
 |---|---|---|
 | `raw` | `[]` (none) | Returns `null` (`0` Equaxis extensions) |
 | `minimal` | `harness-panel`, `dashboard-command` | Loads `fatal` contracts + listed IDs + `extensions.enabled` minus `extensions.disabled` |
-| `standard` | `sandbox`, `equaxis-tui`, `settings-panel`, `tool-catalog`, `memory`, `skills`, `task-todos`, `code-intelligence`, `context-hygiene`, `swarm` | Loads `fatal` contracts + listed IDs + `extensions.enabled` minus `extensions.disabled` |
 | `full` | All manifest contracts (`null`) | Loads all contracts in `.pi/extensions/contracts.json` minus `extensions.disabled` |
 
 ---

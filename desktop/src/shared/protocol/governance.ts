@@ -137,7 +137,7 @@ export type ToolPolicyDecision = "allow" | "ask" | "block";
 
 export type ConnectorPolicyMap = Record<string, ToolPolicyDecision>;
 
-export type RuntimeProfileId = "raw" | "minimal" | "standard" | "full";
+export type RuntimeProfileId = "raw" | "minimal" | "full";
 export type ReliabilityMode = "enforce" | "audit" | "off";
 export type WorktreeLocationMode = "project-local" | "global-root";
 

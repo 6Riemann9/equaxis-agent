@@ -54,7 +54,7 @@ try {
 const dashboard = {
   ok: doctor?.ok ?? false,
   checks: doctor?.checks ?? [],
-  profile: config?.runtime?.profile ?? "standard",
+  profile: config?.runtime?.profile ?? "full",
   mode: config?.reliability?.mode ?? "enforce"
 };
 
