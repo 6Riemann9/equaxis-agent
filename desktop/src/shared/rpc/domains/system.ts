@@ -7,6 +7,8 @@ import type {
   NotificationDispatchInput,
   NotificationDispatchResult,
   SshHostEntry,
+  StartupTraceSnapshot,
+  SystemDiagnosticsSnapshot,
   UpdateCheckResult,
   UpdateDownloadResult,
   UpdateInstallResult,
@@ -28,7 +30,9 @@ export const SYSTEM_RPC_METHODS = [
   "workspaceTrustSet",
   "backgroundTasksSnapshot",
   "backgroundApprovalResolve",
-  "agentEventsDelta"
+  "agentEventsDelta",
+  "systemDiagnostics",
+  "startupMarkRendererFirstPaint"
 ] as const;
 
 /** 系统领域 RPC 参数与返回类型契约 */
@@ -109,5 +113,18 @@ export interface SystemRpcSchema {
       limit?: number;
     };
     result: AgentEventsDeltaPayload;
+  };
+  systemDiagnostics: {
+    params: void;
+    result: SystemDiagnosticsSnapshot;
+  };
+  startupMarkRendererFirstPaint: {
+    params?: {
+      paintedAtMs?: number;
+    };
+    result: {
+      recorded: boolean;
+      startupTrace: StartupTraceSnapshot;
+    };
   };
 }

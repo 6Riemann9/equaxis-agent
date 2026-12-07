@@ -644,12 +644,15 @@
         "command:config",
         "command:models",
         "command:customize",
+        "command:search",
+        "command:export",
+        "command:rewind",
         "command:equaxis-settings"
       ],
       "promptImpact": {
         "systemPromptChars": 0,
         "tools": 1,
-        "notes": "Settings panel for viewing and modifying Equaxis configuration"
+        "notes": "Settings panel plus lazy-loaded /models, /customize, /search, /export (redacted md/json/html), and /rewind checkpoint workbench"
       }
     },
     {

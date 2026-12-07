@@ -33,6 +33,7 @@ import { registerWindowsAppUserModelMetadata, resolveWindowsRelaunchCommand } fr
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
 import { resolveDesktopRoot } from "./paths.js";
+import { defaultStartupTracer, installStartupWarningFilter, markStartupStage } from "./startup-trace.js";
 import {
   buildTrayMenuTemplate, buildTrayTooltip, createDesktopTrayMenuHandlers, createTrayRefreshController
 } from "./tray-controller.js";
@@ -597,19 +598,14 @@ function bringWindowToFront(win: BrowserWindow, isE2e: boolean): void {
 }
 
 export async function bootstrapElectronApp(): Promise<void> {
+  installStartupWarningFilter({ tracer: defaultStartupTracer });
+  markStartupStage("processStart");
   const e2eConfig = resolveE2eIsolationConfig();
   const isE2e = Boolean(e2eConfig.userDataDir);
   const winAppUserModelId = app.isPackaged ? "dev.equaxis.desktop" : "dev.equaxis.desktop.live";
-  if (process.platform === "win32") {
-    app.setAppUserModelId(winAppUserModelId);
-  }
-  if (!isE2e && !app.requestSingleInstanceLock()) {
-    app.quit();
-    return;
-  }
-  if (e2eConfig.userDataDir) {
-    app.setPath("userData", e2eConfig.userDataDir);
-  }
+  if (process.platform === "win32") app.setAppUserModelId(winAppUserModelId);
+  if (!isE2e && !app.requestSingleInstanceLock()) { app.quit(); return; }
+  if (e2eConfig.userDataDir) app.setPath("userData", e2eConfig.userDataDir);
 
   const desktopRoot = resolveDesktopRoot(import.meta.url);
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -620,9 +616,8 @@ export async function bootstrapElectronApp(): Promise<void> {
   let tray: Tray | null = null;
   let trayEnabled = !e2eConfig.disableTray;
   let powerBlockerId: number | null = null;
-  let currentSettings: DesktopSettings = readDesktopSettings(
-    e2eConfig.runtimeOptions.settingsFile
-  );
+  let currentSettings: DesktopSettings = readDesktopSettings(e2eConfig.runtimeOptions.settingsFile);
+  markStartupStage("readSettings");
   const runningSessions = new Set<string>();
   const activeNotifications = new Set<Notification>();
   let pendingMaximizeOnShow = false;
@@ -630,6 +625,12 @@ export async function bootstrapElectronApp(): Promise<void> {
   let lastTraySnapshot: BackgroundTasksSnapshot | null = null;
   let cachedNotificationIconPath: string | null = null;
   let cleanupPromise: Promise<void> | null = null;
+  let runtime: DesktopRuntime | null = null;
+  let trayRefreshController: ReturnType<typeof createTrayRefreshController> | null = null;
+  let unsubPtyData = () => {};
+  let unsubPtyExit = () => {};
+  let unsubAgent = () => {};
+  let unsubPreview = () => {};
   const quitLifecycle = createQuitLifecycleState({
     onQuitApp: () => app.quit(),
     onExitApp: (code) => app.exit(code),
@@ -641,11 +642,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       return cachedNotificationIconPath;
     }
     let userDataDir: string | undefined;
-    try {
-      userDataDir = app.getPath("userData");
-    } catch {
-      userDataDir = undefined;
-    }
+    try { userDataDir = app.getPath("userData"); } catch { userDataDir = undefined; }
     cachedNotificationIconPath = resolveNotificationIconPath(currentDir, userDataDir);
     return cachedNotificationIconPath;
   };
@@ -653,10 +650,7 @@ export async function bootstrapElectronApp(): Promise<void> {
   const dispatchAppAction = async (action: DesktopAppAction): Promise<void> => {
     await showOrCreateWindow();
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    const wc = mainWindow.webContents as {
-      isLoadingMainFrame?: () => boolean;
-      once?: (ev: string, fn: () => void) => void;
-    };
+    const wc = mainWindow.webContents as { isLoadingMainFrame?: () => boolean; once?: (ev: string, fn: () => void) => void };
     if (wc?.isLoadingMainFrame?.() && typeof wc.once === "function") {
       wc.once("did-finish-load", () => emitToRenderer("equaxis:event:app.action", action));
     } else {
@@ -666,7 +660,9 @@ export async function bootstrapElectronApp(): Promise<void> {
 
   const renderTray = (snapshot: BackgroundTasksSnapshot | null): void => {
     lastTraySnapshot = snapshot;
-    if (!tray || !trayEnabled) return;
+    const activeRuntime = runtime;
+    const activeTrayRefresh = trayRefreshController;
+    if (!tray || !trayEnabled || !activeRuntime || !activeTrayRefresh) return;
     try {
       tray.setToolTip(buildTrayTooltip(snapshot));
       const appVersion = typeof (app as { getVersion?: () => string }).getVersion === "function"
@@ -678,9 +674,9 @@ export async function bootstrapElectronApp(): Promise<void> {
         dispatchAppAction,
         approve: (item) => { void handleTrayApprovalDecision(item, "approve"); },
         deny: (item) => { void handleTrayApprovalDecision(item, "deny"); },
-        refreshTasks: () => { void trayRefreshController.refreshNow(); },
+        refreshTasks: () => { void activeTrayRefresh.refreshNow(); },
         getSettings: () => currentSettings,
-        updateSettings: (patch) => runtime.settingsUpdate({ patch })
+        updateSettings: (patch) => activeRuntime.settingsUpdate({ patch })
       });
       const tpl = buildTrayMenuTemplate(snapshot, handlers, {
         appVersion,
@@ -694,31 +690,20 @@ export async function bootstrapElectronApp(): Promise<void> {
     }
   };
 
-  const trayRefreshController = createTrayRefreshController({
-    fetchSnapshot: async () => await runtime.backgroundTasksSnapshot(),
-    onSnapshot: (snapshot) => {
-      renderTray(snapshot);
-    },
-    intervalMs: 3000
-  });
-
-  const handleTrayApprovalDecision = async (
-    item: BackgroundApprovalItem,
-    decision: "approve" | "deny"
-  ): Promise<void> => {
+  const handleTrayApprovalDecision = async (item: BackgroundApprovalItem, decision: "approve" | "deny"): Promise<void> => {
+    const activeRuntime = runtime;
+    if (!activeRuntime) return;
     try {
-      await runtime.backgroundApprovalResolve({
+      await activeRuntime.backgroundApprovalResolve({
         approvalId: item.id,
         decision,
         ...(item.sessionId ? { sessionId: item.sessionId } : {}),
         ...(item.cwd ? { cwd: item.cwd } : {})
       });
     } catch (err) {
-      console.warn(
-        `[Equaxis Main] tray approval decision failed: ${sanitizeProcessErrorText(err, 280)}`
-      );
+      console.warn(`[Equaxis Main] tray approval decision failed: ${sanitizeProcessErrorText(err, 280)}`);
     } finally {
-      await trayRefreshController.refreshNow();
+      await trayRefreshController?.refreshNow();
     }
   };
 
@@ -789,9 +774,9 @@ export async function bootstrapElectronApp(): Promise<void> {
     trayEnabled = !e2eConfig.disableTray && Boolean(settings.system.systemTray);
     if (trayEnabled) {
       ensureTrayCreated();
-      void trayRefreshController.refreshNow();
+      void trayRefreshController?.refreshNow();
     } else {
-      trayRefreshController.stop();
+      trayRefreshController?.stop();
       if (tray) {
         tray.destroy();
         tray = null;
@@ -835,51 +820,6 @@ export async function bootstrapElectronApp(): Promise<void> {
     }
   };
 
-  const runtime = new DesktopRuntime({
-    ...e2eConfig.runtimeOptions,
-    desktopRoot,
-    autoStartSessionIndexWatcher: true,
-    updaterInstallDeps: { onQuitApp: () => quitLifecycle.onTrayQuit() },
-    onSettingsChanged: (nextSettings) => {
-      applySystemSettings(nextSettings);
-    },
-    isWindowFocused: () =>
-      Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
-    showNativeNotification: ({ title, body }) => {
-      if (!Notification.isSupported()) return false;
-      const iconPath = resolveCachedNotificationIconPath();
-      const fallbackIcon = !iconPath ? createAppIcon(currentDir) : null;
-      const icon = iconPath ?? (fallbackIcon && !fallbackIcon.isEmpty() ? fallbackIcon : undefined);
-      const n = new Notification({
-        title,
-        body,
-        ...(icon ? { icon } : {}),
-        silent: true
-      });
-      trackAndShowNotification(activeNotifications, n, () => {
-        void showOrCreateWindow();
-      });
-      return true;
-    },
-    flashAttention: () => {
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
-        mainWindow.flashFrame(true);
-      }
-    },
-    pickDirectoryImpl: async () => {
-      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
-      const result = targetWin
-        ? await dialog.showOpenDialog(targetWin, {
-            properties: ["openDirectory", "createDirectory"]
-          })
-        : await dialog.showOpenDialog({
-            properties: ["openDirectory", "createDirectory"]
-          });
-      if (result.canceled || result.filePaths.length === 0) return null;
-      return result.filePaths[0];
-    }
-  });
-
   const emitToRenderer = (channel: string, payload: unknown): void => {
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
     mainWindow.webContents.send(channel, payload);
@@ -893,32 +833,6 @@ export async function bootstrapElectronApp(): Promise<void> {
       message: `[${ev.kind}] ${ev.message}`
     });
   };
-
-  const unsubPtyData = runtime.onPtyData((ev) => emitToRenderer("equaxis:event:pty.data", ev));
-  const unsubPtyExit = runtime.onPtyExit((ev) => emitToRenderer("equaxis:event:pty.exit", ev));
-  const unsubAgent = runtime.onAgentEvent((ev) => {
-    if (ev.type === "status") {
-      if (ev.isRunning) runningSessions.add(ev.sessionId);
-      else runningSessions.delete(ev.sessionId);
-      syncPowerSaveBlocker();
-      if (trayEnabled) void trayRefreshController.refreshNow();
-    } else if (ev.type === "agent_end") {
-      runningSessions.delete(ev.sessionId);
-      syncPowerSaveBlocker();
-      if (trayEnabled) void trayRefreshController.refreshNow();
-    } else if (
-      trayEnabled &&
-      (ev.type === "approval_requested" ||
-        ev.type === "approval_resolved" ||
-        ev.type === "error")
-    ) {
-      void trayRefreshController.refreshNow();
-    }
-    emitToRenderer("equaxis:event:agent.event", ev);
-  });
-  const unsubPreview = runtime.onPreviewEvent((ev) =>
-    emitToRenderer("equaxis:event:preview.event", ev)
-  );
 
   const createMainWindow = async (options?: { startHidden?: boolean }): Promise<BrowserWindow> => {
     const startHidden = Boolean(options?.startHidden);
@@ -1015,6 +929,7 @@ export async function bootstrapElectronApp(): Promise<void> {
     };
 
     win.once("ready-to-show", () => {
+      markStartupStage("windowReady");
       if (!startHidden) {
         revealWindow();
       }
@@ -1051,6 +966,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       appScheme: APP_SCHEME
     });
     await win.loadURL(entryUrl);
+    markStartupStage("windowReady");
 
     if (!startHidden && !win.isDestroyed() && !win.isVisible()) {
       revealWindow();
@@ -1083,7 +999,7 @@ export async function bootstrapElectronApp(): Promise<void> {
     if (cleanupPromise) return cleanupPromise;
     cleanupPromise = (async () => {
       mainProcessErrorNotifier = null;
-      trayRefreshController.dispose();
+      trayRefreshController?.dispose();
       unsubPtyData();
       unsubPtyExit();
       unsubAgent();
@@ -1108,27 +1024,16 @@ export async function bootstrapElectronApp(): Promise<void> {
         tray.destroy();
         tray = null;
       }
-      await runtime.dispose();
+      if (runtime) await runtime.dispose();
     })();
     return cleanupPromise;
   };
 
   await app.whenReady();
+  markStartupStage("whenReady");
   electronReady = true;
-  if (process.platform === "win32" && !isE2e) {
-    void registerWindowsAppUserModelMetadata({
-      appUserModelId: winAppUserModelId,
-      displayName: "Equaxis Desktop",
-      iconPath: resolveCachedNotificationIconPath()
-    });
-  }
-  if (process.platform === "darwin" && app.dock) {
-    const dockIcon = createAppIcon(currentDir);
-    if (!dockIcon.isEmpty()) {
-      app.dock.setIcon(dockIcon);
-    }
-  }
 
+  // 将协议注册、运行时初始化、IPC 绑定延后至 app.whenReady() 之后，缩短 pre-ready 阻塞窗口
   registerEquaxisProtocol(rendererDistDir);
   registerMcpSandboxProtocol(protocol);
   installSessionPermissionHandlers(session?.defaultSession, {
@@ -1138,9 +1043,62 @@ export async function bootstrapElectronApp(): Promise<void> {
     isVoiceMediaAllowed: () => Boolean(currentSettings.voice?.enabled)
   });
   installWebContentsNavigationGuards(app, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME });
-  registerIpcHandlers(runtime, () => mainWindow);
 
-  applySystemSettings(await runtime.settingsGet());
+  const activeRuntime = new DesktopRuntime({
+    ...e2eConfig.runtimeOptions,
+    desktopRoot,
+    startupTracer: defaultStartupTracer,
+    autoStartSessionIndexWatcher: true,
+    updaterInstallDeps: { onQuitApp: () => quitLifecycle.onTrayQuit() },
+    onSettingsChanged: (nextSettings) => { applySystemSettings(nextSettings); },
+    isWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    showNativeNotification: ({ title, body }) => {
+      if (!Notification.isSupported()) return false;
+      const iconPath = resolveCachedNotificationIconPath();
+      const fallbackIcon = !iconPath ? createAppIcon(currentDir) : null;
+      const icon = iconPath ?? (fallbackIcon && !fallbackIcon.isEmpty() ? fallbackIcon : undefined);
+      const n = new Notification({ title, body, ...(icon ? { icon } : {}), silent: true });
+      trackAndShowNotification(activeNotifications, n, () => { void showOrCreateWindow(); });
+      return true;
+    },
+    flashAttention: () => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) mainWindow.flashFrame(true);
+    },
+    pickDirectoryImpl: async () => {
+      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const opts = { properties: ["openDirectory" as const, "createDirectory" as const] };
+      const result = targetWin ? await dialog.showOpenDialog(targetWin, opts) : await dialog.showOpenDialog(opts);
+      return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
+    }
+  });
+  runtime = activeRuntime;
+  trayRefreshController = createTrayRefreshController({
+    fetchSnapshot: async () => await activeRuntime.backgroundTasksSnapshot(),
+    onSnapshot: (snapshot) => { renderTray(snapshot); },
+    intervalMs: 3000
+  });
+  unsubPtyData = activeRuntime.onPtyData((ev) => emitToRenderer("equaxis:event:pty.data", ev));
+  unsubPtyExit = activeRuntime.onPtyExit((ev) => emitToRenderer("equaxis:event:pty.exit", ev));
+  unsubAgent = activeRuntime.onAgentEvent((ev) => {
+    if (ev.type === "status") {
+      if (ev.isRunning) runningSessions.add(ev.sessionId);
+      else runningSessions.delete(ev.sessionId);
+      syncPowerSaveBlocker();
+      if (trayEnabled) void trayRefreshController?.refreshNow();
+    } else if (ev.type === "agent_end") {
+      runningSessions.delete(ev.sessionId);
+      syncPowerSaveBlocker();
+      if (trayEnabled) void trayRefreshController?.refreshNow();
+    } else if (trayEnabled && (ev.type === "approval_requested" || ev.type === "approval_resolved" || ev.type === "error")) {
+      void trayRefreshController?.refreshNow();
+    }
+    emitToRenderer("equaxis:event:agent.event", ev);
+  });
+  unsubPreview = activeRuntime.onPreviewEvent((ev) => emitToRenderer("equaxis:event:preview.event", ev));
+
+  registerIpcHandlers(activeRuntime, () => mainWindow);
+  applySystemSettings(await activeRuntime.settingsGet());
+  markStartupStage("runtimeInit");
 
   let wasOpenedAsHidden = false;
   try {
@@ -1149,12 +1107,21 @@ export async function bootstrapElectronApp(): Promise<void> {
   } catch {
     wasOpenedAsHidden = false;
   }
-  const startHidden = shouldStartWindowHidden(
-    process.argv,
-    wasOpenedAsHidden,
-    trayEnabled && Boolean(tray)
-  );
+  const startHidden = shouldStartWindowHidden(process.argv, wasOpenedAsHidden, trayEnabled && Boolean(tray));
   await createMainWindow({ startHidden });
+
+  // 延后系统壳层元数据/Dock 图标设置至主窗口完成装载之后，避免阻塞首屏绘制
+  if (process.platform === "win32" && !isE2e) {
+    void registerWindowsAppUserModelMetadata({
+      appUserModelId: winAppUserModelId,
+      displayName: "Equaxis Desktop",
+      iconPath: resolveCachedNotificationIconPath()
+    });
+  }
+  if (process.platform === "darwin" && app.dock) {
+    const dockIcon = createAppIcon(currentDir);
+    if (!dockIcon.isEmpty()) app.dock.setIcon(dockIcon);
+  }
 
   app.on("activate", () => {
     void showOrCreateWindow();
@@ -1181,6 +1148,7 @@ export async function bootstrapElectronApp(): Promise<void> {
 }
 
 if (!process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT) {
+  installStartupWarningFilter({ tracer: defaultStartupTracer });
   installGlobalProcessErrorHandlers({
     notifyRenderer: (ev) => mainProcessErrorNotifier?.(ev)
   });

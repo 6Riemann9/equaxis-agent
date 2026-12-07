@@ -14,6 +14,8 @@ const distRendererDir = path.join(desktopRoot, "dist", "renderer");
 const distAssetsDir = path.join(distRendererDir, "assets");
 
 const MAX_ENTRY_GZIP_BYTES = 250 * 1024;
+const MAX_SETTINGS_MODAL_RAW_BYTES = 120 * 1024;
+const MAX_JS_CHUNKS = 80;
 const tempBuildDirs = [];
 
 after(() => {
@@ -21,7 +23,7 @@ after(() => {
     try {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     } catch {
-      // 清理临时构建目录失败时静默忽略
+      // catch-ok: 清理临时构建目录失败时静默忽略
     }
   }
 });
@@ -56,18 +58,19 @@ async function resolveBuiltRendererDir() {
   return tempOutDir;
 }
 
-test("Shiki 已移除顶层静态 bundle 导入并改为惰性动态 import()", () => {
+test("Shiki 已移除 shiki/bundle/web 与 wasm，改为纯 JS 正则引擎并按需加载语言包", () => {
   const shikiSrc = readRendererSource(path.join("lib", "shiki.ts"));
-  const nonTypeStaticShikiImport = /^\s*import\s+(?!type\b)[^;]*["']shiki\/bundle\/web["']/m;
-  assert.equal(
-    nonTypeStaticShikiImport.test(shikiSrc),
-    false,
-    "shiki.ts 不得存在顶层非类型静态 import shiki/bundle/web"
+  assert.equal(shikiSrc.includes("shiki/bundle/web"), false, "shiki.ts 不得导入 shiki/bundle/web");
+  assert.equal(/vscode-oniguruma|engine-oniguruma|onig\.wasm/i.test(shikiSrc.replace(/彻底移除 onig\.wasm 依赖/g, "")), false);
+  assert.match(
+    shikiSrc,
+    /import\(\s*["']shiki\/core["']\s*\)/,
+    "shiki.ts 必须通过动态 import(\"shiki/core\") 按需加载核心引擎"
   );
   assert.match(
     shikiSrc,
-    /import\(\s*["']shiki\/bundle\/web["']\s*\)/,
-    "shiki.ts 必须通过动态 import(\"shiki/bundle/web\") 按需加载"
+    /import\(\s*["']shiki\/engine\/javascript["']\s*\)/,
+    "shiki.ts 必须通过动态 import(\"shiki/engine/javascript\") 按需加载纯 JS 正则引擎"
   );
   for (const fnName of [
     "inferLanguageFromPath",
@@ -80,10 +83,11 @@ test("Shiki 已移除顶层静态 bundle 导入并改为惰性动态 import()", 
   }
 });
 
-test("Vite manualChunks 与各重型视图/面板/沙箱组件的 React.lazy 按需分包配置完好", () => {
+test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取及各重型面板配置完好", () => {
   const viteConfigSrc = fs.readFileSync(path.join(desktopRoot, "vite.config.ts"), "utf8");
   assert.match(viteConfigSrc, /rollupOptions\s*:/);
   assert.match(viteConfigSrc, /manualChunks\s*:/);
+  assert.equal(viteConfigSrc.includes("shiki-wasm"), false, "vite.config.ts 不得再保留 shiki-wasm 分包规则");
   for (const depMarker of ["shiki", "@xterm", "react-markdown", "lucide-react", "react-dom", "zustand"]) {
     assert.ok(
       viteConfigSrc.includes(depMarker),
@@ -112,7 +116,45 @@ test("Vite manualChunks 与各重型视图/面板/沙箱组件的 React.lazy 按
       `App.tsx 必须使用 React.lazy 懒加载 ${lazyView}`
     );
   }
+  assert.match(appSrc, /requestIdleCallback/);
+  assert.match(appSrc, /import\(\s*["']\.\/components\/SettingsModal["']\s*\)/);
   assert.match(appSrc, /<Suspense\b/);
+
+  const settingsModalSrc = readRendererSource(path.join("components", "SettingsModal.tsx"));
+  assert.equal(
+    /^\s*import\s+[^;]*from\s+["']\.\/settings\//m.test(settingsModalSrc),
+    false,
+    "SettingsModal.tsx 不得静态导入 ./settings/* 面板模块"
+  );
+  for (const lazyTab of [
+    "BrowserTab",
+    "SkillsTab",
+    "ConnectorsTab",
+    "PluginsTab",
+    "HooksOrchestratorPanel",
+    "ModelsTab",
+    "NotificationsTab",
+    "ProjectDetailTab",
+    "SessionsGovernanceTab",
+    "GeneralTab",
+    "AppearanceTab",
+    "PrivacyTab",
+    "UsageTab",
+    "CodeTab",
+    "CoworkTab",
+    "ImportExportTab",
+    "SystemTab",
+    "ShortcutsTab",
+    "SshRemoteTab",
+    "DeveloperTab"
+  ]) {
+    assert.match(
+      settingsModalSrc,
+      new RegExp(`const\\s+${lazyTab}\\s*=\\s*React\\.lazy\\(`),
+      `SettingsModal.tsx 必须使用 React.lazy 懒加载 ${lazyTab}`
+    );
+  }
+  assert.match(settingsModalSrc, /<Suspense\b/);
 
   const codeWorkspaceSrc = readRendererSource(path.join("components", "CodeWorkspace.tsx"));
   for (const lazyPane of ["AppPreviewPane", "TerminalPane", "FilesEditorPane", "ChangesPane"]) {
@@ -171,7 +213,7 @@ test("Vite manualChunks 与各重型视图/面板/沙箱组件的 React.lazy 按
   }
 });
 
-test("首屏入口主包 index-*.js gzip 严格小于 250 KB 且存在独立的 shiki / settings / preview / vendor chunk", async () => {
+test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-wasm、JS chunk < 80、无 equaxis-demo", async () => {
   const builtDir = await resolveBuiltRendererDir();
   const assetsDir = path.join(builtDir, "assets");
   const assetFiles = fs.readdirSync(assetsDir);
@@ -188,15 +230,41 @@ test("首屏入口主包 index-*.js gzip 严格小于 250 KB 且存在独立的 
     entryGzipBytes < MAX_ENTRY_GZIP_BYTES,
     `入口主包 ${entryFile} gzip 体积 (${entryGzipBytes} B / ${(entryGzipBytes / 1024).toFixed(2)} KB) 必须严格 < ${MAX_ENTRY_GZIP_BYTES} B (250 KB)`
   );
+  assert.equal(
+    entryBuffer.toString("utf8").includes("equaxis-demo"),
+    false,
+    `入口主包 ${entryFile} 不得包含内置演示模板字符串 "equaxis-demo"`
+  );
+
+  // SettingsModal 外壳单 chunk 原始体积必须严格小于 120 KB
+  const settingsFiles = jsChunks.filter((name) => /^SettingsModal-[^/\\]+\.js$/.test(name));
+  assert.equal(settingsFiles.length, 1, `应存在唯一 SettingsModal-*.js，实际: ${settingsFiles.join(", ")}`);
+  const settingsRawBytes = fs.statSync(path.join(assetsDir, settingsFiles[0])).size;
+  assert.ok(
+    settingsRawBytes < MAX_SETTINGS_MODAL_RAW_BYTES,
+    `SettingsModal 外壳 chunk ${settingsFiles[0]} 原始体积 (${settingsRawBytes} B / ${(settingsRawBytes / 1024).toFixed(2)} KB) 必须严格 < ${MAX_SETTINGS_MODAL_RAW_BYTES} B (120 KB)`
+  );
+
+  // M15-4：彻底消除 shiki-wasm-*.js 且 JS chunk 总数 < 80
+  assert.equal(
+    jsChunks.some((name) => /^shiki-wasm-[^/\\]+\.js$/i.test(name)),
+    false,
+    "assets 中不得再存在任何 shiki-wasm-*.js"
+  );
+  assert.equal(
+    assetFiles.some((name) => /\.wasm$/i.test(name)),
+    false,
+    "assets 中不得再存在任何 .wasm 文件"
+  );
+  assert.ok(
+    jsChunks.length < MAX_JS_CHUNKS,
+    `JS chunk 总数 (${jsChunks.length}) 必须严格 < ${MAX_JS_CHUNKS}`
+  );
 
   // 确认独立拆分的 shiki / settings / preview / vendor 及其他按需 chunk 均已生成
   assert.ok(
     jsChunks.some((name) => /^shiki-[^/\\]+\.js$/i.test(name)),
     "必须生成独立的 shiki-*.js chunk"
-  );
-  assert.ok(
-    jsChunks.some((name) => /^settings(?:modal)?-[^/\\]+\.js$/i.test(name)),
-    "必须生成独立的 settings chunk（SettingsModal-*.js）"
   );
   assert.ok(
     jsChunks.some((name) => /^(?:app)?preview(?:pane)?-[^/\\]+\.js$/i.test(name)),

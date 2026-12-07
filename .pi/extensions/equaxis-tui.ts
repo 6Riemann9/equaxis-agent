@@ -36,7 +36,7 @@ import {
   resolveEquaxisThemeName
 } from "../../src/tui/equaxis-tui-themes.mjs";
 import { createEquaxisToolRendererResolver } from "../../src/tui/equaxis-tool-cards.mjs";
-import { wrapEquaxisSlashAutocomplete } from "../../src/tui/footer-hygiene.mjs";
+import { parseGitPorcelainOutput, wrapEquaxisSlashAutocomplete } from "../../src/tui/footer-hygiene.mjs";
 import { formatEquaxisTerminalTitle, installEquaxisTerminalTitleGuard, readSessionNameFromContext } from "../../src/tui/equaxis-terminal-title.mjs";
 import {
   EQUAXIS_WORKING_FRAMES,
@@ -70,49 +70,11 @@ function readVersionSafe(): string {
 }
 
 const THINKING_BORDER_TOKENS: Record<string, ThemeColor> = {
-  minimal: "thinkingMinimal",
-  low: "thinkingLow",
-  medium: "thinkingMedium",
-  high: "thinkingHigh",
-  xhigh: "thinkingXhigh",
-  max: "thinkingMax"
+  minimal: "thinkingMinimal", low: "thinkingLow", medium: "thinkingMedium",
+  high: "thinkingHigh", xhigh: "thinkingXhigh", max: "thinkingMax"
 };
-
-function resolveThinkingBorderToken(thinkingLevel: string, isWorking: boolean, isBashMode: boolean): ThemeColor {
-  if (isBashMode) return "bashMode";
-  if (isWorking) return "accent";
-  return THINKING_BORDER_TOKENS[thinkingLevel] ?? "border";
-}
-
-function parseGitPorcelainOutput(stdout: string, fallbackBranch: string | null): GitRepoSnapshot {
-  let branch = fallbackBranch;
-  let staged = 0;
-  let modified = 0;
-  let untracked = 0;
-  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
-    if (!rawLine) continue;
-    if (rawLine.startsWith("## ")) {
-      const headSpec = rawLine.slice(3).trim();
-      if (!headSpec.startsWith("HEAD (no branch)") && !headSpec.startsWith("No commits yet on ")) {
-        const cleanBranch = headSpec.split("...")[0].trim();
-        if (cleanBranch) branch = cleanBranch;
-      } else if (headSpec.startsWith("No commits yet on ")) {
-        const initBranch = headSpec.slice("No commits yet on ".length).trim();
-        if (initBranch) branch = initBranch;
-      }
-      continue;
-    }
-    if (rawLine.startsWith("?? ")) {
-      untracked += 1;
-      continue;
-    }
-    const idxCh = rawLine[0] ?? " ";
-    const wtCh = rawLine[1] ?? " ";
-    if (idxCh !== " " && idxCh !== "?") staged += 1;
-    if (wtCh !== " " && wtCh !== "?") modified += 1;
-  }
-  return { branch, staged, modified, untracked };
-}
+const resolveThinkingBorderToken = (lv: string, working: boolean, bash: boolean): ThemeColor =>
+  bash ? "bashMode" : working ? "accent" : THINKING_BORDER_TOKENS[lv] ?? "border";
 
 export default function equaxisTuiExtension(pi: ExtensionAPI) {
   (globalThis as { __equaxisTuiActive?: boolean }).__equaxisTuiActive = true;
@@ -272,7 +234,26 @@ export default function equaxisTuiExtension(pi: ExtensionAPI) {
         activeEditor = this;
       }
 
+      private ensureExportSubmitWrapped(): void {
+        const cur = this.onSubmit as ((text: string) => void) & { __equaxisExportWrapped?: boolean } | undefined;
+        if (!cur || cur.__equaxisExportWrapped) return;
+        const wrapped = ((text: string) => {
+          const trimmed = String(text ?? "").trim();
+          if (trimmed === "/export" || trimmed.startsWith("/export ")) {
+            this.setText("");
+            void import("../../src/tui/session-export.mjs")
+              .then(({ handleExportCommand }) => handleExportCommand(trimmed.slice("/export".length).trim(), ctx))
+              .catch((err) => ctx.ui?.notify?.(`导出失败: ${err instanceof Error ? err.message : String(err)}`, "error"));
+            return;
+          }
+          cur(text);
+        }) as ((text: string) => void) & { __equaxisExportWrapped?: boolean };
+        wrapped.__equaxisExportWrapped = true;
+        this.onSubmit = wrapped;
+      }
+
       handleInput(data: string): void {
+        this.ensureExportSubmitWrapped();
         // Ctrl+K 在编辑器聚焦时直接呼出命令面板（避开 Pi 内置 deleteToLineEnd 抢占）
         if (matchesKey(data, "ctrl+k")) {
           void openCommandPalette(ctx);
@@ -328,6 +309,7 @@ export default function equaxisTuiExtension(pi: ExtensionAPI) {
 
       render(width: number): string[] {
         if (isExitTranscriptRender(this.tui)) return [];
+        this.ensureExportSubmitWrapped();
         const theme: Theme = ctx.ui.theme;
         const thinking = pi.getThinkingLevel?.() ?? ctx.thinkingLevel ?? "off";
         const isWorking = agentWorkingSince > 0;
@@ -777,9 +759,21 @@ export default function equaxisTuiExtension(pi: ExtensionAPI) {
       const runTheme = (c: ExtensionContext) => runThemeCommand("", c);
       const runTui = (c: ExtensionContext) => runTuiCommand("", c);
       const runHelp = (c: ExtensionContext) => runHelpCommand("", c);
+      const runSearch = async (c: ExtensionContext) => {
+        const { handleSearchCommand } = await import("../../src/tui/session-search-panel.mjs");
+        await handleSearchCommand("", c);
+      };
+      const runExport = async (c: ExtensionContext) => {
+        const { handleExportCommand } = await import("../../src/tui/session-export.mjs");
+        await handleExportCommand("", c);
+      };
+      const runRewind = async (c: ExtensionContext) => {
+        const { handleRewindCommand } = await import("../../src/tui/checkpoint-panel.mjs");
+        await handleRewindCommand("", c);
+      };
       await executePaletteSelection({
         action: picked.action, item: picked.item, ctx, pi, activeEditor,
-        localHandlers: { theme: runTheme, "equaxis-theme": runTheme, tui: runTui, "equaxis-tui": runTui, help: runHelp, "equaxis-help": runHelp }
+        localHandlers: { theme: runTheme, "equaxis-theme": runTheme, tui: runTui, "equaxis-tui": runTui, help: runHelp, "equaxis-help": runHelp, search: runSearch, export: runExport, rewind: runRewind }
       });
     } finally {
       paletteOpen = false;

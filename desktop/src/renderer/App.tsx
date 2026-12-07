@@ -96,6 +96,61 @@ export const App: React.FC = () => {
     void initDesktop();
   }, [initDesktop]);
 
+  // 首帧渲染就绪后在浏览器空闲期轻量预取 SettingsModal 外壳 chunk，降低首次打开设置的冷启动延迟
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    let idleHandle: number | null = null;
+    let idleTimeoutHandle: number | null = null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const prefetchSettingsModal = () => {
+      if (cancelled) return;
+      void import("./components/SettingsModal").catch(() => {
+        // catch-ok: 空闲预取 SettingsModal 失败时忽略，实际打开时仍会按需重新加载
+      });
+    };
+    const scheduleIdlePrefetch = () => {
+      if (cancelled) return;
+      const api = getDesktopClient();
+      if (typeof api.startupMarkRendererFirstPaint === "function") {
+        void api.startupMarkRendererFirstPaint().catch(() => {
+          // catch-ok: 首帧性能埋点上报失败时不影响渲染主流程
+        });
+      }
+      if (typeof win.requestIdleCallback === "function") {
+        idleHandle = win.requestIdleCallback(prefetchSettingsModal, { timeout: 2500 });
+      } else {
+        idleTimeoutHandle = window.setTimeout(prefetchSettingsModal, 1200);
+      }
+    };
+    let rafHandle: number | null = null;
+    let rafFallbackTimeout: number | null = null;
+    if (typeof window.requestAnimationFrame === "function") {
+      rafHandle = window.requestAnimationFrame(scheduleIdlePrefetch);
+    } else {
+      rafFallbackTimeout = window.setTimeout(scheduleIdlePrefetch, 0);
+    }
+
+    return () => {
+      cancelled = true;
+      if (rafHandle !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafHandle);
+      }
+      if (rafFallbackTimeout !== null) {
+        window.clearTimeout(rafFallbackTimeout);
+      }
+      if (idleHandle !== null && typeof win.cancelIdleCallback === "function") {
+        win.cancelIdleCallback(idleHandle);
+      }
+      if (idleTimeoutHandle !== null) {
+        window.clearTimeout(idleTimeoutHandle);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const cleanCwd = typeof cwd === "string" ? cwd.trim() : "";
     if (!cleanCwd) return;
