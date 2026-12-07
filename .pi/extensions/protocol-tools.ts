@@ -417,6 +417,7 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
   pi.registerTool<typeof AdvisorParamsSchema, Record<string, unknown>>({
     name: "advisor_consult",
     label: "Advisor Consult",
+    defaultActive: false,
     description: "Build a redacted recommendation-only advisor request for high-risk tools, complex plans, or result reviews. Does not execute tools or approve actions.",
     parameters: AdvisorParamsSchema,
     async execute(_toolCallId, params) {
@@ -465,6 +466,7 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
   pi.registerTool<typeof LspParamsSchema, Record<string, unknown>>({
     name: "lsp_probe",
     label: "LSP Probe",
+    defaultActive: false,
     description: "Run an in-memory Language Server Protocol probe or connect to a configured external language server over stdio.",
     parameters: LspParamsSchema,
     async execute(_toolCallId, params) {
@@ -522,6 +524,7 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
   pi.registerTool<typeof DapParamsSchema, Record<string, unknown>>({
     name: "dap_probe",
     label: "DAP Probe",
+    defaultActive: false,
     description: "Run an in-memory Debug Adapter Protocol probe or connect to an external debug adapter over stdio.",
     parameters: DapParamsSchema,
     async execute(_toolCallId, params) {

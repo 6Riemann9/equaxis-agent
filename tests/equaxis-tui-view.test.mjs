@@ -211,7 +211,7 @@ test("equaxis-tui-view renders official quad emblem + 3D shadow headers and mini
   }
 });
 
-test("harness-panel defaults to hidden, dashboard-command invalidates on offset, and standard profile boots cleanly in RPC", async () => {
+test("harness-panel defaults to hidden, dashboard-command invalidates on offset, and full profile boots cleanly in RPC", async () => {
   const panelSrc = fs.readFileSync(path.join(repoRoot, ".pi", "extensions", "harness-panel.ts"), "utf8");
   assert.match(panelSrc, /let visible = false;/);
 
@@ -225,14 +225,14 @@ test("harness-panel defaults to hidden, dashboard-command invalidates on offset,
   const tuiSrc = fs.readFileSync(path.join(repoRoot, ".pi", "extensions", "equaxis-tui.ts"), "utf8");
   assert.doesNotMatch(tuiSrc, /spawnSync/);
 
-  // Verify standard profile (which loads equaxis-tui 2.0 + settings-panel) produces pure JSON in RPC mode
+  // Verify full profile (which loads equaxis-tui 2.0 + settings-panel) produces pure JSON in RPC mode
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-tui-rpc-"));
   const home = path.join(sandbox, "home");
   fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
   try {
     const child = spawn(
       process.execPath,
-      [path.join(repoRoot, "scripts", "equaxis.mjs"), "--mode", "rpc", "--profile", "standard", "--no-session"],
+      [path.join(repoRoot, "scripts", "equaxis.mjs"), "--mode", "rpc", "--profile", "full", "--no-session"],
       {
         cwd: repoRoot,
         env: { ...process.env, HOME: home, USERPROFILE: home, EQUAXIS_HOME: home, NO_COLOR: "1", OPENAI_API_KEY: "test-key" },

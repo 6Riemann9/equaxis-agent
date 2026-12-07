@@ -106,7 +106,7 @@ export function formatPrettyStatusReport(payload, { caps = detectTerminalCapabil
     }),
     renderKeyValue(
       [
-        ["Profile", `${s.accent(payload.profile ?? "standard")} ${s.dim(`(${payload.profileSource ?? "config"})`)}`],
+        ["Profile", `${s.accent(payload.profile ?? "full")} ${s.dim(`(${payload.profileSource ?? "config"})`)}`],
         ["Workspace", payload.projectRoot ?? process.cwd()],
         ["Runtime Root", payload.runtimeRoot ?? "-"],
         [
@@ -250,7 +250,7 @@ export function formatPrettyConfigView({ effective, paths, schemaVersion }, { ca
     renderSectionHeader("Equaxis Config", { caps, subtitle: `schema v${schemaVersion ?? 1}` }),
     renderKeyValue(
       [
-        ["Profile", effective?.runtime?.profile ?? "standard"],
+        ["Profile", effective?.runtime?.profile ?? "full"],
         ["Reliability", effective?.reliability?.mode ?? "enforce"],
         ["Sandbox Tier", effective?.sandbox?.defaultTier ?? "os-sandbox"],
         ["Memory", effective?.memory?.enabled ? "enabled" : "disabled"],

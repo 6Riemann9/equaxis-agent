@@ -71,7 +71,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
-| `runtime.profile` | enum: `"raw"` \| `"minimal"` \| `"standard"` \| `"full"` | `"standard"` | Required · Restart/reload required · 选择启动时激活的扩展组合档位；变更后按 R 重载生效。 |
+| `runtime.profile` | enum: `"raw"` \| `"minimal"` \| `"standard"` \| `"full"` | `"full"` | Required · Restart/reload required · 选择启动时激活的扩展组合档位；默认 full（全量扩展配合按需懒加载），变更后重启或按 R 生效。 |
 | `runtime.services.config` | boolean | `true` | Required · Restart/reload required · 向扩展暴露统一配置读写运行服务。 |
 | `runtime.services.diagnostics` | boolean | `true` | Required |
 | `runtime.services.trace` | boolean | `true` | Required · Restart/reload required · 启用扩展级 trace.record 事件写入。 |

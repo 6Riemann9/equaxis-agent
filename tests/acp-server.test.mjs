@@ -24,7 +24,7 @@ test("shouldShowBanner disables CLI banner for --acp and --mode acp variants", (
   assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "minimal", "--acp"] }), false);
   assert.equal(shouldShowBanner({ isTTY: true, args: ["--mode", "acp"] }), false);
   assert.equal(shouldShowBanner({ isTTY: true, args: ["--mode=acp"] }), false);
-  assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "standard"] }), true);
+  assert.equal(shouldShowBanner({ isTTY: true, args: ["--profile", "full"] }), true);
 });
 
 test("createAcpServer enforces JSON-RPC 2.0 framing, error codes, and initialize negotiation", async () => {

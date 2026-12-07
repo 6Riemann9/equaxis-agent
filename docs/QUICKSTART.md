@@ -47,10 +47,10 @@ Equaxis 复用并扩展 Pi 的凭据发现机制，所有认证配置优先级�
 ## 3. 启动 CLI / TUI 2.0 交互工作台
 
 ```bash
-# 默认以 standard Profile 启动（日常全功能编码模式）
+# 默认以 full Profile 启动（全量扩展配合专科工具按需懒加载）
 equaxis
 
-# 按需切换运行 Profile（raw / minimal / standard / full）
+# 按需切换运行 Profile（raw / minimal / full）
 equaxis --profile minimal
 equaxis --profile full
 EQUAXIS_PROFILE=raw equaxis

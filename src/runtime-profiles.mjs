@@ -1,10 +1,9 @@
 // 运行时 Profile 扩展选择策略（遵循 docs/ARCHITECTURE.md）。
 // Profile 仅决定加载哪些扩展，不重复实现治理策略：
 //
-//   raw      - 0 个 Equaxis 扩展（纯 Pi 基线）
-//   minimal  - 仅治理核心（policy/approval/trace/budgets 位于 fatal 扩展）
-//   standard - 开箱满血核心编码集（沙箱/记忆/技能/AST/目录/代码图谱/Todos/代码智能/上下文卫生/Swarm）
-//   full     - 加载契约清单内全部扩展（含 tool-scheduler、protocol-tools 等可选扩展）
+//   raw     - 0 个 Equaxis 扩展（纯 Pi 基线）
+//   minimal - 仅治理核心（policy/approval/trace/budgets 位于 fatal 扩展）
+//   full    - 默认生产模式：加载契约清单内全部扩展，低频/专科工具统一 defaultActive: false 按需懒加载激活
 //
 // 用户仍可通过 extensions.enabled / extensions.disabled 精确覆盖增删扩展。
 
@@ -14,27 +13,12 @@ export const RUNTIME_PROFILES = Object.freeze({
     label: "minimal",
     extensionIds: ["harness-panel", "dashboard-command"]
   },
-  standard: {
-    label: "standard",
-    extensionIds: [
-      "sandbox",
-      "equaxis-tui",
-      "settings-panel",
-      "tool-catalog",
-      "memory",
-      "skills",
-      "task-todos",
-      "code-intelligence",
-      "context-hygiene",
-      "swarm"
-    ]
-  },
   // null 表示加载 manifest 中声明的全部契约扩展（仍受 enabled/disabled 控制）。
   full: { label: "full", extensionIds: null }
 });
 
 export function isRuntimeProfile(value) {
-  return value === "raw" || value === "minimal" || value === "standard" || value === "full";
+  return value === "raw" || value === "minimal" || value === "full";
 }
 
 /**

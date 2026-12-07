@@ -230,7 +230,7 @@ export async function commandsListOperation(
         ) => { enabled: string[] } | null;
       }>("src/runtime-profiles.mjs", ctx.repoRoot).catch(() => null)
     ]);
-    const profile = String(config?.runtime?.profile ?? "standard");
+    const profile = String(config?.runtime?.profile ?? "full");
     const selection = profilesMod
       ? profilesMod.profileExtensionSelection(profile, config?.extensions)
       : { enabled: [] };

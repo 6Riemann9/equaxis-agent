@@ -137,6 +137,7 @@ export default function browserExtension(
   pi.registerTool({
     name: "browser_action",
     label: "Browser Control",
+    defaultActive: false,
     description:
       "Operate the Equaxis managed Chromium or local Chrome/Edge CDP browser: navigate pages, inspect DOM text & interactive elements, click/fill/press/scroll, capture PNG screenshots, and inspect console/network diagnostics.",
     promptSnippet:

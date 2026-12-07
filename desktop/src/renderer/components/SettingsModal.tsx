@@ -191,7 +191,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "import", tab: "import-export", titleKey: "sx.settings.search.import", keywords: "import restore json 导入 恢复" },
   { id: "ssh-env", tab: "ssh", titleKey: "sx.settings.search.sshEnv", keywords: "ssh host local cloud remote 远程 主机" },
   { id: "dev-mcp", tab: "developer", titleKey: "sx.settings.search.devMcp", keywords: "mcp server stdio http json config 开发者" },
-  { id: "dev-profile", tab: "developer", titleKey: "sx.settings.search.devProfile", keywords: "profile standard full minimal doctor 诊断" },
+  { id: "dev-profile", tab: "developer", titleKey: "sx.settings.search.devProfile", keywords: "profile full minimal raw doctor 诊断" },
   { id: "hooks-orchestrator", tab: "hooks", titleKey: "sx.settings.search.hooksOrchestrator", keywords: "hooks lifecycle sessionstart userpromptsubmit pretooluse posttooluse sessionshutdown jsonl 生命周期 钩子 编排 日志 阻断" },
   { id: "skills-manage", tab: "skills", titleKey: "sx.settings.search.skillsManage", keywords: "skill markdown slash command 技能 斜杠" },
   { id: "connectors-builtin", tab: "connectors", titleKey: "sx.settings.search.connectorsBuiltin", keywords: "connectors web search fetch shell allow ask block 连接器 工具策略" },

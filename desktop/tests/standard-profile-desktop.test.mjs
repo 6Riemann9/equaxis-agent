@@ -81,7 +81,7 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
 
   const services = new EquaxisServices({ repoRoot });
   const before = await listExtensionsAndProfile(wsDir, services, { repoRoot, globalConfigPath: globalCfg });
-  assert.equal(before.profile, "standard");
+  assert.equal(before.profile, "full");
 
   // 默认 scope="auto"：检测到 .pi/equaxis.json 覆盖 runtime.profile 和 extensions 时写入项目层立即生效
   const afterAuto = await updateExtensionsOrProfile(
@@ -111,7 +111,7 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
     cwd: wsDir,
     globalEquaxisConfigFile: globalCfg
   });
-  fs.writeFileSync(globalCfg, JSON.stringify({ schemaVersion: 1, runtime: { profile: "standard" } }), "utf8");
+  fs.writeFileSync(globalCfg, JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" } }), "utf8");
   const sigAfterGlobal = computeRuntimeConfigSignature({
     cwd: wsDir,
     globalEquaxisConfigFile: globalCfg
@@ -134,7 +134,7 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
     hooksGlobalFile: path.join(tmpDir, "hooks.json"),
     userSkillsDir: path.join(tmpDir, "skills")
   });
-  fs.writeFileSync(globalCfg, JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" } }), "utf8");
+  fs.writeFileSync(globalCfg, JSON.stringify({ schemaVersion: 1, runtime: { profile: "minimal" } }), "utf8");
   const snapB = buildRuntimeSnapshotForCwd({
     cwd: wsDir,
     connectorPoliciesFile: path.join(tmpDir, "policies.json"),

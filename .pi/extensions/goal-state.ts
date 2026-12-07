@@ -129,6 +129,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "goal_status",
     label: "Goal Status",
+    defaultActive: false,
     description: "Show the durable active goal: objective, open gates, todo counts, quota spent, evidence count, completion state.",
     promptSnippet: "Check the active goal",
     promptGuidelines: [

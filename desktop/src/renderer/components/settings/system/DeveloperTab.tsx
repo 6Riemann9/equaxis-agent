@@ -446,12 +446,11 @@ export const DeveloperTab: React.FC = () => {
           title={t("dev.globalRuntimeProfile")}
           control={
             <SegmentedControl<ExtensionsListData["profile"]>
-              value={extData?.profile ?? "standard"}
+              value={extData?.profile ?? "full"}
               onChange={(p) => void handleChangeProfile(p)}
               options={[
                 { value: "raw", label: "raw" },
                 { value: "minimal", label: "minimal" },
-                { value: "standard", label: "standard" },
                 { value: "full", label: "full" }
               ]}
             />

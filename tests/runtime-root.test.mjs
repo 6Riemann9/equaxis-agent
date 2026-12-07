@@ -40,17 +40,17 @@ test("resolveRuntimeRoot borrows the package runtime for data-only roots", () =>
 });
 
 test("bundled package config sits between defaults and project layers", (t) => {
-  // This repo IS a package with .pi/equaxis.json (profile=standard, costBrake=20);
+  // This repo IS a package with .pi/equaxis.json (profile=full, costBrake=20);
   // a data-only workspace must still see bundled installation values overriding defaults.
   const dataOnly = makeTempDir();
   t.after(() => fs.rmSync(dataOnly, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dataOnly, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dataOnly, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }));
   const layers = loadEquaxisConfigLayers(dataOnly);
-  assert.equal(layers.effective.runtime.profile, "standard");
-  assert.equal(layers.bundled?.runtime?.profile, "standard");
+  assert.equal(layers.effective.runtime.profile, "full");
+  assert.equal(layers.bundled?.runtime?.profile, "full");
   // code defaults remain visible as their own layer
-  assert.equal(layers.defaults.runtime.profile, "standard");
+  assert.equal(layers.defaults.runtime.profile, "full");
   assert.equal(layers.defaults.reliability.costBrake.maxSessionCostUsd, 2);
   assert.equal(layers.bundled?.reliability?.costBrake?.maxSessionCostUsd, 20);
   assert.equal(layers.effective.reliability.costBrake.maxSessionCostUsd, 20);
@@ -94,7 +94,7 @@ test("scripts/equaxis.mjs supports --profile and EQUAXIS_PROFILE precedence and 
 
   const defaultDoc = runDoctorJson([]);
   assert.equal(defaultDoc.ok, true);
-  assert.equal(defaultDoc.runtimeProfile, "standard");
+  assert.equal(defaultDoc.runtimeProfile, "full");
   assert.equal(defaultDoc.profileSource, "config");
 
   const envDoc = runDoctorJson([], { EQUAXIS_PROFILE: "minimal" });

@@ -100,7 +100,7 @@ export interface SettingsRpcSchema {
   extensionsUpdate: {
     params: {
       cwd: string;
-      profile?: "raw" | "minimal" | "standard" | "full";
+      profile?: "raw" | "minimal" | "full";
       extensionId?: string;
       enabled?: boolean;
     };

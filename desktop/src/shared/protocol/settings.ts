@@ -470,7 +470,7 @@ export interface ExtensionPluginItem {
 }
 
 export interface ExtensionsListData {
-  profile: "raw" | "minimal" | "standard" | "full";
+  profile: "raw" | "minimal" | "full";
   globalConfigPath: string;
   extensions: ExtensionPluginItem[];
 }

@@ -48,7 +48,7 @@ function makeProductWorkspace(t, { withGit = false, withDesktop = false, version
   }, null, 2));
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
-    runtime: { profile: "standard" }
+    runtime: { profile: "full" }
   }, null, 2));
   fs.writeFileSync(path.join(root, ".pi", "extensions", "contracts.json"), JSON.stringify({
     schemaVersion: 1,

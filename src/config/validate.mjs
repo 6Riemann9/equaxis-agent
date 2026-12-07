@@ -81,8 +81,8 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
   }
 
   assertRecord(config.runtime, configPath, "runtime");
-  if (!["raw", "minimal", "standard", "full"].includes(config.runtime.profile)) {
-    throw configError(configPath, "runtime.profile", "must be raw, minimal, standard, or full");
+  if (!["raw", "minimal", "full"].includes(config.runtime.profile)) {
+    throw configError(configPath, "runtime.profile", "must be raw, minimal, or full");
   }
   assertRecord(config.runtime.services, configPath, "runtime.services");
   for (const field of ["config", "diagnostics", "trace", "status"]) {

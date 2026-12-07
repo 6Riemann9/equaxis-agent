@@ -27,6 +27,7 @@ export default function toolSchedulerExtension(pi: ExtensionAPI, options: ToolSc
   pi.registerTool({
     name: "tool_schedule",
     label: "Tool Schedule",
+    defaultActive: false,
     description: "Build a safe execution schedule for multiple tool tasks with dependencies and concurrency limits.",
     promptSnippet: "Plan dependent and parallel tool calls before executing a multi-step workflow",
     promptGuidelines: [

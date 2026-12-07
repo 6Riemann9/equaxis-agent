@@ -372,7 +372,7 @@ export function renderEquaxisHeaderLines({
   thinkingLevel = "",
   permissionMode = "",
   sandboxTier = "",
-  profile = "standard",
+  profile = "full",
   version = "",
   style = "rounded",
   theme
@@ -424,7 +424,7 @@ export function renderEquaxisHeaderLines({
     const topLeft = `${t.bold("E Q U A X I S")}${verMeta ? `  ${t.fg("dim", verMeta)}` : ""}`;
     const topLine = alignColumns(topLeft, modelText, rightWidth);
     const botLeft = `${t.fg("text", dir)}${branchText ? t.fg("accent", branchText) : ""}${gitStatsStr}`;
-    const botRight = govBits.length ? govBits.join(t.fg("dim", " · ")) : t.fg("muted", profile || "standard");
+    const botRight = govBits.length ? govBits.join(t.fg("dim", " · ")) : t.fg("muted", profile || "full");
     const bottomLine = alignColumns(botLeft, botRight, rightWidth);
     const lockup = composeLogoLockupLines({
       variant: "flagship",

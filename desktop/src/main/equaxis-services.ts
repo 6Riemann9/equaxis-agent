@@ -213,7 +213,7 @@ function countActiveExtensions(
   const all = Array.isArray(manifest?.extensions) ? manifest.extensions : [];
   if (all.length === 0) return 0;
 
-  const profile = String(config?.runtime?.profile ?? "standard");
+  const profile = String(config?.runtime?.profile ?? "full");
   if (profilesMod && compatMod) {
     try {
       const selection = profilesMod.profileExtensionSelection(profile, config?.extensions ?? {});
@@ -290,7 +290,7 @@ export class EquaxisServices {
       return mod.loadEquaxisConfig(path.resolve(cwd));
     } catch {
       return {
-        runtime: { profile: "standard" },
+        runtime: { profile: "full" },
         reliability: { mode: "enforce", traceDir: ".pi/runtime" },
         memory: { storage: "project-global", rootDir: ".equaxis/memory" }
       };
@@ -357,7 +357,7 @@ export class EquaxisServices {
 
     const snapshot: HarnessSnapshotData = {
       ok: Boolean(doctor?.ok),
-      profile: String(config?.runtime?.profile ?? "standard"),
+      profile: String(config?.runtime?.profile ?? "full"),
       reliabilityMode: String(config?.reliability?.mode ?? "enforce"),
       policyRuleVersion: policyMod.policyRuleVersion(config?.reliability ?? config),
       doctor: {

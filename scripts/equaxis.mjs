@@ -98,10 +98,10 @@ function parseProfileCliOption(args) {
     if (arg === "--profile") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) {
-        throw new Error("Equaxis: --profile requires a value (raw | minimal | standard | full)");
+        throw new Error("Equaxis: --profile requires a value (raw | minimal | full)");
       }
       if (!isRuntimeProfile(next)) {
-        throw new Error(`Equaxis: invalid --profile "${next}" (expected raw | minimal | standard | full)`);
+        throw new Error(`Equaxis: invalid --profile "${next}" (expected raw | minimal | full)`);
       }
       cliProfile = next;
       i += 1;
@@ -109,9 +109,9 @@ function parseProfileCliOption(args) {
     }
     if (arg.startsWith("--profile=")) {
       const value = arg.slice("--profile=".length);
-      if (!value) throw new Error("Equaxis: --profile requires a value (raw | minimal | standard | full)");
+      if (!value) throw new Error("Equaxis: --profile requires a value (raw | minimal | full)");
       if (!isRuntimeProfile(value)) {
-        throw new Error(`Equaxis: invalid --profile "${value}" (expected raw | minimal | standard | full)`);
+        throw new Error(`Equaxis: invalid --profile "${value}" (expected raw | minimal | full)`);
       }
       cliProfile = value;
       continue;
@@ -126,7 +126,7 @@ function resolveEffectiveProfile({ cliProfile, env = process.env, configProfile 
   const envProfile = typeof env.EQUAXIS_PROFILE === "string" ? env.EQUAXIS_PROFILE.trim() : "";
   if (envProfile) {
     if (!isRuntimeProfile(envProfile)) {
-      throw new Error(`Equaxis: invalid EQUAXIS_PROFILE "${envProfile}" (expected raw | minimal | standard | full)`);
+      throw new Error(`Equaxis: invalid EQUAXIS_PROFILE "${envProfile}" (expected raw | minimal | full)`);
     }
     return { profile: envProfile, source: "env" };
   }

@@ -117,6 +117,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "wiki_search",
     label: "Wiki Search",
+    defaultActive: false,
     description:
       "Keyword-search the document index (markdown pages split at headings, [[wikilinks]] extracted): title matches outrank body matches. Rebuilds from the configured doc directories when the index is missing.",
     promptSnippet: "Search project documentation",
@@ -160,6 +161,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "wiki_graph",
     label: "Wiki Graph",
+    defaultActive: false,
     description: "Multi-hop [[wikilink]] graph retrieval over the document index with per-hop score decay: surface indirectly-related pages.",
     parameters: Type.Object({
       seeds: Type.Array(Type.String(), { description: "Seed page titles (e.g. ['overview']) or page ids" }),
@@ -193,6 +195,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "wiki_ingest",
     label: "Wiki Ingest",
+    defaultActive: false,
     description:
       "Rebuild the document index from the configured doc directories, or from explicit workspace-relative markdown paths. Returns index stats.",
     parameters: Type.Object({

@@ -18,6 +18,11 @@ function stripLegacyFields(target) {
       delete target.reliability[key];
     }
   }
+  if (target.runtime && typeof target.runtime === "object" && !Array.isArray(target.runtime)) {
+    if (target.runtime.profile === "standard") {
+      target.runtime.profile = "full";
+    }
+  }
   return target;
 }
 

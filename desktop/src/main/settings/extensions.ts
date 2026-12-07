@@ -6,7 +6,7 @@ import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
 import { readJsonObjectSafe } from "./shared.js";
 
-const VALID_PROFILES = new Set(["raw", "minimal", "standard", "full"]);
+const VALID_PROFILES = new Set(["raw", "minimal", "full"]);
 const VALID_SCOPES = new Set(["auto", "global", "project"]);
 
 export type EquaxisConfigScope = "auto" | "global" | "project";
@@ -86,10 +86,10 @@ export async function listExtensionsAndProfile(
     globalConfigPath: options.globalConfigPath
   });
   const effective = layers.effective ?? {};
-  const rawProfile = String(effective?.runtime?.profile ?? "standard");
+  const rawProfile = String(effective?.runtime?.profile ?? "full");
   const profile: ExtensionsListData["profile"] = VALID_PROFILES.has(rawProfile)
     ? (rawProfile as ExtensionsListData["profile"])
-    : "standard";
+    : "full";
 
   const manifestRel = String(effective?.extensions?.manifest ?? ".pi/extensions/contracts.json");
   const manifestPath = path.resolve(repoRoot, manifestRel);
@@ -143,7 +143,7 @@ export async function listExtensionsAndProfile(
 export async function updateExtensionsOrProfile(
   cwd: string,
   params: {
-    profile?: "raw" | "minimal" | "standard" | "full";
+    profile?: "raw" | "minimal" | "full";
     extensionId?: string;
     enabled?: boolean;
     scope?: EquaxisConfigScope;

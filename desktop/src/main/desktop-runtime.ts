@@ -631,7 +631,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await settingsOps.extensionsListOperation(this.contexts.getSettingsOpsContext(), params);
   }
 
-  async extensionsUpdate(params: { cwd: string; profile?: "raw" | "minimal" | "standard" | "full"; extensionId?: string; enabled?: boolean }): Promise<P.ExtensionsListData> {
+  async extensionsUpdate(params: { cwd: string; profile?: "raw" | "minimal" | "full"; extensionId?: string; enabled?: boolean }): Promise<P.ExtensionsListData> {
     return await settingsOps.extensionsUpdateOperation(this.contexts.getSettingsOpsContext(), params);
   }
 

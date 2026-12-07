@@ -596,7 +596,7 @@ export const CoworkModeView: React.FC = () => {
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">Profile</div>
                   <div className="mt-1 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                    {harnessSnapshot?.profile ?? "standard"}
+                    {harnessSnapshot?.profile ?? "full"}
                   </div>
                 </div>
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">

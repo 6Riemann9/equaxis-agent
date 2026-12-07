@@ -82,7 +82,7 @@ Equaxis 解决的不是“再写一个对话套壳”，而是把具备完整工
 | `#memory` | `packages/memory/*` | **仅单向依赖 `#protocol/*`**。纯 Node.js ESM 四层 Markdown 文件记忆栈（`store`、`retriever`、`dreamer`、`wiki-graph`、`transcripts`、`scanner`、`secrets`、`paths`）。 |
 | `#observability` | `packages/observability/*` | **仅单向依赖 `#protocol/*`**。`TelemetryHub` 事件/Span 总线、自动轮转 JSONL 存储、`redactWithStats` 分级脱敏、GenAI OTLP/HTTP 导出器、`DoctorRegistry` 与诊断包生成器。 |
 
-#### 4 档运行 Profile（`src/runtime-profiles.mjs` · `.pi/equaxis.json`）
+#### 3 档运行 Profile（`src/runtime-profiles.mjs` · `.pi/equaxis.json`）
 
 可通过 `--profile <name>` 或环境变量 `EQUAXIS_PROFILE=<name>` 按需切换：
 
@@ -90,8 +90,7 @@ Equaxis 解决的不是“再写一个对话套壳”，而是把具备完整工
 |---|---|---|
 | `raw` | `0` 个 Equaxis 扩展（`npm run pi:raw`） | 上游 Pi `1.8.0` 纯净基线对照与故障隔离 |
 | `minimal` | 仅核心治理层（`provider`、`reliability-harness`）+ `harness-panel`、`dashboard-command` | 最低启动开销，保留完整策略门禁、审批、成本熔断与审计追踪 |
-| `standard` *（默认）* | `minimal` + `sandbox`、`equaxis-tui`、`settings-panel`、`tool-catalog`、`memory`、`skills`、`task-todos`、`code-intelligence`、`context-hygiene`、`swarm` | 开箱满血日常编码配置，可选工具按需惰性初始化 |
-| `full` | `.pi/extensions/contracts.json` 内全部启用扩展（额外包含 `companion`、`subagent-engine`、`web-crawler`、`browser`、`code-graph`、`doc-wiki`、`goal-state`、`refine`、`tool-scheduler`、`protocol-tools`、`desktop-command`、`prefix-stability`、`intent-gate` 等） | 完整多智能体编排、Companion 队友、浏览器、AST/LSP 与全套可观测面 |
+| `full` *（默认）* | `.pi/extensions/contracts.json` 内全部启用扩展（包含 `sandbox`、`equaxis-tui`、`settings-panel`、`tool-catalog`、`memory`、`skills`、`task-todos`、`code-intelligence`、`context-hygiene`、`swarm`、`web-crawler`、`browser`、`companion`、`subagent-engine`、`ast-tools`、`code-graph`、`doc-wiki`、`goal-state`、`refine`、`tool-scheduler`、`protocol-tools` 等） | 默认生产工作台：全量扩展就绪，专科工具通过 `defaultActive: false` + `tool_search` 按需懒加载激活 |
 
 </details>
 

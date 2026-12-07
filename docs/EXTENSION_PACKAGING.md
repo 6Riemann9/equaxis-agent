@@ -44,8 +44,7 @@ Equaxis 通过 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json)
 | --- | --- | --- |
 | `raw` | `[]`（0 扩展） | 纯上游 Pi `1.8.0` 基线（等价于 `npm run pi:raw` -> `pi --no-extensions`），不加载任何扩展 |
 | `minimal` | `fatal`（`provider`、`reliability`）+ `harness-panel`、`dashboard-command` | 最小受管治理面，适合隔离冒烟与 CI 基准校验 |
-| `standard` | `fatal`（`provider`、`reliability`）+ `sandbox`、`equaxis-tui`、`settings-panel`、`tool-catalog`、`memory`、`skills`、`task-todos`、`code-intelligence`、`context-hygiene`、`swarm` | 默认生产模式，覆盖日常编码、沙箱、记忆、TUI 2.0、任务清单与 Swarm 协同 |
-| `full` | 全部 35 项契约扩展（`extensionIds: null`） | 开启全量实验性与高级分析扩展（仍响应用户的 `extensions.disabled` 显式关闭，且非 `raw` 模式无法关闭 `fatal` 扩展） |
+| `full` | 全部 35 项契约扩展（`extensionIds: null`） | 默认生产模式：全量能力按需懒加载激活（仍响应用户的 `extensions.disabled` 显式关闭，且非 `raw` 模式无法关闭 `fatal` 扩展） |
 
 ---
 
@@ -82,7 +81,7 @@ Equaxis 通过 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json)
 1. **版本区间核对**：确认目标 Pi 版本位于 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json) 的 `piRange` 区间内；若跨大/次版本升级，先同步评估并更新 `piRange` 与清单版本号。
 2. **依赖与锁文件同步**：同时升级根 [package.json](../package.json) 中三个 `@earendil-works/pi-*` 包版本并刷新锁文件，确保 `check-pi-versions.mjs --strict-lockfile` 通过。
 3. **契约与能力差分**：运行 `diffExtensionCapabilities` 与 `checkExtensionContracts`，重点检查 `provider`、`reliability`（`fatal`）及 `equaxis-tui`（TUI 2.0 渲染钩子）是否发生签名漂移。
-4. **多 Profile 启动验证**：分别验证 `raw`、`minimal`、`standard`、`full` 四档 Profile 加载行为并执行完整 `npm run check` 与核心测试套件。
+4. **多 Profile 启动验证**：分别验证 `raw`、`minimal`、`full` 三档 Profile 加载行为并执行完整 `npm run check` 与核心测试套件。
 
 ### 4.3 纯 Node.js 打包边界与严禁事项
 

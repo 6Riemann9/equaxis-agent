@@ -689,7 +689,7 @@ export const CustomizeView: React.FC = () => {
                     {t("sx.customize.profileReliability")}
                   </div>
                   <div className="mt-1.5 flex items-center gap-2 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                    <span>{harnessSnapshot?.profile ?? "standard"}</span>
+                    <span>{harnessSnapshot?.profile ?? "full"}</span>
                     <span className="text-[var(--text-muted)]">·</span>
                     <span className="text-[var(--accent-primary)]">
                       {harnessSnapshot?.reliabilityMode ?? "enforce"}
