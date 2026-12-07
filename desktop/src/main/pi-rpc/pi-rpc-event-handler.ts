@@ -177,8 +177,19 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     ctx.activeTools.delete(toolId);
     ctx.toolMessageByCallId.delete(toolId);
     if (!messageId) return;
-    const status = raw.isError ? "error" : "done";
     const output = formatToolOutput(raw.result);
+    const resultDetails =
+      raw.result && typeof raw.result === "object" ? (raw.result as Record<string, any>).details : undefined;
+    const isAborted =
+      raw.aborted === true ||
+      raw.stopReason === "aborted" ||
+      resultDetails?.aborted === true ||
+      (Boolean(raw.isError) &&
+        /^(?:aborted|command aborted|tool execution was aborted|execution aborted|aborted by user)$/im.test(
+          output.trim()
+        )) ||
+      (Boolean(raw.isError) && /\b(?:command aborted|tool execution was aborted)\b/i.test(output));
+    const status = isAborted ? "aborted" : raw.isError ? "error" : "done";
     const durationMs = typeof raw.durationMs === "number" ? raw.durationMs : undefined;
     ctx.emit({
       sessionId,
@@ -198,6 +209,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
       const messageId =
         streamState.currentMessageId ?? streamState.lastAssistantMessageId ?? `msg_${Date.now()}`;
       const stopReason = String(msg.stopReason ?? "");
+      const isAborted = stopReason === "aborted";
       if (stopReason === "error" && msg.errorMessage) {
         const errMsg = String(msg.errorMessage);
         ctx.emit({
@@ -207,13 +219,17 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
         });
       }
       const planPending =
-        ctx.permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error";
+        ctx.permissionMode === "plan" &&
+        stopReason !== "toolUse" &&
+        stopReason !== "error" &&
+        !isAborted;
       ctx.emit({
         sessionId,
         type: "message_end",
         messageId,
         ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
-        ...(planPending ? { planPending: true } : {})
+        ...(planPending ? { planPending: true } : {}),
+        ...(isAborted ? { aborted: true } : {})
       });
       streamState.currentMessageId = null;
     }

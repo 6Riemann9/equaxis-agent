@@ -31,6 +31,8 @@ export const zhChat = {
   toolRunning: "执行中",
   toolDone: "已完成",
   toolError: "失败",
+  toolAborted: "已中止",
+  messageAborted: "已中止",
   copyCode: "复制代码",
   copied: "已复制",
   queuedReviewComments: "待发送行内评审",
@@ -65,6 +67,7 @@ export const zhChat = {
   "activity.writing": "正在生成回复…",
   "activity.toolFinished": "工具执行完成，正在等待模型继续…",
   "activity.thinking": "正在深度思考…",
+  "activity.stopping": "正在停止…",
 
   // ComposerQueueDock
   "queue.attachmentsSuffix": "{count} 个附件",

@@ -5,6 +5,7 @@ import {
   type InlineReviewComment,
   type PermissionMode
 } from "@shared/protocol";
+import { setSessionAbortingState } from "../../../lib/abort-state";
 import { shouldAutoPreviewWrittenHtml } from "../../../lib/chat-file-links";
 import { getDesktopClient } from "../../../lib/client";
 import { translate } from "../../../lib/i18n";
@@ -70,6 +71,30 @@ export function createSessionAgentActions(deps: {
 
   let refreshGitDebounce: ReturnType<typeof setTimeout> | null = null;
   let pendingAgentEndRefresh = false;
+  const inFlightAborts = new Set<string>();
+  const inFlightSends = new Set<string>();
+
+  const settleMessagesOnAbort = (messages: readonly ChatMessage[]): ChatMessage[] => {
+    let changed = false;
+    const next = messages.map((m) => {
+      const hasRunningTool = Boolean(m.tools?.some((t) => t.status === "running"));
+      if (!m.streaming && !hasRunningTool) return m;
+      changed = true;
+      return {
+        ...m,
+        streaming: false,
+        ...(m.role === "assistant" ? { aborted: true } : {}),
+        ...(hasRunningTool
+          ? {
+              tools: m.tools!.map((t) =>
+                t.status === "running" ? { ...t, status: "aborted" as const } : t
+              )
+            }
+          : {})
+      };
+    });
+    return changed ? next : (messages as ChatMessage[]);
+  };
 
   const notifyEventIfNeeded = (event: AgentStreamEvent) => {
     const currentSettings = get().settings;
@@ -233,117 +258,77 @@ export function createSessionAgentActions(deps: {
       );
       if (!trimmed && commentsToSend.length === 0 && !hasAttachments) return false;
 
-      const api = getDesktopClient();
-      let sessionId = opts?.targetSessionId ?? get().activeSessionId;
-      let sessionPath = opts?.targetSessionId
-        ? (get().sessions.find((s) => s.id === opts.targetSessionId)?.path ?? null)
-        : get().activeSessionPath;
+      const sendLockKey = `${opts?.targetSessionId ?? get().activeSessionId ?? "__new__"}\0${trimmed}\0${opts?.streamingBehavior ?? ""}\0${commentsToSend.length}\0${promptImages?.length ?? 0}\0${displayAttachments?.length ?? 0}`;
+      if (inFlightSends.has(sendLockKey)) return false;
+      inFlightSends.add(sendLockKey);
+      try {
+        const api = getDesktopClient();
+        let sessionId = opts?.targetSessionId ?? get().activeSessionId;
+        let sessionPath = opts?.targetSessionId
+          ? (get().sessions.find((s) => s.id === opts.targetSessionId)?.path ?? null)
+          : get().activeSessionPath;
 
-      if (!sessionId) {
-        try {
-          const created = await get().createSession();
-          if (!created) return false;
-          sessionId = created.id;
-          sessionPath = created.path;
-        } catch (err) {
-          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
-          return false;
+        if (!sessionId) {
+          try {
+            const created = await get().createSession();
+            if (!created) return false;
+            sessionId = created.id;
+            sessionPath = created.path;
+          } catch (err) {
+            set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+            return false;
+          }
         }
-      }
-      manuallyAbortedSessions.delete(sessionId);
-      if (get().messageWindowBySession?.[sessionId]?.hasMoreAfter) {
-        await get().loadLatestMessagesWindow(sessionId);
-      }
+        manuallyAbortedSessions.delete(sessionId);
+        inFlightAborts.delete(sessionId);
+        setSessionAbortingState(sessionId, false);
+        if (get().messageWindowBySession?.[sessionId]?.hasMoreAfter) {
+          await get().loadLatestMessagesWindow(sessionId);
+        }
 
-      const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
-      const wasRunning = Boolean(
-        activeSessionRecord?.isRunning || get().streamingSessionIds.includes(sessionId!)
-      );
-      const streamingBehavior = opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
-      const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
-      const permissionMode = get().permissionMode;
-      const displayText =
-        trimmed ||
-        (hasAttachments
-          ? get().locale === "zh"
-            ? "请查看附加内容。"
-            : "Please review the attached items."
-          : get().locale === "zh"
-            ? "请处理以下行内代码评审意见："
-            : "Please address the following inline review comments:");
-      const userMessage: ChatMessage = {
-        id: makeLocalId("user"),
-        role: "user",
-        text: displayText,
-        reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
-        attachments: displayAttachments,
-        timestamp: Date.now()
-      };
-
-      lastEventAtBySession.set(sessionId, Date.now());
-      set((state) => {
-        const nextSessions = state.sessions.map((s) =>
-          s.id === sessionId
-            ? {
-                ...s,
-                isRunning: true,
-                messageCount: s.messageCount + 1,
-                firstMessage: s.firstMessage || userMessage.text,
-                updatedAt: new Date().toISOString()
-              }
-            : s
+        const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
+        const wasRunning = Boolean(
+          activeSessionRecord?.isRunning || get().streamingSessionIds.includes(sessionId!)
         );
-        const nextStreamingIds = addStreamingId(state.streamingSessionIds, sessionId!);
-        const cache = commitSessionCacheUpdate({
-          state,
-          sessionId: sessionId!,
-          messages: [...(state.messagesBySession[sessionId!] ?? []), userMessage],
-          windowMode: "append",
-          touch: true,
-          prune: true,
-          streamingSessionIds: nextStreamingIds,
-          sessions: nextSessions
-        });
-        return {
-          messagesBySession: cache.messagesBySession,
-          sessionAccessOrder: cache.sessionAccessOrder,
-          messageWindowBySession: cache.messageWindowBySession,
-          streamingSessionIds: nextStreamingIds,
-          sessions: nextSessions,
-          reviewComments: overrideComments ? state.reviewComments : []
-        };
-      });
-      watchdog.syncStreamingWatchdog();
-
-      const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
-        const noticeMsg: ChatMessage = {
-          id: makeLocalId(prefix),
-          role: "system",
-          text: reasonText,
+        const streamingBehavior = opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
+        const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
+        const permissionMode = get().permissionMode;
+        const displayText =
+          trimmed ||
+          (hasAttachments
+            ? get().locale === "zh"
+              ? "请查看附加内容。"
+              : "Please review the attached items."
+            : get().locale === "zh"
+              ? "请处理以下行内代码评审意见："
+              : "Please address the following inline review comments:");
+        const userMessage: ChatMessage = {
+          id: makeLocalId("user"),
+          role: "user",
+          text: displayText,
+          reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+          attachments: displayAttachments,
           timestamp: Date.now()
         };
-        if (!wasRunning) lastEventAtBySession.delete(sessionId!);
+
+        lastEventAtBySession.set(sessionId, Date.now());
         set((state) => {
           const nextSessions = state.sessions.map((s) =>
             s.id === sessionId
               ? {
                   ...s,
-                  ...(wasRunning ? {} : { isRunning: false }),
-                  messageCount: Math.max(0, s.messageCount - 1)
+                  isRunning: true,
+                  messageCount: s.messageCount + 1,
+                  firstMessage: s.firstMessage || userMessage.text,
+                  updatedAt: new Date().toISOString()
                 }
               : s
           );
-          const nextStreamingIds = wasRunning
-            ? state.streamingSessionIds
-            : removeStreamingId(state.streamingSessionIds, sessionId!);
-          const withoutOptimistic = (state.messagesBySession[sessionId!] ?? []).filter(
-            (m) => m.id !== userMessage.id
-          );
-          const nextMsgs = appendDeduplicatedSystemMessage(withoutOptimistic, noticeMsg);
+          const nextStreamingIds = addStreamingId(state.streamingSessionIds, sessionId!);
           const cache = commitSessionCacheUpdate({
             state,
             sessionId: sessionId!,
-            messages: nextMsgs,
+            messages: [...(state.messagesBySession[sessionId!] ?? []), userMessage],
             windowMode: "append",
             touch: true,
             prune: true,
@@ -356,46 +341,98 @@ export function createSessionAgentActions(deps: {
             messageWindowBySession: cache.messageWindowBySession,
             streamingSessionIds: nextStreamingIds,
             sessions: nextSessions,
-            permissionNotice: reasonText
+            reviewComments: overrideComments ? state.reviewComments : []
           };
         });
         watchdog.syncStreamingWatchdog();
-      };
 
-      try {
-        const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
-        const meta = sessionId ? sessionMeta[sessionId] : undefined;
-        const effectiveEnv = meta?.env ?? executionEnv;
-        const effectiveSshHost =
-          effectiveEnv === "ssh" ? meta?.sshHost || selectedSshHost || undefined : undefined;
-        const outgoingMessage = opts?.promptPrefix
-          ? `${opts.promptPrefix}\n\n${displayText}`
-          : displayText;
-        const result = await api.agentSend({
-          sessionId,
-          cwd,
-          sessionFile: sessionPath ?? undefined,
-          message: outgoingMessage,
-          permissionMode,
-          reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
-          ...(promptImages ? { images: promptImages } : {}),
-          ...(streamingBehavior ? { streamingBehavior } : {}),
-          ...(activeModel
-            ? { model: { provider: activeModel.provider, modelId: activeModel.id } }
-            : {}),
-          ...(thinkingLevel ? { thinkingLevel } : {}),
-          executionEnv: effectiveEnv,
-          ...(effectiveSshHost ? { sshHost: effectiveSshHost } : {})
-        });
+        const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
+          const noticeMsg: ChatMessage = {
+            id: makeLocalId(prefix),
+            role: "system",
+            text: reasonText,
+            timestamp: Date.now()
+          };
+          if (!wasRunning) lastEventAtBySession.delete(sessionId!);
+          set((state) => {
+            const nextSessions = state.sessions.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    ...(wasRunning ? {} : { isRunning: false }),
+                    messageCount: Math.max(0, s.messageCount - 1)
+                  }
+                : s
+            );
+            const nextStreamingIds = wasRunning
+              ? state.streamingSessionIds
+              : removeStreamingId(state.streamingSessionIds, sessionId!);
+            const withoutOptimistic = (state.messagesBySession[sessionId!] ?? []).filter(
+              (m) => m.id !== userMessage.id
+            );
+            const nextMsgs = appendDeduplicatedSystemMessage(withoutOptimistic, noticeMsg);
+            const cache = commitSessionCacheUpdate({
+              state,
+              sessionId: sessionId!,
+              messages: nextMsgs,
+              windowMode: "append",
+              touch: true,
+              prune: true,
+              streamingSessionIds: nextStreamingIds,
+              sessions: nextSessions
+            });
+            return {
+              messagesBySession: cache.messagesBySession,
+              sessionAccessOrder: cache.sessionAccessOrder,
+              messageWindowBySession: cache.messageWindowBySession,
+              streamingSessionIds: nextStreamingIds,
+              sessions: nextSessions,
+              permissionNotice: reasonText,
+              ...(!overrideComments && commentsToSend.length > 0
+                ? { reviewComments: commentsToSend }
+                : {})
+            };
+          });
+          watchdog.syncStreamingWatchdog();
+        };
 
-        if (!result.accepted) {
-          rollbackWithNotice(result.disposition || "Request was rejected by policy.", "sys");
+        try {
+          const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
+          const meta = sessionId ? sessionMeta[sessionId] : undefined;
+          const effectiveEnv = meta?.env ?? executionEnv;
+          const effectiveSshHost =
+            effectiveEnv === "ssh" ? meta?.sshHost || selectedSshHost || undefined : undefined;
+          const outgoingMessage = opts?.promptPrefix
+            ? `${opts.promptPrefix}\n\n${displayText}`
+            : displayText;
+          const result = await api.agentSend({
+            sessionId,
+            cwd,
+            sessionFile: sessionPath ?? undefined,
+            message: outgoingMessage,
+            permissionMode,
+            reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
+            ...(promptImages ? { images: promptImages } : {}),
+            ...(streamingBehavior ? { streamingBehavior } : {}),
+            ...(activeModel
+              ? { model: { provider: activeModel.provider, modelId: activeModel.id } }
+              : {}),
+            ...(thinkingLevel ? { thinkingLevel } : {}),
+            executionEnv: effectiveEnv,
+            ...(effectiveSshHost ? { sshHost: effectiveSshHost } : {})
+          });
+
+          if (!result.accepted) {
+            rollbackWithNotice(result.disposition || "Request was rejected by policy.", "sys");
+            return false;
+          }
+          return true;
+        } catch (err) {
+          rollbackWithNotice(err instanceof Error ? err.message : String(err), "err");
           return false;
         }
-        return true;
-      } catch (err) {
-        rollbackWithNotice(err instanceof Error ? err.message : String(err), "err");
-        return false;
+      } finally {
+        inFlightSends.delete(sendLockKey);
       }
     }) as unknown as SessionSlice["sendPrompt"],
 
@@ -403,12 +440,35 @@ export function createSessionAgentActions(deps: {
       streamBuffer.flushPendingDeltas();
       const sessionId = get().activeSessionId;
       if (!sessionId) return;
+      inFlightAborts.add(sessionId);
       manuallyAbortedSessions.add(sessionId);
+      setSessionAbortingState(sessionId, true);
+      streamBuffer.clearSessionPendingDeltas(sessionId);
+      lastEventAtBySession.delete(sessionId);
+      // 立即将流式消息与运行中工具切换为已中止态，阻断点击停止后的竞态复活
+      set((state) => {
+        const settledMessages = settleMessagesOnAbort(state.messagesBySession[sessionId] ?? []);
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId,
+          messages: settledMessages,
+          windowMode: "append",
+          touch: true,
+          prune: true
+        });
+        return {
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder,
+          messageWindowBySession: cache.messageWindowBySession
+        };
+      });
       try {
         await getDesktopClient().agentAbort({ sessionId });
       } catch (err) {
         set({ permissionNotice: err instanceof Error ? err.message : String(err) });
       } finally {
+        inFlightAborts.delete(sessionId);
+        setSessionAbortingState(sessionId, false);
         streamBuffer.clearSessionPendingDeltas(sessionId);
         lastEventAtBySession.delete(sessionId);
         set((state) => {
@@ -416,9 +476,7 @@ export function createSessionAgentActions(deps: {
             s.id === sessionId ? { ...s, isRunning: false } : s
           );
           const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId);
-          const settledMessages = (state.messagesBySession[sessionId] ?? []).map((m) =>
-            m.streaming ? { ...m, streaming: false } : m
-          );
+          const settledMessages = settleMessagesOnAbort(state.messagesBySession[sessionId] ?? []);
           const cache = commitSessionCacheUpdate({
             state,
             sessionId,
@@ -497,13 +555,28 @@ export function createSessionAgentActions(deps: {
     },
 
     handleAgentEvent: (event) => {
-      // 高频文本/思考/工具增量走节流批处理，降低 Store 与 React 重渲染频率
+      const isAbortedWindow =
+        inFlightAborts.has(event.sessionId) || manuallyAbortedSessions.has(event.sessionId);
+
+      // 高频文本/思考/工具增量走节流批处理；主动中止窗口内直接屏蔽，防止 UI 复活
       if (
         event.type === "text_delta" ||
         event.type === "thinking_delta" ||
         event.type === "tool_update"
       ) {
+        if (isAbortedWindow) return;
         streamBuffer.enqueueDeltaEvent(event);
+        return;
+      }
+
+      // 主动中止窗口内彻底屏蔽晚到的运行态/启动/审批事件，防止子任务或流式消息复活
+      if (
+        isAbortedWindow &&
+        (event.type === "message_start" ||
+          event.type === "tool_start" ||
+          (event.type === "status" && event.isRunning) ||
+          event.type === "approval_requested")
+      ) {
         return;
       }
 
@@ -511,6 +584,7 @@ export function createSessionAgentActions(deps: {
       streamBuffer.flushPendingDeltas();
       const { sessionId } = event;
       if (
+        isAbortedWindow ||
         (event.type === "status" && !event.isRunning) ||
         event.type === "error" ||
         event.type === "agent_end"
@@ -527,7 +601,9 @@ export function createSessionAgentActions(deps: {
         if (typeof get().applyTodoGraph === "function") {
           get().applyTodoGraph(sessionId, event.graph);
         } else {
-          set((state) => reduceAgentEvent(state, event));
+          set((state) =>
+            reduceAgentEvent(state, event, { inFlightAborts, manuallyAbortedSessions })
+          );
         }
         watchdog.syncStreamingWatchdog();
         return;
@@ -535,7 +611,9 @@ export function createSessionAgentActions(deps: {
         if (typeof get().applySwarmUpdate === "function") {
           get().applySwarmUpdate(event.overview);
         } else {
-          set((state) => reduceAgentEvent(state, event));
+          set((state) =>
+            reduceAgentEvent(state, event, { inFlightAborts, manuallyAbortedSessions })
+          );
         }
         watchdog.syncStreamingWatchdog();
         return;
@@ -543,7 +621,9 @@ export function createSessionAgentActions(deps: {
         if (typeof get().appendSwarmBoardMessage === "function") {
           get().appendSwarmBoardMessage(event.swarmId, event.message);
         } else {
-          set((state) => reduceAgentEvent(state, event));
+          set((state) =>
+            reduceAgentEvent(state, event, { inFlightAborts, manuallyAbortedSessions })
+          );
         }
         watchdog.syncStreamingWatchdog();
         return;
@@ -554,10 +634,9 @@ export function createSessionAgentActions(deps: {
         stateBefore.sessions.find((s) => s.id === sessionId)?.isRunning ||
           stateBefore.streamingSessionIds.includes(sessionId)
       );
-      if (event.type === "status" && event.isRunning) {
-        manuallyAbortedSessions.delete(sessionId);
-      }
-      set((state) => reduceAgentEvent(state, event));
+      set((state) =>
+        reduceAgentEvent(state, event, { inFlightAborts, manuallyAbortedSessions })
+      );
       watchdog.syncStreamingWatchdog();
 
       if (
@@ -570,7 +649,9 @@ export function createSessionAgentActions(deps: {
         });
       }
 
-      notifyEventIfNeeded(event);
+      if (!(isAbortedWindow && event.type === "error")) {
+        notifyEventIfNeeded(event);
+      }
 
       if (event.type === "approval_requested" || event.type === "approval_resolved") {
         backgroundSync.scheduleBackgroundRefresh(0);

@@ -499,6 +499,150 @@ test("D4: executeComposerSubmit 在 sendPrompt 抛错或返回 false 时完整�
   assert.equal(submittedCount, 1);
 });
 
+test("D4 (BUG-007): executeComposerSubmit 校验通过后立即乐观清空并加锁防双发，sendPrompt 失败精确回滚且保留期间新输入", async () => {
+  const { executeComposerSubmit } = await loadUiBundle();
+
+  const attachment = {
+    id: "att-opt-1",
+    kind: "file",
+    name: "spec.md",
+    mimeType: "text/markdown",
+    size: 12,
+    content: "# spec"
+  };
+
+  // Case 1: 乐观清空在 sendPrompt 尚未返回前已生效；同会话互斥锁拦截冷启动并发双发；失败精确回滚
+  let draft = "optimistic prompt";
+  let attachments = [attachment];
+  let submitError = null;
+  let submittedCount = 0;
+  let sendCalls = 0;
+  let resolvePendingSend = null;
+
+  const firstPromise = executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: "s-opt-1",
+    activeMessagesCount: 1,
+    composerDraft: draft,
+    attachments,
+    reviewCommentsCount: 0,
+    readComposerDraft: () => draft,
+    readAttachments: () => attachments,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: (u) => {
+      attachments = typeof u === "function" ? u(attachments) : u;
+    },
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: () => {
+      sendCalls += 1;
+      return new Promise((resolve) => {
+        resolvePendingSend = resolve;
+      });
+    },
+    compactSession: async () => true,
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submittedCount += 1;
+    }
+  });
+
+  // 在 sendPrompt 仍在等待冷启动返回期间，输入框与附件已立即清空
+  assert.equal(draft, "");
+  assert.deepEqual(attachments, []);
+  assert.equal(sendCalls, 1);
+
+  // 冷启动卡顿期并发重入提交（即使传入残留草稿闭包）必须被互斥锁拦截
+  const duplicateRes = await executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: "s-opt-1",
+    activeMessagesCount: 1,
+    composerDraft: "optimistic prompt",
+    attachments: [attachment],
+    reviewCommentsCount: 0,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: (u) => {
+      attachments = typeof u === "function" ? u(attachments) : u;
+    },
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: async () => {
+      sendCalls += 1;
+      return true;
+    },
+    compactSession: async () => true,
+    setPermissionMode: async () => {}
+  });
+  assert.equal(duplicateRes, false);
+  assert.equal(sendCalls, 1);
+
+  // 首个请求最终失败返回 false -> 精确回滚原草稿与附件，不触发 onSubmitted
+  resolvePendingSend(false);
+  const firstRes = await firstPromise;
+  assert.equal(firstRes, false);
+  assert.equal(draft, "optimistic prompt");
+  assert.equal(attachments.length, 1);
+  assert.equal(attachments[0].id, "att-opt-1");
+  assert.ok(submitError && submitError.length > 0);
+  assert.equal(submittedCount, 0);
+
+  // Case 2: 若等待 sendPrompt 返回期间用户又输入了新草稿，成功时绝不覆写新草稿
+  draft = "first message";
+  attachments = [];
+  submitError = null;
+  let resolveSecondSend = null;
+  const secondPromise = executeComposerSubmit({
+    mode: "code",
+    isZh: true,
+    activeSessionId: "s-opt-2",
+    activeMessagesCount: 1,
+    composerDraft: draft,
+    attachments,
+    reviewCommentsCount: 0,
+    readComposerDraft: () => draft,
+    readAttachments: () => attachments,
+    setComposerDraft: (v) => {
+      draft = v;
+    },
+    setAttachments: (u) => {
+      attachments = typeof u === "function" ? u(attachments) : u;
+    },
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => {
+      submitError = e;
+    },
+    closeMenus: () => {},
+    sendPrompt: () =>
+      new Promise((resolve) => {
+        resolveSecondSend = resolve;
+      }),
+    compactSession: async () => true,
+    setPermissionMode: async () => {},
+    onSubmitted: () => {
+      submittedCount += 1;
+    }
+  });
+  assert.equal(draft, "");
+  draft = "next thought typed while sending";
+  resolveSecondSend(true);
+  const secondRes = await secondPromise;
+  assert.equal(secondRes, true);
+  assert.equal(draft, "next thought typed while sending");
+  assert.equal(submittedCount, 1);
+});
+
 test("D4: 运行中支持排队/插队双模式切换、设置项渲染与排队列表修改/取消/插队及自动出队", async () => {
   const {
     useDesktopStore,

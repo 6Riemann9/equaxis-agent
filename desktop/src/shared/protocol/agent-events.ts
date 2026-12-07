@@ -14,8 +14,8 @@ export type AgentStreamEvent =
   | { sessionId: string; type: "thinking_delta"; messageId: string; delta: string; cursor?: number }
   | { sessionId: string; type: "tool_start"; messageId: string; tool: ToolExecutionCard; cursor?: number }
   | { sessionId: string; type: "tool_update"; messageId: string; toolId: string; output: string; cursor?: number }
-  | { sessionId: string; type: "tool_end"; messageId: string; toolId: string; status: "done" | "error"; output?: string; durationMs?: number; cursor?: number }
-  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean; cursor?: number }
+  | { sessionId: string; type: "tool_end"; messageId: string; toolId: string; status: "done" | "error" | "aborted"; output?: string; durationMs?: number; cursor?: number }
+  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean; aborted?: boolean; cursor?: number }
   | { sessionId: string; type: "error"; message: string; cursor?: number }
   | { sessionId: string; type: "agent_end"; cursor?: number }
   | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string; cursor?: number }

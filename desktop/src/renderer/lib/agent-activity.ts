@@ -4,7 +4,7 @@
 import type { ChatMessage } from "@shared/protocol";
 import { createTranslator } from "./i18n";
 
-export type AgentActivityPhase = "waiting" | "thinking" | "tool" | "writing";
+export type AgentActivityPhase = "waiting" | "thinking" | "tool" | "writing" | "stopping";
 
 export interface AgentActivitySnapshot {
   phase: AgentActivityPhase;
@@ -32,11 +32,12 @@ export function formatElapsedCompact(ms: number): string {
  */
 export function deriveAgentActivity(options: {
   isRunning: boolean;
+  isStopping?: boolean;
   messages: readonly ChatMessage[];
   locale: "zh" | "en";
 }): AgentActivitySnapshot | null {
-  const { isRunning, messages, locale } = options;
-  if (!isRunning) return null;
+  const { isRunning, isStopping = false, messages, locale } = options;
+  if (!isRunning && !isStopping) return null;
 
   const t = createTranslator(locale);
   let lastUserIdx = -1;
@@ -60,6 +61,14 @@ export function deriveAgentActivity(options: {
     latestAssistant?.timestamp ??
     (lastUserIdx >= 0 ? messages[lastUserIdx]?.timestamp : undefined) ??
     Date.now();
+
+  if (isStopping) {
+    return {
+      phase: "stopping",
+      label: t("activity.stopping"),
+      startedAt: fallbackStart
+    };
+  }
 
   if (!latestAssistant) {
     return {

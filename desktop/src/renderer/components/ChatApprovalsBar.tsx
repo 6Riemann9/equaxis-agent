@@ -1,10 +1,12 @@
 import React from "react";
 import { Check, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { isSameCommandOrSummary } from "@shared/approval-notice";
 import type {
   ApprovalDecision,
   ApprovalItem,
   SessionApprovalRuleItem
 } from "@shared/protocol";
+import { localizeApprovalReason } from "../lib/approval-display";
 import { type Locale, type TranslatorFn, useT } from "../lib/i18n";
 
 function formatApprovalRiskBadge(risk: string | undefined, t: TranslatorFn) {
@@ -103,9 +105,11 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
                 <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
                   {item.summary}
                 </div>
-                {item.reason && item.reason !== item.summary && (
-                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{item.reason}</div>
-                )}
+                {(() => {
+                  const localizedReason = item.reason ? localizeApprovalReason(item.reason, locale) : "";
+                  if (!localizedReason || isSameCommandOrSummary(localizedReason, item.summary)) return null;
+                  return <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{localizedReason}</div>;
+                })()}
                 {item.allowHint && (
                   <div className="mt-1 rounded bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
                     {t("ccs.approvals.allowHintPrefix")}

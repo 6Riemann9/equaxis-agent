@@ -1,8 +1,16 @@
+import {
+  attachApprovalToTools,
+  isSameCommandOrSummary,
+  mergeToolApprovalRecord,
+  parseApprovalNoticeText
+} from "@shared/approval-notice";
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ChatMessage,
   SwarmBoardMessage,
   SwarmOverviewSnapshot,
+  ToolApprovalRecord,
   ToolExecutionCard
 } from "@shared/protocol";
 import { resolveSyncedActiveModel } from "../../../lib/model-identity";
@@ -15,6 +23,128 @@ import {
 } from "../session-cache-helpers";
 import { appendDeduplicatedSystemMessage } from "../session-helpers";
 import { makeLocalId, type DesktopStoreState } from "../types";
+
+export interface ReduceAgentEventOptions {
+  inFlightAborts?: ReadonlySet<string>;
+  manuallyAbortedSessions?: ReadonlySet<string>;
+}
+
+const ABORT_ERROR_MESSAGE_RE =
+  /\b(?:abort|aborted|cancel|cancelled|interrupt|interrupted|137|terminated)\b|已中止|被终止/i;
+
+function isAbortLikeErrorMessage(msg: string): boolean {
+  return ABORT_ERROR_MESSAGE_RE.test(String(msg ?? ""));
+}
+
+function settleMessagesAfterAbort(messages: readonly ChatMessage[], markAborted: boolean): ChatMessage[] {
+  let changed = false;
+  const next = messages.map((m) => {
+    const hasRunningTool = Boolean(m.tools?.some((t) => t.status === "running"));
+    if (!m.streaming && !hasRunningTool) return m;
+    changed = true;
+    const nextTools = hasRunningTool
+      ? m.tools!.map((t) => (t.status === "running" ? { ...t, status: "aborted" as const } : t))
+      : m.tools;
+    return {
+      ...m,
+      streaming: false,
+      ...(markAborted && m.role === "assistant" ? { aborted: true } : {}),
+      ...(nextTools ? { tools: nextTools } : {})
+    };
+  });
+  return changed ? next : (messages as ChatMessage[]);
+}
+
+function attachApprovalToTurnMessages(
+  messages: readonly ChatMessage[],
+  candidate: {
+    id?: string;
+    toolName?: string;
+    summary?: string;
+    approval: ToolApprovalRecord;
+  }
+): { messages: ChatMessage[]; attached: boolean } {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg.role === "user") break;
+    if (msg.role !== "assistant" || !msg.tools || msg.tools.length === 0) continue;
+    const res = attachApprovalToTools(msg.tools, candidate);
+    if (res.attached) {
+      const next = messages.map((m, idx) => (idx === i ? { ...m, tools: res.tools } : m));
+      return { messages: next, attached: true };
+    }
+  }
+  return { messages: messages as ChatMessage[], attached: false };
+}
+
+function removeRedundantTurnApprovalNotices(
+  messages: readonly ChatMessage[],
+  summary?: string
+): ChatMessage[] {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  let changed = false;
+  const next = messages.filter((m, idx) => {
+    if (idx <= lastUserIdx || m.role !== "system") return true;
+    const parsed = parseApprovalNoticeText(m.text);
+    if (!parsed) return true;
+    if (!summary || !parsed.summary || isSameCommandOrSummary(summary, parsed.summary)) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  return changed ? next : (messages as ChatMessage[]);
+}
+
+function updateToolApprovalOutcomeInMessages(
+  messages: readonly ChatMessage[],
+  approvalId: string,
+  outcome: ToolApprovalRecord["status"],
+  decision: ApprovalDecision
+): ChatMessage[] {
+  let matchedById = false;
+  for (const m of messages) {
+    if (m.tools?.some((t) => t.approval?.id === approvalId)) {
+      matchedById = true;
+      break;
+    }
+  }
+
+  let updated = false;
+  const mapped = [...messages];
+  for (let i = mapped.length - 1; i >= 0; i -= 1) {
+    const m = mapped[i];
+    if (!m.tools || m.tools.length === 0) continue;
+    let toolsChanged = false;
+    const nextTools = m.tools.map((t) => {
+      if (!t.approval) return t;
+      const isMatch = matchedById
+        ? t.approval.id === approvalId
+        : !updated && t.approval.status === "pending";
+      if (!isMatch) return t;
+      toolsChanged = true;
+      updated = true;
+      return {
+        ...t,
+        approval: mergeToolApprovalRecord(t.approval, {
+          id: t.approval.id ?? approvalId,
+          status: outcome,
+          decision
+        })
+      };
+    });
+    if (toolsChanged) {
+      mapped[i] = { ...m, tools: nextTools };
+    }
+  }
+  return updated ? mapped : (messages as ChatMessage[]);
+}
 
 function mergeSwarmBoardMessages(
   prevList: readonly SwarmBoardMessage[] | undefined,
@@ -31,15 +161,23 @@ function mergeSwarmBoardMessages(
  */
 export function reduceAgentEvent(
   state: DesktopStoreState,
-  event: AgentStreamEvent
+  event: AgentStreamEvent,
+  options?: ReduceAgentEventOptions
 ): Partial<DesktopStoreState> {
   const { sessionId } = event;
+  const isInFlightAbort = Boolean(options?.inFlightAborts?.has(sessionId));
+  const isAbortedWindow = Boolean(
+    isInFlightAbort || options?.manuallyAbortedSessions?.has(sessionId)
+  );
 
   if (
     event.type === "text_delta" ||
     event.type === "thinking_delta" ||
     event.type === "tool_update"
   ) {
+    if (isAbortedWindow) {
+      return {};
+    }
     if (event.type === "tool_update" && !event.output) {
       return {};
     }
@@ -128,19 +266,24 @@ export function reduceAgentEvent(
 
   switch (event.type) {
     case "status": {
-      nextSessions = state.sessions.map((s) =>
-        s.id === sessionId ? { ...s, isRunning: event.isRunning } : s
-      );
       if (event.isRunning) {
+        if (isAbortedWindow) return {};
+        nextSessions = state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, isRunning: true } : s
+        );
         nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
       } else {
+        nextSessions = state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, isRunning: false } : s
+        );
         nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-        nextMessages = prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+        nextMessages = settleMessagesAfterAbort(prevMessages, isAbortedWindow);
         shouldTouch = true;
       }
       break;
     }
     case "message_start": {
+      if (isAbortedWindow) return {};
       nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
       shouldTouch = true;
       nextActiveModel = resolveSyncedActiveModel(
@@ -168,6 +311,7 @@ export function reduceAgentEvent(
       break;
     }
     case "tool_start": {
+      if (isAbortedWindow) return {};
       nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
       const toolWithStart: ToolExecutionCard = {
         ...event.tool,
@@ -207,28 +351,40 @@ export function reduceAgentEvent(
         if (m.id !== event.messageId || !m.tools) return m;
         return {
           ...m,
-          tools: m.tools.map((t) =>
-            t.id === event.toolId
-              ? {
-                  ...t,
-                  status: event.status,
-                  output: event.output && event.output.length > 0 ? event.output : t.output,
-                  durationMs: event.durationMs ?? t.durationMs
-                }
-              : t
-          )
+          tools: m.tools.map((t) => {
+            if (t.id !== event.toolId) return t;
+            const resolvedStatus =
+              event.status === "aborted" ||
+              t.status === "aborted" ||
+              (isAbortedWindow && event.status === "error")
+                ? "aborted"
+                : event.status;
+            const nextApproval =
+              resolvedStatus === "done" && t.approval?.status === "pending"
+                ? mergeToolApprovalRecord(t.approval, { status: "approved" })
+                : t.approval;
+            return {
+              ...t,
+              status: resolvedStatus,
+              output: event.output && event.output.length > 0 ? event.output : t.output,
+              durationMs: event.durationMs ?? t.durationMs,
+              ...(nextApproval ? { approval: nextApproval } : {})
+            };
+          })
         };
       });
       break;
     }
     case "message_end": {
       shouldTouch = true;
+      const msgAborted = Boolean(event.aborted || isAbortedWindow);
       nextMessages = prevMessages.map((m) =>
         m.id === event.messageId
           ? {
               ...m,
-              streaming: Boolean(event.expectingTools),
-              planPending: event.planPending ?? m.planPending
+              streaming: msgAborted ? false : Boolean(event.expectingTools),
+              planPending: msgAborted ? false : (event.planPending ?? m.planPending),
+              ...(msgAborted || m.aborted ? { aborted: true } : {})
             }
           : m
       );
@@ -237,19 +393,69 @@ export function reduceAgentEvent(
     case "error": {
       shouldTouch = true;
       nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-      const settled = prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
-      nextMessages = appendDeduplicatedSystemMessage(settled, {
-        id: makeLocalId("err"),
-        role: "system",
-        text: event.message,
-        timestamp: Date.now()
-      });
+      const settled = settleMessagesAfterAbort(prevMessages, isAbortedWindow);
+      const suppressAbortNoise =
+        isInFlightAbort || (isAbortedWindow && isAbortLikeErrorMessage(event.message));
+      nextMessages = suppressAbortNoise
+        ? settled
+        : appendDeduplicatedSystemMessage(settled, {
+            id: makeLocalId("err"),
+            role: "system",
+            text: event.message,
+            timestamp: Date.now()
+          });
       nextSessions = state.sessions.map((s) =>
         s.id === sessionId ? { ...s, isRunning: false } : s
       );
       break;
     }
     case "system_notice": {
+      const parsedApproval = parseApprovalNoticeText(event.message);
+      if (parsedApproval) {
+        const approvalStatus: ToolApprovalRecord["status"] =
+          parsedApproval.kind === "harness_blocked" ||
+          parsedApproval.kind === "blocked_mode" ||
+          parsedApproval.kind === "blocked_acp_mode"
+            ? "denied"
+            : "pending";
+        const attached = attachApprovalToTurnMessages(prevMessages, {
+          toolName: parsedApproval.toolName,
+          summary: parsedApproval.summary,
+          approval: {
+            risk: parsedApproval.risk,
+            reason: parsedApproval.reason,
+            summary: parsedApproval.summary,
+            isEscalation: parsedApproval.isEscalation,
+            status: approvalStatus
+          }
+        });
+        if (attached.attached) {
+          nextMessages = attached.messages;
+          break;
+        }
+        // 未匹配到运行中工具时保留在时间线中，但与同回合上一条审批消息合并去重
+        const prevTail = prevMessages.at(-1);
+        const prevParsed = prevTail?.role === "system" ? parseApprovalNoticeText(prevTail.text) : null;
+        if (
+          prevParsed &&
+          parsedApproval.summary &&
+          prevParsed.summary &&
+          isSameCommandOrSummary(prevParsed.summary, parsedApproval.summary)
+        ) {
+          if (prevParsed.kind === "approval_requested" && parsedApproval.kind === "risk_notice") {
+            nextMessages = [
+              ...prevMessages.slice(0, -1),
+              {
+                id: prevTail!.id,
+                role: "system",
+                text: event.message,
+                timestamp: Date.now()
+              }
+            ];
+          }
+          break;
+        }
+      }
       nextMessages = appendDeduplicatedSystemMessage(prevMessages, {
         id: makeLocalId("notice"),
         role: "system",
@@ -259,6 +465,26 @@ export function reduceAgentEvent(
       break;
     }
     case "approval_requested": {
+      if (isAbortedWindow) return {};
+      const attached = attachApprovalToTurnMessages(prevMessages, {
+        id: event.approval.id,
+        toolName: event.approval.toolName,
+        summary: event.approval.summary,
+        approval: {
+          id: event.approval.id,
+          risk: event.approval.risk,
+          reason: event.approval.reason,
+          summary: event.approval.summary,
+          isEscalation: event.approval.isEscalation,
+          status: "pending"
+        }
+      });
+      if (attached.attached) {
+        nextMessages = removeRedundantTurnApprovalNotices(
+          attached.messages,
+          event.approval.summary
+        );
+      }
       if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
         break;
       }
@@ -275,25 +501,30 @@ export function reduceAgentEvent(
     case "approval_resolved": {
       const removed = state.approvals.find((a) => a.id === event.id);
       nextApprovals = state.approvals.filter((a) => a.id !== event.id);
+      const nextApprovalStatus: ToolApprovalRecord["status"] =
+        event.outcome ?? (event.decision === "deny" ? "denied" : "approved");
+      nextMessages = updateToolApprovalOutcomeInMessages(
+        prevMessages,
+        event.id,
+        nextApprovalStatus,
+        event.decision
+      );
       if (event.outcome === "timeout") {
         const targetName = removed?.toolName ? ` (${removed.toolName})` : "";
         const reasonText = event.reason ? `：${event.reason}` : "";
-        nextMessages = [
-          ...prevMessages,
-          {
-            id: makeLocalId("approval-timeout"),
-            role: "system",
-            text: `审批已超时${targetName}${reasonText}`,
-            timestamp: Date.now()
-          }
-        ];
+        nextMessages = appendDeduplicatedSystemMessage(nextMessages, {
+          id: makeLocalId("approval-timeout"),
+          role: "system",
+          text: `审批已超时${targetName}${reasonText}`,
+          timestamp: Date.now()
+        });
       }
       break;
     }
     case "agent_end": {
       shouldTouch = true;
       nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-      nextMessages = prevMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+      nextMessages = settleMessagesAfterAbort(prevMessages, isAbortedWindow);
       break;
     }
   }

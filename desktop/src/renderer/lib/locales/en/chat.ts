@@ -33,6 +33,8 @@ export const enChat = {
   toolRunning: "Running",
   toolDone: "Done",
   toolError: "Error",
+  toolAborted: "Aborted",
+  messageAborted: "Aborted",
   copyCode: "Copy",
   copied: "Copied",
   queuedReviewComments: "Queued Review Comments",
@@ -67,6 +69,7 @@ export const enChat = {
   "activity.writing": "Generating response…",
   "activity.toolFinished": "Tool finished, waiting for next step…",
   "activity.thinking": "Thinking…",
+  "activity.stopping": "Stopping…",
 
   // ComposerQueueDock
   "queue.attachmentsSuffix": "{count} file(s)",

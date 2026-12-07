@@ -5,6 +5,8 @@ import {
   ArrowDown
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
+import { useIsSessionAborting } from "../lib/abort-state";
+import { formatApprovalSystemNoticeText } from "../lib/approval-display";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
 import { normalizeLocale, type Locale, useT } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
@@ -30,7 +32,7 @@ import {
   LoadOlderMessagesBanner
 } from "./chat/LoadOlderMessagesBanner";
 
-const ChatMessageItem: React.FC<{
+export const ChatMessageItem: React.FC<{
   message: ChatMessage;
   locale: Locale;
   widthClass: string;
@@ -67,7 +69,11 @@ const ChatMessageItem: React.FC<{
         <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--accent-primary)] bg-[var(--accent-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
           <div className="whitespace-pre-wrap leading-relaxed">
-            <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />
+            <HighlightedText
+              text={formatApprovalSystemNoticeText(message.text, locale)}
+              query={highlightQuery}
+              active={isActiveFindMatch}
+            />
           </div>
         </div>
       </div>
@@ -114,6 +120,14 @@ const ChatMessageItem: React.FC<{
               {message.modelLabel && (
                 <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
                   · {message.modelLabel}
+                </span>
+              )}
+              {!message.streaming && message.aborted && (
+                <span
+                  data-testid="assistant-aborted-badge"
+                  className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
+                >
+                  {t("messageAborted")}
                 </span>
               )}
               {message.streaming && (
@@ -204,6 +218,7 @@ export const ChatModeView: React.FC = () => {
   const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
   const widthClass = getTranscriptWidthClass(transcriptWidth);
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const isActiveAborting = useIsSessionAborting(activeSessionId);
 
   const t = useT(locale);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -551,10 +566,11 @@ export const ChatModeView: React.FC = () => {
         );
       })()}
 
-      {Boolean(activeSession?.isRunning) && (
+      {(Boolean(activeSession?.isRunning) || isActiveAborting) && (
         <div className="shrink-0 px-6 pb-2">
           <AgentActivityBar
             isRunning={Boolean(activeSession?.isRunning)}
+            isStopping={isActiveAborting}
             messages={messages}
             locale={locale}
             widthClass={widthClass}

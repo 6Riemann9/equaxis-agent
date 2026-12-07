@@ -1,3 +1,8 @@
+import {
+  attachApprovalToTools,
+  isSameCommandOrSummary,
+  parseApprovalNoticeText
+} from "../../shared/approval-notice.js";
 import type {
   ChatMessage,
   PromptImageAttachment,
@@ -44,12 +49,59 @@ export function sanitizePromptImages(
   return sanitized;
 }
 
+function isAbortedToolOutputText(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return (
+    /^(?:aborted|command aborted|tool execution was aborted|execution aborted|aborted by user)$/im.test(
+      trimmed
+    ) || /\b(?:command aborted|tool execution was aborted)\b/i.test(trimmed)
+  );
+}
+
+function attachHistoricalApprovalNotice(
+  result: ChatMessage[],
+  rawText: string
+): boolean {
+  const parsed = parseApprovalNoticeText(rawText);
+  if (!parsed) return false;
+  for (let i = result.length - 1; i >= 0; i -= 1) {
+    const candidate = result[i];
+    if (candidate.role === "user") break;
+    if (candidate.role !== "assistant" || !candidate.tools || candidate.tools.length === 0) {
+      continue;
+    }
+    const { tools, attached } = attachApprovalToTools(candidate.tools, {
+      toolName: parsed.toolName,
+      summary: parsed.summary,
+      approval: {
+        risk: parsed.risk,
+        reason: parsed.reason,
+        summary: parsed.summary,
+        isEscalation: parsed.isEscalation,
+        status:
+          parsed.kind === "harness_blocked" ||
+          parsed.kind === "blocked_mode" ||
+          parsed.kind === "blocked_acp_mode"
+            ? "denied"
+            : "approved"
+      }
+    });
+    if (attached) {
+      result[i] = { ...candidate, tools };
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 将 Pi SessionManager 的原始会话记录映射为桌面端 ChatMessage[]。
  */
 export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>): ChatMessage[] {
   const result: ChatMessage[] = [];
   const toolIndexByCallId = new Map<string, ToolExecutionCard>();
+  const toolOwnerAbortedByCallId = new Map<string, boolean>();
 
   rawMessages.forEach((msg, idx) => {
     const role = String(msg?.role ?? "");
@@ -72,6 +124,8 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
       const contentArr = Array.isArray(msg.content) ? msg.content : [];
       const text = extractTextFromContent(contentArr);
       const thinking = extractThinkingFromContent(contentArr);
+      const stopReason = String(msg.stopReason ?? "");
+      const isAborted = stopReason === "aborted";
       const tools: ToolExecutionCard[] = [];
 
       for (const block of contentArr) {
@@ -80,23 +134,30 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
             id: String(block.id ?? `tool_${idx}_${tools.length}`),
             name: String(block.name ?? "tool"),
             argsSummary: summarizeToolArgs(block.arguments),
-            status: "done"
+            status: isAborted ? "aborted" : "done"
           };
           tools.push(card);
           toolIndexByCallId.set(card.id, card);
+          toolOwnerAbortedByCallId.set(card.id, isAborted);
         }
       }
 
       const modelLabel =
         msg.provider && msg.model ? `${msg.provider}/${msg.model}` : undefined;
+      const rawErrorText = msg.errorMessage ? String(msg.errorMessage) : "";
+      const fallbackErrorText =
+        !text && rawErrorText && !(isAborted && /\babort/i.test(rawErrorText))
+          ? `Error: ${rawErrorText}`
+          : "";
 
       result.push({
         id,
         ...(entryId ? { entryId } : {}),
         role: "assistant",
-        text: text || (msg.errorMessage ? `Error: ${msg.errorMessage}` : ""),
+        text: text || fallbackErrorText,
         ...(thinking ? { thinking } : {}),
         ...(tools.length > 0 ? { tools } : {}),
+        ...(isAborted ? { aborted: true } : {}),
         timestamp,
         ...(modelLabel ? { modelLabel } : {})
       });
@@ -107,8 +168,14 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
       const callId = String(msg.toolCallId ?? "");
       const card = toolIndexByCallId.get(callId);
       if (card) {
-        card.status = msg.isError ? "error" : "done";
-        card.output = extractTextFromContent(msg.content);
+        const output = extractTextFromContent(msg.content);
+        const resultAborted =
+          msg.details?.aborted === true ||
+          msg.stopReason === "aborted" ||
+          (Boolean(msg.isError) &&
+            (Boolean(toolOwnerAbortedByCallId.get(callId)) || isAbortedToolOutputText(output)));
+        card.status = resultAborted ? "aborted" : msg.isError ? "error" : "done";
+        card.output = output;
       }
       return;
     }
@@ -147,11 +214,27 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     }
 
     if (role === "custom" && msg.display !== false) {
+      const customText = extractTextFromContent(msg.content);
+      if (attachHistoricalApprovalNotice(result, customText)) {
+        return;
+      }
+      const parsed = parseApprovalNoticeText(customText);
+      const prev = result.at(-1);
+      if (parsed && prev?.role === "system") {
+        const prevParsed = parseApprovalNoticeText(prev.text);
+        if (
+          prevParsed?.summary &&
+          parsed.summary &&
+          isSameCommandOrSummary(prevParsed.summary, parsed.summary)
+        ) {
+          return;
+        }
+      }
       result.push({
         id,
         ...(entryId ? { entryId } : {}),
         role: "system",
-        text: extractTextFromContent(msg.content),
+        text: customText,
         timestamp
       });
     }

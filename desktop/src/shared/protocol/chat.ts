@@ -12,14 +12,25 @@ export interface InlineReviewComment {
   createdAt: number;
 }
 
+export interface ToolApprovalRecord {
+  id?: string;
+  risk?: string;
+  reason?: string;
+  summary?: string;
+  isEscalation?: boolean;
+  status?: "pending" | "approved" | "denied" | "timeout" | "cancelled";
+  decision?: "approve" | "deny" | "approve_session";
+}
+
 export interface ToolExecutionCard {
   id: string;
   name: string;
   argsSummary: string;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "aborted";
   output?: string;
   durationMs?: number;
   startedAt?: number;
+  approval?: ToolApprovalRecord;
 }
 
 export interface PromptImageAttachment {
@@ -50,6 +61,7 @@ export interface ChatMessage {
   reviewComments?: InlineReviewComment[];
   attachments?: ChatMessageAttachment[];
   planPending?: boolean;
+  aborted?: boolean;
   timestamp: number;
   streaming?: boolean;
   modelLabel?: string;

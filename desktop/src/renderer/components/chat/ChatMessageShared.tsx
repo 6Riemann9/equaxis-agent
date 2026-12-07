@@ -26,7 +26,9 @@ import type {
   ToolExecutionCard,
   VerbosityMode
 } from "@shared/protocol";
+import { isSameCommandOrSummary } from "@shared/approval-notice";
 import { formatElapsedCompact } from "../../lib/agent-activity";
+import { localizeApprovalReason } from "../../lib/approval-display";
 import { resolveChatFileTarget } from "../../lib/chat-file-links";
 import { splitTextByFindQuery, type ChatFindSection } from "../../lib/chat-find";
 import { type Locale, type TranslatorFn, useT } from "../../lib/i18n";
@@ -44,6 +46,7 @@ import {
 } from "../NerdIcons";
 import { isSwarmToolName, SwarmToolOpenPill } from "../swarm/SwarmLaunchCard";
 import { PaneErrorBoundary } from "../ui/PaneErrorBoundary";
+import { ToolApprovalHeader } from "./ToolApprovalHeader";
 
 const McpAppSandboxView = React.lazy(() =>
   import("../McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
@@ -437,16 +440,27 @@ export const SharedToolCard: React.FC<{
       ? "text-[var(--status-ok)]"
       : tool.status === "error"
         ? "text-[var(--status-danger)]"
-        : "text-[var(--text-muted)]";
+        : tool.status === "aborted"
+          ? "text-[var(--status-warn)]"
+          : "text-[var(--text-muted)]";
   const statusText =
     tool.status === "running"
       ? t("toolRunning")
       : tool.status === "error"
         ? t("toolError")
-        : t("toolDone");
+        : tool.status === "aborted"
+          ? t("toolAborted")
+          : t("toolDone");
 
   return (
-    <div className="py-0.5">
+    <div className="py-0.5" data-tool-status={tool.status}>
+      {tool.approval && (
+        <ToolApprovalHeader
+          approval={tool.approval}
+          toolArgsSummary={tool.argsSummary}
+          locale={locale}
+        />
+      )}
       <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]/80">
         <button
           type="button"
@@ -691,9 +705,11 @@ export const InlineApprovalsBar: React.FC<{
                 >
                   {item.summary}
                 </button>
-                {item.reason && item.reason !== item.summary && (
-                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{item.reason}</div>
-                )}
+                {(() => {
+                  const localizedReason = item.reason ? localizeApprovalReason(item.reason, locale) : "";
+                  if (!localizedReason || isSameCommandOrSummary(localizedReason, item.summary)) return null;
+                  return <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{localizedReason}</div>;
+                })()}
                 {item.allowHint && (
                   <div className="mt-1 rounded bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
                     {t("ccs.approvals.allowHintPrefix")}

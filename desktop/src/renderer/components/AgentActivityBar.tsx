@@ -2,10 +2,12 @@ import React, { useEffect, useState } from "react";
 import { Square } from "lucide-react";
 import type { ChatMessage } from "@shared/protocol";
 import { deriveAgentActivity, formatElapsedCompact } from "../lib/agent-activity";
+import { useT } from "../lib/i18n";
 import { EquaxisMark } from "./EquaxisMark";
 
 export interface AgentActivityBarProps {
   isRunning: boolean;
+  isStopping?: boolean;
   messages: readonly ChatMessage[];
   locale: "zh" | "en";
   widthClass: string;
@@ -14,12 +16,14 @@ export interface AgentActivityBarProps {
 
 export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
   isRunning,
+  isStopping = false,
   messages,
   locale,
   widthClass,
   onAbort
 }) => {
-  const activity = deriveAgentActivity({ isRunning, messages, locale });
+  const t = useT(locale);
+  const activity = deriveAgentActivity({ isRunning, isStopping, messages, locale });
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -57,10 +61,11 @@ export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
         <button
           type="button"
           onClick={onAbort}
-          className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)]/85 px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
+          disabled={isStopping}
+          className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)]/85 px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:cursor-not-allowed disabled:opacity-60"
         >
           <Square className="h-2.5 w-2.5 fill-current" />
-          <span>{locale === "zh" ? "停止" : "Stop"}</span>
+          <span>{isStopping ? t("activity.stopping") : t("stop")}</span>
         </button>
       </div>
     </div>

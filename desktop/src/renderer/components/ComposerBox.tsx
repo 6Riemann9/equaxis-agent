@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CornerDownLeft, ListPlus, Square, X } from "lucide-react";
 import type { FileSearchMatch, InlineReviewComment, MidTurnSendMode } from "@shared/protocol";
+import { useIsSessionAborting } from "../lib/abort-state";
 import { getDesktopClient } from "../lib/client";
 import {
   estimateSessionContextUsage, extractPromptImages, formatAttachmentPromptPrefix,
@@ -62,9 +63,13 @@ export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
   openSwarmPane?: () => void;
   readPermissionNotice?: () => string | null;
   onSubmitted?: () => void;
+  readComposerDraft?: () => string;
+  readAttachments?: () => ComposerAttachment[];
 }
 
-/** 执行 Composer 提交：在失败/拒绝时保留草稿与附件，仅在确认成功后清空输入状态 */
+const inFlightComposerSubmitLocks = new Set<string>();
+
+/** 执行 Composer 提交：参数校验后立即乐观清空并在失败/拒绝时精确回滚草稿与附件，同会话加锁防冷启动双发 */
 export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<boolean> {
   const prevDraft = deps.composerDraft;
   const prevAttachments = [...deps.attachments];
@@ -72,99 +77,118 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
   const activeCommentsCount = deps.mode === "chat" ? 0 : deps.reviewCommentsCount;
   if (!text && activeCommentsCount === 0 && prevAttachments.length === 0) return false;
 
-  deps.setSubmitError(null);
-
-  const resolvedLocale: Locale = deps.locale ?? (deps.isZh === false ? "en" : "zh");
-  const t = createTranslator(resolvedLocale);
-  const failAndRestore = (msg: string, restoreAttachments = false): false => {
-    deps.setComposerDraft(prevDraft);
-    if (restoreAttachments) deps.setAttachments(prevAttachments);
-    deps.setSubmitError(msg);
-    return false;
-  };
-  const finishSuccess = (clearAttachments = false): true => {
-    deps.setComposerDraft("");
-    if (clearAttachments) {
-      deps.setAttachments([]);
-      deps.setAttachmentErrors([]);
-    }
-    deps.closeMenus();
-    deps.onSubmitted?.();
-    return true;
-  };
-  const toErrorMessage = (err: unknown, fallback: string): string =>
-    err instanceof Error && err.message ? err.message : fallback;
-
-  if (text === "/compact") {
-    if (!deps.activeSessionId) {
-      return failAndRestore(t("ccs.composer.compactNoSession"));
-    }
-    if (deps.activeMessagesCount === 0) {
-      return failAndRestore(t("ccs.composer.compactEmptySession"));
-    }
-    const fallbackMsg = t("ccs.composer.compactFailed");
-    try {
-      const result = await deps.compactSession();
-      if (result === false) return failAndRestore(deps.readPermissionNotice?.() || fallbackMsg);
-      return finishSuccess(false);
-    } catch (err) {
-      return failAndRestore(toErrorMessage(err, fallbackMsg));
-    }
-  }
-
-  if (text === "/plan") {
-    try {
-      await deps.setPermissionMode("plan");
-      const notice = deps.readPermissionNotice?.();
-      return notice ? failAndRestore(notice) : finishSuccess(false);
-    } catch (err) {
-      return failAndRestore(toErrorMessage(err, String(err)));
-    }
-  }
-
-  const swarmCmd = parseSwarmSlashCommand(text, resolvedLocale);
-  if (swarmCmd.matched) {
-    deps.openSwarmPane?.();
-    if (swarmCmd.openOnly) {
-      return finishSuccess(false);
-    }
-  }
-
-  const finalText = swarmCmd.matched ? swarmCmd.promptText : text;
-  const promptImages = extractPromptImages(prevAttachments);
-  const displayAttachments = toChatMessageAttachments(prevAttachments);
-  const basePromptPrefix = formatAttachmentPromptPrefix(prevAttachments);
-  const promptPrefix =
-    swarmCmd.matched && swarmCmd.promptPrefix
-      ? [swarmCmd.promptPrefix, basePromptPrefix].filter(Boolean).join("\n\n")
-      : basePromptPrefix;
-  const sendFallback = t("ccs.composer.sendFailed");
-
-  if (deps.isRunning && deps.midTurnSendMode === "queue" && !deps.forceSteer && deps.enqueuePrompt && deps.activeSessionId) {
-    const queued = deps.enqueuePrompt({
-      sessionId: deps.activeSessionId,
-      text: finalText,
-      reviewComments: deps.mode === "chat" || !deps.reviewComments?.length ? undefined : deps.reviewComments,
-      images: promptImages.length > 0 ? promptImages : undefined,
-      displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
-      promptPrefix: promptPrefix || undefined
-    });
-    return queued ? finishSuccess(true) : failAndRestore(sendFallback, true);
-  }
+  const lockKey = deps.activeSessionId || "__new_session__";
+  if (inFlightComposerSubmitLocks.has(lockKey)) return false;
+  inFlightComposerSubmitLocks.add(lockKey);
 
   try {
-    const result = await deps.sendPrompt(finalText, deps.mode === "chat" ? [] : undefined, {
-      images: promptImages.length > 0 ? promptImages : undefined,
-      displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
-      promptPrefix: promptPrefix || undefined,
-      streamingBehavior: deps.isRunning ? "steer" : undefined
-    });
-    if (result === false) {
-      return failAndRestore(deps.readPermissionNotice?.() || sendFallback, true);
+    deps.setSubmitError(null);
+    const resolvedLocale: Locale = deps.locale ?? (deps.isZh === false ? "en" : "zh");
+    const t = createTranslator(resolvedLocale);
+    const clearOptimistically = (clearAttachments = false): void => {
+      deps.setComposerDraft("");
+      if (clearAttachments) {
+        deps.setAttachments([]);
+        deps.setAttachmentErrors([]);
+      }
+      deps.closeMenus();
+    };
+    const failAndRestore = (msg: string, restoreAttachments = false): false => {
+      const currentDraft = deps.readComposerDraft?.();
+      const restoredDraft =
+        currentDraft && currentDraft.trim().length > 0 && currentDraft !== prevDraft
+          ? `${prevDraft}\n${currentDraft}`
+          : prevDraft;
+      deps.setComposerDraft(restoredDraft);
+      if (restoreAttachments) {
+        const currentAttachments = deps.readAttachments?.();
+        if (currentAttachments && currentAttachments.length > 0) {
+          const existingIds = new Set(prevAttachments.map((a) => a.id));
+          deps.setAttachments([...prevAttachments, ...currentAttachments.filter((a) => !existingIds.has(a.id))]);
+        } else {
+          deps.setAttachments(prevAttachments);
+        }
+      }
+      deps.setSubmitError(msg);
+      return false;
+    };
+    const finishSuccess = (clearAttachments = false, alreadyCleared = false): true => {
+      if (!alreadyCleared) clearOptimistically(clearAttachments);
+      deps.onSubmitted?.();
+      return true;
+    };
+    const toErrorMessage = (err: unknown, fallback: string): string =>
+      err instanceof Error && err.message ? err.message : fallback;
+
+    if (text === "/compact") {
+      if (!deps.activeSessionId) return failAndRestore(t("ccs.composer.compactNoSession"));
+      if (deps.activeMessagesCount === 0) return failAndRestore(t("ccs.composer.compactEmptySession"));
+      const fallbackMsg = t("ccs.composer.compactFailed");
+      clearOptimistically(false);
+      try {
+        const result = await deps.compactSession();
+        return result === false ? failAndRestore(deps.readPermissionNotice?.() || fallbackMsg) : finishSuccess(false, true);
+      } catch (err) {
+        return failAndRestore(toErrorMessage(err, fallbackMsg));
+      }
     }
-    return finishSuccess(true);
-  } catch (err) {
-    return failAndRestore(toErrorMessage(err, sendFallback), true);
+
+    if (text === "/plan") {
+      clearOptimistically(false);
+      try {
+        await deps.setPermissionMode("plan");
+        const notice = deps.readPermissionNotice?.();
+        return notice ? failAndRestore(notice) : finishSuccess(false, true);
+      } catch (err) {
+        return failAndRestore(toErrorMessage(err, String(err)));
+      }
+    }
+
+    const swarmCmd = parseSwarmSlashCommand(text, resolvedLocale);
+    if (swarmCmd.matched) {
+      deps.openSwarmPane?.();
+      if (swarmCmd.openOnly) return finishSuccess(false);
+    }
+
+    const finalText = swarmCmd.matched ? swarmCmd.promptText : text;
+    const promptImages = extractPromptImages(prevAttachments);
+    const displayAttachments = toChatMessageAttachments(prevAttachments);
+    const basePromptPrefix = formatAttachmentPromptPrefix(prevAttachments);
+    const promptPrefix =
+      swarmCmd.matched && swarmCmd.promptPrefix
+        ? [swarmCmd.promptPrefix, basePromptPrefix].filter(Boolean).join("\n\n")
+        : basePromptPrefix;
+    const sendFallback = t("ccs.composer.sendFailed");
+
+    if (deps.isRunning && deps.midTurnSendMode === "queue" && !deps.forceSteer && deps.enqueuePrompt && deps.activeSessionId) {
+      const queued = deps.enqueuePrompt({
+        sessionId: deps.activeSessionId,
+        text: finalText,
+        reviewComments: deps.mode === "chat" || !deps.reviewComments?.length ? undefined : deps.reviewComments,
+        images: promptImages.length > 0 ? promptImages : undefined,
+        displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
+        promptPrefix: promptPrefix || undefined
+      });
+      return queued ? finishSuccess(true) : failAndRestore(sendFallback, true);
+    }
+
+    // 乐观立即清空输入框与附件后再发起异步 RPC，避免冷启动卡顿期文本滞留诱发重复发送
+    clearOptimistically(true);
+    try {
+      const result = await deps.sendPrompt(finalText, deps.mode === "chat" ? [] : undefined, {
+        images: promptImages.length > 0 ? promptImages : undefined,
+        displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
+        promptPrefix: promptPrefix || undefined,
+        streamingBehavior: deps.isRunning ? "steer" : undefined
+      });
+      return result === false
+        ? failAndRestore(deps.readPermissionNotice?.() || sendFallback, true)
+        : finishSuccess(true, true);
+    } catch (err) {
+      return failAndRestore(toErrorMessage(err, sendFallback), true);
+    }
+  } finally {
+    inFlightComposerSubmitLocks.delete(lockKey);
   }
 }
 
@@ -254,6 +278,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const submittingRef = useRef(false);
+  const isAborting = useIsSessionAborting(activeSessionId);
 
   const voice = useVoiceDictation({ containerRef, textareaRef, locale });
 
@@ -441,13 +466,21 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   const handleSubmit = async (forceSteer = false) => {
     if (submittingRef.current) return;
+    const liveState = useDesktopStore.getState();
+    const liveSessionId = liveState.activeSessionId ?? activeSessionId;
+    const liveMessagesCount =
+      (liveSessionId ? liveState.messagesBySession[liveSessionId]?.length : undefined) ??
+      activeMessages.length;
     submittingRef.current = true;
     setSubmitting(true);
     try {
       await executeComposerSubmit({
-        mode, locale, isRunning, midTurnSendMode, forceSteer, activeSessionId,
-        activeMessagesCount: activeMessages.length, composerDraft, attachments,
-        reviewCommentsCount: reviewComments.length, reviewComments,
+        mode, locale, isRunning, midTurnSendMode, forceSteer, activeSessionId: liveSessionId,
+        activeMessagesCount: liveMessagesCount, composerDraft: liveState.composerDraft,
+        attachments: liveState.composerAttachments, reviewCommentsCount: liveState.reviewComments.length,
+        reviewComments: liveState.reviewComments,
+        readComposerDraft: () => useDesktopStore.getState().composerDraft,
+        readAttachments: () => useDesktopStore.getState().composerAttachments,
         setComposerDraft, setAttachments, setAttachmentErrors, setSubmitError,
         closeMenus: () => { setAtState((p) => ({ ...p, open: false })); setSlashState((p) => ({ ...p, open: false })); setOpenMenu(null); },
         sendPrompt, enqueuePrompt, compactSession, setPermissionMode,
@@ -710,9 +743,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                   type="button"
                   data-testid="composer-stop-btn"
                   onClick={() => void abortAgent()}
-                  title={t("stop")}
-                  aria-label={t("stop")}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                  disabled={isAborting}
+                  title={isAborting ? t("activity.stopping") : t("stop")}
+                  aria-label={isAborting ? t("activity.stopping") : t("stop")}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                 </button>
