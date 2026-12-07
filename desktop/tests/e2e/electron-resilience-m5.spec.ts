@@ -367,7 +367,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await window.getByTestId("composer-send-btn").click();
 
       await expect(window.locator("main")).toContainText(
-        "Blocked interactive approval in dontAsk mode",
+        /Blocked interactive approval in dontAsk mode|在 dontAsk 模式下已拦截交互审批/,
         { timeout: 15_000 }
       );
       await expect(window.locator("main")).toContainText("[APPROVAL_DENIED]", { timeout: 15_000 });

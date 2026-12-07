@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { AlertCircle, ArrowDown, Lock, X } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
+import { useIsSessionAborting } from "../lib/abort-state";
+import { formatApprovalSystemNoticeText } from "../lib/approval-display";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
 import { translate } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
@@ -42,7 +44,7 @@ export interface ChatThreadPaneProps {
   isSplitCompare?: boolean;
   onCloseSplit?: () => void;
 }
-const MessageRow: React.FC<{
+export const MessageRow: React.FC<{
   message: ChatMessage;
   verbosity: VerbosityMode;
   widthClass: string;
@@ -81,7 +83,11 @@ const MessageRow: React.FC<{
         <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
           <div className="whitespace-pre-wrap leading-relaxed">
-            <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />
+            <HighlightedText
+              text={formatApprovalSystemNoticeText(message.text, locale)}
+              query={highlightQuery}
+              active={isActiveFindMatch}
+            />
           </div>
         </div>
       </div>
@@ -143,6 +149,14 @@ const MessageRow: React.FC<{
           {message.modelLabel && (
             <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
               · {message.modelLabel}
+            </span>
+          )}
+          {!message.streaming && message.aborted && (
+            <span
+              data-testid="assistant-aborted-badge"
+              className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
+            >
+              {translate(locale, "messageAborted")}
             </span>
           )}
           {message.streaming && (
@@ -298,6 +312,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   );
   const loadingOlder = Boolean(windowMeta?.loadingOlder);
   const targetSession = sessions.find((s) => s.id === targetSessionId) ?? null;
+  const isTargetAborting = useIsSessionAborting(targetSessionId);
   const parsedSwarmWorker = useMemo(() => parseSwarmWorkerSession(targetSession), [targetSession]);
   if (!isSplitCompare && targetSession && !isSwarmWorkerSession(targetSession)) {
     lastVisitedMainSessionId = targetSession.id;
@@ -758,10 +773,11 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       })()}
 
       {/* Live Agent Activity Bar */}
-      {!isSplitCompare && Boolean(targetSession?.isRunning) && (
+      {!isSplitCompare && (Boolean(targetSession?.isRunning) || isTargetAborting) && (
         <div className="shrink-0 px-4 pb-2">
           <AgentActivityBar
             isRunning={Boolean(targetSession?.isRunning)}
+            isStopping={isTargetAborting}
             messages={messages}
             locale={locale}
             widthClass={widthClass}
