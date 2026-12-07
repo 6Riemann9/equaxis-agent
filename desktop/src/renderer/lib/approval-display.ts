@@ -130,6 +130,16 @@ export function localizeApprovalReason(
     return `Plan Mode 为严格只读模式：已阻断「${planBlocked[1]}」写入或变更操作`;
   }
 
+  const blockedMode = /^Blocked interactive approval in (\S+) mode$/i.exec(trimmed);
+  if (blockedMode) {
+    return `在 ${blockedMode[1]} 模式下已拦截交互审批`;
+  }
+
+  const blockedAcpMode = /^Blocked ACP permission request in (\S+) mode$/i.exec(trimmed);
+  if (blockedAcpMode) {
+    return `在 ${blockedAcpMode[1]} 模式下已拦截 ACP 权限请求`;
+  }
+
   const connectorPolicy =
     /^Connector "([^"]+)" policy (blocked tool|requires approval|allowed tool)(?:\s*\(([^)]+)\))?(?::\s*(.+))?$/i.exec(
       trimmed

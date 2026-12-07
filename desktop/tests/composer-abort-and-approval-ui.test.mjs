@@ -65,6 +65,7 @@ async function loadRendererBundle() {
             'export { isSessionAborting } from "./src/renderer/lib/abort-state.ts";',
             'export { deriveAgentActivity } from "./src/renderer/lib/agent-activity.ts";',
             'export { formatApprovalSystemNoticeText, localizeApprovalReason } from "./src/renderer/lib/approval-display.ts";',
+            'export { parseApprovalNoticeText } from "./src/shared/approval-notice.ts";',
             'export { SharedToolCard, InlineApprovalsBar } from "./src/renderer/components/chat/ChatMessageShared.tsx";',
             'export { ChatApprovalsBar } from "./src/renderer/components/ChatApprovalsBar.tsx";',
             'export { AgentActivityBar } from "./src/renderer/components/AgentActivityBar.tsx";',
@@ -479,6 +480,7 @@ test("BUG-004: 审批记录中文 i18n、命令行去重、锚定在工具执行
     reduceAgentEvent,
     formatApprovalSystemNoticeText,
     localizeApprovalReason,
+    parseApprovalNoticeText,
     SharedToolCard,
     ChatApprovalsBar,
     InlineApprovalsBar,
@@ -722,4 +724,98 @@ test("BUG-004: 审批记录中文 i18n、命令行去重、锚定在工具执行
   assert.equal(histMapped.length, 1);
   assert.equal(histMapped[0].tools?.[0].approval?.risk, "medium");
   assert.equal(histMapped[0].tools?.[0].approval?.reason, englishReason);
+
+  // 4. blocked_mode / blocked_acp_mode 需填充 reason 并支持双语中文化与工具头挂靠展示
+  const parsedBlockedMode = parseApprovalNoticeText(
+    "Blocked interactive approval in dontAsk mode: bash: rm -rf /tmp/x"
+  );
+  assert.equal(parsedBlockedMode?.kind, "blocked_mode");
+  assert.equal(parsedBlockedMode?.mode, "dontAsk");
+  assert.equal(parsedBlockedMode?.reason, "Blocked interactive approval in dontAsk mode");
+  assert.equal(parsedBlockedMode?.summary, "bash: rm -rf /tmp/x");
+
+  const parsedBlockedAcp = parseApprovalNoticeText(
+    "Blocked ACP permission request in plan mode: write /tmp/y"
+  );
+  assert.equal(parsedBlockedAcp?.kind, "blocked_acp_mode");
+  assert.equal(parsedBlockedAcp?.mode, "plan");
+  assert.equal(parsedBlockedAcp?.reason, "Blocked ACP permission request in plan mode");
+  assert.equal(parsedBlockedAcp?.summary, "write /tmp/y");
+
+  assert.equal(
+    localizeApprovalReason(parsedBlockedMode?.reason, "zh"),
+    "在 dontAsk 模式下已拦截交互审批"
+  );
+  assert.equal(
+    localizeApprovalReason(parsedBlockedMode?.reason, "en"),
+    "Blocked interactive approval in dontAsk mode"
+  );
+  assert.equal(
+    localizeApprovalReason(parsedBlockedAcp?.reason, "zh"),
+    "在 plan 模式下已拦截 ACP 权限请求"
+  );
+  assert.equal(
+    localizeApprovalReason(parsedBlockedAcp?.reason, "en"),
+    "Blocked ACP permission request in plan mode"
+  );
+
+  // 验证中文界面下 system_notice(blocked_mode) 挂靠 SharedToolCard 后展示中文化拦截原因
+  useDesktopStore.setState({ locale: "zh" });
+  try {
+    let blockedState = {
+      ...useDesktopStore.getState(),
+      locale: "zh",
+      activeSessionId: "s-blocked-1",
+      sessions: [
+        {
+          id: "s-blocked-1",
+          path: "/tmp/s-blocked-1.jsonl",
+          cwd: "/tmp",
+          name: "Blocked Mode Test",
+          createdAt: "2026-12-07T00:00:00.000Z",
+          updatedAt: "2026-12-07T00:00:00.000Z",
+          messageCount: 1,
+          firstMessage: "run bash",
+          isRunning: true,
+          permissionMode: "dontAsk"
+        }
+      ],
+      streamingSessionIds: ["s-blocked-1"],
+      messagesBySession: {
+        "s-blocked-1": [{ id: "u-blk-1", role: "user", text: "run bash", timestamp: 1000 }]
+      },
+      approvals: []
+    };
+    const applyBlocked = (event) => {
+      blockedState = { ...blockedState, ...reduceAgentEvent(blockedState, event) };
+    };
+    applyBlocked({
+      sessionId: "s-blocked-1",
+      type: "tool_start",
+      messageId: "a-blk-1",
+      tool: {
+        id: "tc-blk-1",
+        name: "bash",
+        argsSummary: "rm -rf /tmp/e2e-high-risk-target",
+        status: "running"
+      }
+    });
+    applyBlocked({
+      sessionId: "s-blocked-1",
+      type: "system_notice",
+      level: "warn",
+      message: "Blocked interactive approval in dontAsk mode: bash: rm -rf /tmp/e2e-high-risk-target"
+    });
+    const blkTool = blockedState.messagesBySession["s-blocked-1"][1].tools[0];
+    assert.equal(blkTool.approval?.status, "denied");
+    assert.equal(blkTool.approval?.reason, "Blocked interactive approval in dontAsk mode");
+    const blkCardHtml = renderToStaticMarkup(
+      React.createElement(SharedToolCard, { tool: blkTool, verbosity: "normal" })
+    );
+    assert.ok(blkCardHtml.includes("已阻断"));
+    assert.ok(blkCardHtml.includes("已拒绝"));
+    assert.ok(blkCardHtml.includes("在 dontAsk 模式下已拦截交互审批"));
+  } finally {
+    useDesktopStore.setState({ locale: prevLocale });
+  }
 });

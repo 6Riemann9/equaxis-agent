@@ -94,20 +94,24 @@ export function parseApprovalNoticeText(rawText: string): ParsedApprovalNotice |
 
   const blockedModeMatch = BLOCKED_MODE_RE.exec(text);
   if (blockedModeMatch) {
+    const mode = blockedModeMatch[1].trim();
     return {
       kind: "blocked_mode",
       risk: "blocked",
-      mode: blockedModeMatch[1].trim(),
+      mode,
+      reason: `Blocked interactive approval in ${mode} mode`,
       summary: blockedModeMatch[2].trim()
     };
   }
 
   const blockedAcpMatch = BLOCKED_ACP_MODE_RE.exec(text);
   if (blockedAcpMatch) {
+    const mode = blockedAcpMatch[1].trim();
     return {
       kind: "blocked_acp_mode",
       risk: "blocked",
-      mode: blockedAcpMatch[1].trim(),
+      mode,
+      reason: `Blocked ACP permission request in ${mode} mode`,
       summary: blockedAcpMatch[2].trim()
     };
   }
