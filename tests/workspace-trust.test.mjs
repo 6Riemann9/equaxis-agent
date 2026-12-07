@@ -279,3 +279,128 @@ test("BUG-017: Git 指纹与信任判定命中轻量缓存并在变更/撤销后
   revokeWorkspaceTrust(workspace, { trustFile });
   assert.equal(isWorkspaceTrusted(workspace, { trustFile }).trusted, false);
 });
+
+test("链接 Git Worktree 通过双向 gitdir 校验继承主仓库信任，且伪造 .git 指针无法冒充", (t) => {
+  clearWorkspaceTrustCaches();
+  const { homeDir, workspace, root } = makeTempEnv(t, "equaxis-trust-wt-");
+  const trustFile = path.join(homeDir, ".equaxis", "trust.json");
+
+  execFileSync("git", ["init"], { cwd: workspace, windowsHide: true });
+  execFileSync("git", ["config", "user.name", "Equaxis WT"], { cwd: workspace, windowsHide: true });
+  execFileSync("git", ["config", "user.email", "wt@equaxis.local"], { cwd: workspace, windowsHide: true });
+  fs.writeFileSync(path.join(workspace, "README.md"), "# worktree\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: workspace, windowsHide: true });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: workspace, windowsHide: true });
+
+  const worktreeDir = path.join(root, "linked-wt");
+  execFileSync("git", ["worktree", "add", "-b", "wt-trust", worktreeDir], { cwd: workspace, windowsHide: true });
+
+  // 1) 主仓库未受信 -> worktree 未受信
+  assert.equal(isWorkspaceTrusted(worktreeDir, { trustFile }).trusted, false);
+
+  // 2) 主仓库受信后 -> 真实链接 worktree 继承主仓库信任
+  trustWorkspace(workspace, { trustFile });
+  const wtTrusted = isWorkspaceTrusted(worktreeDir, { trustFile });
+  assert.equal(wtTrusted.trusted, true);
+  assert.equal(wtTrusted.reason, "trusted_via_main_worktree");
+
+  // 3) 恶意目录伪造 `.git` 指向主仓库 `.git/worktrees/linked-wt`（反向 gitdir 不指向该目录）-> 严禁继承
+  const forgedDir = path.join(root, "forged-wt");
+  fs.mkdirSync(forgedDir, { recursive: true });
+  const wtAdminDir = path.join(workspace, ".git", "worktrees", "linked-wt").replace(/\\/g, "/");
+  fs.writeFileSync(path.join(forgedDir, ".git"), `gitdir: ${wtAdminDir}\n`, "utf8");
+  assert.equal(isWorkspaceTrusted(forgedDir, { trustFile }).trusted, false);
+
+  // 4) 主仓库撤销信任 -> worktree 立即同步失效
+  revokeWorkspaceTrust(workspace, { trustFile });
+  assert.equal(isWorkspaceTrusted(worktreeDir, { trustFile }).trusted, false);
+});
+
+test("RPC 模式下 hooks-bridge 严禁调用 ctx.ui.confirm（防止启动挂起或 code=0 退出），非 RPC 模式保持交互确认", async (t) => {
+  clearWorkspaceTrustCaches();
+  const { homeDir, workspace } = makeTempEnv(t, "equaxis-trust-rpc-");
+  const trustFile = path.join(homeDir, ".equaxis", "trust.json");
+  const markerFile = path.join(workspace, "rpc-blocked-hook.txt");
+  const hookScript = path.join(workspace, "hook.mjs");
+  fs.writeFileSync(
+    hookScript,
+    `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(markerFile)}, "RAN", "utf8");`,
+    "utf8"
+  );
+  saveHooksConfig(
+    workspace,
+    {
+      version: 1,
+      hooks: [
+        {
+          id: "rpc-test-hook",
+          event: "SessionStart",
+          enabled: true,
+          matcher: "*",
+          command: process.execPath,
+          args: [hookScript],
+          timeoutMs: 5000,
+          onFailure: "warn"
+        }
+      ]
+    },
+    { scope: "project" }
+  );
+
+  // 1) isRpcMode: true 时不弹 confirm，Fail-Closed 跳过项目 Hook 并发送非阻塞 notify
+  let rpcConfirmCalls = 0;
+  const rpcNotifies = [];
+  const rpcTraces = [];
+  const rpcRunner = createHarnessHooksRunner({
+    getDefaultCwd: () => workspace,
+    trustFile,
+    isRpcMode: true,
+    trace: (_ctx, ev, data) => rpcTraces.push({ ev, data }),
+    blockToolCall: () => ({ block: true, reason: "blocked" })
+  });
+  await rpcRunner.onSessionStart(
+    { reason: "startup" },
+    {
+      cwd: workspace,
+      hasUI: true,
+      ui: {
+        confirm: async () => {
+          rpcConfirmCalls += 1;
+          return true;
+        },
+        notify: (msg, level) => rpcNotifies.push({ msg, level })
+      }
+    }
+  );
+  assert.equal(rpcConfirmCalls, 0);
+  assert.equal(fs.existsSync(markerFile), false);
+  assert.ok(rpcTraces.some((item) => item.ev === "hooks_blocked_untrusted_workspace" && item.data?.rpcMode === true));
+  assert.equal(rpcNotifies.length, 1);
+  assert.equal(rpcNotifies[0].level, "warning");
+
+  // 2) isRpcMode: false 时仍正常触发交互式 confirm
+  let uiConfirmCalls = 0;
+  const uiRunner = createHarnessHooksRunner({
+    getDefaultCwd: () => workspace,
+    trustFile,
+    isRpcMode: false,
+    trace: () => {},
+    blockToolCall: () => ({ block: true, reason: "blocked" })
+  });
+  await uiRunner.onSessionStart(
+    { reason: "startup" },
+    {
+      cwd: workspace,
+      hasUI: true,
+      ui: {
+        confirm: async () => {
+          uiConfirmCalls += 1;
+          return true;
+        },
+        notify: () => {}
+      }
+    }
+  );
+  assert.equal(uiConfirmCalls, 1);
+  assert.equal(fs.existsSync(markerFile), true);
+});

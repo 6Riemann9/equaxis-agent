@@ -59,12 +59,13 @@ function prepareSubagentIsolation({ projectRoot, cwd, baseEnv, id, isolation = {
   const outputRoot = isolation.outputRoot ?? path.join(".pi", "runtime", "isolated");
   const outputDir = path.resolve(projectRoot, outputRoot, "subagent", safeId);
   fs.mkdirSync(outputDir, { recursive: true });
+  const resolvedExtra = typeof isolation.extraEnv === "function" ? isolation.extraEnv() : isolation.extraEnv;
   const env = buildSanitizedEnv(
     baseEnv,
     {
       scrub: isolation.scrubEnv !== false,
       allowlist: isolation.extraEnvAllowlist,
-      extra: isolation.extraEnv,
+      extra: resolvedExtra,
       allowSecretExtra: isolation.allowSecretExtraEnv
     },
     outputDir
@@ -197,13 +198,35 @@ const PI_TOOL_ALIAS = {
       ...(noExtensions && !hasNoExtFlag ? ["--no-extensions"] : []),
       ...controlledExtensions.flatMap((extPath) => ["--extension", extPath])
     ];
+    const hasApproveFlag = baseArgs.some((a) =>
+      ["--approve", "-a", "--no-approve", "-na"].includes(a)
+    );
+    const approveArgs = hasApproveFlag ? [] : ["--no-approve"];
+    const hasSessionFlag = baseArgs.some(
+      (a) =>
+        ["--no-session", "--session", "--session-id", "--continue", "-c", "--resume", "-r"].includes(a) ||
+        a.startsWith("--session=") ||
+        a.startsWith("--session-id=")
+    );
+    const sessionArgs = hasSessionFlag ? [] : ["--no-session"];
     const hasToolsFlag = baseArgs.includes("--tools") || baseArgs.includes("-t");
     const mappedTools = Array.isArray(task.allowedTools) && task.allowedTools.length > 0 && !hasToolsFlag
       ? [...new Set(task.allowedTools.map((t) => PI_TOOL_ALIAS[String(t).toLowerCase()] ?? "").filter(Boolean))]
       : [];
     const toolArgs = mappedTools.length > 0 ? ["--tools", mappedTools.join(",")] : [];
     const modelArgs = resolveModelArgs(task);
-    const args = [piEntry, ...extArgs, ...toolArgs, ...modelArgs, ...baseArgs, "--mode", "json", task.prompt];
+    const args = [
+      piEntry,
+      ...extArgs,
+      ...approveArgs,
+      ...sessionArgs,
+      ...toolArgs,
+      ...modelArgs,
+      ...baseArgs,
+      "--mode",
+      "json",
+      task.prompt
+    ];
     // 可选 Worktree 沙箱隔离：若显式指定 workspace="worktree" 或 isolation.worktree=true（且未强制 inherit），
     // 为子代理创建命名分支 worktree，且仅在干净无变更时自动清理。
     const wantWorktree = task.workspace === "worktree" || (task.workspace !== "inherit" && isolation.worktree === true);
@@ -243,8 +266,9 @@ const PI_TOOL_ALIAS = {
           [...(Array.isArray(isolation.readOnlyPaths) ? isolation.readOnlyPaths : []), ...policyPaths.readOnly],
           projectRoot
         );
+        const resolvedExtra = typeof isolation?.extraEnv === "function" ? isolation.extraEnv() : isolation?.extraEnv;
         const sbxExtraEnv = injectTraceEnv(
-          { ELECTRON_RUN_AS_NODE: "1", ...(isolation.extraEnv ?? {}) },
+          { ELECTRON_RUN_AS_NODE: "1", ...(resolvedExtra ?? {}) },
           traceContext
         );
         const sbxSpec = createSandboxSpec({

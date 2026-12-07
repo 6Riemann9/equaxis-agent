@@ -109,10 +109,39 @@ test("enforces --no-extensions by default, controlled extensions list, and role 
   await new Promise((resolve) => setImmediate(resolve));
   const args = calls[0].args;
   assert.ok(args.includes("--no-extensions"), "subagent spawn must pass --no-extensions by default");
+  assert.ok(args.includes("--no-approve"), "subagent spawn must pass --no-approve by default");
+  assert.ok(args.includes("--no-session"), "subagent spawn must pass --no-session by default");
   const extIdx = args.indexOf("--extension");
   assert.ok(extIdx > 0 && args[extIdx + 1] === "/controlled/ext-a.ts");
   const toolsIdx = args.indexOf("--tools");
   assert.ok(toolsIdx > 0 && args[toolsIdx + 1] === "read,find,bash");
   calls[0].child.emit("close", 0);
   await p1;
+});
+
+test("respects explicit --approve/--session overrides and resolves function-form isolation.extraEnv", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-subagent-exec-extra-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const calls = [];
+  let mode = "default";
+  const executor = createPiJsonExecutor({
+    piEntry: "/pi/cli.js",
+    projectRoot: root,
+    args: ["--approve", "--session=keep.jsonl"],
+    isolation: {
+      enabled: true,
+      extraEnv: () => ({ EQUAXIS_DESKTOP_PERMISSION_MODE: mode })
+    },
+    spawnImpl: fakeSpawnCollector(calls)
+  });
+
+  mode = "auto";
+  const promise = executor({ id: "dyn-1", prompt: "inspect" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const args = calls[0].args;
+  assert.equal(args.includes("--no-approve"), false);
+  assert.equal(args.includes("--no-session"), false);
+  assert.equal(calls[0].options.env.EQUAXIS_DESKTOP_PERMISSION_MODE, "auto");
+  calls[0].child.emit("close", 0);
+  await promise;
 });
