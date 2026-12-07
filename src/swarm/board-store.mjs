@@ -9,6 +9,21 @@ const MENTION_RE = /(?<![A-Za-z0-9_.+-])@([a-z0-9][a-z0-9_-]*)/g;
 const DEFAULT_BOARD_LIMIT = 20;
 const MAX_BOARD_LIMIT = 200;
 
+/**
+ * 读取持久化状态文件的变更指纹（`mtimeMs:size`），供跨进程热重载比对。
+ * @param {string} filePath
+ * @returns {string}
+ */
+export function readFileStatKey(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    return `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    // catch-ok: 状态文件尚未落盘时返回空指纹
+    return "";
+  }
+}
+
 export function sanitizeHubSessionId(raw) {
   const cleaned = String(raw ?? "")
     .replace(/[^A-Za-z0-9._-]+/g, "-")
@@ -189,13 +204,16 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
   const boardFile = path.join(dir, "board.jsonl");
   const waiters = new Set();
   let cacheLoaded = false;
+  let boardStatKey = "";
   let cachedEntries = [];
   let headSeq = 0;
 
   function ensureLoaded() {
-    if (cacheLoaded) return;
+    const nextKey = readFileStatKey(boardFile);
+    if (cacheLoaded && nextKey === boardStatKey) return;
     cacheLoaded = true;
-    if (!fs.existsSync(boardFile)) {
+    boardStatKey = nextKey;
+    if (!nextKey || !fs.existsSync(boardFile)) {
       cachedEntries = [];
       headSeq = 0;
       return;
@@ -207,6 +225,7 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
 
   function reload() {
     cacheLoaded = false;
+    boardStatKey = "";
     ensureLoaded();
     return { head: headSeq, total: cachedEntries.length };
   }
@@ -239,6 +258,7 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
     fs.mkdirSync(dir, { recursive: true });
     // 单次 appendFileSync 追加单行 JSONL，防止半行写坏
     fs.appendFileSync(boardFile, `${JSON.stringify(entry)}\n`, "utf8");
+    boardStatKey = readFileStatKey(boardFile);
     headSeq = entry.seq;
     cachedEntries.push(entry);
 
@@ -272,6 +292,7 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
       try {
         fs.writeFileSync(tmpPath, content, "utf8");
         fs.renameSync(tmpPath, boardFile);
+        boardStatKey = readFileStatKey(boardFile);
       } catch (err) {
         try {
           fs.rmSync(tmpPath, { force: true });

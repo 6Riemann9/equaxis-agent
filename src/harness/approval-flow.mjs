@@ -191,6 +191,14 @@ export async function requestToolApproval({
       config
     });
   };
+  const rejectBlockedCall = ({ eventName, outcome, reason, blockReason, rephraseFlag = false, extra = {} }) => {
+    state.blockedCalls += 1;
+    state.phase = "planning";
+    recordBlockedL1(`${eventName}: ${reason}`);
+    emitApproval(eventName, { level: "warn", status: "blocked", phase: "planning", durationMs: elapsedMs(), outcome, reason, ...extra });
+    updateStatus(ctx);
+    return { approved: false, ...(rephraseFlag ? { rephrase: true } : {}), outcome, block: { block: true, reason: blockReason } };
+  };
 
   if (matchesSessionApprovalRule(state, sessionSignature)) {
     state.approvedCalls += 1;
@@ -263,9 +271,13 @@ export async function requestToolApproval({
     });
 
     const controller = new AbortController();
-    const forwardAbort = () => controller.abort();
-    if (ctx.signal?.aborted) {
+    const webController = new AbortController();
+    const forwardAbort = () => {
       controller.abort();
+      webController.abort();
+    };
+    if (ctx.signal?.aborted) {
+      forwardAbort();
     } else {
       ctx.signal?.addEventListener?.("abort", forwardAbort, { once: true });
     }
@@ -289,70 +301,107 @@ export async function requestToolApproval({
           selectOpts
         )
       );
+      const webQueuePromise = webRequestId
+        ? waitForWebApproval(projectRoot, config, event.toolCallId, webController.signal)
+        : null;
+      selectPromise.catch(() => undefined);
+      webQueuePromise?.catch(() => undefined);
 
-      let choice;
-      if (dialogTimeout > 0) {
-        const timeoutPromise = new Promise((resolve) => {
+      // Concurrent race between UI select and file-based web approval queue so Desktop sidebar actions wake blocked Hub workers immediately.
+      const raceOutcome = await new Promise((resolve, reject) => {
+        let settled = false;
+        const settle = (res) => {
+          if (settled) return;
+          settled = true;
+          resolve(res);
+        };
+        selectPromise.then(
+          (value) => settle({ source: "select", value }),
+          (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          }
+        );
+        if (webQueuePromise) {
+          webQueuePromise.then(
+            (decisionValue) => {
+              if (decisionValue === "approve" || decisionValue === "deny") {
+                settle({ source: "web", value: decisionValue });
+              }
+            },
+            () => undefined
+          );
+        }
+        if (dialogTimeout > 0) {
           timeoutTimer = setTimeout(() => {
             timedOut = true;
-            selectPromise.catch(() => undefined);
-            // 先让 timeoutPromise 获胜退出 Promise.race，再触发 abort，避免同步 reject 监听器抢跑抛错
-            resolve(undefined);
+            // 先让 timeout 分支结算退出 race，再触发 abort，避免同步 reject 监听器抢跑抛错
+            settle({ source: "timeout" });
             controller.abort();
+            webController.abort();
           }, dialogTimeout);
-        });
-        choice = await Promise.race([selectPromise, timeoutPromise]);
-      } else {
-        choice = await selectPromise;
-      }
+        }
+      });
 
-      if (typeof choice === "string" && choice.length > 0) {
-        if (choice.startsWith("Approve for this session")) {
-          addSessionApprovalRule(state, {
-            signature: sessionSignature,
-            toolName: event.toolName,
-            summary,
-            reason: classification.reason
-          });
-          approved = true;
-          sessionRuleApproved = true;
-          resolvedOutcome = "approved";
-          resolvedReason = "Approved for this session";
-        } else if (choice.startsWith("Approve this call and all")) {
-          state.batchApprovedTurn = true;
-          batchApproved = true;
-          approved = true;
-          resolvedOutcome = "approved";
-          resolvedReason = "Approved for remaining high-risk calls this turn";
-        } else if (choice.startsWith("Approve")) {
-          approved = true;
-          resolvedOutcome = "approved";
-          resolvedReason = "Approved by user";
-        } else if (choice.startsWith("Deny and rephrase")) {
+      webController.abort();
+      if (raceOutcome.source === "web") {
+        controller.abort();
+        approved = raceOutcome.value === "approve";
+        resolvedOutcome = approved ? "approved" : "denied";
+        resolvedReason = approved ? "Approved via web queue" : "Denied via web queue";
+      } else {
+        const choice = raceOutcome.source === "select" ? raceOutcome.value : undefined;
+
+        if (typeof choice === "string" && choice.length > 0) {
+          if (choice.startsWith("Approve for this session")) {
+            addSessionApprovalRule(state, {
+              signature: sessionSignature,
+              toolName: event.toolName,
+              summary,
+              reason: classification.reason
+            });
+            approved = true;
+            sessionRuleApproved = true;
+            resolvedOutcome = "approved";
+            resolvedReason = "Approved for this session";
+          } else if (choice.startsWith("Approve this call and all")) {
+            state.batchApprovedTurn = true;
+            batchApproved = true;
+            approved = true;
+            resolvedOutcome = "approved";
+            resolvedReason = "Approved for remaining high-risk calls this turn";
+          } else if (choice.startsWith("Approve")) {
+            approved = true;
+            resolvedOutcome = "approved";
+            resolvedReason = "Approved by user";
+          } else if (choice.startsWith("Deny and rephrase")) {
+            approved = false;
+            rephrase = true;
+            resolvedOutcome = "denied";
+            resolvedReason = `High-risk action denied; rephrase to avoid: ${classification.reason}`;
+          } else {
+            approved = false;
+            resolvedOutcome = "denied";
+            resolvedReason = "Denied by user";
+          }
+        } else if (ctx.signal?.aborted) {
           approved = false;
-          rephrase = true;
-          resolvedOutcome = "denied";
-          resolvedReason = `High-risk action denied; rephrase to avoid: ${classification.reason}`;
+          resolvedOutcome = "cancelled";
+          resolvedReason = "Approval cancelled";
+        } else if (
+          timedOut ||
+          (dialogTimeout > 0 && Date.now() - startedAt >= Math.max(0, dialogTimeout - 50))
+        ) {
+          approved = false;
+          resolvedOutcome = "timeout";
+          resolvedReason = `Approval timed out after ${dialogTimeout}ms waiting for user decision`;
         } else {
           approved = false;
-          resolvedOutcome = "denied";
-          resolvedReason = "Denied by user";
+          resolvedOutcome = "cancelled";
+          resolvedReason = "Approval cancelled by user";
         }
-      } else if (ctx.signal?.aborted) {
-        approved = false;
-        resolvedOutcome = "cancelled";
-        resolvedReason = "Approval cancelled";
-      } else if (
-        timedOut ||
-        (dialogTimeout > 0 && Date.now() - startedAt >= Math.max(0, dialogTimeout - 50))
-      ) {
-        approved = false;
-        resolvedOutcome = "timeout";
-        resolvedReason = `Approval timed out after ${dialogTimeout}ms waiting for user decision`;
-      } else {
-        approved = false;
-        resolvedOutcome = "cancelled";
-        resolvedReason = "Approval cancelled by user";
       }
     } catch (error) {
       if (timedOut) {
@@ -370,6 +419,7 @@ export async function requestToolApproval({
         throw error;
       }
     } finally {
+      webController.abort();
       if (timeoutTimer) clearTimeout(timeoutTimer);
       ctx.signal?.removeEventListener?.("abort", forwardAbort);
       if (resolvedOutcome) {
@@ -412,76 +462,35 @@ export async function requestToolApproval({
           parentSpanId: approvalSpanId
         });
       }
-      recordBlockedL1(`approval_denied_rephrase: ${resolvedReason || "Denied and rephrased"}`);
-      state.blockedCalls += 1;
-      state.phase = "planning";
-      emitApproval("approval_denied_rephrase", {
-        level: "warn",
-        status: "blocked",
-        phase: "planning",
-        durationMs: elapsedMs(),
+      return rejectBlockedCall({
+        eventName: "approval_denied_rephrase",
         outcome: "denied",
-        reason: resolvedReason
+        reason: resolvedReason || "Denied and rephrased",
+        blockReason: `Reliability Harness: ${resolvedReason}`,
+        rephraseFlag: true,
+        extra: { reason: resolvedReason }
       });
-      updateStatus(ctx);
-      return {
-        approved: false,
-        rephrase: true,
-        outcome: "denied",
-        block: { block: true, reason: `Reliability Harness: ${resolvedReason}` }
-      };
     }
   } else if (!config.approval?.webQueue?.enabled) {
-    const noUiReason = "high-risk action has no approval UI";
-    recordBlockedL1(`tool_blocked: ${noUiReason}`);
-    state.blockedCalls += 1;
-    state.phase = "planning";
-    emitApproval("tool_blocked", {
-      level: "warn",
-      status: "blocked",
-      phase: "planning",
-      durationMs: elapsedMs(),
+    return rejectBlockedCall({
+      eventName: "tool_blocked",
       outcome: "cancelled",
-      reason: noUiReason
+      reason: "high-risk action has no approval UI",
+      blockReason: "Reliability Harness: high-risk action blocked because approval UI is unavailable"
     });
-    updateStatus(ctx);
-    return {
-      approved: false,
-      outcome: "cancelled",
-      block: { block: true, reason: "Reliability Harness: high-risk action blocked because approval UI is unavailable" }
-    };
   } else {
     const webTimeout = resolveApprovalTimeoutMs(config, { preferWebQueue: true });
     const webDecision = await waitForWebApproval(projectRoot, config, event.toolCallId, ctx.signal);
     if (webDecision === null) {
-      state.blockedCalls += 1;
-      state.phase = "planning";
       const isAborted = Boolean(ctx.signal?.aborted);
-      const outcome = isAborted ? "cancelled" : "timeout";
-      const blockedEventName = isAborted ? "approval_cancelled" : "tool_blocked";
-      const blockedReason = isAborted
-        ? "Approval cancelled while waiting for web queue"
-        : `no web approval decision within ${webTimeout}ms`;
-      recordBlockedL1(`${blockedEventName}: ${blockedReason}`);
-      emitApproval(blockedEventName, {
-        level: "warn",
-        status: "blocked",
-        phase: "planning",
-        durationMs: elapsedMs(),
-        outcome,
-        reason: blockedReason
+      return rejectBlockedCall({
+        eventName: isAborted ? "approval_cancelled" : "tool_blocked",
+        outcome: isAborted ? "cancelled" : "timeout",
+        reason: isAborted ? "Approval cancelled while waiting for web queue" : `no web approval decision within ${webTimeout}ms`,
+        blockReason: isAborted
+          ? "Reliability Harness: Approval cancelled while waiting for web approval decision"
+          : "Reliability Harness: high-risk action blocked; no web approval decision arrived in time"
       });
-      updateStatus(ctx);
-      return {
-        approved: false,
-        outcome,
-        block: {
-          block: true,
-          reason: isAborted
-            ? "Reliability Harness: Approval cancelled while waiting for web approval decision"
-            : "Reliability Harness: high-risk action blocked; no web approval decision arrived in time"
-        }
-      };
     }
     approved = webDecision === "approve";
     resolvedOutcome = approved ? "approved" : "denied";
@@ -501,64 +510,29 @@ export async function requestToolApproval({
   }
 
   if (!approved) {
-    state.blockedCalls += 1;
-    state.phase = "planning";
     if (resolvedOutcome === "timeout") {
-      const timeoutReason = resolvedReason || `Approval timed out after ${dialogTimeout}ms`;
-      recordBlockedL1(`approval_timeout: ${timeoutReason}`);
-      emitApproval("approval_timeout", {
-        level: "warn",
-        status: "blocked",
-        phase: "planning",
-        durationMs: elapsedMs(),
+      return rejectBlockedCall({
+        eventName: "approval_timeout",
         outcome: "timeout",
-        timeoutMs: dialogTimeout,
-        reason: timeoutReason
+        reason: resolvedReason || `Approval timed out after ${dialogTimeout}ms`,
+        blockReason: `Reliability Harness: ${resolvedReason}`,
+        extra: { timeoutMs: dialogTimeout }
       });
-      updateStatus(ctx);
-      return {
-        approved: false,
-        outcome: "timeout",
-        block: { block: true, reason: `Reliability Harness: ${resolvedReason}` }
-      };
     }
     if (resolvedOutcome === "cancelled") {
-      const cancelReason = resolvedReason || "Approval cancelled";
-      recordBlockedL1(`approval_cancelled: ${cancelReason}`);
-      emitApproval("approval_cancelled", {
-        level: "warn",
-        status: "blocked",
-        phase: "planning",
-        durationMs: elapsedMs(),
+      return rejectBlockedCall({
+        eventName: "approval_cancelled",
         outcome: "cancelled",
-        reason: cancelReason
+        reason: resolvedReason || "Approval cancelled",
+        blockReason: `Reliability Harness: ${resolvedReason}`
       });
-      updateStatus(ctx);
-      return {
-        approved: false,
-        outcome: "cancelled",
-        block: { block: true, reason: `Reliability Harness: ${resolvedReason}` }
-      };
     }
-    const denyReason = resolvedReason || `${riskLabel.toLowerCase()} action denied by user`;
-    recordBlockedL1(`approval_denied: ${denyReason}`);
-    emitApproval("approval_denied", {
-      level: "warn",
-      status: "blocked",
-      phase: "planning",
-      durationMs: elapsedMs(),
+    return rejectBlockedCall({
+      eventName: "approval_denied",
       outcome: "denied",
-      reason: denyReason
+      reason: resolvedReason || `${riskLabel.toLowerCase()} action denied by user`,
+      blockReason: `Reliability Harness: ${riskLabel.toLowerCase()} action denied by user`
     });
-    updateStatus(ctx);
-    return {
-      approved: false,
-      outcome: "denied",
-      block: {
-        block: true,
-        reason: `Reliability Harness: ${riskLabel.toLowerCase()} action denied by user`
-      }
-    };
   }
 
   state.approvedCalls += 1;

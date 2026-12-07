@@ -3,6 +3,150 @@ import path from "node:path";
 import { createHubDaemonManager } from "../hub-daemon.mjs";
 import { requestJson } from "../hub-daemon/http-utils.mjs";
 import { createLazyService } from "../lazy-lifecycle.mjs";
+import { createBoardStore, listSwarmIds, resolveSwarmDir } from "./board-store.mjs";
+import { createRosterStore } from "./roster-store.mjs";
+
+const MAX_VALID_PID = 2_147_483_647;
+const NETWORK_DISCONNECT_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ENOTFOUND"
+]);
+
+/** 判断错误是否因无任何运行中 Swarm Hub（且禁用进程内自动拉起）触发 */
+export function isNoActiveHubError(err) {
+  return err?.code === "ENO_ACTIVE_HUB" || err?.cause?.code === "ENO_ACTIVE_HUB";
+}
+
+/** 只读扫描并加载工作区磁盘中已落盘的 Swarm 列表（不拉起 Hub、不伪造空目录） */
+export function readSwarmListFromDisk(projectRoot = process.cwd()) {
+  const resolvedRoot = path.resolve(projectRoot);
+  const swarms = [];
+  for (const id of listSwarmIds(resolvedRoot)) {
+    const rosterFile = path.join(resolveSwarmDir(resolvedRoot, id), "roster.json");
+    if (!fs.existsSync(rosterFile)) continue;
+    const boardRes = createBoardStore({ projectRoot: resolvedRoot, swarmId: id }).readBoard({ limit: 50 });
+    swarms.push(
+      createRosterStore({ projectRoot: resolvedRoot, swarmId: id }).buildOverview({
+        headSeq: boardRes.head ?? 0,
+        recentBoard: boardRes.messages ?? []
+      })
+    );
+  }
+  return { ok: true, swarms };
+}
+
+/** 只读加载单个 Swarm 的磁盘快照；若 `roster.json` 尚未落盘则返回 `{ ok: true, overview: null }` */
+export function readSwarmOverviewFromDisk(projectRoot = process.cwd(), swarmId = "default") {
+  const resolvedRoot = path.resolve(projectRoot);
+  const targetId = String(swarmId || "default");
+  const rosterFile = path.join(resolveSwarmDir(resolvedRoot, targetId), "roster.json");
+  if (!fs.existsSync(rosterFile)) {
+    return { ok: true, overview: null };
+  }
+  const boardRes = createBoardStore({ projectRoot: resolvedRoot, swarmId: targetId }).readBoard({ limit: 50 });
+  return {
+    ok: true,
+    overview: createRosterStore({ projectRoot: resolvedRoot, swarmId: targetId }).buildOverview({
+      headSeq: boardRes.head ?? 0,
+      recentBoard: boardRes.messages ?? []
+    })
+  };
+}
+
+/** 只读读取单个 Swarm 磁盘消息板；若 `board.jsonl` 不存在返回空消息 */
+export function readSwarmBoardFromDisk(projectRoot = process.cwd(), params = {}) {
+  const resolvedRoot = path.resolve(projectRoot);
+  const targetId = String(params?.swarmId || "default");
+  const boardFile = path.join(resolveSwarmDir(resolvedRoot, targetId), "board.jsonl");
+  if (!fs.existsSync(boardFile)) {
+    return { ok: true, messages: [], headSeq: 0 };
+  }
+  const boardRes = createBoardStore({ projectRoot: resolvedRoot, swarmId: targetId }).readBoard({
+    since: params?.since,
+    limit: params?.limit,
+    seqs: params?.seqs
+  });
+  return {
+    ok: true,
+    messages: boardRes.messages ?? [],
+    headSeq: typeof boardRes.head === "number" ? boardRes.head : 0
+  };
+}
+
+function isNetworkDisconnectError(err, signal) {
+  if (signal?.aborted || Number.isInteger(err?.statusCode)) return false;
+  const code = err?.code || err?.cause?.code;
+  return Boolean(code && NETWORK_DISCONNECT_CODES.has(code));
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_VALID_PID) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // catch-ok: EPERM 表示进程存在但当前用户无权发信号，其余错误按进程已退出处理
+    return err?.code === "EPERM";
+  }
+}
+
+async function probeHubStateDir(stateDir) {
+  const probeManager = createHubDaemonManager({ stateDir });
+  const probe = await probeManager.status().catch(() => null);
+  if (probe?.running && probe?.reachable && probe?.port) {
+    const token = probeManager.readToken();
+    if (token) {
+      return {
+        mode: "external",
+        host: probe.host || "127.0.0.1",
+        port: probe.port,
+        token,
+        stateDir: probeManager.stateDir
+      };
+    }
+  }
+  return null;
+}
+
+/** 扫描当前项目 `.pi/runtime/swarms/.hub-cli-*` 目录，发现并复用同项目下已启动且存活的 CLI Hub */
+async function discoverProjectLocalHub(resolvedRoot) {
+  const swarmsRoot = path.join(resolvedRoot, ".pi", "runtime", "swarms");
+  if (!fs.existsSync(swarmsRoot)) return null;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(swarmsRoot, { withFileTypes: true });
+  } catch {
+    // catch-ok: 无法读取 swarms 目录时退回无外部 Hub
+    return null;
+  }
+  const candidates = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(".hub-cli-")) continue;
+    const candidateDir = path.join(swarmsRoot, entry.name);
+    for (const fileName of ["hub.state.json", "state.json"]) {
+      const stateFile = path.join(candidateDir, fileName);
+      if (!fs.existsSync(stateFile)) continue;
+      try {
+        const stat = fs.statSync(stateFile);
+        const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+        if (parsed?.pid !== undefined && !isPidAlive(Number(parsed.pid))) continue;
+        candidates.push({ dir: candidateDir, mtimeMs: stat.mtimeMs });
+        break;
+      } catch {
+        // catch-ok: 忽略损坏或写入瞬态的 Hub 状态文件
+      }
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const item of candidates) {
+    const conn = await probeHubStateDir(item.dir);
+    if (conn) return conn;
+  }
+  return null;
+}
 
 function cleanTempStateDir(dirPath) {
   try {
@@ -45,25 +189,18 @@ export function createSwarmClient({
     load: async () => {
       const explicitStateDir = stateDir || process.env.EQUAXIS_HUB_STATE_DIR?.trim() || undefined;
       if (preferExternal) {
-        const probeManager = createHubDaemonManager({ stateDir: explicitStateDir });
-        const probe = await probeManager.status().catch(() => null);
-
-        if (probe?.running && probe?.reachable && probe?.port) {
-          const token = probeManager.readToken();
-          if (token) {
-            return {
-              mode: "external",
-              host: probe.host || "127.0.0.1",
-              port: probe.port,
-              token,
-              stateDir: probeManager.stateDir
-            };
-          }
+        const externalConn = await probeHubStateDir(explicitStateDir);
+        if (externalConn) return externalConn;
+        if (!explicitStateDir) {
+          const projectConn = await discoverProjectLocalHub(resolvedRoot);
+          if (projectConn) return projectConn;
         }
       }
 
       if (!autoStartInProcess) {
-        throw new Error("No running Equaxis Hub daemon found and autoStartInProcess is disabled");
+        const err = new Error("No running Equaxis Hub daemon found and autoStartInProcess is disabled");
+        err.code = "ENO_ACTIVE_HUB";
+        throw err;
       }
 
       // 纯 CLI 独立拉起时使用隔离状态目录，防止与未就绪全局锁冲突；并通过环境变量透传给子 Worker
@@ -104,17 +241,35 @@ export function createSwarmClient({
   });
 
   async function callHub(method, reqPath, body = undefined, timeoutMs = 30_000, signal = undefined) {
-    const conn = await service.ensure();
-    const res = await requestJson({
-      host: conn.host,
-      port: conn.port,
-      method,
-      reqPath,
-      token: conn.token,
-      body,
-      timeoutMs,
-      signal
-    });
+    let conn = await service.ensure();
+    let res;
+    try {
+      res = await requestJson({
+        host: conn.host,
+        port: conn.port,
+        method,
+        reqPath,
+        token: conn.token,
+        body,
+        timeoutMs,
+        signal
+      });
+    } catch (err) {
+      if (!isNetworkDisconnectError(err, signal)) throw err;
+      // 外部 Hub 端口断连后重置服务，尝试重新发现或拉起并重试一次
+      await service.dispose().catch(() => null);
+      conn = await service.ensure();
+      res = await requestJson({
+        host: conn.host,
+        port: conn.port,
+        method,
+        reqPath,
+        token: conn.token,
+        body,
+        timeoutMs,
+        signal
+      });
+    }
     if (res.status < 200 || res.status >= 300 || !res.json?.ok) {
       const baseMsg = res.json?.error || `Hub swarm request failed (${method} ${reqPath}, HTTP ${res.status})`;
       const diag = res.json?.diagnostic && typeof res.json.diagnostic === "object" ? res.json.diagnostic : null;

@@ -18,7 +18,11 @@ interface RawSwarmClient {
 }
 
 interface SwarmClientModule {
-  createSwarmClient: (opts: { projectRoot: string; autoStartInProcess?: boolean }) => RawSwarmClient;
+  createSwarmClient: (opts: { projectRoot: string; preferExternal?: boolean; autoStartInProcess?: boolean }) => RawSwarmClient;
+  isNoActiveHubError?: (err: unknown) => boolean;
+  readSwarmListFromDisk?: (projectRoot: string) => { swarms?: unknown[] };
+  readSwarmOverviewFromDisk?: (projectRoot: string, swarmId: string) => { overview?: unknown };
+  readSwarmBoardFromDisk?: (projectRoot: string, params: Record<string, unknown>) => { messages?: unknown[]; headSeq?: number };
 }
 
 interface CheckpointManagerModule {
@@ -54,6 +58,45 @@ async function getSwarmClient(ctx: SwarmOpsContext, projectRoot: string): Promis
   const client = mod.createSwarmClient({ projectRoot, autoStartInProcess: true });
   ctx.clientPool.set(key, client);
   return client;
+}
+
+function isMissingHubError(mod: SwarmClientModule | null, err: unknown): boolean {
+  if (mod?.isNoActiveHubError?.(err)) return true;
+  const e = err as { code?: unknown; cause?: { code?: unknown } } | null;
+  return e?.code === "ENO_ACTIVE_HUB" || e?.cause?.code === "ENO_ACTIVE_HUB";
+}
+
+/**
+ * 只读查询 Swarm 状态：先复用到已有/同项目运行中 Hub，若无任何活跃 Hub 则直接回退只读磁盘文件，绝不拉起多余 `.hub-cli-*` 进程或写入伪造目录。
+ */
+async function runReadOnlySwarmQuery<T>(
+  ctx: SwarmOpsContext,
+  projectRoot: string,
+  queryFn: (client: RawSwarmClient) => Promise<T>,
+  diskFallbackFn: (mod: SwarmClientModule) => T | Promise<T>
+): Promise<T> {
+  const key = poolKey(projectRoot);
+  const existing = ctx.clientPool.get(key);
+  if (existing) {
+    return await queryFn(existing);
+  }
+
+  const mod = await importRepoModule<SwarmClientModule>("src/swarm/swarm-client.mjs", ctx.repoRoot);
+  const probe = mod.createSwarmClient({ projectRoot, autoStartInProcess: false });
+  try {
+    return await queryFn(probe);
+  } catch (err) {
+    if (isMissingHubError(mod, err)) {
+      return await diskFallbackFn(mod);
+    }
+    throw err;
+  } finally {
+    try {
+      await probe.dispose();
+    } catch {
+      // catch-ok: 无状态只读探测客户端退出清理失败时安全忽略
+    }
+  }
 }
 
 function normalizeOverview(raw: unknown, fallbackCwd: string): P.SwarmOverviewSnapshot | null {
@@ -149,8 +192,12 @@ export async function swarmListOperation(
   params?: SwarmRpcSchema["swarmList"]["params"]
 ): Promise<SwarmRpcSchema["swarmList"]["result"]> {
   const cwd = resolveProjectRoot(ctx, params?.cwd);
-  const client = await getSwarmClient(ctx, cwd);
-  const res = await client.listSwarms();
+  const res = await runReadOnlySwarmQuery(
+    ctx,
+    cwd,
+    (client) => client.listSwarms(),
+    (mod) => mod.readSwarmListFromDisk?.(cwd) ?? { swarms: [] }
+  );
   const swarms = (Array.isArray(res?.swarms) ? res.swarms : [])
     .map((item) => normalizeOverview(item, cwd))
     .filter((item): item is P.SwarmOverviewSnapshot => Boolean(item));
@@ -162,8 +209,13 @@ export async function swarmOverviewOperation(
   params: SwarmRpcSchema["swarmOverview"]["params"]
 ): Promise<SwarmRpcSchema["swarmOverview"]["result"]> {
   const cwd = resolveProjectRoot(ctx, params?.cwd);
-  const client = await getSwarmClient(ctx, cwd);
-  const res = await client.overview(params?.swarmId || "default");
+  const swarmId = params?.swarmId || "default";
+  const res = await runReadOnlySwarmQuery(
+    ctx,
+    cwd,
+    (client) => client.overview(swarmId),
+    (mod) => mod.readSwarmOverviewFromDisk?.(cwd, swarmId) ?? { overview: null }
+  );
   return { ok: true, overview: normalizeOverview(res?.overview, cwd) };
 }
 
@@ -172,17 +224,24 @@ export async function swarmBoardReadOperation(
   params: SwarmRpcSchema["swarmBoardRead"]["params"]
 ): Promise<SwarmRpcSchema["swarmBoardRead"]["result"]> {
   const cwd = resolveProjectRoot(ctx, params?.cwd);
-  const client = await getSwarmClient(ctx, cwd);
-  const res = await client.readBoard({
-    swarmId: params?.swarmId || "default",
+  const swarmId = params?.swarmId || "default";
+  const readOpts = {
+    swarmId,
     ...(params?.since !== undefined ? { since: params.since } : {}),
     ...(params?.limit !== undefined ? { limit: params.limit } : {}),
     ...(params?.seqs ? { seqs: params.seqs } : {})
-  });
+  };
+  const res = await runReadOnlySwarmQuery(
+    ctx,
+    cwd,
+    (client) => client.readBoard(readOpts),
+    (mod) => mod.readSwarmBoardFromDisk?.(cwd, readOpts) ?? { messages: [], headSeq: 0 }
+  );
+  const rawHead = (res as { headSeq?: unknown; head?: unknown } | undefined)?.headSeq ?? (res as { head?: unknown } | undefined)?.head;
   return {
     ok: true,
     messages: (Array.isArray(res?.messages) ? res.messages : []) as P.SwarmBoardMessage[],
-    headSeq: typeof res?.headSeq === "number" ? res.headSeq : 0
+    headSeq: typeof rawHead === "number" ? rawHead : 0
   };
 }
 

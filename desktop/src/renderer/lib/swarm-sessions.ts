@@ -1,6 +1,35 @@
 import type { DesktopSessionInfo, SwarmWorkerCard } from "@shared/protocol";
 import { normalizeProjectPathKey } from "./sidebar-projects";
 
+export interface ResolveSwarmCwdState {
+  cwd?: string | null;
+  activeSessionCwd?: string | null;
+  activeSessionId?: string | null;
+  sessions?: readonly Pick<DesktopSessionInfo, "id" | "cwd">[];
+  swarmsById?: Record<string, { cwd?: string } | undefined>;
+  activeSwarmId?: string | null;
+}
+
+/**
+ * 解析 Swarm 协作的真实工作区目录：优先 Swarm 自身 cwd → 当前活跃会话 cwd → activeSessionCwd → 工作区 cwd。
+ * 防止未归属/临时会话或跨项目视图下错把 workspace root 传给 Swarm Hub 导致既有 Worker 被覆盖清空。
+ */
+export function resolveSwarmCwd(
+  state: ResolveSwarmCwdState,
+  swarmId?: string | null
+): string | undefined {
+  const targetId = (swarmId || state.activeSwarmId || "").trim();
+  const swarmCwd = targetId ? state.swarmsById?.[targetId]?.cwd?.trim() : "";
+  if (swarmCwd) return swarmCwd;
+  const sid = state.activeSessionId?.trim();
+  const matchedSessionCwd = sid ? state.sessions?.find((s) => s.id === sid)?.cwd?.trim() : "";
+  if (matchedSessionCwd) return matchedSessionCwd;
+  const sessionCwd = state.activeSessionCwd?.trim();
+  if (sessionCwd) return sessionCwd;
+  const wsCwd = state.cwd?.trim();
+  return wsCwd || undefined;
+}
+
 export interface ParsedSwarmWorkerSession {
   workerName: string;
   swarmId: string;

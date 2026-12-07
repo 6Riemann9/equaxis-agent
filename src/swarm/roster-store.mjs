@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { loadModelCatalog, teammateModelArgs } from "../model-slots.mjs";
-import { resolveSwarmDir, sanitizeSwarmId } from "./board-store.mjs";
+import { readFileStatKey, resolveSwarmDir, sanitizeSwarmId } from "./board-store.mjs";
 
 export const SWARM_WORKER_STATES = Object.freeze(["working", "waiting", "stopped", "killed"]);
 export const WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -193,61 +193,71 @@ export function createRosterStore({
   const planFile = path.join(dir, "plan.json");
   let roster = null;
   let plan = null;
+  let rosterStatKey = "";
+  let planStatKey = "";
 
   function load() {
-    if (!roster) {
-      const disk = readJsonSafe(rosterFile);
-      const now = new Date().toISOString();
-      roster = disk && typeof disk === "object" && disk.members
-        ? {
-            schemaVersion: 1,
-            swarmId: safeSwarmId,
-            title: String(disk.title ?? (title || `Swarm ${safeSwarmId}`)),
-            status: String(disk.status ?? "active"),
-            cwd: String(disk.cwd ?? resolvedRoot),
-            coordinatorSessionId: disk.coordinatorSessionId ?? null,
-            coordinatorSessionFile: disk.coordinatorSessionFile ?? null,
-            maxWorkers: Number.isInteger(disk.maxWorkers) ? disk.maxWorkers : maxWorkers,
-            maxDepth: Number.isInteger(disk.maxDepth) ? disk.maxDepth : maxDepth,
-            maxCostUsd: typeof disk.maxCostUsd === "number" && disk.maxCostUsd > 0 ? disk.maxCostUsd : maxCostUsd,
-            totalCostUsd: Number(disk.totalCostUsd ?? 0) || 0,
-            costBrakeTriggered: Boolean(disk.costBrakeTriggered),
-            createdAt: disk.createdAt ?? now,
-            updatedAt: disk.updatedAt ?? now,
-            members: { ...disk.members }
-          }
-        : {
-            schemaVersion: 1,
-            swarmId: safeSwarmId,
-            title: String(title || `Swarm ${safeSwarmId}`),
-            status: "active",
-            cwd: resolvedRoot,
-            coordinatorSessionId: null,
-            coordinatorSessionFile: null,
-            maxWorkers,
-            maxDepth,
-            maxCostUsd: typeof maxCostUsd === "number" && maxCostUsd > 0 ? maxCostUsd : null,
-            totalCostUsd: 0,
-            costBrakeTriggered: false,
-            createdAt: now,
-            updatedAt: now,
-            members: {
-              coordinator: createMemberRecord({ name: "coordinator", role: "coordinator", depth: 0, cwd: resolvedRoot, createdAt: now, updatedAt: now })
+    const nextRosterKey = readFileStatKey(rosterFile);
+    if (!roster || nextRosterKey !== rosterStatKey) {
+      const disk = nextRosterKey ? readJsonSafe(rosterFile) : null;
+      if (!roster || (disk && typeof disk === "object" && disk.members)) {
+        const now = new Date().toISOString();
+        roster = disk && typeof disk === "object" && disk.members
+          ? {
+              schemaVersion: 1,
+              swarmId: safeSwarmId,
+              title: String(disk.title ?? (title || `Swarm ${safeSwarmId}`)),
+              status: String(disk.status ?? "active"),
+              cwd: String(disk.cwd ?? resolvedRoot),
+              coordinatorSessionId: disk.coordinatorSessionId ?? null,
+              coordinatorSessionFile: disk.coordinatorSessionFile ?? null,
+              maxWorkers: Number.isInteger(disk.maxWorkers) ? disk.maxWorkers : maxWorkers,
+              maxDepth: Number.isInteger(disk.maxDepth) ? disk.maxDepth : maxDepth,
+              maxCostUsd: typeof disk.maxCostUsd === "number" && disk.maxCostUsd > 0 ? disk.maxCostUsd : maxCostUsd,
+              totalCostUsd: Number(disk.totalCostUsd ?? 0) || 0,
+              costBrakeTriggered: Boolean(disk.costBrakeTriggered),
+              createdAt: disk.createdAt ?? now,
+              updatedAt: disk.updatedAt ?? now,
+              members: { ...disk.members }
             }
-          };
+          : {
+              schemaVersion: 1,
+              swarmId: safeSwarmId,
+              title: String(title || `Swarm ${safeSwarmId}`),
+              status: "active",
+              cwd: resolvedRoot,
+              coordinatorSessionId: null,
+              coordinatorSessionFile: null,
+              maxWorkers,
+              maxDepth,
+              maxCostUsd: typeof maxCostUsd === "number" && maxCostUsd > 0 ? maxCostUsd : null,
+              totalCostUsd: 0,
+              costBrakeTriggered: false,
+              createdAt: now,
+              updatedAt: now,
+              members: {
+                coordinator: createMemberRecord({ name: "coordinator", role: "coordinator", depth: 0, cwd: resolvedRoot, createdAt: now, updatedAt: now })
+              }
+            };
+      }
+      rosterStatKey = nextRosterKey;
     }
-    if (!plan) {
-      const diskPlan = readJsonSafe(planFile);
-      plan = diskPlan && typeof diskPlan === "object"
-        ? {
-            schemaVersion: 1,
-            swarmId: safeSwarmId,
-            title: String(diskPlan.title ?? roster.title),
-            objective: typeof diskPlan.objective === "string" ? diskPlan.objective : "",
-            threads: normalizePlanThreads(diskPlan.threads),
-            updatedAt: diskPlan.updatedAt ?? roster.updatedAt
-          }
-        : { schemaVersion: 1, swarmId: safeSwarmId, title: roster.title, objective: "", threads: [], updatedAt: roster.updatedAt };
+    const nextPlanKey = readFileStatKey(planFile);
+    if (!plan || nextPlanKey !== planStatKey) {
+      const diskPlan = nextPlanKey ? readJsonSafe(planFile) : null;
+      if (!plan || (diskPlan && typeof diskPlan === "object")) {
+        plan = diskPlan && typeof diskPlan === "object"
+          ? {
+              schemaVersion: 1,
+              swarmId: safeSwarmId,
+              title: String(diskPlan.title ?? roster.title),
+              objective: typeof diskPlan.objective === "string" ? diskPlan.objective : "",
+              threads: normalizePlanThreads(diskPlan.threads),
+              updatedAt: diskPlan.updatedAt ?? roster.updatedAt
+            }
+          : { schemaVersion: 1, swarmId: safeSwarmId, title: roster.title, objective: "", threads: [], updatedAt: roster.updatedAt };
+      }
+      planStatKey = nextPlanKey;
     }
     return { roster, plan };
   }
@@ -256,6 +266,7 @@ export function createRosterStore({
     load();
     roster.updatedAt = new Date().toISOString();
     atomicWriteJson(rosterFile, roster);
+    rosterStatKey = readFileStatKey(rosterFile);
     return roster;
   }
 
@@ -263,6 +274,7 @@ export function createRosterStore({
     load();
     plan.updatedAt = new Date().toISOString();
     atomicWriteJson(planFile, plan);
+    planStatKey = readFileStatKey(planFile);
     return plan;
   }
 
@@ -457,11 +469,15 @@ export function createRosterStore({
     return {
       kind: "swarm.update",
       swarmId: overview.swarmId,
+      cwd: overview.cwd,
       title: overview.title,
       status: overview.status,
+      ...(typeof overview.totalCostUsd === "number" ? { totalCostUsd: overview.totalCostUsd } : {}),
+      ...(typeof overview.maxCostUsd === "number" ? { budgetUsd: overview.maxCostUsd } : {}),
       workers: overview.workers.map((w) => ({
         name: w.name,
         state: w.state,
+        ...(w.sessionId ? { sessionId: w.sessionId } : {}),
         ...(w.model ? { model: w.model } : {}),
         ...(w.workspace ? { workspace: w.workspace } : {}),
         ...(w.taskSummary ? { taskSummary: summarizeTaskText(w.taskSummary) } : {}),

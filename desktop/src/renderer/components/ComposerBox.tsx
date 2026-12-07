@@ -9,6 +9,7 @@ import {
   type ComposerAttachment
 } from "../lib/composer-attachments";
 import { createTranslator, type Locale, useT } from "../lib/i18n";
+import { resolveSwarmCwd } from "../lib/swarm-sessions";
 import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
 import type { SessionSlice } from "../store/slices/types";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
@@ -484,7 +485,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         setComposerDraft, setAttachments, setAttachmentErrors, setSubmitError,
         closeMenus: () => { setAtState((p) => ({ ...p, open: false })); setSlashState((p) => ({ ...p, open: false })); setOpenMenu(null); },
         sendPrompt, enqueuePrompt, compactSession, setPermissionMode,
-        openSwarmPane: () => { const st = useDesktopStore.getState(); st.setTopMode("code"); st.openPane("swarm"); void st.loadSwarmsList(st.cwd || undefined); },
+        openSwarmPane: () => { const st = useDesktopStore.getState(); st.setTopMode("code"); st.openPane("swarm"); void st.loadSwarmsList(resolveSwarmCwd(st)); },
         readPermissionNotice: () => useDesktopStore.getState().permissionNotice,
         onSubmitted
       });

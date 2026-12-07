@@ -3,6 +3,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Type } from "typebox";
 import { WORKSPACE_EVENT_STATUS_KEY, encodeWorkspaceEvent } from "#protocol/workspace-events";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+import { readDesktopPermissionMode } from "../../src/harness/permission-cli.mjs";
 import { disposeLazyServices } from "../../src/lazy-lifecycle.mjs";
 import { createSwarmClient } from "../../src/swarm/swarm-client.mjs";
 
@@ -11,6 +12,7 @@ const SWARM_OWNER = "equaxis-swarm-extension";
 interface SwarmWorkerView {
   name: string;
   state: "working" | "waiting" | "stopped" | "killed";
+  sessionId?: string | null;
   modelLabel?: string | null;
   model?: { provider?: string; modelId?: string } | null;
   workspaceMode?: string | null;
@@ -20,27 +22,44 @@ interface SwarmWorkerView {
 
 interface SwarmOverviewView {
   swarmId: string;
+  cwd?: string | null;
   title?: string | null;
+  headSeq?: number;
+  totalCostUsd?: number;
+  maxCostUsd?: number | null;
+  budgetUsd?: number | null;
   costBrakeTriggered?: boolean;
   workers?: SwarmWorkerView[];
 }
 
-function buildSwarmUpdatePayload(overview: SwarmOverviewView) {
+function buildSwarmUpdatePayload(overview: SwarmOverviewView, fallbackCwd?: string) {
   const workers = Array.isArray(overview.workers)
     ? overview.workers.map((w) => ({
         name: w.name,
         state: w.state,
+        ...(w.sessionId ? { sessionId: w.sessionId } : {}),
         ...(w.modelLabel ? { model: w.modelLabel } : w.model?.modelId ? { model: w.model.modelId } : {}),
         ...(w.workspaceMode ? { workspace: w.workspaceMode } : {}),
         ...(w.taskSummary ? { taskSummary: w.taskSummary.slice(0, 256) } : {}),
         ...(w.updatedAt ? { updatedAt: w.updatedAt } : {})
       }))
     : [];
+  const cwd = (typeof overview.cwd === "string" && overview.cwd.trim()) || fallbackCwd || undefined;
+  const budgetUsd =
+    typeof overview.budgetUsd === "number"
+      ? overview.budgetUsd
+      : typeof overview.maxCostUsd === "number"
+        ? overview.maxCostUsd
+        : undefined;
   return {
     kind: "swarm.update" as const,
     swarmId: overview.swarmId || "default",
+    ...(cwd ? { cwd } : {}),
     ...(overview.title ? { title: overview.title } : {}),
     ...(overview.costBrakeTriggered ? { status: "paused" } : {}),
+    ...(typeof overview.headSeq === "number" ? { headSeq: overview.headSeq } : {}),
+    ...(typeof overview.totalCostUsd === "number" ? { totalCostUsd: overview.totalCostUsd } : {}),
+    ...(typeof budgetUsd === "number" ? { budgetUsd } : {}),
     workers
   };
 }
@@ -85,7 +104,8 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
 
   function broadcastOverview(ctx: ExtensionContext | undefined, overview: SwarmOverviewView | undefined): void {
     if (!overview) return;
-    emitStatusEvent(ctx, buildSwarmUpdatePayload(overview));
+    const fallbackCwd = ctx?.cwd ? path.resolve(ctx.cwd) : clientRoot || services.paths.workspace;
+    emitStatusEvent(ctx, buildSwarmUpdatePayload(overview, fallbackCwd));
   }
 
   function broadcastBoardMessage(
@@ -166,6 +186,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
           const callerSessionId = ctx.sessionManager?.getSessionId?.() ?? undefined;
           const callerSessionFile = ctx.sessionManager?.getSessionFile?.() ?? undefined;
           const callerModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+          const callerPermissionMode = readDesktopPermissionMode() ?? undefined;
           const activeSpan =
             services.telemetry?.getActiveSpan?.("active-turn") ??
             services.telemetry?.getActiveSpan?.("turn") ??
@@ -181,6 +202,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             callerSessionId,
             callerSessionFile,
             callerModel,
+            ...(callerPermissionMode ? { callerPermissionMode } : {}),
             sourceSessionFile: params.fork === "coordinator" ? callerSessionFile : undefined,
             name: params.name,
             brief: params.brief,
