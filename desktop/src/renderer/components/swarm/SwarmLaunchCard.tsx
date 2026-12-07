@@ -2,7 +2,7 @@ import React from "react";
 import { ArrowLeft, LayoutGrid } from "lucide-react";
 import type { DesktopSessionInfo, ToolExecutionCard } from "@shared/protocol";
 import { useT, type Locale } from "../../lib/i18n";
-import type { ParsedSwarmWorkerSession } from "../../lib/swarm-sessions";
+import { resolveSwarmCwd, type ParsedSwarmWorkerSession } from "../../lib/swarm-sessions";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
@@ -36,7 +36,7 @@ function openSwarmOverviewPane(swarmId: string): void {
   st.setTopMode("code");
   st.setActiveSwarmId(swarmId || null);
   st.openPane("swarm");
-  void st.loadSwarmOverview(swarmId, st.cwd || undefined);
+  void st.loadSwarmOverview(swarmId, resolveSwarmCwd(st, swarmId));
 }
 
 function resolveLaunchLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {

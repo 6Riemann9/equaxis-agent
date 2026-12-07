@@ -303,6 +303,14 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     saveState(); updateStatus(ctx);
   });
 
+  const applyActivePermMode = (nextMode: string | null) => {
+    if (nextMode) {
+      process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = nextMode;
+    }
+    permMode.set(nextMode);
+    permMode.sync();
+  };
+
   pi.on("agent_end", async (event, ctx) => {
     const activePerm = permMode.sync();
     const endAborted = runCtl.isRunAborted() || (Array.isArray(event?.messages) && (event.messages.at(-1) as { stopReason?: string } | undefined)?.stopReason === "aborted");
@@ -310,7 +318,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       state.mission.status = endAborted ? "aborted" : state.mission.lastOutcome === "failed" ? "failed" : state.mission.lastOutcome === "blocked" ? "blocked" : "completed";
     }
     trace(ctx, "agent_end", { kind: "lifecycle", evaluation: buildEvalSnapshot(state), mission: state.mission, ...(activePerm ? { permissionMode: activePerm } : {}) });
-    await handlePlanModeAgentEnd({ ctx, activeMode: activePerm, sandboxed: detectCurrentSandbox(), baseConfig: config, setActiveMode: permMode.set, trace, updateStatus });
+    await handlePlanModeAgentEnd({ ctx, activeMode: activePerm, sandboxed: detectCurrentSandbox(), baseConfig: config, setActiveMode: applyActivePermMode, trace, updateStatus });
     resetRun();
   });
 
@@ -335,5 +343,5 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   pi.on("session_before_fork", async (event, ctx) => requestSessionForkApproval({ event, ctx, config, state, trace }));
 
   registerHarnessCommands(pi, { getState: () => state, getConfig: () => config, getTraceFile: () => traceFile, getTelemetry: () => services.telemetry, getWorkspace: () => services.paths.workspace, saveState, trace, updateStatus });
-  registerPermissionModeCommand(pi, { getActiveMode: permMode.sync, setActiveMode: permMode.set, getConfig: () => config, isSandboxed: detectCurrentSandbox, getState: () => state, trace, updateStatus });
+  registerPermissionModeCommand(pi, { getActiveMode: permMode.sync, setActiveMode: applyActivePermMode, getConfig: () => config, isSandboxed: detectCurrentSandbox, getState: () => state, trace, updateStatus });
 }

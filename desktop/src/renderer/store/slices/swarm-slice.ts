@@ -1,6 +1,7 @@
 import type { EquaxisDesktopApi, SwarmBoardMessage, SwarmOverviewSnapshot } from "@shared/protocol";
 import type { SwarmRpcSchema } from "@shared/rpc/domains/swarm";
 import { getDesktopClient } from "../../lib/client";
+import { resolveSwarmCwd } from "../../lib/swarm-sessions";
 import type { DesktopSliceCreator, SwarmSlice } from "./types";
 
 /** 局部扩展桌面 API 类型：在 `registry.ts` 统一注册前保持独立分支 `typecheck` 通过 */
@@ -103,7 +104,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmList !== "function") return Object.values(get().swarmsById);
       return await safeExec("loadSwarmsList", async () => {
-        const res = await api.swarmList!({ cwd: cwdOverride ?? get().cwd });
+        const res = await api.swarmList!({ cwd: cwdOverride ?? resolveSwarmCwd(get()) });
         if (res?.ok && Array.isArray(res.swarms)) {
           for (const item of res.swarms) get().applySwarmUpdate(item);
           return res.swarms;
@@ -119,7 +120,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmOverview !== "function") return get().swarmsById[cleanId] ?? null;
       return await safeExec("loadSwarmOverview", async () => {
-        const res = await api.swarmOverview!({ swarmId: cleanId, cwd: cwdOverride ?? get().cwd });
+        const res = await api.swarmOverview!({ swarmId: cleanId, cwd: cwdOverride ?? resolveSwarmCwd(get(), cleanId) });
         if (res?.ok && res.overview) {
           get().applySwarmUpdate(res.overview);
           return get().swarmsById[cleanId] ?? res.overview;
@@ -136,7 +137,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmPost === "function") {
         return await safeExec("postSwarmMessage", async () => {
-          const res = await api.swarmPost!({ swarmId: cleanId, cwd: cwd ?? get().cwd, text: cleanText, agent, msgKind: "human" });
+          const res = await api.swarmPost!({ swarmId: cleanId, cwd: cwd ?? resolveSwarmCwd(get(), cleanId), text: cleanText, agent, msgKind: "human" });
           if (res?.ok && res.message) {
             get().appendSwarmBoardMessage(cleanId, res.message);
             return res.message;
@@ -159,7 +160,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmSwitchModel === "function") {
         return await safeExec("switchSwarmWorkerModel", async () => {
-          const res = await api.swarmSwitchModel!({ swarmId, cwd: cwd ?? get().cwd, name: workerName, workerName, model });
+          const res = await api.swarmSwitchModel!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName, model });
           if (res?.ok && res.overview) {
             get().applySwarmUpdate(res.overview);
             return get().swarmsById[swarmId] ?? res.overview;
@@ -192,7 +193,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
         return { ok: true };
       }
       return await safeExec<{ ok: boolean; error?: string; blockedByDirty?: boolean }>("killSwarmWorker", async () => {
-        const res = await api.swarmKillWorker!({ swarmId, cwd: cwd ?? get().cwd, name: workerName, workerName, force });
+        const res = await api.swarmKillWorker!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName, force });
         if (res?.overview) get().applySwarmUpdate(res.overview);
         if (!res?.ok && res?.error) set({ swarmError: res.error });
         return { ok: Boolean(res?.ok), blockedByDirty: res?.blockedByDirty, error: res?.error };
@@ -203,7 +204,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmWorktreeDiff !== "function") return null;
       return await safeExec("loadSwarmWorktreeDiff", async () => {
-        const diff = await api.swarmWorktreeDiff!({ swarmId, cwd: cwd ?? get().cwd, name: workerName, workerName });
+        const diff = await api.swarmWorktreeDiff!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName });
         set({ selectedWorkerDiff: diff });
         if (!diff.ok && diff.error) set({ swarmError: diff.error });
         return diff;
@@ -214,7 +215,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmWorktreeMerge !== "function") return null;
       return await safeExec("mergeSwarmWorktree", async () => {
-        const res = await api.swarmWorktreeMerge!({ swarmId, cwd: cwd ?? get().cwd, name: workerName, workerName, targetBranch, dryRun });
+        const res = await api.swarmWorktreeMerge!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName, targetBranch, dryRun });
         if (res?.ok && res.merged) {
           await get().loadSwarmOverview(swarmId, cwd);
         } else if (res?.error) {

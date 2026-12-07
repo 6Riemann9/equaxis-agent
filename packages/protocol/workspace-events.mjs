@@ -127,10 +127,23 @@ function normalizeTodoSnapshot(raw, errors) {
   return { graph: { schemaVersion: 1, sessionId, ...(objective ? { objective } : {}), ...(focus ? { focus } : {}), items, revision, updatedAt } };
 }
 
+function readOptionalNonNegNum(val, field, errors, intOnly = false) {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || (intOnly && !Number.isInteger(val))) {
+    errors.push(`${field} must be a non-negative ${intOnly ? "integer" : "number"}`);
+    return undefined;
+  }
+  return val;
+}
+
 function normalizeSwarmUpdate(raw, errors) {
   const swarmId = readStr(raw, "swarmId", MAX_ID_LEN, errors, { required: true });
+  const cwd = readStr(raw, "cwd", 512, errors);
   const title = readStr(raw, "title", MAX_LABEL_LEN, errors);
   const status = readStr(raw, "status", 64, errors);
+  const headSeq = readOptionalNonNegNum(raw.headSeq, "headSeq", errors, true);
+  const totalCostUsd = readOptionalNonNegNum(raw.totalCostUsd, "totalCostUsd", errors);
+  const budgetUsd = readOptionalNonNegNum(raw.budgetUsd ?? raw.maxCostUsd, "budgetUsd", errors);
   if (raw.workers !== undefined && !Array.isArray(raw.workers)) return (errors.push("workers must be an array"), null);
   const workers = [];
   for (let i = 0; i < Math.min((raw.workers ?? []).length, MAX_ITEMS); i += 1) {
@@ -139,13 +152,31 @@ function normalizeSwarmUpdate(raw, errors) {
     const name = readStr(w, "name", 64, errors, { required: true });
     const state = typeof w.state === "string" ? w.state.trim() : "";
     if (!VALID_WORKER_STATES.has(state)) errors.push(`workers[${i}].state is invalid`);
+    const sessionId = readStr(w, "sessionId", MAX_ID_LEN, errors);
     const model = readStr(w, "model", MAX_ID_LEN, errors);
     const workspace = readStr(w, "workspace", MAX_LABEL_LEN, errors);
     const taskSummary = readStr(w, "taskSummary", MAX_LABEL_LEN, errors);
     const updatedAt = w.updatedAt !== undefined ? readTimestamp(w.updatedAt, undefined, `workers[${i}].updatedAt`, errors) : undefined;
-    workers.push({ name, state, ...(model ? { model } : {}), ...(workspace ? { workspace } : {}), ...(taskSummary ? { taskSummary } : {}), ...(updatedAt ? { updatedAt } : {}) });
+    workers.push({
+      name,
+      state,
+      ...(sessionId ? { sessionId } : {}),
+      ...(model ? { model } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(taskSummary ? { taskSummary } : {}),
+      ...(updatedAt ? { updatedAt } : {})
+    });
   }
-  return { swarmId, ...(title ? { title } : {}), ...(status ? { status } : {}), workers };
+  return {
+    swarmId,
+    ...(cwd ? { cwd } : {}),
+    ...(title ? { title } : {}),
+    ...(status ? { status } : {}),
+    ...(headSeq !== undefined ? { headSeq } : {}),
+    ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+    workers
+  };
 }
 
 function normalizeSwarmBoardMessage(raw, errors) {

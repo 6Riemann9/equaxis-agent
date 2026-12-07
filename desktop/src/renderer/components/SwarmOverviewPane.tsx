@@ -9,7 +9,7 @@ import type {
 } from "@shared/protocol";
 import { useT, type Locale } from "../lib/i18n";
 import { getDesktopClient } from "../lib/client";
-import { findSessionForSwarmWorker } from "../lib/swarm-sessions";
+import { findSessionForSwarmWorker, resolveSwarmCwd } from "../lib/swarm-sessions";
 import type { TaskGraphInput } from "../lib/task-tree-model";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { SwarmBoardFeed } from "./swarm/SwarmBoardFeed";
@@ -45,6 +45,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
 }) => {
   const storeLocale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
+  const activeSessionCwd = useDesktopStore((s) => s.activeSessionCwd);
   const models = useDesktopStore((s) => s.models);
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
@@ -93,6 +94,8 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     overviewProp !== undefined
       ? overviewProp
       : (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? swarmList[0] ?? null;
+  const listSwarmCwd = resolveSwarmCwd({ cwd, activeSessionCwd, activeSessionId, sessions, swarmsById, activeSwarmId });
+  const actionSwarmCwd = activeSwarm?.cwd || listSwarmCwd;
 
   const activeDiff = diffProp !== undefined ? diffProp : selectedWorkerDiff;
   const targetTodoSessionId = activeSwarm?.sessionId || activeSessionId || null;
@@ -105,26 +108,26 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
 
   useEffect(() => {
     if (overviewProp !== undefined) return;
-    if (swarmList.length === 0) void loadSwarmsList(cwd || undefined);
-  }, [cwd, loadSwarmsList, overviewProp, swarmList.length]);
+    if (swarmList.length === 0) void loadSwarmsList(listSwarmCwd);
+  }, [listSwarmCwd, loadSwarmsList, overviewProp, swarmList.length]);
 
   useEffect(() => {
     if (overviewProp !== undefined || taskGraphProp !== undefined || viewTab !== "timeline") return;
     if (targetTodoSessionId && !(targetTodoSessionId in taskGraphsBySession)) {
-      void loadSessionTasks(targetTodoSessionId, cwd || undefined);
+      void loadSessionTasks(targetTodoSessionId, actionSwarmCwd);
     }
-  }, [cwd, loadSessionTasks, overviewProp, targetTodoSessionId, taskGraphProp, taskGraphsBySession, viewTab]);
+  }, [actionSwarmCwd, loadSessionTasks, overviewProp, targetTodoSessionId, taskGraphProp, taskGraphsBySession, viewTab]);
 
   const handleRefresh = async () => {
-    if (activeSwarm?.swarmId) await loadSwarmOverview(activeSwarm.swarmId, cwd || undefined);
-    else await loadSwarmsList(cwd || undefined);
+    if (activeSwarm?.swarmId) await loadSwarmOverview(activeSwarm.swarmId, actionSwarmCwd);
+    else await loadSwarmsList(listSwarmCwd);
   };
 
   const handleSwitchModel = async (workerName: string, model: string) => {
     if (!activeSwarm) return;
     setSwitchingWorker(workerName);
     try {
-      await switchSwarmWorkerModel({ swarmId: activeSwarm.swarmId, workerName, model, cwd: cwd || undefined });
+      await switchSwarmWorkerModel({ swarmId: activeSwarm.swarmId, workerName, model, cwd: actionSwarmCwd });
     } finally {
       setSwitchingWorker(null);
     }
@@ -134,7 +137,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     if (!activeSwarm) return;
     setKillingWorker(workerName);
     try {
-      const res = await killSwarmWorker({ swarmId: activeSwarm.swarmId, workerName, force, cwd: cwd || undefined });
+      const res = await killSwarmWorker({ swarmId: activeSwarm.swarmId, workerName, force, cwd: actionSwarmCwd });
       if (res.blockedByDirty) setDirtyKillWarnWorker(workerName);
       else if (res.ok) setDirtyKillWarnWorker((prev) => (prev === workerName ? null : prev));
     } finally {
@@ -147,7 +150,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     setMergeResult(null);
     setDiffLoading(true);
     try {
-      await loadSwarmWorktreeDiff({ swarmId: activeSwarm.swarmId, workerName, cwd: cwd || undefined });
+      await loadSwarmWorktreeDiff({ swarmId: activeSwarm.swarmId, workerName, cwd: actionSwarmCwd });
     } finally {
       setDiffLoading(false);
     }
@@ -157,7 +160,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     if (!activeSwarm) return;
     setMerging(true);
     try {
-      const res = await mergeSwarmWorktree({ swarmId: activeSwarm.swarmId, workerName, dryRun, cwd: cwd || undefined });
+      const res = await mergeSwarmWorktree({ swarmId: activeSwarm.swarmId, workerName, dryRun, cwd: actionSwarmCwd });
       setMergeResult(res);
       if (res?.merged) setDirtyKillWarnWorker((prev) => (prev === workerName ? null : prev));
     } finally {
@@ -169,7 +172,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     if (!activeSwarm) return;
     setSendingBoard(true);
     try {
-      const posted = await postSwarmMessage({ swarmId: activeSwarm.swarmId, text, agent: "human", cwd: cwd || undefined });
+      const posted = await postSwarmMessage({ swarmId: activeSwarm.swarmId, text, agent: "human", cwd: actionSwarmCwd });
       if (posted) setBoardDraft("");
     } finally {
       setSendingBoard(false);
@@ -204,7 +207,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     if (!targetSessionId) return;
     await opener({
       sessionId: targetSessionId,
-      projectRoot: target?.cwd || worker.worktreePath || cwd || undefined,
+      projectRoot: target?.cwd || worker.worktreePath || actionSwarmCwd,
       compact: true
     });
   };
