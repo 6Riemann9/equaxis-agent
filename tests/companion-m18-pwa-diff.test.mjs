@@ -139,7 +139,7 @@ test("m18-7 notify audit: retries, URL/secret redaction, hash-chain verification
       COMPANION_TELEGRAM_CHAT_ID: "42"
     },
     fetchImpl: async (url, init) => {
-      if (String(url).includes("api.telegram.org")) {
+      if (new URL(String(url)).hostname === "api.telegram.org") {
         throw new Error(`telegram failed for ${url} with token ${tgToken}`);
       }
       attempts += 1;

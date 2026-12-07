@@ -98,7 +98,10 @@ function collectLocalImports(entryFiles, baseDir) {
       if (pattern === specifier) return path.join(baseDir, target);
       if (pattern.endsWith("/*") && specifier.startsWith(pattern.slice(0, -1))) {
         const rest = specifier.slice(pattern.length - 1);
-        return path.join(baseDir, target.replace("*", rest));
+        const starIdx = target.indexOf("*");
+        const resolvedTarget =
+          starIdx === -1 ? target : `${target.slice(0, starIdx)}${rest}${target.slice(starIdx + 1)}`;
+        return path.join(baseDir, resolvedTarget);
       }
     }
     return null;

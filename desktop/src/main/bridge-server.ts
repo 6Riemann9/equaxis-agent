@@ -271,9 +271,10 @@ export async function startDesktopBridgeServer(
 
       sendJson(res, 405, { ok: false, error: "Method not allowed" });
     } catch (err) {
+      console.warn("[bridge-server] Unhandled HTTP request error:", err);
       sendJson(res, 500, {
         ok: false,
-        error: err instanceof Error ? err.message : String(err)
+        error: "Internal server error"
       });
     }
   });

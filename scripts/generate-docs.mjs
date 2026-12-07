@@ -44,6 +44,7 @@ async function importRepoModule(repoRoot, relPath) {
 
 function escapeCell(text) {
   return String(text ?? "")
+    .replace(/\\/g, "\\\\")
     .replace(/\r?\n+/g, " ")
     .replace(/\|/g, "\\|")
     .trim();

@@ -52,7 +52,12 @@ function toDosDateTime(date: Date): { dosTime: number; dosDate: number } {
 }
 
 function sanitizeZipEntryName(name: string): string {
-  return String(name ?? "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\.\.\//g, "") || "entry.txt";
+  const segments = String(name ?? "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+  return segments.join("/") || "entry.txt";
 }
 
 export function buildPkzipArchive(entries: ZipArchiveEntryInput[]): Buffer {

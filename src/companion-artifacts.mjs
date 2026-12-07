@@ -344,7 +344,8 @@ export function artifactDiff({ rootDir, taskId, workspace, relPath }) {
     }
     afterText = fs.readFileSync(absolute, "utf8");
   } catch (error) {
-    return { ok: false, error: String(error?.message ?? error) };
+    const code = error && typeof error === "object" && "code" in error ? error.code : "";
+    return { ok: false, error: code === "ENOENT" ? "artifact is gone" : "failed to read artifact" };
   }
   const baselinePath = resolveContainedPath(readBaselineDir(rootDir, taskId), relPath);
   let beforeText = "";

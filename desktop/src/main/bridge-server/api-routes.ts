@@ -234,9 +234,10 @@ export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Prom
     try {
       body = await readJsonBody(req);
     } catch (err) {
+      console.warn("[bridge-server] Invalid RPC JSON body:", err instanceof Error ? err.message : "parse error");
       sendJson(res, 400, {
         ok: false,
-        error: err instanceof Error ? err.message : "Invalid JSON request body"
+        error: "Invalid JSON request body"
       });
       return true;
     }
@@ -251,9 +252,21 @@ export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Prom
       const result = await runtime.invokeRpc(method, body.params);
       sendJson(res, 200, { ok: true, result });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const status = message.startsWith("Unknown RPC method:") ? 404 : 500;
-      sendJson(res, status, { ok: false, error: message });
+      const rawMessage = err instanceof Error ? err.message : "";
+      const isUnknownMethod = rawMessage.startsWith("Unknown RPC method:");
+      console.warn("[bridge-server] RPC invocation failed:", err);
+      const status = isUnknownMethod ? 404 : 500;
+      const safeError = isUnknownMethod
+        ? "Unknown RPC method"
+        : /Unauthorized workspace/i.test(rawMessage)
+          ? "Unauthorized workspace path"
+          : /outside authorized/i.test(rawMessage)
+            ? "Target path is outside authorized workspace"
+            : "RPC invocation failed";
+      sendJson(res, status, {
+        ok: false,
+        error: safeError
+      });
     }
     return true;
   }

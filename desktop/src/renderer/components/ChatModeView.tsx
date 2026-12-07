@@ -9,7 +9,7 @@ import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
 import { normalizeLocale, type Locale, useT } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
-import { getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
+import { createFallbackGreetingSeed, getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatMarkdownContent } from "./ChatMarkdownContent";
@@ -212,7 +212,7 @@ export const ChatModeView: React.FC = () => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const outerStickRef = useRef(true);
-  const fallbackGreetingSeedRef = useRef(`chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const fallbackGreetingSeedRef = useRef(createFallbackGreetingSeed("chat"));
   const dayPeriod = useDayPeriod();
   const welcomeLocale = normalizeLocale(locale);
   const welcomeTitle = useMemo(

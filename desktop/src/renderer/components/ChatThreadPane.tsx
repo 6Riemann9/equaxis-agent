@@ -6,7 +6,7 @@ import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
 import { translate } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
-import { pickSessionWelcomeGreeting } from "../lib/welcome-copy";
+import { createFallbackGreetingSeed, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } from "../lib/swarm-sessions";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
@@ -320,7 +320,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const [stickToBottom, setStickToBottom] = useState(true);
   const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const outerStickRef = useRef(true);
-  const fallbackGreetingSeedRef = useRef(`code-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const fallbackGreetingSeedRef = useRef(createFallbackGreetingSeed("code"));
   const dayPeriod = useDayPeriod();
   const welcomeTitle = useMemo(
     () =>

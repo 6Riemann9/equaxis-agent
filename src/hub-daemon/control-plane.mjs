@@ -9,6 +9,7 @@ import {
   normalizeDetachedSession,
   parseUrlSafe,
   readJsonBody,
+  safeHubHttpErrorMessage,
   sendJsonResponse
 } from "./http-utils.mjs";
 import { createManagedSessionRegistry } from "./managed-sessions.mjs";
@@ -652,10 +653,23 @@ export async function startHubControlPlane(
       }
     } catch (error) {
       const code = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+      const errCode = typeof error?.code === "string" && error.code ? error.code : undefined;
+      storage.appendLog(
+        "warn",
+        "http_request_failed",
+        {
+          method: req?.method ?? "",
+          path: req?.url ?? "",
+          statusCode: code,
+          ...(errCode ? { code: errCode } : {}),
+          error: error instanceof Error ? error.message : String(error)
+        },
+        token
+      );
       sendJsonResponse(res, code, {
         ok: false,
-        ...(typeof error?.code === "string" && error.code ? { code: error.code } : {}),
-        error: error instanceof Error ? error.message : String(error),
+        ...(errCode ? { code: errCode } : {}),
+        error: safeHubHttpErrorMessage(code, errCode),
         ...(error?.sessionId ? { sessionId: error.sessionId } : {}),
         ...(error?.holder !== undefined ? { holder: error.holder } : {}),
         ...(error?.holderClientId ? { holderClientId: error.holderClientId } : {}),

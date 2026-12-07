@@ -189,14 +189,28 @@ export function verifyTeamPolicyPack(pack, { trustedSigners, minRevision, now = 
 
 const getPath = (obj, dotPath) => dotPath.split(".").reduce((acc, k) => (isPlainObject(acc) ? acc[k] : undefined), obj);
 
+function isUnsafePathSegment(key) {
+  return !key || key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
 function setPath(obj, dotPath, value) {
-  const parts = dotPath.split(".");
+  const parts = String(dotPath).split(".");
   let cur = obj;
   for (let i = 0; i < parts.length - 1; i += 1) {
-    if (!isPlainObject(cur[parts[i]])) cur[parts[i]] = {};
-    cur = cur[parts[i]];
+    const part = parts[i];
+    if (isUnsafePathSegment(part)) {
+      throw new Error(`Unsafe policy path: ${dotPath}`);
+    }
+    if (!Object.hasOwn(cur, part) || !isPlainObject(cur[part])) {
+      cur[part] = {};
+    }
+    cur = cur[part];
   }
-  cur[parts[parts.length - 1]] = value;
+  const leaf = parts[parts.length - 1];
+  if (isUnsafePathSegment(leaf)) {
+    throw new Error(`Unsafe policy path: ${dotPath}`);
+  }
+  cur[leaf] = value;
 }
 
 function hookEntryKey(entry) {

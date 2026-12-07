@@ -372,7 +372,8 @@ test("notifications-service gates focus/events, sends local & remote channels, r
 
   // Token redaction on Telegram network error + testDesktopNotification force bypass
   const errFetch = async (url) => {
-    if (String(url).includes("telegram.org")) {
+    const reqHost = new URL(String(url)).hostname;
+    if (reqHost === "telegram.org" || reqHost.endsWith(".telegram.org")) {
       throw new Error(`connect failed at https://api.telegram.org/bot123456:SECRET_TG_TOKEN/sendMessage`);
     }
     return new Response("ok", { status: 200 });
@@ -499,7 +500,7 @@ rl.on("line", (line) => {
     notificationFetchImpl: async (url) => {
       const target = String(url);
       dispatchedFetchUrls.push(target);
-      if (target.includes("api.github.com")) {
+      if (new URL(target).hostname === "api.github.com") {
         return new Response(JSON.stringify({ tag_name: "v0.8.0" }), { status: 200 });
       }
       return new Response("ok", { status: 200 });

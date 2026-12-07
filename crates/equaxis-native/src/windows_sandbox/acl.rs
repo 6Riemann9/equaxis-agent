@@ -387,11 +387,15 @@ pub(super) fn dacl_contains_sid(path: &Path, target_sid: *mut c_void) -> bool {
     };
     if got_info != 0 {
         for i in 0..info.ace_count {
-            let mut ace_ptr: *mut c_void = ptr::null_mut();
-            if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            let mut ace_slot = std::mem::MaybeUninit::<*mut c_void>::uninit();
+            if unsafe { GetAce(dacl, i, ace_slot.as_mut_ptr()) } == 0 {
                 continue;
             }
-            let header = unsafe { &*(ace_ptr as *const AceHeader) };
+            let ace_ptr = unsafe { ace_slot.assume_init() };
+            let Some(header_ptr) = ptr::NonNull::new(ace_ptr as *mut AceHeader) else {
+                continue;
+            };
+            let header = unsafe { ptr::read_unaligned(header_ptr.as_ptr()) };
             if header.ace_type == ACCESS_ALLOWED_ACE_TYPE
                 || header.ace_type == ACCESS_DENIED_ACE_TYPE
             {
@@ -460,11 +464,15 @@ fn revoke_cap_sid_from_path(path: &Path, cap_sid: *mut c_void) -> bool {
 
     let mut deleted = false;
     for i in (0..info.ace_count).rev() {
-        let mut ace_ptr: *mut c_void = ptr::null_mut();
-        if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        let mut ace_slot = std::mem::MaybeUninit::<*mut c_void>::uninit();
+        if unsafe { GetAce(dacl, i, ace_slot.as_mut_ptr()) } == 0 {
             continue;
         }
-        let header = unsafe { &*(ace_ptr as *const AceHeader) };
+        let ace_ptr = unsafe { ace_slot.assume_init() };
+        let Some(header_ptr) = ptr::NonNull::new(ace_ptr as *mut AceHeader) else {
+            continue;
+        };
+        let header = unsafe { ptr::read_unaligned(header_ptr.as_ptr()) };
         if (header.ace_flags & INHERITED_ACE) != 0 {
             continue;
         }

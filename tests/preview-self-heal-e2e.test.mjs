@@ -105,13 +105,74 @@ function createHttpBackedBrowserController(tempRoot, { redirectUrl } = {}) {
   let domState = { text: "", interactive: [] };
   let reqSeq = 0;
 
+  function scanScriptBlocks(input) {
+    const lower = input.toLowerCase();
+    const collected = [];
+    let stripped = "";
+    let pos = 0;
+
+    while (pos < input.length) {
+      let start = pos;
+      let foundStart = -1;
+      while (start < lower.length) {
+        const idx = lower.indexOf("<script", start);
+        if (idx === -1) break;
+        const ch = lower[idx + 7] ?? "";
+        if (!ch || /[\s>/]/.test(ch)) {
+          foundStart = idx;
+          break;
+        }
+        start = idx + 7;
+      }
+      if (foundStart === -1) {
+        stripped += input.slice(pos);
+        break;
+      }
+      const openEnd = input.indexOf(">", foundStart + 7);
+      if (openEnd === -1) {
+        stripped += input.slice(pos);
+        break;
+      }
+      let closePos = openEnd + 1;
+      let foundClose = -1;
+      while (closePos < lower.length) {
+        const idx = lower.indexOf("</script", closePos);
+        if (idx === -1) break;
+        const ch = lower[idx + 8] ?? "";
+        if (!ch || /[\s>]/.test(ch)) {
+          foundClose = idx;
+          break;
+        }
+        closePos = idx + 8;
+      }
+      if (foundClose === -1) {
+        stripped += input.slice(pos, openEnd + 1);
+        pos = openEnd + 1;
+        continue;
+      }
+      const closeEnd = input.indexOf(">", foundClose + 8);
+      if (closeEnd === -1) {
+        stripped += input.slice(pos, foundClose);
+        break;
+      }
+      collected.push({
+        attrs: input.slice(foundStart + 7, openEnd),
+        body: input.slice(openEnd + 1, foundClose)
+      });
+      stripped += `${input.slice(pos, foundStart)} `;
+      pos = closeEnd + 1;
+    }
+
+    return { stripped, collected };
+  }
+
   function parseHtmlState(html) {
     const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(html);
     const title = titleMatch ? titleMatch[1].trim() : "";
 
     const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
     const bodyHtml = bodyMatch ? bodyMatch[1] : html;
-    const bodyWithoutScripts = bodyHtml.replace(/<script[\s\S]*?<\/script>/gi, " ");
+    const bodyWithoutScripts = scanScriptBlocks(bodyHtml).stripped;
 
     const elements = new Map();
     const openIdRe = /<([a-z0-9-]+)\b([^>]*\bid=["']([^"']+)["'][^>]*)>/gi;
@@ -179,13 +240,12 @@ function createHttpBackedBrowserController(tempRoot, { redirectUrl } = {}) {
       .trim();
 
     const scripts = [];
-    const scriptRe = /<script([^>]*)>([\s\S]*?)<\/script>/gi;
-    while ((m = scriptRe.exec(html)) !== null) {
-      const srcMatch = /\bsrc=["']([^"']+)["']/i.exec(m[1]);
+    for (const item of scanScriptBlocks(html).collected) {
+      const srcMatch = /\bsrc=["']([^"']+)["']/i.exec(item.attrs);
       if (srcMatch) {
         scripts.push({ type: "external", src: srcMatch[1] });
-      } else if (m[2].trim()) {
-        scripts.push({ type: "inline", code: m[2] });
+      } else if (item.body.trim()) {
+        scripts.push({ type: "inline", code: item.body });
       }
     }
 

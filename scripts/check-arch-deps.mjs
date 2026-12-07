@@ -303,9 +303,13 @@ function matchImportPattern(specifier, importsMap) {
     if (!wildcard) continue;
     const targetPattern = pickTarget(val);
     if (!targetPattern) continue;
+    const starTargetIdx = targetPattern.indexOf("*");
     return {
       matchedKey: pattern,
-      relTarget: targetPattern.replace("*", wildcard)
+      relTarget:
+        starTargetIdx === -1
+          ? targetPattern
+          : `${targetPattern.slice(0, starTargetIdx)}${wildcard}${targetPattern.slice(starTargetIdx + 1)}`
     };
   }
   return null;

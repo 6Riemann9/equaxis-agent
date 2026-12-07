@@ -3,6 +3,7 @@ import path from "node:path";
 import { listApprovalHistory, listPendingApprovals, readApprovalDecision, writeApprovalDecision } from "../approval-queue.mjs";
 import { artifactDiff, buildTaskPatch, readManifest, resolveArtifactFile, revertTask } from "../companion-artifacts.mjs";
 import { EVENT_SEVERITIES, normalizeSeverity } from "../companion-notify.mjs";
+import { MIN_ROUTINE_INTERVAL_MS } from "../companion-store.mjs";
 import { readStreamState } from "../companion-stream.mjs";
 import { parseDurationMs } from "../duration.mjs";
 import { readBody, sendJson } from "./http-helpers.mjs";
@@ -209,7 +210,8 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
       sseHub.pollGlobalEvents();
       return sendJson(res, 200, updated);
     } catch (error) {
-      return sendJson(res, 400, { error: String(error?.message ?? error) });
+      log?.(`companion webhook: invalid budget update (${error instanceof Error ? error.message : "error"})`);
+      return sendJson(res, 400, { error: "invalid budget configuration" });
     }
   }
 
@@ -525,6 +527,14 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
     if (!Number.isFinite(everyMs)) {
       return sendJson(res, 400, { error: "every must be a duration like 30m, 2h, 1d (or everyMs as a number)" });
     }
+    if (everyMs < MIN_ROUTINE_INTERVAL_MS) {
+      return sendJson(res, 400, { error: `routine interval must be at least ${MIN_ROUTINE_INTERVAL_MS}ms` });
+    }
+    const teammates = typeof store.listTeammates === "function" ? store.listTeammates() : [];
+    if (!teammates.some((entry) => entry.name === teammate)) {
+      const safeName = teammate.replace(/[^\w.-]/g, "").slice(0, 64);
+      return sendJson(res, 400, { error: `routine teammate "${safeName}" not found` });
+    }
     try {
       const routine = store.addRoutine({ teammate, instruction, everyMs });
       log?.(`companion webhook: routine ${routine.id.slice(0, 8)} every ${everyMs}ms for @${teammate}`);
@@ -538,7 +548,8 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
         }
       });
     } catch (error) {
-      return sendJson(res, 400, { error: String(error?.message ?? error) });
+      log?.(`companion webhook: invalid routine update (${error instanceof Error ? error.message : "error"})`);
+      return sendJson(res, 400, { error: "invalid routine configuration" });
     }
   }
 
@@ -552,7 +563,8 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
       sseHub.pollGlobalEvents();
       return sendJson(res, 200, { removed: true, routineId: removed.id });
     } catch (error) {
-      return sendJson(res, 404, { error: String(error?.message ?? error) });
+      log?.(`companion webhook: failed to remove routine (${error instanceof Error ? error.message : "error"})`);
+      return sendJson(res, 404, { error: "unknown routine" });
     }
   }
 
@@ -583,7 +595,8 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
       sseHub.pollGlobalEvents();
       return sendJson(res, 202, { queued: true, taskId: task.id, teammate: taskMatch[1] });
     } catch (error) {
-      return sendJson(res, 404, { error: String(error?.message ?? error) });
+      log?.(`companion webhook: failed to enqueue task (${error instanceof Error ? error.message : "error"})`);
+      return sendJson(res, 404, { error: "unknown teammate" });
     }
   }
 

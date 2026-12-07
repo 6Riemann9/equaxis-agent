@@ -10,16 +10,25 @@ function decodeCodePoint(value, fallback) {
     : fallback;
 }
 
+const NAMED_HTML_ENTITIES = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'"
+};
+
 function decodeHtmlEntities(text) {
-  return String(text ?? "")
-    .replace(/&#(\d+);/g, (match, code) => decodeCodePoint(Number(code), match))
-    .replace(/&#x([0-9a-f]+);/gi, (match, code) => decodeCodePoint(Number.parseInt(code, 16), match))
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'");
+  return String(text ?? "").replace(
+    /&(?:#(\d+)|#x([0-9a-f]+)|#39|(nbsp|amp|lt|gt|quot|apos));/gi,
+    (match, dec, hex, named) => {
+      if (dec !== undefined) return decodeCodePoint(Number(dec), match);
+      if (hex !== undefined) return decodeCodePoint(Number.parseInt(hex, 16), match);
+      if (named !== undefined) return NAMED_HTML_ENTITIES[named.toLowerCase()] ?? match;
+      return "'";
+    }
+  );
 }
 
 function extractLinks(html, baseUrl) {
@@ -45,18 +54,65 @@ function extractLinks(html, baseUrl) {
   return links;
 }
 
+function findNextTagBoundary(lower, token, fromIdx) {
+  let cursor = fromIdx;
+  while (cursor < lower.length) {
+    const idx = lower.indexOf(token, cursor);
+    if (idx === -1) return -1;
+    const afterChar = lower[idx + token.length] ?? "";
+    if (!afterChar || /[\s>/]/.test(afterChar)) {
+      return idx;
+    }
+    cursor = idx + token.length;
+  }
+  return -1;
+}
+
+function stripHtmlTagBlock(source, tagName) {
+  const lower = source.toLowerCase();
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}`;
+  let out = "";
+  let pos = 0;
+
+  while (pos < source.length) {
+    const start = findNextTagBoundary(lower, openToken, pos);
+    if (start === -1) {
+      out += source.slice(pos);
+      break;
+    }
+    const openEnd = source.indexOf(">", start + openToken.length);
+    if (openEnd === -1) {
+      out += source.slice(pos);
+      break;
+    }
+    const closeStart = findNextTagBoundary(lower, closeToken, openEnd + 1);
+    if (closeStart === -1) {
+      out += source.slice(pos, openEnd + 1);
+      pos = openEnd + 1;
+      continue;
+    }
+    const closeEnd = source.indexOf(">", closeStart + closeToken.length);
+    if (closeEnd === -1) {
+      out += source.slice(pos, closeStart);
+      break;
+    }
+    out += `${source.slice(pos, start)} `;
+    pos = closeEnd + 1;
+  }
+  return out;
+}
+
 export function extractHtmlContent(html, baseUrl) {
   const source = String(html ?? "");
   const titleMatch = source.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   const title = compactWhitespace(decodeHtmlEntities(titleMatch?.[1] ?? ""));
   const links = extractLinks(source, baseUrl);
-  const body = source
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, " ")
-    .replace(/<template\b[\s\S]*?<\/template>/gi, " ")
-    .replace(/<svg\b[\s\S]*?<\/svg>/gi, " ")
+  let body = source.replace(/<!--[\s\S]*?-->/g, " ");
+  for (const tag of ["script", "style", "noscript", "template", "svg"]) {
+    body = stripHtmlTagBlock(body, tag);
+  }
+  body = body
     .replace(/<(?:br|p|div|section|article|header|footer|main|li|tr|h[1-6])\b[^>]*>/gi, "\n")
     .replace(/<[^>]+>/g, " ");
   const text = compactWhitespace(decodeHtmlEntities(body));

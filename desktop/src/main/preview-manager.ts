@@ -392,9 +392,13 @@ export class PreviewManager {
         }
       }
 
+      const rootPrefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : `${canonicalRoot}${path.sep}`;
       const rel = decodedPath.replace(/^\/+/, "");
       let candidate = path.resolve(canonicalRoot, rel);
-      if (!isPathInsideDir(canonicalRoot, candidate)) {
+      if (
+        (candidate !== canonicalRoot && !candidate.startsWith(rootPrefix)) ||
+        !isPathInsideDir(canonicalRoot, candidate)
+      ) {
         sendPlainError(res, 403, "Forbidden");
         return;
       }
@@ -407,7 +411,14 @@ export class PreviewManager {
       try {
         let stat = fs.statSync(candidate);
         if (stat.isDirectory()) {
-          const indexFile = path.join(candidate, "index.html");
+          const indexFile = path.resolve(candidate, "index.html");
+          if (
+            !indexFile.startsWith(rootPrefix) ||
+            !isPathInsideDir(canonicalRoot, indexFile)
+          ) {
+            sendPlainError(res, 403, "Forbidden");
+            return;
+          }
           if (!fs.existsSync(indexFile)) {
             sendPlainError(res, 404, "Not found");
             return;
@@ -421,7 +432,10 @@ export class PreviewManager {
         }
 
         const canonicalFile = resolveCanonicalPath(candidate);
-        if (!isPathInsideDir(canonicalRoot, canonicalFile)) {
+        if (
+          !canonicalFile.startsWith(rootPrefix) ||
+          !isPathInsideDir(canonicalRoot, canonicalFile)
+        ) {
           sendPlainError(res, 403, "Forbidden");
           return;
         }

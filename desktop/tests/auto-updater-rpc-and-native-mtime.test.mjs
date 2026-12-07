@@ -362,7 +362,7 @@ test("I7: DesktopRuntime 阻断降级/跨通道投毒并保留旧式 GitHub rele
     appVersion: "0.6.0",
     ...makeRuntimePaths(legacyDir),
     notificationFetchImpl: async (url) => {
-      if (String(url).includes("api.github.com")) {
+      if (new URL(String(url)).hostname === "api.github.com") {
         return new Response(JSON.stringify({ tag_name: "v0.9.1" }), { status: 200 });
       }
       return new Response("ok", { status: 200 });

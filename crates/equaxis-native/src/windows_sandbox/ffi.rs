@@ -134,6 +134,7 @@ pub(super) struct AclSizeInformation {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone)]
 pub(super) struct AceHeader {
     pub(super) ace_type: u8,
     pub(super) ace_flags: u8,

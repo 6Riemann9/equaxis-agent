@@ -82,6 +82,35 @@ export function sendJsonResponse(res, statusCode, payload) {
   res.end(body);
 }
 
+const HUB_HTTP_ERROR_MESSAGES = {
+  ESESSIONNOTFOUND: "Managed session not found",
+  ESESSIONDEAD: "Managed session is not alive",
+  WRITE_LOCK_HELD: "Session write lock is held by another subscriber",
+  LOCK_EPOCH_CONFLICT: "Session write lock epoch conflict",
+  CLIENT_ID_MISMATCH: "X-Equaxis-Client-Id header does not match body clientId",
+  INVALID_SYNC_BUNDLE: "Invalid encrypted sync bundle",
+  PAYLOAD_TOO_LARGE: "Request body exceeds maximum allowed size",
+  EINVAL: "Invalid request parameters",
+  EBADREQUEST: "Invalid request parameters",
+  ENOTFOUND: "Requested resource not found",
+  EFORBIDDEN: "Forbidden request",
+  ENOTSUP: "Managed session backend operation not supported",
+  EDIRTYWORKTREE: "Swarm worktree has uncommitted changes"
+};
+
+/** 按状态码与已知错误码映射完全静态的安全 HTTP 错误文案，避免将内部异常栈暴露给调用方 */
+export function safeHubHttpErrorMessage(statusCode, errCode) {
+  if (errCode && Object.hasOwn(HUB_HTTP_ERROR_MESSAGES, errCode)) {
+    return HUB_HTTP_ERROR_MESSAGES[errCode];
+  }
+  if (statusCode === 400) return "Bad request";
+  if (statusCode === 404) return "Not found";
+  if (statusCode === 409) return "Resource conflict";
+  if (statusCode === 413) return "Payload too large";
+  if (statusCode === 415) return "Unsupported media type";
+  return "Internal server error";
+}
+
 export async function readJsonBody(req, maxBytes = MAX_CONTROL_BODY_BYTES) {
   const chunks = [];
   let total = 0;

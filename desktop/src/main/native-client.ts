@@ -529,12 +529,13 @@ export class NativeClient {
           this.appendStderr(`[NativeClient] stdin backpressure on "${method}"\n`);
         }
       } catch (err) {
+        this.appendStderr(`[NativeClient] write failed for "${method}": ${err instanceof Error ? err.message : "unknown"}\n`);
         const entry = this.pending.get(id);
         if (entry) {
           clearTimeout(entry.timer);
           this.pending.delete(id);
         }
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(new Error(`Native RPC "${method}" write failed`));
       }
     });
   }
@@ -566,11 +567,12 @@ export class NativeClient {
         latencyMs
       };
     } catch (err) {
+      this.appendStderr(`[NativeClient] health check failed: ${err instanceof Error ? err.message : "unknown"}\n`);
       return {
         ok: false,
         engine: "unavailable",
         binaryPath: this.activeBinaryPath ?? resolution.path,
-        error: err instanceof Error ? err.message : String(err)
+        error: "Native engine health check failed"
       };
     }
   }

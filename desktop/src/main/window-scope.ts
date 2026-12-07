@@ -20,15 +20,20 @@ export interface WindowEntryTarget {
 }
 
 export function sanitizeWindowBoundsId(windowId: string): string {
-  const cleaned = String(windowId ?? "")
-    .trim()
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^[._-]+|[._-]+$/g, "")
-    .slice(0, 64);
+  const replaced = String(windowId ?? "").trim().slice(0, 256).replace(/[^A-Za-z0-9._-]+/g, "-");
+  let start = 0;
+  let end = replaced.length;
+  while (start < end && (replaced[start] === "." || replaced[start] === "_" || replaced[start] === "-")) {
+    start += 1;
+  }
+  while (end > start && (replaced[end - 1] === "." || replaced[end - 1] === "_" || replaced[end - 1] === "-")) {
+    end -= 1;
+  }
+  const cleaned = replaced.slice(start, end).slice(0, 64);
   if (!cleaned || cleaned === "." || cleaned === "..") {
     return "secondary";
   }
-  return cleaned.replace(/\.\.+/g, "-");
+  return cleaned.replace(/\.{2,}/g, "-");
 }
 
 export function resolveBoundsFileForWindow(
