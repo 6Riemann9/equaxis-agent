@@ -370,3 +370,56 @@ test("BUG-011 & BUG-024: pi-rpc-backend 发出 aborted 独立中止态与 0-toke
   assert.equal(msgEnd?.aborted, true);
   assert.equal(msgEnd?.planPending, undefined);
 });
+
+test("BUG-024+: onIdleStall 先于 abort 发射 error(stream_stalled) 且不重复发射 status:isRunning=false", async (t) => {
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "mock-idle-order-cli.mjs",
+    spawnImpl: () =>
+      createFakeChild((cmd, ch) => {
+        if (cmd.type === "get_state") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "get_state", success: true, data: {} })}\n`);
+          return;
+        }
+        if (cmd.type === "abort") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "abort", success: true })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+          return;
+        }
+        if (cmd.type === "prompt") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_start" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "halfway" } })}\n`);
+          return;
+        }
+        ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+      })
+  });
+  t.after(() => backend.stop().catch(() => null));
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+
+  await backend.start({
+    sessionId: "sess-idle-order",
+    cwd: process.cwd(),
+    ttftTimeoutMs: 500,
+    streamIdleTimeoutMs: 60
+  });
+  await backend.prompt({ message: "go" });
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !events.some((e) => e.type === "status" && e.isRunning === false)) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await new Promise((r) => setTimeout(r, 30));
+
+  const errIdx = events.findIndex((e) => e.type === "error" && /stream_stalled/.test(e.message));
+  const stopIdx = events.findIndex((e) => e.type === "status" && e.isRunning === false);
+  assert.ok(errIdx >= 0 && stopIdx > errIdx, "stream_stalled error 必须严格先于 status:isRunning=false 到达");
+  assert.equal(
+    events.filter((e) => e.type === "status" && e.isRunning === false).length,
+    1,
+    "onForceIdle 不得在 agent_settled 后重复发送 status:isRunning=false"
+  );
+});

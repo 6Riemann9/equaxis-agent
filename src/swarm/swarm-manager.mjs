@@ -40,6 +40,57 @@ export function createSwarmManager({
   const defaultMaxCost = maxCostUsd !== undefined ? maxCostUsd : readConfigMaxCostUsd(resolvedRoot);
   const contexts = new Map();
   const sessionToMember = new Map();
+  const workerTurnState = new Map();
+
+  function ensureWorkerTurnState(sessionId) {
+    let state = workerTurnState.get(sessionId);
+    if (!state) {
+      state = {
+        lastPostedSeqBefore: 0,
+        lastError: null,
+        aborted: false,
+        stallRecoveryCount: 0,
+        lastTextTail: ""
+      };
+      workerTurnState.set(sessionId, state);
+    }
+    return state;
+  }
+
+  function beginWorkerTurn(member) {
+    if (!member?.sessionId) return;
+    workerTurnState.set(member.sessionId, {
+      lastPostedSeqBefore: member.lastPostedSeq ?? 0,
+      lastError: null,
+      aborted: false,
+      stallRecoveryCount: 0,
+      lastTextTail: ""
+    });
+  }
+
+  function postSystemParentNotice(ctx, member, text) {
+    const parentName = String(member?.parent || "coordinator").trim() || "coordinator";
+    const msg = ctx.board.appendMessage({
+      agent: "system",
+      kind: "system",
+      text,
+      mentions: [parentName]
+    });
+    emitBoardMsg(ctx, msg);
+    const parentMember = parentName !== "coordinator" ? ctx.store.getMember(parentName) : null;
+    if (parentMember && parentMember.state !== "killed") {
+      if (parentMember.state === "working") {
+        parentMember.pendingMentions.push({ seq: msg.seq, agent: msg.agent, kind: msg.kind, text: msg.text, ts: msg.ts });
+        if (parentMember.pendingMentions.length > 50) parentMember.pendingMentions.shift();
+        ctx.store.saveRoster();
+      } else if (parentMember.state === "waiting" || parentMember.state === "stopped") {
+        void deliverWakeupToWorker(ctx, parentMember, [msg], ctx.board.getHeadSeq()).catch((err) => {
+          console.warn("[swarm] parent system notice wakeup failed:", err instanceof Error ? err.message : String(err));
+        });
+      }
+    }
+    return msg;
+  }
 
   function getContext(rawSwarmId = "default") {
     const swarmId = sanitizeSwarmId(rawSwarmId);
@@ -174,6 +225,7 @@ export function createSwarmManager({
       pendingMentions: []
     });
     sessionToMember.set(updated.sessionId, { swarmId: ctx.swarmId, name: updated.name });
+    beginWorkerTurn(updated);
     emitUpdate(ctx);
     await sessions.promptManagedSession({ sessionId: updated.sessionId, message: formatWakeupDigest(ctx.swarmId, updated, messages, headSeq) });
     return { woke: true };
@@ -189,6 +241,7 @@ export function createSwarmManager({
     worktreeInfo
   }) {
     sessionToMember.delete(sessionId);
+    workerTurnState.delete(sessionId);
     try {
       await sessions.stopManagedSession({ sessionId });
     } catch {
@@ -295,6 +348,7 @@ export function createSwarmManager({
       ctx.store.setMemberState(spec.name, "working", { lastReadSeq: briefEntry.seq });
 
       phase = "deliver_brief_prompt";
+      beginWorkerTurn(ctx.store.getMember(spec.name) ?? member);
       await sessions.promptManagedSession({
         sessionId,
         message: formatWorkerBriefPrompt({
@@ -519,6 +573,7 @@ export function createSwarmManager({
     if (notify && targetName !== callerAgent) {
       const note = reason ? ` (reason: ${reason})` : "";
       ctx.store.setMemberState(targetName, "working", { waitSince: null });
+      beginWorkerTurn(member);
       await sessions.promptManagedSession({
         sessionId: member.sessionId,
         message: `[Model Switched] Your model has been switched in-place to ${modelSpec.modelLabel}${note} while keeping full conversation history. Resume any unfinished work now.`
@@ -541,6 +596,7 @@ export function createSwarmManager({
     await assertMemberKillableWorktree(resolvedRoot, member, { force, execImpl: gitImpl });
     await sessions.stopManagedSession({ sessionId: member.sessionId });
     sessionToMember.delete(member.sessionId);
+    workerTurnState.delete(member.sessionId);
     if (member.workspaceMode === "worktree" && member.worktreeId) {
       await cleanupSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, branch: member.worktreeBranch, deleteBranch: Boolean(force || member.worktreeMerged), execImpl: gitImpl });
     }
@@ -587,7 +643,23 @@ export function createSwarmManager({
     recordUsage,
     handleSessionEvent(rawEvent) {
       const ref = sessionToMember.get(rawEvent?.sessionId);
-      if (!ref || rawEvent.type !== "status" || rawEvent.isRunning !== false) return;
+      if (!ref) return;
+      if (rawEvent.type === "error") {
+        const turn = ensureWorkerTurnState(rawEvent.sessionId);
+        turn.lastError = String(rawEvent.message || "worker error");
+        return;
+      }
+      if (rawEvent.type === "message_end" && rawEvent.aborted === true) {
+        ensureWorkerTurnState(rawEvent.sessionId).aborted = true;
+        return;
+      }
+      if (rawEvent.type === "text_delta" && typeof rawEvent.delta === "string") {
+        const turn = ensureWorkerTurnState(rawEvent.sessionId);
+        turn.lastTextTail = `${turn.lastTextTail}${rawEvent.delta}`.slice(-240);
+        return;
+      }
+      if (rawEvent.type !== "status" || rawEvent.isRunning !== false) return;
+
       const ctx = getContext(ref.swarmId);
       const member = ctx.store.getMember(ref.name);
       if (!member || member.state === "killed" || member.state === "stopped") return;
@@ -598,22 +670,90 @@ export function createSwarmManager({
         void deliverWakeupToWorker(ctx, latest, [...latest.pendingMentions], ctx.board.getHeadSeq()).catch((err) => {
           console.warn("[swarm] deferred wakeup delivery failed:", err instanceof Error ? err.message : String(err));
         });
-      } else if (latest.state === "working") {
-        ctx.store.setMemberState(latest.name, "waiting", { waitSince: latest.waitSince ?? ctx.board.getHeadSeq(), mentionsOnly: latest.mentionsOnly ?? true });
-        emitUpdate(ctx);
+        return;
+      }
+      if (latest.state !== "working") return;
+
+      const turn = workerTurnState.get(rawEvent.sessionId);
+      const postedDuringTurn = (latest.lastPostedSeq ?? 0) > (turn?.lastPostedSeqBefore ?? 0);
+      const parent = latest.parent || "coordinator";
+
+      // 仅对 stream_stalled 尝试自动续跑 1 次，避免瞬态 0-token 假死直接中断任务
+      if (!postedDuringTurn && turn?.lastError && /stream_stalled/i.test(turn.lastError) && (turn.stallRecoveryCount ?? 0) < 1) {
+        const stallErr = turn.lastError;
+        turn.stallRecoveryCount += 1;
+        turn.lastError = null;
+        turn.aborted = false;
+        turn.lastTextTail = "";
+        turn.lastPostedSeqBefore = latest.lastPostedSeq ?? 0;
+        void Promise.resolve(
+          sessions.promptManagedSession({
+            sessionId: latest.sessionId,
+            message: `[Swarm Auto-Recovery] Your previous model request stalled (${stallErr}). Your existing files and conversation history are intact — continue from where you left off (do NOT redo completed edits) and report completion to @${parent} via post_message.`
+          })
+        ).catch((err) => {
+          const current = ctx.store.getMember(latest.name);
+          if (!current || current.state === "killed" || current.state === "stopped") return;
+          ctx.store.setMemberState(latest.name, "waiting", {
+            waitSince: current.waitSince ?? ctx.board.getHeadSeq(),
+            mentionsOnly: current.mentionsOnly ?? true
+          });
+          emitUpdate(ctx);
+          const reason = err instanceof Error ? err.message : stallErr;
+          postSystemParentNotice(
+            ctx,
+            current,
+            `@${parent} [worker-interrupted] @${current.name} stopped without posting to the board (${reason}). Wake @${current.name} via post_message to resume, or inspect its worktree diff.`
+          );
+        });
+        return;
+      }
+
+      ctx.store.setMemberState(latest.name, "waiting", {
+        waitSince: latest.waitSince ?? ctx.board.getHeadSeq(),
+        mentionsOnly: latest.mentionsOnly ?? true
+      });
+      emitUpdate(ctx);
+
+      if (!postedDuringTurn) {
+        if (turn?.lastError || turn?.aborted) {
+          postSystemParentNotice(
+            ctx,
+            latest,
+            `@${parent} [worker-interrupted] @${latest.name} stopped without posting to the board (${turn.lastError || "request aborted"}). Wake @${latest.name} via post_message to resume, or inspect its worktree diff.`
+          );
+        } else {
+          const snippet = String(turn?.lastTextTail || "").replace(/\s+/g, " ").trim().slice(0, 140);
+          postSystemParentNotice(
+            ctx,
+            latest,
+            `@${parent} [worker-idle] @${latest.name} finished its turn without calling post_message${snippet ? ` (last reply: "${snippet}")` : ""}. Check its worktree diff or follow up via post_message.`
+          );
+        }
       }
     },
     handleSessionExit(sessionId, info = {}) {
       const ref = sessionToMember.get(sessionId);
+      workerTurnState.delete(sessionId);
       if (!ref) return;
       const ctx = getContext(ref.swarmId);
       const member = ctx.store.getMember(ref.name);
       if (!member || member.state === "killed") return;
+      const wasWorking = member.state === "working";
       const reason = info?.code !== undefined && info?.code !== null ? `exit code ${info.code}` : "exited";
       ctx.store.setMemberState(member.name, "stopped", { stoppedReason: reason, waitSince: null });
       emitUpdate(ctx);
+      if (wasWorking) {
+        const parent = member.parent || "coordinator";
+        postSystemParentNotice(
+          ctx,
+          member,
+          `@${parent} [worker-exited] @${member.name} process exited unexpectedly (${reason}).`
+        );
+      }
     },
     async dispose() {
+      workerTurnState.clear();
       for (const ctx of contexts.values()) ctx.board.cancelAllWaiters();
     }
   };

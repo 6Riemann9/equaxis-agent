@@ -556,12 +556,13 @@ export function createDefaultPiRpcSessionBackend({
         getLastPromptParams: () => lastPromptParams,
         retryPrompt: (nextParams) => api.prompt(nextParams),
         onForceIdle: ({ clearTools, emitStatus }) => {
+          const wasRunning = isRunning;
           isRunning = false;
           if (clearTools) {
             activeTools.clear();
             toolMessageByCallId.clear();
           }
-          if (emitStatus) emit({ sessionId, type: "status", isRunning: false });
+          if (emitStatus && wasRunning) emit({ sessionId, type: "status", isRunning: false });
         }
       });
       stdoutBuffer = "";
