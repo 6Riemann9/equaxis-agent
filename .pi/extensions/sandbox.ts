@@ -8,6 +8,7 @@ import {
 } from "#protocol/approval-events";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import {
+  buildWindowsSandboxBashToolMetadata,
   createSandboxSession,
   generateWindowsSandboxUserSetupScript,
   listSshHosts,
@@ -378,8 +379,18 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
   const baseBashDef = createBashToolDefinition(process.cwd(), {
     operations: createToolOperations({ shellUsed: "bash" })
   });
+  const initialSandboxCfg = sandboxCfg();
+  const bashMeta = buildWindowsSandboxBashToolMetadata(baseBashDef, {
+    platform: process.platform,
+    sandboxEnabled: initialSandboxCfg.enabled !== false,
+    defaultTier: initialSandboxCfg.defaultTier,
+    shellKind: process.platform === "win32" ? resolveDefaultPowerShell().kind : undefined
+  });
   pi.registerTool({
     ...baseBashDef,
+    description: bashMeta.description ?? baseBashDef.description,
+    promptSnippet: bashMeta.promptSnippet ?? baseBashDef.promptSnippet,
+    promptGuidelines: bashMeta.promptGuidelines ?? baseBashDef.promptGuidelines,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       latestCtx = ctx;
       const targetCwd = ctx?.cwd || services.cwd || process.cwd();

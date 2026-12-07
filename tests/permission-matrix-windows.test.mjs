@@ -507,3 +507,30 @@ test("A12: dontAsk 严格对齐无头拒批（放行只读/LOW，拒绝一切需
     "deny"
   );
 });
+
+test("纯只读 `;` 分号顺序复合命令放行白名单与 Plan Mode，混合写/逻辑链/开发任务严格阻断", () => {
+  for (const [tool, cmd] of [
+    ["bash", "git status --porcelain; git log --oneline -3"],
+    ["bash", "git status --short; git diff --stat"],
+    ["powershell", "Get-ChildItem src; Get-Location"],
+    ["bash", "git status; ls | grep foo"],
+    ["bash", "git status;"]
+  ]) {
+    assert.equal(isAllowlistedCommand(cmd), true, `allowlist should allow semicolon read-only: ${cmd}`);
+    assert.equal(classifyBash(cmd).risk, RISK.LOW, `classifyBash should be LOW: ${cmd}`);
+    const { verdict } = evalWithPolicy("plan", tool, { command: cmd }, CONFIG, "C:\\ws");
+    assert.equal(verdict.decision, "allow", `plan mode should allow semicolon read-only: ${cmd}`);
+  }
+
+  for (const [tool, unsafeCmd] of [
+    ["bash", "git status; git commit -m fix"],
+    ["bash", "git status; rm -rf ."],
+    ["bash", "npm test; git status"],
+    ["bash", "git status; echo leak > .env"],
+    ["bash", "git status; ls && echo ok"]
+  ]) {
+    assert.equal(isAllowlistedCommand(unsafeCmd), false, `allowlist must reject unsafe compound: ${unsafeCmd}`);
+    const { verdict } = evalWithPolicy("plan", tool, { command: unsafeCmd }, CONFIG, "C:\\ws");
+    assert.equal(verdict.decision, "deny", `plan mode must deny unsafe compound: ${unsafeCmd}`);
+  }
+});

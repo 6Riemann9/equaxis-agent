@@ -213,6 +213,59 @@ export function describeWindowsSandboxShell({
   return `Windows os-sandbox executes commands via ${shellLabel} (MSYS2 Git Bash cannot start under Restricted Token); do not use bash '&&', '||', or '/dev/null'—use ';', '$LASTEXITCODE', and '$null'.`;
 }
 
+/**
+ * 为默认 `bash` 工具注入当前平台的沙箱 Shell 前置提示（Windows + os-sandbox 时提示 PowerShell 5.1 / pwsh 语法差异）。
+ * @param {{ description?: string; promptSnippet?: string; promptGuidelines?: string[] }} baseDef
+ * @param {{ platform?: string; sandboxEnabled?: boolean; defaultTier?: string; shellKind?: string }} [options]
+ */
+export function buildWindowsSandboxBashToolMetadata(
+  baseDef,
+  {
+    platform = process.platform,
+    sandboxEnabled = true,
+    defaultTier = "os-sandbox",
+    shellKind = "powershell"
+  } = {}
+) {
+  const fallbackGuidelines = Array.isArray(baseDef?.promptGuidelines)
+    ? baseDef.promptGuidelines
+    : undefined;
+  if (
+    platform !== "win32" ||
+    sandboxEnabled === false ||
+    (defaultTier && defaultTier !== "os-sandbox")
+  ) {
+    return {
+      description: baseDef?.description,
+      promptSnippet: baseDef?.promptSnippet,
+      ...(fallbackGuidelines ? { promptGuidelines: fallbackGuidelines } : {})
+    };
+  }
+
+  const winHint = describeWindowsSandboxShell({
+    platform,
+    shellKind,
+    routedToPowerShell: true
+  });
+  if (!winHint) {
+    return {
+      description: baseDef?.description,
+      promptSnippet: baseDef?.promptSnippet,
+      ...(fallbackGuidelines ? { promptGuidelines: fallbackGuidelines } : {})
+    };
+  }
+
+  const baseDescription = String(baseDef?.description ?? "").trim();
+  const guidanceSuffix = `${winHint} Avoid POSIX-only utilities (head/tail/grep/rm -rf); prefer PowerShell cmdlets or built-in read/find/grep tools.`;
+  const shellBadge = shellKind === "pwsh" ? "PowerShell 7" : "Windows PowerShell 5.1";
+
+  return {
+    description: baseDescription ? `${baseDescription}\n${guidanceSuffix}` : guidanceSuffix,
+    promptSnippet: `Execute shell commands (${shellBadge} under Windows os-sandbox; do not use bash '&&', '||', or '/dev/null')`,
+    promptGuidelines: [...(fallbackGuidelines ?? []), winHint]
+  };
+}
+
 function splitWindowsPathEntries(rawPath) {
   const value = String(rawPath ?? "").trim();
   if (!value) return [];
