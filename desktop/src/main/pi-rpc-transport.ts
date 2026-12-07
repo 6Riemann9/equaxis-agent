@@ -9,6 +9,8 @@ import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
 const DEFAULT_READY_TIMEOUT_MS = 45_000;
+const DEFAULT_ABORT_TIMEOUT_MS = 10_000;
+const DEFAULT_CLEAR_QUEUE_TIMEOUT_MS = 5_000;
 const DEFAULT_STARTUP_SETTLE_MS = 30;
 const DEFAULT_MAX_STDERR_BYTES = 256 * 1024;
 const BENIGN_SESSION_WARNING_RE = /Warning:\s*No project session found with id\b[^\r\n]*/gi;
@@ -190,6 +192,7 @@ export interface ManagedPiRpcState {
   sessionFile?: string;
   sessionId?: string;
   sessionName?: string;
+  pendingMessageCount?: number;
 }
 
 export interface ManagedPiRpcModelInfo {
@@ -602,9 +605,21 @@ export class ManagedPiRpcClient {
     return String(data?.disposition ?? "queued");
   }
 
-  async abort(): Promise<void> {
-    const response = await this.send({ type: "abort" });
+  async abort(timeoutMs?: number): Promise<void> {
+    const effectiveTimeout =
+      typeof timeoutMs === "number" && timeoutMs > 0
+        ? timeoutMs
+        : Math.min(this.requestTimeoutMs, DEFAULT_ABORT_TIMEOUT_MS);
+    const response = await this.send({ type: "abort" }, effectiveTimeout);
     this.getData(response);
+  }
+
+  async clearQueue(): Promise<{ steering?: string[]; followUp?: string[] }> {
+    const response = await this.send(
+      { type: "clear_queue" },
+      Math.min(this.requestTimeoutMs, DEFAULT_CLEAR_QUEUE_TIMEOUT_MS)
+    );
+    return this.getData<{ steering?: string[]; followUp?: string[] }>(response) ?? {};
   }
 
   async compact(customInstructions?: string): Promise<unknown> {

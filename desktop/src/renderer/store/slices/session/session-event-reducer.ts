@@ -25,7 +25,7 @@ import { appendDeduplicatedSystemMessage } from "../session-helpers";
 import { makeLocalId, type DesktopStoreState } from "../types";
 
 export interface ReduceAgentEventOptions {
-  inFlightAborts?: ReadonlySet<string>;
+  inFlightAborts?: { has(sessionId: string): boolean };
   manuallyAbortedSessions?: ReadonlySet<string>;
 }
 
@@ -36,7 +36,11 @@ function isAbortLikeErrorMessage(msg: string): boolean {
   return ABORT_ERROR_MESSAGE_RE.test(String(msg ?? ""));
 }
 
-function settleMessagesAfterAbort(messages: readonly ChatMessage[], markAborted: boolean): ChatMessage[] {
+/** 收尾结束流式中的助手消息，并将残留的运行中工具卡标记为已中止 */
+export function settleStreamingMessages(
+  messages: readonly ChatMessage[],
+  markAborted = false
+): ChatMessage[] {
   let changed = false;
   const next = messages.map((m) => {
     const hasRunningTool = Boolean(m.tools?.some((t) => t.status === "running"));
@@ -277,7 +281,7 @@ export function reduceAgentEvent(
           s.id === sessionId ? { ...s, isRunning: false } : s
         );
         nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-        nextMessages = settleMessagesAfterAbort(prevMessages, isAbortedWindow);
+        nextMessages = settleStreamingMessages(prevMessages, isAbortedWindow);
         shouldTouch = true;
       }
       break;
@@ -378,22 +382,40 @@ export function reduceAgentEvent(
     case "message_end": {
       shouldTouch = true;
       const msgAborted = Boolean(event.aborted || isAbortedWindow);
-      nextMessages = prevMessages.map((m) =>
-        m.id === event.messageId
-          ? {
-              ...m,
-              streaming: msgAborted ? false : Boolean(event.expectingTools),
-              planPending: msgAborted ? false : (event.planPending ?? m.planPending),
-              ...(msgAborted || m.aborted ? { aborted: true } : {})
-            }
-          : m
-      );
+      if (msgAborted) {
+        const target = prevMessages.find((m) => m.id === event.messageId);
+        const isBlankAssistant = Boolean(
+          target &&
+            target.role === "assistant" &&
+            !target.text.trim() &&
+            !(target.thinking ?? "").trim() &&
+            !(target.tools?.length)
+        );
+        if (isBlankAssistant) {
+          nextMessages = prevMessages.filter((m) => m.id !== event.messageId);
+          break;
+        }
+      }
+      nextMessages = prevMessages.map((m) => {
+        if (m.id !== event.messageId) return m;
+        const settledTools =
+          msgAborted && m.tools?.some((t) => t.status === "running")
+            ? m.tools.map((t) => (t.status === "running" ? { ...t, status: "aborted" as const } : t))
+            : undefined;
+        return {
+          ...m,
+          streaming: msgAborted ? false : Boolean(event.expectingTools),
+          ...(settledTools ? { tools: settledTools } : {}),
+          planPending: msgAborted ? false : (event.planPending ?? m.planPending),
+          ...(msgAborted || m.aborted ? { aborted: true } : {})
+        };
+      });
       break;
     }
     case "error": {
       shouldTouch = true;
       nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-      const settled = settleMessagesAfterAbort(prevMessages, isAbortedWindow);
+      const settled = settleStreamingMessages(prevMessages, isAbortedWindow);
       const suppressAbortNoise =
         isInFlightAbort || (isAbortedWindow && isAbortLikeErrorMessage(event.message));
       nextMessages = suppressAbortNoise
@@ -524,7 +546,7 @@ export function reduceAgentEvent(
     case "agent_end": {
       shouldTouch = true;
       nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
-      nextMessages = settleMessagesAfterAbort(prevMessages, isAbortedWindow);
+      nextMessages = settleStreamingMessages(prevMessages, isAbortedWindow);
       break;
     }
   }

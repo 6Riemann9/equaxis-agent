@@ -113,6 +113,7 @@ export interface ManagedSessionRuntime {
   browserConfigSignature: string;
   runtimeConfigSignature: string;
   pendingRestart?: boolean;
+  abortPromise?: Promise<void> | null;
   inFlightPrompts: number;
   currentModelLabel?: string;
   thinkingLevel?: string;

@@ -22,6 +22,8 @@ export interface PiRpcStreamState {
   currentModelLabel?: string;
   agentStartCounter: number;
   settledCounter: number;
+  turnInProgress?: boolean;
+  interruptingForSteer?: boolean;
 }
 
 export interface PiRpcEventHandlerContext extends ApprovalDialogHost {
@@ -100,9 +102,20 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     return;
   }
 
+  if (type === "turn_start") {
+    streamState.turnInProgress = true;
+    return;
+  }
+
+  if (type === "turn_end") {
+    streamState.turnInProgress = false;
+    return;
+  }
+
   if (type === "message_start") {
     const msg = raw.message as Record<string, any> | undefined;
     if (msg?.role === "assistant") {
+      streamState.turnInProgress = true;
       const messageId = generateBackendMessageId();
       streamState.currentMessageId = messageId;
       streamState.lastAssistantMessageId = messageId;
@@ -135,6 +148,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
   }
 
   if (type === "tool_execution_start") {
+    streamState.turnInProgress = true;
     const messageId =
       streamState.currentMessageId ??
       streamState.lastAssistantMessageId ??
@@ -237,15 +251,22 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
   }
 
   if (type === "agent_end") {
-    ctx.emit({ sessionId, type: "agent_end" });
+    streamState.turnInProgress = false;
+    if (!streamState.interruptingForSteer) {
+      ctx.emit({ sessionId, type: "agent_end" });
+    }
     return;
   }
 
   if (type === "agent_settled") {
     streamState.settledCounter += 1;
     streamState.isRunning = false;
+    streamState.turnInProgress = false;
+    streamState.currentMessageId = null;
     ctx.activeTools.clear();
     ctx.toolMessageByCallId.clear();
-    ctx.emit({ sessionId, type: "status", isRunning: false });
+    if (!streamState.interruptingForSteer) {
+      ctx.emit({ sessionId, type: "status", isRunning: false });
+    }
   }
 }

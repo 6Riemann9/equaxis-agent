@@ -67,6 +67,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
   const explicitSessionPermissionModes = new Map<string, PermissionMode>();
   const manuallyAbortedSessions = new Set<string>();
   const flushingQueueSessions = new Set<string>();
+  const abortingSessions = new Map<string, Promise<void>>();
 
   const autoNamedSet: typeof set = (partial, replace) => {
     if (typeof partial === "function") {
@@ -147,7 +148,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     lastEventAtBySession,
     approvalSessionById,
     explicitSessionPermissionModes,
-    manuallyAbortedSessions
+    manuallyAbortedSessions,
+    abortingSessions
   });
   const sideChatActions = createSideChatActions(set, get);
   const reviewCommentsActions = createReviewCommentsActions(set);

@@ -713,9 +713,13 @@ export function createDefaultPiRpcSessionBackend({
       stallWatchdog?.endTurn();
       clearPendingApprovals();
       if (api.isAlive()) {
-        const resp = await sendRpc({ type: "abort" }, 3000).catch(() => null);
+        await sendRpc({ type: "clear_queue" }, 2000).catch(() => null);
+        const resp = await sendRpc({ type: "abort" }, 8000).catch(() => null);
         if (resp && resp.success === false) {
           throw new Error(resp.error || "Pi RPC abort failed");
+        }
+        if (resp === null && api.isAlive()) {
+          await api.stop().catch(() => false);
         }
       }
       isRunning = false;

@@ -213,9 +213,16 @@ export async function agentSendOperation(
     }
   }
   const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
+  let waitedForAbort = false;
   const prevRuntime = ctx.runtimes.get(params.sessionId) ?? null;
+  if (prevRuntime?.abortPromise) {
+    waitedForAbort = true;
+    await prevRuntime.abortPromise.catch(() => {
+      // catch-ok: 等待在途 abort 收尾后再发起新请求，避免新消息误当成 steer 进入垂死回合
+    });
+  }
   const coordinatorCtx = ctx.getRuntimeCoordinatorContext();
-  const runtime = await ensureRuntimeOperation(coordinatorCtx, {
+  const ensureOpts = {
     sessionId: params.sessionId,
     cwd: params.cwd,
     sessionFile: params.sessionFile,
@@ -235,7 +242,17 @@ export async function agentSendOperation(
     networkProfile: desktopSettings.system.networkProfile,
     model: params.model,
     thinkingLevel: params.thinkingLevel
-  });
+  };
+  let runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+  if (runtime.abortPromise) {
+    waitedForAbort = true;
+    await runtime.abortPromise.catch(() => {
+      // catch-ok: 等待并发触发的 abort 收尾后再继续发送
+    });
+  }
+  if (!runtime.backend.isAlive()) {
+    runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+  }
   const reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
 
   if (reusedRuntime && params.model?.provider && params.model?.modelId) {
@@ -327,15 +344,19 @@ export async function agentSendOperation(
     backendKind: runtime.backend.kind ?? backendKind
   });
 
-  let streamingBehavior =
-    params.streamingBehavior ?? (runtime.isRunning || runtime.inFlightPrompts > 0 ? "steer" : undefined);
+  let streamingBehavior = waitedForAbort
+    ? params.streamingBehavior === "followUp"
+      ? "followUp"
+      : undefined
+    : params.streamingBehavior ?? (runtime.isRunning || runtime.inFlightPrompts > 0 ? "steer" : undefined);
   const rpcImages = sanitizePromptImages(params.images);
-  runtime.lastActiveAtMs = coordinatorCtx.nowMs();
-  runtime.inFlightPrompts += 1;
+  let activeRuntime = runtime;
+  activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
+  activeRuntime.inFlightPrompts += 1;
   try {
     let result: { disposition?: string };
     try {
-      result = await runtime.backend.prompt({
+      result = await activeRuntime.backend.prompt({
         message: outgoing,
         images: rpcImages.length > 0 ? rpcImages : undefined,
         streamingBehavior
@@ -344,11 +365,22 @@ export async function agentSendOperation(
       const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
       if (!streamingBehavior && /already processing|specify streamingBehavior/i.test(msg)) {
         streamingBehavior = "steer";
-        runtime.isRunning = true;
-        result = await runtime.backend.prompt({
+        activeRuntime.isRunning = true;
+        result = await activeRuntime.backend.prompt({
           message: outgoing,
           images: rpcImages.length > 0 ? rpcImages : undefined,
           streamingBehavior
+        });
+      } else if (!activeRuntime.backend.isAlive()) {
+        // 若插队打断超时回收了卡死子进程，透明重建运行态并重发一次
+        activeRuntime.inFlightPrompts = Math.max(0, activeRuntime.inFlightPrompts - 1);
+        activeRuntime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+        activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
+        activeRuntime.inFlightPrompts += 1;
+        streamingBehavior = undefined;
+        result = await activeRuntime.backend.prompt({
+          message: outgoing,
+          images: rpcImages.length > 0 ? rpcImages : undefined
         });
       } else {
         throw firstErr;
@@ -359,10 +391,14 @@ export async function agentSendOperation(
       disposition: result.disposition ?? "started"
     };
   } finally {
-    runtime.lastActiveAtMs = coordinatorCtx.nowMs();
-    runtime.inFlightPrompts = Math.max(0, runtime.inFlightPrompts - 1);
-    if (runtime.pendingRestart && !runtime.isRunning && runtime.inFlightPrompts === 0) {
-      schedulePendingRestartTeardown(coordinatorCtx, runtime);
+    activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
+    activeRuntime.inFlightPrompts = Math.max(0, activeRuntime.inFlightPrompts - 1);
+    if (
+      activeRuntime.pendingRestart &&
+      !activeRuntime.isRunning &&
+      activeRuntime.inFlightPrompts === 0
+    ) {
+      schedulePendingRestartTeardown(coordinatorCtx, activeRuntime);
     }
   }
 }

@@ -142,6 +142,10 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
         }
       }
 
+      if (isAborted && !text && !thinking && tools.length === 0) {
+        return;
+      }
+
       const modelLabel =
         msg.provider && msg.model ? `${msg.provider}/${msg.model}` : undefined;
       const rawErrorText = msg.errorMessage ? String(msg.errorMessage) : "";

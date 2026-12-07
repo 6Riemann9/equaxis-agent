@@ -74,8 +74,24 @@ export async function agentAbortOperation(
 ): Promise<void> {
   const runtime = ctx.runtimes.get(params.sessionId);
   if (runtime) {
+    if (runtime.abortPromise) {
+      return await runtime.abortPromise;
+    }
     runtime.lastActiveAtMs = ctx.nowMs();
-    await runtime.backend.abort();
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        await runtime.backend.abort();
+      } finally {
+        runtime.isRunning = false;
+        runtime.runStartedAtMs = null;
+        if (task && runtime.abortPromise === task) {
+          runtime.abortPromise = null;
+        }
+      }
+    })();
+    runtime.abortPromise = task;
+    await task;
     return;
   }
   if (ctx.resolveManagedHubConfig().enabled || ctx.hasHubClient()) {
