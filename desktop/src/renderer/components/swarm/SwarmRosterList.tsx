@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AlertTriangle,
+  ExternalLink,
   GitBranch,
   GitCompareArrows,
   Loader2,
@@ -26,6 +27,7 @@ export interface SwarmRosterListProps {
   onKillWorker: (workerName: string, force?: boolean) => void;
   onMentionWorker?: (workerName: string) => void;
   onOpenWorkerSession?: (worker: SwarmWorkerCard) => void;
+  onOpenWorkerWindow?: (worker: SwarmWorkerCard) => void;
   hasWorkerSession?: (worker: SwarmWorkerCard) => boolean;
 }
 
@@ -73,6 +75,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
   onKillWorker,
   onMentionWorker,
   onOpenWorkerSession,
+  onOpenWorkerWindow,
   hasWorkerSession
 }) => {
   const t = useT(locale);
@@ -294,6 +297,19 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                   >
                     <MessagesSquare className="h-3 w-3" />
                     <span>{t("swarmRoster.chat")}</span>
+                  </button>
+                )}
+
+                {onOpenWorkerWindow && (hasWorkerSession ? hasWorkerSession(worker) : Boolean(worker.sessionId)) && (
+                  <button
+                    type="button"
+                    data-testid={`swarm-open-window-${worker.name}`}
+                    onClick={() => onOpenWorkerWindow(worker)}
+                    aria-label={t("diag.openInNewWindow")}
+                    title={t("diag.openInNewWindow")}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
                   </button>
                 )}
 

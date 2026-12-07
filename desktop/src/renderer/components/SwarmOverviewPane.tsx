@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import type {
+  SessionTaskGraph,
   SwarmOverviewSnapshot,
   SwarmWorkerCard,
   SwarmWorktreeDiffResult,
   SwarmWorktreeMergeResult
 } from "@shared/protocol";
 import type { Locale } from "../lib/i18n";
+import { getDesktopClient } from "../lib/client";
 import { findSessionForSwarmWorker } from "../lib/swarm-sessions";
+import type { TaskGraphInput } from "../lib/task-tree-model";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { SwarmBoardFeed } from "./swarm/SwarmBoardFeed";
 import { SwarmHiveGraph } from "./swarm/SwarmHiveGraph";
@@ -18,6 +21,7 @@ import {
   type SwarmViewTab
 } from "./swarm/SwarmPlanSection";
 import { SwarmRosterList } from "./swarm/SwarmRosterList";
+import { SwarmTaskTreeView } from "./swarm/SwarmTaskTreeView";
 import { SwarmWorktreeDrawer } from "./swarm/SwarmWorktreeDrawer";
 
 export type { SwarmViewTab };
@@ -25,14 +29,16 @@ export type { SwarmViewTab };
 export interface SwarmOverviewPaneProps {
   /** 可选外部覆盖快照与语言，便于无远程环境或 SSR 独立测试 */
   overview?: SwarmOverviewSnapshot | null;
+  taskGraph?: SessionTaskGraph | TaskGraphInput | null;
   diff?: SwarmWorktreeDiffResult | null;
   locale?: Locale;
   initialTab?: SwarmViewTab;
 }
 
-/** Equaxis Swarm 四视图协同看板（概览 + 消息板 + 像素小蜜蜂名册 + 蜂巢关系图） */
+/** Equaxis Swarm 五视图协同看板（概览 + 消息板 + 像素小蜜蜂名册 + 蜂巢关系图 + 任务树/时间线） */
 export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   overview: overviewProp,
+  taskGraph: taskGraphProp,
   diff: diffProp,
   locale: localeProp,
   initialTab = "overview"
@@ -41,6 +47,8 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   const cwd = useDesktopStore((s) => s.cwd);
   const models = useDesktopStore((s) => s.models);
   const sessions = useDesktopStore((s) => s.sessions);
+  const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const taskGraphsBySession = useDesktopStore((s) => s.taskGraphsBySession);
   const swarmsById = useDesktopStore((s) => s.swarmsById);
   const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
   const selectedWorkerDiff = useDesktopStore((s) => s.selectedWorkerDiff);
@@ -51,6 +59,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   const clearSelectedWorkerDiff = useDesktopStore((s) => s.clearSelectedWorkerDiff);
   const loadSwarmsList = useDesktopStore((s) => s.loadSwarmsList);
   const loadSwarmOverview = useDesktopStore((s) => s.loadSwarmOverview);
+  const loadSessionTasks = useDesktopStore((s) => s.loadSessionTasks);
   const postSwarmMessage = useDesktopStore((s) => s.postSwarmMessage);
   const switchSwarmWorkerModel = useDesktopStore((s) => s.switchSwarmWorkerModel);
   const killSwarmWorker = useDesktopStore((s) => s.killSwarmWorker);
@@ -86,11 +95,25 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
       : (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? swarmList[0] ?? null;
 
   const activeDiff = diffProp !== undefined ? diffProp : selectedWorkerDiff;
+  const targetTodoSessionId = activeSwarm?.sessionId || activeSessionId || null;
+  const activeTaskGraph =
+    taskGraphProp !== undefined
+      ? taskGraphProp
+      : (activeSwarm?.sessionId ? taskGraphsBySession[activeSwarm.sessionId] : undefined) ??
+        (activeSessionId ? taskGraphsBySession[activeSessionId] : undefined) ??
+        null;
 
   useEffect(() => {
     if (overviewProp !== undefined) return;
     if (swarmList.length === 0) void loadSwarmsList(cwd || undefined);
   }, [cwd, loadSwarmsList, overviewProp, swarmList.length]);
+
+  useEffect(() => {
+    if (overviewProp !== undefined || taskGraphProp !== undefined || viewTab !== "timeline") return;
+    if (targetTodoSessionId && !(targetTodoSessionId in taskGraphsBySession)) {
+      void loadSessionTasks(targetTodoSessionId, cwd || undefined);
+    }
+  }, [cwd, loadSessionTasks, overviewProp, targetTodoSessionId, taskGraphProp, taskGraphsBySession, viewTab]);
 
   const handleRefresh = async () => {
     if (activeSwarm?.swarmId) await loadSwarmOverview(activeSwarm.swarmId, cwd || undefined);
@@ -168,6 +191,24 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
     if (target) await selectSession(target);
   };
 
+  const handleOpenWorkerWindow = async (worker: SwarmWorkerCard) => {
+    const opener = getDesktopClient().windowOpenSession;
+    if (typeof opener !== "function") return;
+    const findMatch = (list: typeof sessions) => findSessionForSwarmWorker(list, worker, activeSwarm?.swarmId);
+    let target = findMatch(useDesktopStore.getState().sessions);
+    if (!target && !worker.sessionId) {
+      await refreshSessions();
+      target = findMatch(useDesktopStore.getState().sessions);
+    }
+    const targetSessionId = target?.id ?? worker.sessionId;
+    if (!targetSessionId) return;
+    await opener({
+      sessionId: targetSessionId,
+      projectRoot: target?.cwd || worker.worktreePath || cwd || undefined,
+      compact: true
+    });
+  };
+
   if (!activeSwarm) {
     return <SwarmEmptyState locale={locale} loading={swarmLoading} onRefresh={() => void handleRefresh()} />;
   }
@@ -189,6 +230,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
         if (viewTab === "members") setViewTab("board");
       }}
       onOpenWorkerSession={(worker) => void handleOpenWorkerSession(worker)}
+      onOpenWorkerWindow={(worker) => void handleOpenWorkerWindow(worker)}
       hasWorkerSession={(worker) => Boolean(worker.sessionId || findSessionForSwarmWorker(sessions, worker, activeSwarm.swarmId))}
     />
   );
@@ -281,6 +323,14 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
               setViewTab("board");
             }}
             onInspectWorkerSession={(worker) => void handleOpenWorkerSession(worker)}
+          />
+        )}
+        {viewTab === "timeline" && (
+          <SwarmTaskTreeView
+            overview={activeSwarm}
+            taskGraph={activeTaskGraph}
+            locale={locale}
+            onJumpToWorker={(worker) => void handleOpenWorkerSession(worker)}
           />
         )}
       </div>

@@ -6,6 +6,13 @@
  */
 
 import type { AgentStreamEvent } from "./protocol/agent-events.js";
+import type {
+  DeepLinkActionPayload,
+  ManagedWindowSummary,
+  WindowOpenSessionInput,
+  WindowOpenSessionResult,
+  WindowSetScopeInput
+} from "./protocol/diagnostics.js";
 import type { PtyDataEvent, PtyExitEvent } from "./protocol/pty.js";
 import type { DesktopAppAction } from "./protocol/settings.js";
 import type { PreviewServerState } from "./protocol/updates-browser.js";
@@ -33,10 +40,17 @@ export * from "./protocol/updates-browser.js";
 
 export type { BrowserNavigateResult, BrowserScreenshotResult } from "./browser-protocol.js";
 export type {
+  DeepLinkActionPayload,
+  DiagnosticBundleExportInput,
+  DiagnosticBundleExportResult,
+  ManagedWindowSummary,
   StartupTraceSnapshot,
   StartupTraceStageName,
   StartupTraceStageRecord,
-  SystemDiagnosticsSnapshot
+  SystemDiagnosticsSnapshot,
+  WindowOpenSessionInput,
+  WindowOpenSessionResult,
+  WindowSetScopeInput
 } from "./protocol/diagnostics.js";
 export type {
   SessionForkParams,
@@ -65,8 +79,12 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   onAgentEvent(listener: (event: AgentStreamEvent) => void): () => void;
   onPreviewEvent(listener: (state: PreviewServerState) => void): () => void;
   onAppAction?(listener: (action: DesktopAppAction) => void): () => void;
+  onDeepLink?(listener: (link: DeepLinkActionPayload) => void): () => void;
 
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
+  windowOpenSession?(params: WindowOpenSessionInput): Promise<WindowOpenSessionResult>;
+  windowSetScope?(params: WindowSetScopeInput): Promise<ManagedWindowSummary | null>;
+  windowList?(): Promise<ManagedWindowSummary[]>;
   openExternal?(url: string): Promise<void>;
   openPath?(targetPath: string): Promise<void>;
   getPathForFile?(file: File): string | null;

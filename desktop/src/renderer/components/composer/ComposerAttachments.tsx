@@ -4,6 +4,7 @@ import type { ChatMessageAttachment, InlineReviewComment } from "@shared/protoco
 import { type ComposerAttachment, formatByteSize } from "../../lib/composer-attachments";
 import { type Locale, translate } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { SharedAttachmentImageButton } from "../chat/ChatMessageShared";
 
 /** 从文件夹路径提取末端展示名称 */
 export function extractFolderDisplayName(folderPath: string): string {
@@ -168,17 +169,12 @@ export const MessageAttachmentsList: React.FC<{
     <div className="mt-2 flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] pt-2">
       {attachments.map((att, idx) =>
         att.kind === "image" && att.previewUrl ? (
-          <div
+          <SharedAttachmentImageButton
             key={`${att.name}-${idx}`}
-            className="inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pl-1 pr-2 text-[11px] text-[var(--text-secondary)]"
-          >
-            <img
-              src={att.previewUrl}
-              alt={att.name}
-              className="h-7 w-7 shrink-0 rounded-md object-cover"
-            />
-            <span className="truncate font-medium text-[var(--text-primary)]">{att.name}</span>
-          </div>
+            src={att.previewUrl}
+            name={att.name}
+            locale={locale}
+          />
         ) : att.kind === "folder" ? (
           <span
             key={`${att.name}-${idx}`}

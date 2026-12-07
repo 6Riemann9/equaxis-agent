@@ -425,3 +425,56 @@ declare module "#protocol/ssh-core" {
 
   export function formatSshCommandLine(command: string, args?: string[]): string;
 }
+
+declare module "#protocol/secrets" {
+  export const SENSITIVE_KEY_RE: RegExp;
+  export const NON_SECRET_TOKEN_COUNT_KEY_RE: RegExp;
+  export const STRUCTURAL_METADATA_KEYS: ReadonlySet<string>;
+
+  export function redactSecretText(
+    text: unknown,
+    options?: { mode?: "full" | "preview" | "disabled"; structuralKey?: boolean }
+  ): string;
+
+  export function containsSecretText(
+    text: unknown,
+    options?: { structuralKey?: boolean }
+  ): boolean;
+}
+
+declare module "#protocol/path-safety" {
+  export function isSameOrInside(rootDir: string, targetPath: string): boolean;
+  export function assertSafePathSegments(
+    rawPath: string,
+    options?: {
+      allowEmpty?: boolean;
+      allowAbsolute?: boolean;
+      allowDrivePrefix?: boolean;
+      rejectUnc?: boolean;
+      rejectTraversal?: boolean;
+    }
+  ): string[];
+  export function resolveSafeRealPath(
+    targetAbs: string,
+    rootAbs: string,
+    options?: { maxSymlinkDepth?: number }
+  ): string;
+  export function assertPathInsideBase(
+    targetPath: string,
+    rootDir: string,
+    options?: {
+      allowEmpty?: boolean;
+      allowAbsolute?: boolean;
+      allowDrivePrefix?: boolean;
+      rejectUnc?: boolean;
+      rejectTraversal?: boolean;
+      maxSymlinkDepth?: number;
+      rootRelPath?: string;
+    }
+  ): {
+    root: string;
+    absPath: string;
+    realPath: string;
+    relPath: string;
+  };
+}

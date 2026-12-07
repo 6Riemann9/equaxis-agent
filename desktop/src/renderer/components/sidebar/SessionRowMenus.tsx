@@ -32,6 +32,7 @@ import { translate, useT, type Locale } from "../../lib/i18n";
 import type { SessionSortBy } from "../../lib/session-order";
 import { normalizeProjectPathKey } from "../../lib/sidebar-projects";
 import { NerdTerminalIcon } from "../NerdIcons";
+import { SessionExportItem, SessionNewWindowItem } from "./SessionExportItem";
 
 type ViewSubmenu = "group" | "sort" | "show" | null;
 
@@ -347,6 +348,8 @@ export interface SessionRowActionMenuProps {
   onMoveToProject: (session: DesktopSessionInfo, targetProjectPath: string) => void;
   /** 归档或恢复归档会话回调 */
   onToggleArchive: (session: DesktopSessionInfo) => void;
+  /** 导出脱敏 HTML 会话回调（可选） */
+  onExportHtml?: (session: DesktopSessionInfo) => void;
   /** 确认永久删除会话回调 */
   onDelete: (session: DesktopSessionInfo) => void;
   /** 关闭菜单回调 */
@@ -357,21 +360,8 @@ export interface SessionRowActionMenuProps {
  * 侧边栏单条会话的上下文更多操作菜单（含重命名、置顶、分屏、Teleport、移动到项目、归档与删除二次确认）。
  */
 export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
-  session,
-  pos,
-  locale,
-  isPinned,
-  isArchived,
-  availableProjects,
-  menuRef,
-  onRename,
-  onTogglePin,
-  onCompareSplit,
-  onOpenTeleport,
-  onMoveToProject,
-  onToggleArchive,
-  onDelete,
-  onClose
+  session, pos, locale, isPinned, isArchived, availableProjects, menuRef,
+  onRename, onTogglePin, onCompareSplit, onOpenTeleport, onMoveToProject, onToggleArchive, onExportHtml, onDelete, onClose
 }) => {
   const isZh = locale === "zh";
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -520,14 +510,11 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
 
       <div className="my-1 h-px bg-[var(--border-subtle)]" />
 
-      <button
-        type="button"
-        onClick={() => {
-          onToggleArchive(session);
-          onClose?.();
-        }}
-        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-      >
+      <SessionNewWindowItem session={session} locale={locale} onClose={onClose} />
+
+      <SessionExportItem session={session} locale={locale} onExportHtml={onExportHtml} onClose={onClose} />
+
+      <button type="button" onClick={() => { onToggleArchive(session); onClose?.(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]">
         {isArchived ? (
           <>
             <ArchiveRestore className="h-3.5 w-3.5 text-[var(--text-secondary)]" />

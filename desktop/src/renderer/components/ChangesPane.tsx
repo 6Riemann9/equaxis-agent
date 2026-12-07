@@ -6,7 +6,6 @@ import {
   ChevronsUpDown,
   FilePenLine,
   ListTree,
-  MessageSquarePlus,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -14,11 +13,9 @@ import {
   Search,
   Send,
   Sparkles,
-  Trash2,
   X,
   Zap
 } from "lucide-react";
-import type { GitDiffFile } from "@shared/protocol";
 import type { ShadowCheckpointMeta } from "@shared/rpc/domains/git";
 import {
   buildLimitedDiffHunks,
@@ -27,7 +24,6 @@ import {
   shouldAutoCollapseDiffFile
 } from "../lib/diff-limits";
 import { getDesktopClient } from "../lib/client";
-import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
@@ -44,11 +40,15 @@ import {
   type FileListPosition,
   type ProcessedDiffHunk
 } from "./changes/ChangesDiffHelpers";
+import { ChangesInlineComments } from "./changes/ChangesInlineComments";
+import { ImageDiffViewer, isImageDiffFilePath } from "./changes/ImageDiffViewer";
 import { CheckpointTimelineBar } from "./CheckpointTimelineBar";
+import { ImageLightbox } from "./ImageLightbox";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 
 export const ChangesPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const gitStatus = useDesktopStore((s) => s.gitStatus);
   const gitDiff = useDesktopStore((s) => s.gitDiff);
   const reviewComments = useDesktopStore((s) => s.reviewComments);
@@ -83,6 +83,7 @@ export const ChangesPane: React.FC = () => {
   const [hunkDiscardError, setHunkDiscardError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [paneWidth, setPaneWidth] = useState(720);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string; caption?: string } | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -278,85 +279,21 @@ export const ChangesPane: React.FC = () => {
     setFileListPos((prev) => (prev === "auto" ? "left" : prev === "left" ? "right" : "auto"));
   };
 
-  const renderCommentBoxes = (filePath: string, side: "old" | "new", lineNum: number | null) => {
-    if (lineNum === null) return null;
-    const matchingComments = reviewComments.filter(
-      (c) => c.filePath === filePath && c.side === side && c.line === lineNum
-    );
-    const isDrafting =
-      draft && draft.filePath === filePath && draft.side === side && draft.line === lineNum;
-
-    if (matchingComments.length === 0 && !isDrafting) return null;
-
-    return (
-      <div className="border-y border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-sans">
-        {matchingComments.map((c) => (
-          <div
-            key={c.id}
-            className="mb-1.5 flex items-start justify-between gap-2 rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11.5px]"
-          >
-            <div className="min-w-0">
-              <div className="font-mono text-[10px] text-[var(--accent-primary)]">
-                L{c.line} ({c.side})
-              </div>
-              <div className="mt-0.5 text-[var(--text-primary)]">{c.body}</div>
-            </div>
-            <button
-              type="button"
-              aria-label={translate(locale, "a11y.deleteComment")}
-              onClick={() => removeReviewComment(c.id)}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
-          </div>
-        ))}
-
-        {isDrafting && draft && (
-          <form
-            onSubmit={submitDraft}
-            className="rounded-lg border border-[var(--accent-primary)]/50 bg-[var(--bg-surface)] p-2"
-          >
-            <textarea
-              autoFocus
-              rows={2}
-              value={commentBody}
-              onChange={(e) => setCommentBody(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingKeyEvent(e)) return;
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  setDraft(null);
-                } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                  e.preventDefault();
-                  submitDraft(e);
-                }
-              }}
-              placeholder={translate(locale, "diffCommentPlaceholder", { line: draft.line })}
-              className="w-full resize-none bg-transparent font-sans text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-            />
-            <div className="mt-2 flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => setDraft(null)}
-                className="rounded px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                {translate(locale, "diffCommentCancel")}
-              </button>
-              <button
-                type="submit"
-                disabled={!commentBody.trim()}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-40"
-              >
-                <MessageSquarePlus className="h-3 w-3" />
-                {translate(locale, "diffCommentSave")}
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
-    );
-  };
+  const renderCommentBoxes = (filePath: string, side: "old" | "new", lineNum: number | null) => (
+    <ChangesInlineComments
+      filePath={filePath}
+      side={side}
+      lineNum={lineNum}
+      locale={locale}
+      reviewComments={reviewComments}
+      draft={draft}
+      commentBody={commentBody}
+      onCommentBodyChange={setCommentBody}
+      onCancelDraft={() => setDraft(null)}
+      onSubmitDraft={submitDraft}
+      onRemoveComment={removeReviewComment}
+    />
+  );
 
   if (gitDiff === null) {
     const isNonRepo = gitStatus !== null && !gitStatus.isRepo;
@@ -883,7 +820,14 @@ export const ChangesPane: React.FC = () => {
                   </div>
 
                   {!isCollapsed &&
-                    (file.binary ? (
+                    (isImageDiffFilePath(file.path) ? (
+                      <ImageDiffViewer
+                        cwd={cwd}
+                        file={file}
+                        locale={locale}
+                        onOpenLightbox={setLightboxImage}
+                      />
+                    ) : file.binary ? (
                       <div className="p-4 text-[12px] text-[var(--text-muted)]">
                         {translate(locale, "diffBinary")}
                       </div>
@@ -1125,6 +1069,14 @@ export const ChangesPane: React.FC = () => {
           )}
         </div>
       </div>
+      <ImageLightbox
+        open={Boolean(lightboxImage)}
+        src={lightboxImage?.src ?? null}
+        alt={lightboxImage?.alt}
+        caption={lightboxImage?.caption}
+        locale={locale}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 };

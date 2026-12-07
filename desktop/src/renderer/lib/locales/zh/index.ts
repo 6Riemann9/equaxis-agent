@@ -1,6 +1,9 @@
 import { zhA11y } from "./a11y";
 import { zhChat } from "./chat";
+import { zhChatTools } from "./chat-tools";
 import { zhCommon } from "./common";
+import { zhDiagnostics } from "./diagnostics";
+import { zhEvalBench } from "./eval-bench";
 import { zhHooks } from "./hooks";
 import { zhPreview } from "./preview";
 import { zhProjects } from "./projects";
@@ -9,19 +12,25 @@ import { zhWorkspace } from "./workspace";
 
 export const zhMessages = {
   ...zhCommon,
+  ...zhDiagnostics,
   ...zhA11y,
   ...zhWorkspace,
   ...zhChat,
+  ...zhChatTools,
   ...zhPreview,
   ...zhHooks,
   ...zhSettings,
-  ...zhProjects
+  ...zhProjects,
+  ...zhEvalBench
 } as const;
 
 export {
   zhA11y,
   zhChat,
+  zhChatTools,
   zhCommon,
+  zhDiagnostics,
+  zhEvalBench,
   zhHooks,
   zhPreview,
   zhProjects,

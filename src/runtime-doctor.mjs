@@ -99,7 +99,162 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
 function buildContext(options = {}) {
   return {
     ...buildPreflightContext(options),
+    userExtensionsDir: options.userExtensionsDir,
     spawnSyncImpl: options.spawnSyncImpl ?? spawnSync
+  };
+}
+
+function realpathKey(targetPath) {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    // catch-ok: 尚未创建的扩展目录解析 realpath 失败时回落字面规范路径去重
+    return resolved;
+  }
+}
+
+function loadContractEntrySet(extDir, fallbackContracts = null) {
+  const manifestPath = path.join(extDir, "contracts.json");
+  if (!fs.existsSync(manifestPath)) return fallbackContracts ?? new Map();
+  try {
+    const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const map = new Map();
+    for (const item of raw?.extensions ?? []) {
+      const entry = String(item?.entry ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
+      if (entry) map.set(entry, String(item?.id ?? entry));
+    }
+    return map;
+  } catch {
+    // catch-ok: contracts.json 解析失败时返回空映射，由 extension-contracts 探针报错并标出未签约扩展
+    return new Map();
+  }
+}
+
+function collectExtensionFilesInDir(extDir) {
+  const results = [];
+  if (!fs.existsSync(extDir)) return results;
+  for (const entry of fs.readdirSync(extDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.name === "vendor" || entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+    const full = path.join(extDir, entry.name);
+    if (entry.isFile() && /\.(?:ts|js|mjs)$/i.test(entry.name) && !/\.test\.(?:ts|js|mjs)$/i.test(entry.name)) {
+      results.push({ absFile: full, relEntry: entry.name });
+    } else if (entry.isDirectory()) {
+      for (const sub of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!sub.isFile() || /\.test\.(?:ts|js|mjs)$/i.test(sub.name)) continue;
+        if (/^index\.(?:ts|js|mjs)$/i.test(sub.name) || new RegExp(`^${entry.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.(?:ts|js|mjs)$`, "i").test(sub.name)) {
+          results.push({ absFile: path.join(full, sub.name), relEntry: `${entry.name}/${sub.name}`, dirKey: entry.name });
+        }
+      }
+    }
+  }
+  return results;
+}
+
+function findUserExtensionContract(absFile) {
+  const dir = path.dirname(absFile);
+  const stem = path.basename(absFile, path.extname(absFile));
+  const candidates = [path.join(dir, `${stem}.contract.json`), path.join(dir, "contract.json")];
+  for (const c of candidates) {
+    if (!fs.existsSync(c)) continue;
+    try {
+      return JSON.parse(fs.readFileSync(c, "utf8"));
+    } catch {
+      // catch-ok: 用户扩展契约 JSON 损坏时视为未签约扩展
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 审计工作区/运行时 `.pi/extensions` 与用户级 `~/.equaxis/extensions` 的扩展信任级别。
+ */
+export function auditExtensionTrust({
+  projectRoot,
+  runtimeRoot,
+  env = process.env,
+  userExtensionsDir
+} = {}) {
+  const resolvedProject = path.resolve(projectRoot || process.cwd());
+  const resolvedRuntime = path.resolve(runtimeRoot || resolvedProject);
+  const resolvedUserDir = userExtensionsDir
+    ? path.resolve(userExtensionsDir)
+    : env?.EQUAXIS_EXTENSIONS_DIR?.trim()
+      ? path.resolve(env.EQUAXIS_EXTENSIONS_DIR.trim())
+      : path.join(resolveCliHomeDir(env), ".equaxis", "extensions");
+
+  const scanTargets = [
+    { dir: path.join(resolvedProject, ".pi", "extensions"), source: "workspace" },
+    { dir: path.join(resolvedRuntime, ".pi", "extensions"), source: "runtime" },
+    { dir: resolvedUserDir, source: "user" }
+  ];
+
+  const seenDirs = new Set();
+  const scannedDirs = [];
+  const extensions = [];
+
+  for (const target of scanTargets) {
+    const key = realpathKey(target.dir);
+    if (seenDirs.has(key)) continue;
+    seenDirs.add(key);
+    scannedDirs.push(target.dir);
+
+    const files = collectExtensionFilesInDir(target.dir);
+    if (files.length === 0) continue;
+
+    if (target.source === "user") {
+      for (const item of files) {
+        const contract = findUserExtensionContract(item.absFile);
+        const trustLevel = !contract
+          ? "third-party-uncontracted"
+          : contract.signature
+            ? "signed-third-party"
+            : "unsigned-third-party";
+        extensions.push({
+          id: contract?.id ?? path.basename(item.absFile, path.extname(item.absFile)),
+          name: item.relEntry,
+          file: item.absFile,
+          source: "user",
+          trustLevel,
+          contracted: Boolean(contract),
+          trusted: trustLevel === "signed-third-party"
+        });
+      }
+      continue;
+    }
+
+    const contractMap = loadContractEntrySet(target.dir);
+    for (const item of files) {
+      const matchedId = contractMap.get(item.relEntry) ?? (item.dirKey ? contractMap.get(item.dirKey) : undefined);
+      const contracted = Boolean(matchedId);
+      const trustLevel = contracted ? "core-contracted" : "third-party-uncontracted";
+      extensions.push({
+        id: matchedId ?? path.basename(item.absFile, path.extname(item.absFile)),
+        name: item.relEntry,
+        file: item.absFile,
+        source: target.source,
+        trustLevel,
+        contracted,
+        trusted: contracted
+      });
+    }
+  }
+
+  const uncontracted = extensions.filter((item) => item.trustLevel === "third-party-uncontracted");
+  const unsigned = extensions.filter((item) => item.trustLevel === "unsigned-third-party");
+  const untrusted = extensions.filter((item) => !item.trusted);
+  const coreContractedCount = extensions.filter((item) => item.trustLevel === "core-contracted").length;
+
+  return {
+    scannedDirs,
+    total: extensions.length,
+    coreContractedCount,
+    thirdPartyUncontractedCount: uncontracted.length,
+    unsignedThirdPartyCount: unsigned.length,
+    uncontracted,
+    untrusted,
+    extensions
   };
 }
 
@@ -277,11 +432,37 @@ export function createEquaxisDoctorRegistry(options = {}) {
     "credentials"
   );
 
+  registry.register(
+    "extension-trust",
+    "Extension trust",
+    (c) => {
+      const trust = auditExtensionTrust({
+        projectRoot: c.projectRoot,
+        runtimeRoot: c.runtimeRoot,
+        env: c.env,
+        userExtensionsDir: c.userExtensionsDir
+      });
+      c.extensionTrust = trust;
+      if (trust.untrusted.length > 0) {
+        const list = trust.untrusted.map((item) => `${item.name} [${item.trustLevel}]`).join(", ");
+        return {
+          ok: true,
+          detail: `warning: ${trust.untrusted.length} third-party extension(s) require review: ${list} (core-contracted=${trust.coreContractedCount})`
+        };
+      }
+      return {
+        ok: true,
+        detail: `core-contracted=${trust.coreContractedCount}; third-party-uncontracted=0`
+      };
+    },
+    "extensions"
+  );
+
   return { registry, ctx };
 }
 
 /**
- * 同步完整自检报告（覆盖启动预检 + 凭据、MemoryPort、协议适配器、熔断器与沙箱环境）。
+ * 同步完整自检报告（覆盖启动预检 + 凭据、MemoryPort、协议适配器、熔断器、沙箱与扩展信任审计）。
  */
 export function runDoctor(options = {}) {
   const { registry, ctx } = createEquaxisDoctorRegistry(options);
@@ -289,6 +470,7 @@ export function runDoctor(options = {}) {
   return {
     ...report,
     unifiedConfig: ctx.unifiedConfig,
-    extensionContracts: ctx.extensionContracts
+    extensionContracts: ctx.extensionContracts,
+    extensionTrust: ctx.extensionTrust ?? null
   };
 }

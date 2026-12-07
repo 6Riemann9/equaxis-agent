@@ -1,8 +1,8 @@
 # Equaxis 扩展契约、兼容规范与打包指南
 
-**适用版本**：Equaxis `1.5.0` · Pi 内核 `1.8.0` · 契约清单 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json)（`schemaVersion: 1`，`manifestVersion: 1`）
+**适用版本**：Equaxis `1.5.0` · npm 包 `equaxis-agent` · Pi 内核 `1.8.0` · 契约清单 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json)（`schemaVersion: 1`，`manifestVersion: 1`）
 
-本文档整合 Equaxis 扩展体系的兼容性规范、契约注册机制、Runtime Profile 归属矩阵、KV Prefix 注入顺序及纯 Node.js 打包分发边界，适用于编写、审计或升级 `.pi/extensions/` 下的全部扩展模块。
+本文档整合 Equaxis 扩展体系的兼容性规范、契约注册机制、Runtime Profile 归属矩阵、KV Prefix 注入顺序、`equaxis ext` 开发者 CLI 工具链、第三方扩展信任审计与纯 Node.js 打包分发边界，适用于编写、校验、打包或审计 `.pi/extensions/` 及第三方扩展模块。
 
 ---
 
@@ -86,11 +86,106 @@ Equaxis 通过 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json)
 
 ### 4.3 纯 Node.js 打包边界与严禁事项
 
-- **分发包结构**：npm 根包由 [package.json](../package.json) 的 `files` 清单精确收敛交付范围（Pure Node.js ESM 代码、`.pi/` 配置与扩展、受控文档与脚本）；桌面应用通过 [desktop/package.json](../desktop/package.json) 使用 `electron-builder` 开启 `asar: true`，并将编译产物 `native` 与 `runtime` 通过 `extraResources` 打包进平台安装器。
+- **分发包结构**：npm 根包 `equaxis-agent` 由 [package.json](../package.json) 的 `files` 清单精确收敛交付范围（Pure Node.js ESM 代码、`.pi/` 配置与扩展、受控文档与脚本）；桌面应用通过 [desktop/package.json](../desktop/package.json) 使用 `electron-builder` 开启 `asar: true`，并将编译产物 `native` 与 `runtime` 通过 `extraResources` 打包进平台安装器。
 - **架构禁令（硬性红线）**：
   - **严禁引入 Python 运行时或第三方语言桥接服务**：所有扩展（含 `memory`、`code-intelligence`、`ast-tools`、`swarm`）必须维持 100% 纯 Node.js ESM 或通过既定 Rust `equaxis-native` 原生通道实现，不得附带 Python 解释器依赖、外部守护进程脚本或跨语言临时胶水服务。
   - **严禁架构越权导入**：`.pi/extensions/` 仅可通过 `#protocol`、`#sandbox`、`#memory`、`#observability` 子路径和受管运行时服务接口调用微内核能力，禁止跨层级相对引用内部私有文件，亦禁止桌面端静态引入 `.pi/` 或 `src/` 非白名单路径（受 `check-arch-deps.mjs` 硬拦截）。
   - **严禁旁路执行工具**：任何新扩展注册的工具都必须接入 `tool-contract` 管道与策略审批流，禁止私自派生未受控 Shell 或写入受保护路径。
+
+---
+
+## 5. 扩展开发者 CLI 工具链（`equaxis ext`）
+
+Equaxis 通过 [src/cli-ext.mjs](../src/cli-ext.mjs) 提供零额外依赖的本地扩展脚手架、契约与权限校验以及确定性打包流程，统一经 `equaxis ext <init|validate|pack>` 调用（支持 `--json` 机器可读输出）。
+
+### 5.1 `equaxis ext init <name>` — 初始化扩展骨架
+
+```bash
+equaxis ext init my-tool [--dir <path>] [--force] [--json]
+```
+
+- **命名约束**：扩展 `name` 必须满足 kebab-case（`/^[a-z][a-z0-9-]{1,48}$/`），拒绝路径分隔符或 `..` 路径穿越；未传 `--dir` 时在当前工作目录创建 `<name>/`，指定 `--dir <path>` 时直接写入该目录下。
+- **生成文件清单**：
+  1. `<name>.ts`：现代 Equaxis/Pi TypeScript 扩展骨架，注册演示斜杠命令与只读工具（`annotations.readOnlyHint: true`）；使用纯内联 TypeScript 接口、不依赖外部未安装类型包，可独立通过 `tsc --noEmit` 严格检查。
+  2. `<name>.contract.json`：声明 `id`、`version`、`entry`、`piRange`、`failureMode`、`runtimeServices`、`commands`、`shortcuts`、`permissions` 与 `compatiblePi` 元数据。
+  3. `<name>.test.mjs`：基于 `node:test` 的独立骨架单元测试。
+
+### 5.2 `equaxis ext validate [targetPath]` — 契约、冲突与权限核验
+
+```bash
+equaxis ext validate [targetPath] [--host-root <dir>] [--pi-version <ver>] [--json]
+```
+
+`targetPath` 可指向扩展目录、`.contract.json` 或 `.ts`/`.js`/`.mjs` 入口文件（省略时检测当前目录）。校验失败时退出码为非零，并输出结构化诊断：
+
+1. **入口与体积边界**：校验入口文件存在、不得越出扩展目录、TypeScript/JS 语法无误，且源码（含局部相对依赖）严格 `<= 800` 行。
+2. **契约字段与 SemVer 范围**：校验 `id`、`version`、`piRange`（复用 `src/extension-compat.mjs` 的 `isValidVersionRange` / `satisfiesVersion`）、`failureMode`（`fatal` / `degrade`）与 `runtimeServices`（`config` / `diagnostics` / `trace` / `status`）。
+3. **命令与快捷键防冲突**：汇总契约声明及 AST 静态扫描到的 `registerCommand` / `registerShortcut` 调用，拒绝与 Pi 内置交互命令/保留快捷键、Equaxis CLI 保留子命令（如 `doctor`、`help`、`status`、`config`、`ext`）以及宿主 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json) 已注册项发生重名冲突（含动态不可静态解析注册拦截）。
+4. **权限面静态审计（`permissions`）**：对照扩展源码静态 AST 扫描的高风险原语，强制核验 `permissions` 声明一致性（见第 6 节）。
+5. **Pi 兼容矩阵校验**：结合 `compatiblePi` 与 `piRange` 校验当前宿主 Pi 版本及目标矩阵（`0.83.0`、`1.3.0`、`1.8.0`、`2.0.0` 等）兼容性。
+
+### 5.3 `equaxis ext pack [targetPath]` — Fail-Closed 确定性打包
+
+```bash
+equaxis ext pack [targetPath] [--out-dir <dir>] [--json]
+```
+
+- **Fail-Closed 门禁**：打包前强制执行 `validateExtension`；任一校验失败立即阻断退出，不生成任何归档文件。
+- **确定性纯 Node.js 归档**：使用 Node 内置 `zlib.gzipSync`（无 tar/zip 第三方依赖、无非确定时间戳）生成 `<id>-<version>.equaxis-ext.json.gz`，内含完整 `manifest`、排序后的 POSIX 路径 `files`（含文本 LF 规范化后的 base64 内容、字节大小与逐文件 `sha256`）及整包 `integrity.contentSha256` / 归档字节总摘要 `sha256`。
+
+---
+
+## 6. 权限声明规范（`permissions`）与兼容矩阵
+
+### 6.1 `permissions` 四维权限模型
+
+每个扩展契约必须显式声明 `permissions` 对象：
+
+```json
+"permissions": {
+  "fs": ["workspace:write"],
+  "network": ["https://api.example.com"],
+  "shell": false,
+  "hooks": ["session_start"]
+}
+```
+
+| 字段 | 类型 | 静态 AST 强制校验规则 |
+| --- | --- | --- |
+| `fs` | `string[]` | 源码中调用 `writeFile`、`appendFile`、`rm`、`rmdir`、`unlink`、`mkdir`、`rename`、`copyFile`、`cp`、`chmod`、`chown`、`truncate`、`createWriteStream` 等写入/变更原语时，必须声明非空 `permissions.fs` |
+| `network` | `string[]` | 源码中导入 `http`/`https`/`net`/`tls`/`dgram`/`http2` 或调用 `fetch`、`WebSocket`、`XMLHttpRequest`、`EventSource` 等网络原语时，必须声明非空 `permissions.network` |
+| `shell` | `boolean` | 源码中引用 `child_process`/`node:child_process` 或调用 `spawn`/`exec`/`execFile`/`fork`/`pi.exec` 等子进程原语时，必须显式声明 `permissions.shell: true` |
+| `hooks` | `string[]` | 源码中通过 `pi.on("<event>", ...)` 订阅的生命周期钩子事件，未列入 `permissions.hooks` 时发出审计告警 |
+
+### 6.2 `compatiblePi` 兼容矩阵元数据
+
+扩展契约通过 `piRange` 与 `compatiblePi` 描述宿主兼容边界：
+
+```json
+"compatiblePi": {
+  "range": ">=1.3.0 <2.0.0",
+  "tested": ["1.8.0"],
+  "hostEquaxis": "1.5.0"
+}
+```
+
+`equaxis ext validate` 会同时报告 `installedPiVersion`、`compatibleWithInstalledPi` 以及各基线 Pi 版本的矩阵判定结果 `compatibilityMatrix.targets`。
+
+---
+
+## 7. `equaxis doctor` 第三方扩展信任级别审计
+
+[src/runtime-doctor.mjs](../src/runtime-doctor.mjs) 在保留前 7 项启动预检探针顺序不变的基础上，于报告末尾追加 `extension-trust` 探针，并输出结构化 `extensionTrust` 字段。
+
+- **扫描范围**：工作区与运行时 `.pi/extensions/*.{ts,js,mjs}`（及 `<dir>/index.{ts,js,mjs}`，自动排除 `vendor/`）与用户级 `~/.equaxis/extensions`（可通过 `EQUAXIS_EXTENSIONS_DIR` 覆盖）。
+- **信任分级**：
+
+| 信任级别 | 判定条件 | `doctor` 行为 |
+| --- | --- | --- |
+| `core-contracted` | 在工作区/运行时 [.pi/extensions/contracts.json](../.pi/extensions/contracts.json) 中已签约纳管的扩展 | 标记为受信任（`trusted: true`） |
+| `signed-third-party` | 用户扩展目录中携带含有效 `signature` 契约的第三方扩展 | 标记为受信任第三方扩展 |
+| `unsigned-third-party` | 用户扩展目录中携带 `.contract.json` 但缺少签名的第三方扩展 | 列入 `extensionTrust.untrusted` 并发出审查告警 |
+| `third-party-uncontracted` | `.pi/extensions/` 中未在 `contracts.json` 登记的扩展，或用户目录中无契约文件的扩展 | 列入 `extensionTrust.uncontracted` 与 `checks` 告警清单（提示人工复核权限，不阻断合法 Pi 生态扩展加载） |
 
 ---
 

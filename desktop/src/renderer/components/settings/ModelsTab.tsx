@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -31,6 +31,11 @@ import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { SelectControl, SettingRow, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
+import { API_PROTOCOLS, NEW_PROVIDER_PRESETS, type ProviderPreset } from "./model-presets";
+
+const ModelEvalWorkbench = React.lazy(() =>
+  import("../models/ModelEvalWorkbench").then((m) => ({ default: m.ModelEvalWorkbench }))
+);
 
 interface ProviderDraft {
   id: string;
@@ -43,71 +48,6 @@ interface ProviderDraft {
   headers: Array<{ key: string; value: string }>;
   models: ModelEntryConfig[];
 }
-
-interface ProviderPreset {
-  presetId: string;
-  label: string;
-  id: string;
-  name: string;
-  api: ModelApiProtocol;
-  baseUrl: string;
-  sampleModelId: string;
-}
-
-const NEW_PROVIDER_PRESETS: readonly ProviderPreset[] = [
-  {
-    presetId: "openai-compat",
-    label: "OpenAI 兼容中转站",
-    id: "custom-openai",
-    name: "Custom OpenAI Gateway",
-    api: "openai-completions",
-    baseUrl: "https://api.example.com/v1",
-    sampleModelId: "gpt-4o"
-  },
-  {
-    presetId: "anthropic-compat",
-    label: "Anthropic Claude 接口",
-    id: "custom-anthropic",
-    name: "Custom Anthropic Gateway",
-    api: "anthropic-messages",
-    baseUrl: "https://api.anthropic.com",
-    sampleModelId: "claude-sonnet-4-5"
-  },
-  {
-    presetId: "deepseek-compat",
-    label: "DeepSeek 兼容接口",
-    id: "custom-deepseek",
-    name: "Custom DeepSeek",
-    api: "openai-completions",
-    baseUrl: "https://api.deepseek.com",
-    sampleModelId: "deepseek-chat"
-  },
-  {
-    presetId: "gemini-compat",
-    label: "Google Gemini 接口",
-    id: "custom-gemini",
-    name: "Custom Gemini",
-    api: "google-generative-ai",
-    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    sampleModelId: "gemini-2.5-pro"
-  },
-  {
-    presetId: "ollama-local",
-    label: "Ollama 本地模型",
-    id: "ollama",
-    name: "Ollama (Local)",
-    api: "openai-completions",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    sampleModelId: "qwen2.5-coder:32b"
-  }
-];
-
-const API_PROTOCOLS: Array<{ value: ModelApiProtocol; label: string }> = [
-  { value: "openai-completions", label: "OpenAI Chat Completions (/chat/completions)" },
-  { value: "openai-responses", label: "OpenAI Responses (/responses)" },
-  { value: "anthropic-messages", label: "Anthropic Messages (/v1/messages)" },
-  { value: "google-generative-ai", label: "Google Gemini (/models)" }
-];
 
 function providerToDraft(provider: ModelProviderSummary): ProviderDraft {
   return {
@@ -159,6 +99,7 @@ export const ModelsTab: React.FC = () => {
   const api = getDesktopClient();
 
   const [snapshot, setSnapshot] = useState<ModelsConfigSnapshot | null>(null);
+  const [subTab, setSubTab] = useState<"config" | "eval">("config");
   const [loading, setLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<string>("deepseek");
   const [draft, setDraft] = useState<ProviderDraft | null>(null);
@@ -530,7 +471,46 @@ export const ModelsTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {errorMsg && (
+      <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-1 text-[12px]">
+        <button
+          type="button"
+          data-testid="models-subtab-config"
+          onClick={() => setSubTab("config")}
+          className={`rounded-md px-3 py-1 font-medium transition-colors ${
+            subTab === "config"
+              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          {translate(locale, "evalBench.subTabConfig")}
+        </button>
+        <button
+          type="button"
+          data-testid="models-subtab-eval"
+          onClick={() => setSubTab("eval")}
+          className={`rounded-md px-3 py-1 font-medium transition-colors ${
+            subTab === "eval"
+              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          {translate(locale, "evalBench.subTabEval")}
+        </button>
+      </div>
+
+      {subTab === "eval" ? (
+        <Suspense
+          fallback={
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-6 text-center text-[12px] text-[var(--text-muted)]">
+              {translate(locale, "evalBench.loadingWorkbench")}
+            </div>
+          }
+        >
+          <ModelEvalWorkbench cwd={cwd} locale={locale} availableModels={snapshot?.availableModels} />
+        </Suspense>
+      ) : (
+        <>
+          {errorMsg && (
         <div className="flex items-start gap-2 rounded-[10px] border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-danger)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span className="flex-1 break-words">{errorMsg}</span>
@@ -1427,6 +1407,8 @@ export const ModelsTab: React.FC = () => {
           <span>models: {snapshot.modelsJsonPath}</span>
           <span>auth: {snapshot.authJsonPath}</span>
         </div>
+      )}
+        </>
       )}
     </div>
   );

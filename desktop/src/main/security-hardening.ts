@@ -26,6 +26,10 @@ export interface AssertIpcSenderOptions extends TrustedOriginOptions {
     isDestroyed?: () => boolean;
     webContents?: { mainFrame?: unknown };
   } | null;
+  getManagedWindows?: () => Array<{
+    isDestroyed?: () => boolean;
+    webContents?: { mainFrame?: unknown };
+  }>;
 }
 
 /**
@@ -230,13 +234,44 @@ export function assertTrustedIpcSender(
   if (!isTrustedAppOrigin(frameUrl, options)) {
     throw new Error(`Untrusted IPC sender blocked: ${String(frameUrl ?? "<missing-sender-frame>")}`);
   }
-  const mainWindow = options.getMainWindow?.() ?? null;
-  if (mainWindow && !mainWindow.isDestroyed?.() && mainWindow.webContents) {
-    if (event?.sender && event.sender !== mainWindow.webContents) {
+
+  const candidateWindows: Array<{ webContents: { mainFrame?: unknown } }> = [];
+  const seenWebContents = new Set<unknown>();
+  const addCandidate = (
+    win: { isDestroyed?: () => boolean; webContents?: { mainFrame?: unknown } } | null | undefined
+  ) => {
+    if (!win || win.isDestroyed?.() || !win.webContents) return;
+    if (seenWebContents.has(win.webContents)) return;
+    seenWebContents.add(win.webContents);
+    candidateWindows.push({ webContents: win.webContents });
+  };
+
+  if (options.getManagedWindows) {
+    for (const win of options.getManagedWindows()) {
+      addCandidate(win);
+    }
+  }
+  addCandidate(options.getMainWindow?.());
+
+  if (candidateWindows.length === 0) {
+    return;
+  }
+
+  if (event?.sender) {
+    const matched = candidateWindows.find((win) => event.sender === win.webContents);
+    if (!matched) {
       throw new Error("Untrusted IPC sender blocked: non-main WebContents");
     }
-    if (mainWindow.webContents.mainFrame && event?.senderFrame !== mainWindow.webContents.mainFrame) {
+    if (matched.webContents.mainFrame && event?.senderFrame !== matched.webContents.mainFrame) {
       throw new Error("Untrusted IPC sender blocked: non-main frame");
     }
+    return;
+  }
+
+  const frameMatched = candidateWindows.some(
+    (win) => !win.webContents.mainFrame || event?.senderFrame === win.webContents.mainFrame
+  );
+  if (!frameMatched) {
+    throw new Error("Untrusted IPC sender blocked: non-main frame");
   }
 }

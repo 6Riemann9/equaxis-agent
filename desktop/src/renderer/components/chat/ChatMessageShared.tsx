@@ -6,7 +6,7 @@
  * - Plan 模式交互确认卡片 `PlanConfirmCard`
  * - 可展开全文摘要与实时 1s 倒计时的审批队列栏 `InlineApprovalsBar`
  */
-import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -21,15 +21,20 @@ import {
 import type {
   ApprovalDecision,
   ApprovalItem,
+  DefaultTranscriptView,
   SessionApprovalRuleItem,
   ToolExecutionCard,
   VerbosityMode
 } from "@shared/protocol";
 import { formatElapsedCompact } from "../../lib/agent-activity";
 import { resolveChatFileTarget } from "../../lib/chat-file-links";
+import { splitTextByFindQuery, type ChatFindSection } from "../../lib/chat-find";
 import { translate, type Locale } from "../../lib/i18n";
 import { extractMcpAppResourcesFromToolOutput, type McpAppResourceInput } from "../../lib/mcp-apps";
+import { computeNextAutoFollowState } from "../../lib/scroll-follow";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { EquaxisMark } from "../EquaxisMark";
+import { ImageLightbox } from "../ImageLightbox";
 import {
   NerdChevronIcon,
   NerdFileIcon,
@@ -43,6 +48,210 @@ import { PaneErrorBoundary } from "../ui/PaneErrorBoundary";
 const McpAppSandboxView = React.lazy(() =>
   import("../McpAppSandboxView").then((m) => ({ default: m.McpAppSandboxView }))
 );
+
+/** 高亮展示匹配页内搜索关键词的纯文本片段 */
+export const HighlightedText: React.FC<{
+  text: string;
+  query?: string;
+  active?: boolean;
+}> = ({ text, query = "", active = false }) => {
+  const clean = query.trim();
+  if (!clean) return <>{text}</>;
+  const segs = splitTextByFindQuery(text, clean);
+  if (!segs.some((s) => s.match)) return <>{text}</>;
+  return (
+    <>
+      {segs.map((seg, idx) =>
+        seg.match ? (
+          <mark
+            key={idx}
+            data-testid="chat-find-highlight"
+            className={
+              active
+                ? "rounded-sm bg-[var(--accent-primary)]/35 px-0.5 text-[var(--text-primary)] ring-1 ring-[var(--accent-primary)]"
+                : "rounded-sm bg-[var(--status-warn-soft)] px-0.5 text-[var(--text-primary)]"
+            }
+          >
+            {seg.text}
+          </mark>
+        ) : (
+          <React.Fragment key={idx}>{seg.text}</React.Fragment>
+        )
+      )}
+    </>
+  );
+};
+
+/** 历史消息气泡中的可点击图片附件按钮（点击打开 ImageLightbox 预览） */
+export const SharedAttachmentImageButton: React.FC<{
+  src: string;
+  name: string;
+  locale: Locale;
+}> = ({ src, name, locale }) => {
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="chat-attachment-image-btn"
+        onClick={() => setLightboxOpen(true)}
+        aria-label={translate(locale, "chatTools.openImageLightbox", { name })}
+        title={translate(locale, "chatTools.openImageLightbox", { name })}
+        className="inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pl-1 pr-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]"
+      >
+        <img src={src} alt={name} className="h-7 w-7 shrink-0 rounded-md object-cover" />
+        <span className="truncate font-medium text-[var(--text-primary)]">{name}</span>
+      </button>
+      <ImageLightbox
+        open={lightboxOpen}
+        src={src}
+        alt={name}
+        locale={locale}
+        onClose={() => setLightboxOpen(false)}
+      />
+    </>
+  );
+};
+
+/** 共享可折叠推理思考区（支持流式自动跟随与 Ctrl+F 命中高亮/自动展开） */
+export const SharedThinkingFold: React.FC<{
+  thinking: string;
+  streaming?: boolean;
+  verbosity?: VerbosityMode;
+  defaultView: DefaultTranscriptView;
+  highlightQuery?: string;
+  isActiveFindHit?: boolean;
+  titleText?: string;
+  followText?: string;
+  charsText?: string;
+}> = ({
+  thinking,
+  streaming,
+  verbosity = "normal",
+  defaultView,
+  highlightQuery = "",
+  isActiveFindHit = false,
+  titleText,
+  followText,
+  charsText
+}) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const preferExpanded =
+    Boolean(streaming) || verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose";
+  const [open, setOpen] = useState(preferExpanded);
+  const [autoFollow, setAutoFollow] = useState(true);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  const programmaticRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+
+  useEffect(() => {
+    if (verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose") {
+      setOpen(true);
+    } else if (!streaming) {
+      setOpen(false);
+    }
+  }, [verbosity, defaultView, streaming]);
+
+  useEffect(() => {
+    if (isActiveFindHit && highlightQuery.trim()) setOpen(true);
+  }, [isActiveFindHit, highlightQuery]);
+
+  useEffect(() => {
+    if (open && streaming) {
+      stickRef.current = true;
+      setAutoFollow(true);
+    }
+  }, [open, streaming]);
+
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (!el || !open || !streaming || !stickRef.current) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - targetTop) > 1) {
+      programmaticRef.current = true;
+      el.scrollTop = targetTop;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [thinking, open, streaming]);
+
+  const handleBodyWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = bodyRef.current;
+    if (!el || el.scrollHeight <= el.clientHeight + 1) return;
+    e.stopPropagation();
+    programmaticRef.current = false;
+    if (e.deltaY < 0 && stickRef.current) {
+      stickRef.current = false;
+      setAutoFollow(false);
+    }
+  };
+
+  const handleBodyScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const nextFollow = computeNextAutoFollowState({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      currentFollow: stickRef.current,
+      prevScrollTop: lastScrollTopRef.current,
+      thresholdPx: 24,
+      isProgrammatic: programmaticRef.current
+    });
+    programmaticRef.current = false;
+    lastScrollTopRef.current = el.scrollTop;
+    if (nextFollow !== stickRef.current) {
+      stickRef.current = nextFollow;
+      setAutoFollow(nextFollow);
+    }
+  };
+
+  const handleResumeFollow = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    stickRef.current = true;
+    setAutoFollow(true);
+    const el = bodyRef.current;
+    if (el) {
+      programmaticRef.current = true;
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  };
+
+  return (
+    <div className="mb-3">
+      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/75">
+        <button type="button" onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium">
+          <EquaxisMark className="h-4 w-4 shrink-0" thinking={Boolean(streaming)} />
+          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>{titleText ?? translate(locale, "thinkingLabel")}</span>
+        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          {open && streaming && !autoFollow && (
+            <button type="button" data-testid="thinking-follow-btn" onClick={handleResumeFollow} className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20">
+              {followText ?? translate(locale, "chatTools.thinkingFollow")}
+            </button>
+          )}
+          <button type="button" onClick={() => setOpen((v) => !v)} className="inline-flex items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]">
+            <span>{charsText ?? translate(locale, "chatTools.thinkingChars", { count: thinking.length })}</span>
+            <NerdChevronIcon direction="down" className={`h-3.5 w-3.5 transition-transform duration-150 ${open ? "rotate-180" : ""}`} />
+          </button>
+        </div>
+      </div>
+      {open && (
+        <div
+          ref={bodyRef}
+          onWheel={handleBodyWheel}
+          onPointerDown={() => { programmaticRef.current = false; }}
+          onScroll={handleBodyScroll}
+          className={`mt-1 ml-2 max-h-60 overflow-y-auto overscroll-contain border-l-2 pl-3.5 py-1 text-[12.5px] leading-[1.72] whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none] ${streaming ? "border-[var(--accent-primary)]/45" : "border-[var(--border-subtle)]/85"}`}
+          style={{ fontFamily: "var(--font-response)" }}
+        >
+          <HighlightedText text={thinking} query={highlightQuery} active={isActiveFindHit} />
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const CopyMessageButton: React.FC<{ text: string; isZh: boolean }> = ({ text, isZh }) => {
   const [copied, setCopied] = useState(false);
@@ -160,9 +369,16 @@ const InlineToolMcpAppCard: React.FC<{
   );
 };
 
-export const SharedToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: VerbosityMode }> = ({
+export const SharedToolCard: React.FC<{
+  tool: ToolExecutionCard;
+  verbosity: VerbosityMode;
+  highlightQuery?: string;
+  activeFindSection?: ChatFindSection | null;
+}> = ({
   tool,
-  verbosity
+  verbosity,
+  highlightQuery = "",
+  activeFindSection = null
 }) => {
   const locale = useDesktopStore((s) => s.locale);
   const theme = useDesktopStore((s) => s.theme);
@@ -179,6 +395,13 @@ export const SharedToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: Verb
     if (verbosity === "verbose") setExpanded(true);
     else if (tool.status !== "error") setExpanded(false);
   }, [verbosity, tool.status]);
+
+  useEffect(() => {
+    const q = highlightQuery.trim().toLowerCase();
+    if (activeFindSection === "toolOutput" && q && tool.output?.toLowerCase().includes(q)) {
+      setExpanded(true);
+    }
+  }, [activeFindSection, highlightQuery, tool.output]);
 
   const toolFileTarget = useMemo(
     () => (tool.status === "done" && tool.argsSummary ? resolveChatFileTarget(tool.argsSummary, cwd) : null),
@@ -230,7 +453,9 @@ export const SharedToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: Verb
           )}
           <span className="font-mono font-semibold text-[var(--text-primary)]">{tool.name}</span>
           {tool.argsSummary && (
-            <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">{tool.argsSummary}</span>
+            <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+              <HighlightedText text={tool.argsSummary} query={highlightQuery} active={activeFindSection === "toolArgs"} />
+            </span>
           )}
         </button>
 
@@ -287,7 +512,7 @@ export const SharedToolCard: React.FC<{ tool: ToolExecutionCard; verbosity: Verb
       {expanded && tool.output && (
         <div className="ml-3 mt-1 border-l-2 border-[var(--border-subtle)]/80 pl-3">
           <pre className="max-h-60 overflow-auto rounded-lg bg-[var(--bg-input)]/75 px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            {tool.output}
+            <HighlightedText text={tool.output} query={highlightQuery} active={activeFindSection === "toolOutput"} />
           </pre>
         </div>
       )}

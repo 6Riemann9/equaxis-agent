@@ -34,3 +34,71 @@ export interface SystemDiagnosticsSnapshot {
   electronVersion: string | null;
   uptimeMs: number;
 }
+
+/** `diagnosticsExportBundle` RPC 入参 */
+export interface DiagnosticBundleExportInput {
+  cwd?: string;
+  outputDir?: string;
+}
+
+/** 一键脱敏诊断包 ZIP 导出结果 */
+export interface DiagnosticBundleExportResult {
+  ok: boolean;
+  filePath: string;
+  fileName: string;
+  byteLength: number;
+  entryCount: number;
+  entries: string[];
+  redactedCount: number;
+  generatedAt: string;
+  error?: string;
+}
+
+/** 多窗口工作台受管窗口摘要 */
+export interface ManagedWindowSummary {
+  windowId: string;
+  isPrimary: boolean;
+  sessionId?: string;
+  projectRoot?: string;
+  compact?: boolean;
+  focused: boolean;
+  visible: boolean;
+}
+
+export interface WindowOpenSessionInput {
+  sessionId: string;
+  projectRoot?: string;
+  compact?: boolean;
+}
+
+export interface WindowOpenSessionResult {
+  windowId: string;
+  reused: boolean;
+}
+
+export interface WindowSetScopeInput {
+  sessionId?: string;
+  projectRoot?: string;
+  compact?: boolean;
+}
+
+/** `equaxis://` 白名单深度链接解析结果 */
+export type DeepLinkActionPayload =
+  | {
+      kind: "open";
+      rawUrl: string;
+      sessionId: string;
+      projectRoot?: string;
+      compact: boolean;
+    }
+  | {
+      kind: "project";
+      rawUrl: string;
+      projectRoot: string;
+    }
+  | {
+      kind: "teleport";
+      rawUrl: string;
+      sessionId: string;
+      code?: string;
+    };
