@@ -196,7 +196,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "skills-manage", tab: "skills", titleKey: "sx.settings.search.skillsManage", keywords: "skill markdown slash command 技能 斜杠" },
   { id: "connectors-builtin", tab: "connectors", titleKey: "sx.settings.search.connectorsBuiltin", keywords: "connectors web search fetch shell allow ask block 连接器 工具策略" },
   { id: "plugins-ext", tab: "plugins", titleKey: "sx.settings.search.pluginsExt", keywords: "plugins extensions contracts fatal 插件 扩展" },
-  { id: "projects-list", tab: "projects", titleKey: "sx.settings.search.projectsList", keywords: "projects workspace folder equaxis.json settings.json instructions env worktree runtime 项目 工作区 指令 环境变量 权限" },
+  { id: "projects-list", tab: "projects", titleKey: "sx.settings.search.projectsList", keywords: "projects workspace folder equaxis.json settings.json instructions env worktree runtime externalEditRoots multi-root 项目 工作区 指令 环境变量 权限 附加工作路径 外部目录 添加项目" },
   { id: "unassigned-sessions", tab: "unassigned", titleKey: "sx.settings.search.unassignedSessions", keywords: "unassigned orphan sessions delete reassign export batch 会话 未归属 删除 迁移 导出 批量" }
 ];
 

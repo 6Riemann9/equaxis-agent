@@ -157,9 +157,13 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const openBrowseBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setMode(initialMode);
+      return;
+    }
     setMode(initialMode);
     setFolderName("");
     setParentDir(deriveDefaultParentDir(cwd));
@@ -177,7 +181,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
 
   useFocusTrap(dialogRef, {
     active: open,
-    initialFocusRef: nameInputRef,
+    initialFocusRef: (mode === "open" ? openBrowseBtnRef : nameInputRef) as React.RefObject<HTMLElement | null>,
     onEscape: () => {
       if (!submitting) {
         onClose();
@@ -601,6 +605,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                 </div>
 
                 <button
+                  ref={openBrowseBtnRef}
                   type="button"
                   data-testid="project-open-browse-btn"
                   disabled={submitting}

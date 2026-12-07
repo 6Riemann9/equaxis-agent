@@ -43,6 +43,7 @@ import {
   extractAgentEventScope,
   extractPreviewEventScope,
   extractPtyEventScope,
+  registerWebContentsContextMenu,
   WindowManager
 } from "./window-manager.js";
 
@@ -704,6 +705,11 @@ export async function bootstrapElectronApp(): Promise<void> {
           isAllowedOrigin: (url) => isTrustedAppOrigin(url, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME })
         })
       );
+      registerWebContentsContextMenu(win, {
+        buildMenu: (template) =>
+          Menu.buildFromTemplate(template as unknown as Electron.MenuItemConstructorOptions[]),
+        getLocale: () => currentSettings.appearance.locale
+      });
       if (!appIcon.isEmpty()) win.setIcon?.(appIcon);
       if (process.platform === "win32" && !isE2e) {
         win.setAppDetails?.(buildWindowsAppDetailsOptions({
@@ -712,6 +718,9 @@ export async function bootstrapElectronApp(): Promise<void> {
         }));
       }
     },
+    buildContextMenu: (template) =>
+      Menu.buildFromTemplate(template as unknown as Electron.MenuItemConstructorOptions[]),
+    getContextMenuLocale: () => currentSettings.appearance.locale,
     applyWindowChrome: (win) => applyChromeToWindow(win, currentSettings),
     onPrimaryWindowReady: () => { markStartupStage("windowReady"); },
     onWindowSessionEnd: () => { void quitLifecycle.onSessionEnd(); }

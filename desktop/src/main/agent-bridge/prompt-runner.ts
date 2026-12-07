@@ -323,7 +323,8 @@ export async function agentSendOperation(
     permissionMode: modeCheck.mode,
     reviewComments: params.reviewComments,
     desktopSettings,
-    projectOverrides
+    projectOverrides,
+    backendKind: runtime.backend.kind ?? backendKind
   });
 
   let streamingBehavior =

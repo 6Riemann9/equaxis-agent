@@ -208,7 +208,7 @@ test.describe("Equaxis Desktop 无障碍焦点陷阱与 Esc 焦点归还 E2E", (
       const projectDialog = window.getByTestId("project-create-modal").locator('[role="dialog"]');
       await expect(projectDialog).toBeVisible({ timeout: 15_000 });
       await expect(projectDialog).toHaveAttribute("aria-modal", "true");
-      await expect(window.getByTestId("project-create-name-input")).toBeFocused({ timeout: 10_000 });
+      await expect(window.getByTestId("project-open-browse-btn")).toBeFocused({ timeout: 10_000 });
 
       await window.keyboard.press("Shift+Tab");
       await expect

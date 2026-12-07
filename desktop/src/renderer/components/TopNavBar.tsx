@@ -1051,7 +1051,7 @@ export const TopNavBar: React.FC = () => {
       {/* 受控新建或打开项目弹窗 */}
       <ProjectCreateModal
         open={projectModalOpen}
-        initialMode="create"
+        initialMode="open"
         switchOnSuccess
         onClose={() => setProjectModalOpen(false)}
       />
