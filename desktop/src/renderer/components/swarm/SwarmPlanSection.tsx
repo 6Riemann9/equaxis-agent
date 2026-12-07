@@ -1,11 +1,11 @@
 import React from "react";
 import { CheckCircle2, Circle, DollarSign, Layers, Loader2, RefreshCw } from "lucide-react";
 import type { SwarmOverviewSnapshot, SwarmPlanDoc, SwarmPlanThreadStatus } from "@shared/protocol";
-import type { Locale } from "../../lib/i18n";
+import { useT, type Locale } from "../../lib/i18n";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
-export type SwarmViewTab = "overview" | "board" | "members" | "graph";
+export type SwarmViewTab = "overview" | "board" | "members" | "graph" | "timeline";
 
 /** Swarm 看板顶部状态总览栏与四视图导航 Tab */
 export const SwarmOverviewHeader: React.FC<{
@@ -18,17 +18,18 @@ export const SwarmOverviewHeader: React.FC<{
   onChangeTab: (tab: SwarmViewTab) => void;
   onRefresh: () => void;
 }> = ({ activeSwarm, swarmList, viewTab, locale, swarmLoading, onSelectSwarm, onChangeTab, onRefresh }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const workingCount = activeSwarm.workers.filter((w) => w.state === "working").length;
   const totalCount = activeSwarm.workers.length;
   const boardCount = activeSwarm.board?.length ?? 0;
   const computedCost =
     activeSwarm.totalCostUsd ?? activeSwarm.workers.reduce((acc, w) => acc + (w.totalCostUsd ?? 0), 0);
   const tabs: Array<{ id: SwarmViewTab; label: string; count?: number }> = [
-    { id: "overview", label: isZh ? "概览" : "Overview" },
-    { id: "board", label: isZh ? "消息板" : "Board", count: boardCount },
-    { id: "members", label: isZh ? "成员" : "Members", count: totalCount + 1 },
-    { id: "graph", label: isZh ? "关系图" : "Graph" }
+    { id: "overview", label: t("ccs.swarm.tabOverview") },
+    { id: "board", label: t("ccs.swarm.tabBoard"), count: boardCount },
+    { id: "members", label: t("ccs.swarm.tabMembers"), count: totalCount + 1 },
+    { id: "graph", label: t("ccs.swarm.tabGraph") },
+    { id: "timeline", label: t("evalBench.tabTimeline") }
   ];
 
   return (
@@ -39,7 +40,7 @@ export const SwarmOverviewHeader: React.FC<{
           {swarmList.length > 1 ? (
             <EquaxisSelect
               size="sm"
-              ariaLabel={isZh ? "切换 Swarm 会话" : "Select swarm"}
+              ariaLabel={t("ccs.swarm.selectSwarmAria")}
               value={activeSwarm.swarmId}
               options={swarmList.map((item) => ({ value: item.swarmId, label: item.title || item.swarmId }))}
               onChange={onSelectSwarm}
@@ -51,14 +52,14 @@ export const SwarmOverviewHeader: React.FC<{
             </span>
           )}
           <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]">
-            {workingCount}/{totalCount} {isZh ? "活跃" : "working"}
+            {t("ccs.swarm.workingCount", { working: workingCount, total: totalCount })}
           </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
           <span className="hidden items-center gap-1 text-[10.5px] font-medium text-[var(--status-ok)] sm:inline-flex">
             <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-            {isZh ? "实时" : "Live"}
+            {t("ccs.swarm.live")}
           </span>
           <span
             data-testid="swarm-cost-badge"
@@ -79,7 +80,8 @@ export const SwarmOverviewHeader: React.FC<{
             data-testid="swarm-refresh-btn"
             disabled={swarmLoading}
             onClick={onRefresh}
-            title={isZh ? "刷新 Swarm 总览" : "Refresh overview"}
+            aria-label={t("a11y.refreshSwarmOverview")}
+            title={t("a11y.refreshSwarmOverview")}
             className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
           >
             {swarmLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
@@ -133,7 +135,7 @@ export const SwarmEmptyState: React.FC<{
   loading: boolean;
   onRefresh: () => void;
 }> = ({ locale, loading, onRefresh }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   return (
     <div
       data-testid="swarm-overview-pane"
@@ -147,12 +149,10 @@ export const SwarmEmptyState: React.FC<{
           <PixelBeeAvatar name="coordinator" state="active" size={40} framed />
         </div>
         <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
-          {isZh ? "暂无活跃 Swarm 编排任务" : "No active Swarm orchestration"}
+          {t("ccs.swarm.emptyTitle")}
         </h3>
         <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-          {isZh
-            ? "可在下方输入框键入 /swarm <任务> 启动多只彩色像素小蜜蜂并行协作；运行时可查看蜂巢关系图、消息板与 Worktree 安全合入。"
-            : "Type /swarm <task> in the composer to dispatch colorful pixel bee workers with live Hive graph, shared board, and worktree controls."}
+          {t("ccs.swarm.emptyDesc")}
         </p>
         <button
           type="button"
@@ -162,7 +162,7 @@ export const SwarmEmptyState: React.FC<{
           className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          <span>{isZh ? "刷新 Swarm 状态" : "Refresh Swarm"}</span>
+          <span>{t("ccs.swarm.refreshBtn")}</span>
         </button>
       </div>
     </div>
@@ -174,11 +174,11 @@ export const SwarmPlanSection: React.FC<{
   plan: SwarmPlanDoc | null | undefined;
   locale: Locale;
 }> = ({ plan, locale }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const threads = plan?.threads ?? [];
   if (!plan?.objective && threads.length === 0) return null;
 
-  const completedCount = threads.filter((t) => t.status === "completed").length;
+  const completedCount = threads.filter((th) => th.status === "completed").length;
 
   return (
     <section
@@ -188,13 +188,13 @@ export const SwarmPlanSection: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-semibold text-[var(--text-primary)]">
         <span className="flex items-center gap-1.5">
           <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span>{isZh ? "协作目标与任务分组" : "Objective & Plan Threads"}</span>
+          <span>{t("ccs.swarm.planSectionTitle")}</span>
         </span>
         {threads.length > 0 && (
           <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
             <CheckCircle2 className="h-3.5 w-3.5" />
             <span>
-              {completedCount} / {threads.length} {isZh ? "项任务已完成" : "tasks completed"}
+              {t("ccs.swarm.tasksCompleted", { completed: completedCount, total: threads.length })}
             </span>
           </span>
         )}

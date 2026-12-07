@@ -48,9 +48,9 @@ Equaxis 解决的不是“再写一个对话套壳”，而是把具备完整工
 |---|---|---|
 | **M14 会话与全文检索引擎** | `node:sqlite` **FTS5 trigram** 64 KB 全文索引（10,000 条记录测试门禁 `p95 < 30 ms`，实测 `14.24 ms`）；`worker_threads` + `fs.watch` 防抖卸载 5,000 个 `.jsonl` 扫描（主线程阻塞门禁 `p99 < 50 ms`，实测 `11.02 ms`）；`sessionsReadRange` 无断层向上分页与持久化 `sessionRewind` 回滚/分叉（先停活跃进程、`.bak` 备份、保留配对 `toolCall`/`toolResult`、修复孤儿 `parentId` 链）。 | `已验证` |
 | **CLI / TUI 2.0** | 圆角双栏欢迎卡与编辑器边框、无脏底色工具卡片、**6 套高定内置主题**（`twilight` / `obsidian` / `tokyo` / `nord` / `celadon` / `paper`）实时预览与外部插件兼容让位、Windows Terminal 标签标题守卫；无 `--` 直连本地子命令（`doctor`、`setup`、`diagnostics`、`model`、`hub`、`teleport`）与编辑距离 `<= 2` 拼写防误发。 | `已上线` |
-| **Equaxis Desktop 桌面工作台** | **Electron 45.6.1 + React 19 + Shiki + Rust 原生引擎**（`@equaxis/desktop`）：13 个强类型单源 RPC 领域、`equaxis-sandbox://` 独立 CSP MCP App 协议、Worktree 退出向导、`>400` 行 Diff 自动折叠、持久化 Todos 面板、Swarm 蜂巢拓扑视图与 `.blockmap` + `SHA-512`/`SHA-256` 防降级自动更新。 | `已上线` |
+| **Equaxis Desktop 桌面工作台** | **Electron 45.6.1 + React 19 + Shiki + Rust 原生引擎**（`@equaxis/desktop`）：13 领域单源 RPC、M17 多窗口与 `equaxis://` 深链接、`Ctrl+F` 会话内检索、图片灯箱与 `gitImageDiff` 滑块对比、脱敏 HTML 导出与 PKZIP 诊断包、多模型对比与 Eval Bench 面板、Worktree 退出向导及 `.blockmap` + `SHA-512`/`SHA-256` 防降级自动更新。 | `已上线` |
 | **5 层 OS 沙箱与零网络 AppContainer** | `#sandbox` 五层正交隔离（`host` / `worktree` / `os-sandbox` / `container` / `ssh`）。Windows 在 `network = "none"` 下优先启用**零网络能力 AppContainer**（`CreateAppContainerProfile`，`CapabilityCount = 0` 内核级阻断出网与回环），不支持时安全回退 `Restricted Token` + NTFS ACL + Job Object；Linux `bwrap`；macOS `seatbelt`；DNS Pinning SSRF 代理。 | `内核级隔离` |
-| **Swarm、Companion 与子代理** | 原生 **Swarm** 消息板（`swarm`、`post_message`、`read_board`、`swarm_wait`）支持单 Worker、同构池 `n`、分片 `tasks`、会话 `fork`、模型原地热切换、Worktree Diff/冲突预检 Merge 与成本熔断；**Companion (M0–M20+)** 持久队友（`DELEGATE`/`MESSAGE`/`HIRE`、SSE + PWA）与 DAG 隔离子代理。 | `多智能体` |
+| **Swarm、Companion 与统一任务树** | 原生 **Swarm** 消息板（`swarm`、`post_message`、`read_board`、`swarm_wait`）支持 `n`-池、分片 `tasks`、`fork`、热切模型、Worktree Diff/Merge 与成本熔断，联动统一 **Task Graph**（`todo_write`、`task_update`、`task_list`、`/tasks`、`blockedBy` DAG 判环与 `<equaxis_active_tasks>` 压缩背诵）；另含 **Companion** 持久队友与子代理。 | `多智能体` |
 | **纯 Node 四层记忆与 CodeGraph** | 零 Python 依赖 Markdown 记忆栈（`MEMORY.md` ≤200 行 / 25 KB、`notes/`、`wiki/`、`transcripts/*.jsonl`）、`memory_20250818` 六命令、中英双语词法/BM25 检索与三门禁四阶段离线 Dreaming；集成 TS AST `CodeGraph`、确定性 `DocWiki` 与常驻 LSP `multi_edit`。 | `零 Python` |
 | **确定性策略门禁与可观测性** | AST Shell 命令分类器（`policy.mjs` / `shell-ast.mjs`）、6 档权限模式（`default`/`acceptEdits`/`plan`/`auto`/`dontAsk`/`bypass`）、单次 HITL 审批、Prompt Injection 防线（13 正样本 100% 检出 / 7 负样本 0 误报）、4 优先级 MCP 工具策略与 `TelemetryHub` JSONL + GenAI OTLP/HTTP 导出。 | `Fail-Closed` |
 | **全仓验证与工程棘轮** | **1,310 项自动化测试**（主仓 `967` 项 [Windows 实测 `963 pass / 4 Linux 专项跳过`] + 桌面端 `343` 项）+ **Eval Benchmark**（`8` 套件 `40/40` 全通过，`score = 1`）+ `npm run check`（TS 双配置、AST 架构依赖环、spawn 卫生、`--strict-lockfile`、空 `catch` 与文件行数棘轮）。 | `40/40 Eval` |
@@ -131,19 +131,24 @@ npm run setup                          # 工具链校验 + 安装主仓/桌面�
 npm run equaxis -- --approve           # 仅对本次运行生效
 
 # 无 `--` 直连本地子命令（编辑距离 <= 2 拼写拦截防误发）
-equaxis doctor                         # 运行时、扩展契约、沙箱与凭据体检
-equaxis model list                     # 查看 main / dream / advisor 模型槽位状态
+equaxis doctor                         # 运行时、扩展契约、extension-trust、沙箱与凭据体检
+equaxis model list                     # 查看 main / dream / advisor / planner / worker 模型槽位
+equaxis ext init my-tool               # 脚手架生成、AST 权限审计（validate）与打包扩展
 equaxis --profile full                 # 以全量扩展档位启动
 ```
 
-**构建并启动 Equaxis Desktop（`Electron 45.6.1` + `React 19` + Rust `equaxis-native`）**：
+**构建 Equaxis Desktop（`Electron 45.6.1` + `React 19` + `equaxis-native`）与安装包完整性核验**：
 
 ```powershell
 npm run desktop:build                  # 编译 crates/equaxis-native (release) 并构建 Electron/Vite 产物
 npm run desktop                        # 启动 Equaxis Desktop 工作台
+
+# 预编译 GitHub Releases 安装包校验（SHA-256 + SLSA 来源证明）：
+# sha256sum --ignore-missing -c SHA256SUMS.txt
+# gh attestation verify ./Equaxis-Desktop-1.5.0-win-x64-setup.exe --repo 6Riemann9/equaxis-agent
 ```
 
-**本地 Detached Hub Daemon（默认仅绑定 `127.0.0.1:30142`）**：
+**本地 Detached Hub Daemon（本地默认 `127.0.0.1:30143` / 容器模板 `30142`）**：
 
 ```bash
 node scripts/hub-daemon.mjs start      # 启动后台守护进程（SHA-256 timingSafeEqual Token 鉴权）
@@ -175,7 +180,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 
 - **13 领域单源强类型 RPC**（`desktop/src/shared/rpc/registry.ts`）：以单一契约驱动 `system`、`fs`、`git`、`pty`、`session`、`governance`、`preview`、`settings`、`models`、`projects`、`browser`、`tasks`、`swarm` 全部方法，在编译期确保 Main / Preload / HTTP-WS Bridge / Renderer 1:1 对齐。
 - **Rust `equaxis-native` v1.5.0 原生引擎**：通过 stdio NDJSON-RPC（`--stdio`）承担高频文件系统检索（`fs_engine.rs`）、串行化 Git 状态/Diff/Worktree 管理（`git_engine.rs`）、多标签 ConPTY 终端（`pty_engine.rs`）、独立 Shadow Git 整仓原子快照（`checkpoint_engine.rs`）、路径守卫（`path_guard.rs`）与 Windows 内核沙箱（`windows_sandbox.rs`）。
-- **端到端工作台体验**：Chat / Cowork / Code 三模态、Shiki 语法高亮、超过 `400` 行的 Diff 自动折叠、`WorktreeExitModal` 退出向导、`equaxis-sandbox://` 独立 CSP MCP App 沙箱协议（512 KB 限制 + 随机 nonce `postMessage`）、5 套布局预设、3 模式语音听写与 `.blockmap` + `SHA-512`/`SHA-256` 防降级自动更新。
+- **端到端工作台与 M17 能力**：Chat / Cowork / Code 三模态、M17 多窗口调度（`windowList`、侧栏“在新窗口打开”、Swarm 独立窗口）与 `equaxis://` 深链接（`open` / `project` / `teleport`）、`Ctrl+F` / `Cmd+F` 会话内检索、图片灯箱与 `gitImageDiff` 滑块 Diff、脱敏 `html`/`md`/`json` 会话导出（`/export`）与纯 Node PKZIP 诊断包（`diagnosticsExportBundle`）、多模型并发对比（`modelsCompare` TTFT/费用/Jaccard 重叠度）与 Eval Bench 面板（`evalBenchSnapshot`），以及 `.blockmap` + `SHA-512`/`SHA-256` 防降级自动更新。
 
 </details>
 
@@ -217,7 +222,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 
 | 验证命令 | 覆盖范围与实测基线 |
 |---|---|
-| `npm run check` | TypeScript 双配置校验（`tsconfig.json` & `tsconfig.extensions.json`）、AST 架构依赖门禁、Windows `spawn` 卫生门禁、Pi `1.8.0` `--strict-lockfile` 锁定、空 `catch` AST 棘轮（`check-error-visibility.mjs`）与大文件行数棘轮（`check-file-size.mjs`） |
+| `npm run check` | TypeScript 双配置校验（`tsconfig.json` & `tsconfig.extensions.json`）、AST 架构依赖门禁、Windows `spawn` 卫生门禁、Pi `1.8.0` `--strict-lockfile` 锁定、空 `catch` AST 棘轮（`check-error-visibility.mjs`）、大文件行数棘轮（`check-file-size.mjs`）、命令冲突与文档防漂移门禁（`check-docs-drift.mjs`） |
 | `npm test` | 主仓 Node.js 自动化测试：**967 项**（覆盖 139 个测试文件；当前 Windows 实测 `963 pass / 0 fail / 4 Linux 专项跳过`） |
 | `npm run desktop:test` | Rust `cargo test`（`equaxis-native`）+ Desktop `tsc --noEmit` + 桌面测试套件（**343 项**，覆盖 73 个测试文件，含 M14 Wave 1–3 与 5 并发 Worktree 压测） |
 | `npm run eval:bench -- --json` | **8 大离线评测套件 / 40 项校验**（策略白名单、沙箱路径安全、记忆栈、Prefix 稳定性、可观测指标、提示注入检测、MCP 策略矩阵、调度审批安全）：**40/40 全通过（`score = 1`）**，耗时 ~347 ms |
@@ -234,11 +239,11 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 
 | 分类 | 文档链接 |
 |---|---|
-| **架构与模型配置** | [架构设计](docs/ARCHITECTURE.md) · [Provider 与模型槽位](docs/PROVIDER.md) · [扩展互通指南](docs/EXTENSION_PACKAGING.md) |
-| **安全与隔离** | [5 层沙箱与 AppContainer](docs/SANDBOX.md) · [治理与策略说明](docs/POLICY.md) · [安全漏洞报告](SECURITY.md) |
-| **记忆与多智能体** | [纯 Node 四层记忆](docs/MEMORY.md) · [Companion 持久队友](docs/COMPANION.md) · [自托管 Hub Daemon](docs/SELF_HOSTED_HUB.md) |
-| **发版与质量工程** | [发布工程与签名更新](docs/RELEASE_ENGINEERING.md) · [Windows 回归矩阵](docs/WINDOWS_REGRESSION_MATRIX.md) · [更新日志](CHANGELOG.md) |
-| **社区与支持** | [贡献指南](CONTRIBUTING.md) · [支持与帮助](SUPPORT.md) · [行为准则](CODE_OF_CONDUCT.md) · [English](README.md) |
+| **快速入门与安装** | [安装与完整性校验](docs/INSTALL.md) · [30 秒快速上手](docs/QUICKSTART.md) · [Desktop 桌面指南](docs/DESKTOP_GUIDE.md) · [升级与迁移指南](docs/UPGRADING.md) · [故障排查手册](docs/TROUBLESHOOTING.md) |
+| **CLI、配置与核心架构** | [架构设计](docs/ARCHITECTURE.md) · [CLI 命令参考](docs/CLI_REFERENCE.md) · [配置项全量参考](docs/CONFIG_REFERENCE.md) · [Provider 与模型槽位](docs/PROVIDER.md) · [Hooks 与 MCP 集成](docs/HOOKS_AND_MCP.md) |
+| **多智能体、记忆与扩展** | [Swarm 与统一任务树](docs/SWARM_AND_TODOS.md) · [Companion 持久队友](docs/COMPANION.md) · [纯 Node 四层记忆](docs/MEMORY.md) · [扩展兼容性矩阵](docs/EXTENSION_COMPATIBILITY.md) · [扩展开发指南](docs/EXTENSION_DEV_GUIDE.md) · [扩展契约与打包](docs/EXTENSION_PACKAGING.md) |
+| **安全隔离、Hub 与发版** | [5 层沙箱与 AppContainer](docs/SANDBOX.md) · [治理与策略说明](docs/POLICY.md) · [自托管 Hub Daemon](docs/SELF_HOSTED_HUB.md) · [发布工程与签名更新](docs/RELEASE_ENGINEERING.md) · [Windows 回归矩阵](docs/WINDOWS_REGRESSION_MATRIX.md) · [安全漏洞报告](SECURITY.md) · [更新日志](CHANGELOG.md) |
+| **社区与历史归档** | [贡献指南](CONTRIBUTING.md) · [支持与帮助](SUPPORT.md) · [行为准则](CODE_OF_CONDUCT.md) · [历史文档归档索引](docs/history/README.md) · [English](README.md) |
 
 ---
 

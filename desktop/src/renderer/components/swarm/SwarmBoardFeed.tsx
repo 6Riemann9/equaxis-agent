@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { ArrowUp, Filter, MessageSquare } from "lucide-react";
 import type { SwarmBoardMessage, SwarmWorkerCard } from "@shared/protocol";
-import type { Locale } from "../../lib/i18n";
+import { useT, type Locale } from "../../lib/i18n";
 import { useImeSafeEnter } from "../../lib/useImeSafeEnter";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
@@ -55,7 +55,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
   onChangeDraft,
   onSendMessage
 }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [agentFilter, setAgentFilter] = useState<string>("__all__");
 
   const memberNames = useMemo(() => {
@@ -102,7 +102,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/55 px-3 py-2">
         <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-primary)]">
           <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span>{isZh ? "共享消息板" : "Shared Board"}</span>
+          <span>{t("ccs.swarm.sharedBoard")}</span>
           <span
             data-testid="swarm-board-head-seq"
             className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]"
@@ -122,7 +122,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
                 : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
-            {isZh ? "全部" : "All"}
+            {t("ccs.swarm.filterAll")}
           </button>
           {memberNames.map((name) => (
             <button
@@ -147,7 +147,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
         {filteredMessages.length === 0 ? (
           <div className="flex h-full min-h-[120px] items-center justify-center text-center text-[11.5px] text-[var(--text-muted)]">
-            {isZh ? "暂无消息记录，可通过下方输入框发送 @worker 指令" : "No board messages yet"}
+            {t("ccs.swarm.noMessages")}
           </div>
         ) : (
           filteredMessages.map((msg) => {
@@ -200,7 +200,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
       <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]/50 p-2.5">
         {workers.some((w) => w.state !== "killed") && (
           <div className="mb-1.5 flex flex-wrap items-center gap-1 text-[10px]">
-            <span className="text-[var(--text-muted)]">{isZh ? "快捷点名:" : "Mention:"}</span>
+            <span className="text-[var(--text-muted)]">{t("ccs.swarm.mentionPrefix")}</span>
             {workers
               .filter((w) => w.state !== "killed")
               .slice(0, 6)
@@ -224,11 +224,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
             value={draft}
             onChange={(e) => onChangeDraft(e.target.value)}
             onKeyDown={imeEnter.onKeyDown}
-            placeholder={
-              isZh
-                ? "直接向 Swarm 发送 @worker 指令或反馈 (Enter 发送)..."
-                : "Send @worker directive to the shared board (Enter to send)..."
-            }
+            placeholder={t("ccs.swarm.boardPlaceholder")}
             className="max-h-24 min-h-[34px] flex-1 resize-none bg-transparent text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
           />
           <button
@@ -236,7 +232,8 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
             data-testid="swarm-board-send-btn"
             disabled={!draft.trim() || sending}
             onClick={handleSubmit}
-            title={isZh ? "发送到共享消息板" : "Post to shared board"}
+            aria-label={t("a11y.postBoard")}
+            title={t("a11y.postBoard")}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
           >
             <ArrowUp className="h-3.5 w-3.5" />

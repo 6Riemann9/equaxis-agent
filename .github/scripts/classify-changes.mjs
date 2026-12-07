@@ -20,7 +20,7 @@ const DOCS_ONLY_PATTERNS = [
 
 /**
  * 判断单个文件路径是否属于纯文档/静态资产范围（严格 fail-closed）。
- * 任何 `.pi/**`、`src/**`、`packages/**`、`scripts/**`、`tests/**`、`desktop/**`、`crates/**`、`.github/**` 等均返回 false。
+ * 任何 `CHANGELOG.md`、`.pi/**`、`src/**`、`packages/**`、`scripts/**`、`tests/**`、`desktop/**`、`crates/**`、`.github/**` 等均返回 false。
  */
 export function isDocOrAssetPath(filePath) {
   const normalized = String(filePath ?? "")
@@ -28,6 +28,7 @@ export function isDocOrAssetPath(filePath) {
     .replaceAll("\\", "/")
     .replace(/^\.\//, "");
   if (!normalized || normalized.endsWith("/")) return false;
+  if (normalized === "CHANGELOG.md") return false;
   return DOCS_ONLY_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 

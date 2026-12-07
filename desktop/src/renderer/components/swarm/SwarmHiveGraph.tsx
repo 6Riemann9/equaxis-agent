@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Pause, Play, SkipBack } from "lucide-react";
 import type { SwarmBoardMessage, SwarmOverviewSnapshot, SwarmWorkerCard } from "@shared/protocol";
-import type { Locale } from "../../lib/i18n";
+import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
 export interface SwarmHiveGraphProps {
@@ -33,15 +33,15 @@ function buildHexPolygonPoints(cx: number, cy: number, r: number): string {
   return pts.join(" ");
 }
 
-function deriveClusterKey(worker: SwarmWorkerCard, overview: SwarmOverviewSnapshot, isZh: boolean): string {
+function deriveClusterKey(worker: SwarmWorkerCard, overview: SwarmOverviewSnapshot, t: TranslatorFn): string {
   const planThread = overview.plan?.threads?.find(
-    (t) => t.owner && t.owner.toLowerCase() === worker.name.toLowerCase()
+    (th) => th.owner && th.owner.toLowerCase() === worker.name.toLowerCase()
   );
   if (planThread?.title) return planThread.title;
 
   const stripped = worker.name.replace(/-\d+$/, "");
   if (stripped && stripped !== worker.name) return stripped;
-  return isZh ? "其他" : "Other";
+  return t("ccs.swarm.otherCluster");
 }
 
 function formatDurationLabel(board: readonly SwarmBoardMessage[], createdAt?: string): string {
@@ -69,7 +69,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
   onMentionWorker,
   onInspectWorkerSession
 }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [mode, setMode] = useState<GraphMode>("hive");
   const sortedMessages = useMemo(
     () => [...(overview.board ?? [])].sort((a, b) => a.seq - b.seq),
@@ -108,7 +108,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
   const { clusters, coordPos } = useMemo(() => {
     const grouped = new Map<string, SwarmWorkerCard[]>();
     for (const w of overview.workers) {
-      const key = deriveClusterKey(w, overview, isZh);
+      const key = deriveClusterKey(w, overview, t);
       const bucket = grouped.get(key) ?? [];
       bucket.push(w);
       grouped.set(key, bucket);
@@ -116,7 +116,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
 
     // 把孤立单成员归并到 Other 组（除非本身共组 <= 2）
     if (grouped.size > 3) {
-      const otherTitle = isZh ? "其他" : "Other";
+      const otherTitle = t("ccs.swarm.otherCluster");
       const mergedOther = grouped.get(otherTitle) ?? [];
       for (const [k, list] of [...grouped.entries()]) {
         if (k !== otherTitle && list.length === 1 && overview.workers.length >= 4) {
@@ -159,7 +159,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
     });
 
     return { clusters: built, coordPos: coord };
-  }, [overview, isZh]);
+  }, [overview, t]);
 
   // 提及图节点坐标映射
   const mentionNodes = useMemo(() => {
@@ -183,7 +183,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
     const targets = activeMsg.mentions && activeMsg.mentions.length > 0 ? activeMsg.mentions : [];
     const resolvedTargets = targets.includes("all")
       ? overview.workers.map((w) => w.name.toLowerCase())
-      : targets.map((t) => t.toLowerCase());
+      : targets.map((tgt) => tgt.toLowerCase());
 
     const resolveCoordInHive = (agentName: string): { x: number; y: number } | null => {
       if (agentName === "coordinator" || agentName === "human") {
@@ -229,7 +229,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx(0);
               }}
-              title={isZh ? "回到首条消息" : "First message"}
+              aria-label={t("a11y.firstMessage")}
+              title={t("a11y.firstMessage")}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
               <SkipBack className="h-3.5 w-3.5" />
@@ -241,7 +242,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx((v) => Math.max(0, v - 1));
               }}
-              title={isZh ? "上一条" : "Previous"}
+              aria-label={t("a11y.previous")}
+              title={t("a11y.previous")}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
@@ -253,7 +255,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 if (!playing && cursorIdx >= maxIdx) setCursorIdx(0);
                 setPlaying((v) => !v);
               }}
-              title={playing ? (isZh ? "暂停回放" : "Pause") : isZh ? "播放协同轨迹" : "Play timeline"}
+              aria-label={playing ? t("a11y.pauseTimeline") : t("a11y.playTimeline")}
+              title={playing ? t("a11y.pauseTimeline") : t("a11y.playTimeline")}
               className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-35"
             >
               {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
@@ -265,7 +268,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 setPlaying(false);
                 setCursorIdx((v) => Math.min(maxIdx, v + 1));
               }}
-              title={isZh ? "下一条" : "Next"}
+              aria-label={t("a11y.next")}
+              title={t("a11y.next")}
               className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
             >
               <ChevronRight className="h-3.5 w-3.5" />
@@ -282,7 +286,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
               setPlaying(false);
               setCursorIdx(Number(e.target.value));
             }}
-            aria-label={isZh ? "消息时间线位置" : "Board timeline scrubber"}
+            aria-label={t("ccs.swarm.timelineAria")}
             className="h-1.5 flex-1 cursor-pointer accent-[var(--accent-primary)]"
           />
 
@@ -292,14 +296,14 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 isLiveTail ? "animate-equaxis-pulse bg-[var(--status-ok)]" : "bg-[var(--status-warn)]"
               }`}
             />
-            <span>{isLiveTail ? (isZh ? "实时" : "Live") : `#${activeMsg?.seq ?? 0}`}</span>
+            <span>{isLiveTail ? t("ccs.swarm.live") : `#${activeMsg?.seq ?? 0}`}</span>
           </span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="font-mono text-[var(--text-muted)]">
-            {sortedMessages.length} {isZh ? "条消息" : "messages"} ·{" "}
-            {isZh ? `历时 ${durationLabel}` : `${durationLabel} elapsed`}
+            {t("ccs.swarm.messagesCount", { count: sortedMessages.length })} ·{" "}
+            {t("ccs.swarm.elapsedDuration", { duration: durationLabel })}
           </span>
 
           <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
@@ -313,7 +317,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {isZh ? "蜂巢" : "Hive"}
+              {t("ccs.swarm.modeHive")}
             </button>
             <button
               type="button"
@@ -325,7 +329,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {isZh ? "提及图" : "Mentions"}
+              {t("ccs.swarm.modeMentions")}
             </button>
           </div>
         </div>
@@ -477,9 +481,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                         }
                         title={
                           onInspectWorkerSession
-                            ? isZh
-                              ? `@${w.name} (${w.state}) · 点击进入子对话`
-                              : `@${w.name} (${w.state}) · Open session`
+                            ? t("ccs.swarm.beeOpenSession", { name: w.name, state: w.state })
                             : `@${w.name} (${w.state})`
                         }
                         className="group flex max-w-[54px] flex-col items-center rounded p-0.5 transition-transform hover:scale-110"
@@ -558,15 +560,15 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
         <div className="flex flex-wrap items-center gap-4 text-[10.5px] text-[var(--text-muted)]">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-0.5 w-3.5 bg-[var(--status-ok)]" />
-            <span>{isZh ? "已完成任务" : "Completed"}</span>
+            <span>{t("ccs.swarm.legendCompleted")}</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-0.5 w-3.5 bg-[#8B5CF6]" />
-            <span>{isZh ? "刚发出的消息" : "Recent message"}</span>
+            <span>{t("ccs.swarm.legendRecent")}</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3.5 border-t-2 border-dashed border-[var(--status-warn)]" />
-            <span>{isZh ? "正在等待" : "Waiting"}</span>
+            <span>{t("ccs.swarm.legendWaiting")}</span>
           </span>
         </div>
       </div>

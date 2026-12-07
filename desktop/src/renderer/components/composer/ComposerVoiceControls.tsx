@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Mic, MicOff, X } from "lucide-react";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
+import { useT, type Locale } from "../../lib/i18n";
 import {
   appendDictationTranscript,
   arrayBufferToBase64,
@@ -16,18 +17,27 @@ import { useDesktopStore } from "../../store/useDesktopStore";
 
 export type VoiceDictationState = "idle" | "listening" | "transcribing";
 
-export interface UseVoiceDictationOptions {
+function resolveVoiceUiLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
+  if (locale) return locale;
+  if (legacyIsZh === true) return "zh";
+  if (legacyIsZh === false) return "en";
+  return undefined;
+}
+
+export interface UseVoiceDictationOptions extends Partial<{ isZh: boolean }> {
   containerRef: React.RefObject<HTMLDivElement | null>;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
-  isZh: boolean;
+  locale?: Locale;
 }
 
 /** 管理语音听写（Web Speech API 与 MediaRecorder 回退）状态与全局快捷键监听 */
 export function useVoiceDictation({
   containerRef,
   textareaRef,
+  locale,
   isZh
 }: UseVoiceDictationOptions) {
+  const t = useT(resolveVoiceUiLocale(locale, isZh));
   const settings = useDesktopStore((s) => s.settings);
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
@@ -102,18 +112,14 @@ export function useVoiceDictation({
 
     const strategy = resolveDictationStrategy(voiceSettings);
     if (strategy === "disabled") {
-      setVoiceError(isZh ? "语音听写已在设置中禁用" : "Voice dictation is disabled in Settings");
+      setVoiceError(t("ccs.voice.disabled"));
       return;
     }
     if (strategy === "unsupported") {
       setVoiceError(
         voiceSettings.provider === "browser-speech"
-          ? isZh
-            ? "当前桌面环境不支持浏览器原生语音识别，请在设置中选择本地 Whisper 或云端 STT"
-            : "Web Speech is unavailable here; configure Local Whisper or OpenAI-compatible STT in Settings"
-          : isZh
-            ? "当前运行环境不支持麦克风录音"
-            : "Microphone recording is unavailable in this environment"
+          ? t("ccs.voice.webSpeechUnavailableHint")
+          : t("ccs.voice.micUnavailable")
       );
       return;
     }
@@ -121,7 +127,7 @@ export function useVoiceDictation({
     if (strategy === "browser-speech") {
       const Ctor = getSpeechRecognitionCtor();
       if (!Ctor) {
-        setVoiceError(isZh ? "浏览器语音识别不可用" : "Web Speech API unavailable");
+        setVoiceError(t("ccs.voice.webSpeechUnavailable"));
         return;
       }
       const recognition = new Ctor();
@@ -145,12 +151,8 @@ export function useVoiceDictation({
       recognition.onerror = (ev) => {
         setVoiceError(
           ev?.error
-            ? isZh
-              ? `语音识别错误: ${ev.error}`
-              : `Speech recognition error: ${ev.error}`
-            : isZh
-              ? "语音识别中断"
-              : "Speech recognition interrupted"
+            ? t("ccs.voice.recognitionError", { error: ev.error })
+            : t("ccs.voice.recognitionInterrupted")
         );
         recognitionRef.current = null;
         setVoiceState("idle");
@@ -188,7 +190,7 @@ export function useVoiceDictation({
       recorder.onerror = () => {
         stopMediaResources();
         setVoiceState("idle");
-        setVoiceError(isZh ? "音频录制发生错误" : "Audio recording error");
+        setVoiceError(t("ccs.voice.recordingError"));
       };
       recorder.onstop = () => {
         const chunks = audioChunksRef.current.slice();
@@ -215,7 +217,7 @@ export function useVoiceDictation({
               setComposerDraft(appendDictationTranscript(curDraft, res.text));
               window.requestAnimationFrame(() => textareaRef.current?.focus());
             } else if (!res.text.trim()) {
-              setVoiceError(isZh ? "未识别到有效语音内容" : "No speech detected in recording");
+              setVoiceError(t("ccs.voice.noSpeechDetected"));
             }
           })
           .catch((err) => {
@@ -264,54 +266,60 @@ export function useVoiceDictation({
 export const ComposerVoiceButton: React.FC<{
   voiceState: VoiceDictationState;
   shortcutDisplay: string;
-  isZh: boolean;
+  locale?: Locale;
   onToggle: () => void;
-}> = ({ voiceState, shortcutDisplay, isZh, onToggle }) => (
-  <button
-    type="button"
-    data-testid="composer-voice-btn"
-    onClick={onToggle}
-    disabled={voiceState === "transcribing"}
-    aria-pressed={voiceState === "listening"}
-    title={
-      voiceState === "listening"
-        ? isZh
-          ? "点击停止语音听写"
-          : "Stop voice dictation"
-        : voiceState === "transcribing"
-          ? isZh
-            ? "正在转写语音..."
-            : "Transcribing speech..."
-          : `${isZh ? "语音听写" : "Voice dictation"} (${shortcutDisplay})`
-    }
-    className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
-      voiceState === "listening"
-        ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)] ring-1 ring-[var(--status-danger)]/45"
-        : voiceState === "transcribing"
-          ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-    }`}
-  >
-    {voiceState === "transcribing" ? (
-      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-    ) : voiceState === "listening" ? (
-      <>
-        <MicOff className="h-3.5 w-3.5" />
-        <span className="absolute top-1 right-1 h-1.5 w-1.5 animate-ping rounded-full bg-[var(--status-danger)]" />
-      </>
-    ) : (
-      <Mic className="h-3.5 w-3.5" />
-    )}
-  </button>
-);
+} & Partial<{ isZh: boolean }>> = ({ voiceState, shortcutDisplay, locale, isZh, onToggle }) => {
+  const t = useT(resolveVoiceUiLocale(locale, isZh));
+  const stateLabel =
+    voiceState === "listening"
+      ? t("a11y.stopVoiceDictation")
+      : voiceState === "transcribing"
+        ? t("a11y.transcribingSpeech")
+        : t("a11y.voiceDictation");
+
+  return (
+    <button
+      type="button"
+      data-testid="composer-voice-btn"
+      onClick={onToggle}
+      disabled={voiceState === "transcribing"}
+      aria-pressed={voiceState === "listening"}
+      aria-label={stateLabel}
+      title={
+        voiceState === "listening" || voiceState === "transcribing"
+          ? stateLabel
+          : `${stateLabel} (${shortcutDisplay})`
+      }
+      className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
+        voiceState === "listening"
+          ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)] ring-1 ring-[var(--status-danger)]/45"
+          : voiceState === "transcribing"
+            ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      }`}
+    >
+      {voiceState === "transcribing" ? (
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      ) : voiceState === "listening" ? (
+        <>
+          <MicOff className="h-3.5 w-3.5" />
+          <span className="absolute top-1 right-1 h-1.5 w-1.5 animate-ping rounded-full bg-[var(--status-danger)]" />
+        </>
+      ) : (
+        <Mic className="h-3.5 w-3.5" />
+      )}
+    </button>
+  );
+};
 
 /** 语音听写错误提示横幅 */
 export const ComposerVoiceErrorBanner: React.FC<{
   voiceError: string | null;
-  isZh: boolean;
+  locale?: Locale;
   onOpenSettings: () => void;
   onDismiss: () => void;
-}> = ({ voiceError, isZh, onOpenSettings, onDismiss }) => {
+} & Partial<{ isZh: boolean }>> = ({ voiceError, locale, isZh, onOpenSettings, onDismiss }) => {
+  const t = useT(resolveVoiceUiLocale(locale, isZh));
   if (!voiceError) return null;
 
   return (
@@ -322,9 +330,9 @@ export const ComposerVoiceErrorBanner: React.FC<{
       <span className="truncate">{voiceError}</span>
       <div className="flex shrink-0 items-center gap-2">
         <button type="button" onClick={onOpenSettings} className="font-medium underline">
-          {isZh ? "语音设置" : "Voice Settings"}
+          {t("ccs.voice.settingsBtn")}
         </button>
-        <button type="button" onClick={onDismiss} className="rounded p-0.5 hover:opacity-100">
+        <button type="button" onClick={onDismiss} aria-label={t("a11y.dismissError")} className="rounded p-0.5 hover:opacity-100">
           <X className="h-3 w-3" />
         </button>
       </div>

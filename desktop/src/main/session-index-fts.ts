@@ -19,11 +19,34 @@ export interface SessionSearchSnippetResult {
   matchedField: SessionSearchMatchedField;
 }
 
+const preparedStmtCache = new WeakMap<
+  SqliteDatabaseSync,
+  Map<string, ReturnType<SqliteDatabaseSync["prepare"]>>
+>();
+
+function getCachedStatement(db: SqliteDatabaseSync, sql: string) {
+  let perDb = preparedStmtCache.get(db);
+  if (!perDb) {
+    perDb = new Map();
+    preparedStmtCache.set(db, perDb);
+  }
+  let stmt = perDb.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    if (perDb.size < 64) {
+      perDb.set(sql, stmt);
+    }
+  }
+  return stmt;
+}
+
 function createCoreTables(db: SqliteDatabaseSync): void {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 3000;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -16000;
     CREATE TABLE IF NOT EXISTS session_index (
       path_key TEXT PRIMARY KEY,
       id TEXT NOT NULL,
@@ -189,8 +212,28 @@ export function querySqliteSessionsFts<TRecord>(
   }
 
   const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const sql = ftsQuery
+  const ftsOnly =
+    Boolean(ftsQuery) &&
+    !options.cwdKey &&
+    !(typeof options.fromMs === "number" && Number.isFinite(options.fromMs)) &&
+    !(typeof options.toMs === "number" && Number.isFinite(options.toMs)) &&
+    shortTerms.length === 0;
+  const sql = ftsOnly
     ? `
+      WITH fts_hits AS (
+        SELECT rowid
+        FROM session_index_fts
+        WHERE session_index_fts MATCH ?
+        ORDER BY rowid DESC
+        LIMIT ?
+      )
+      SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
+      FROM fts_hits
+      JOIN session_index s ON s.rowid = fts_hits.rowid
+      ORDER BY s.modified_ms DESC
+    `
+    : ftsQuery
+      ? `
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
       FROM session_index_fts
       JOIN session_index s ON s.rowid = session_index_fts.rowid
@@ -198,7 +241,7 @@ export function querySqliteSessionsFts<TRecord>(
       ORDER BY bm25(session_index_fts, 10.0, 6.0, 2.0, 1.0, 1.0) ASC, s.modified_ms DESC
       LIMIT ?
     `
-    : `
+      : `
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
       FROM session_index s
       ${whereClause}
@@ -207,7 +250,7 @@ export function querySqliteSessionsFts<TRecord>(
     `;
 
   params.push(maxRows);
-  return db.prepare(sql).all(...params).map(options.rowToRecord);
+  return getCachedStatement(db, sql).all(...params).map(options.rowToRecord);
 }
 
 /** 对检索候选会话记录执行精确子串复核与多维相关性评分排序 */

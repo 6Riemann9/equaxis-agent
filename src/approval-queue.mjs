@@ -61,12 +61,23 @@ export function writeApprovalRequest(projectRoot, traceDir, request) {
   return filePath;
 }
 
-export function writeApprovalDecision(projectRoot, traceDir, requestId, decision) {
+export function writeApprovalDecision(projectRoot, traceDir, requestId, decision, meta = null) {
   if (decision !== "approve" && decision !== "deny") throw new Error("decision must be approve or deny");
   const root = approvalRoot(projectRoot, traceDir);
   fs.mkdirSync(path.join(root, "decisions"), { recursive: true });
   const filePath = approvalDecisionPath(root, requestId);
-  fs.writeFileSync(filePath, JSON.stringify({ requestId, decision, decidedAt: new Date().toISOString() }, null, 2), "utf8");
+  const record = {
+    requestId,
+    decision,
+    decidedAt: new Date().toISOString(),
+    ...(meta && typeof meta.clientDecisionId === "string" && meta.clientDecisionId
+      ? { clientDecisionId: meta.clientDecisionId }
+      : {}),
+    ...(meta && typeof meta.note === "string" && meta.note.trim()
+      ? { note: meta.note.trim().slice(0, 500) }
+      : {})
+  };
+  fs.writeFileSync(filePath, JSON.stringify(record, null, 2), "utf8");
   return filePath;
 }
 

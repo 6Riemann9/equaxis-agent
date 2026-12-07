@@ -236,8 +236,10 @@ function parseWorkflowYaml(text, fileName) {
           runsOn: "",
           timeoutMinutes: null,
           permissions: null,
+          env: {},
           outputs: {},
           matrixOs: [],
+          matrixLanguage: [],
           matrixInclude: [],
           steps: []
         };
@@ -263,6 +265,10 @@ function parseWorkflowYaml(text, fileName) {
       else if (key === "needs") {
         const arr = parseInlineArray(rest);
         currentJob.needs = arr ?? (rest ? [cleanScalar(rest)] : []);
+      } else if (key === "env") {
+        const parsed = parseKeyValueMap(i + 1, 6);
+        currentJob.env = parsed.map;
+        i = parsed.nextIndex;
       } else if (key === "outputs") {
         const parsed = parseKeyValueMap(i + 1, 6);
         currentJob.outputs = parsed.map;
@@ -286,6 +292,12 @@ function parseWorkflowYaml(text, fileName) {
     if (indent === 8 && trimmed.startsWith("os:")) {
       const arr = parseInlineArray(trimmed.slice(3));
       if (arr) currentJob.matrixOs = arr;
+      continue;
+    }
+
+    if (indent === 8 && trimmed.startsWith("language:")) {
+      const arr = parseInlineArray(trimmed.slice(9));
+      if (arr) currentJob.matrixLanguage = arr;
       continue;
     }
 
@@ -329,7 +341,15 @@ function loadAllWorkflows() {
 
 test("all GitHub workflows declare bounded timeout-minutes, minimal top-level permissions, and concurrency", () => {
   const workflows = loadAllWorkflows();
-  assert.deepEqual(Object.keys(workflows), ["bump-pi.yml", "pr.yml", "release.yml", "verify.yml"]);
+  assert.deepEqual(Object.keys(workflows), [
+    "bump-pi.yml",
+    "codeql.yml",
+    "docker-hub.yml",
+    "pr.yml",
+    "release.yml",
+    "security.yml",
+    "verify.yml"
+  ]);
 
   for (const [fileName, wf] of Object.entries(workflows)) {
     assert.ok(wf.name, `${fileName} must declare workflow name`);
@@ -349,6 +369,18 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
     assert.ok(jobIds.length > 0, `${fileName} must define at least one job`);
     for (const job of Object.values(wf.jobs)) {
       assert.equal(
+        (job.if ?? "").includes("secrets."),
+        false,
+        `${fileName}:${job.id} job.if must not reference secrets context directly (actionlint)`
+      );
+      for (const step of job.steps) {
+        assert.equal(
+          (step.if ?? "").includes("secrets."),
+          false,
+          `${fileName}:${job.id} step.if must not reference secrets context directly (actionlint)`
+        );
+      }
+      assert.equal(
         Number.isInteger(job.timeoutMinutes) && job.timeoutMinutes > 0 && job.timeoutMinutes <= 60,
         true,
         `${fileName}:${job.id} must define timeout-minutes in 1..60 (got ${job.timeoutMinutes})`
@@ -358,8 +390,14 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
           if (access === "write") {
             if (fileName === "release.yml") {
               assert.ok(
-                job.id === "publish-release" || job.id === "publish-npm",
+                job.id === "publish-release" || job.id === "publish-npm" || job.id === "publish-docker-hub",
                 `unexpected write permission on ${fileName}:${job.id}.${scope}`
+              );
+            } else if (fileName === "docker-hub.yml") {
+              assert.equal(job.id, "build-and-push", `unexpected write permission on ${fileName}:${job.id}.${scope}`);
+              assert.ok(
+                scope === "packages" || scope === "id-token" || scope === "attestations",
+                `unexpected write permission scope on ${fileName}:${job.id}.${scope}`
               );
             } else if (fileName === "bump-pi.yml") {
               assert.equal(job.id, "bump-pi", `unexpected write permission on ${fileName}:${job.id}.${scope}`);
@@ -367,8 +405,11 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
                 scope === "contents" || scope === "pull-requests",
                 `unexpected write permission scope on ${fileName}:${job.id}.${scope}`
               );
+            } else if (fileName === "codeql.yml") {
+              assert.equal(job.id, "analyze", `unexpected write permission on ${fileName}:${job.id}.${scope}`);
+              assert.equal(scope, "security-events", `unexpected write permission scope on ${fileName}:${job.id}.${scope}`);
             } else {
-              assert.fail(`only release.yml and bump-pi.yml publishing jobs may request write permission (${fileName}:${job.id}.${scope})`);
+              assert.fail(`unexpected write permission (${fileName}:${job.id}.${scope})`);
             }
           }
         }
@@ -377,11 +418,57 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
   }
 });
 
-test("verify.yml configures path-filter changes, binary native cache, Windows deduplication, and verify-summary", () => {
-  const { "verify.yml": verify } = loadAllWorkflows();
-  assert.deepEqual(Object.keys(verify.jobs), ["changes", "core", "native", "desktop", "verify-summary"]);
+test("all GitHub Actions uses references are pinned to 40-char commit SHAs with version comments", () => {
+  const expectedPins = new Map([
+    ["actions/checkout", "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"],
+    ["actions/setup-node", "a0853c24544627f65ddf259abe73b1d18a591444"],
+    ["actions/setup-python", "ece7cb06caefa5fff74198d8649806c4678c61a1"],
+    ["actions/cache", "0057852bfaa89a56745cba8c7296529d2fc39830"],
+    ["actions/upload-artifact", "ea165f8d65b6e75b540449e92b4886f43607fa02"],
+    ["actions/download-artifact", "d3f86a106a0bac45b974a628896c90dbdf5c8093"],
+    ["actions/attest-build-provenance", "e8998f949152b193b063cb0ec769d69d929409be"],
+    ["Swatinem/rust-cache", "d1527c8f67ef9af357290475d4af4b0fab8f12e0"],
+    ["amannn/action-semantic-pull-request", "48f256284bd46cdaab1048c3721360e808335d50"],
+    ["actions/dependency-review-action", "2031cfc080254a8a887f58cffee85186f0e49e48"],
+    ["github/codeql-action/init", "74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6"],
+    ["github/codeql-action/analyze", "74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6"],
+    ["actions/create-github-app-token", "fee1f7d63c2ff003460e3d139729b119787bc349"],
+    ["taiki-e/install-action", "ba5e746c23a7afe3397118297613968c6e2d46e6"],
+    ["docker/setup-qemu-action", "c7c53464625b32c7a7e944ae62b3e17d2b600130"],
+    ["docker/setup-buildx-action", "8d2750c68a42422c14e847fe6c8ac0403b4cbd6f"],
+    ["docker/login-action", "c94ce9fb468520275223c153574b00df6fe4bcc9"],
+    ["docker/metadata-action", "c299e40c65443455700f0fdfc63efafe5b349051"],
+    ["docker/build-push-action", "10e90e3645eae34f1e60eeb005ba3a3d33f178e8"]
+  ]);
 
-  const { changes, core, native: nativeJob, desktop, "verify-summary": summary } = verify.jobs;
+  const workflows = loadAllWorkflows();
+  for (const [fileName, wf] of Object.entries(workflows)) {
+    assert.equal(
+      /uses:\s*.*@v[0-9]/.test(wf.raw),
+      false,
+      `${fileName} must not reference unpinned @v* action tags`
+    );
+    for (const job of Object.values(wf.jobs)) {
+      for (const step of job.steps) {
+        if (!step.uses) continue;
+        const match = /^([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)@([0-9a-f]{40})\s+#\s*v\d+(?:\.\d+)*$/.exec(step.uses);
+        assert.ok(match, `${fileName}:${job.id} uses must be pinned to 40-char SHA with # vX comment (got ${step.uses})`);
+        const [, actionName, sha] = match;
+        assert.equal(
+          expectedPins.get(actionName),
+          sha,
+          `${fileName}:${job.id} action ${actionName} SHA mismatch (got ${sha})`
+        );
+      }
+    }
+  }
+});
+
+test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, eval-benchmark upload, and verify-summary", () => {
+  const { "verify.yml": verify } = loadAllWorkflows();
+  assert.deepEqual(Object.keys(verify.jobs), ["changes", "actionlint", "core", "native", "desktop", "verify-summary"]);
+
+  const { changes, actionlint, core, native: nativeJob, desktop, "verify-summary": summary } = verify.jobs;
 
   // 1. changes 前置检测（fetch-depth: 0 + 原生 git diff 分流脚本 + 5 路输出）
   assert.deepEqual(changes.needs, []);
@@ -398,6 +485,14 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   assert.equal(classifyStep.env.PR_BASE_SHA, "${{ github.event.pull_request.base.sha }}");
   assert.equal(classifyStep.env.PUSH_BEFORE_SHA, "${{ github.event.before }}");
 
+  // 1.5 actionlint 静态校验作业
+  assert.deepEqual(actionlint.needs, []);
+  assert.equal(actionlint.runsOn, "ubuntu-latest");
+  assert.equal(actionlint.timeoutMinutes, 5);
+  const actionlintRunStep = actionlint.steps.find((s) => (s.run ?? "").includes("actionlint"));
+  assert.ok(actionlintRunStep, "verify.yml actionlint must install with checksum verification and run actionlint");
+  assert.ok(actionlintRunStep.run.includes("sha256sum -c"), "verify.yml actionlint download must verify SHA256 checksum");
+
   // 2. 拓扑依赖与条件门槛
   assert.deepEqual(core.needs, ["changes"]);
   assert.equal(core.if, "needs.changes.outputs.run_core == 'true'");
@@ -405,19 +500,19 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   assert.equal(nativeJob.if, "needs.changes.outputs.run_native == 'true' || needs.changes.outputs.run_desktop == 'true'");
   assert.deepEqual(desktop.needs, ["changes", "native"]);
   assert.equal(desktop.if, "needs.changes.outputs.run_desktop == 'true' && needs.native.result == 'success'");
-  assert.deepEqual(summary.needs, ["changes", "core", "native", "desktop"]);
+  assert.deepEqual(summary.needs, ["changes", "actionlint", "core", "native", "desktop"]);
   assert.equal(summary.if, "always()");
   assert.equal(summary.runsOn, "ubuntu-latest");
   assert.equal(summary.timeoutMinutes, 5);
 
-  assert.deepEqual(core.matrixOs, ["ubuntu-latest", "windows-latest"]);
-  assert.deepEqual(nativeJob.matrixOs, ["ubuntu-latest", "windows-latest"]);
-  assert.deepEqual(desktop.matrixOs, ["ubuntu-latest", "windows-latest"]);
+  assert.deepEqual(core.matrixOs, ["ubuntu-latest", "windows-latest", "macos-latest"]);
+  assert.deepEqual(nativeJob.matrixOs, ["ubuntu-latest", "windows-latest", "macos-latest"]);
+  assert.deepEqual(desktop.matrixOs, ["ubuntu-latest", "windows-latest", "macos-latest"]);
   assert.equal(core.timeoutMinutes, 15);
   assert.equal(nativeJob.timeoutMinutes, 20);
   assert.equal(desktop.timeoutMinutes, 20);
 
-  // 3. core: debugpy-site 缓存 + PYTHONPATH 验证、Linux 跑平台无关项、双端保留 npm test 与 test:protocols
+  // 3. core: debugpy-site 缓存 + PYTHONPATH 验证、全平台门禁与 eval-benchmark 产物上传
   const coreGitModeStep = core.steps.find((s) => (s.run ?? "").includes("git ls-files --stage scripts/equaxis.mjs"));
   assert.ok(coreGitModeStep && coreGitModeStep.run.includes("100755"));
   assert.equal(coreGitModeStep.if, "runner.os == 'Linux'");
@@ -442,25 +537,34 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   assert.ok(verifyDebugpy.run.includes("GITHUB_ENV"));
   assert.ok(verifyDebugpy.run.includes("PYTHONPATH"));
 
-  const linuxOnlyCoreSteps = [
+  const packStep = core.steps.find((s) => (s.run ?? "").includes("npm pack --dry-run --json"));
+  assert.ok(packStep, "verify.yml core must include npm pack hygiene check");
+  assert.equal(packStep.if, "runner.os == 'Linux'");
+
+  const duplicateFileSizeStep = core.steps.find((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs"));
+  assert.equal(duplicateFileSizeStep, undefined, "verify.yml core must not duplicate check-file-size.mjs outside npm run check");
+
+  for (const allOsCmd of [
+    "npm ci --prefer-offline --no-audit --no-fund",
     "npm run check",
+    "npm test",
     "npm --prefix .pi/extensions/vendor/my-pi-setup test",
-    "npm run eval:bench -- --json",
-    "npm pack --dry-run --json"
-  ];
-  for (const cmd of linuxOnlyCoreSteps) {
-    const step = core.steps.find((s) => (s.run ?? "").includes(cmd));
-    assert.ok(step, `verify.yml core missing command: ${cmd}`);
-    assert.equal(step.if, "runner.os == 'Linux'", `verify.yml core step '${cmd}' should be Linux-only`);
+    "npm run eval:bench -- --baseline --json",
+    "npm run test:protocols"
+  ]) {
+    const step = core.steps.find((s) => (s.run ?? "").includes(allOsCmd));
+    assert.ok(step, `verify.yml core missing command: ${allOsCmd}`);
+    assert.equal(step.if, undefined, `verify.yml core step '${allOsCmd}' must run on Linux, Windows, and macOS`);
   }
 
-  for (const bothOsCmd of ["npm ci --prefer-offline --no-audit --no-fund", "npm test", "npm run test:protocols"]) {
-    const step = core.steps.find((s) => (s.run ?? "").includes(bothOsCmd));
-    assert.ok(step, `verify.yml core missing command: ${bothOsCmd}`);
-    assert.equal(step.if, undefined, `verify.yml core step '${bothOsCmd}' must run on both Linux and Windows`);
-  }
+  const evalUpload = core.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/upload-artifact@") && (s.with.name ?? "").includes("eval-benchmark")
+  );
+  assert.ok(evalUpload, "verify.yml core must upload eval-benchmark JSON artifact");
+  assert.ok((evalUpload.with.name ?? "").includes("${{ matrix.os }}") && (evalUpload.with.name ?? "").includes("${{ matrix.node-version }}"));
+  assert.ok((evalUpload.with.path ?? "").includes("eval-benchmark.json"));
 
-  // 4. native: 精确二进制缓存（禁止 restore-keys）、条件执行 rust-cache/cargo、恢复与上传
+  // 4. native: 精确二进制缓存、fmt + clippy 门禁、条件执行 rust-cache/cargo、恢复与上传
   const nativeBinCache = nativeJob.steps.find(
     (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("native-bin")
   );
@@ -474,7 +578,18 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   assert.ok((nativeRustCache.if ?? "").includes("native-bin-cache.outputs.cache-hit != 'true'"));
   assert.ok((nativeRustCache.if ?? "").includes("needs.changes.outputs.native_changed == 'true'"));
 
-  const nativeBuild = nativeJob.steps.find((s) => (s.run ?? "").includes("cargo build --release --manifest-path crates/equaxis-native/Cargo.toml"));
+  const nativeLintIdx = nativeJob.steps.findIndex(
+    (s) =>
+      (s.run ?? "").includes("cargo fmt --manifest-path crates/equaxis-native/Cargo.toml -- --check") &&
+      (s.run ?? "").includes("cargo clippy --manifest-path crates/equaxis-native/Cargo.toml --all-targets -- -D warnings")
+  );
+  const nativeBuildIdx = nativeJob.steps.findIndex((s) =>
+    (s.run ?? "").includes("cargo build --release --manifest-path crates/equaxis-native/Cargo.toml")
+  );
+  assert.ok(nativeLintIdx !== -1, "verify.yml native must run cargo fmt --check and cargo clippy -D warnings");
+  assert.ok(nativeBuildIdx !== -1 && nativeLintIdx < nativeBuildIdx, "native fmt/clippy must run before cargo test/build");
+
+  const nativeBuild = nativeJob.steps[nativeBuildIdx];
   assert.ok(nativeBuild && nativeBuild.run.includes("cargo test --manifest-path crates/equaxis-native/Cargo.toml"));
   assert.equal(nativeBuild.shell, undefined, "cargo test must run in runner default shell so Windows PATH keeps System32 before Git usr/bin");
   assert.ok((nativeBuild.if ?? "").includes("native-bin-cache.outputs.cache-hit != 'true'"));
@@ -494,7 +609,7 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   assert.equal(nativeUpload.with["retention-days"], "1");
   assert.equal(nativeUpload.with.name, "equaxis-native-${{ matrix.os }}");
 
-  // 5. desktop: 下载 native、Linux-only typecheck、Windows live native 强制实测、双端 test/build/smoke
+  // 5. desktop: 3 平台全量 lint/typecheck/test/build/smoke、macOS Electron 缓存、失败 E2E 产物上传
   const desktopDownload = desktop.steps.find((s) => (s.uses ?? "").startsWith("actions/download-artifact@"));
   assert.ok(desktopDownload, "verify.yml desktop must download native binary artifact");
   assert.equal(desktopDownload.with.name, nativeUpload.with.name, "desktop artifact download name must match native upload name");
@@ -508,11 +623,16 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   );
   assert.ok(electronCache, "verify.yml desktop must cache Electron download directory");
   assert.ok(electronCache.with.path.includes("~/.cache/electron"));
+  assert.ok(electronCache.with.path.includes("~/Library/Caches/electron"));
   assert.ok(electronCache.with.path.includes("AppData/Local/electron/Cache"));
+
+  const desktopLint = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run lint"));
+  assert.ok(desktopLint, "verify.yml desktop must include ESLint lint step");
+  assert.equal(desktopLint.if, undefined, "verify.yml desktop lint must run on Linux, Windows, and macOS");
 
   const desktopTypecheck = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run typecheck"));
   assert.ok(desktopTypecheck, "verify.yml desktop must include typecheck");
-  assert.equal(desktopTypecheck.if, "runner.os == 'Linux'");
+  assert.equal(desktopTypecheck.if, undefined, "verify.yml desktop typecheck must run on Linux, Windows, and macOS");
 
   const desktopAllRuns = desktop.steps.map((s) => s.run ?? "").join("\n");
   for (const requiredCmd of [
@@ -531,10 +651,19 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   assert.equal(winNativeStep.if, "runner.os == 'Windows'");
   assert.equal(winNativeStep.env.EQUAXIS_REQUIRE_NATIVE_SANDBOX, "1");
 
-  // 6. verify-summary: 核对 changes 成功且 RUN_* 与实际 *_RESULT 严格配对
+  const playwrightLocate = desktop.steps.find((s) => (s.run ?? "").includes("equaxis-playwright-e2e-results"));
+  const playwrightUpload = desktop.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/upload-artifact@") && (s.with.name ?? "").includes("playwright-e2e-results")
+  );
+  assert.ok(playwrightLocate && (playwrightLocate.if ?? "").includes("failure()"));
+  assert.ok(playwrightUpload && (playwrightUpload.if ?? "").includes("failure()"));
+  assert.equal(playwrightUpload.with["if-no-files-found"], "ignore");
+
+  // 6. verify-summary: 核对 changes 与 actionlint 成功且 RUN_* 与实际 *_RESULT 严格配对
   const summaryStep = summary.steps.find((s) => (s.run ?? "").includes("CHANGES_RESULT"));
   assert.ok(summaryStep, "verify-summary must validate changes and upstream job results");
   assert.equal(summaryStep.env.CHANGES_RESULT, "${{ needs.changes.result }}");
+  assert.equal(summaryStep.env.ACTIONLINT_RESULT, "${{ needs.actionlint.result }}");
   assert.equal(summaryStep.env.RUN_CORE, "${{ needs.changes.outputs.run_core }}");
   assert.equal(summaryStep.env.CORE_RESULT, "${{ needs.core.result }}");
   assert.equal(summaryStep.env.RUN_NATIVE, "${{ needs.changes.outputs.run_native }}");
@@ -560,9 +689,18 @@ test("classify-changes handles docs-only, mixed desktop/assets, native, workflow
     );
   }
 
-  // .pi/** 等非根文档 markdown 绝对不可跳过（fail-closed）
+  // .pi/** 与 CHANGELOG.md 等不可跳过 CI（fail-closed）
+  assert.equal(isDocOrAssetPath("CHANGELOG.md"), false);
+  assert.equal(isDocOrAssetPath("./CHANGELOG.md"), false);
   assert.equal(isDocOrAssetPath(".pi/skills/demo.md"), false);
   assert.equal(isDocOrAssetPath("desktop/README.md"), false);
+  assert.deepEqual(classifyChangedPaths(["CHANGELOG.md"], { eventName: "pull_request" }), {
+    docs_only: false,
+    run_core: true,
+    run_native: true,
+    run_desktop: true,
+    native_changed: false
+  });
   assert.deepEqual(classifyChangedPaths([".pi/skills/demo.md"], { eventName: "pull_request" }), {
     docs_only: false,
     run_core: true,
@@ -640,10 +778,11 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
     "build-native": buildNative,
     "build-desktop": buildDesktop,
     "publish-release": publishRelease,
-    "publish-npm": publishNpm
+    "publish-npm": publishNpm,
+    "publish-docker-hub": publishDockerHub
   } = release.jobs;
 
-  assert.ok(verifyPack && buildNative && buildDesktop && publishRelease && publishNpm);
+  assert.ok(verifyPack && buildNative && buildDesktop && publishRelease && publishNpm && publishDockerHub);
 
   // 所有 upload-artifact 均设置 retention-days: 7
   const allUploads = Object.values(release.jobs).flatMap((job) =>
@@ -651,17 +790,18 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
       .filter((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"))
       .map((s) => ({ job: job.id, step: s }))
   );
-  assert.equal(allUploads.length, 3);
+  assert.equal(allUploads.length, 4);
   for (const { job, step } of allUploads) {
     assert.equal(step.with["retention-days"], "7", `release.yml:${job} upload-artifact must set retention-days: 7`);
   }
 
-  // 四路原生二进制（Linux x64、Windows x64/arm64、macOS universal）upload / download 命名精确配对
+  // 五路原生二进制（Linux x64/arm64、Windows x64/arm64、macOS universal）upload / download 命名精确配对
   const nativeAssets = new Set(buildNative.matrixInclude.map((item) => item.asset));
   const desktopNativeAssets = new Set(buildDesktop.matrixInclude.map((item) => item.nativeAsset));
   assert.deepEqual(
     [...nativeAssets].sort(),
     [
+      "equaxis-native-linux-arm64",
       "equaxis-native-linux-x64",
       "equaxis-native-macos-universal",
       "equaxis-native-windows-arm64.exe",
@@ -670,12 +810,19 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   );
   assert.deepEqual([...desktopNativeAssets].sort(), [...nativeAssets].sort());
 
+  const linuxArm64Native = buildNative.matrixInclude.find(
+    (item) => item.asset === "equaxis-native-linux-arm64"
+  );
+  assert.equal(linuxArm64Native?.os, "ubuntu-24.04-arm");
+  assert.equal(linuxArm64Native?.rustTarget, "aarch64-unknown-linux-gnu");
+  assert.equal(linuxArm64Native?.crossCompile, "false");
+
   const winArm64Native = buildNative.matrixInclude.find(
     (item) => item.asset === "equaxis-native-windows-arm64.exe"
   );
-  assert.equal(winArm64Native?.os, "windows-latest");
+  assert.equal(winArm64Native?.os, "windows-11-arm");
   assert.equal(winArm64Native?.rustTarget, "aarch64-pc-windows-msvc");
-  assert.equal(winArm64Native?.crossCompile, "true");
+  assert.equal(winArm64Native?.crossCompile, "false");
 
   const macUniversalNative = buildNative.matrixInclude.find(
     (item) => item.asset === "equaxis-native-macos-universal"
@@ -694,11 +841,12 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   assert.equal(packUpload?.with.name, "release-npm-tarball");
   assert.equal(npmDownload?.with.name, "release-npm-tarball");
 
-  // build-desktop 矩阵覆盖 Win x64/arm64、macOS universal、Linux x64 且收集 latest*.yml 与 blockmap
+  // build-desktop 矩阵覆盖 Win x64/arm64、macOS universal、Linux x64/arm64 且收集 latest*.yml 与 blockmap
   assert.deepEqual(
     buildDesktop.matrixInclude.map((m) => m.artifactName).sort(),
     [
       "release-desktop-linux",
+      "release-desktop-linux-arm64",
       "release-desktop-macos",
       "release-desktop-windows-arm64",
       "release-desktop-windows-x64"
@@ -708,7 +856,11 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
     assert.ok(m.electronCache && m.electronBuilderCache, `${m.artifactName} must define Electron caches`);
     assert.ok(m.targetArch, `${m.artifactName} must define targetArch`);
     assert.ok((m.artifactGlob ?? "").includes("latest*.yml"), `${m.artifactName} must upload latest*.yml`);
-    if (m.os !== "ubuntu-latest") {
+    if (m.os.startsWith("ubuntu-")) {
+      assert.ok((m.artifactGlob ?? "").includes("*.AppImage"));
+      assert.ok((m.artifactGlob ?? "").includes("*.deb"));
+      assert.ok((m.artifactGlob ?? "").includes("*.rpm"));
+    } else {
       assert.ok((m.artifactGlob ?? "").includes("*.blockmap"), `${m.artifactName} must upload *.blockmap`);
     }
     if (m.os === "macos-latest") {
@@ -807,7 +959,8 @@ test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and
     "verify-and-pack": verifyPack,
     "build-desktop": buildDesktop,
     "publish-release": publishRelease,
-    "publish-npm": publishNpm
+    "publish-npm": publishNpm,
+    "publish-docker-hub": publishDockerHub
   } = release.jobs;
 
   // 1. 顶层权限严格保持 contents: read（不可提升至 write）
@@ -854,7 +1007,7 @@ test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and
   assert.ok(publishRuns.includes("Non-deterministic SBOM mismatch across matrix builds"));
 
   const attestStepIdx = publishRelease.steps.findIndex((s) =>
-    (s.uses ?? "").startsWith("actions/attest-build-provenance@v2")
+    (s.uses ?? "").startsWith("actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be")
   );
   const gateStepIdx = publishRelease.steps.findIndex((s) =>
     (s.run ?? "").includes("verify-release-signing.mjs --mode release")
@@ -872,12 +1025,21 @@ test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and
     "release-assets/*.zip",
     "release-assets/*.dmg",
     "release-assets/*.AppImage",
+    "release-assets/*.deb",
+    "release-assets/*.rpm",
     "release-assets/equaxis-native-*",
     "release-assets/*.tgz",
     "release-assets/*.cdx.json"
   ]) {
     assert.ok(subjectPath.includes(requiredPattern), `attest subject-path missing ${requiredPattern}`);
   }
+
+  assert.deepEqual(publishDockerHub.permissions, {
+    contents: "read",
+    packages: "write",
+    "id-token": "write",
+    attestations: "write"
+  });
 
   // 5. publish-npm 在 job 级声明 id-token: write 且使用 npm publish --provenance（支持 OIDC，禁止静默 exit 0）
   assert.deepEqual(publishNpm.permissions, {
@@ -899,7 +1061,7 @@ test("release.yml integrates CycloneDX 1.5 SBOM, job-scoped OIDC provenance, and
     /--clobber/
   );
   assert.throws(
-    () => verifyReleaseWorkflowConfig(rawRelease.replaceAll("actions/attest-build-provenance@v2", "actions/noop@v1")),
+    () => verifyReleaseWorkflowConfig(rawRelease.replaceAll("actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be", "actions/noop@v1")),
     /attest-build-provenance/
   );
   assert.throws(
@@ -1069,17 +1231,17 @@ test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 
   }
 });
 
-test("verify.yml runs non-blocking file size warning gate and check-file-size.mjs supports --json and --strict", () => {
+test("verify.yml delegates file size warning gate to npm run check and check-file-size.mjs supports --json and --strict", () => {
   const { "verify.yml": verify } = loadAllWorkflows();
   const { core } = verify.jobs;
 
-  const fileSizeStep = core.steps.find((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs"));
-  assert.ok(fileSizeStep, "verify.yml core must run node scripts/check-file-size.mjs");
-  assert.equal(fileSizeStep.if, "runner.os == 'Linux'", "verify.yml file size check should be Linux-only");
+  const checkStep = core.steps.find((s) => (s.run ?? "").includes("npm run check"));
+  assert.ok(checkStep, "verify.yml core must run npm run check");
+  assert.equal(checkStep.if, undefined, "verify.yml npm run check must run on all OSes");
   assert.equal(
-    fileSizeStep.run.includes("--strict"),
+    core.steps.some((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs")),
     false,
-    "verify.yml file size check must remain non-blocking (no --strict)"
+    "verify.yml core must not keep a duplicate check-file-size.mjs step"
   );
 
   const scriptPath = path.join(repoRoot, "scripts", "check-file-size.mjs");
@@ -1123,4 +1285,109 @@ test("verify.yml runs non-blocking file size warning gate and check-file-size.mj
       }),
     (err) => err?.status === 1
   );
+});
+
+test("security.yml configures PR dependency review and scheduled dual-side npm/cargo audits", () => {
+  const { "security.yml": security } = loadAllWorkflows();
+  assert.deepEqual(security.permissions, { contents: "read" });
+  assert.match(security.raw, /cron:\s*["']0 3 \* \* \*["']/);
+  assert.match(security.raw, /workflow_dispatch:/);
+  assert.deepEqual(Object.keys(security.jobs), ["dependency-review", "audit-and-deny"]);
+
+  const { "dependency-review": depReview, "audit-and-deny": auditDeny } = security.jobs;
+  assert.equal(depReview.if, "github.event_name == 'pull_request'");
+  assert.equal(depReview.runsOn, "ubuntu-latest");
+  const depStep = depReview.steps.find((s) => (s.uses ?? "").startsWith("actions/dependency-review-action@"));
+  assert.ok(depStep, "security.yml dependency-review must run actions/dependency-review-action");
+  assert.equal(depStep.with["fail-on-severity"], "high");
+
+  assert.equal(auditDeny.if, "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'");
+  assert.equal(auditDeny.runsOn, "ubuntu-latest");
+  const auditRuns = auditDeny.steps.map((s) => s.run ?? "").join("\n");
+  assert.ok(auditRuns.includes("npm audit --audit-level=high"));
+  assert.ok(auditRuns.includes("npm --prefix desktop audit --audit-level=high"));
+  const installStep = auditDeny.steps.find((s) => (s.uses ?? "").startsWith("taiki-e/install-action@"));
+  assert.ok(installStep, "security.yml audit-and-deny must install cargo-audit and cargo-deny");
+  assert.ok((installStep.with.tool ?? "").includes("cargo-audit"));
+  assert.ok((installStep.with.tool ?? "").includes("cargo-deny"));
+  assert.ok(auditRuns.includes("cargo audit -f crates/equaxis-native/Cargo.lock"));
+  assert.ok(auditRuns.includes("cargo deny --manifest-path crates/equaxis-native/Cargo.toml check licenses bans"));
+});
+
+test("codeql.yml configures JS/TS & Rust matrix, least-privilege permissions, and explicit cargo check", () => {
+  const { "codeql.yml": codeql } = loadAllWorkflows();
+  assert.deepEqual(codeql.permissions, { contents: "read" });
+  assert.match(codeql.raw, /branches:\s*\[main,\s*master\]/);
+  assert.match(codeql.raw, /schedule:/);
+  assert.match(codeql.raw, /workflow_dispatch:/);
+
+  const { analyze } = codeql.jobs;
+  assert.ok(analyze, "codeql.yml must define analyze job");
+  assert.deepEqual(analyze.permissions, {
+    actions: "read",
+    contents: "read",
+    "security-events": "write"
+  });
+  assert.deepEqual(analyze.matrixLanguage, ["javascript-typescript", "rust"]);
+
+  const initIdx = analyze.steps.findIndex((s) => (s.uses ?? "").startsWith("github/codeql-action/init@"));
+  const rustBuildIdx = analyze.steps.findIndex(
+    (s) =>
+      s.if === "matrix.language == 'rust'" &&
+      (s.run ?? "").includes("cargo check --manifest-path crates/equaxis-native/Cargo.toml")
+  );
+  const analyzeIdx = analyze.steps.findIndex((s) => (s.uses ?? "").startsWith("github/codeql-action/analyze@"));
+  assert.ok(initIdx !== -1 && rustBuildIdx !== -1 && analyzeIdx !== -1);
+  assert.ok(initIdx < rustBuildIdx && rustBuildIdx < analyzeIdx, "Rust cargo check must run between CodeQL init and analyze");
+  assert.equal(analyze.steps[initIdx].with.languages, "${{ matrix.language }}");
+  assert.equal(
+    analyze.steps.some((s) => (s.uses ?? "").includes("codeql-action/autobuild")),
+    false,
+    "codeql.yml must not rely on autobuild when root has no Cargo.toml"
+  );
+});
+
+test("bump-pi.yml hardens token resolution, prevents input injection, avoids continue-on-error, and stages docs/contracts", () => {
+  const { "bump-pi.yml": bumpPi } = loadAllWorkflows();
+  const job = bumpPi.jobs["bump-pi"];
+  assert.ok(job, "bump-pi.yml must define bump-pi job");
+  assert.equal(bumpPi.raw.includes("continue-on-error: true"), false, "bump-pi.yml must not mask failures with continue-on-error: true");
+
+  const appTokenStep = job.steps.find((s) => (s.uses ?? "").startsWith("actions/create-github-app-token@"));
+  assert.ok(appTokenStep, "bump-pi.yml must support optional actions/create-github-app-token");
+  assert.ok((job.env.HAS_BUMP_PI_APP_TOKEN ?? "").includes("secrets.BUMP_PI_APP_ID"));
+  assert.ok((job.env.HAS_BUMP_PI_APP_TOKEN ?? "").includes("secrets.BUMP_PI_APP_PRIVATE_KEY"));
+  assert.equal(appTokenStep.if, "env.HAS_BUMP_PI_APP_TOKEN == 'true'");
+
+  const checkoutStep = job.steps.find((s) => (s.uses ?? "").startsWith("actions/checkout@"));
+  assert.equal(checkoutStep?.with.token, "${{ steps.app-token.outputs.token || secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}");
+
+  const checkStep = job.steps.find((s) => s.id === "check");
+  assert.ok(checkStep, "bump-pi.yml must define check step");
+  assert.equal(checkStep.env.INPUT_TARGET_VERSION, "${{ inputs.target_version }}");
+  assert.equal((checkStep.run ?? "").includes("${{ inputs.target_version }}"), false, "inputs.target_version must not be interpolated directly in bash run");
+  assert.ok((checkStep.run ?? "").includes("$INPUT_TARGET_VERSION"));
+
+  for (const gateId of ["gate_check", "gate_core", "gate_protocols", "gate_desktop"]) {
+    const gateStep = job.steps.find((s) => s.id === gateId);
+    assert.ok(gateStep, `bump-pi.yml missing ${gateId} step`);
+    assert.equal(gateStep["continue-on-error"], undefined);
+    assert.ok((gateStep.run ?? "").includes("GITHUB_OUTPUT"));
+  }
+
+  const commitStep = job.steps.find((s) => (s.name ?? "").includes("Commit bump branch"));
+  assert.ok(commitStep, "bump-pi.yml must define Commit bump branch step");
+  assert.equal(commitStep.env.GH_TOKEN, "${{ steps.app-token.outputs.token || secrets.BUMP_PI_PAT || secrets.GITHUB_TOKEN }}");
+  for (const stagedTarget of ["package.json", "package-lock.json", "README.md", "README.zh-CN.md", "docs", ".pi/extensions/contracts.json"]) {
+    assert.ok((commitStep.run ?? "").includes(stagedTarget), `bump-pi.yml commit step must stage ${stagedTarget}`);
+  }
+  assert.ok((commitStep.run ?? "").includes("--draft"));
+  assert.ok((commitStep.run ?? "").includes("needs-attention"));
+  assert.ok((commitStep.run ?? "").includes("exit 1"));
+});
+
+test(".nvmrc pins Node.js 24 aligned with CI workflows", () => {
+  const nvmrcPath = path.join(repoRoot, ".nvmrc");
+  assert.equal(fs.existsSync(nvmrcPath), true, "repository root must contain .nvmrc");
+  assert.equal(fs.readFileSync(nvmrcPath, "utf8").replace(/\r\n/g, "\n"), "24\n");
 });

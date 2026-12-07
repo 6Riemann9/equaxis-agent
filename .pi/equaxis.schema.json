@@ -406,18 +406,6 @@
             }
           }
         },
-        "eval": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "cohort": {
-              "type": "string"
-            },
-            "versionId": {
-              "type": "string"
-            }
-          }
-        },
         "promptInjection": {
           "type": "object",
           "additionalProperties": false,

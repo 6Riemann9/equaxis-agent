@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { highlightCodeToHtml, highlightCodeToHtmlSync } from "../lib/shiki";
+import { splitTextByFindQuery } from "../lib/chat-find";
 import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
@@ -10,6 +11,8 @@ interface CodeBlockProps {
   showLineNumbers?: boolean;
   className?: string;
   headerRight?: React.ReactNode;
+  highlightQuery?: string;
+  isActiveFindMatch?: boolean;
 }
 
 const CodeBlockComponent: React.FC<CodeBlockProps> = ({
@@ -17,7 +20,9 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
   language,
   showLineNumbers = false,
   className = "",
-  headerRight
+  headerRight,
+  highlightQuery = "",
+  isActiveFindMatch = false
 }) => {
   const theme = useDesktopStore((s) => s.theme);
   const locale = useDesktopStore((s) => s.locale);
@@ -54,9 +59,18 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
     }
   };
 
+  const cleanQuery = highlightQuery.trim();
+  const hasCodeFindHit = Boolean(cleanQuery && code.toLowerCase().includes(cleanQuery.toLowerCase()));
+
   return (
     <div
-      className={`group relative overflow-hidden rounded-xl bg-[var(--bg-input)]/85 ring-1 ring-[var(--border-subtle)]/65 ${className}`}
+      className={`group relative overflow-hidden rounded-xl bg-[var(--bg-input)]/85 ring-1 ${
+        hasCodeFindHit
+          ? isActiveFindMatch
+            ? "ring-[var(--accent-primary)]"
+            : "ring-[var(--status-warn)]/60"
+          : "ring-[var(--border-subtle)]/65"
+      } ${className}`}
     >
       <div className="flex items-center justify-between bg-[var(--bg-surface)]/80 px-3.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
         <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
@@ -88,11 +102,27 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
           showLineNumbers ? "equaxis-shiki-lines" : ""
         }`}
       >
-        {html ? (
+        {html && !hasCodeFindHit ? (
           <div dangerouslySetInnerHTML={{ __html: html }} />
         ) : (
           <pre className="shiki">
-            <code>{code}</code>
+            <code>
+              {hasCodeFindHit
+                ? splitTextByFindQuery(code, cleanQuery).map((seg, idx) =>
+                    seg.match ? (
+                      <mark
+                        key={idx}
+                        data-testid="chat-find-highlight"
+                        className="rounded-sm bg-[var(--accent-primary)]/35 px-0.5 text-[var(--text-primary)]"
+                      >
+                        {seg.text}
+                      </mark>
+                    ) : (
+                      <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                    )
+                  )
+                : code}
+            </code>
           </pre>
         )}
       </div>

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AlertTriangle,
+  ExternalLink,
   GitBranch,
   GitCompareArrows,
   Loader2,
@@ -9,7 +10,7 @@ import {
   Skull
 } from "lucide-react";
 import type { ModelDescriptor, SwarmWorkerCard, SwarmWorkerState } from "@shared/protocol";
-import type { Locale } from "../../lib/i18n";
+import { selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
@@ -26,6 +27,7 @@ export interface SwarmRosterListProps {
   onKillWorker: (workerName: string, force?: boolean) => void;
   onMentionWorker?: (workerName: string) => void;
   onOpenWorkerSession?: (worker: SwarmWorkerCard) => void;
+  onOpenWorkerWindow?: (worker: SwarmWorkerCard) => void;
   hasWorkerSession?: (worker: SwarmWorkerCard) => boolean;
 }
 
@@ -73,9 +75,10 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
   onKillWorker,
   onMentionWorker,
   onOpenWorkerSession,
+  onOpenWorkerWindow,
   hasWorkerSession
 }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const activeCount = workers.filter((w) => w.state === "working" || w.state === "waiting").length;
 
   const coordinatorBanner = (
@@ -87,7 +90,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
           <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-            {isZh ? "协调者" : "Coordinator"}
+            {t("swarmRoster.coordinator")}
           </span>
           <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[9.5px] text-[var(--accent-primary)]">
             @coordinator
@@ -95,12 +98,8 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
         </div>
         <p className="truncate text-[11px] text-[var(--text-muted)]">
           {workers.length === 0
-            ? isZh
-              ? "等待拆解任务并派发彩色像素小蜜蜂 Worker"
-              : "Ready to coordinate multi-agent pixel bee workers"
-            : isZh
-              ? `统筹 ${workers.length} 只小蜜蜂成员 · ${activeCount} 只活跃协防`
-              : `Coordinating ${workers.length} bee workers · ${activeCount} active`}
+            ? t("swarmRoster.emptySummary")
+            : t("swarmRoster.summary", { total: workers.length, active: activeCount })}
         </p>
       </div>
     </div>
@@ -112,7 +111,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
         {coordinatorBanner}
         <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 p-6 text-center text-[12px] text-[var(--text-muted)]">
           <PixelBeeAvatar name="scout-1" state="waiting" size={32} framed className="mb-2" />
-          <span>{isZh ? "当前尚未拉起任何命名 Worker" : "No named workers spawned yet"}</span>
+          <span>{t("swarmRoster.noWorkers")}</span>
         </div>
       </div>
     );
@@ -164,7 +163,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                   <button
                     type="button"
                     onClick={() => onMentionWorker?.(worker.name)}
-                    title={isZh ? `点击在消息板 @${worker.name}` : `Mention @${worker.name}`}
+                    title={t("swarmRoster.mentionTitle", { name: worker.name })}
                     className={`truncate font-mono text-[12px] font-semibold hover:text-[var(--accent-primary)] ${
                       isKilled ? "text-[var(--text-muted)] line-through" : "text-[var(--text-primary)]"
                     }`}
@@ -190,7 +189,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${meta.badgeCls}`}
               >
                 <span className={`h-1.5 w-1.5 rounded-full ${meta.dotCls}`} />
-                <span>{isZh ? meta.zh : meta.en}</span>
+                <span>{selectByLocale(t.locale, meta.zh, meta.en)}</span>
               </span>
             </div>
 
@@ -204,7 +203,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                 )}
                 {worker.waitingOn && worker.waitingOn.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1 text-[10px] text-[var(--status-warn)]">
-                    <span>{isZh ? "等待:" : "Waiting on:"}</span>
+                    <span>{t("swarmRoster.waitingOn")}</span>
                     {worker.waitingOn.map((dep) => (
                       <span
                         key={dep}
@@ -231,7 +230,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
               )}
               {worker.dirty && (
                 <span className="rounded-md bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]">
-                  {isZh ? "有未合入改动" : "Dirty"}
+                  {t("swarmRoster.dirtyBadge")}
                 </span>
               )}
               {(typeof worker.changedFilesCount === "number" ||
@@ -239,7 +238,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                 typeof worker.removedLines === "number") && (
                 <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]">
                   {typeof worker.changedFilesCount === "number"
-                    ? `${worker.changedFilesCount}${isZh ? "文件" : "f"} `
+                    ? `${worker.changedFilesCount}${t("swarmRoster.filesUnit")} `
                     : ""}
                   <span className="text-[var(--diff-add-text)]">+{worker.addedLines ?? 0}</span>{" "}
                   <span className="text-[var(--diff-del-text)]">-{worker.removedLines ?? 0}</span>
@@ -263,18 +262,18 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                   size="sm"
                   mono
                   dataTestId={`swarm-worker-model-${worker.name}`}
-                  ariaLabel={isZh ? `${worker.name} 模型热切换` : `Switch model for ${worker.name}`}
+                  ariaLabel={t("swarmRoster.switchModelAria", { name: worker.name })}
                   disabled={isKilled || isBusySwitch || modelOptions.length === 0}
                   value={worker.model ?? ""}
-                  placeholder={worker.model || (isZh ? "继承会话默认模型" : "Inherit session model")}
+                  placeholder={worker.model || t("swarmRoster.inheritModel")}
                   searchable={modelOptions.length > 6}
-                  searchPlaceholder={isZh ? "筛选模型..." : "Filter models..."}
+                  searchPlaceholder={t("swarmRoster.filterModels")}
                   options={
                     modelOptions.length === 0
-                      ? [{ value: "", label: worker.model || (isZh ? "继承主模型" : "Inherited") }]
+                      ? [{ value: "", label: worker.model || t("swarmRoster.inheritedShort") }]
                       : [
                           ...(!worker.model
-                            ? [{ value: "", label: isZh ? "继承会话默认模型" : "Inherit session model" }]
+                            ? [{ value: "", label: t("swarmRoster.inheritModel") }]
                             : []),
                           ...modelOptions
                         ]
@@ -293,11 +292,24 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                     type="button"
                     data-testid={`swarm-open-session-${worker.name}`}
                     onClick={() => onOpenWorkerSession(worker)}
-                    title={isZh ? `点进查看 @${worker.name} 的完整子对话` : `Open @${worker.name} session`}
+                    title={t("swarmRoster.openChatTitle", { name: worker.name })}
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
                   >
                     <MessagesSquare className="h-3 w-3" />
-                    <span>{isZh ? "查看对话" : "Chat"}</span>
+                    <span>{t("swarmRoster.chat")}</span>
+                  </button>
+                )}
+
+                {onOpenWorkerWindow && (hasWorkerSession ? hasWorkerSession(worker) : Boolean(worker.sessionId)) && (
+                  <button
+                    type="button"
+                    data-testid={`swarm-open-window-${worker.name}`}
+                    onClick={() => onOpenWorkerWindow(worker)}
+                    aria-label={t("diag.openInNewWindow")}
+                    title={t("diag.openInNewWindow")}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
                   </button>
                 )}
 
@@ -313,7 +325,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                     }`}
                   >
                     <GitCompareArrows className="h-3.5 w-3.5" />
-                    <span>{isZh ? "Inspect Diff" : "Inspect Diff"}</span>
+                    <span>{t("swarmRoster.inspectDiff")}</span>
                   </button>
                 )}
 
@@ -323,7 +335,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                     data-testid={`swarm-kill-worker-${worker.name}`}
                     disabled={isBusyKill}
                     onClick={() => onKillWorker(worker.name, false)}
-                    title={isZh ? "终止并清理 Worker" : "Terminate worker"}
+                    title={t("swarmRoster.terminateTitle")}
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20 disabled:opacity-50"
                   >
                     {isBusyKill ? <Loader2 className="h-3 w-3 animate-spin" /> : <PowerOff className="h-3 w-3" />}
@@ -340,7 +352,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
               >
                 <span className="flex items-center gap-1.5">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  <span>{isZh ? "Worktree 含未合入变更，已拦截直接 Kill" : "Dirty worktree blocked kill"}</span>
+                  <span>{t("swarmRoster.dirtyBlockedKill")}</span>
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -348,7 +360,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                     onClick={() => onInspectDiff(worker.name)}
                     className="rounded border border-[var(--status-warn)]/45 px-1.5 py-0.5 text-[10.5px] font-medium hover:bg-[var(--status-warn)]/15"
                   >
-                    {isZh ? "先审 Diff" : "Inspect"}
+                    {t("swarmRoster.inspect")}
                   </button>
                   <button
                     type="button"
@@ -356,7 +368,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                     className="inline-flex items-center gap-1 rounded bg-[var(--status-danger)] px-1.5 py-0.5 text-[10.5px] font-medium text-white hover:opacity-90"
                   >
                     <Skull className="h-3 w-3" />
-                    <span>{isZh ? "强制终止" : "Force Kill"}</span>
+                    <span>{t("swarmRoster.forceKill")}</span>
                   </button>
                 </div>
               </div>

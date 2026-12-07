@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
@@ -12,6 +12,8 @@ import {
   X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import { translate, useT, type Locale } from "../lib/i18n";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 
@@ -78,23 +80,25 @@ export function deriveDefaultParentDir(cwd: string): string {
  */
 export function sanitizeNewFolderName(
   raw: string,
-  isZh = true
+  localeOrIsZh: Locale | boolean = true
 ): { ok: true; name: string } | { ok: false; error: string } {
+  let locale: Locale = "zh";
+  if (localeOrIsZh === "en" || localeOrIsZh === false) locale = "en";
   const name = typeof raw === "string" ? raw.trim() : "";
   if (!name) {
-    return { ok: false, error: isZh ? "项目文件夹名称不能为空" : "Project folder name cannot be empty" };
+    return { ok: false, error: translate(locale, "vm.projectModal.errEmpty") };
   }
   if (name === "." || name === "..") {
-    return { ok: false, error: isZh ? "项目名称不能为 . 或 .." : "Project name cannot be . or .." };
+    return { ok: false, error: translate(locale, "vm.projectModal.errDots") };
   }
   if (name.includes("/") || name.includes("\\")) {
-    return { ok: false, error: isZh ? "项目名称不能包含路径分隔符（/ 或 \\）" : "Project name cannot contain path separators (/ or \\)" };
+    return { ok: false, error: translate(locale, "vm.projectModal.errSeparator") };
   }
   if (INVALID_FOLDER_CHARS_RE.test(name)) {
-    return { ok: false, error: isZh ? "项目名称包含非法字符（: * ? \" < > |）" : "Project name contains invalid characters (: * ? \" < > |)" };
+    return { ok: false, error: translate(locale, "vm.projectModal.errInvalidChars") };
   }
   if (name.endsWith(".")) {
-    return { ok: false, error: isZh ? "项目名称不能以点号结尾" : "Project name cannot end with a dot" };
+    return { ok: false, error: translate(locale, "vm.projectModal.errTrailingDot") };
   }
   return { ok: true, name };
 }
@@ -142,7 +146,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
   const addProject = useDesktopStore((s) => s.addProject);
   const switchWorkspace = useDesktopStore((s) => s.switchWorkspace);
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const [mode, setMode] = useState<"create" | "open">(initialMode);
   const [folderName, setFolderName] = useState("");
@@ -151,6 +155,8 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
   const [projectFilter, setProjectFilter] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -169,18 +175,15 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
     }
   }, [open, initialMode, cwd]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingKeyEvent(e)) return;
-      if (e.key === "Escape" && !submitting) {
-        e.stopPropagation();
+  useFocusTrap(dialogRef, {
+    active: open,
+    initialFocusRef: nameInputRef,
+    onEscape: () => {
+      if (!submitting) {
         onClose();
       }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, submitting, onClose]);
+    }
+  });
 
   // 仅保留磁盘存在的有效已注册项目，并按「置顶优先 → 最近打开时间倒序 → 名称」排序
   const existingProjects = useMemo(() => {
@@ -227,10 +230,10 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
     if (submitting) return;
     const cleanParent = parentDir.trim();
     if (!cleanParent) {
-      setError(isZh ? "请选择或输入存放目录" : "Please specify a parent directory");
+      setError(t("vm.projectModal.errMissingParent"));
       return;
     }
-    const nameCheck = sanitizeNewFolderName(folderName, isZh);
+    const nameCheck = sanitizeNewFolderName(folderName, locale);
     if (!nameCheck.ok) {
       setError(nameCheck.error);
       return;
@@ -314,9 +317,10 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={isZh ? "新建或打开项目" : "New or Open Project"}
+        aria-label={t("vm.projectModal.title")}
         className="eq-modal-enter flex max-h-[88vh] w-full max-w-[520px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
@@ -326,14 +330,14 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               <FolderPlus className="h-3.5 w-3.5" />
             </span>
             <h3 className="text-[14px] font-semibold">
-              {isZh ? "新建或打开项目" : "New or Open Project"}
+              {t("vm.projectModal.title")}
             </h3>
           </div>
           <button
             type="button"
             disabled={submitting}
             onClick={onClose}
-            aria-label={isZh ? "关闭" : "Close"}
+            aria-label={t("vm.projectModal.closeAria")}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
           >
             <X className="h-4 w-4" />
@@ -355,7 +359,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {isZh ? "新建空白项目" : "New Blank Project"}
+              {t("vm.projectModal.tabCreate")}
             </button>
             <button
               type="button"
@@ -370,7 +374,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {isZh ? "打开已有项目" : "Open Existing"}
+              {t("vm.projectModal.tabOpen")}
             </button>
           </div>
         </div>
@@ -388,28 +392,28 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
             >
               <div>
                 <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  {isZh ? "项目文件夹名称" : "Project folder name"}
+                  {t("vm.projectModal.folderNameLabel")}
                 </label>
                 <input
+                  ref={nameInputRef}
                   data-testid="project-create-name-input"
-                  autoFocus
                   value={folderName}
                   onChange={(e) => setFolderName(e.target.value)}
-                  placeholder={isZh ? "例如：my-next-app" : "e.g. my-next-app"}
+                  placeholder={t("vm.projectModal.folderNamePlaceholder")}
                   className="h-9 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                 />
               </div>
 
               <div>
                 <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  {isZh ? "存放目录" : "Location"}
+                  {t("vm.projectModal.locationLabel")}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
                     data-testid="project-create-parent-input"
                     value={parentDir}
                     onChange={(e) => setParentDir(e.target.value)}
-                    placeholder={isZh ? "例如：D:\\test" : "e.g. /workspace"}
+                    placeholder={t("vm.projectModal.locationPlaceholder")}
                     className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                   />
                   <button
@@ -419,17 +423,17 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                     className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45"
                   >
                     <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    <span>{isZh ? "浏览…" : "Browse…"}</span>
+                    <span>{t("vm.projectModal.browse")}</span>
                   </button>
                 </div>
               </div>
 
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 py-2">
                 <div className="text-[10.5px] font-medium text-[var(--text-muted)]">
-                  {isZh ? "将创建并切换到目标目录" : "Target project path"}
+                  {t("vm.projectModal.targetPathLabel")}
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--text-primary)]">
-                  {previewTargetPath || (isZh ? "等待输入目录与项目名…" : "Waiting for path & name…")}
+                  {previewTargetPath || t("vm.projectModal.waitingPath")}
                 </div>
               </div>
 
@@ -447,7 +451,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   onClick={onClose}
                   className="h-8 rounded-lg border border-[var(--border-subtle)] px-3.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                 >
-                  {isZh ? "取消" : "Cancel"}
+                  {t("vm.projectModal.cancel")}
                 </button>
                 <button
                   type="submit"
@@ -456,7 +460,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 text-[12px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-45"
                 >
                   {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  <span>{isZh ? "创建并打开项目" : "Create & Open"}</span>
+                  <span>{t("vm.projectModal.createAndOpen")}</span>
                 </button>
               </div>
             </form>
@@ -466,7 +470,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "已注册项目" : "Registered Projects"}
+                    {t("vm.projectModal.registeredProjects")}
                   </span>
                   <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
                     {existingProjects.length}
@@ -480,16 +484,14 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                       data-testid="project-open-filter-input"
                       value={projectFilter}
                       onChange={(e) => setProjectFilter(e.target.value)}
-                      placeholder={
-                        isZh ? "按项目名或路径快速筛选…" : "Filter projects by name or path…"
-                      }
+                      placeholder={t("vm.projectModal.filterPlaceholder")}
                       className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                     />
                     {projectFilter && (
                       <button
                         type="button"
                         onClick={() => setProjectFilter("")}
-                        aria-label={isZh ? "清空筛选" : "Clear filter"}
+                        aria-label={t("vm.projectModal.clearFilterAria")}
                         className="absolute top-2 right-2 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         <X className="h-3 w-3" />
@@ -500,19 +502,17 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
 
                 {existingProjects.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
-                    {isZh
-                      ? "暂无已注册项目，请在下方浏览本地文件夹或输入项目路径。"
-                      : "No registered projects yet. Browse or enter a folder path below."}
+                    {t("vm.projectModal.emptyRegistered")}
                   </div>
                 ) : filteredExistingProjects.length === 0 ? (
                   <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/45 px-3 py-3 text-[12px] text-[var(--text-muted)]">
-                    <span>{isZh ? "未找到匹配的已注册项目" : "No matching projects found"}</span>
+                    <span>{t("vm.projectModal.noMatches")}</span>
                     <button
                       type="button"
                       onClick={() => setProjectFilter("")}
                       className="rounded-md bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
-                      {isZh ? "清空筛选" : "Reset"}
+                      {t("vm.projectModal.resetFilter")}
                     </button>
                   </div>
                 ) : (
@@ -548,7 +548,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                                 {proj.pinned && (
                                   <Pin
                                     className="h-3 w-3 shrink-0 text-[var(--accent-primary)]"
-                                    aria-label={isZh ? "已置顶" : "Pinned"}
+                                    aria-label={t("vm.projectModal.pinnedAria")}
                                   />
                                 )}
                                 <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
@@ -556,7 +556,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                                 </span>
                                 {isCurrent && (
                                   <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-primary)]">
-                                    {isZh ? "当前" : "Current"}
+                                    {t("vm.projectModal.currentBadge")}
                                   </span>
                                 )}
                               </div>
@@ -572,13 +572,9 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                           <div className="flex shrink-0 items-center gap-1.5">
                             <span
                               className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]"
-                              title={
-                                isZh
-                                  ? `${proj.sessionCount} 个会话`
-                                  : `${proj.sessionCount} sessions`
-                              }
+                              title={t("vm.projectModal.sessionsTitle", { count: proj.sessionCount })}
                             >
-                              {isZh ? `${proj.sessionCount} 会话` : `${proj.sessionCount}s`}
+                              {t("vm.projectModal.sessionsShort", { count: proj.sessionCount })}
                             </span>
                             <span
                               className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
@@ -588,7 +584,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                               }`}
                             >
                               {isCurrent && <Check className="h-3 w-3 shrink-0" />}
-                              <span>{isZh ? "切换 / 打开" : "Switch / Open"}</span>
+                              <span>{t("vm.projectModal.switchOpen")}</span>
                             </span>
                           </div>
                         </button>
@@ -601,7 +597,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               {/* 从本机浏览或手动输入尚未注册的目录 */}
               <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
                 <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                  {isZh ? "打开其他本地目录" : "Open Another Local Folder"}
+                  {t("vm.projectModal.openOtherLocal")}
                 </div>
 
                 <button
@@ -616,14 +612,14 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   ) : (
                     <FolderOpen className="h-4 w-4 text-[var(--accent-primary)]" />
                   )}
-                  <span>{isZh ? "浏览本地文件夹…" : "Browse Local Folder…"}</span>
+                  <span>{t("vm.projectModal.browseLocalFolder")}</span>
                 </button>
 
                 <form onSubmit={(e) => void handleOpenManualPath(e)} className="flex items-center gap-2">
                   <input
                     value={manualOpenPath}
                     onChange={(e) => setManualOpenPath(e.target.value)}
-                    placeholder={isZh ? "或输入已有项目目录路径…" : "Or enter existing folder path…"}
+                    placeholder={t("vm.projectModal.manualPathPlaceholder")}
                     className="h-8.5 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                   />
                   <button
@@ -631,7 +627,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                     disabled={submitting || !manualOpenPath.trim()}
                     className="h-8.5 shrink-0 rounded-lg bg-[var(--accent-primary)] px-3.5 text-[12px] font-semibold text-[var(--accent-ink)] disabled:opacity-45"
                   >
-                    {isZh ? "打开" : "Open"}
+                    {t("vm.projectModal.openBtn")}
                   </button>
                 </form>
               </div>

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { lintToolSchema } from "../src/schema-linter.mjs";
+import { lintToolSchema } from "../src/tool-contract.mjs";
 
 test("accepts a bounded, explicit tool contract", () => {
   const result = lintToolSchema({

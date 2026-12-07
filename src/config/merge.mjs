@@ -1,14 +1,22 @@
 import { EQUAXIS_CONFIG_SCHEMA_VERSION, UNIFIED_CONFIG_FILE, configError } from "./defaults.mjs";
 
 const DEPRECATED_MEMORY_KEYS = ["pythonCommand", "defaultWing", "defaultRoom", "requestTimeoutMs"];
+const DEPRECATED_RELIABILITY_KEYS = ["eval"];
 
-function stripLegacyMemoryFields(target) {
-  if (!target?.memory || typeof target.memory !== "object" || Array.isArray(target.memory)) return target;
-  for (const key of DEPRECATED_MEMORY_KEYS) {
-    delete target.memory[key];
+function stripLegacyFields(target) {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return target;
+  if (target.memory && typeof target.memory === "object" && !Array.isArray(target.memory)) {
+    for (const key of DEPRECATED_MEMORY_KEYS) {
+      delete target.memory[key];
+    }
+    if (target.memory.backend === "native") {
+      target.memory.backend = "file";
+    }
   }
-  if (target.memory.backend === "native") {
-    target.memory.backend = "file";
+  if (target.reliability && typeof target.reliability === "object" && !Array.isArray(target.reliability)) {
+    for (const key of DEPRECATED_RELIABILITY_KEYS) {
+      delete target.reliability[key];
+    }
   }
   return target;
 }
@@ -64,14 +72,14 @@ function migrateSchemaV0(raw) {
     migrated.subagents = { ...(migrated.subagents ?? {}), isolation: { ...(migrated.subagents?.isolation ?? {}), outputRoot: raw.subagents.isolationOutputRoot } };
     delete migrated.subagents.isolationOutputRoot;
   }
-  return stripLegacyMemoryFields(migrated);
+  return stripLegacyFields(migrated);
 }
 
 export function migrateEquaxisConfig(raw, configPath = UNIFIED_CONFIG_FILE) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const version = raw.schemaVersion ?? EQUAXIS_CONFIG_SCHEMA_VERSION;
   if (version === EQUAXIS_CONFIG_SCHEMA_VERSION) {
-    return stripLegacyMemoryFields(structuredClone(raw));
+    return stripLegacyFields(structuredClone(raw));
   }
   if (version === 0) return migrateSchemaV0(raw);
   throw configError(configPath, "schemaVersion", `unsupported version ${version}; expected ${EQUAXIS_CONFIG_SCHEMA_VERSION}`);
@@ -136,7 +144,7 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     ["providers", "thinking", "budgets"],
     ["providers", "deepseek"], ["providers", "openai"], ["providers", "anthropic"],
     ["runtime", "services"], ["runtime", "gates"],
-    ["reliability", "trace"], ["reliability", "approval"], ["reliability", "limits"], ["reliability", "toolRouting"], ["reliability", "eval"],
+    ["reliability", "trace"], ["reliability", "approval"], ["reliability", "limits"], ["reliability", "toolRouting"],
     ["reliability", "costBrake"], ["reliability", "commandAllowlist"], ["reliability", "checkpoints"],
     ["protocols", "lsp"], ["protocols", "dap"],
     ["plan", "planner"], ["swarm", "worker"],
@@ -148,7 +156,12 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
   ];
   for (const section of SECTIONS) {
     if (normalizedCustom[section]) {
-      const extra = section === "memory" ? DEPRECATED_MEMORY_KEYS : [];
+      const extra =
+        section === "memory"
+          ? DEPRECATED_MEMORY_KEYS
+          : section === "reliability"
+            ? DEPRECATED_RELIABILITY_KEYS
+            : [];
       assertKnownKeys(normalizedCustom[section], `custom.${section}`, base[section], configPath, extra);
     }
   }
@@ -169,7 +182,11 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     dream: { ...base.memory.dream, ...(normalizedCustom.memory?.dream ?? {}) },
     segmentation: { ...base.memory.segmentation, ...(normalizedCustom.memory?.segmentation ?? {}) }
   };
-  stripLegacyMemoryFields({ memory: mergedMemory });
+  stripLegacyFields({ memory: mergedMemory });
+  const sanitizedCustomReliability = { ...(normalizedCustom.reliability ?? {}) };
+  for (const key of DEPRECATED_RELIABILITY_KEYS) {
+    delete sanitizedCustomReliability[key];
+  }
 
   return {
     ...structuredClone(base),
@@ -195,7 +212,7 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     extensions: { ...base.extensions, ...(normalizedCustom.extensions ?? {}) },
     reliability: {
       ...base.reliability,
-      ...(normalizedCustom.reliability ?? {}),
+      ...sanitizedCustomReliability,
       protectPaths: unionArrays(base.reliability.protectPaths, normalizedCustom.reliability?.protectPaths),
       trace: { ...base.reliability.trace, ...(normalizedCustom.reliability?.trace ?? {}) },
       approval: {
@@ -205,7 +222,6 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       },
       limits: { ...base.reliability.limits, ...(normalizedCustom.reliability?.limits ?? {}) },
       toolRouting: { ...base.reliability.toolRouting, ...(normalizedCustom.reliability?.toolRouting ?? {}) },
-      eval: { ...base.reliability.eval, ...(normalizedCustom.reliability?.eval ?? {}) },
       costBrake: { ...base.reliability.costBrake, ...(normalizedCustom.reliability?.costBrake ?? {}) },
       checkpoints: { ...base.reliability.checkpoints, ...(normalizedCustom.reliability?.checkpoints ?? {}) },
       commandAllowlist: {

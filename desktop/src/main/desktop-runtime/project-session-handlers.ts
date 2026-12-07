@@ -435,13 +435,14 @@ export async function sessionsReassignOperation(
 
 export async function sessionsExportOperation(
   ctx: ProjectSessionHandlerContext,
-  params: { sessionId: string; format: "json" | "markdown"; saveToDisk?: boolean }
+  params: { sessionId: string; format: "json" | "markdown" | "html"; saveToDisk?: boolean }
 ): Promise<SessionExportResult> {
   const sessionId = typeof params?.sessionId === "string" ? params.sessionId.trim() : "";
   if (!sessionId) {
     throw new Error("sessionId is required");
   }
-  const format = params.format === "json" ? "json" : "markdown";
+  const format =
+    params.format === "json" ? "json" : params.format === "html" ? "html" : "markdown";
   const allSessions = await ctx.agentBridge.sessionsList({
     includeBranch: false,
     includeHub: false

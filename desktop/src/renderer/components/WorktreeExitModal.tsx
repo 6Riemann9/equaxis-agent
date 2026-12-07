@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -16,6 +16,8 @@ import {
   buildWorktreeExitAgentPrompt,
   type WorktreeExitAction
 } from "../lib/worktree-exit";
+import { useT } from "../lib/i18n";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 export interface WorktreeExitModalProps {
@@ -49,9 +51,11 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const targetMainBranch = mainBranch.trim() || "main";
+  const canRender = open && Boolean(session) && Boolean(worktree) && typeof document !== "undefined";
 
   useEffect(() => {
     setConfirmDiscard(false);
@@ -59,19 +63,16 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
     setErrorMessage(null);
   }, [open, action, session?.id, worktree?.path]);
 
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && busyAction === null) {
-        e.preventDefault();
+  useFocusTrap(dialogRef, {
+    active: canRender,
+    onEscape: () => {
+      if (busyAction === null) {
         onClose();
       }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [open, busyAction, onClose]);
+    }
+  });
 
-  if (!open || !session || !worktree || typeof document === "undefined") {
+  if (!canRender || !session || !worktree) {
     return null;
   }
 
@@ -149,6 +150,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="worktree-exit-title"
@@ -167,18 +169,12 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
                 id="worktree-exit-title"
                 className="text-[14.5px] font-semibold text-[var(--text-primary)]"
               >
-                {isZh
-                  ? isDelete
-                    ? "隔离 Worktree 存在未提交改动 · 删除前确认"
-                    : "隔离 Worktree 存在未提交改动 · 归档前确认"
-                  : isDelete
-                    ? "Uncommitted Worktree Changes · Before Deleting"
-                    : "Uncommitted Worktree Changes · Before Archiving"}
+                {isDelete
+                  ? t("vm.worktreeExit.titleDelete")
+                  : t("vm.worktreeExit.titleArchive")}
               </h2>
               <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                {isZh
-                  ? `会话「${sessionTitle}」关联的独立工作树仍有未提交变更，请选择如何处理这些代码改动。`
-                  : `Session "${sessionTitle}" is bound to an isolated worktree with uncommitted changes. Choose how to handle them.`}
+                {t("vm.worktreeExit.subtitle", { session: sessionTitle })}
               </p>
             </div>
           </div>
@@ -187,7 +183,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
             data-testid="worktree-exit-close-btn"
             disabled={isBusy}
             onClick={onClose}
-            aria-label={isZh ? "关闭弹窗" : "Close modal"}
+            aria-label={t("vm.worktreeExit.closeAria")}
             className="rounded-lg p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             <X className="h-4 w-4" />
@@ -215,9 +211,9 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
               data-testid="worktree-exit-changed-count"
               className="tabular-nums inline-flex items-center gap-1 rounded-full border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--status-warn)]"
             >
-              {isZh
-                ? `${changedCount} 个未提交变更`
-                : `${changedCount} uncommitted change${changedCount === 1 ? "" : "s"}`}
+              {changedCount === 1
+                ? t("vm.worktreeExit.changedCountOne", { count: changedCount })
+                : t("vm.worktreeExit.changedCountMany", { count: changedCount })}
             </span>
           </div>
 
@@ -258,14 +254,10 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
             </span>
             <div className="min-w-0 flex-1">
               <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                {isZh
-                  ? `合并回主分支 (${targetMainBranch})`
-                  : `Merge into ${targetMainBranch}`}
+                {t("vm.worktreeExit.mergeTitle", { branch: targetMainBranch })}
               </div>
               <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {isZh
-                  ? `切换至该会话并发送安全合并指令，由 Agent 提交并合入 ${targetMainBranch}。`
-                  : `Switch to this session and instruct the agent to safely commit and merge into ${targetMainBranch}.`}
+                {t("vm.worktreeExit.mergeDesc", { branch: targetMainBranch })}
               </div>
             </div>
           </button>
@@ -287,12 +279,10 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
             </span>
             <div className="min-w-0 flex-1">
               <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                {isZh ? "创建 PR" : "Create Pull Request"}
+                {t("vm.worktreeExit.prTitle")}
               </div>
               <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {isZh
-                  ? `切换至该会话并发送指令，提交改动、推送分支并创建面向 ${targetMainBranch} 的 PR。`
-                  : `Switch to this session and ask the agent to commit, push, and open a PR targeting ${targetMainBranch}.`}
+                {t("vm.worktreeExit.prDesc", { branch: targetMainBranch })}
               </div>
             </div>
           </button>
@@ -316,18 +306,12 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
             </span>
             <div className="min-w-0 flex-1">
               <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                {isZh
-                  ? isDelete
-                    ? "保留 Worktree 仅删除会话"
-                    : "保留 Worktree 仅归档会话"
-                  : isDelete
-                    ? "Keep Worktree & Delete Session"
-                    : "Keep Worktree & Archive Session"}
+                {isDelete
+                  ? t("vm.worktreeExit.keepDeleteTitle")
+                  : t("vm.worktreeExit.keepArchiveTitle")}
               </div>
               <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {isZh
-                  ? "保留磁盘上的 Worktree 目录与未提交文件，仅结束/隐藏当前会话记录。"
-                  : "Leave the worktree directory and uncommitted changes intact on disk."}
+                {t("vm.worktreeExit.keepDesc")}
               </div>
             </div>
           </button>
@@ -339,14 +323,12 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <div>
                   <div className="font-semibold">
-                    {isZh
-                      ? "高危不可逆操作：确认永久丢弃全部未提交改动？"
-                      : "Destructive Action: Permanently discard all uncommitted changes?"}
+                    {t("vm.worktreeExit.discardWarnTitle")}
                   </div>
                   <div className="mt-0.5 text-[11.5px] opacity-90">
-                    {isZh
-                      ? `即将强制删除 Worktree 目录并丢失 ${changedCount} 项未提交变更，随后${isDelete ? "永久删除" : "归档"}该会话，无法撤销。`
-                      : `This will force-remove the worktree, permanently lose ${changedCount} uncommitted change(s), and ${isDelete ? "delete" : "archive"} the session.`}
+                    {isDelete
+                      ? t("vm.worktreeExit.discardWarnDescDelete", { count: changedCount })
+                      : t("vm.worktreeExit.discardWarnDescArchive", { count: changedCount })}
                   </div>
                 </div>
               </div>
@@ -358,7 +340,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
                   onClick={() => setConfirmDiscard(false)}
                   className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                 >
-                  {isZh ? "取消" : "Cancel"}
+                  {t("vm.worktreeExit.cancel")}
                 </button>
                 <button
                   type="button"
@@ -373,9 +355,9 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
                     <Trash2 className="h-3.5 w-3.5" />
                   )}
                   <span>
-                    {isZh
-                      ? `确认丢弃并${isDelete ? "删除" : "归档"}`
-                      : `Confirm Discard & ${isDelete ? "Delete" : "Archive"}`}
+                    {isDelete
+                      ? t("vm.worktreeExit.confirmDiscardDelete")
+                      : t("vm.worktreeExit.confirmDiscardArchive")}
                   </span>
                 </button>
               </div>
@@ -393,14 +375,12 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
               </span>
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-semibold text-[var(--status-danger)]">
-                  {isZh
-                    ? "强制丢弃改动并移除 Worktree"
-                    : "Force Discard Changes & Remove Worktree"}
+                  {t("vm.worktreeExit.forceDiscardTitle")}
                 </div>
                 <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                  {isZh
-                    ? `危险：将丢弃 ${changedCount} 项未提交变更并移除工作树，然后${isDelete ? "删除" : "归档"}会话（需二次确认）。`
-                    : `Danger: Permanently discard ${changedCount} uncommitted change(s), remove the worktree, and ${isDelete ? "delete" : "archive"} the session.`}
+                  {isDelete
+                    ? t("vm.worktreeExit.forceDiscardDescDelete", { count: changedCount })
+                    : t("vm.worktreeExit.forceDiscardDescArchive", { count: changedCount })}
                 </div>
               </div>
             </button>

@@ -1,0 +1,780 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
+import { loadMainModule } from "./load-main.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const cacheDir = fs.mkdtempSync(path.join(cacheBaseDir, `equaxis-m18-${process.pid}-`));
+
+after(() => {
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // 清理临时缓存目录失败时不阻断退出
+  }
+});
+
+let compiledBundlePromise = null;
+async function loadM18Modules() {
+  if (!compiledBundlePromise) {
+    compiledBundlePromise = (async () => {
+      const zustandWrapperPlugin = {
+        name: "zustand-ssr-live-state",
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^zustand$/ }, (args) => {
+            if (args.namespace === "zustand-wrapper") {
+              return { path: "zustand", external: true };
+            }
+            return { path: "zustand", namespace: "zustand-wrapper" };
+          });
+          buildApi.onLoad({ filter: /.*/, namespace: "zustand-wrapper" }, () => ({
+            contents: `
+              import { create as realCreate } from "zustand";
+              export * from "zustand";
+              export const create = (fn) => {
+                if (typeof fn !== "function") {
+                  return (inner) => create(inner);
+                }
+                return realCreate((set, get, api) => {
+                  api.getInitialState = () => api.getState();
+                  return fn(set, get, api);
+                });
+              };
+            `,
+            loader: "js"
+          }));
+        }
+      };
+
+      const mainOut = path.join(cacheDir, "ssh-manager.mjs");
+      const netOut = path.join(cacheDir, "shared-net.mjs");
+      const trayOut = path.join(cacheDir, "tray-controller.mjs");
+      const uiOut = path.join(cacheDir, "ui-bundle.mjs");
+
+      const [r1, r2, r3, r4] = await Promise.all([
+        build({
+          entryPoints: [path.join(desktopRoot, "src", "main", "ssh-workspace-manager.ts")],
+          outfile: mainOut,
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          target: "node22",
+          alias: getProtocolEsbuildAlias(repoRoot),
+          external: ["electron"],
+          logLevel: "silent"
+        }),
+        build({
+          entryPoints: [path.join(desktopRoot, "src", "shared", "network-profile.ts")],
+          outfile: netOut,
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          target: "node22",
+          logLevel: "silent"
+        }),
+        build({
+          entryPoints: [path.join(desktopRoot, "src", "main", "tray-controller.ts")],
+          outfile: trayOut,
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          target: "node22",
+          external: ["electron"],
+          logLevel: "silent"
+        }),
+        build({
+          stdin: {
+            contents: [
+              'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
+              'export * as rendererNet from "./src/renderer/lib/network-profile.ts";',
+              'export { NetworkProfileBadge, NetworkProfileBadgeView } from "./src/renderer/components/NetworkProfileBadge.tsx";',
+              'export { ComposerModelMenu, ComposerModelButton } from "./src/renderer/components/composer/ComposerModelControls.tsx";',
+              'export { SystemTab } from "./src/renderer/components/settings/system/SystemTab.tsx";',
+              'export { SshWorkspaceConsoleView } from "./src/renderer/components/settings/system/SshWorkspaceConsole.tsx";'
+            ].join("\n"),
+            resolveDir: desktopRoot,
+            loader: "ts"
+          },
+          outfile: uiOut,
+          bundle: true,
+          splitting: false,
+          platform: "browser",
+          format: "esm",
+          target: "es2022",
+          tsconfig: path.join(desktopRoot, "tsconfig.json"),
+          external: [
+            "react",
+            "react/*",
+            "react-dom",
+            "react-dom/*",
+            "lucide-react",
+            "zustand",
+            "zustand/*"
+          ],
+          plugins: [zustandWrapperPlugin],
+          logLevel: "silent"
+        })
+      ]);
+
+      for (const res of [r1, r2, r3, r4]) {
+        assert.equal(res.errors.length, 0, "esbuild 应零错误编译");
+      }
+
+      const [sshMod, netMod, trayMod, uiMod] = await Promise.all([
+        import(pathToFileURL(mainOut).href),
+        import(pathToFileURL(netOut).href),
+        import(pathToFileURL(trayOut).href),
+        import(pathToFileURL(uiOut).href)
+      ]);
+      return { sshMod, netMod, trayMod, uiMod };
+    })();
+  }
+  return await compiledBundlePromise;
+}
+
+function createTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createFakeSshTransport(overrides = {}) {
+  const execCalls = [];
+  const tunnelSpawns = [];
+  const closedHandles = [];
+  let tunnelHealthy = overrides.tunnelHealthy ?? true;
+  let bootstrapNativeOk = overrides.bootstrapNativeOk ?? true;
+  let execFailCount = overrides.execFailCount ?? 0;
+
+  const transport = {
+    async execSsh(req) {
+      execCalls.push(req);
+      if (req.remoteCommand.includes("__EQX_SSH_OK__") && execFailCount > 0) {
+        execFailCount -= 1;
+        throw new Error("ssh: connect to host port 22: Connection refused");
+      }
+      if (overrides.onExecSsh) {
+        return await overrides.onExecSsh(req);
+      }
+      if (req.remoteCommand.includes("__EQUAXIS_WS_BOOTSTRAP_BEGIN__")) {
+        return {
+          stdout: JSON.stringify({
+            os: "linux",
+            arch: "x86_64",
+            remoteDir: "/home/dev/repo",
+            remoteShell: "/bin/bash",
+            nodeVersion: "v22.12.0",
+            nodeOk: true,
+            equaxisOk: true,
+            equaxisVersion: "1.5.0",
+            nativeOk: bootstrapNativeOk,
+            nativeAction: bootstrapNativeOk ? "present" : "missing",
+            nativeBinary: bootstrapNativeOk ? "/usr/local/bin/equaxis-native" : null
+          }),
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      if (req.remoteCommand.includes("__EQX_LS_ENTRY__")) {
+        return {
+          stdout: [
+            "__EQX_LS_PATH__:/home/dev/repo",
+            "__EQX_LS_ENTRY__\tdirectory\t0\tsrc",
+            "__EQX_LS_ENTRY__\tfile\t128\tREADME.md"
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0
+        };
+      }
+      return { stdout: "__EQX_SSH_OK__\n", stderr: "", exitCode: 0 };
+    },
+    async openTunnelProcess(req) {
+      tunnelSpawns.push(req);
+      const handle = {
+        pid: 41000 + tunnelSpawns.length,
+        exitCode: null,
+        killed: false,
+        kill() {
+          this.killed = true;
+          this.exitCode = 0;
+          return true;
+        }
+      };
+      return handle;
+    },
+    async probeLoopbackPort(req) {
+      if (overrides.onProbePort) {
+        return await overrides.onProbePort(req);
+      }
+      return {
+        ok: tunnelHealthy,
+        latencyMs: tunnelHealthy ? 4 : null,
+        detail: tunnelHealthy ? "tcp_connected" : "connection_reset"
+      };
+    },
+    async closeTunnelProcess(handle) {
+      closedHandles.push(handle);
+      handle.kill?.("SIGTERM");
+    }
+  };
+
+  return {
+    transport,
+    execCalls,
+    tunnelSpawns,
+    closedHandles,
+    setTunnelHealthy(v) {
+      tunnelHealthy = v;
+    },
+    setNativeOk(v) {
+      bootstrapNativeOk = v;
+    }
+  };
+}
+
+test("M18-4 SshWorkspaceManager 覆盖完整生命周期、loopback 隧道健康、指数退避重连与文件浏览", async () => {
+  const { sshMod } = await loadM18Modules();
+  const { SshWorkspaceManager } = sshMod;
+
+  const tmpDir = createTempDir("eqx-ssh-cfg-");
+  const sshConfig = path.join(tmpDir, "config");
+  fs.writeFileSync(
+    sshConfig,
+    "Host prod-box\n  HostName 10.10.0.22\n  User alice\n  Port 2222\n",
+    "utf8"
+  );
+
+  const mock = createFakeSshTransport();
+  const sleepDelays = [];
+  const manager = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: mock.transport,
+    maxReconnectAttempts: 3,
+    baseReconnectDelayMs: 500,
+    maxReconnectDelayMs: 1200,
+    sleep: async (ms) => {
+      sleepDelays.push(ms);
+    }
+  });
+
+  // 1. 安全拦截：禁止注入非法主机别名与越权远端路径
+  await assert.rejects(
+    () => manager.connect({ host: "-oProxyCommand=calc" }),
+    /Unsafe|Invalid|Host/i
+  );
+  await assert.rejects(
+    () => manager.listRemoteFiles({ path: "foo; rm -rf /" }),
+    /Invalid|Unsafe|path/i
+  );
+
+  // 2. 正常连接完整状态机流转
+  const connected = await manager.connect({
+    host: "prod-box",
+    remoteDir: "~/repo",
+    autoReconnect: false
+  });
+  assert.equal(connected.state, "connected");
+  assert.equal(connected.host, "prod-box");
+  assert.equal(connected.user, "alice");
+  assert.equal(connected.port, 2222);
+  assert.equal(connected.tunnelHealthy, true);
+  assert.ok(connected.tunnels.length >= 2);
+  for (const t of connected.tunnels) {
+    assert.equal(t.localHost, "127.0.0.1");
+    assert.equal(t.remoteHost, "127.0.0.1");
+    assert.equal(t.healthy, true);
+  }
+  // 验证传入 ssh 的隧道 args 均强制绑定 127.0.0.1
+  assert.ok(
+    mock.tunnelSpawns.every((spawnReq) =>
+      spawnReq.args.some((arg) => arg.startsWith("127.0.0.1:") && arg.includes(":127.0.0.1:"))
+    )
+  );
+  assert.equal(connected.ptySync.available, true);
+  assert.equal(connected.ptySync.transport, "tunnel");
+  assert.equal(connected.ptySync.supportsResize, true);
+  assert.deepEqual(
+    connected.transitionHistory.map((item) => item.to),
+    ["connecting", "tunneling", "bootstrapping", "connected"]
+  );
+
+  // 3. 原生连接下列出远端目录文件（目录优先、source === "native-tunnel"）
+  const files = await manager.listRemoteFiles({ path: "~/repo" });
+  assert.equal(files.ok, true);
+  assert.equal(files.source, "native-tunnel");
+  assert.equal(files.path, "/home/dev/repo");
+  assert.deepEqual(
+    files.entries.map((e) => `${e.type}:${e.name}`),
+    ["directory:src", "file:README.md"]
+  );
+
+  // 4. loopback 隧道突发异常 -> checkTunnelHealth 探测降级且记录故障点
+  mock.setTunnelHealthy(false);
+  const unhealthy = await manager.checkTunnelHealth({ autoTriggerReconnect: false });
+  assert.equal(unhealthy.tunnelHealthy, false);
+  assert.equal(unhealthy.ptySync.transport, "ssh-exec");
+  assert.equal(unhealthy.ptySync.supportsResize, false);
+  assert.match(unhealthy.lastError ?? "", /Loopback tunnel unhealthy/i);
+
+  // 5. 有界指数退避重连：第 1、2 次失败分别等待 500ms、1000ms，第 3 次（超过上限 1200ms 封顶）成功恢复
+  mock.setTunnelHealthy(true);
+  const failingTransport = createFakeSshTransport({ execFailCount: 2 });
+  const backoffDelays = [];
+  const backoffManager = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: failingTransport.transport,
+    maxReconnectAttempts: 3,
+    baseReconnectDelayMs: 500,
+    maxReconnectDelayMs: 1200,
+    sleep: async (ms) => {
+      backoffDelays.push(ms);
+    }
+  });
+  // 先建立一次失败连接以记录 lastConnectParams
+  const errInit = await backoffManager.connect({ host: "prod-box", autoReconnect: false });
+  assert.equal(errInit.state, "error");
+  // 第 1 次重连仍失败（execFailCount 耗尽前） -> delay 500ms, next 1000ms
+  const r1 = await backoffManager.reconnect();
+  assert.equal(r1.state, "error");
+  assert.equal(r1.reconnectAttempts, 1);
+  assert.equal(r1.nextReconnectDelayMs, 1000);
+  // 第 2 次重连成功 -> delay 1000ms
+  const r2 = await backoffManager.reconnect();
+  assert.equal(r2.state, "connected");
+  assert.equal(r2.reconnectAttempts, 0);
+  assert.deepEqual(backoffDelays, [500, 1000]);
+
+  // 验证达到 maxReconnectAttempts 封顶抛 exhausted 错误
+  const alwaysFail = createFakeSshTransport({ execFailCount: 99 });
+  const capDelays = [];
+  const cappedManager = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: alwaysFail.transport,
+    maxReconnectAttempts: 3,
+    baseReconnectDelayMs: 500,
+    maxReconnectDelayMs: 1200,
+    sleep: async (ms) => {
+      capDelays.push(ms);
+    }
+  });
+  await cappedManager.connect({ host: "prod-box", autoReconnect: false });
+  await cappedManager.reconnect(); // 500ms
+  await cappedManager.reconnect(); // 1000ms
+  await cappedManager.reconnect(); // capped at 1200ms
+  const exhausted = await cappedManager.reconnect();
+  assert.equal(exhausted.state, "error");
+  assert.match(exhausted.lastError ?? "", /Max reconnect attempts/i);
+  assert.deepEqual(capDelays, [500, 1000, 1200]);
+
+  // 6. 断开连接并清理隧道
+  const disconnected = await manager.disconnect({ reason: "test_done" });
+  assert.equal(disconnected.state, "disconnected");
+  assert.equal(disconnected.tunnels.length, 0);
+  assert.ok(mock.closedHandles.length >= 2);
+});
+
+test("M18-4 缺 equaxis-native 准确降级至 degraded_no_native 并接入 DesktopRuntime RPC", async () => {
+  const { DesktopRuntime } = await loadMainModule("desktop-runtime");
+  const rootDir = createTempDir("eqx-m18-rt-");
+  const sshCfg = path.join(rootDir, "ssh_config");
+  fs.writeFileSync(sshCfg, "Host gpu-dev\n  HostName 10.0.1.9\n  User dev\n", "utf8");
+
+  const mock = createFakeSshTransport({ bootstrapNativeOk: false });
+  const runtime = new DesktopRuntime({
+    desktopRoot,
+    repoRoot,
+    defaultCwd: rootDir,
+    settingsFile: path.join(rootDir, "settings.json"),
+    projectsFile: path.join(rootDir, "projects.json"),
+    sshConfigFile: sshCfg,
+    sshWorkspaceTransport: mock.transport
+  });
+
+  try {
+    const status = await runtime.sshWorkspaceConnect({
+      host: "gpu-dev",
+      remoteDir: "~/workspace"
+    });
+    assert.equal(status.state, "degraded_no_native");
+    assert.equal(status.degradedReason, "missing_equaxis_native");
+    assert.equal(status.bootstrap?.nativeOk, false);
+    assert.ok(status.bootstrap?.missingRequirements.includes("equaxis-native"));
+    assert.match(status.diagnosticHint ?? "", /equaxis-native/i);
+    assert.equal(status.ptySync.transport, "ssh-exec");
+
+    // 降级状态下依然支持浏览远端文件，来源准确降级为 ssh-ls
+    const listed = await runtime.sshWorkspaceListFiles({ path: "~/workspace" });
+    assert.equal(listed.ok, true);
+    assert.equal(listed.source, "ssh-ls");
+    assert.equal(listed.entries.length, 2);
+
+    const checked = await runtime.sshWorkspaceStatus({ checkHealth: true });
+    assert.equal(checked.state, "degraded_no_native");
+
+    const dis = await runtime.sshWorkspaceDisconnect({ reason: "done" });
+    assert.equal(dis.state, "disconnected");
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+test("M18-5 system.networkProfile 校验归一化、离线零超时短路、本地模型过滤与动态轮询放大", async () => {
+  const { netMod, trayMod, uiMod } = await loadM18Modules();
+  const { rendererNet } = uiMod;
+  const { DesktopRuntime } = await loadMainModule("desktop-runtime");
+  const { checkDesktopUpdates } = await loadMainModule("notifications-service");
+  const { probeRemoteMcpServers, readDesktopSettings, updateDesktopSettings } =
+    await loadMainModule("desktop-settings");
+
+  // 1. 设置默认值、strict 校验与归一化
+  const rootDir = createTempDir("eqx-m18-net-");
+  const settingsFile = path.join(rootDir, "settings.json");
+  const initial = readDesktopSettings(settingsFile);
+  assert.equal(initial.system.networkProfile, "online");
+
+  const updatedLow = updateDesktopSettings(
+    { system: { networkProfile: "low-bandwidth" } },
+    settingsFile
+  );
+  assert.equal(updatedLow.system.networkProfile, "low-bandwidth");
+  assert.throws(
+    () => updateDesktopSettings({ system: { networkProfile: "cellular-unknown" } }, settingsFile),
+    /system\.networkProfile/
+  );
+
+  // 2. 本地服务商判别（Ollama / LM Studio / vLLM / loopback vs 云端 / 伪装远程 baseUrl）
+  for (const fn of [netMod.isLocalModelProvider, rendererNet.isLocalModelProvider]) {
+    assert.equal(fn("ollama"), true);
+    assert.equal(fn("LM-Studio"), true);
+    assert.equal(fn("vllm-local"), true);
+    assert.equal(fn({ provider: "custom-a", baseUrl: "http://127.0.0.1:1234/v1" }), true);
+    assert.equal(fn({ provider: "custom-b", baseUrl: "http://localhost:11434/v1" }), true);
+    assert.equal(fn({ provider: "custom-c", baseUrl: "http://[::1]:8000/v1" }), true);
+    assert.equal(fn("anthropic"), false);
+    assert.equal(fn("openai"), false);
+    assert.equal(
+      fn({ provider: "ollama", baseUrl: "https://cloud-proxy.example.com/v1" }),
+      false,
+      "显式非回环 baseUrl 时必须判为远程模型（fail-closed）"
+    );
+  }
+
+  const mixedModels = [
+    { provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet" },
+    { provider: "openai", id: "gpt-4o", name: "GPT-4o" },
+    { provider: "ollama", id: "qwen2.5:14b", name: "Qwen 2.5 Local" },
+    { provider: "custom-lm", id: "llama3.1", name: "LM Studio", baseUrl: "http://127.0.0.1:1234/v1" }
+  ];
+  assert.equal(rendererNet.filterModelsForNetworkProfile(mixedModels, "online").length, 4);
+  const offlineModels = rendererNet.filterModelsForNetworkProfile(mixedModels, "offline");
+  assert.deepEqual(
+    offlineModels.map((m) => m.provider),
+    ["ollama", "custom-lm"]
+  );
+
+  // 3. 策略倍率与零超时配置
+  const offlinePolicy = rendererNet.resolveNetworkProfilePolicy("offline");
+  assert.equal(offlinePolicy.allowAutoUpdateCheck, false);
+  assert.equal(offlinePolicy.allowRemoteMcpProbe, false);
+  assert.equal(offlinePolicy.localModelsOnly, true);
+  assert.equal(offlinePolicy.remoteProbeTimeoutMs, 0);
+  assert.equal(offlinePolicy.recommendedPollIntervalMs, 30_000);
+  assert.equal(rendererNet.scalePollIntervalMs(3000, "low-bandwidth"), 12_000);
+  assert.equal(rendererNet.scalePollIntervalMs(3000, "offline"), 30_000);
+
+  // 4. 主进程零超时短路：checkDesktopUpdates / DesktopRuntime.systemCheckUpdates / probeRemoteMcpServers
+  let updateFetchCalls = 0;
+  const offlineFetchMock = async () => {
+    updateFetchCalls += 1;
+    throw new Error("Should NEVER perform network fetch in offline profile");
+  };
+  const directCheck = await checkDesktopUpdates({
+    currentVersion: "1.5.0",
+    networkProfile: "offline",
+    fetchImpl: offlineFetchMock
+  });
+  assert.equal(directCheck.ok, false);
+  assert.match(directCheck.error ?? "", /ERR_OFFLINE_PROFILE/);
+  assert.equal(updateFetchCalls, 0);
+
+  let mcpFetchCalls = 0;
+  const mcpResults = await probeRemoteMcpServers(
+    [
+      { name: "remote-github", scope: "user", transport: "http", url: "https://mcp.github.com/sse", enabled: true },
+      { name: "local-loopback", scope: "user", transport: "http", url: "http://127.0.0.1:8787/mcp", enabled: true },
+      { name: "local-stdio", scope: "user", transport: "stdio", command: "npx", enabled: true }
+    ],
+    {
+      networkProfile: "offline",
+      fetchImpl: async (url) => {
+        mcpFetchCalls += 1;
+        assert.match(String(url), /^http:\/\/127\.0\.0\.1:/);
+        return new Response("", { status: 200 });
+      }
+    }
+  );
+  const remoteRes = mcpResults.find((item) => item.name === "remote-github");
+  const localHttpRes = mcpResults.find((item) => item.name === "local-loopback");
+  const stdioRes = mcpResults.find((item) => item.name === "local-stdio");
+  assert.equal(remoteRes?.skipped, true);
+  assert.equal(remoteRes?.reason, "offline_profile");
+  assert.equal(remoteRes?.latencyMs, 0);
+  assert.equal(localHttpRes?.ok, true);
+  assert.equal(stdioRes?.ok, true);
+  assert.equal(mcpFetchCalls, 1, "offline 仅放行本机回环 HTTP MCP，绝不请求远程 MCP");
+
+  // DesktopRuntime 离线检查更新 & 远程模型测试拦截 & agentSend 本地路由验证
+  updateDesktopSettings({ system: { networkProfile: "offline" } }, settingsFile);
+  const piHome = path.join(rootDir, "pi-home");
+  fs.mkdirSync(path.join(piHome, ".pi", "agent"), { recursive: true });
+  fs.writeFileSync(
+    path.join(piHome, ".pi", "agent", "models.json"),
+    JSON.stringify({
+      providers: {
+        "local-vllm": {
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:8000/v1",
+          models: [{ id: "qwen2.5", name: "Qwen Local" }]
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const runtime = new DesktopRuntime({
+    desktopRoot,
+    repoRoot,
+    defaultCwd: rootDir,
+    settingsFile,
+    projectsFile: path.join(rootDir, "projects.json"),
+    piAgentHomeDir: piHome,
+    notificationFetchImpl: offlineFetchMock
+  });
+  try {
+    const t0 = Date.now();
+    const updRes = await runtime.systemCheckUpdates();
+    assert.ok(Date.now() - t0 < 1000);
+    assert.equal(updRes.ok, false);
+    assert.match(updRes.error ?? "", /ERR_OFFLINE_PROFILE/);
+    assert.equal(updateFetchCalls, 0);
+
+    const remoteTestRes = await runtime.modelsProviderTest({
+      providerId: "openai",
+      baseUrl: "https://api.openai.com/v1"
+    });
+    assert.equal(remoteTestRes.ok, false);
+    assert.equal(remoteTestRes.latencyMs, 0);
+    assert.match(remoteTestRes.message, /ERR_OFFLINE_PROFILE/);
+
+    await assert.rejects(
+      () =>
+        runtime.agentSend({
+          sessionId: "s-offline",
+          cwd: rootDir,
+          message: "hi",
+          permissionMode: "default",
+          model: { provider: "anthropic", modelId: "claude-sonnet-4-5" }
+        }),
+      /ERR_OFFLINE_PROFILE/
+    );
+
+    const listedModels = await runtime.modelsList({ cwd: rootDir });
+    const vllm = listedModels.find((m) => m.provider === "local-vllm");
+    assert.equal(vllm?.baseUrl, "http://127.0.0.1:8000/v1");
+  } finally {
+    await runtime.dispose();
+  }
+
+  // 5. trayRefreshController 随 resolveIntervalMs 动态切换刷新周期且不泄漏定时器
+  let curInterval = 3000;
+  const activeSnap = {
+    totalRunning: 1,
+    totalPendingApprovals: 0,
+    sessions: [],
+    approvals: []
+  };
+  const trayCtrl = trayMod.createTrayRefreshController({
+    fetchSnapshot: async () => activeSnap,
+    onSnapshot: () => {},
+    resolveIntervalMs: () => curInterval
+  });
+  trayCtrl.syncActiveState(activeSnap);
+  assert.equal(trayCtrl.isTimerActive(), true);
+  curInterval = 30000;
+  trayCtrl.syncActiveState(activeSnap);
+  assert.equal(trayCtrl.isTimerActive(), true);
+  trayCtrl.dispose();
+  assert.equal(trayCtrl.isTimerActive(), false);
+});
+
+test("M18-4 / M18-5 UI 渲染验证：NetworkProfileBadge、Composer 离线模型过滤与 SSH 工作区降级控台", async () => {
+  const { uiMod } = await loadM18Modules();
+  const {
+    useDesktopStore,
+    NetworkProfileBadgeView,
+    ComposerModelMenu,
+    ComposerModelButton,
+    SystemTab,
+    SshWorkspaceConsoleView
+  } = uiMod;
+
+  // 1. NetworkProfileBadgeView 在 online 隐藏，在 low-bandwidth 与 offline 展示
+  assert.equal(
+    renderToStaticMarkup(
+      React.createElement(NetworkProfileBadgeView, { profile: "online", locale: "zh" })
+    ),
+    ""
+  );
+  const lowBadgeHtml = renderToStaticMarkup(
+    React.createElement(NetworkProfileBadgeView, { profile: "low-bandwidth", locale: "en" })
+  );
+  assert.ok(lowBadgeHtml.includes('data-network-profile="low-bandwidth"'));
+  assert.ok(lowBadgeHtml.includes("Low Bandwidth"));
+
+  const offlineBadgeHtml = renderToStaticMarkup(
+    React.createElement(NetworkProfileBadgeView, { profile: "offline", locale: "zh" })
+  );
+  assert.ok(offlineBadgeHtml.includes('data-network-profile="offline"'));
+  assert.ok(offlineBadgeHtml.includes("离线"));
+
+  // 2. ComposerModelMenu 与 SystemTab 在 offline 下仅渲染本地模型并呈现策略面板
+  const prevState = useDesktopStore.getState();
+  useDesktopStore.setState({
+    locale: "zh",
+    models: [
+      { provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet" },
+      { provider: "ollama", id: "qwen2.5:14b", name: "Qwen2.5 Local" }
+    ],
+    activeModel: { provider: "anthropic", id: "claude-sonnet-4-5" },
+    projectDefaultModel: { provider: "anthropic", id: "claude-sonnet-4-5" },
+    settings: {
+      ...prevState.settings,
+      appearance: { ...prevState.settings.appearance, locale: "zh" },
+      system: { ...prevState.settings.system, networkProfile: "offline" }
+    }
+  });
+
+  const menuHtml = renderToStaticMarkup(
+    React.createElement(ComposerModelMenu, { open: true, onClose: () => {} })
+  );
+  assert.ok(menuHtml.includes('data-testid="composer-offline-banner"'));
+  assert.ok(menuHtml.includes("Qwen2.5 Local"), "offline 应展示 Ollama 本地模型");
+  assert.equal(menuHtml.includes("Claude Sonnet"), false, "offline 严禁渲染云端模型");
+
+  const btnHtml = renderToStaticMarkup(
+    React.createElement(ComposerModelButton, { onToggle: () => {} })
+  );
+  assert.ok(btnHtml.includes('data-testid="composer-offline-tag"'));
+
+  const systemTabHtml = renderToStaticMarkup(React.createElement(SystemTab));
+  assert.ok(systemTabHtml.includes('data-testid="network-profile-policy-summary"'));
+  assert.ok(systemTabHtml.includes("30000 ms"));
+
+  // 当离线且仅有云端模型时，应显示离线空态指导提示而非云端模型
+  useDesktopStore.setState({
+    models: [{ provider: "openai", id: "gpt-4o", name: "GPT-4o" }],
+    activeModel: { provider: "openai", id: "gpt-4o" },
+    projectDefaultModel: null
+  });
+  const offlineEmptyHtml = renderToStaticMarkup(
+    React.createElement(ComposerModelMenu, { open: true, onClose: () => {} })
+  );
+  assert.equal(offlineEmptyHtml.includes("GPT-4o"), false);
+  assert.ok(offlineEmptyHtml.includes("Ollama"));
+
+  // 3. SshWorkspaceConsoleView 渲染缺 native 降级诊断卡与远端文件浏览列表
+  const degradedHtml = renderToStaticMarkup(
+    React.createElement(SshWorkspaceConsoleView, {
+      locale: "zh",
+      sshHosts: [{ alias: "gpu-dev", hostName: "10.0.1.9", user: "dev", port: 22 }],
+      status: {
+        state: "degraded_no_native",
+        host: "gpu-dev",
+        user: "dev",
+        port: 22,
+        remoteDir: "~/workspace",
+        connectedAt: "2026-12-07T00:00:00.000Z",
+        updatedAt: "2026-12-07T00:00:01.000Z",
+        lastHealthCheckAt: "2026-12-07T00:00:01.000Z",
+        tunnelHealthy: true,
+        tunnels: [
+          {
+            id: "pty-19881",
+            channel: "pty",
+            label: "Remote PTY Stream",
+            localHost: "127.0.0.1",
+            localPort: 19881,
+            remoteHost: "127.0.0.1",
+            remotePort: 19881,
+            status: "active",
+            healthy: true,
+            latencyMs: 6
+          }
+        ],
+        bootstrap: {
+          os: "linux",
+          arch: "x86_64",
+          nodeVersion: "v22.12.0",
+          nodeOk: true,
+          equaxisOk: true,
+          equaxisVersion: "1.5.0",
+          nativeOk: false,
+          nativeAction: "missing",
+          nativeBinary: null,
+          missingRequirements: ["equaxis-native"],
+          diagnosticHint: "Remote node missing equaxis-native"
+        },
+        ptySync: {
+          available: true,
+          transport: "ssh-exec",
+          localEndpoint: "127.0.0.1:19881",
+          remoteShell: "/bin/bash",
+          supportsResize: false,
+          sessionCount: 0,
+          syncedAt: "2026-12-07T00:00:01.000Z"
+        },
+        reconnectAttempts: 1,
+        maxReconnectAttempts: 5,
+        nextReconnectDelayMs: 2000,
+        autoReconnect: true,
+        degradedReason: "missing_equaxis_native",
+        diagnosticHint: "Remote node missing equaxis-native",
+        lastError: null,
+        transitionHistory: []
+      },
+      filesResult: {
+        ok: true,
+        host: "gpu-dev",
+        path: "/home/dev/workspace",
+        entries: [
+          { name: "src", path: "/home/dev/workspace/src", relPath: "src", type: "directory" },
+          { name: "main.ts", path: "/home/dev/workspace/main.ts", relPath: "main.ts", type: "file" }
+        ],
+        truncated: false,
+        source: "ssh-ls"
+      },
+      busyAction: null,
+      onConnect: () => {},
+      onReconnect: () => {},
+      onDisconnect: () => {},
+      onHealthCheck: () => {},
+      onBrowseFiles: () => {}
+    })
+  );
+  assert.ok(degradedHtml.includes('data-testid="ssh-workspace-console"'));
+  assert.ok(degradedHtml.includes('data-state="degraded_no_native"'));
+  assert.ok(degradedHtml.includes('data-testid="ssh-degraded-native-card"'));
+  assert.ok(degradedHtml.includes("127.0.0.1:19881"));
+  assert.ok(degradedHtml.includes("ssh-ls"));
+  assert.ok(degradedHtml.includes("src/"));
+  assert.ok(degradedHtml.includes("main.ts"));
+});

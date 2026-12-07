@@ -22,7 +22,7 @@ function parseSkillMarkdownLocal(
   try {
     updatedAt = fs.statSync(filePath).mtime.toISOString();
   } catch {
-    // 忽略文件状态读取失败
+    // catch-ok: 读取技能文件 mtime 失败时回退当前时间戳
   }
 
   if (!match) {
@@ -91,7 +91,7 @@ function loadSkillsFromDirectoryLocal(dir: string, scope: "user" | "project"): S
           const parsed = parseSkillMarkdownLocal(fs.readFileSync(full, "utf8"), full, scope);
           if (parsed) items.push(parsed);
         } catch {
-          // 忽略格式异常的 Skill 文件
+          // catch-ok: 扫描期间忽略不可读或并发删除的 SKILL.md 文件
         }
       }
     }
@@ -216,7 +216,7 @@ export async function deleteDesktopSkill(
           fs.rmdirSync(parent);
         }
       } catch {
-        // 忽略非空或并发竞争
+        // catch-ok: 尝试回收空技能父目录时忽略非空或并发竞争失败
       }
     }
   }

@@ -17,12 +17,12 @@ import {
 } from "../src/lazy-lifecycle.mjs";
 import {
   CONTRACT_PIPELINE_SYMBOL,
+  createResultMiddleware,
   toolDescriptor,
   validateToolOutcome,
   wrapToolExecution
 } from "../src/tool-contract.mjs";
-import { createResultMiddleware } from "../src/result-middleware.mjs";
-import { executeToolPlan } from "../src/tool-executor.mjs";
+import { executeToolPlan } from "../src/tool-scheduler.mjs";
 import { createProtocolAdapterExecutor, protocolToolDescriptor } from "../src/protocol-adapters.mjs";
 import {
   applyCostBrakeAtTurnEnd,
@@ -269,7 +269,7 @@ test("four optional extensions load in subprocess with zero heavy imports and st
     "src/protocol-transport.mjs",
     "src/advisor.mjs",
     "src/mcp-result-adapter.mjs",
-    "src/cross-protocol-registry.mjs"
+    "src/protocol-adapters.mjs"
   ];
   for (const mod of heavyModules) {
     assert.equal(

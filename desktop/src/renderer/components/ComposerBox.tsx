@@ -7,7 +7,7 @@ import {
   isSupportedImageMime, readBrowserFilesToAttachments, toChatMessageAttachments,
   type ComposerAttachment
 } from "../lib/composer-attachments";
-import { translate } from "../lib/i18n";
+import { createTranslator, type Locale, useT } from "../lib/i18n";
 import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
 import type { SessionSlice } from "../store/slices/types";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
@@ -38,9 +38,9 @@ export interface ComposerBoxProps {
 
 type PopoverKind = "plus" | "perm" | "model" | "context" | ComposerEnvMenuKind | null;
 
-export interface ComposerSubmitDeps {
+export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
   mode: "code" | "chat";
-  isZh: boolean;
+  locale?: Locale;
   isRunning?: boolean;
   midTurnSendMode?: MidTurnSendMode;
   forceSteer?: boolean;
@@ -74,6 +74,8 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
 
   deps.setSubmitError(null);
 
+  const resolvedLocale: Locale = deps.locale ?? (deps.isZh === false ? "en" : "zh");
+  const t = createTranslator(resolvedLocale);
   const failAndRestore = (msg: string, restoreAttachments = false): false => {
     deps.setComposerDraft(prevDraft);
     if (restoreAttachments) deps.setAttachments(prevAttachments);
@@ -95,16 +97,12 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
 
   if (text === "/compact") {
     if (!deps.activeSessionId) {
-      return failAndRestore(
-        deps.isZh ? "当前没有活跃会话，无法执行 /compact 压缩上下文。" : "No active session available to compact."
-      );
+      return failAndRestore(t("ccs.composer.compactNoSession"));
     }
     if (deps.activeMessagesCount === 0) {
-      return failAndRestore(
-        deps.isZh ? "当前会话暂无消息记录，无需执行 /compact。" : "Current session has no messages to compact."
-      );
+      return failAndRestore(t("ccs.composer.compactEmptySession"));
     }
-    const fallbackMsg = deps.isZh ? "上下文压缩失败，已保留 /compact 指令。" : "Failed to compact context; /compact draft preserved.";
+    const fallbackMsg = t("ccs.composer.compactFailed");
     try {
       const result = await deps.compactSession();
       if (result === false) return failAndRestore(deps.readPermissionNotice?.() || fallbackMsg);
@@ -124,7 +122,7 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
     }
   }
 
-  const swarmCmd = parseSwarmSlashCommand(text, deps.isZh);
+  const swarmCmd = parseSwarmSlashCommand(text, resolvedLocale);
   if (swarmCmd.matched) {
     deps.openSwarmPane?.();
     if (swarmCmd.openOnly) {
@@ -140,9 +138,7 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
     swarmCmd.matched && swarmCmd.promptPrefix
       ? [swarmCmd.promptPrefix, basePromptPrefix].filter(Boolean).join("\n\n")
       : basePromptPrefix;
-  const sendFallback = deps.isZh
-    ? "消息发送失败，草稿与附件已保留，请检查后重试。"
-    : "Failed to send prompt. Your draft and attachments have been preserved.";
+  const sendFallback = t("ccs.composer.sendFailed");
 
   if (deps.isRunning && deps.midTurnSendMode === "queue" && !deps.forceSteer && deps.enqueuePrompt && deps.activeSessionId) {
     const queued = deps.enqueuePrompt({
@@ -219,7 +215,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const commandPaletteOpen = useDesktopStore((s) => s.commandPaletteOpen);
   const widthClass = getTranscriptWidthClass(settings.code.transcriptWidth);
   const midTurnSendMode: MidTurnSendMode = settings.code.midTurnSendMode ?? "queue";
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const setAttachments = useDesktopStore((s) => s.setComposerAttachments);
@@ -259,7 +255,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const submittingRef = useRef(false);
 
-  const voice = useVoiceDictation({ containerRef, textareaRef, isZh });
+  const voice = useVoiceDictation({ containerRef, textareaRef, locale });
 
   // @ Rust 模糊文件检索弹层与 / 斜杠命令弹层状态
   const [atState, setAtState] = useState<{ open: boolean; start: number; end: number; query: string; matches: FileSearchMatch[]; elapsedMs: number; totalScanned: number; selectedIdx: number }>({
@@ -303,8 +299,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   }, [composerDraft, textareaRef]);
 
   const allCommands = useMemo(
-    () => mergeSlashCommands(getBuiltinSlashCommands(isZh), slashCommands),
-    [isZh, slashCommands]
+    () => mergeSlashCommands(getBuiltinSlashCommands(locale), slashCommands),
+    [locale, slashCommands]
   );
 
   const filteredCommands = useMemo(
@@ -449,7 +445,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     setSubmitting(true);
     try {
       await executeComposerSubmit({
-        mode, isZh, isRunning, midTurnSendMode, forceSteer, activeSessionId,
+        mode, locale, isRunning, midTurnSendMode, forceSteer, activeSessionId,
         activeMessagesCount: activeMessages.length, composerDraft, attachments,
         reviewCommentsCount: reviewComments.length, reviewComments,
         setComposerDraft, setAttachments, setAttachmentErrors, setSubmitError,
@@ -579,7 +575,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         <ComposerAlertBanner
           message={permissionNotice}
           onDismiss={clearPermissionNotice}
-          dismissLabel={isZh ? "关闭提示" : "Dismiss notice"}
+          dismissLabel={t("ccs.composer.dismissNotice")}
         />
       )}
       {submitError && submitError !== permissionNotice && (
@@ -587,7 +583,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           testId="composer-submit-error"
           message={submitError}
           onDismiss={() => setSubmitError(null)}
-          dismissLabel={isZh ? "关闭错误提示" : "Dismiss error"}
+          dismissLabel={t("ccs.composer.dismissError")}
         />
       )}
 
@@ -595,7 +591,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         sessionId={activeSessionId}
         items={activeQueue}
         isRunning={isRunning}
-        isZh={isZh}
+        locale={locale}
         onSteer={(id) => activeSessionId && void steerQueuedPrompt(activeSessionId, id)}
         onUpdate={(id, nextText) => activeSessionId && updateQueuedPrompt(activeSessionId, id, nextText)}
         onRemove={(id) => activeSessionId && removeQueuedPrompt(activeSessionId, id)}
@@ -679,9 +675,9 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 placeholder ??
                 (isRunning
                   ? midTurnSendMode === "queue"
-                    ? (isZh ? "Agent 回答中，按 Enter 加入排队（Ctrl+Enter 立即插队）…" : "Replying — Enter to queue, Ctrl+Enter to steer…")
-                    : (isZh ? "Agent 回答中，按 Enter 随时插队引导…" : "Replying — press Enter to steer…")
-                  : translate(locale, "composerPlaceholder"))
+                    ? t("ccs.composer.replyQueuePlaceholder")
+                    : t("ccs.composer.replySteerPlaceholder")
+                  : t("composerPlaceholder"))
               }
               className="max-h-[200px] min-h-[32px] flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-[22px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
             />
@@ -690,7 +686,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               <ComposerVoiceButton
                 voiceState={voice.voiceState}
                 shortcutDisplay={voice.shortcutDisplay}
-                isZh={isZh}
+                locale={locale}
                 onToggle={() => void voice.toggleVoiceDictation()}
               />
             )}
@@ -703,8 +699,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                     data-testid={midTurnSendMode === "queue" ? "composer-queue-btn" : "composer-steer-btn"}
                     onClick={() => void handleSubmit()}
                     disabled={submitting}
-                    title={midTurnSendMode === "queue" ? (isZh ? "加入排队（Enter）" : "Queue message (Enter)") : (isZh ? "插队发送（Enter）" : "Steer agent (Enter)")}
-                    aria-label={midTurnSendMode === "queue" ? (isZh ? "加入排队" : "Queue message") : (isZh ? "插队发送" : "Steer agent")}
+                    title={midTurnSendMode === "queue" ? t("ccs.composer.queueTitle") : t("ccs.composer.steerTitle")}
+                    aria-label={midTurnSendMode === "queue" ? t("ccs.composer.queueAria") : t("ccs.composer.steerAria")}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     {midTurnSendMode === "queue" ? <ListPlus className="h-4 w-4" /> : <CornerDownLeft className="h-4 w-4" />}
@@ -714,8 +710,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                   type="button"
                   data-testid="composer-stop-btn"
                   onClick={() => void abortAgent()}
-                  title={translate(locale, "stop")}
-                  aria-label={translate(locale, "stop")}
+                  title={t("stop")}
+                  aria-label={t("stop")}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
@@ -727,8 +723,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 data-testid="composer-send-btn"
                 onClick={() => void handleSubmit()}
                 disabled={!canSubmit || submitting}
-                title={translate(locale, "send")}
-                aria-label={translate(locale, "send")}
+                title={t("send")}
+                aria-label={t("send")}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:text-[var(--text-muted)] disabled:opacity-45"
               >
                 <CornerDownLeft className="h-4 w-4" />
@@ -743,13 +739,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         <ComposerContextPopover open={openMenu === "context"} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
 
-      <ComposerVoiceErrorBanner voiceError={voice.voiceError} isZh={isZh} onOpenSettings={voice.openVoiceSettings} onDismiss={voice.clearVoiceError} />
+      <ComposerVoiceErrorBanner voiceError={voice.voiceError} locale={locale} onOpenSettings={voice.openVoiceSettings} onDismiss={voice.clearVoiceError} />
 
       {attachmentErrors.length > 0 && (
         <ComposerAlertBanner
           message={attachmentErrors[0]}
           onDismiss={() => setAttachmentErrors([])}
-          dismissLabel={isZh ? "关闭附件错误" : "Dismiss attachment error"}
+          dismissLabel={t("ccs.composer.dismissAttachError")}
           className="mt-1.5 rounded-lg px-2.5 py-1 text-[11px]"
           iconSize="h-3 w-3"
         />
@@ -760,7 +756,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         <div className="ml-auto flex shrink-0 items-center gap-2.5">
           <ComposerModelButton onToggle={() => setOpenMenu(openMenu === "model" ? null : "model")} />
           <ComposerPermissionButton onToggle={() => setOpenMenu(openMenu === "perm" ? null : "perm")} />
-          <ComposerContextRingButton contextUsage={contextUsage} isZh={isZh} onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")} />
+          <ComposerContextRingButton contextUsage={contextUsage} locale={locale} onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")} />
         </div>
       </div>
     </div>

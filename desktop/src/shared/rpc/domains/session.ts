@@ -113,7 +113,7 @@ export interface SessionRpcSchema {
   sessionsExport: {
     params: {
       sessionId: string;
-      format: "json" | "markdown";
+      format: "json" | "markdown" | "html";
       saveToDisk?: boolean;
     };
     result: SessionExportResult;

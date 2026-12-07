@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { generatedBoundaryCases, MockToolRegistry } from "../src/mock-runtime.mjs";
+import { generatedBoundaryCases, MockToolRegistry } from "./helpers/mock-runtime.mjs";
 
 test("records mock calls and injects scripted response/error", async () => {
   const mocks = new MockToolRegistry();

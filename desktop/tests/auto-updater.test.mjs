@@ -599,8 +599,8 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   assert.throws(() => verifyDesktopBuildConfig(badMacArchPkg), /x64ArchFiles/);
 
   const badLinuxArtifactPkg = structuredClone(desktopPkg);
-  badLinuxArtifactPkg.build.linux.artifactName = "Equaxis-Desktop-${version}-linux-${arch}.${ext}";
-  assert.throws(() => verifyDesktopBuildConfig(badLinuxArtifactPkg), /linux-x64/);
+  badLinuxArtifactPkg.build.linux.artifactName = "Equaxis-Desktop-${version}-linux-x64.${ext}";
+  assert.throws(() => verifyDesktopBuildConfig(badLinuxArtifactPkg), /\$\{arch\}/);
 
   const badWinScriptPkg = structuredClone(desktopPkg);
   badWinScriptPkg.scripts["dist:win:x64"] = "electron-builder --win --x64 --publish never";
@@ -609,6 +609,7 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   // 2.5 package-arch.mjs 单架构裁剪校验（互不污染且只包含对应架构）
   const winX64Config = buildSingleArchElectronConfig(desktopPkg, { platform: "win", arch: "x64" });
   const winArm64Config = buildSingleArchElectronConfig(desktopPkg, { platform: "win", arch: "arm64" });
+  const linuxArm64Config = buildSingleArchElectronConfig(desktopPkg, { platform: "linux", arch: "arm64" });
   assert.deepEqual(winX64Config.win.target, [
     { target: "nsis", arch: ["x64"] },
     { target: "zip", arch: ["x64"] }
@@ -617,9 +618,19 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
     { target: "nsis", arch: ["arm64"] },
     { target: "zip", arch: ["arm64"] }
   ]);
+  assert.deepEqual(linuxArm64Config.linux.target, [
+    { target: "AppImage", arch: ["arm64"] },
+    { target: "deb", arch: ["arm64"] },
+    { target: "rpm", arch: ["arm64"] }
+  ]);
   assert.deepEqual(desktopPkg.build.win.target[0].arch, ["x64", "arm64"]);
   assert.deepEqual(parsePackageArchArgs(["--platform", "win", "--arch", "arm64", "--dry-run"]), {
     platform: "win",
+    arch: "arm64",
+    dryRun: true
+  });
+  assert.deepEqual(parsePackageArchArgs(["--platform", "linux", "--arch", "arm64", "--dry-run"]), {
+    platform: "linux",
     arch: "arm64",
     dryRun: true
   });
@@ -644,8 +655,14 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
     [`Equaxis-Desktop-${version}-mac-universal.dmg`]: Buffer.from("mac-universal-dmg"),
     [`Equaxis-Desktop-${version}-mac-universal.zip`]: Buffer.from("mac-universal-zip"),
     [`Equaxis-Desktop-${version}-mac-universal.zip.blockmap`]: Buffer.from("mac-universal-blockmap"),
-    [`Equaxis-Desktop-${version}-linux-x64.AppImage`]: Buffer.from("linux-appimage"),
+    [`Equaxis-Desktop-${version}-linux-x86_64.AppImage`]: Buffer.from("linux-appimage-x64"),
+    [`Equaxis-Desktop-${version}-linux-amd64.deb`]: Buffer.from("linux-deb-x64"),
+    [`Equaxis-Desktop-${version}-linux-x86_64.rpm`]: Buffer.from("linux-rpm-x64"),
+    [`Equaxis-Desktop-${version}-linux-arm64.AppImage`]: Buffer.from("linux-appimage-arm64"),
+    [`Equaxis-Desktop-${version}-linux-arm64.deb`]: Buffer.from("linux-deb-arm64"),
+    [`Equaxis-Desktop-${version}-linux-aarch64.rpm`]: Buffer.from("linux-rpm-arm64"),
     "equaxis-native-linux-x64": Buffer.from("native-linux"),
+    "equaxis-native-linux-arm64": Buffer.from("native-linux-arm64"),
     "equaxis-native-windows-x64.exe": Buffer.from("native-win-x64"),
     "equaxis-native-windows-arm64.exe": Buffer.from("native-win-arm64"),
     "equaxis-native-macos-universal": Buffer.from("native-mac-universal"),
@@ -694,9 +711,22 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
       version,
       files: [
         {
-          url: `Equaxis-Desktop-${version}-linux-x64.AppImage`,
-          sha512: sha512Of(`Equaxis-Desktop-${version}-linux-x64.AppImage`),
-          size: payloads[`Equaxis-Desktop-${version}-linux-x64.AppImage`].byteLength
+          url: `Equaxis-Desktop-${version}-linux-x86_64.AppImage`,
+          sha512: sha512Of(`Equaxis-Desktop-${version}-linux-x86_64.AppImage`),
+          size: payloads[`Equaxis-Desktop-${version}-linux-x86_64.AppImage`].byteLength
+        }
+      ]
+    })
+  );
+  fs.writeFileSync(
+    path.join(releaseDir, "latest-linux-arm64.yml"),
+    buildUpdateYaml({
+      version,
+      files: [
+        {
+          url: `Equaxis-Desktop-${version}-linux-arm64.AppImage`,
+          sha512: sha512Of(`Equaxis-Desktop-${version}-linux-arm64.AppImage`),
+          size: payloads[`Equaxis-Desktop-${version}-linux-arm64.AppImage`].byteLength
         }
       ]
     })
@@ -716,7 +746,7 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   assert.equal(releaseReport.sha256VerifiedCount, allFiles.length);
 
   // 篡改任一安装器文件必须被 SHA256SUMS 门禁捕获
-  fs.writeFileSync(path.join(releaseDir, `Equaxis-Desktop-${version}-linux-x64.AppImage`), "tampered!");
+  fs.writeFileSync(path.join(releaseDir, `Equaxis-Desktop-${version}-linux-x86_64.AppImage`), "tampered!");
   assert.throws(() => verifySha256SumsDirectory(releaseDir), /SHA-256 不匹配/);
 
   // 4. 预发布跳过 macOS 模式（--skip-macos）校验：缺 macOS 产物可过预发布，稳定 Tag 禁止跳过
@@ -730,6 +760,7 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   }
   fs.copyFileSync(path.join(releaseDir, "latest.yml"), path.join(noMacDir, "latest.yml"));
   fs.copyFileSync(path.join(releaseDir, "latest-linux.yml"), path.join(noMacDir, "latest-linux.yml"));
+  fs.copyFileSync(path.join(releaseDir, "latest-linux-arm64.yml"), path.join(noMacDir, "latest-linux-arm64.yml"));
   const noMacFiles = fs.readdirSync(noMacDir).sort();
   const noMacSums = noMacFiles
     .map((n) => `${crypto.createHash("sha256").update(fs.readFileSync(path.join(noMacDir, n))).digest("hex")}  ${n}`)

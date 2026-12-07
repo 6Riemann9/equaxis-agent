@@ -1,0 +1,235 @@
+import type { ToolExecutionCard } from "../../shared/protocol.js";
+import {
+  formatCredentialHint,
+  formatToolOutput,
+  generateBackendMessageId,
+  isCredentialErrorText,
+  summarizeToolArgs
+} from "../agent-backend.js";
+import { routeEquaxisStatusEvent } from "../equaxis-event-router.js";
+import {
+  handleExtensionUiDialogRequest,
+  handleStructuredApprovalResolved,
+  type ApprovalDialogHost
+} from "./approval-dialog.js";
+import { resolveApprovalProtocol } from "./approval-protocol-loader.js";
+import { stageStructuredApprovalEvent } from "./structured-approval-staging.js";
+
+export interface PiRpcStreamState {
+  isRunning: boolean;
+  currentMessageId: string | null;
+  lastAssistantMessageId: string | null;
+  currentModelLabel?: string;
+  agentStartCounter: number;
+  settledCounter: number;
+}
+
+export interface PiRpcEventHandlerContext extends ApprovalDialogHost {
+  readonly streamState: PiRpcStreamState;
+  readonly activeTools: Map<string, ToolExecutionCard>;
+  readonly toolMessageByCallId: Map<string, string>;
+}
+
+/**
+ * 将 Pi RPC 输出行事件映射为桌面端统一的 `AgentStreamEvent` 并推进运行状态。
+ */
+export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<string, any>): void {
+  const { streamState } = ctx;
+  const sessionId = ctx.sessionId;
+  const type = String(raw?.type ?? "");
+
+  if (type === "extension_ui_request") {
+    const reqId = String(raw.id ?? "");
+    const method = String(raw.method ?? "");
+    if (method === "setStatus") {
+      const protocol = resolveApprovalProtocol(ctx.explicitRepoRoot);
+      const routed = routeEquaxisStatusEvent({
+        statusKey: raw.statusKey,
+        statusText: raw.statusText,
+        sessionId,
+        approvalDecoder: protocol
+      });
+      if (routed.route === "clear_approvals") {
+        ctx.stagedStructuredEvents.length = 0;
+      } else if (routed.route === "approval_resolved") {
+        handleStructuredApprovalResolved(ctx, routed.payload);
+      } else if (routed.route === "approval_staged") {
+        stageStructuredApprovalEvent(ctx.stagedStructuredEvents, routed.payload);
+      } else if (routed.route === "agent_event") {
+        ctx.emit(routed.event);
+      }
+      return;
+    }
+
+    if (method === "notify") {
+      const level =
+        raw.notifyType === "error"
+          ? "error"
+          : raw.notifyType === "warning"
+            ? "warn"
+            : "info";
+      ctx.emit({
+        sessionId,
+        type: "system_notice",
+        level,
+        message: String(raw.message ?? "")
+      });
+      return;
+    }
+
+    if (method === "confirm" || method === "select" || method === "input" || method === "editor") {
+      handleExtensionUiDialogRequest(ctx, raw, reqId, method);
+    }
+    return;
+  }
+
+  if (type === "extension_error") {
+    ctx.emit({
+      sessionId,
+      type: "system_notice",
+      level: "error",
+      message: `Extension error (${String(raw.extensionPath ?? "unknown")}): ${String(raw.error ?? "")}`
+    });
+    return;
+  }
+
+  if (type === "agent_start") {
+    streamState.agentStartCounter += 1;
+    streamState.isRunning = true;
+    ctx.emit({ sessionId, type: "status", isRunning: true });
+    return;
+  }
+
+  if (type === "message_start") {
+    const msg = raw.message as Record<string, any> | undefined;
+    if (msg?.role === "assistant") {
+      const messageId = generateBackendMessageId();
+      streamState.currentMessageId = messageId;
+      streamState.lastAssistantMessageId = messageId;
+      const modelLabel =
+        msg.provider && msg.model ? `${msg.provider}/${msg.model}` : streamState.currentModelLabel;
+      streamState.currentModelLabel = modelLabel;
+      ctx.emit({
+        sessionId,
+        type: "message_start",
+        messageId,
+        ...(modelLabel ? { modelLabel } : {})
+      });
+    }
+    return;
+  }
+
+  if (type === "message_update") {
+    const messageId = streamState.currentMessageId ?? generateBackendMessageId();
+    streamState.currentMessageId = messageId;
+    streamState.lastAssistantMessageId = messageId;
+    const ev = raw.assistantMessageEvent as Record<string, any> | undefined;
+    if (!ev) return;
+
+    if (ev.type === "text_delta" && typeof ev.delta === "string") {
+      ctx.emit({ sessionId, type: "text_delta", messageId, delta: ev.delta });
+    } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
+      ctx.emit({ sessionId, type: "thinking_delta", messageId, delta: ev.delta });
+    }
+    return;
+  }
+
+  if (type === "tool_execution_start") {
+    const messageId =
+      streamState.currentMessageId ??
+      streamState.lastAssistantMessageId ??
+      generateBackendMessageId();
+    if (!streamState.currentMessageId && !streamState.lastAssistantMessageId) {
+      streamState.currentMessageId = messageId;
+    }
+    streamState.lastAssistantMessageId = messageId;
+    const tool: ToolExecutionCard = {
+      id: String(raw.toolCallId ?? `tool_${Date.now()}`),
+      name: String(raw.toolName ?? "tool"),
+      argsSummary: summarizeToolArgs(raw.args),
+      status: "running",
+      startedAt: Date.now()
+    };
+    ctx.activeTools.set(tool.id, tool);
+    ctx.toolMessageByCallId.set(tool.id, messageId);
+    ctx.emit({ sessionId, type: "tool_start", messageId, tool });
+    return;
+  }
+
+  if (type === "tool_execution_update") {
+    const toolId = String(raw.toolCallId ?? "");
+    const messageId =
+      ctx.toolMessageByCallId.get(toolId) ??
+      streamState.currentMessageId ??
+      streamState.lastAssistantMessageId;
+    if (!messageId) return;
+    const output = formatToolOutput(raw.partialResult);
+    ctx.emit({ sessionId, type: "tool_update", messageId, toolId, output });
+    return;
+  }
+
+  if (type === "tool_execution_end") {
+    const toolId = String(raw.toolCallId ?? "");
+    const messageId =
+      ctx.toolMessageByCallId.get(toolId) ??
+      streamState.currentMessageId ??
+      streamState.lastAssistantMessageId;
+    ctx.activeTools.delete(toolId);
+    ctx.toolMessageByCallId.delete(toolId);
+    if (!messageId) return;
+    const status = raw.isError ? "error" : "done";
+    const output = formatToolOutput(raw.result);
+    const durationMs = typeof raw.durationMs === "number" ? raw.durationMs : undefined;
+    ctx.emit({
+      sessionId,
+      type: "tool_end",
+      messageId,
+      toolId,
+      status,
+      output,
+      durationMs
+    });
+    return;
+  }
+
+  if (type === "message_end") {
+    const msg = raw.message as Record<string, any> | undefined;
+    if (msg?.role === "assistant") {
+      const messageId =
+        streamState.currentMessageId ?? streamState.lastAssistantMessageId ?? `msg_${Date.now()}`;
+      const stopReason = String(msg.stopReason ?? "");
+      if (stopReason === "error" && msg.errorMessage) {
+        const errMsg = String(msg.errorMessage);
+        ctx.emit({
+          sessionId,
+          type: "error",
+          message: isCredentialErrorText(errMsg) ? formatCredentialHint(errMsg) : errMsg
+        });
+      }
+      const planPending =
+        ctx.permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error";
+      ctx.emit({
+        sessionId,
+        type: "message_end",
+        messageId,
+        ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
+        ...(planPending ? { planPending: true } : {})
+      });
+      streamState.currentMessageId = null;
+    }
+    return;
+  }
+
+  if (type === "agent_end") {
+    ctx.emit({ sessionId, type: "agent_end" });
+    return;
+  }
+
+  if (type === "agent_settled") {
+    streamState.settledCounter += 1;
+    streamState.isRunning = false;
+    ctx.activeTools.clear();
+    ctx.toolMessageByCallId.clear();
+    ctx.emit({ sessionId, type: "status", isRunning: false });
+  }
+}

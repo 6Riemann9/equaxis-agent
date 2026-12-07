@@ -26,9 +26,10 @@ import type {
 } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
-import { translate } from "../lib/i18n";
+import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { BrandAppMenu } from "./BrandAppMenu";
+import { NetworkProfileBadge } from "./NetworkProfileBadge";
 import { NerdChevronIcon, NerdFolderIcon, NerdGitPrIcon } from "./NerdIcons";
 import { ProjectCreateModal } from "./ProjectCreateModal";
 
@@ -126,7 +127,7 @@ export const TopNavBar: React.FC = () => {
   const api = getDesktopClient();
   const isMacElectron = api.isElectron && api.platform === "darwin";
   const isWinElectron = api.isElectron && api.platform === "win32";
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const canGoBack = navHistoryIndex > 0;
   const canGoForward = navHistoryIndex < navHistory.length - 1;
@@ -245,8 +246,8 @@ export const TopNavBar: React.FC = () => {
       const base = extractProjectBasename(cwd);
       if (base) return base;
     }
-    return isZh ? "选择项目" : "Select Project";
-  }, [cwd, registeredProjects, isZh]);
+    return t("vm.topNav.selectProject");
+  }, [cwd, registeredProjects, t]);
 
   // 点击面板外部或按 Esc 收起 PR 面板
   useEffect(() => {
@@ -390,8 +391,8 @@ export const TopNavBar: React.FC = () => {
           type="button"
           data-testid="sidebar-toggle-btn"
           onClick={() => setSidebarOpen(!sidebarOpen)}
-          title={translate(locale, "toggleSidebar")}
-          aria-label={translate(locale, "toggleSidebar")}
+          title={t("toggleSidebar")}
+          aria-label={t("toggleSidebar")}
           aria-pressed={sidebarOpen}
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-all duration-150 active:scale-[0.90] ${
             sidebarOpen
@@ -444,8 +445,8 @@ export const TopNavBar: React.FC = () => {
             type="button"
             disabled={!canGoBack}
             onClick={navigateBack}
-            title={translate(locale, "navBack")}
-            aria-label={translate(locale, "navBack")}
+            title={t("navBack")}
+            aria-label={t("navBack")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96] disabled:pointer-events-none disabled:opacity-35"
           >
             <NerdChevronIcon direction="left" className="h-3.5 w-3.5" />
@@ -454,8 +455,8 @@ export const TopNavBar: React.FC = () => {
             type="button"
             disabled={!canGoForward}
             onClick={navigateForward}
-            title={translate(locale, "navForward")}
-            aria-label={translate(locale, "navForward")}
+            title={t("navForward")}
+            aria-label={t("navForward")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96] disabled:pointer-events-none disabled:opacity-35"
           >
             <NerdChevronIcon direction="right" className="h-3.5 w-3.5" />
@@ -470,7 +471,7 @@ export const TopNavBar: React.FC = () => {
             aria-expanded={projectMenuOpen}
             aria-haspopup="menu"
             title={cwd || currentProjectLabel}
-            aria-label={isZh ? `切换项目：${currentProjectLabel}` : `Switch project: ${currentProjectLabel}`}
+            aria-label={t("vm.topNav.switchProjectAria", { name: currentProjectLabel })}
             onClick={() => {
               setPanelOpen(false);
               setProjectMenuOpen((prev) => !prev);
@@ -497,18 +498,18 @@ export const TopNavBar: React.FC = () => {
             <div
               data-testid="topbar-project-menu"
               role="menu"
-              aria-label={isZh ? "已注册项目切换列表" : "Registered projects switcher"}
+              aria-label={t("vm.topNav.registeredProjectsAria")}
               className="app-no-drag eq-modal-enter absolute left-0 top-[34px] z-50 w-[308px] max-w-[calc(100vw-24px)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] text-[var(--text-primary)]"
               style={{ boxShadow: "var(--shadow-popover)" }}
             >
               <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                <span>{isZh ? "已注册项目" : "Registered Projects"}</span>
+                <span>{t("vm.topNav.registeredProjects")}</span>
                 <span className="font-mono tabular-nums">{availableProjects.length}</span>
               </div>
 
               {availableProjects.length === 0 ? (
                 <div className="px-2.5 py-3 text-center text-[11.5px] text-[var(--text-muted)]">
-                  {isZh ? "暂无可用的已注册项目" : "No available registered projects"}
+                  {t("vm.topNav.noRegisteredProjects")}
                 </div>
               ) : (
                 <div className="max-h-[260px] space-y-0.5 overflow-y-auto">
@@ -535,7 +536,7 @@ export const TopNavBar: React.FC = () => {
                             {project.pinned && (
                               <Pin
                                 className="h-3 w-3 shrink-0 text-[var(--accent-primary)]"
-                                aria-label={isZh ? "已置顶" : "Pinned"}
+                                aria-label={t("vm.topNav.pinnedAria")}
                               />
                             )}
                             <span
@@ -549,7 +550,7 @@ export const TopNavBar: React.FC = () => {
                             </span>
                             {isCurrent && (
                               <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-                                {isZh ? "当前" : "Active"}
+                                {t("vm.topNav.activeBadge")}
                               </span>
                             )}
                           </div>
@@ -564,11 +565,7 @@ export const TopNavBar: React.FC = () => {
                         <div className="flex shrink-0 items-center gap-1.5">
                           <span
                             className="rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]"
-                            title={
-                              isZh
-                                ? `${project.sessionCount} 个会话`
-                                : `${project.sessionCount} sessions`
-                            }
+                            title={t("vm.topNav.sessionsCountTitle", { count: project.sessionCount })}
                           >
                             {project.sessionCount}
                           </span>
@@ -595,7 +592,7 @@ export const TopNavBar: React.FC = () => {
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
               >
                 <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                <span>{isZh ? "新建或打开项目…" : "New or Open Project…"}</span>
+                <span>{t("vm.topNav.newOrOpenProject")}</span>
               </button>
 
               <button
@@ -609,7 +606,7 @@ export const TopNavBar: React.FC = () => {
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                <span>{isZh ? "管理所有项目…" : "Manage All Projects…"}</span>
+                <span>{t("vm.topNav.manageAllProjects")}</span>
               </button>
             </div>
           )}
@@ -618,17 +615,14 @@ export const TopNavBar: React.FC = () => {
 
       {/* Right: Optional PR lifecycle badge + Restrained Search & Settings icons */}
       <div className="app-no-drag flex shrink-0 items-center gap-1">
+        <NetworkProfileBadge />
         {showPrBadge && prStatus && (
           <div ref={prContainerRef} className="relative flex items-center">
             <button
               type="button"
               data-testid="pr-lifecycle-badge"
               aria-expanded={panelOpen}
-              aria-label={
-                isZh
-                  ? `PR #${prStatus.number} 生命周期面板`
-                  : `PR #${prStatus.number} lifecycle panel`
-              }
+              aria-label={t("vm.topNav.prPanelAria", { number: prStatus.number ?? 0 })}
               onClick={() => {
                 setProjectMenuOpen(false);
                 setPanelOpen((prev) => !prev);
@@ -645,11 +639,10 @@ export const TopNavBar: React.FC = () => {
               </span>
               <span
                 className="flex items-center gap-1 text-[10.5px]"
-                title={
-                  isZh
-                    ? `CI: ${prStatus.checksSummary.passed}/${prStatus.checksSummary.total} 通过`
-                    : `CI: ${prStatus.checksSummary.passed}/${prStatus.checksSummary.total} passed`
-                }
+                title={t("vm.topNav.ciTitle", {
+                  passed: prStatus.checksSummary.passed,
+                  total: prStatus.checksSummary.total
+                })}
               >
                 <span className={`h-1.5 w-1.5 rounded-full ${ciDotClass(prStatus.ciStatus)}`} />
                 {prStatus.checksSummary.total > 0 && (
@@ -664,11 +657,9 @@ export const TopNavBar: React.FC = () => {
                     ? "text-[var(--status-warn)]"
                     : "text-[var(--text-muted)]"
                 }`}
-                title={
-                  isZh
-                    ? `未解决审阅评论：${prStatus.unresolvedCommentCount}`
-                    : `Unresolved review comments: ${prStatus.unresolvedCommentCount}`
-                }
+                title={t("vm.topNav.unresolvedCommentsTitle", {
+                  count: prStatus.unresolvedCommentCount
+                })}
               >
                 <MessageSquare className="h-3 w-3" />
                 {prStatus.unresolvedCommentCount}
@@ -719,8 +710,8 @@ export const TopNavBar: React.FC = () => {
                     type="button"
                     onClick={() => void refreshPrStatus(cwd)}
                     disabled={prLoading}
-                    title={isZh ? "刷新 PR 状态" : "Refresh PR status"}
-                    aria-label={isZh ? "刷新 PR 状态" : "Refresh PR status"}
+                    title={t("vm.topNav.refreshPr")}
+                    aria-label={t("vm.topNav.refreshPr")}
                     className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${prLoading ? "animate-spin" : ""}`} />
@@ -733,24 +724,16 @@ export const TopNavBar: React.FC = () => {
                     <span className="text-[var(--text-muted)]">CI</span>
                     <span className={`font-medium ${ciToneClass(prStatus.ciStatus)}`}>
                       {prStatus.ciStatus === "pass"
-                        ? isZh
-                          ? "全绿"
-                          : "Passed"
+                        ? t("vm.topNav.ciPassed")
                         : prStatus.ciStatus === "fail"
-                          ? isZh
-                            ? `${prStatus.checksSummary.failed} 失败`
-                            : `${prStatus.checksSummary.failed} Failed`
+                          ? t("vm.topNav.ciFailed", { count: prStatus.checksSummary.failed })
                           : prStatus.ciStatus === "pending"
-                            ? isZh
-                              ? "运行中"
-                              : "Pending"
-                            : isZh
-                              ? "无检查"
-                              : "None"}
+                            ? t("vm.topNav.ciPending")
+                            : t("vm.topNav.ciNone")}
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1">
-                    <span className="text-[var(--text-muted)]">{isZh ? "审查" : "Review"}</span>
+                    <span className="text-[var(--text-muted)]">{t("vm.topNav.reviewLabel")}</span>
                     <span
                       className={`font-medium ${
                         prStatus.reviewDecision === "APPROVED" &&
@@ -766,7 +749,7 @@ export const TopNavBar: React.FC = () => {
                     </span>
                   </div>
                   <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1">
-                    <span className="text-[var(--text-muted)]">{isZh ? "合并性" : "Merge"}</span>
+                    <span className="text-[var(--text-muted)]">{t("vm.topNav.mergeLabel")}</span>
                     <span
                       className={`font-medium ${
                         prStatus.mergeable === "MERGEABLE"
@@ -789,12 +772,8 @@ export const TopNavBar: React.FC = () => {
                       }`}
                     >
                       {equaxisGatePassed
-                        ? isZh
-                          ? "门禁通过"
-                          : "Gate OK"
-                        : isZh
-                          ? "待就绪"
-                          : "Not Ready"}
+                        ? t("vm.topNav.gateOk")
+                        : t("vm.topNav.gateNotReady")}
                     </span>
                   </div>
                 </div>
@@ -803,14 +782,13 @@ export const TopNavBar: React.FC = () => {
                 <div className="mt-2.5">
                   <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                     <span>
-                      {isZh
-                        ? `检查项 (${prStatus.checksSummary.passed}/${prStatus.checksSummary.total})`
-                        : `Checks (${prStatus.checksSummary.passed}/${prStatus.checksSummary.total})`}
+                      {t("vm.topNav.checksCount", {
+                        passed: prStatus.checksSummary.passed,
+                        total: prStatus.checksSummary.total
+                      })}
                     </span>
                     <span>
-                      {isZh
-                        ? `未解决评论 ${prStatus.unresolvedCommentCount}`
-                        : `Unresolved ${prStatus.unresolvedCommentCount}`}
+                      {t("vm.topNav.unresolvedCount", { count: prStatus.unresolvedCommentCount })}
                     </span>
                   </div>
                   {prStatus.checks.length > 0 ? (
@@ -832,7 +810,7 @@ export const TopNavBar: React.FC = () => {
                     </div>
                   ) : (
                     <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-2 text-[11px] text-[var(--text-muted)]">
-                      {isZh ? "当前未报告 CI 检查项" : "No CI checks reported"}
+                      {t("vm.topNav.noCiChecks")}
                     </div>
                   )}
                 </div>
@@ -852,7 +830,7 @@ export const TopNavBar: React.FC = () => {
                       <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                     )}
                     <span>
-                      {isZh ? "/autofix-pr 诊断修复" : "Run /autofix-pr Diagnosis"}
+                      {t("vm.topNav.runAutofix")}
                     </span>
                   </button>
 
@@ -891,12 +869,8 @@ export const TopNavBar: React.FC = () => {
                         <div className="mt-1.5 flex items-center justify-between gap-2">
                           <span className="text-[10.5px] text-[var(--status-ok)]">
                             {draftInserted
-                              ? isZh
-                                ? "已写入输入框 (/autofix-pr)"
-                                : "Inserted into composer"
-                              : isZh
-                                ? "计划已就绪"
-                                : "Plan ready"}
+                              ? t("vm.topNav.insertedComposer")
+                              : t("vm.topNav.planReady")}
                           </span>
                           <button
                             type="button"
@@ -908,7 +882,7 @@ export const TopNavBar: React.FC = () => {
                             }}
                             className="rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                           >
-                            {isZh ? "填入并前往对话" : "Open in Composer"}
+                            {t("vm.topNav.openInComposer")}
                           </button>
                         </div>
                       )}
@@ -922,16 +896,12 @@ export const TopNavBar: React.FC = () => {
                     <div className="flex items-center gap-1.5">
                       <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                       <span className="text-[11.5px] font-medium">
-                        {isZh ? "受控 Auto-Merge" : "Controlled Auto-Merge"}
+                        {t("vm.topNav.autoMergeTitle")}
                       </span>
                       <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                         {autoMergeEnabled
-                          ? isZh
-                            ? "已开启"
-                            : "Enabled"
-                          : isZh
-                            ? "默认关闭"
-                            : "Off"}
+                          ? t("vm.topNav.autoMergeEnabled")
+                          : t("vm.topNav.autoMergeOff")}
                       </span>
                     </div>
                     <button
@@ -939,7 +909,7 @@ export const TopNavBar: React.FC = () => {
                       role="switch"
                       data-testid="pr-automerge-switch"
                       aria-checked={autoMergeEnabled}
-                      aria-label={isZh ? "受控 Auto-Merge 开关" : "Controlled Auto-Merge toggle"}
+                      aria-label={t("vm.topNav.autoMergeSwitchAria")}
                       onClick={handleToggleAutoMerge}
                       className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
                         autoMergeEnabled
@@ -959,22 +929,22 @@ export const TopNavBar: React.FC = () => {
                     <div className="mt-2 space-y-1.5">
                       <div className="grid grid-cols-2 gap-1 text-[10.5px] text-[var(--text-secondary)]">
                         <span>
-                          {prStatus.ciStatus === "pass" ? "✓" : "✕"} {isZh ? "CI 全绿" : "CI green"}
+                          {prStatus.ciStatus === "pass" ? "✓" : "✕"} {t("vm.topNav.ciGreen")}
                         </span>
                         <span>
                           {prStatus.reviewDecision === "APPROVED" &&
                           prStatus.unresolvedCommentCount === 0
                             ? "✓"
                             : "✕"}{" "}
-                          {isZh ? "必需审查通过" : "Approved & clean"}
+                          {t("vm.topNav.approvedClean")}
                         </span>
                         <span>
                           {equaxisGatePassed ? "✓" : "✕"}{" "}
-                          {isZh ? "Equaxis 门禁" : "Equaxis gate"}
+                          {t("vm.topNav.equaxisGate")}
                         </span>
                         <span>
                           {prStatus.mergeable === "MERGEABLE" ? "✓" : "✕"}{" "}
-                          {isZh ? "无合并冲突" : "Mergeable"}
+                          {t("vm.topNav.mergeable")}
                         </span>
                       </div>
 
@@ -991,7 +961,7 @@ export const TopNavBar: React.FC = () => {
                           <GitMerge className="h-3.5 w-3.5" />
                         )}
                         <span>
-                          {isZh ? "校验门禁并执行 Auto-Merge" : "Verify Gate & Auto-Merge"}
+                          {t("vm.topNav.verifyAutoMerge")}
                         </span>
                       </button>
                     </div>
@@ -1008,14 +978,12 @@ export const TopNavBar: React.FC = () => {
                     >
                       {autoMergeResult.merged ? (
                         <div>
-                          {isZh
-                            ? `已通过四重门禁并合并 PR #${autoMergeResult.prNumber}`
-                            : `Merged PR #${autoMergeResult.prNumber} cleanly`}
+                          {t("vm.topNav.mergedPr", { number: autoMergeResult.prNumber ?? "" })}
                         </div>
                       ) : (
                         <div className="space-y-0.5">
                           <div className="font-medium">
-                            {isZh ? "受控 Auto-Merge 已拦截：" : "Auto-Merge blocked:"}
+                            {t("vm.topNav.autoMergeBlocked")}
                           </div>
                           {autoMergeResult.reasons.map((reason, idx) => (
                             <div key={idx} className="text-[10.5px]">
@@ -1037,10 +1005,10 @@ export const TopNavBar: React.FC = () => {
           onClick={() => setCommandPaletteOpen(true)}
           title={
             formatShortcutForDisplay(shortcuts.commandPalette)
-              ? `${translate(locale, "searchFilesCommands")} (${formatShortcutForDisplay(shortcuts.commandPalette)})`
-              : translate(locale, "searchFilesCommands")
+              ? `${t("searchFilesCommands")} (${formatShortcutForDisplay(shortcuts.commandPalette)})`
+              : t("searchFilesCommands")
           }
-          aria-label={translate(locale, "searchFilesCommands")}
+          aria-label={t("searchFilesCommands")}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
         >
           <Search className="h-3.5 w-3.5" />
@@ -1051,10 +1019,10 @@ export const TopNavBar: React.FC = () => {
           onClick={() => setSettingsOpen(true)}
           title={
             formatShortcutForDisplay(shortcuts.openSettings)
-              ? `${translate(locale, "openSettings")} (${formatShortcutForDisplay(shortcuts.openSettings)})`
-              : translate(locale, "openSettings")
+              ? `${t("openSettings")} (${formatShortcutForDisplay(shortcuts.openSettings)})`
+              : t("openSettings")
           }
-          aria-label={translate(locale, "openSettings")}
+          aria-label={t("openSettings")}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
         >
           <Settings className="h-3.5 w-3.5" />
@@ -1071,6 +1039,7 @@ export const TopNavBar: React.FC = () => {
           <span className="flex-1">{permissionNotice}</span>
           <button
             type="button"
+            aria-label={t("vm.topNav.dismissNotice")}
             onClick={clearPermissionNotice}
             className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >

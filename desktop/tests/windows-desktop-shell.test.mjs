@@ -185,7 +185,9 @@ const {
 
 function createTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 }));
+  t.after(async () => {
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 25, retryDelay: 80 });
+  });
   return dir;
 }
 
@@ -889,7 +891,7 @@ test("集成校验: bootstrapElectronApp 完整覆盖托盘退出清理、--hidd
   const win2 = h2.windows[0];
   const tray2 = h2.trays[0];
   h2.mockApp.emit("session-end");
-  await new Promise((r) => setTimeout(r, 80));
+  await new Promise((r) => setTimeout(r, 180));
   assert.equal(tray2.destroyed, true);
   const closeOnShutdownEvent = {
     defaultPrevented: false,

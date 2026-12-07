@@ -16,6 +16,8 @@ import type {
 } from "../schedule-runner.js";
 import type { TeleportService } from "../teleport-service.js";
 import type { StartupTracer } from "../startup-trace.js";
+import type { EvalBenchLiveRunner, ModelCompareRunner } from "../model-eval-service.js";
+import type { SshWorkspaceTransport } from "../ssh-workspace-manager.js";
 import type { VoiceSttDeps } from "../voice-stt-service.js";
 import type { NodeSqliteModule } from "../session-index.js";
 
@@ -70,4 +72,7 @@ export interface DesktopRuntimeOptions {
   sessionIndexWorkerPath?: string;
   autoStartSessionIndexWatcher?: boolean;
   startupTracer?: StartupTracer;
+  modelCompareRunner?: ModelCompareRunner;
+  evalBenchLiveRunner?: EvalBenchLiveRunner;
+  sshWorkspaceTransport?: SshWorkspaceTransport;
 }

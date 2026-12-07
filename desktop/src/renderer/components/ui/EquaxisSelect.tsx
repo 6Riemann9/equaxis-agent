@@ -222,6 +222,7 @@ export function EquaxisSelect<T extends string>({
             ref={menuRef}
             id={listboxId}
             role="listbox"
+            tabIndex={-1}
             aria-label={ariaLabel}
             onKeyDown={handleKeyDown}
             className={`fixed z-[120] flex flex-col overflow-hidden rounded-xl bg-[var(--bg-elevated)] p-1 ring-1 ring-[var(--border-strong)] ${menuClassName}`}
@@ -255,6 +256,7 @@ export function EquaxisSelect<T extends string>({
                 {query && (
                   <button
                     type="button"
+                    aria-label={emptyText === "无匹配选项" ? "清空筛选" : "Clear filter"}
                     onClick={() => {
                       setQuery("");
                       setActiveIndex(stepEnabledOptionIndex(allFlat, -1, "first"));

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isLocalModelProvider, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import type * as P from "../../shared/protocol.js";
 import type { AgentBridge } from "../agent-bridge.js";
 import type { BrowserManager } from "../browser-manager.js";
@@ -289,6 +290,19 @@ export async function modelsProviderTestOperation(
   ctx: SettingsOpsContext,
   params: P.ModelConnectionTestInput
 ): Promise<P.ModelConnectionTestResult> {
+  const networkProfile = readDesktopSettings(ctx.settingsFile).system.networkProfile ?? "online";
+  if (
+    !resolveNetworkProfilePolicy(networkProfile).allowCloudModels &&
+    !isLocalModelProvider({ provider: params.providerId, baseUrl: params.baseUrl })
+  ) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      endpoint: params.baseUrl ?? params.providerId ?? "remote",
+      discoveredModels: [],
+      message: "[ERR_OFFLINE_PROFILE] Remote model provider connection test blocked while system.networkProfile is 'offline'"
+    };
+  }
   return await testModelProviderConnection(params, getModelServiceOptions(ctx));
 }
 

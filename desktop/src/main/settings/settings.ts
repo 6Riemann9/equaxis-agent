@@ -12,6 +12,7 @@ import type {
   InterfaceFontOption,
   MidTurnSendMode,
   MotionPreference,
+  NetworkProfile,
   NotificationSoundPreset,
   OutputStyleOption,
   PermissionMode,
@@ -96,6 +97,7 @@ const VALID_PERMISSION_MODES = new Set<PermissionMode>([
 ]);
 const VALID_CLOSE_BEHAVIORS = new Set<WindowCloseBehavior>(["tray", "quit"]);
 const VALID_PROXY_MODES = new Set<ProxyMode>(["system", "direct", "custom"]);
+const VALID_NETWORK_PROFILES = new Set<NetworkProfile>(["online", "low-bandwidth", "offline"]);
 const VALID_SOUND_PRESETS = new Set<NotificationSoundPreset>(["subtle", "bell", "none"]);
 const SAFE_AVATAR_DATA_URL_RE =
   /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
@@ -190,7 +192,8 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       detachOnQuit: true,
       proxyMode: "system",
       proxyUrl: "",
-      proxyBypassRules: "localhost,127.0.0.1,::1"
+      proxyBypassRules: "localhost,127.0.0.1,::1",
+      networkProfile: "online"
     },
     notifications: {
       enabled: true,
@@ -372,6 +375,13 @@ function sanitizeSystemSection(
   }
   if (typeof sys.proxyBypassRules === "string" && !sys.proxyBypassRules.includes("\0")) {
     out.proxyBypassRules = sys.proxyBypassRules.trim().slice(0, 512);
+  }
+  if ("networkProfile" in sys) {
+    if (isEnumValue(VALID_NETWORK_PROFILES, sys.networkProfile)) {
+      out.networkProfile = sys.networkProfile;
+    } else if (strict) {
+      throw new Error("system.networkProfile must be one of: online, low-bandwidth, offline");
+    }
   }
   if (strict && out.proxyMode === "custom" && !out.proxyUrl.trim()) {
     throw new Error("system.proxyUrl is required when proxyMode is 'custom'");

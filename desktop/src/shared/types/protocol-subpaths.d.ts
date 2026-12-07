@@ -238,3 +238,243 @@ declare module "#protocol/hooks-schema" {
     rawRecord: unknown
   ): import("../protocol.js").HookExecutionLogRecord | null;
 }
+
+declare module "#protocol/pr-core" {
+  export const DEFAULT_AUTOFIX_MAX_ROUNDS: number;
+  export const MIN_AUTOFIX_ROUNDS: number;
+  export const MAX_AUTOFIX_ROUNDS: number;
+  export const DEFAULT_AUTOFIX_MAX_COST_USD: number;
+  export const MAX_AUTOFIX_COST_USD: number;
+  export const PR_VIEW_JSON_FIELDS: string;
+  export const REVIEW_THREADS_GRAPHQL: string;
+
+  export interface PrFailedCheckDiagnostic {
+    name: string;
+    workflowName?: string;
+    conclusion?: string;
+    detailsUrl?: string;
+    runId?: string;
+    logExcerpt?: string;
+  }
+
+  export interface PrUnresolvedReviewDiagnostic {
+    author: string;
+    state: string;
+    path?: string;
+    line?: number;
+    body: string;
+  }
+
+  export interface PrCostBrakeState {
+    enabled: boolean;
+    maxCostUsd: number;
+    spentUsd: number;
+    remainingUsd: number;
+    triggered: boolean;
+  }
+
+  export function validatePrNumber(prNumber: unknown): number;
+  export function validateBranchName(branch: unknown): string;
+  export function validateMergeMethod(method: unknown): "squash" | "merge" | "rebase";
+  export function validateRunId(runId: unknown): string | undefined;
+  export function clampAutofixRounds(maxRounds: unknown): number;
+  export function normalizeExecOutput(output: unknown): { stdout: string; stderr: string };
+  export function isGhMissingError(err: unknown): boolean;
+  export function isNoPrError(err: unknown): boolean;
+  export function isGhAuthError(err: unknown): boolean;
+  export function extractRunIdFromUrl(detailsUrl: unknown): string | undefined;
+
+  export function createUnavailablePrSnapshot(options?: {
+    ghAvailable?: boolean;
+    branch?: string;
+    reason?: string;
+  }): import("../protocol.js").PrStatusSnapshot;
+
+  export function parsePrStatusSnapshot(
+    rawInput: unknown,
+    options?: { ghAvailable?: boolean; branch?: string; reason?: string }
+  ): import("../protocol.js").PrStatusSnapshot;
+
+  export function truncateTailLines(text: unknown, maxLines: number, maxChars: number): string;
+
+  export function collectRawReviewsAndComments(
+    rawPr: Record<string, unknown> | null | undefined
+  ): PrUnresolvedReviewDiagnostic[];
+
+  export function buildSafeWorktreeBranch(
+    prNumber: number,
+    headBranch: string,
+    explicitBranch?: string
+  ): string;
+
+  export function resolveCostBrakeState(options?: {
+    maxCostUsd?: number;
+    spentUsd?: number;
+    costBrake?: { enabled?: boolean; maxCostUsd?: number; maxSessionCostUsd?: number; spentUsd?: number };
+  }): PrCostBrakeState;
+
+  export function buildAutofixPlanPayload(params: {
+    snapshot: import("../protocol.js").PrStatusSnapshot;
+    worktreeBranch: string;
+    worktreePath: string;
+    maxRounds: number;
+    currentRound: number;
+    costBrake: PrCostBrakeState;
+    failedChecks?: PrFailedCheckDiagnostic[];
+    unresolvedReviews?: PrUnresolvedReviewDiagnostic[];
+    blocked?: boolean;
+    blockReason?: string;
+  }): import("../protocol.js").PrAutofixResult;
+
+  export function evaluateAutoMergeGate(options?: {
+    pr?: unknown;
+    equaxisGatePassed?: boolean;
+    userAutoMergeEnabled?: boolean;
+  }): {
+    allowed: boolean;
+    reasons: string[];
+    gate: import("../protocol.js").PrAutoMergeGateCheck;
+    pr: import("../protocol.js").PrStatusSnapshot;
+  };
+}
+
+declare module "#protocol/ssh-core" {
+  export const DEFAULT_EQUAXIS_PACKAGE: string;
+  export const DEFAULT_MIN_NODE_MAJOR: number;
+  export const STRICT_TUNNEL_LOCAL_HOST: string;
+  export const STRICT_TUNNEL_REMOTE_HOST: string;
+  export const REMOTE_WORKSPACE_CHANNELS: readonly string[];
+  export const DEFAULT_REMOTE_TUNNEL_SPECS: readonly Readonly<{
+    channel: string;
+    label: string;
+    localPort: number;
+    remotePort: number;
+  }>[];
+
+  export interface SshConfigHostEntry {
+    alias: string;
+    hostName?: string;
+    user?: string;
+    port?: number;
+    identityFile?: string;
+  }
+
+  export interface ValidatedSshTarget {
+    host: string;
+    user?: string;
+    port?: number;
+    identityFile?: string;
+    connectTimeoutSec?: number;
+    strictHostKeyChecking?: string;
+    controlPersistSec?: number;
+    remoteCwd?: string;
+  }
+
+  export function sanitizeSshRedacted<T>(value: T): T;
+  export function parseSshConfigContent(content: unknown): SshConfigHostEntry[];
+  export function validateSshTarget(sshConfig: unknown): ValidatedSshTarget;
+  export function shellQuotePosix(value: unknown): string;
+  export function validateSshHostAlias(rawHost: unknown): string;
+  export function splitSshUserAndHost(validatedHost: string): { user?: string; host: string };
+  export function validateRemoteWorkspacePath(rawPath: unknown): string;
+  export function validateNpmPackageSpec(rawPackage?: unknown): string;
+  export function validateTcpPort(rawPort: unknown, label?: string): number;
+  export function validateLoopbackTunnelBindHost(rawBindHost: unknown, label?: string): string;
+  export function validateTunnelChannel(rawChannel: unknown): string;
+
+  export function validateSshConnectionOptions(options: {
+    host?: unknown;
+    user?: unknown;
+    port?: unknown;
+    identityFile?: unknown;
+    connectTimeoutSec?: number;
+    strictHostKeyChecking?: string;
+  }): { validatedAlias: string; sshTarget: ValidatedSshTarget };
+
+  export function buildSshTunnelArgs(
+    options?: Record<string, unknown>,
+    config?: { defaultConnectTimeoutSec?: number }
+  ): {
+    validatedAlias: string;
+    sshTarget: ValidatedSshTarget;
+    channel: string;
+    localHost: string;
+    localPort: number;
+    remoteHost: string;
+    remotePort: number;
+    forwardSpec: string;
+    args: string[];
+  };
+
+  export function buildRecommendedTunnelMappings(options?: {
+    host?: unknown;
+    user?: unknown;
+    port?: unknown;
+    ports?: Record<string, { localPort?: number; remotePort?: number; localHost?: string; bindHost?: string; remoteHost?: string }>;
+  }): Array<{
+    channel: string;
+    label: string;
+    localHost: string;
+    localPort: number;
+    remoteHost: string;
+    remotePort: number;
+    forwardSpec: string;
+    localEndpoint: string;
+    sshArgs: string[];
+  }>;
+
+  export function formatSshCommandLine(command: string, args?: string[]): string;
+}
+
+declare module "#protocol/secrets" {
+  export const SENSITIVE_KEY_RE: RegExp;
+  export const NON_SECRET_TOKEN_COUNT_KEY_RE: RegExp;
+  export const STRUCTURAL_METADATA_KEYS: ReadonlySet<string>;
+
+  export function redactSecretText(
+    text: unknown,
+    options?: { mode?: "full" | "preview" | "disabled"; structuralKey?: boolean }
+  ): string;
+
+  export function containsSecretText(
+    text: unknown,
+    options?: { structuralKey?: boolean }
+  ): boolean;
+}
+
+declare module "#protocol/path-safety" {
+  export function isSameOrInside(rootDir: string, targetPath: string): boolean;
+  export function assertSafePathSegments(
+    rawPath: string,
+    options?: {
+      allowEmpty?: boolean;
+      allowAbsolute?: boolean;
+      allowDrivePrefix?: boolean;
+      rejectUnc?: boolean;
+      rejectTraversal?: boolean;
+    }
+  ): string[];
+  export function resolveSafeRealPath(
+    targetAbs: string,
+    rootAbs: string,
+    options?: { maxSymlinkDepth?: number }
+  ): string;
+  export function assertPathInsideBase(
+    targetPath: string,
+    rootDir: string,
+    options?: {
+      allowEmpty?: boolean;
+      allowAbsolute?: boolean;
+      allowDrivePrefix?: boolean;
+      rejectUnc?: boolean;
+      rejectTraversal?: boolean;
+      maxSymlinkDepth?: number;
+      rootRelPath?: string;
+    }
+  ): {
+    root: string;
+    absPath: string;
+    realPath: string;
+    relPath: string;
+  };
+}

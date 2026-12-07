@@ -5,6 +5,8 @@ import {
   ArrowDown
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
+import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
+import { normalizeLocale, type Locale, useT } from "../lib/i18n";
 import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
 import { getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
@@ -13,12 +15,14 @@ import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
-import { NerdChevronIcon } from "./NerdIcons";
 import { UserAvatar } from "./UserAvatar";
+import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import {
   CopyMessageButton,
+  HighlightedText,
   InlineApprovalsBar,
   PlanConfirmCard,
+  SharedThinkingFold,
   SharedToolCard
 } from "./chat/ChatMessageShared";
 import {
@@ -26,187 +30,45 @@ import {
   LoadOlderMessagesBanner
 } from "./chat/LoadOlderMessagesBanner";
 
-const ThinkingFold: React.FC<{
-  thinking: string;
-  streaming?: boolean;
-  isZh: boolean;
-  defaultView: DefaultTranscriptView;
-}> = ({ thinking, streaming, isZh, defaultView }) => {
-  const [open, setOpen] = useState(
-    Boolean(streaming) || defaultView === "thinking" || defaultView === "verbose"
-  );
-  const [autoFollow, setAutoFollow] = useState(true);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
-  const programmaticRef = useRef(false);
-  const lastScrollTopRef = useRef(0);
-
-  useEffect(() => {
-    if (defaultView === "thinking" || defaultView === "verbose") {
-      setOpen(true);
-    } else if (!streaming) {
-      setOpen(false);
-    }
-  }, [defaultView, streaming]);
-
-  useEffect(() => {
-    if (open && streaming) {
-      stickRef.current = true;
-      setAutoFollow(true);
-    }
-  }, [open, streaming]);
-
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (!el || !open || !streaming || !stickRef.current) return;
-    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (Math.abs(el.scrollTop - targetTop) > 1) {
-      programmaticRef.current = true;
-      el.scrollTop = targetTop;
-      lastScrollTopRef.current = el.scrollTop;
-    }
-  }, [thinking, open, streaming]);
-
-  const handleBodyWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const el = bodyRef.current;
-    if (!el) return;
-    if (el.scrollHeight > el.clientHeight + 1) {
-      e.stopPropagation();
-      programmaticRef.current = false;
-      if (e.deltaY < 0 && stickRef.current) {
-        stickRef.current = false;
-        setAutoFollow(false);
-      }
-    }
-  };
-
-  const handleBodyScroll = () => {
-    const el = bodyRef.current;
-    if (!el) return;
-    const nextFollow = computeNextAutoFollowState({
-      scrollHeight: el.scrollHeight,
-      scrollTop: el.scrollTop,
-      clientHeight: el.clientHeight,
-      currentFollow: stickRef.current,
-      prevScrollTop: lastScrollTopRef.current,
-      thresholdPx: 24,
-      isProgrammatic: programmaticRef.current
-    });
-    programmaticRef.current = false;
-    lastScrollTopRef.current = el.scrollTop;
-    if (nextFollow !== stickRef.current) {
-      stickRef.current = nextFollow;
-      setAutoFollow(nextFollow);
-    }
-  };
-
-  const handleResumeFollow = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    stickRef.current = true;
-    setAutoFollow(true);
-    const el = bodyRef.current;
-    if (el) {
-      programmaticRef.current = true;
-      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      lastScrollTopRef.current = el.scrollTop;
-    }
-  };
-
-  return (
-    <div className="mb-3">
-      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/75">
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium"
-        >
-          <EquaxisMark
-            className="h-4 w-4 shrink-0"
-            thinking={Boolean(streaming)}
-          />
-          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>
-            {isZh ? "思考过程" : "Thinking process"}
-          </span>
-        </button>
-
-        <div className="flex shrink-0 items-center gap-2">
-          {open && streaming && !autoFollow && (
-            <button
-              type="button"
-              data-testid="thinking-follow-btn"
-              onClick={handleResumeFollow}
-              className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
-            >
-              {isZh ? "跟随最新" : "Follow"}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            className="inline-flex items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
-          >
-            <span>
-              {thinking.length} {isZh ? "字" : "chars"}
-            </span>
-            <NerdChevronIcon
-              direction="down"
-              className={`h-3.5 w-3.5 transition-transform duration-150 ${
-                open ? "rotate-180" : ""
-              }`}
-            />
-          </button>
-        </div>
-      </div>
-      {open && (
-        <div
-          ref={bodyRef}
-          onWheel={handleBodyWheel}
-          onPointerDown={() => {
-            programmaticRef.current = false;
-          }}
-          onScroll={handleBodyScroll}
-          className={`mt-1 ml-2 max-h-60 overflow-y-auto overscroll-contain border-l-2 pl-3.5 py-1 text-[12.5px] leading-[1.72] whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none] ${
-            streaming
-              ? "border-[var(--accent-primary)]/45"
-              : "border-[var(--border-subtle)]/85"
-          }`}
-          style={{ fontFamily: "var(--font-response)" }}
-        >
-          {thinking}
-        </div>
-      )}
-    </div>
-  );
-};
-
 const ChatMessageItem: React.FC<{
   message: ChatMessage;
-  isZh: boolean;
+  locale: Locale;
   widthClass: string;
   defaultView: DefaultTranscriptView;
   verbosity: VerbosityMode;
   userAvatar: string;
+  highlightQuery?: string;
+  isActiveFindMatch?: boolean;
+  activeFindSection?: ChatFindSection | null;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onRefinePlan: () => void;
 }> = React.memo(({
   message,
-  isZh,
+  locale,
   widthClass,
   defaultView,
   verbosity,
   userAvatar,
+  highlightQuery = "",
+  isActiveFindMatch = false,
+  activeFindSection = null,
   onExecuteAuto,
   onExecuteStep,
   onRefinePlan
 }) => {
-  const locale = isZh ? "zh" : "en";
+  const t = useT(locale);
   if (message.role === "system") {
     return (
-      <div className={`mx-auto w-full ${widthClass}`}>
+      <div
+        data-find-active={isActiveFindMatch ? "true" : undefined}
+        className={`mx-auto w-full ${widthClass} ${isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/45" : ""}`}
+      >
         <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--accent-primary)] bg-[var(--accent-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
-          <div className="whitespace-pre-wrap leading-relaxed">{message.text}</div>
+          <div className="whitespace-pre-wrap leading-relaxed">
+            <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />
+          </div>
         </div>
       </div>
     );
@@ -214,12 +76,19 @@ const ChatMessageItem: React.FC<{
 
   if (message.role === "user") {
     return (
-      <div className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2.5 py-1`}>
+      <div
+        data-find-active={isActiveFindMatch ? "true" : undefined}
+        className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2.5 py-1`}
+      >
         <div
-          className="max-w-[82%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)]"
+          className={`max-w-[82%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] ${
+            isActiveFindMatch ? "ring-1 ring-[var(--accent-primary)]/60" : ""
+          }`}
           style={{ fontFamily: "var(--font-response)" }}
         >
-          <div className="whitespace-pre-wrap">{message.text}</div>
+          <div className="whitespace-pre-wrap">
+            <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />
+          </div>
           <MessageAttachmentsList attachments={message.attachments} />
         </div>
         {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
@@ -228,7 +97,12 @@ const ChatMessageItem: React.FC<{
   }
 
   return (
-    <div className={`group mx-auto w-full ${widthClass}`}>
+    <div
+      data-find-active={isActiveFindMatch ? "true" : undefined}
+      className={`group mx-auto w-full ${widthClass} ${
+        isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
+      }`}
+    >
       <div className="flex items-start gap-3">
         <div className="mt-0.5 shrink-0 text-[var(--text-primary)]">
           <EquaxisMark className="h-4.5 w-4.5" thinking={Boolean(message.streaming)} />
@@ -245,36 +119,51 @@ const ChatMessageItem: React.FC<{
               {message.streaming && (
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--status-ok)]">
                   <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                  {isZh ? "生成中" : "Writing"}
+                  {t("ccs.chat.writing")}
                 </span>
               )}
             </div>
-            <CopyMessageButton text={message.text} isZh={isZh} />
+            <CopyMessageButton text={message.text} locale={locale} />
           </div>
 
           {message.thinking && (
-            <ThinkingFold
+            <SharedThinkingFold
               thinking={message.thinking}
               streaming={message.streaming}
-              isZh={isZh}
+              verbosity={verbosity}
               defaultView={defaultView}
+              highlightQuery={highlightQuery}
+              isActiveFindHit={isActiveFindMatch && activeFindSection === "thinking"}
+              titleText={t("ccs.chat.thinkingProcess")}
+              followText={t("ccs.chat.thinkingFollow")}
+              charsText={t("ccs.chat.thinkingChars", { count: message.thinking.length })}
             />
           )}
 
           {message.tools && message.tools.length > 0 && (
             <div className="mb-3 space-y-0.5">
-              {message.tools.map((t) => (
-                <SharedToolCard key={t.id} tool={t} verbosity={verbosity} />
+              {message.tools.map((tool) => (
+                <SharedToolCard
+                  key={tool.id}
+                  tool={tool}
+                  verbosity={verbosity}
+                  highlightQuery={highlightQuery}
+                  activeFindSection={isActiveFindMatch ? activeFindSection : null}
+                />
               ))}
             </div>
           )}
 
           {message.text ? (
-            <ChatMarkdownContent text={message.text} />
+            <ChatMarkdownContent
+              text={message.text}
+              highlightQuery={highlightQuery}
+              isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
+            />
           ) : (
             message.streaming && (
               <div className="py-1 text-[13px] text-[var(--text-muted)]">
-                {isZh ? "正在组织回复…" : "Thinking…"}
+                {t("ccs.chat.streamingThinking")}
               </div>
             )
           )}
@@ -316,15 +205,16 @@ export const ChatModeView: React.FC = () => {
   const widthClass = getTranscriptWidthClass(transcriptWidth);
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [scrollBottomTick, setScrollBottomTick] = useState(0);
+  const paneRootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const outerStickRef = useRef(true);
   const fallbackGreetingSeedRef = useRef(`chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const dayPeriod = useDayPeriod();
-  const welcomeLocale = isZh ? "zh" : "en";
+  const welcomeLocale = normalizeLocale(locale);
   const welcomeTitle = useMemo(
     () =>
       pickSessionWelcomeGreeting({
@@ -363,6 +253,20 @@ export const ChatModeView: React.FC = () => {
     paddingStart: 32,
     paddingEnd: 32,
     overscan: 6
+  });
+
+  const find = useChatFindController({
+    scopeId: "chat-mode",
+    isPrimaryPane: true,
+    sessionId: activeSessionId,
+    messages,
+    paneRootRef,
+    virtualizer,
+    onBeforeProgrammaticScroll: () => {
+      outerStickRef.current = false;
+      outerProgrammaticRef.current = true;
+      setShowScrollBottom(true);
+    }
   });
 
   useEffect(() => {
@@ -544,7 +448,14 @@ export const ChatModeView: React.FC = () => {
 
   // 对话流视图
   return (
-    <div className="relative flex h-full w-full flex-col bg-[var(--bg-canvas)]">
+    <div
+      ref={paneRootRef}
+      data-chat-find-scope="true"
+      onFocusCapture={find.markScopeActive}
+      onPointerDownCapture={find.markScopeActive}
+      className="relative flex h-full w-full flex-col bg-[var(--bg-canvas)]"
+    >
+      <ChatFindBar {...find.barProps} />
       <div
         ref={scrollRef}
         data-testid="chat-mode-scroll"
@@ -558,7 +469,7 @@ export const ChatModeView: React.FC = () => {
       >
         <LoadOlderMessagesBanner
           windowMeta={windowMeta}
-          isZh={isZh}
+          locale={locale}
           widthClass={widthClass}
           onLoadOlder={() => void handleLoadOlder()}
         />
@@ -571,6 +482,8 @@ export const ChatModeView: React.FC = () => {
         >
           {virtualizer.getVirtualItems().map((vRow) => {
             const msg = messages[vRow.index];
+            const hasHit = Boolean(find.highlightQuery && findMatchesInMessages([msg], find.highlightQuery).length > 0);
+            const isActiveHit = Boolean(find.activeHit && find.activeHit.messageId === msg.id);
             return (
               <div
                 key={msg.id}
@@ -587,31 +500,24 @@ export const ChatModeView: React.FC = () => {
               >
                 <ChatMessageItem
                   message={msg}
-                  isZh={isZh}
+                  locale={locale}
                   widthClass={widthClass}
                   defaultView={defaultTranscriptView}
                   verbosity={verbosity}
                   userAvatar={userAvatar}
+                  highlightQuery={hasHit ? find.highlightQuery : ""}
+                  isActiveFindMatch={isActiveHit}
+                  activeFindSection={isActiveHit ? find.activeHit?.section ?? null : null}
                   onExecuteAuto={async () => {
                     await setPermissionMode("acceptEdits");
-                    await sendPrompt(
-                      isZh
-                        ? "请按照以上计划自动应用全部变更。"
-                        : "Proceed with the plan and auto-accept edits."
-                    );
+                    await sendPrompt(t("ccs.chat.planAutoPrompt"));
                   }}
                   onExecuteStep={async () => {
                     await setPermissionMode("default");
-                    await sendPrompt(
-                      isZh
-                        ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
-                        : "Proceed step-by-step under Default approval mode."
-                    );
+                    await sendPrompt(t("ccs.chat.planStepPrompt"));
                   }}
                   onRefinePlan={() => {
-                    setComposerDraft(
-                      isZh ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n"
-                    );
+                    setComposerDraft(t("ccs.chat.planRefinePrefix"));
                     composerTextareaRef.current?.focus();
                   }}
                 />
@@ -640,7 +546,7 @@ export const ChatModeView: React.FC = () => {
             className={`absolute ${bottomClass} left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface)]`}
           >
             <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            <span>{isZh ? "回到底部" : "Jump to latest"}</span>
+            <span>{t("ccs.chat.jumpBottom")}</span>
           </button>
         );
       })()}

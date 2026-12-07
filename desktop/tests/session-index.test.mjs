@@ -6,9 +6,11 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
 
 const tmpBuildDir = fs.mkdtempSync(
   path.join(os.tmpdir(), `equaxis-session-index-build-${process.pid}-`)
@@ -35,6 +37,7 @@ async function compileModulesForTest() {
     platform: "node",
     format: "esm",
     target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
     external: ["electron", "ws", "@earendil-works/*", "fsevents"],
     logLevel: "silent"
   });

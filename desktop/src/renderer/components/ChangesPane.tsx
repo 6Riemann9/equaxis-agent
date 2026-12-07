@@ -6,7 +6,6 @@ import {
   ChevronsUpDown,
   FilePenLine,
   ListTree,
-  MessageSquarePlus,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -14,11 +13,9 @@ import {
   Search,
   Send,
   Sparkles,
-  Trash2,
   X,
   Zap
 } from "lucide-react";
-import type { GitDiffFile } from "@shared/protocol";
 import type { ShadowCheckpointMeta } from "@shared/rpc/domains/git";
 import {
   buildLimitedDiffHunks,
@@ -27,8 +24,7 @@ import {
   shouldAutoCollapseDiffFile
 } from "../lib/diff-limits";
 import { getDesktopClient } from "../lib/client";
-import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
-import { translate } from "../lib/i18n";
+import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
   applySessionRewindResultToStore,
@@ -44,11 +40,15 @@ import {
   type FileListPosition,
   type ProcessedDiffHunk
 } from "./changes/ChangesDiffHelpers";
+import { ChangesInlineComments } from "./changes/ChangesInlineComments";
+import { ImageDiffViewer, isImageDiffFilePath } from "./changes/ImageDiffViewer";
 import { CheckpointTimelineBar } from "./CheckpointTimelineBar";
+import { ImageLightbox } from "./ImageLightbox";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 
 export const ChangesPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const gitStatus = useDesktopStore((s) => s.gitStatus);
   const gitDiff = useDesktopStore((s) => s.gitDiff);
   const reviewComments = useDesktopStore((s) => s.reviewComments);
@@ -61,7 +61,7 @@ export const ChangesPane: React.FC = () => {
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>("unified");
   const [showFiles, setShowFiles] = useState(true);
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
@@ -83,6 +83,7 @@ export const ChangesPane: React.FC = () => {
   const [hunkDiscardError, setHunkDiscardError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [paneWidth, setPaneWidth] = useState(720);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string; caption?: string } | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -278,84 +279,21 @@ export const ChangesPane: React.FC = () => {
     setFileListPos((prev) => (prev === "auto" ? "left" : prev === "left" ? "right" : "auto"));
   };
 
-  const renderCommentBoxes = (filePath: string, side: "old" | "new", lineNum: number | null) => {
-    if (lineNum === null) return null;
-    const matchingComments = reviewComments.filter(
-      (c) => c.filePath === filePath && c.side === side && c.line === lineNum
-    );
-    const isDrafting =
-      draft && draft.filePath === filePath && draft.side === side && draft.line === lineNum;
-
-    if (matchingComments.length === 0 && !isDrafting) return null;
-
-    return (
-      <div className="border-y border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2 font-sans">
-        {matchingComments.map((c) => (
-          <div
-            key={c.id}
-            className="mb-1.5 flex items-start justify-between gap-2 rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11.5px]"
-          >
-            <div className="min-w-0">
-              <div className="font-mono text-[10px] text-[var(--accent-primary)]">
-                L{c.line} ({c.side})
-              </div>
-              <div className="mt-0.5 text-[var(--text-primary)]">{c.body}</div>
-            </div>
-            <button
-              type="button"
-              onClick={() => removeReviewComment(c.id)}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
-          </div>
-        ))}
-
-        {isDrafting && draft && (
-          <form
-            onSubmit={submitDraft}
-            className="rounded-lg border border-[var(--accent-primary)]/50 bg-[var(--bg-surface)] p-2"
-          >
-            <textarea
-              autoFocus
-              rows={2}
-              value={commentBody}
-              onChange={(e) => setCommentBody(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingKeyEvent(e)) return;
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  setDraft(null);
-                } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                  e.preventDefault();
-                  submitDraft(e);
-                }
-              }}
-              placeholder={translate(locale, "diffCommentPlaceholder", { line: draft.line })}
-              className="w-full resize-none bg-transparent font-sans text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-            />
-            <div className="mt-2 flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => setDraft(null)}
-                className="rounded px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                {translate(locale, "diffCommentCancel")}
-              </button>
-              <button
-                type="submit"
-                disabled={!commentBody.trim()}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-40"
-              >
-                <MessageSquarePlus className="h-3 w-3" />
-                {translate(locale, "diffCommentSave")}
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
-    );
-  };
+  const renderCommentBoxes = (filePath: string, side: "old" | "new", lineNum: number | null) => (
+    <ChangesInlineComments
+      filePath={filePath}
+      side={side}
+      lineNum={lineNum}
+      locale={locale}
+      reviewComments={reviewComments}
+      draft={draft}
+      commentBody={commentBody}
+      onCommentBodyChange={setCommentBody}
+      onCancelDraft={() => setDraft(null)}
+      onSubmitDraft={submitDraft}
+      onRemoveComment={removeReviewComment}
+    />
+  );
 
   if (gitDiff === null) {
     const isNonRepo = gitStatus !== null && !gitStatus.isRepo;
@@ -364,10 +302,10 @@ export const ChangesPane: React.FC = () => {
         <RefreshCw className={`h-6 w-6 text-[var(--accent-primary)]/85 ${refreshing ? "animate-spin" : ""}`} />
         <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
           {isNonRepo
-            ? (isZh ? "当前工作区不是 Git 仓库" : "Workspace is not a Git repository")
+            ? t("ccs.changes.notGitRepo")
             : refreshing
-              ? (isZh ? "正在扫描 Git 变更..." : "Scanning Git changes...")
-              : (isZh ? "尚未加载 Git 变更" : "Git changes not loaded")}
+              ? t("ccs.changes.scanning")
+              : t("ccs.changes.notLoaded")}
         </p>
         {!isNonRepo && !refreshing && (
           <button
@@ -375,7 +313,7 @@ export const ChangesPane: React.FC = () => {
             onClick={() => void handleRefresh()}
             className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]"
           >
-            {isZh ? "刷新" : "Refresh"}
+            {t("ccs.changes.refresh")}
           </button>
         )}
       </div>
@@ -431,10 +369,11 @@ export const ChangesPane: React.FC = () => {
                       }}
                       className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20"
                     >
-                      {translate(locale, "diffDiscard")}
+                      {t("diffDiscard")}
                     </button>
                     <button
                       type="button"
+                      aria-label={t("a11y.cancelDiscard")}
                       onClick={() => setConfirmDiscardPath(null)}
                       className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     >
@@ -445,7 +384,8 @@ export const ChangesPane: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setConfirmDiscardPath(file.path)}
-                    title={translate(locale, "diffDiscard")}
+                    aria-label={t("diffDiscard")}
+                    title={t("diffDiscard")}
                     className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100"
                   >
                     <RotateCcw className="h-3 w-3" />
@@ -459,7 +399,7 @@ export const ChangesPane: React.FC = () => {
 
       {/* Uncommitted Summary Footer */}
       <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-2.5 py-1.5 text-[10.5px] text-[var(--text-muted)]">
-        <span>{isZh ? "未提交变更" : "Uncommitted changes"}</span>
+        <span>{t("ccs.changes.uncommitted")}</span>
         <span className="tabular-nums font-mono">
           {processedFiles.length}/{rawFiles.length}
         </span>
@@ -475,7 +415,8 @@ export const ChangesPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowFiles((v) => !v)}
-            title={isZh ? "显隐变更文件列表" : "Toggle file list"}
+            aria-label={t("a11y.toggleFileList")}
+            title={t("a11y.toggleFileList")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               showFiles
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -508,7 +449,8 @@ export const ChangesPane: React.FC = () => {
                 return next;
               });
             }}
-            title={isZh ? "在变更中搜索" : "Find in changes"}
+            aria-label={t("a11y.findInChanges")}
+            title={t("a11y.findInChanges")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               findOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -520,13 +462,7 @@ export const ChangesPane: React.FC = () => {
 
           <button
             type="button"
-            onClick={() =>
-              void sendPrompt(
-                isZh
-                  ? "/code-review 请审查当前工作区全部 Git Diff 变更，重点排查逻辑缺陷、边界与安全问题。"
-                  : "/code-review Please review all current Git diff changes for bugs, edge cases, and security issues."
-              )
-            }
+            onClick={() => void sendPrompt(t("ccs.changes.codeReviewPrompt"))}
             className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]"
           >
             <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" />
@@ -535,13 +471,7 @@ export const ChangesPane: React.FC = () => {
 
           <button
             type="button"
-            onClick={() =>
-              void sendPrompt(
-                isZh
-                  ? "/ultrareview 请对当前工作区 Git Diff 执行深度多维度审查（并发安全、边界条件、性能瓶颈与架构一致性）。"
-                  : "/ultrareview Perform a deep multi-angle code review of the current Git diff covering concurrency, edge cases, performance, and architecture."
-              )
-            }
+            onClick={() => void sendPrompt(t("ccs.changes.ultraReviewPrompt"))}
             className="hidden sm:inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50"
           >
             <Zap className="h-3 w-3 text-[var(--status-warn)]" />
@@ -554,7 +484,8 @@ export const ChangesPane: React.FC = () => {
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title={isZh ? "更多变更选项" : "More diff options"}
+            aria-label={t("a11y.moreDiffOptions")}
+            title={t("a11y.moreDiffOptions")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -567,7 +498,7 @@ export const ChangesPane: React.FC = () => {
           {menuOpen && (
             <div
               role="menu"
-              aria-label={isZh ? "Changes 选项" : "Changes options"}
+              aria-label={t("ccs.changes.optionsAria")}
               className="absolute right-0 top-full z-50 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
               style={{ boxShadow: "var(--shadow-popover)" }}
             >
@@ -578,7 +509,7 @@ export const ChangesPane: React.FC = () => {
                 onClick={() => setShowFiles((v) => !v)}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "显示文件列表" : "Show files"}</span>
+                <span>{t("ccs.changes.showFiles")}</span>
                 {showFiles && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
@@ -588,9 +519,9 @@ export const ChangesPane: React.FC = () => {
                 onClick={cycleFileListPosition}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "文件列表位置" : "File list position"}</span>
+                <span>{t("ccs.changes.fileListPosition")}</span>
                 <span className="font-mono text-[11px] capitalize text-[var(--text-muted)]">
-                  {formatFileListPosLabel(fileListPos, isZh)}
+                  {formatFileListPosLabel(fileListPos, locale === "zh")}
                 </span>
               </button>
 
@@ -606,7 +537,7 @@ export const ChangesPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "在变更中搜索" : "Find in changes"}</span>
+                <span>{t("ccs.changes.findInChanges")}</span>
                 <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
 
@@ -619,7 +550,7 @@ export const ChangesPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "折叠所有文件" : "Collapse all files"}</span>
+                <span>{t("ccs.changes.collapseAll")}</span>
                 <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
 
@@ -632,7 +563,7 @@ export const ChangesPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "展开所有文件" : "Expand all files"}</span>
+                <span>{t("ccs.changes.expandAll")}</span>
                 <ChevronsUpDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
 
@@ -645,7 +576,7 @@ export const ChangesPane: React.FC = () => {
                 onClick={() => setLayoutMode((m) => (m === "split" ? "unified" : "split"))}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "并排对比视图" : "Side by side"}</span>
+                <span>{t("ccs.changes.sideBySide")}</span>
                 {layoutMode === "split" && (
                   <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                 )}
@@ -658,7 +589,7 @@ export const ChangesPane: React.FC = () => {
                 onClick={() => setWordWrap((w) => !w)}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "代码自动换行" : "Word wrap"}</span>
+                <span>{t("ccs.changes.wordWrap")}</span>
                 {wordWrap && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
@@ -669,7 +600,7 @@ export const ChangesPane: React.FC = () => {
                 onClick={() => setHideWhitespace((v) => !v)}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "隐藏纯空白变更" : "Hide whitespace changes"}</span>
+                <span>{t("ccs.changes.hideWhitespace")}</span>
                 {hideWhitespace && (
                   <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                 )}
@@ -686,7 +617,7 @@ export const ChangesPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "更多代码设置" : "More settings"}</span>
+                <span>{t("ccs.changes.moreSettings")}</span>
                 <NerdChevronIcon direction="right" className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
 
@@ -699,7 +630,7 @@ export const ChangesPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "刷新 Git Diff" : "Refresh"}</span>
+                <span>{t("ccs.changes.refreshDiff")}</span>
                 <RefreshCw
                   className={`h-3.5 w-3.5 text-[var(--text-muted)] ${refreshing ? "animate-spin" : ""}`}
                 />
@@ -723,12 +654,13 @@ export const ChangesPane: React.FC = () => {
             ref={findInputRef}
             value={findQuery}
             onChange={(e) => setFindQuery(e.target.value)}
-            placeholder={isZh ? "过滤文件路径或 Diff 内容..." : "Filter file path or diff lines..."}
+            placeholder={t("ccs.changes.filterPlaceholder")}
             className="min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
           />
           {findQuery && (
             <button
               type="button"
+              aria-label={t("a11y.clearFilter")}
               onClick={() => setFindQuery("")}
               className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
@@ -742,21 +674,15 @@ export const ChangesPane: React.FC = () => {
       {reviewComments.length > 0 && (
         <div className="flex items-center justify-between gap-2 border-b border-[var(--accent-primary)]/25 bg-[var(--accent-soft)] px-3 py-1.5">
           <span className="text-[11px] font-medium text-[var(--text-primary)]">
-            {reviewComments.length} {translate(locale, "queuedReviewComments")}
+            {reviewComments.length} {t("queuedReviewComments")}
           </span>
           <button
             type="button"
-            onClick={() =>
-              void sendPrompt(
-                isZh
-                  ? "请根据以下精确到代码行的评审意见定向修改代码："
-                  : "Please update the code according to these line-level review comments:"
-              )
-            }
+            onClick={() => void sendPrompt(t("ccs.changes.reviewPrompt"))}
             className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
           >
             <Send className="h-3 w-3" />
-            {translate(locale, "diffSendCommentsNow", { count: reviewComments.length })}
+            {t("diffSendCommentsNow", { count: reviewComments.length })}
           </button>
         </div>
       )}
@@ -766,6 +692,7 @@ export const ChangesPane: React.FC = () => {
           <span className="truncate">{hunkDiscardError}</span>
           <button
             type="button"
+            aria-label={t("a11y.dismissError")}
             onClick={() => setHunkDiscardError(null)}
             className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"
           >
@@ -791,7 +718,7 @@ export const ChangesPane: React.FC = () => {
             <div className="flex h-full flex-col items-center justify-center p-6 text-center font-sans">
               <CheckCircle2 className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/85" />
               <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-                {translate(locale, "diffNoChanges")}
+                {t("diffNoChanges")}
               </p>
               <button
                 type="button"
@@ -799,12 +726,12 @@ export const ChangesPane: React.FC = () => {
                 className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
                 <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
-                <span>{isZh ? "刷新变更" : "Refresh"}</span>
+                <span>{t("ccs.changes.refreshChanges")}</span>
               </button>
             </div>
           ) : processedFiles.length === 0 ? (
             <div className="p-6 text-center font-sans text-[12px] text-[var(--text-muted)]">
-              {isZh ? "没有匹配的变更行" : "No matching diff changes"}
+              {t("ccs.changes.noMatches")}
             </div>
           ) : (
             processedFiles.map((file) => {
@@ -851,9 +778,7 @@ export const ChangesPane: React.FC = () => {
                           data-testid={`diff-auto-collapsed-badge-${file.path}`}
                           className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--text-muted)]"
                         >
-                          {isZh
-                            ? `${countDiffFileLines(file)} 行 · 已默认折叠`
-                            : `${countDiffFileLines(file)} lines · collapsed`}
+                          {t("ccs.changes.collapsedLines", { count: countDiffFileLines(file) })}
                         </span>
                       )}
                       <span className="tabular-nums font-mono text-[10.5px]">
@@ -864,7 +789,8 @@ export const ChangesPane: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => void openFileEditor(file.path)}
-                          title={isZh ? "在编辑器中打开" : "Open in editor"}
+                          aria-label={t("a11y.openInEditor")}
+                          title={t("a11y.openInEditor")}
                           className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           <FilePenLine className="h-3 w-3" />
@@ -874,9 +800,16 @@ export const ChangesPane: React.FC = () => {
                   </div>
 
                   {!isCollapsed &&
-                    (file.binary ? (
+                    (isImageDiffFilePath(file.path) ? (
+                      <ImageDiffViewer
+                        cwd={cwd}
+                        file={file}
+                        locale={locale}
+                        onOpenLightbox={setLightboxImage}
+                      />
+                    ) : file.binary ? (
                       <div className="p-4 text-[12px] text-[var(--text-muted)]">
-                        {translate(locale, "diffBinary")}
+                        {t("diffBinary")}
                       </div>
                     ) : (
                       <>
@@ -899,12 +832,12 @@ export const ChangesPane: React.FC = () => {
                                       onClick={() => void handleConfirmDiscardHunk(file.path, hunk)}
                                       className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20 disabled:opacity-50"
                                     >
-                                      {translate(locale, "diffDiscardHunkConfirm")}
+                                      {t("diffDiscardHunkConfirm")}
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => setConfirmDiscardHunkKey(null)}
-                                      aria-label={translate(locale, "diffCommentCancel")}
+                                      aria-label={t("diffCommentCancel")}
                                       className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                                     >
                                       <X className="h-3 w-3" />
@@ -916,11 +849,11 @@ export const ChangesPane: React.FC = () => {
                                     data-testid={`diff-hunk-discard-btn-${hunk.rawHunkIndex}`}
                                     disabled={isDiscardingHunk}
                                     onClick={() => setConfirmDiscardHunkKey(hunkKey)}
-                                    title={translate(locale, "diffDiscardHunk")}
+                                    title={t("diffDiscardHunk")}
                                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50"
                                   >
                                     <RotateCcw className="h-2.5 w-2.5" />
-                                    <span>{translate(locale, "diffDiscardHunk")}</span>
+                                    <span>{t("diffDiscardHunk")}</span>
                                   </button>
                                 )}
                               </div>
@@ -963,7 +896,8 @@ export const ChangesPane: React.FC = () => {
                                         onClick={() =>
                                           openDraftForLine(file.path, side, targetLine, line.content)
                                         }
-                                        title={translate(locale, "diffAddComment")}
+                                        aria-label={t("diffAddComment")}
+                                        title={t("diffAddComment")}
                                         className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 transition-opacity hover:bg-[var(--accent-soft)] group-hover:opacity-100"
                                       >
                                         <Plus className="h-3 w-3" />
@@ -1012,7 +946,8 @@ export const ChangesPane: React.FC = () => {
                                               row.left?.content ?? ""
                                             )
                                           }
-                                          title={translate(locale, "diffAddComment")}
+                                          aria-label={t("diffAddComment")}
+                                          title={t("diffAddComment")}
                                           className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
                                         >
                                           <Plus className="h-3 w-3" />
@@ -1050,7 +985,8 @@ export const ChangesPane: React.FC = () => {
                                               row.right?.content ?? ""
                                             )
                                           }
-                                          title={translate(locale, "diffAddComment")}
+                                          aria-label={t("diffAddComment")}
+                                          title={t("diffAddComment")}
                                           className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
                                         >
                                           <Plus className="h-3 w-3" />
@@ -1087,9 +1023,7 @@ export const ChangesPane: React.FC = () => {
                             className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]/75 px-3 py-2 font-sans text-[11.5px] text-[var(--text-secondary)]"
                           >
                             <span>
-                              {isZh
-                                ? `为保持渲染流畅，默认最多渲染 ${DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT} 行`
-                                : `Capped at ${DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT} lines for responsiveness`}
+                              {t("ccs.changes.cappedLines", { limit: DEFAULT_DIFF_FILE_RENDER_LINE_LIMIT })}
                             </span>
                             <button
                               type="button"
@@ -1099,9 +1033,10 @@ export const ChangesPane: React.FC = () => {
                               }
                               className="inline-flex items-center rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
                             >
-                              {isZh
-                                ? `已截断显示 ${limitedResult.renderedLines} / ${limitedResult.totalLines} 行 · 显示全部`
-                                : `Showing ${limitedResult.renderedLines} / ${limitedResult.totalLines} lines · Show all`}
+                              {t("ccs.changes.truncatedLines", {
+                                rendered: limitedResult.renderedLines,
+                                total: limitedResult.totalLines
+                              })}
                             </button>
                           </div>
                         )}
@@ -1113,6 +1048,14 @@ export const ChangesPane: React.FC = () => {
           )}
         </div>
       </div>
+      <ImageLightbox
+        open={Boolean(lightboxImage)}
+        src={lightboxImage?.src ?? null}
+        alt={lightboxImage?.alt}
+        caption={lightboxImage?.caption}
+        locale={locale}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 };

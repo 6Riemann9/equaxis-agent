@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeUiKit, ansiKit, STATUS_SYMBOLS, SEMANTIC_COLORS } from "../src/ui-kit.mjs";
+import { makeUiKit, ansiKit, STATUS_SYMBOLS, SEMANTIC_COLORS } from "../src/cli-terminal.mjs";
 
 test("exposes the unified status symbol set", () => {
   assert.deepEqual(STATUS_SYMBOLS, { ok: "✓", warn: "!", error: "✗", info: "›" });

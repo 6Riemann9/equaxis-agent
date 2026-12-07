@@ -2,16 +2,17 @@ import React from "react";
 import { Check, Lock, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
 import { PERMISSION_MODES, type PermissionMode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
-import { type Locale, translate } from "../../lib/i18n";
+import { createTranslator, type Locale, selectByLocale, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 /** 获取权限模式展示标签 */
 export function getPermissionLabel(mode: PermissionMode, locale: Locale): string {
+  const t = createTranslator(locale);
   switch (mode) {
     case "default":
-      return locale === "zh" ? "询问权限" : "Ask permissions";
+      return t("ccs.composer.permDefault");
     case "acceptEdits":
-      return locale === "zh" ? "接受编辑" : "Accept edits";
+      return t("ccs.composer.permAcceptEdits");
     case "plan":
       return "Plan mode";
     case "auto":
@@ -55,7 +56,7 @@ export const ComposerPermissionMenu: React.FC<{
   const permissionMode = useDesktopStore((s) => s.permissionMode);
   const settings = useDesktopStore((s) => s.settings);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const sandboxed = Boolean(bootstrap?.sandboxed);
 
   if (!open) return null;
@@ -68,7 +69,7 @@ export const ComposerPermissionMenu: React.FC<{
     >
       <div className="mb-1.5 flex items-center justify-between px-2 py-1">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {translate(locale, "permissionMode")}
+          {t("permissionMode")}
         </span>
         <div className="flex items-center gap-1.5">
           {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode) && (
@@ -83,7 +84,7 @@ export const ComposerPermissionMenu: React.FC<{
                 : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
             }`}
           >
-            {sandboxed ? translate(locale, "sandboxedBadge") : translate(locale, "hostBadge")}
+            {sandboxed ? t("sandboxedBadge") : t("hostBadge")}
           </span>
         </div>
       </div>
@@ -133,10 +134,8 @@ export const ComposerPermissionMenu: React.FC<{
                 </div>
                 <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
                   {bypassBlocked
-                    ? translate(locale, "sandboxOnlyBypass")
-                    : isZh
-                      ? meta.descriptionZh
-                      : meta.description}
+                    ? t("sandboxOnlyBypass")
+                    : selectByLocale(locale, meta.descriptionZh, meta.description)}
                 </p>
               </div>
             </button>
@@ -153,13 +152,14 @@ export const ComposerPermissionButton: React.FC<{
 }> = ({ onToggle }) => {
   const locale = useDesktopStore((s) => s.locale);
   const permissionMode = useDesktopStore((s) => s.permissionMode);
+  const t = useT(locale);
 
   return (
     <button
       type="button"
       data-testid="composer-perm-btn"
       onClick={onToggle}
-      title={`${translate(locale, "permissionMode")} (${translate(locale, "shiftTabHint")})`}
+      title={`${t("permissionMode")} (${t("shiftTabHint")})`}
       className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[12px] font-medium transition-colors ${
         permissionMode === "plan"
           ? "text-[var(--status-warn)] hover:bg-[var(--status-warn-soft)]"

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, Circle, Loader2, MinusCircle } from "lucide-react";
 import type { EquaxisTaskItem, EquaxisTaskStatus, SessionTaskGraph } from "@shared/protocol";
-import type { Locale } from "../lib/i18n";
+import { translate, useT, type I18nKey, type Locale } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { NerdChevronIcon } from "./NerdIcons";
 
@@ -27,39 +27,34 @@ export interface TodoProgressStats {
 
 const STATUS_META_MAP: Record<
   EquaxisTaskStatus,
-  { zh: string; en: string; badgeCls: string; Icon: React.FC<{ className?: string }>; iconCls: string }
+  { labelKey: I18nKey; badgeCls: string; Icon: React.FC<{ className?: string }>; iconCls: string }
 > = {
   in_progress: {
-    zh: "进行中",
-    en: "In Progress",
+    labelKey: "vm.todo.statusInProgress",
     badgeCls: "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)]",
     Icon: Loader2,
     iconCls: "h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-primary)]"
   },
   completed: {
-    zh: "已完成",
-    en: "Completed",
+    labelKey: "vm.todo.statusCompleted",
     badgeCls: "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]",
     Icon: CheckCircle2,
     iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]"
   },
   blocked: {
-    zh: "已阻塞",
-    en: "Blocked",
+    labelKey: "vm.todo.statusBlocked",
     badgeCls: "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn)]",
     Icon: AlertTriangle,
     iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]"
   },
   cancelled: {
-    zh: "已取消",
-    en: "Cancelled",
+    labelKey: "vm.todo.statusCancelled",
     badgeCls: "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]",
     Icon: MinusCircle,
     iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
   },
   pending: {
-    zh: "待开始",
-    en: "Pending",
+    labelKey: "vm.todo.statusPending",
     badgeCls: "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]",
     Icon: Circle,
     iconCls: "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
@@ -83,7 +78,7 @@ export function computeTodoProgressStats(graph: SessionTaskGraph, locale: Locale
     nextPendingItem?.title ||
     blockedItem?.title ||
     graph.objective?.trim() ||
-    (locale === "zh" ? "全部任务已完成" : "All tasks completed");
+    translate(locale, "vm.todo.allCompleted");
 
   return {
     completed,
@@ -113,6 +108,7 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
   const taskGraphsBySession = useDesktopStore((s) => s.taskGraphsBySession);
 
   const locale = localeProp ?? storeLocale;
+  const t = useT(locale);
   const targetSessionId = sessionId === undefined ? activeSessionId : sessionId;
   const graph =
     graphProp !== undefined
@@ -133,7 +129,6 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
 
   if (!graph || !Array.isArray(graph.items) || graph.items.length === 0) return null;
 
-  const isZh = locale === "zh";
   const stats = computeTodoProgressStats(graph, locale);
   const allCompleted = stats.total > 0 && stats.completed === stats.total;
   const dotCls = stats.hasInProgress
@@ -159,7 +154,7 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span data-testid="todo-progress-pulse-dot" className={`h-2 w-2 shrink-0 rounded-full ${dotCls}`} />
           <span className="shrink-0 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-            {isZh ? "任务" : "Tasks"}
+            {t("vm.todo.tasks")}
           </span>
           <span data-testid="todo-progress-summary" className="truncate font-medium text-[var(--text-primary)]">
             {stats.activeLabel}
@@ -216,7 +211,7 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
                             )}
                             {item.blockedBy.length > 0 && (
                               <span data-testid={`todo-deps-${item.id}`} className="inline-flex flex-wrap items-center gap-1 text-[var(--text-muted)]">
-                                <span>{isZh ? "前置:" : "Depends on:"}</span>
+                                <span>{t("vm.todo.dependsOn")}</span>
                                 {item.blockedBy.map((depId) => {
                                   const dep = itemMap.get(depId);
                                   const depCls = dep?.status === "completed"
@@ -235,7 +230,7 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
                         {item.evidence && (
                           <details data-testid={`todo-evidence-${item.id}`} open={defaultEvidenceExpanded || undefined} className="mt-1.5 rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/80 px-2 py-1 text-[10.5px]">
                             <summary className="cursor-pointer select-none font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-                              {isZh ? "完成依据" : "Evidence"}
+                              {t("vm.todo.evidence")}
                             </summary>
                             <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[10.5px] leading-relaxed text-[var(--text-muted)]">
                               {item.evidence}
@@ -245,7 +240,7 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
                       </div>
                     </div>
                     <span data-testid={`todo-status-${item.id}`} className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${meta.badgeCls}`}>
-                      {isZh ? meta.zh : meta.en}
+                      {t(meta.labelKey)}
                     </span>
                   </div>
                 </li>

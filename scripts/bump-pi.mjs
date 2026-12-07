@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { loadExtensionContractManifest, satisfiesVersion } from "../src/extension-compat.mjs";
+import { isValidVersionRange, loadExtensionContractManifest, satisfiesVersion } from "../src/extension-compat.mjs";
 import {
   PI_ALIGNED_PACKAGES,
   assertPiPackageVersions,
@@ -16,6 +16,18 @@ const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org";
 const DEP_SECTIONS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const SEMVER_PARTS_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const INLINE_SEMVER_PATTERN =
+  "(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
+const PKG_CHAIN_PATTERN =
+  "`?(?:@earendil-works\\/)?pi-(?:coding-agent|ai|tui)`?(?:\\s*(?:\\/|、|及配套)\\s*`?(?:@earendil-works\\/)?pi-(?:coding-agent|ai|tui)`?)*";
+const DOC_BADGE_RE = new RegExp(`(pi%20kernel-)${INLINE_SEMVER_PATTERN}(-[0-9A-Za-z]+)`, "gi");
+const DOC_HTML_CODE_RE = new RegExp(
+  `(<code>(?:@earendil-works\\/)?pi-(?:coding-agent|ai|tui)<\\/code>\\s*<code>)${INLINE_SEMVER_PATTERN}(<\\/code>)`,
+  "g"
+);
+const DOC_PKG_VERSION_RE = new RegExp(`(${PKG_CHAIN_PATTERN}\\s+\`?)${INLINE_SEMVER_PATTERN}(\`?)`, "g");
+const DOC_CURRENT_PAREN_RE = new RegExp(`((?:当前|currently)\\s*\`?)${INLINE_SEMVER_PATTERN}(\`?)`, "gi");
+const DOC_PI_MENTION_RE = new RegExp(`(\\bPi(?:\\s+内核|\\s+核心内核|\\s+kernel)?\\s+\`?)${INLINE_SEMVER_PATTERN}(\`?)`, "gi");
 
 /**
  * 解析命令行参数，支持位置版本号与常见选项标志。
@@ -190,7 +202,189 @@ export async function fetchLatestAlignedPiVersion(options = {}) {
 }
 
 /**
- * 检查目标版本是否满足 `.pi/extensions/contracts.json` 声明的 `piRange` 并原子改写根 `package.json`。
+ * 为超出旧 `piRange` 的目标 Pi 版本平滑扩展 SemVer 兼容区间。
+ *
+ * @param {string} range
+ * @param {string} targetVersion
+ * @returns {string}
+ */
+export function expandPiRangeForVersion(range, targetVersion) {
+  const trimmed = String(range ?? "").trim();
+  if (!trimmed || trimmed === "*" || satisfiesVersion(targetVersion, trimmed)) {
+    return trimmed;
+  }
+  const parts = parseSemverParts(targetVersion);
+  const core = `${parts.major}.${parts.minor}.${parts.patch}`;
+  const nextUpper = parts.major > 0 ? `${parts.major + 1}.0.0` : `0.${parts.minor + 1}.0`;
+
+  const clauses = trimmed.split("||").map((part) => part.trim()).filter(Boolean);
+  if (clauses.length > 0) {
+    const lastClause = clauses[clauses.length - 1];
+    const upperMatch = /^(.*?\s+)<(\d+\.\d+\.\d+)$/.exec(lastClause);
+    if (upperMatch) {
+      const candidateClause = `${upperMatch[1]}<${nextUpper}`;
+      if (satisfiesVersion(core, candidateClause)) {
+        const candidate = [...clauses.slice(0, -1), candidateClause].join(" || ");
+        if (isValidVersionRange(candidate) && satisfiesVersion(core, candidate)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  const fallback = `${clauses.join(" || ")} || >=${core} <${nextUpper}`;
+  if (!isValidVersionRange(fallback) || !satisfiesVersion(core, fallback)) {
+    throw new Error(`Unable to expand piRange ${JSON.stringify(range)} for target ${targetVersion}`);
+  }
+  return fallback;
+}
+
+function syncExtensionContractsPiRange(resolvedRoot, targetVersion, options = {}) {
+  const contractsPath = path.join(resolvedRoot, ".pi", "extensions", "contracts.json");
+  if (!fs.existsSync(contractsPath)) {
+    return { changed: false, updatedContracts: 0, piRangeReplacements: [] };
+  }
+
+  const rawContracts = fs.readFileSync(contractsPath, "utf8");
+  const eol = rawContracts.includes("\r\n") ? "\r\n" : "\n";
+  const manifest = loadExtensionContractManifest(resolvedRoot, contractsPath);
+
+  if (!options.allowOutOfRange) {
+    if (manifest?.piRange && !satisfiesVersion(targetVersion, manifest.piRange)) {
+      throw new Error(
+        `Target Pi version ${targetVersion} violates .pi/extensions/contracts.json piRange (${manifest.piRange}); pass --allow-out-of-range to override`
+      );
+    }
+    for (const ext of manifest?.extensions ?? []) {
+      if (ext?.failureMode === "fatal" && ext?.piRange && !satisfiesVersion(targetVersion, ext.piRange)) {
+        throw new Error(
+          `Target Pi version ${targetVersion} violates .pi/extensions/contracts.json extension "${ext.id}" piRange (${ext.piRange}); pass --allow-out-of-range to override`
+        );
+      }
+    }
+    return { changed: false, updatedContracts: 0, piRangeReplacements: [] };
+  }
+
+  let updatedContracts = 0;
+  const rangeMap = new Map();
+
+  if (manifest?.piRange && !satisfiesVersion(targetVersion, manifest.piRange)) {
+    const prev = manifest.piRange;
+    const next = expandPiRangeForVersion(prev, targetVersion);
+    if (next !== prev) {
+      manifest.piRange = next;
+      rangeMap.set(prev, next);
+      updatedContracts += 1;
+    }
+  }
+
+  for (const ext of manifest?.extensions ?? []) {
+    if (ext?.piRange && !satisfiesVersion(targetVersion, ext.piRange)) {
+      const prev = ext.piRange;
+      const next = expandPiRangeForVersion(prev, targetVersion);
+      if (next !== prev) {
+        ext.piRange = next;
+        rangeMap.set(prev, next);
+        updatedContracts += 1;
+      }
+    }
+  }
+
+  const changed = updatedContracts > 0;
+  if (changed && !options.dryRun) {
+    const serialized = JSON.stringify(manifest, null, 2).replace(/\n/g, eol) + eol;
+    fs.writeFileSync(contractsPath, serialized, "utf8");
+  }
+
+  return {
+    changed,
+    updatedContracts,
+    piRangeReplacements: [...rangeMap.entries()].map(([from, to]) => ({ from, to }))
+  };
+}
+
+/**
+ * 在 Markdown 文档内容中精确更新 Pi 内核版本与可选 `piRange` 引用（不误伤 Equaxis/Node/Electron 版本号）。
+ *
+ * @param {string} content
+ * @param {string} targetVersion
+ * @param {{ piRangeReplacements?: Array<{ from: string; to: string }> }} [options]
+ */
+export function updatePiVersionInMarkdownContent(content, targetVersion, options = {}) {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const piRangeReplacements = options.piRangeReplacements ?? [];
+  const lines = content.split(/\r?\n/);
+
+  const updatedLines = lines.map((line) => {
+    let next = line
+      .replace(DOC_BADGE_RE, `$1${targetVersion}$2`)
+      .replace(DOC_HTML_CODE_RE, `$1${targetVersion}$2`)
+      .replace(DOC_PKG_VERSION_RE, `$1${targetVersion}$2`)
+      .replace(DOC_PI_MENTION_RE, `$1${targetVersion}$2`);
+
+    if (/(?:@earendil-works\/)?pi-(?:coding-agent|ai|tui)|check-pi-versions/.test(next)) {
+      next = next.replace(DOC_CURRENT_PAREN_RE, `$1${targetVersion}$2`);
+    }
+
+    if (piRangeReplacements.length > 0 && next.includes("piRange")) {
+      for (const { from, to } of piRangeReplacements) {
+        if (from && to && next.includes(from)) {
+          next = next.replaceAll(from, to);
+        }
+      }
+    }
+    return next;
+  });
+
+  return updatedLines.join(eol);
+}
+
+function collectPiDocFiles(resolvedRoot) {
+  const candidates = [];
+  for (const rootDoc of ["README.md", "README.zh-CN.md"]) {
+    const abs = path.join(resolvedRoot, rootDoc);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      candidates.push(abs);
+    }
+  }
+
+  const docsDir = path.join(resolvedRoot, "docs");
+  if (fs.existsSync(docsDir) && fs.statSync(docsDir).isDirectory()) {
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile() && entry.name.endsWith(".md")) {
+          candidates.push(full);
+        }
+      }
+    };
+    walk(docsDir);
+  }
+  return candidates;
+}
+
+function syncPiReferencesInDocs(resolvedRoot, targetVersion, options = {}) {
+  const updatedFiles = [];
+  for (const absPath of collectPiDocFiles(resolvedRoot)) {
+    const raw = fs.readFileSync(absPath, "utf8");
+    const next = updatePiVersionInMarkdownContent(raw, targetVersion, {
+      piRangeReplacements: options.piRangeReplacements
+    });
+    if (next !== raw) {
+      if (!options.dryRun) {
+        fs.writeFileSync(absPath, next, "utf8");
+      }
+      updatedFiles.push(path.relative(resolvedRoot, absPath).replace(/\\/g, "/"));
+    }
+  }
+  return updatedFiles;
+}
+
+/**
+ * 检查目标版本是否满足 `.pi/extensions/contracts.json` 声明的 `piRange` 并原子改写根 `package.json`、
+ * `.pi/extensions/contracts.json` 与 README/docs 中的 Pi 版本引用。
  *
  * @param {string} projectRoot
  * @param {string} targetVersion
@@ -201,15 +395,7 @@ export function applyPiVersionBumpToManifest(projectRoot, targetVersion, options
     throw new Error(`Target Pi version must be exact SemVer; got ${JSON.stringify(targetVersion)}`);
   }
   const resolvedRoot = path.resolve(projectRoot ?? defaultProjectRoot);
-  const contractsPath = path.join(resolvedRoot, ".pi", "extensions", "contracts.json");
-  if (!options.allowOutOfRange && fs.existsSync(contractsPath)) {
-    const manifest = loadExtensionContractManifest(resolvedRoot, contractsPath);
-    if (manifest?.piRange && !satisfiesVersion(targetVersion, manifest.piRange)) {
-      throw new Error(
-        `Target Pi version ${targetVersion} violates .pi/extensions/contracts.json piRange (${manifest.piRange}); pass --allow-out-of-range to override`
-      );
-    }
-  }
+  const contractsResult = syncExtensionContractsPiRange(resolvedRoot, targetVersion, options);
 
   const pkgPath = path.join(resolvedRoot, "package.json");
   if (!fs.existsSync(pkgPath)) {
@@ -242,13 +428,31 @@ export function applyPiVersionBumpToManifest(projectRoot, targetVersion, options
   }
 
   const currentVersion = previousVersions.size === 1 ? [...previousVersions][0] : [...previousVersions].join(", ");
-  const changed = updatedPackages.length > 0;
-  if (changed && !options.dryRun) {
+  const pkgChanged = updatedPackages.length > 0;
+  if (pkgChanged && !options.dryRun) {
     const serialized = JSON.stringify(pkgJson, null, 2).replace(/\n/g, eol) + eol;
     fs.writeFileSync(pkgPath, serialized, "utf8");
   }
 
-  return { currentVersion, targetVersion, changed, updatedPackages };
+  const updatedFiles = [];
+  if (pkgChanged) updatedFiles.push("package.json");
+  if (contractsResult.changed) updatedFiles.push(".pi/extensions/contracts.json");
+  updatedFiles.push(
+    ...syncPiReferencesInDocs(resolvedRoot, targetVersion, {
+      dryRun: options.dryRun,
+      piRangeReplacements: contractsResult.piRangeReplacements
+    })
+  );
+
+  const changed = pkgChanged || contractsResult.changed || updatedFiles.length > 0;
+  return {
+    currentVersion,
+    targetVersion,
+    changed,
+    updatedPackages,
+    updatedContracts: contractsResult.updatedContracts,
+    updatedFiles
+  };
 }
 
 function invokeNpm(projectRoot, args) {
@@ -306,7 +510,9 @@ export async function runBumpPi(options = {}) {
       changed: false,
       installed: false,
       verified: false,
-      updatedPackages: []
+      updatedPackages: [],
+      updatedContracts: 0,
+      updatedFiles: []
     };
   }
 
@@ -326,7 +532,9 @@ export async function runBumpPi(options = {}) {
       changed: bump.changed,
       installed: false,
       verified: false,
-      updatedPackages: bump.updatedPackages
+      updatedPackages: bump.updatedPackages,
+      updatedContracts: bump.updatedContracts,
+      updatedFiles: bump.updatedFiles
     };
   }
 
@@ -356,7 +564,9 @@ export async function runBumpPi(options = {}) {
     changed: bump.changed,
     installed,
     verified,
-    updatedPackages: bump.updatedPackages
+    updatedPackages: bump.updatedPackages,
+    updatedContracts: bump.updatedContracts,
+    updatedFiles: bump.updatedFiles
   };
 }
 

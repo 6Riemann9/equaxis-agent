@@ -30,6 +30,9 @@ const EXPECTED_DOMAINS = [
 
 const ELECTRON_LOCAL_CHANNELS = [
   "equaxis:windowAction",
+  "equaxis:windowOpenSession",
+  "equaxis:windowSetScope",
+  "equaxis:windowList",
   "equaxis:openExternal",
   "equaxis:openPath",
   "equaxis:systemFlashAttention",
@@ -44,6 +47,10 @@ const NON_RPC_API_MEMBERS = [
   "onAgentEvent",
   "onPreviewEvent",
   "onAppAction",
+  "onDeepLink",
+  "windowOpenSession",
+  "windowSetScope",
+  "windowList",
   "windowAction",
   "openExternal",
   "openPath",
@@ -488,8 +495,15 @@ test("renderer/lib/client.ts HTTP Bridge 与 DESKTOP_RPC_METHODS 一致且保留
   assert.equal(rpcRequests[0].url, "/api/rpc");
   assert.equal(rpcRequests[0].token, "test-bridge-token");
 
+  const OPTIONAL_ELECTRON_ONLY_MEMBERS = new Set([
+    "windowAction",
+    "onDeepLink",
+    "windowOpenSession",
+    "windowSetScope",
+    "windowList"
+  ]);
   for (const member of NON_RPC_API_MEMBERS) {
-    if (member === "windowAction") continue;
+    if (OPTIONAL_ELECTRON_ONLY_MEMBERS.has(member)) continue;
     assert.ok(member in bridgeClient, `client 缺少非 RPC 成员 ${member}`);
   }
 

@@ -1,4 +1,5 @@
 import type { DesktopVoiceSettings, VoiceSttProvider } from "../../shared/protocol";
+import { createTranslator, selectByLocale, type Locale } from "./i18n";
 
 export const DEFAULT_VOICE_SETTINGS: DesktopVoiceSettings = {
   enabled: true,
@@ -532,14 +533,19 @@ export const VOICE_API_KEY_ENV_PRESETS: readonly VoicePresetOption[] = [
   }
 ];
 
+function resolveVoiceLocale(localeOrIsZh: boolean | Locale): Locale {
+  if (localeOrIsZh === "en" || localeOrIsZh === false) return "en";
+  return "zh";
+}
+
 function mapPresetList(
   items: readonly VoicePresetOption[],
-  isZh: boolean
+  locale: Locale
 ): Array<{ value: string; label: string; description?: string }> {
   return items.map((item) => ({
     value: item.value,
-    label: isZh ? item.labelZh : item.labelEn,
-    description: isZh ? item.descriptionZh : item.descriptionEn
+    label: selectByLocale(locale, item.labelZh, item.labelEn),
+    description: selectByLocale(locale, item.descriptionZh, item.descriptionEn)
   }));
 }
 
@@ -578,18 +584,20 @@ export function detectCloudSttPresetId(endpoint: string | undefined): string {
  */
 export function getVoiceLanguageOptions(
   provider: VoiceSttProvider,
-  isZh: boolean
+  localeOrIsZh: boolean | Locale
 ): Array<{ value: string; label: string; description?: string }> {
+  const locale = resolveVoiceLocale(localeOrIsZh);
+  const t = createTranslator(locale);
   const filtered =
     provider === "browser-speech"
       ? VOICE_LANGUAGE_PRESETS.filter((item) => item.value !== "auto")
       : VOICE_LANGUAGE_PRESETS;
   return [
-    ...mapPresetList(filtered, isZh),
+    ...mapPresetList(filtered, locale),
     {
       value: VOICE_CUSTOM_OPTION,
-      label: isZh ? "自定义语言代码…" : "Custom language code…",
-      description: isZh ? "手动填写 BCP-47 / ISO 代码" : "Enter BCP-47 / ISO code manually"
+      label: t("ccs.voice.customLangLabel"),
+      description: t("ccs.voice.customLangDesc")
     }
   ];
 }
@@ -600,11 +608,13 @@ export function getVoiceLanguageOptions(
 export function getVoiceModelOptions(
   provider: VoiceSttProvider,
   cloudPresetId: string,
-  isZh: boolean
+  localeOrIsZh: boolean | Locale
 ): Array<{ value: string; label: string; description?: string }> {
   if (provider === "browser-speech") {
     return [];
   }
+  const locale = resolveVoiceLocale(localeOrIsZh);
+  const t = createTranslator(locale);
 
   let baseItems: VoicePresetOption[];
   if (provider === "local-whisper") {
@@ -627,11 +637,11 @@ export function getVoiceModelOptions(
   }
 
   return [
-    ...mapPresetList(baseItems, isZh),
+    ...mapPresetList(baseItems, locale),
     {
       value: VOICE_CUSTOM_OPTION,
-      label: isZh ? "自定义模型名称…" : "Custom model name…",
-      description: isZh ? "手动填写模型 ID 或本地权重路径" : "Enter a custom model ID manually"
+      label: t("ccs.voice.customModelLabel"),
+      description: t("ccs.voice.customModelDesc")
     }
   ];
 }
@@ -640,14 +650,16 @@ export function getVoiceModelOptions(
  * 生成本地 Whisper CLI 可执行命令下拉选项。
  */
 export function getLocalWhisperBinaryOptions(
-  isZh: boolean
+  localeOrIsZh: boolean | Locale
 ): Array<{ value: string; label: string; description?: string }> {
+  const locale = resolveVoiceLocale(localeOrIsZh);
+  const t = createTranslator(locale);
   return [
-    ...mapPresetList(LOCAL_WHISPER_BINARY_PRESETS, isZh),
+    ...mapPresetList(LOCAL_WHISPER_BINARY_PRESETS, locale),
     {
       value: VOICE_CUSTOM_OPTION,
-      label: isZh ? "自定义命令或绝对路径…" : "Custom binary or path…",
-      description: isZh ? "例如 C:\\tools\\whisper-cli.exe" : "e.g. /usr/local/bin/whisper-cli"
+      label: t("ccs.voice.customBinaryLabel"),
+      description: t("ccs.voice.customBinaryDesc")
     }
   ];
 }
@@ -656,18 +668,20 @@ export function getLocalWhisperBinaryOptions(
  * 生成云端 OpenAI 兼容服务商预设下拉选项。
  */
 export function getCloudSttPresetOptions(
-  isZh: boolean
+  localeOrIsZh: boolean | Locale
 ): Array<{ value: string; label: string; description?: string }> {
+  const locale = resolveVoiceLocale(localeOrIsZh);
+  const t = createTranslator(locale);
   return [
     ...CLOUD_STT_PROVIDER_PRESETS.map((preset) => ({
       value: preset.id,
-      label: isZh ? preset.labelZh : preset.labelEn,
-      description: isZh ? preset.descriptionZh : preset.descriptionEn
+      label: selectByLocale(locale, preset.labelZh, preset.labelEn),
+      description: selectByLocale(locale, preset.descriptionZh, preset.descriptionEn)
     })),
     {
       value: VOICE_CUSTOM_OPTION,
-      label: isZh ? "自定义 OpenAI 兼容端点…" : "Custom OpenAI-compatible endpoint…",
-      description: isZh ? "手动填写 HTTPS 或本机 loopback URL" : "Enter custom HTTPS or loopback URL"
+      label: t("ccs.voice.customEndpointLabel"),
+      description: t("ccs.voice.customEndpointDesc")
     }
   ];
 }
@@ -676,14 +690,16 @@ export function getCloudSttPresetOptions(
  * 生成云端 STT API Key 环境变量名下拉选项。
  */
 export function getVoiceApiKeyEnvOptions(
-  isZh: boolean
+  localeOrIsZh: boolean | Locale
 ): Array<{ value: string; label: string; description?: string }> {
+  const locale = resolveVoiceLocale(localeOrIsZh);
+  const t = createTranslator(locale);
   return [
-    ...mapPresetList(VOICE_API_KEY_ENV_PRESETS, isZh),
+    ...mapPresetList(VOICE_API_KEY_ENV_PRESETS, locale),
     {
       value: VOICE_CUSTOM_OPTION,
-      label: isZh ? "自定义环境变量名…" : "Custom env var name…",
-      description: isZh ? "仅保存变量名（如 MY_STT_KEY），严禁写明文密钥" : "Env var name only, never plaintext key"
+      label: t("ccs.voice.customEnvLabel"),
+      description: t("ccs.voice.customEnvDesc")
     }
   ];
 }

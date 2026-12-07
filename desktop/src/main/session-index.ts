@@ -778,7 +778,7 @@ export class SessionIndexStore {
         try {
           db.close();
         } catch {
-          // 忽略失败连接关闭异常
+          // catch-ok: SQLite 初始化失败回滚时尽力关闭半开连接句柄
         }
       }
       this.db = null;
@@ -849,7 +849,7 @@ export class SessionIndexStore {
     try {
       atomicWriteJsonFile(this.jsonFallbackPath, doc);
     } catch {
-      // 磁盘只读等异常场景仍保留内存索引，不阻断上层业务
+      // catch-ok: 磁盘只读等异常场景保留内存索引兜底，不阻断上层会话索引读写
     }
   }
 
@@ -871,7 +871,7 @@ export class SessionIndexStore {
       try {
         this.db.close();
       } catch {
-        // 忽略关闭异常
+        // catch-ok: 关闭索引库时尽力释放 SQLite 句柄
       }
       this.db = null;
     }
@@ -955,7 +955,7 @@ export class SessionIndexStore {
       try {
         this.db.exec("ROLLBACK");
       } catch {
-        // 忽略回滚失败
+        // catch-ok: 事务异常回滚时可能已由 SQLite 自动回滚，保留原始错误上抛
       }
       throw err;
     }
@@ -1284,24 +1284,28 @@ export class SessionIndexStore {
   }
 
   /**
-   * 基于 SQLite FTS5 trigram 或主表索引进行跨会话全文检索（支持多关键词、项目、时间范围与相关性排序）。
+   * 检索并返回评分排序且已截断的会话记录列表（消除外层调用的重复评分与多余克隆）。
    */
-  searchIndexedSessions(options: {
+  private searchIndexedSessionsRanked(options: {
     query: string;
     cwd?: string;
     fromMs?: number;
     toMs?: number;
     limit?: number;
-  }): IndexedSessionRecord[] {
+  }): Array<{ record: IndexedSessionRecord; score: number }> {
     this.assertOpen();
     const rawQuery = typeof options?.query === "string" ? options.query.trim() : "";
     if (!rawQuery) {
-      return this.listIndexedSessions({
+      const records = this.listIndexedSessions({
         cwd: options?.cwd,
         fromMs: options?.fromMs,
         toMs: options?.toMs,
         limit: options?.limit
       });
+      return records.map((record, i) => ({
+        record,
+        score: Math.max(1, records.length - i)
+      }));
     }
 
     const cwdTrimmed = options?.cwd?.trim();
@@ -1339,10 +1343,22 @@ export class SessionIndexStore {
       });
     }
 
-    const ranked = scoreAndRankIndexedRecords(candidates, rawQuery, toEpochMs).map((x) =>
-      cloneRecord(x.record)
-    );
-    return limit ? ranked.slice(0, limit) : ranked;
+    const ranked = scoreAndRankIndexedRecords(candidates, rawQuery, toEpochMs);
+    const limited = limit ? ranked.slice(0, limit) : ranked;
+    return limited.map((x) => ({ record: cloneRecord(x.record), score: x.score }));
+  }
+
+  /**
+   * 基于 SQLite FTS5 trigram 或主表索引进行跨会话全文检索（支持多关键词、项目、时间范围与相关性排序）。
+   */
+  searchIndexedSessions(options: {
+    query: string;
+    cwd?: string;
+    fromMs?: number;
+    toMs?: number;
+    limit?: number;
+  }): IndexedSessionRecord[] {
+    return this.searchIndexedSessionsRanked(options).map((x) => x.record);
   }
 
   /** 执行全文检索并为每条命中结果附带上下文摘要片段与命中字段标记 */
@@ -1359,11 +1375,7 @@ export class SessionIndexStore {
     score: number;
   }> {
     const rawQuery = typeof options?.query === "string" ? options.query.trim() : "";
-    const records = this.searchIndexedSessions(options);
-    const rankedWithScore = rawQuery
-      ? scoreAndRankIndexedRecords(records, rawQuery, toEpochMs)
-      : records.map((record, i) => ({ record, score: Math.max(1, records.length - i) }));
-    return rankedWithScore.map(({ record, score }) => {
+    return this.searchIndexedSessionsRanked(options).map(({ record, score }) => {
       const { snippet, matchedField } = extractMatchSnippet(record, rawQuery);
       return { record, snippet, matchedField, score };
     });

@@ -9,3 +9,5 @@ export * from "./teleport.mjs";
 export * from "./hooks-schema.mjs";
 export * from "./approval-events.mjs";
 export * from "./workspace-events.mjs";
+export * from "./pr-core.mjs";
+export * from "./ssh-core.mjs";

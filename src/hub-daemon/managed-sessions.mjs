@@ -33,11 +33,18 @@ export function createManagedSessionRegistry({
   eventBuffer,
   runtimeState,
   storage,
-  token, onSessionEvent, onSessionExit
+  token, onSessionEvent, onSessionExit, subscriberLock = null
 }) {
   const managedSessions = new Map();
   const startingSessions = new Map();
   const trackedChildPids = new Set();
+
+  const assertWriteLock = (sessionId, rawParams = {}) => {
+    if (!subscriberLock) return;
+    subscriberLock.assertWriteAllowed(sessionId, rawParams?.clientId, {
+      expectedLockEpoch: rawParams?.expectedLockEpoch ?? rawParams?.lockEpoch
+    });
+  };
 
   const summarizeManagedSession = (entry) => {
     syncSessionPendingApprovals(entry, storage, token);
@@ -530,6 +537,7 @@ export function createManagedSessionRegistry({
     if (typeof rawParams.message !== "string") {
       throw createHubError("message must be a string", "EINVAL", { statusCode: 400 });
     }
+    assertWriteLock(sessionId, rawParams);
     let entry = managedSessions.get(sessionId);
     if (!entry && rawParams.autoEnsure === true) {
       await ensureManagedSession(rawParams);
@@ -582,73 +590,33 @@ export function createManagedSessionRegistry({
     };
   };
 
-  const abortManagedSession = async (rawParams = {}) => {
-    const sessionId = sanitizeIdentifier(rawParams.sessionId);
-    if (!sessionId) {
-      throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
-    }
-    const entry = managedSessions.get(sessionId);
-    if (!entry) {
-      throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", {
-        statusCode: 404
-      });
-    }
-    await entry.backend.abort?.();
-    if (entry.isRunning) {
-      handleSessionEvent(entry, { sessionId, type: "status", isRunning: false });
-    }
-    return {
-      ok: true,
-      sessionId,
-      session: summarizeManagedSession(entry)
-    };
-  };
-
-  const setManagedSessionMode = async (rawParams = {}) => {
-    const sessionId = sanitizeIdentifier(rawParams.sessionId);
-    if (!sessionId) {
-      throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
-    }
-    const mode = normalizePermissionMode(
-      rawParams.mode ?? rawParams.permissionMode,
-      "",
-      isSandboxed
-    );
-    if (!mode) {
-      throw createHubError("mode is required", "EINVAL", { statusCode: 400 });
-    }
-    const entry = managedSessions.get(sessionId);
-    if (!entry) {
-      throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", {
-        statusCode: 404
-      });
-    }
-    await entry.backend.setMode?.(mode);
-    entry.permissionMode = mode;
-    return {
-      ok: true,
-      sessionId,
-      mode,
-      session: summarizeManagedSession(entry)
-    };
-  };
-
-  const requireManagedEntry = (rawSessionId) => {
+  const requireManagedEntry = (rawSessionId, rawParams = {}) => {
     const sessionId = sanitizeIdentifier(rawSessionId);
-    if (!sessionId) {
-      throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
-    }
+    if (!sessionId) throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
+    assertWriteLock(sessionId, rawParams);
     const entry = managedSessions.get(sessionId);
-    if (!entry) {
-      throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", {
-        statusCode: 404
-      });
-    }
+    if (!entry) throw createHubError(`Managed session not found: ${sessionId}`, "ESESSIONNOTFOUND", { statusCode: 404 });
     return { sessionId, entry };
   };
 
+  const abortManagedSession = async (rawParams = {}) => {
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
+    await entry.backend.abort?.();
+    if (entry.isRunning) handleSessionEvent(entry, { sessionId, type: "status", isRunning: false });
+    return { ok: true, sessionId, session: summarizeManagedSession(entry) };
+  };
+
+  const setManagedSessionMode = async (rawParams = {}) => {
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
+    const mode = normalizePermissionMode(rawParams.mode ?? rawParams.permissionMode, "", isSandboxed);
+    if (!mode) throw createHubError("mode is required", "EINVAL", { statusCode: 400 });
+    await entry.backend.setMode?.(mode);
+    entry.permissionMode = mode;
+    return { ok: true, sessionId, mode, session: summarizeManagedSession(entry) };
+  };
+
   const setManagedSessionModel = async (rawParams = {}) => {
-    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId);
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
     const provider = typeof rawParams.provider === "string" ? rawParams.provider.trim() : "";
     const modelId = typeof rawParams.modelId === "string" ? rawParams.modelId.trim() : "";
     if (!provider || !modelId) {
@@ -673,7 +641,7 @@ export function createManagedSessionRegistry({
   };
 
   const setManagedSessionThinkingLevel = async (rawParams = {}) => {
-    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId);
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
     const rawLevel = rawParams.level ?? rawParams.thinkingLevel;
     const level = typeof rawLevel === "string" ? rawLevel.trim() : "";
     if (!level) {
@@ -697,7 +665,7 @@ export function createManagedSessionRegistry({
   };
 
   const compactManagedSession = async (rawParams = {}) => {
-    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId);
+    const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
     if (typeof entry.backend?.compact !== "function") {
       throw createHubError("Managed session backend does not support compact", "ENOTSUP", {
         statusCode: 501
@@ -721,6 +689,7 @@ export function createManagedSessionRegistry({
     if (!sessionId) {
       throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
     }
+    assertWriteLock(sessionId, rawParams);
     const entry = managedSessions.get(sessionId);
     if (!entry) {
       return {
@@ -731,6 +700,7 @@ export function createManagedSessionRegistry({
       };
     }
     await stopManagedSessionEntry(entry, { forget: true });
+    subscriberLock?.clearSessionLock(sessionId);
     storage.appendLog("info", "managed_session_stopped", { sessionId }, token);
     return {
       ok: true,

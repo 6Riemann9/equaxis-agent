@@ -83,3 +83,23 @@ test("strips obsolete Python memory fields and migrates memory.backend=native to
   assert.equal(written.memory.defaultRoom, undefined);
   assert.equal(written.memory.requestTimeoutMs, undefined);
 });
+
+test("strips obsolete reliability.eval fields cleanly during config migration", (t) => {
+  const root = workspace(t);
+  const file = path.join(root, ".pi", "equaxis.json");
+  fs.writeFileSync(file, JSON.stringify({
+    schemaVersion: 1,
+    reliability: {
+      mode: "enforce",
+      eval: { cohort: "canary", versionId: "v99" }
+    }
+  }, null, 2));
+
+  const report = runConfigMigration({ projectRoot: root, dryRun: false });
+  assert.equal(report.changed, true);
+  assert.equal(report.written, true);
+  assert.ok(report.deprecatedRemoved.includes("reliability.eval"));
+
+  const written = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(written.reliability.eval, undefined);
+});

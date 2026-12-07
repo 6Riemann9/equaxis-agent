@@ -1,4 +1,10 @@
 import type { ProjectConfigData, ProjectEnvEntry, PermissionMode, ReliabilityMode, RuntimeProfileId, WorktreeLocationMode } from "@shared/protocol";
+import { createTranslator, type Locale } from "../../lib/i18n";
+
+function resolveProjectHelperLocale(localeOrIsZh: Locale | boolean): Locale {
+  if (localeOrIsZh === "zh" || localeOrIsZh === true) return "zh";
+  return "en";
+}
 
 export interface ProjectDraft {
   instructions: string;
@@ -58,19 +64,16 @@ export function formatFileSize(bytes: number): string {
 export function buildProjectModelOptions(
   config: ProjectConfigData | null,
   draftModelKey: string | undefined,
-  isZh: boolean
+  localeOrIsZh: Locale | boolean
 ): Array<{ value: string; label: string }> {
+  const t = createTranslator(resolveProjectHelperLocale(localeOrIsZh));
   const effectiveLabel =
     config?.effectiveDefaultProvider && config?.effectiveDefaultModel
       ? `${config.effectiveDefaultProvider} / ${config.effectiveDefaultModel}`
       : "";
   const followLabel = effectiveLabel
-    ? isZh
-      ? `跟随全局默认 (${effectiveLabel})`
-      : `Follow global default (${effectiveLabel})`
-    : isZh
-      ? "跟随全局默认模型"
-      : "Follow global default";
+    ? t("sx.project.followGlobalWithLabel", { label: effectiveLabel })
+    : t("sx.project.followGlobal");
 
   const opts: Array<{ value: string; label: string }> = [{ value: "", label: followLabel }];
   for (const m of config?.availableModels ?? []) {
@@ -83,7 +86,7 @@ export function buildProjectModelOptions(
     const { provider, model } = decodeModelKey(draftModelKey);
     opts.push({
       value: draftModelKey,
-      label: `${provider} / ${model} (${isZh ? "已配置" : "configured"})`
+      label: t("sx.project.modelConfigured", { provider, model })
     });
   }
   return opts;
@@ -95,13 +98,12 @@ export function buildProjectModelOptions(
 export function describeProjectModelSetting(
   config: ProjectConfigData | null,
   draftModelKey: string | undefined,
-  isZh: boolean
+  localeOrIsZh: Locale | boolean
 ): string {
+  const t = createTranslator(resolveProjectHelperLocale(localeOrIsZh));
   if (!draftModelKey && config?.effectiveDefaultProvider && config?.effectiveDefaultModel) {
     const label = `${config.effectiveDefaultProvider} / ${config.effectiveDefaultModel}`;
-    return isZh
-      ? `当前继承全局默认 (${label})；选择具体模型将写入 .pi/settings.json`
-      : `Inheriting global default (${label}); selecting a model writes .pi/settings.json`;
+    return t("sx.project.descInheritGlobal", { label });
   }
-  return isZh ? "写入 .pi/settings.json (defaultProvider / defaultModel)" : "Written to .pi/settings.json";
+  return t("sx.project.descWritten");
 }

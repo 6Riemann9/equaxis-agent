@@ -25,6 +25,8 @@ import {
   type DockSide,
   type SplitLayoutNode
 } from "../lib/split-layout";
+import { useFocusTrap } from "../lib/useFocusTrap";
+import { useT } from "../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
@@ -172,6 +174,7 @@ export const CodeWorkspace: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const dockMenuRef = useRef<HTMLDivElement>(null);
+  const dockPopoverRef = useRef<HTMLDivElement>(null);
   const paneElementRefs = useRef<Map<WorkspacePaneId, HTMLElement>>(new Map());
 
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
@@ -197,7 +200,7 @@ export const CodeWorkspace: React.FC = () => {
   resizeDragRef.current = resizeDrag;
   const hasResizeSession = resizeDrag !== null;
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const registerPaneElement = useCallback(
     (paneId: WorkspacePaneId) => (el: HTMLElement | null) => {
@@ -210,7 +213,7 @@ export const CodeWorkspace: React.FC = () => {
     []
   );
 
-  // 关闭单个窗格停靠位置菜单
+  // 关闭单个窗格停靠位置菜单（指针点击外部），Tab/Esc 与焦点归还交由 useFocusTrap 处理
   useEffect(() => {
     if (!dockMenuPane) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -218,18 +221,16 @@ export const CodeWorkspace: React.FC = () => {
         setDockMenuPane(null);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setDockMenuPane(null);
-      }
-    };
     document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [dockMenuPane]);
+
+  useFocusTrap(dockPopoverRef, {
+    active: dockMenuPane !== null,
+    onEscape: () => setDockMenuPane(null)
+  });
 
   // 横纵分屏条自由缩放（移动 >= 2px 再进入拖拽态，保证双击归中不被全屏遮罩拦截）
   useEffect(() => {
@@ -347,9 +348,7 @@ export const CodeWorkspace: React.FC = () => {
       activeSession.name ||
       activeSession.firstMessage ||
       activeSession.id.slice(0, 8)
-    : isZh
-      ? "新建会话"
-      : "New session";
+    : t("vm.workspace.newSession");
 
   const splitTitle = splitSession
     ? sessionMeta[splitSession.id]?.customName ||
@@ -403,7 +402,7 @@ export const CodeWorkspace: React.FC = () => {
                     active: false
                   });
                 }}
-                title={isZh ? "拖拽调节分屏宽度，双击恢复 50%" : "Drag to resize, double-click to reset"}
+                title={t("vm.workspace.splitCompareResizeTitle")}
                 className="group relative z-10 w-[1px] shrink-0 cursor-col-resize bg-[var(--border-subtle)] select-none"
               >
                 <div className="absolute inset-y-0 -left-[5px] -right-[5px] flex items-center justify-center">
@@ -523,7 +522,8 @@ export const CodeWorkspace: React.FC = () => {
                     onClick={() => setDockMenuPane(isDockMenuOpen ? null : paneId)}
                     aria-haspopup="menu"
                     aria-expanded={isDockMenuOpen}
-                    title={isZh ? "停靠位置、悬浮与布局操作" : "Pane layout & actions"}
+                    aria-label={t("a11y.paneLayoutActions")}
+                    title={t("a11y.paneLayoutActions")}
                     className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                       isDockMenuOpen
                         ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -535,23 +535,27 @@ export const CodeWorkspace: React.FC = () => {
 
                   {isDockMenuOpen && (
                     <div
-                      role="menu"
-                      aria-label={isZh ? "窗格操作" : "Pane actions"}
+                      ref={dockPopoverRef}
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label={t("a11y.paneActions")}
+                      data-testid={`pane-dock-dialog-${paneId}`}
                       className="absolute right-0 top-full z-50 mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
                       style={{ boxShadow: "var(--shadow-popover)" }}
                     >
+                      <div role="menu" aria-label={t("a11y.paneActions")}>
                       {isMultiPane && !isMax && (
                         <>
                           <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                            {isZh ? "移动到" : "Move to"}
+                            {t("vm.workspace.moveTo")}
                           </div>
                           <div className="grid grid-cols-4 gap-1 pb-1">
                             {(
                               [
-                                { side: "left" as const, zone: "root-left" as const, tip: isZh ? "移动到左侧" : "Move to left" },
-                                { side: "right" as const, zone: "root-right" as const, tip: isZh ? "移动到右侧" : "Move to right" },
-                                { side: "top" as const, zone: "root-top" as const, tip: isZh ? "移动到顶部" : "Move to top" },
-                                { side: "bottom" as const, zone: "root-bottom" as const, tip: isZh ? "移动到底部" : "Move to bottom" }
+                                { side: "left" as const, zone: "root-left" as const, tip: t("vm.workspace.moveToLeft") },
+                                { side: "right" as const, zone: "root-right" as const, tip: t("vm.workspace.moveToRight") },
+                                { side: "top" as const, zone: "root-top" as const, tip: t("vm.workspace.moveToTop") },
+                                { side: "bottom" as const, zone: "root-bottom" as const, tip: t("vm.workspace.moveToBottom") }
                               ] as const
                             ).map((opt) => {
                               const isActiveSide = activeDockSide === opt.side;
@@ -593,7 +597,7 @@ export const CodeWorkspace: React.FC = () => {
                           className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           {isMax ? <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
-                          <span>{isMax ? (isZh ? "还原窗格" : "Restore") : isZh ? "最大化窗格" : "Maximize"}</span>
+                          <span>{isMax ? t("vm.workspace.restore") : t("vm.workspace.maximize")}</span>
                         </button>
 
                         {paneId !== "chat" && !isMax && (
@@ -608,7 +612,7 @@ export const CodeWorkspace: React.FC = () => {
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
                             <PictureInPicture2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                            <span>{isZh ? "缩小为悬浮预览" : "Minimize preview"}</span>
+                            <span>{t("vm.workspace.minimizePreview")}</span>
                           </button>
                         )}
 
@@ -623,7 +627,7 @@ export const CodeWorkspace: React.FC = () => {
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
                             <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                            <span>{isZh ? "切换横/竖分屏" : "Toggle split axis"}</span>
+                            <span>{t("vm.workspace.toggleSplitAxis")}</span>
                           </button>
                         )}
 
@@ -638,9 +642,10 @@ export const CodeWorkspace: React.FC = () => {
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
                             <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                            <span>{isZh ? "重置分屏布局" : "Reset layout"}</span>
+                            <span>{t("vm.workspace.resetLayout")}</span>
                           </button>
                         )}
+                      </div>
                       </div>
                     </div>
                   )}
@@ -651,7 +656,8 @@ export const CodeWorkspace: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setMaximizedPane(null)}
-                  title={isZh ? "还原窗格" : "Restore pane"}
+                  aria-label={t("a11y.restorePane")}
+                  title={t("a11y.restorePane")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <Minimize2 className="h-3.5 w-3.5" />
@@ -662,7 +668,8 @@ export const CodeWorkspace: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => closePane(paneId)}
-                  title={isZh ? "关闭窗格" : "Close pane"}
+                  aria-label={t("a11y.closePane")}
+                  title={t("a11y.closePane")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -682,7 +689,7 @@ export const CodeWorkspace: React.FC = () => {
           <PaneErrorBoundary
             paneId={paneId}
             paneTitle={meta.title}
-            isZh={isZh}
+            locale={locale}
             resetKey={`${paneId}:${activeSessionId ?? ""}`}
           >
             <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
@@ -747,11 +754,7 @@ export const CodeWorkspace: React.FC = () => {
               active: false
             });
           }}
-          title={
-            isZh
-              ? "拖拽自由调整尺寸，双击恢复 50% / 50%"
-              : "Drag to resize freely, double-click to reset 50/50"
-          }
+          title={t("vm.workspace.splitterResizeTitle")}
           className={`group relative z-10 shrink-0 select-none bg-transparent ${
             isHorizontal ? "w-1.5 cursor-col-resize" : "h-1.5 cursor-row-resize"
           }`}
@@ -834,7 +837,8 @@ export const CodeWorkspace: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setSplitSessionId(null)}
-                title={isZh ? "退出分屏对比" : "Close split comparison"}
+                aria-label={t("a11y.closeSplitComparison")}
+                title={t("a11y.closeSplitComparison")}
                 className="ml-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-3 w-3" />
@@ -849,18 +853,18 @@ export const CodeWorkspace: React.FC = () => {
             <button
               type="button"
               onClick={() => togglePane("chat")}
-              title={isZh ? `存在 ${approvals.length} 项高危/沙箱提权待审批` : `${approvals.length} pending approval(s)`}
+              title={t("vm.workspace.pendingApprovalsTitle", { count: approvals.length })}
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2 text-[11px] font-medium text-[var(--status-warn)] hover:bg-[var(--status-warn)]/15"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
-              <span className="tabular-nums">{isZh ? `${approvals.length} 待审批` : `${approvals.length} pending`}</span>
+              <span className="tabular-nums">{t("vm.workspace.pendingApprovalsBadge", { count: approvals.length })}</span>
             </button>
           )}
           {hasDiffChanges && (
             <button
               type="button"
               onClick={() => togglePane("diff")}
-              title={isZh ? "查看代码变更 Diff" : "View Changes Diff"}
+              title={t("vm.workspace.viewChangesDiffTitle")}
               className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[11.5px] tabular-nums transition-all duration-150 active:scale-[0.95] ${
                 openPanes.includes("diff") ? "bg-[var(--bg-active)]" : "hover:bg-[var(--bg-hover)]"
               }`}
@@ -875,7 +879,7 @@ export const CodeWorkspace: React.FC = () => {
               type="button"
               data-testid="workspace-swarm-toggle-btn"
               onClick={() => togglePane("swarm")}
-              title={isZh ? "切换 Swarm 蜂巢看板" : "Toggle Swarm Hive UI"}
+              title={t("vm.workspace.toggleSwarmTitle")}
               className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-all duration-150 active:scale-[0.95] ${
                 openPanes.includes("swarm")
                   ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -895,7 +899,7 @@ export const CodeWorkspace: React.FC = () => {
           <WorkspaceRightMenu
             cwd={cwd}
             projectName={projectName}
-            isZh={isZh}
+            locale={locale}
             openPanes={openPanes}
             minimizedPanes={minimizedPanes}
             hasSecondaryOpen={hasSecondaryOpen}
