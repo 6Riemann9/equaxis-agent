@@ -48,6 +48,26 @@ export {
   normalizeMcpAppResourceCandidate
 } from "./mcp-apps/extract";
 
+export {
+  buildMcpAppActionResponseEnvelope,
+  createMcpAppActionBridge,
+  createMcpAppDevStateStore,
+  isAllowedBridgeOrigin,
+  type McpAppActionBridgeCode,
+  type McpAppActionBridgePolicy,
+  type McpAppActionBridgeResult,
+  type McpAppActionRequest,
+  type McpAppActionResponseEnvelope,
+  type McpAppActionTier,
+  type McpAppConfirmRequest,
+  type McpAppDevAppState,
+  type McpAppDevLogEntry,
+  type McpAppDevLogKind,
+  type McpAppDevStateStore,
+  type McpAppPolicyCheckResult,
+  type PostMessageTarget
+} from "./mcp-apps/action-bridge";
+
 export { BUILTIN_MCP_APP_SAMPLES } from "./mcp-app-samples";
 
 let builtinSamplesPromise: Promise<readonly McpAppSampleResource[]> | null = null;
