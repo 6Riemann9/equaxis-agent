@@ -8,8 +8,18 @@ import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/
 import { useIsSessionAborting } from "../lib/abort-state";
 import { formatApprovalSystemNoticeText } from "../lib/approval-display";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
+import {
+  buildMessageIndexToDisplayIndex,
+  groupMessagesIntoTurnItems,
+  type AssistantTurnGroup
+} from "../lib/chat-turn-groups";
 import { normalizeLocale, type Locale, useT } from "../lib/i18n";
-import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
+import {
+  canPauseAutoFollowOnUpwardWheel,
+  computeDistanceFromBottom,
+  computeNextAutoFollowState,
+  isNearBottom
+} from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
 import { createFallbackGreetingSeed, getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
@@ -18,6 +28,7 @@ import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { UserAvatar } from "./UserAvatar";
+import { AssistantTurnWorkFold } from "./chat/AssistantTurnWorkFold";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import {
   CopyMessageButton,
@@ -34,6 +45,7 @@ import {
 
 export const ChatMessageItem: React.FC<{
   message: ChatMessage;
+  turnGroup?: AssistantTurnGroup;
   locale: Locale;
   widthClass: string;
   defaultView: DefaultTranscriptView;
@@ -41,12 +53,14 @@ export const ChatMessageItem: React.FC<{
   userAvatar: string;
   highlightQuery?: string;
   isActiveFindMatch?: boolean;
+  activeHitMessageId?: string | null;
   activeFindSection?: ChatFindSection | null;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onRefinePlan: () => void;
 }> = React.memo(({
   message,
+  turnGroup,
   locale,
   widthClass,
   defaultView,
@@ -54,6 +68,7 @@ export const ChatMessageItem: React.FC<{
   userAvatar,
   highlightQuery = "",
   isActiveFindMatch = false,
+  activeHitMessageId = null,
   activeFindSection = null,
   onExecuteAuto,
   onExecuteStep,
@@ -98,6 +113,95 @@ export const ChatMessageItem: React.FC<{
           <MessageAttachmentsList attachments={message.attachments} />
         </div>
         {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
+      </div>
+    );
+  }
+
+  if (turnGroup) {
+    const headerMsg = turnGroup.lastMessage;
+    const displayModelLabel =
+      headerMsg.modelLabel || turnGroup.messages.find((m) => Boolean(m.modelLabel))?.modelLabel;
+    const copyText =
+      turnGroup.finalMessage?.text ?? (!turnGroup.hasProcess ? headerMsg.text : "");
+    const turnAborted = !turnGroup.isActive && Boolean(headerMsg.aborted);
+
+    return (
+      <div
+        data-find-active={isActiveFindMatch ? "true" : undefined}
+        className={`group mx-auto w-full ${widthClass} ${
+          isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
+        }`}
+      >
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 shrink-0 text-[var(--text-primary)]">
+            <EquaxisMark className="h-4.5 w-4.5" thinking={turnGroup.isActive} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
+                {displayModelLabel && (
+                  <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                    · {displayModelLabel}
+                  </span>
+                )}
+                {turnAborted && (
+                  <span
+                    data-testid="assistant-aborted-badge"
+                    className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
+                  >
+                    {t("messageAborted")}
+                  </span>
+                )}
+                {turnGroup.isActive && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--status-ok)]">
+                    <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+                    {t("ccs.chat.writing")}
+                  </span>
+                )}
+              </div>
+              <CopyMessageButton text={copyText} locale={locale} />
+            </div>
+
+            <AssistantTurnWorkFold
+              group={turnGroup}
+              locale={locale}
+              verbosity={verbosity}
+              defaultView={defaultView}
+              highlightQuery={highlightQuery}
+              activeHitMessageId={activeHitMessageId}
+              activeFindSection={activeFindSection}
+            />
+
+            {turnGroup.finalMessage?.text ? (
+              <ChatMarkdownContent
+                text={turnGroup.finalMessage.text}
+                highlightQuery={highlightQuery}
+                isActiveFindMatch={
+                  isActiveFindMatch &&
+                  activeFindSection === "text" &&
+                  (!activeHitMessageId || activeHitMessageId === turnGroup.finalMessage.id)
+                }
+              />
+            ) : (
+              turnGroup.isActive &&
+              !turnGroup.hasProcess && (
+                <div className="py-1 text-[13px] text-[var(--text-muted)]">
+                  {t("ccs.chat.streamingThinking")}
+                </div>
+              )
+            )}
+
+            {headerMsg.planPending && !turnGroup.isActive && (
+              <PlanConfirmCard
+                locale={locale}
+                onExecuteAuto={onExecuteAuto}
+                onExecuteStep={onExecuteStep}
+                onRefinePlan={onRefinePlan}
+              />
+            )}
+          </div>
+        </div>
       </div>
     );
   }
@@ -154,6 +258,23 @@ export const ChatMessageItem: React.FC<{
             />
           )}
 
+          {message.text ? (
+            <div className={message.tools && message.tools.length > 0 ? "mb-2.5" : undefined}>
+              <ChatMarkdownContent
+                text={message.text}
+                highlightQuery={highlightQuery}
+                isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
+              />
+            </div>
+          ) : (
+            message.streaming &&
+            !(message.tools && message.tools.length > 0) && (
+              <div className="py-1 text-[13px] text-[var(--text-muted)]">
+                {t("ccs.chat.streamingThinking")}
+              </div>
+            )
+          )}
+
           {message.tools && message.tools.length > 0 && (
             <div className="mb-3 space-y-0.5">
               {message.tools.map((tool) => (
@@ -166,20 +287,6 @@ export const ChatMessageItem: React.FC<{
                 />
               ))}
             </div>
-          )}
-
-          {message.text ? (
-            <ChatMarkdownContent
-              text={message.text}
-              highlightQuery={highlightQuery}
-              isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
-            />
-          ) : (
-            message.streaming && (
-              <div className="py-1 text-[13px] text-[var(--text-muted)]">
-                {t("ccs.chat.streamingThinking")}
-              </div>
-            )
           )}
 
           {message.planPending && !message.streaming && (
@@ -254,6 +361,14 @@ export const ChatModeView: React.FC = () => {
     () => (activeSessionId ? messagesBySession[activeSessionId] ?? [] : []),
     [activeSessionId, messagesBySession]
   );
+  const displayItems = useMemo(
+    () => groupMessagesIntoTurnItems(messages, { isSessionRunning: Boolean(activeSession?.isRunning) }),
+    [messages, activeSession?.isRunning]
+  );
+  const messageIndexToDisplayIndex = useMemo(
+    () => buildMessageIndexToDisplayIndex(displayItems),
+    [displayItems]
+  );
   const windowMeta = activeSessionId ? messageWindowBySession?.[activeSessionId] : undefined;
   const hasMoreBefore = Boolean(
     windowMeta && (windowMeta.hasMoreBefore || windowMeta.windowStart > 0)
@@ -261,14 +376,15 @@ export const ChatModeView: React.FC = () => {
   const loadingOlder = Boolean(windowMeta?.loadingOlder);
 
   const virtualizer = useVirtualizer({
-    count: messages.length,
+    count: displayItems.length,
     getScrollElement: () => scrollRef.current,
-    getItemKey: (index) => messages[index]?.id ?? index,
+    getItemKey: (index) => displayItems[index]?.id ?? index,
     estimateSize: () => 148,
     paddingStart: 32,
     paddingEnd: 32,
     overscan: 6
   });
+  const totalVirtualSize = virtualizer.getTotalSize();
 
   const find = useChatFindController({
     scopeId: "chat-mode",
@@ -277,6 +393,7 @@ export const ChatModeView: React.FC = () => {
     messages,
     paneRootRef,
     virtualizer,
+    resolveScrollIndex: (messageIndex) => messageIndexToDisplayIndex.get(messageIndex) ?? messageIndex,
     onBeforeProgrammaticScroll: () => {
       outerStickRef.current = false;
       outerProgrammaticRef.current = true;
@@ -297,7 +414,7 @@ export const ChatModeView: React.FC = () => {
     const el = scrollRef.current;
     if (!pending || !el) return;
 
-    const firstChanged = messages[0]?.id !== pending.firstMsgId;
+    const firstChanged = displayItems[0]?.id !== pending.firstMsgId;
     const heightIncreased = el.scrollHeight > pending.scrollHeight;
     if (!firstChanged && !heightIncreased) return;
 
@@ -310,9 +427,9 @@ export const ChatModeView: React.FC = () => {
     if (
       firstChanged &&
       pending.firstMsgId &&
-      (messages.length <= (pending.prevLength ?? 0) || !heightIncreased)
+      (displayItems.length <= (pending.prevLength ?? 0) || !heightIncreased)
     ) {
-      const anchorIndex = messages.findIndex((m) => m.id === pending.firstMsgId);
+      const anchorIndex = displayItems.findIndex((m) => m.id === pending.firstMsgId);
       if (anchorIndex > 0) {
         const anchorEntry = virtualizer.getOffsetForIndex(anchorIndex, "start");
         const firstEntry = virtualizer.getOffsetForIndex(0, "start");
@@ -327,16 +444,16 @@ export const ChatModeView: React.FC = () => {
     el.scrollTop = nextScrollTop;
     outerLastScrollTopRef.current = el.scrollTop;
     pendingAnchorRef.current = null;
-  }, [messages, virtualizer]);
+  }, [displayItems, virtualizer]);
 
   // 跟随流式输出滚动到底部
   useEffect(() => {
-    if (!outerStickRef.current || messages.length === 0) return;
+    if (!outerStickRef.current || displayItems.length === 0) return;
     const raf = window.requestAnimationFrame(() => {
       const el = scrollRef.current;
       if (!el || !outerStickRef.current) return;
       const vItems = virtualizer.getVirtualItems();
-      const lastRendered = vItems.some((item) => item.index === messages.length - 1);
+      const lastRendered = vItems.some((item) => item.index === displayItems.length - 1);
       if (lastRendered) {
         if (computeDistanceFromBottom(el) > 2) {
           outerProgrammaticRef.current = true;
@@ -345,11 +462,25 @@ export const ChatModeView: React.FC = () => {
         }
       } else {
         outerProgrammaticRef.current = true;
-        virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+        virtualizer.scrollToIndex(displayItems.length - 1, { align: "end" });
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [messages, scrollBottomTick, virtualizer]);
+  }, [displayItems, scrollBottomTick, virtualizer]);
+
+  // 内容折叠回缩到可视底部阈值内时自动恢复吸底状态，隐藏多余的「回到底部」悬浮按钮
+  useEffect(() => {
+    if (outerStickRef.current || windowMeta?.hasMoreAfter) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (!el || outerStickRef.current) return;
+      if (isNearBottom(el, 48)) {
+        outerStickRef.current = true;
+        setShowScrollBottom(false);
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [totalVirtualSize, displayItems.length, windowMeta?.hasMoreAfter]);
 
   const handleLoadOlder = useCallback(async () => {
     if (!activeSessionId || !hasMoreBefore || loadingOlder) return;
@@ -358,8 +489,8 @@ export const ChatModeView: React.FC = () => {
       pendingAnchorRef.current = {
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
-        firstMsgId: messages[0]?.id,
-        prevLength: messages.length
+        firstMsgId: displayItems[0]?.id,
+        prevLength: displayItems.length
       };
     }
     outerStickRef.current = false;
@@ -368,7 +499,7 @@ export const ChatModeView: React.FC = () => {
     if (res.loaded === 0 && pendingAnchorRef.current) {
       pendingAnchorRef.current = null;
     }
-  }, [activeSessionId, hasMoreBefore, loadingOlder, messages, loadOlderMessages]);
+  }, [activeSessionId, hasMoreBefore, loadingOlder, displayItems, loadOlderMessages]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -402,6 +533,8 @@ export const ChatModeView: React.FC = () => {
 
   const handleOuterWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
+      const el = scrollRef.current;
+      if (!el || !canPauseAutoFollowOnUpwardWheel(el, 48)) return;
       virtualizer.cancelScroll();
       outerProgrammaticRef.current = false;
       if (outerStickRef.current) {
@@ -417,9 +550,12 @@ export const ChatModeView: React.FC = () => {
     }
     outerStickRef.current = true;
     outerProgrammaticRef.current = true;
-    const latestLen = activeSessionId
-      ? (useDesktopStore.getState().messagesBySession[activeSessionId]?.length ?? messages.length)
-      : messages.length;
+    const latestMsgs = activeSessionId
+      ? (useDesktopStore.getState().messagesBySession[activeSessionId] ?? messages)
+      : messages;
+    const latestLen = groupMessagesIntoTurnItems(latestMsgs, {
+      isSessionRunning: Boolean(activeSession?.isRunning)
+    }).length;
     if (latestLen > 0) {
       virtualizer.scrollToIndex(latestLen - 1, { align: "end" });
     }
@@ -490,21 +626,31 @@ export const ChatModeView: React.FC = () => {
         />
         <div
           style={{
-            height: `${virtualizer.getTotalSize()}px`,
+            height: `${totalVirtualSize}px`,
             width: "100%",
             position: "relative"
           }}
         >
           {virtualizer.getVirtualItems().map((vRow) => {
-            const msg = messages[vRow.index];
-            const hasHit = Boolean(find.highlightQuery && findMatchesInMessages([msg], find.highlightQuery).length > 0);
-            const isActiveHit = Boolean(find.activeHit && find.activeHit.messageId === msg.id);
+            const item = displayItems[vRow.index];
+            if (!item) return null;
+            const rowMsg = item.kind === "assistant_turn" ? item.group.lastMessage : item.message;
+            const turnGroup = item.kind === "assistant_turn" ? item.group : undefined;
+            const hitMsgs = item.kind === "assistant_turn" ? item.group.messages : [item.message];
+            const hasHit = Boolean(find.highlightQuery && findMatchesInMessages(hitMsgs, find.highlightQuery).length > 0);
+            const activeHitId = find.activeHit?.messageId ?? null;
+            const isActiveHit = Boolean(
+              find.activeHit &&
+                (item.kind === "assistant_turn"
+                  ? item.group.memberMessageIds.includes(find.activeHit.messageId)
+                  : find.activeHit.messageId === item.message.id)
+            );
             return (
               <div
-                key={msg.id}
+                key={item.id}
                 data-index={vRow.index}
                 ref={virtualizer.measureElement}
-                className={vRow.index < messages.length - 1 ? "pb-7" : undefined}
+                className={vRow.index < displayItems.length - 1 ? "pb-7" : undefined}
                 style={{
                   position: "absolute",
                   top: 0,
@@ -514,7 +660,8 @@ export const ChatModeView: React.FC = () => {
                 }}
               >
                 <ChatMessageItem
-                  message={msg}
+                  message={rowMsg}
+                  turnGroup={turnGroup}
                   locale={locale}
                   widthClass={widthClass}
                   defaultView={defaultTranscriptView}
@@ -522,6 +669,7 @@ export const ChatModeView: React.FC = () => {
                   userAvatar={userAvatar}
                   highlightQuery={hasHit ? find.highlightQuery : ""}
                   isActiveFindMatch={isActiveHit}
+                  activeHitMessageId={isActiveHit ? activeHitId : null}
                   activeFindSection={isActiveHit ? find.activeHit?.section ?? null : null}
                   onExecuteAuto={async () => {
                     await setPermissionMode("acceptEdits");

@@ -17,6 +17,13 @@ export const enChatTools = {
   "chatTools.findOpenLabel": "Find in conversation",
   "chatTools.thinkingFollow": "Follow",
   "chatTools.thinkingChars": "{count} chars",
+  "chatTools.workedForLessThanSec": "Worked for <1s",
+  "chatTools.workedForSeconds": "Worked for {seconds}s",
+  "chatTools.workedForMinutes": "Worked for {minutes}m",
+  "chatTools.workedStepSummary": "{steps} steps",
+  "chatTools.workedStepToolSummary": "{steps} steps · {tools} tools",
+  "chatTools.workingInProgress": "Working…",
+  "chatTools.toggleWorkLog": "Toggle thinking and tool work log",
 
   // Image Lightbox
   "chatTools.lightboxTitle": "Image Preview",

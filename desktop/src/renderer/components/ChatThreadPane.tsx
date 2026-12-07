@@ -5,8 +5,18 @@ import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/
 import { useIsSessionAborting } from "../lib/abort-state";
 import { formatApprovalSystemNoticeText } from "../lib/approval-display";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
+import {
+  buildMessageIndexToDisplayIndex,
+  groupMessagesIntoTurnItems,
+  type AssistantTurnGroup
+} from "../lib/chat-turn-groups";
 import { translate } from "../lib/i18n";
-import { computeDistanceFromBottom, computeNextAutoFollowState } from "../lib/scroll-follow";
+import {
+  canPauseAutoFollowOnUpwardWheel,
+  computeDistanceFromBottom,
+  computeNextAutoFollowState,
+  isNearBottom
+} from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
 import { createFallbackGreetingSeed, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } from "../lib/swarm-sessions";
@@ -18,6 +28,7 @@ import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 import { PlanConfirmationCard } from "./PlanConfirmationCard";
+import { AssistantTurnWorkFold } from "./chat/AssistantTurnWorkFold";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import {
   CopyMessageButton,
@@ -46,12 +57,14 @@ export interface ChatThreadPaneProps {
 }
 export const MessageRow: React.FC<{
   message: ChatMessage;
+  turnGroup?: AssistantTurnGroup;
   verbosity: VerbosityMode;
   widthClass: string;
   defaultView: DefaultTranscriptView;
   userAvatar: string;
   highlightQuery?: string;
   isActiveFindMatch?: boolean;
+  activeHitMessageId?: string | null;
   activeFindSection?: ChatFindSection | null;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
@@ -59,12 +72,14 @@ export const MessageRow: React.FC<{
   onRefinePlan: () => void;
 }> = React.memo(({
   message,
+  turnGroup,
   verbosity,
   widthClass,
   defaultView,
   userAvatar,
   highlightQuery = "",
   isActiveFindMatch = false,
+  activeHitMessageId = null,
   activeFindSection = null,
   onExecuteAuto,
   onExecuteStep,
@@ -125,6 +140,110 @@ export const MessageRow: React.FC<{
           )}
         </div>
         {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
+      </div>
+    );
+  }
+
+  if (turnGroup) {
+    const headerMsg = turnGroup.lastMessage;
+    const displayModelLabel =
+      headerMsg.modelLabel || turnGroup.messages.find((m) => Boolean(m.modelLabel))?.modelLabel;
+    const copyText =
+      turnGroup.finalMessage?.text ?? (!turnGroup.hasProcess ? headerMsg.text : "");
+    const allTools = turnGroup.messages.flatMap((m) => m.tools ?? []);
+    const hasRunningTool = allTools.some((t) => t.status === "running");
+    const hasFinalText = Boolean(turnGroup.finalMessage?.text?.trim());
+    const turnAborted = !turnGroup.isActive && Boolean(headerMsg.aborted);
+
+    return (
+      <div
+        data-find-active={isActiveFindMatch ? "true" : undefined}
+        className={`group mx-auto w-full ${widthClass} py-3.5 ${
+          isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
+        }`}
+      >
+        <div className="mb-2.5 flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-2">
+            <EquaxisMark className="h-4.5 w-4.5 shrink-0" thinking={turnGroup.isActive} />
+            <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
+            {displayModelLabel && (
+              <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                · {displayModelLabel}
+              </span>
+            )}
+            {turnAborted && (
+              <span
+                data-testid="assistant-aborted-badge"
+                className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
+              >
+                {translate(locale, "messageAborted")}
+              </span>
+            )}
+            {turnGroup.isActive && (
+              <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--status-ok)]">
+                <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+                {hasRunningTool
+                  ? locale === "zh"
+                    ? "执行工具中"
+                    : "Running tool"
+                  : hasFinalText
+                    ? locale === "zh"
+                      ? "生成中"
+                      : "Generating"
+                    : locale === "zh"
+                      ? "生成中"
+                      : "Generating"}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <CopyMessageButton text={copyText} isZh={locale === "zh"} />
+            <span className="tabular-nums font-mono text-[10px]">
+              {new Date(headerMsg.timestamp).toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit"
+              })}
+            </span>
+          </div>
+        </div>
+
+        <AssistantTurnWorkFold
+          group={turnGroup}
+          locale={locale}
+          verbosity={verbosity}
+          defaultView={defaultView}
+          highlightQuery={highlightQuery}
+          activeHitMessageId={activeHitMessageId}
+          activeFindSection={activeFindSection}
+        />
+
+        {turnGroup.finalMessage?.text && (
+          <ChatMarkdownContent
+            text={turnGroup.finalMessage.text}
+            highlightQuery={highlightQuery}
+            isActiveFindMatch={
+              isActiveFindMatch &&
+              activeFindSection === "text" &&
+              (!activeHitMessageId || activeHitMessageId === turnGroup.finalMessage.id)
+            }
+          />
+        )}
+
+        {allTools.some((t) => isSwarmToolName(t.name)) && (
+          <SwarmMessageActionBanner tools={allTools} isZh={locale === "zh"} />
+        )}
+
+        {headerMsg.planPending && !turnGroup.isActive && (
+          <PlanConfirmationCard
+            locale={locale}
+            onExecuteAuto={onExecuteAuto}
+            onExecuteStep={onExecuteStep}
+            onExecuteSwarm={onExecuteSwarm}
+            onRefinePlan={onRefinePlan}
+          />
+        )}
       </div>
     );
   }
@@ -194,22 +313,40 @@ export const MessageRow: React.FC<{
       </div>
 
       {collapseDetails && (hasThinking || toolCount > 0) ? (
-        <button
-          type="button"
-          onClick={() => setSummaryExpanded(true)}
-          className="mb-2.5 inline-flex items-center gap-2 rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <NerdChevronIcon direction="right" className="h-3 w-3 text-[var(--accent-primary)]" />
-          <span>
-            {locale === "zh"
-              ? `精简视图：已折叠 ${hasThinking ? "推理过程" : ""}${
-                  hasThinking && toolCount > 0 ? " 与 " : ""
-                }${toolCount > 0 ? `${toolCount} 个工具调用` : ""}`
-              : `Summary: collapsed ${hasThinking ? "thinking" : ""}${
-                  hasThinking && toolCount > 0 ? " & " : ""
-                }${toolCount > 0 ? `${toolCount} tool calls` : ""}`}
-          </span>
-        </button>
+        <>
+          {toolCount > 0 && message.text && (
+            <div className="mb-2.5">
+              <ChatMarkdownContent
+                text={message.text}
+                highlightQuery={highlightQuery}
+                isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
+              />
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setSummaryExpanded(true)}
+            className="mb-2.5 inline-flex items-center gap-2 rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <NerdChevronIcon direction="right" className="h-3 w-3 text-[var(--accent-primary)]" />
+            <span>
+              {locale === "zh"
+                ? `精简视图：已折叠 ${hasThinking ? "推理过程" : ""}${
+                    hasThinking && toolCount > 0 ? " 与 " : ""
+                  }${toolCount > 0 ? `${toolCount} 个工具调用` : ""}`
+                : `Summary: collapsed ${hasThinking ? "thinking" : ""}${
+                    hasThinking && toolCount > 0 ? " & " : ""
+                  }${toolCount > 0 ? `${toolCount} tool calls` : ""}`}
+            </span>
+          </button>
+          {toolCount === 0 && message.text && (
+            <ChatMarkdownContent
+              text={message.text}
+              highlightQuery={highlightQuery}
+              isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
+            />
+          )}
+        </>
       ) : (
         <>
           {verbosity === "summary" && summaryExpanded && (hasThinking || toolCount > 0) && (
@@ -234,6 +371,16 @@ export const MessageRow: React.FC<{
             />
           )}
 
+          {message.text && (
+            <div className={toolCount > 0 ? "mb-2.5" : undefined}>
+              <ChatMarkdownContent
+                text={message.text}
+                highlightQuery={highlightQuery}
+                isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
+              />
+            </div>
+          )}
+
           {message.tools && message.tools.length > 0 && (
             <div className="mb-3 space-y-0.5">
               {message.tools.map((tool) => (
@@ -248,14 +395,6 @@ export const MessageRow: React.FC<{
             </div>
           )}
         </>
-      )}
-
-      {message.text && (
-        <ChatMarkdownContent
-          text={message.text}
-          highlightQuery={highlightQuery}
-          isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
-        />
       )}
 
       {message.tools?.some((t) => isSwarmToolName(t.name)) && (
@@ -328,6 +467,14 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     () => (targetSessionId ? messagesBySession[targetSessionId] ?? [] : []),
     [targetSessionId, messagesBySession]
   );
+  const displayItems = useMemo(
+    () => groupMessagesIntoTurnItems(messages, { isSessionRunning: Boolean(targetSession?.isRunning) }),
+    [messages, targetSession?.isRunning]
+  );
+  const messageIndexToDisplayIndex = useMemo(
+    () => buildMessageIndexToDisplayIndex(displayItems),
+    [displayItems]
+  );
 
   const paneRootRef = useRef<HTMLElement>(null);
   const scrollParentRef = useRef<HTMLDivElement>(null);
@@ -358,14 +505,15 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   } | null>(null);
 
   const virtualizer = useVirtualizer({
-    count: messages.length,
+    count: displayItems.length,
     getScrollElement: () => scrollParentRef.current,
-    getItemKey: (index) => messages[index]?.id ?? index,
+    getItemKey: (index) => displayItems[index]?.id ?? index,
     estimateSize: () => 148,
     paddingStart: 16,
     paddingEnd: 16,
     overscan: 6
   });
+  const totalVirtualSize = virtualizer.getTotalSize();
 
   const find = useChatFindController({
     scopeId: isSplitCompare ? "code-split" : "code-primary",
@@ -374,6 +522,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     messages,
     paneRootRef,
     virtualizer,
+    resolveScrollIndex: (messageIndex) => messageIndexToDisplayIndex.get(messageIndex) ?? messageIndex,
     onBeforeProgrammaticScroll: () => {
       outerStickRef.current = false;
       outerProgrammaticRef.current = true;
@@ -394,7 +543,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     const el = scrollParentRef.current;
     if (!pending || !el) return;
 
-    const firstChanged = messages[0]?.id !== pending.firstMsgId;
+    const firstChanged = displayItems[0]?.id !== pending.firstMsgId;
     const heightIncreased = el.scrollHeight > pending.scrollHeight;
     if (!firstChanged && !heightIncreased) return;
 
@@ -407,9 +556,9 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     if (
       firstChanged &&
       pending.firstMsgId &&
-      (messages.length <= (pending.prevLength ?? 0) || !heightIncreased)
+      (displayItems.length <= (pending.prevLength ?? 0) || !heightIncreased)
     ) {
-      const anchorIndex = messages.findIndex((m) => m.id === pending.firstMsgId);
+      const anchorIndex = displayItems.findIndex((m) => m.id === pending.firstMsgId);
       if (anchorIndex > 0) {
         const anchorEntry = virtualizer.getOffsetForIndex(anchorIndex, "start");
         const firstEntry = virtualizer.getOffsetForIndex(0, "start");
@@ -424,15 +573,15 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     el.scrollTop = nextScrollTop;
     outerLastScrollTopRef.current = el.scrollTop;
     pendingAnchorRef.current = null;
-  }, [messages, virtualizer]);
+  }, [displayItems, virtualizer]);
 
   useEffect(() => {
-    if (!outerStickRef.current || messages.length === 0) return;
+    if (!outerStickRef.current || displayItems.length === 0) return;
     const raf = window.requestAnimationFrame(() => {
       const el = scrollParentRef.current;
       if (!el || !outerStickRef.current) return;
       const vItems = virtualizer.getVirtualItems();
-      const lastRendered = vItems.some((item) => item.index === messages.length - 1);
+      const lastRendered = vItems.some((item) => item.index === displayItems.length - 1);
       if (lastRendered) {
         const dist = computeDistanceFromBottom(el);
         if (dist > 2) {
@@ -442,11 +591,25 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         }
       } else {
         outerProgrammaticRef.current = true;
-        virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+        virtualizer.scrollToIndex(displayItems.length - 1, { align: "end" });
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [messages, scrollBottomTick, virtualizer]);
+  }, [displayItems, scrollBottomTick, virtualizer]);
+
+  // 内容折叠回缩到可视底部阈值内时自动恢复吸底状态，隐藏多余的「回到底部」悬浮按钮
+  useEffect(() => {
+    if (outerStickRef.current || windowMeta?.hasMoreAfter) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = scrollParentRef.current;
+      if (!el || outerStickRef.current) return;
+      if (isNearBottom(el, 48)) {
+        outerStickRef.current = true;
+        setStickToBottom(true);
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [totalVirtualSize, displayItems.length, windowMeta?.hasMoreAfter]);
 
   const handleLoadOlder = useCallback(async () => {
     if (!targetSessionId || !hasMoreBefore || loadingOlder) return;
@@ -455,8 +618,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       pendingAnchorRef.current = {
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
-        firstMsgId: messages[0]?.id,
-        prevLength: messages.length
+        firstMsgId: displayItems[0]?.id,
+        prevLength: displayItems.length
       };
     }
     outerStickRef.current = false;
@@ -465,7 +628,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     if (res.loaded === 0 && pendingAnchorRef.current) {
       pendingAnchorRef.current = null;
     }
-  }, [targetSessionId, hasMoreBefore, loadingOlder, messages, loadOlderMessages]);
+  }, [targetSessionId, hasMoreBefore, loadingOlder, displayItems, loadOlderMessages]);
 
   const handleScroll = () => {
     const el = scrollParentRef.current;
@@ -499,6 +662,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
 
   const handleOuterWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
+      const el = scrollParentRef.current;
+      if (!el || !canPauseAutoFollowOnUpwardWheel(el, 48)) return;
       virtualizer.cancelScroll();
       outerProgrammaticRef.current = false;
       if (outerStickRef.current) {
@@ -525,18 +690,22 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       await loadLatestMessagesWindow(targetSessionId);
     }
     enableOuterStick();
-    const latestLen = targetSessionId
-      ? (useDesktopStore.getState().messagesBySession[targetSessionId]?.length ?? messages.length)
-      : messages.length;
+    const latestMsgs = targetSessionId
+      ? (useDesktopStore.getState().messagesBySession[targetSessionId] ?? messages)
+      : messages;
+    const latestLen = groupMessagesIntoTurnItems(latestMsgs, {
+      isSessionRunning: Boolean(targetSession?.isRunning)
+    }).length;
     if (latestLen > 0) {
       virtualizer.scrollToIndex(latestLen - 1, { align: "end" });
     }
   }, [
     targetSessionId,
+    targetSession?.isRunning,
     windowMeta?.hasMoreAfter,
     loadLatestMessagesWindow,
     enableOuterStick,
-    messages.length,
+    messages,
     virtualizer
   ]);
 
@@ -699,18 +868,28 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             />
             <div
               style={{
-                height: `${virtualizer.getTotalSize()}px`,
+                height: `${totalVirtualSize}px`,
                 width: "100%",
                 position: "relative"
               }}
             >
               {virtualizer.getVirtualItems().map((vRow) => {
-                const msg = messages[vRow.index];
-                const hasHit = Boolean(find.highlightQuery && findMatchesInMessages([msg], find.highlightQuery).length > 0);
-                const isActiveHit = Boolean(find.activeHit && find.activeHit.messageId === msg.id);
+                const item = displayItems[vRow.index];
+                if (!item) return null;
+                const rowMsg = item.kind === "assistant_turn" ? item.group.lastMessage : item.message;
+                const turnGroup = item.kind === "assistant_turn" ? item.group : undefined;
+                const hitMsgs = item.kind === "assistant_turn" ? item.group.messages : [item.message];
+                const hasHit = Boolean(find.highlightQuery && findMatchesInMessages(hitMsgs, find.highlightQuery).length > 0);
+                const activeHitId = find.activeHit?.messageId ?? null;
+                const isActiveHit = Boolean(
+                  find.activeHit &&
+                    (item.kind === "assistant_turn"
+                      ? item.group.memberMessageIds.includes(find.activeHit.messageId)
+                      : find.activeHit.messageId === item.message.id)
+                );
                 return (
                   <div
-                    key={msg.id}
+                    key={item.id}
                     data-index={vRow.index}
                     ref={virtualizer.measureElement}
                     style={{
@@ -722,13 +901,15 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                     }}
                   >
                     <MessageRow
-                      message={msg}
+                      message={rowMsg}
+                      turnGroup={turnGroup}
                       verbosity={verbosity}
                       widthClass={widthClass}
                       defaultView={defaultTranscriptView}
                       userAvatar={userAvatar}
                       highlightQuery={hasHit ? find.highlightQuery : ""}
                       isActiveFindMatch={isActiveHit}
+                      activeHitMessageId={isActiveHit ? activeHitId : null}
                       activeFindSection={isActiveHit ? find.activeHit?.section ?? null : null}
                       onExecuteAuto={handleExecuteAuto}
                       onExecuteStep={handleExecuteStep}

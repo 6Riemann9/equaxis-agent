@@ -23,6 +23,17 @@ export function isNearBottom(metrics: ScrollMetrics, thresholdPx = 24): boolean 
 }
 
 /**
+ * 判断容器向上滚轮时是否允许退出自动跟底：
+ * 仅当内容实际溢出超过底部阈值时才允许退出，避免无滚动条或几乎无溢出的短页面误弹出「回到底部」。
+ */
+export function canPauseAutoFollowOnUpwardWheel(
+  metrics: ScrollMetrics,
+  thresholdPx = 48
+): boolean {
+  return metrics.scrollHeight - metrics.clientHeight > thresholdPx;
+}
+
+/**
  * 根据滚动事件指标与上一次位置，推导下一次自动跟底状态：
  * - 程序触发的跟随滚动（isProgrammatic）不改变既定跟随意图；
  * - 滚回底部阈值以内时自动恢复跟随；

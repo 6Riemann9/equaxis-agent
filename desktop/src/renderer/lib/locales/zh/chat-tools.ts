@@ -15,6 +15,13 @@ export const zhChatTools = {
   "chatTools.findOpenLabel": "对话内搜索",
   "chatTools.thinkingFollow": "跟随最新",
   "chatTools.thinkingChars": "{count} 字",
+  "chatTools.workedForLessThanSec": "已运行 < 1 秒",
+  "chatTools.workedForSeconds": "已运行 {seconds} 秒",
+  "chatTools.workedForMinutes": "已运行 {minutes} 分钟",
+  "chatTools.workedStepSummary": "共 {steps} 步",
+  "chatTools.workedStepToolSummary": "共 {steps} 步 · {tools} 次工具调用",
+  "chatTools.workingInProgress": "正在思考与执行…",
+  "chatTools.toggleWorkLog": "展开或收起思考与工具执行过程",
 
   // 图片 Lightbox
   "chatTools.lightboxTitle": "图片预览",
