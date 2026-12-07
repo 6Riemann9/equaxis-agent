@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { generateSpanId } from "#observability";
 import {
   EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
   createApprovalRequestEvent,
@@ -130,11 +131,16 @@ export async function waitForWebApproval(projectRoot, cfg, requestId, signal) {
   }
 }
 
-function syncWebApprovalDecisionSafe({ projectRoot, config, ctx, toolCallId, decision, trace }) {
+function syncWebApprovalDecisionSafe({ projectRoot, config, ctx, toolCallId, decision, trace, parentSpanId }) {
   try {
     writeWebApprovalDecision(projectRoot, config, toolCallId, decision);
   } catch (err) {
     trace(ctx, "web_approval_sync_failed", {
+      kind: "approval",
+      level: "warn",
+      status: "error",
+      spanId: generateSpanId(),
+      ...(parentSpanId ? { parentSpanId } : {}),
       toolCallId,
       decision,
       error: redactApprovalText(err instanceof Error ? err.message : String(err), 160)
@@ -158,15 +164,47 @@ export async function requestToolApproval({
 }) {
   const inputRecord = event.input && typeof event.input === "object" ? event.input : {};
   const sessionSignature = deriveApprovalRuleSignature(event.toolName, inputRecord);
+  const approvalStartedAt = performance.now();
+  const approvalSpanId = decision?.spanId || generateSpanId();
+  const parentSpanId = decision?.parentSpanId;
+  const traceId = decision?.traceId;
+  const elapsedMs = () => Math.max(0, Math.round(performance.now() - approvalStartedAt));
+  const emitApproval = (eventName, extra = {}) => {
+    trace(ctx, eventName, {
+      ...decision,
+      kind: "approval",
+      target: decision?.target ?? event.toolName,
+      ...(traceId ? { traceId } : {}),
+      spanId: approvalSpanId,
+      ...(parentSpanId ? { parentSpanId } : {}),
+      ...extra
+    });
+  };
+  const recordBlockedL1 = (reasonText) => {
+    recordL1GateDecision({
+      projectRoot,
+      traceDir: config.traceDir,
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      risk: classification.risk,
+      reason: reasonText,
+      config
+    });
+  };
 
   if (matchesSessionApprovalRule(state, sessionSignature)) {
     state.approvedCalls += 1;
-    trace(ctx, "approval_session_rule_matched", { ...decision, signature: sessionSignature });
+    emitApproval("approval_session_rule_matched", {
+      status: "ok",
+      phase: "executing",
+      durationMs: elapsedMs(),
+      signature: sessionSignature
+    });
     return { approved: true, sessionRuleApproved: true, signature: sessionSignature };
   }
 
   state.phase = "awaiting_approval";
-  trace(ctx, "approval_requested", decision);
+  emitApproval("approval_requested", { status: "ok", phase: "awaiting_approval" });
   updateStatus(ctx);
 
   const summary = formatApprovalSummary(event.toolName, inputRecord);
@@ -178,7 +216,13 @@ export async function requestToolApproval({
   try {
     webRequestId = writeWebApprovalRequest(projectRoot, config, event.toolCallId, event.toolName, summary, classification.reason);
   } catch (error) {
-    trace(ctx, "approval_queue_write_failed", { error: String(error) });
+    emitApproval("approval_queue_write_failed", {
+      level: "warn",
+      status: "error",
+      spanId: generateSpanId(),
+      parentSpanId: approvalSpanId,
+      error: String(error)
+    });
   }
 
   let approved = false;
@@ -193,7 +237,11 @@ export async function requestToolApproval({
     batchApproved = true;
     resolvedOutcome = "approved";
     resolvedReason = "Approved for remaining high-risk calls this turn";
-    trace(ctx, "approval_batched", decision);
+    emitApproval("approval_batched", {
+      status: "ok",
+      phase: "executing",
+      durationMs: elapsedMs()
+    });
   } else if (ctx.hasUI) {
     ctx.ui.notify(`${riskLabel}: ${classification.reason}\n\n${summary.slice(0, 1200)}`, "warning");
     const options = ["Approve this call", "Approve for this session", "Deny this call"];
@@ -245,7 +293,13 @@ export async function requestToolApproval({
       let choice;
       if (dialogTimeout > 0) {
         const timeoutPromise = new Promise((resolve) => {
-          timeoutTimer = setTimeout(() => { timedOut = true; selectPromise.catch(() => undefined); controller.abort(); resolve(undefined); }, dialogTimeout);
+          timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            selectPromise.catch(() => undefined);
+            // 先让 timeoutPromise 获胜退出 Promise.race，再触发 abort，避免同步 reject 监听器抢跑抛错
+            resolve(undefined);
+            controller.abort();
+          }, dialogTimeout);
         });
         choice = await Promise.race([selectPromise, timeoutPromise]);
       } else {
@@ -301,14 +355,20 @@ export async function requestToolApproval({
         resolvedReason = "Approval cancelled by user";
       }
     } catch (error) {
-      if (isTimeoutError(error) || timedOut) {
+      if (timedOut) {
+        approved = false;
         resolvedOutcome = "timeout";
-        resolvedReason = `Approval timed out after ${dialogTimeout}ms`;
+        resolvedReason = `Approval timed out after ${dialogTimeout}ms waiting for user decision`;
       } else {
-        resolvedOutcome = "cancelled";
-        resolvedReason = `Approval cancelled: ${error instanceof Error ? error.message : String(error)}`;
+        if (isTimeoutError(error)) {
+          resolvedOutcome = "timeout";
+          resolvedReason = `Approval timed out after ${dialogTimeout}ms`;
+        } else {
+          resolvedOutcome = "cancelled";
+          resolvedReason = `Approval cancelled: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        throw error;
       }
-      throw error;
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       ctx.signal?.removeEventListener?.("abort", forwardAbort);
@@ -327,7 +387,11 @@ export async function requestToolApproval({
             encodeStructuredApprovalStatus(resolvedEvent)
           );
         } catch (err) {
-          trace(ctx, "approval_resolved_status_failed", {
+          emitApproval("approval_resolved_status_failed", {
+            level: "warn",
+            status: "error",
+            spanId: generateSpanId(),
+            parentSpanId: approvalSpanId,
             toolCallId: event.toolCallId,
             error: redactApprovalText(err instanceof Error ? err.message : String(err), 160)
           });
@@ -344,12 +408,21 @@ export async function requestToolApproval({
           ctx,
           toolCallId: event.toolCallId,
           decision: "deny",
-          trace
+          trace,
+          parentSpanId: approvalSpanId
         });
       }
+      recordBlockedL1(`approval_denied_rephrase: ${resolvedReason || "Denied and rephrased"}`);
       state.blockedCalls += 1;
       state.phase = "planning";
-      trace(ctx, "approval_denied_rephrase", decision);
+      emitApproval("approval_denied_rephrase", {
+        level: "warn",
+        status: "blocked",
+        phase: "planning",
+        durationMs: elapsedMs(),
+        outcome: "denied",
+        reason: resolvedReason
+      });
       updateStatus(ctx);
       return {
         approved: false,
@@ -359,9 +432,18 @@ export async function requestToolApproval({
       };
     }
   } else if (!config.approval?.webQueue?.enabled) {
+    const noUiReason = "high-risk action has no approval UI";
+    recordBlockedL1(`tool_blocked: ${noUiReason}`);
     state.blockedCalls += 1;
     state.phase = "planning";
-    trace(ctx, "tool_blocked", { ...decision, reason: "high-risk action has no approval UI" });
+    emitApproval("tool_blocked", {
+      level: "warn",
+      status: "blocked",
+      phase: "planning",
+      durationMs: elapsedMs(),
+      outcome: "cancelled",
+      reason: noUiReason
+    });
     updateStatus(ctx);
     return {
       approved: false,
@@ -376,11 +458,18 @@ export async function requestToolApproval({
       state.phase = "planning";
       const isAborted = Boolean(ctx.signal?.aborted);
       const outcome = isAborted ? "cancelled" : "timeout";
-      trace(ctx, isAborted ? "approval_cancelled" : "tool_blocked", {
-        ...decision,
-        reason: isAborted
-          ? "Approval cancelled while waiting for web queue"
-          : `no web approval decision within ${webTimeout}ms`
+      const blockedEventName = isAborted ? "approval_cancelled" : "tool_blocked";
+      const blockedReason = isAborted
+        ? "Approval cancelled while waiting for web queue"
+        : `no web approval decision within ${webTimeout}ms`;
+      recordBlockedL1(`${blockedEventName}: ${blockedReason}`);
+      emitApproval(blockedEventName, {
+        level: "warn",
+        status: "blocked",
+        phase: "planning",
+        durationMs: elapsedMs(),
+        outcome,
+        reason: blockedReason
       });
       updateStatus(ctx);
       return {
@@ -406,7 +495,8 @@ export async function requestToolApproval({
       ctx,
       toolCallId: event.toolCallId,
       decision: approved ? "approve" : "deny",
-      trace
+      trace,
+      parentSpanId: approvalSpanId
     });
   }
 
@@ -414,7 +504,17 @@ export async function requestToolApproval({
     state.blockedCalls += 1;
     state.phase = "planning";
     if (resolvedOutcome === "timeout") {
-      trace(ctx, "approval_timeout", { ...decision, timeoutMs: dialogTimeout, reason: resolvedReason });
+      const timeoutReason = resolvedReason || `Approval timed out after ${dialogTimeout}ms`;
+      recordBlockedL1(`approval_timeout: ${timeoutReason}`);
+      emitApproval("approval_timeout", {
+        level: "warn",
+        status: "blocked",
+        phase: "planning",
+        durationMs: elapsedMs(),
+        outcome: "timeout",
+        timeoutMs: dialogTimeout,
+        reason: timeoutReason
+      });
       updateStatus(ctx);
       return {
         approved: false,
@@ -423,7 +523,16 @@ export async function requestToolApproval({
       };
     }
     if (resolvedOutcome === "cancelled") {
-      trace(ctx, "approval_cancelled", { ...decision, reason: resolvedReason });
+      const cancelReason = resolvedReason || "Approval cancelled";
+      recordBlockedL1(`approval_cancelled: ${cancelReason}`);
+      emitApproval("approval_cancelled", {
+        level: "warn",
+        status: "blocked",
+        phase: "planning",
+        durationMs: elapsedMs(),
+        outcome: "cancelled",
+        reason: cancelReason
+      });
       updateStatus(ctx);
       return {
         approved: false,
@@ -431,7 +540,16 @@ export async function requestToolApproval({
         block: { block: true, reason: `Reliability Harness: ${resolvedReason}` }
       };
     }
-    trace(ctx, "approval_denied", decision);
+    const denyReason = resolvedReason || `${riskLabel.toLowerCase()} action denied by user`;
+    recordBlockedL1(`approval_denied: ${denyReason}`);
+    emitApproval("approval_denied", {
+      level: "warn",
+      status: "blocked",
+      phase: "planning",
+      durationMs: elapsedMs(),
+      outcome: "denied",
+      reason: denyReason
+    });
     updateStatus(ctx);
     return {
       approved: false,
@@ -444,14 +562,19 @@ export async function requestToolApproval({
   }
 
   state.approvedCalls += 1;
-  trace(ctx, "approval_granted", {
-    ...decision,
+  state.phase = "executing";
+  const grantedDurationMs = elapsedMs();
+  emitApproval("approval_granted", {
+    status: "ok",
+    phase: "executing",
+    durationMs: grantedDurationMs,
     batch: batchApproved,
     sessionRule: sessionRuleApproved
   });
   return {
     approved: true,
     outcome: "approved",
+    durationMs: grantedDurationMs,
     batchApproved,
     sessionRuleApproved,
     ...(sessionRuleApproved ? { signature: sessionSignature } : {})
@@ -460,15 +583,208 @@ export async function requestToolApproval({
 
 export async function requestSessionForkApproval({ event, ctx, config, state, trace }) {
   if (!config.approval?.sessionFork || state.mode !== "enforce") return undefined;
+  const startedAt = performance.now();
+  const spanId = generateSpanId();
   if (!ctx.hasUI) {
-    trace(ctx, "fork_blocked", { entryId: event.entryId, reason: "approval UI unavailable" });
+    trace(ctx, "fork_blocked", {
+      kind: "approval",
+      level: "warn",
+      status: "blocked",
+      spanId,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      entryId: event.entryId,
+      reason: "approval UI unavailable"
+    });
     return { cancel: true };
   }
   const approved = await ctx.ui.confirm(
     "Fork governed session?",
     "The Harness state will be reconstructed from the selected branch. Continue?"
   );
-  trace(ctx, approved ? "fork_approved" : "fork_blocked", { entryId: event.entryId });
+  trace(ctx, approved ? "fork_approved" : "fork_blocked", {
+    kind: "approval",
+    level: approved ? "info" : "warn",
+    status: approved ? "ok" : "blocked",
+    spanId,
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    entryId: event.entryId
+  });
   if (!approved) return { cancel: true };
   return undefined;
+}
+
+/** 判断工具错误结果是否源自用户/Steer 合法中止，避免将其误算入 failedCalls 或 toolErrors。 */
+export function isToolResultAborted(event, ctx, { runAborted = false, signalAborted = false } = {}) {
+  if (!event?.isError) return false;
+  if (signalAborted || ctx?.signal?.aborted) return true;
+  const content = Array.isArray(event.content) ? event.content : [];
+  const text = content
+    .map((part) => (typeof part?.text === "string" ? part.text : ""))
+    .join(" ")
+    .trim();
+  if (/^(?:operation|command|tool)?\s*aborted\b|\bskipped due to queued user message\b/i.test(text)) {
+    return true;
+  }
+  return Boolean(runAborted && /\babort(?:ed)?\b|\bcancell?ed\b|\binterrupted\b|\bskipped\b/i.test(text));
+}
+
+/** 结合失败增量、拦截增量、中止信号与空 Turn 上下文计算本轮 mission.lastOutcome，防止空 Turn 覆盖失败/拦截状态。 */
+export function resolveTurnOutcome({
+  deltaFailed = 0,
+  deltaBlocked = 0,
+  toolCallsThisTurn = 0,
+  turnAborted = false,
+  stopReason = "",
+  runHadFailure = false,
+  runHadBlock = false,
+  prevOutcome = "none"
+} = {}) {
+  if (deltaFailed > 0) return "failed";
+  if (deltaBlocked > 0) return "blocked";
+  const emptyTurn = toolCallsThisTurn === 0;
+  if (turnAborted || stopReason === "aborted") {
+    if (emptyTurn && (prevOutcome === "failed" || prevOutcome === "blocked" || runHadFailure || runHadBlock)) {
+      return prevOutcome === "failed" || runHadFailure ? "failed" : "blocked";
+    }
+    return "aborted";
+  }
+  if (stopReason === "error") return "failed";
+  if (emptyTurn && (runHadFailure || runHadBlock) && (prevOutcome === "failed" || prevOutcome === "blocked")) {
+    return prevOutcome;
+  }
+  if (emptyTurn && (prevOutcome === "failed" || prevOutcome === "blocked") && stopReason === "") {
+    return prevOutcome;
+  }
+  return "ok";
+}
+
+/** 创建可靠性 Harness 的单次运行级状态、Span 补全、Abort 监听与工具执行计时辅助器。 */
+export function createHarnessRunController({ services, getState }) {
+  let runAborted = false;
+  let signalAborted = false;
+  let abortReason = null;
+  let abortRecordedForRun = false;
+  let runHadFailure = false;
+  let runHadBlock = false;
+  let boundSignal = null;
+  let signalAbortHandler = null;
+
+  const trace = (ctx, event, data = {}) => {
+    const st = getState();
+    const turnSpan = services.telemetry.getActiveSpan("active-turn");
+    const callId = typeof data.toolCallId === "string" ? data.toolCallId : "";
+    const toolSpan = callId ? services.telemetry.getActiveSpan(callId) : undefined;
+    const spanId = (typeof data.spanId === "string" && data.spanId) || generateSpanId();
+    const parentSpanId =
+      (typeof data.parentSpanId === "string" && data.parentSpanId) ||
+      (toolSpan && toolSpan.spanId !== spanId ? toolSpan.spanId : undefined) ||
+      (turnSpan && turnSpan.spanId !== spanId ? turnSpan.spanId : undefined);
+    const traceId = (typeof data.traceId === "string" && data.traceId) || toolSpan?.traceId || turnSpan?.traceId;
+    services.trace.record(ctx, event, {
+      mode: st.mode,
+      phase: st.phase,
+      ...(traceId ? { traceId } : {}),
+      spanId,
+      ...(parentSpanId ? { parentSpanId } : {}),
+      ...data
+    });
+  };
+
+  const detachSignalWatcher = () => {
+    if (boundSignal && signalAbortHandler) boundSignal.removeEventListener("abort", signalAbortHandler);
+    boundSignal = null;
+    signalAbortHandler = null;
+  };
+
+  const resetRun = () => {
+    runAborted = false;
+    signalAborted = false;
+    abortReason = null;
+    abortRecordedForRun = false;
+    runHadFailure = false;
+    runHadBlock = false;
+  };
+
+  const recordAbortOnce = (ctx, reason, extra = {}) => {
+    runAborted = true;
+    if (!abortReason) abortReason = reason || "user_stop";
+    if (abortRecordedForRun) return;
+    abortRecordedForRun = true;
+    trace(ctx, "abort_requested", { kind: "lifecycle", level: "warn", status: "ok", abortReason, ...extra });
+  };
+
+  const attachSignalWatcher = (ctx) => {
+    const sig = ctx?.signal;
+    if (!sig || sig === boundSignal) return;
+    detachSignalWatcher();
+    boundSignal = sig;
+    if (sig.aborted) {
+      signalAborted = true;
+      recordAbortOnce(ctx, abortReason ?? "user_stop", { source: "abort_signal" });
+      return;
+    }
+    signalAbortHandler = () => {
+      signalAborted = true;
+      recordAbortOnce(ctx, abortReason ?? "user_stop", { source: "abort_signal" });
+    };
+    sig.addEventListener("abort", signalAbortHandler, { once: true });
+  };
+
+  return {
+    trace,
+    attachSignalWatcher,
+    detachSignalWatcher,
+    resetRun,
+    recordAbortOnce,
+    markFailure: () => { runHadFailure = true; },
+    markBlock: () => { runHadBlock = true; },
+    setAbortReason: (reason) => { abortReason = reason; },
+    isRunAborted: () => runAborted || signalAborted,
+    hasRecordedAbort: () => abortRecordedForRun,
+    getAbortReason: () => abortReason,
+    isAbortedTool: (event, ctx) => isToolResultAborted(event, ctx, { runAborted, signalAborted }),
+    advanceBatchStarts: (pending, prepFinishedAt = performance.now()) => {
+      for (const item of pending.values()) {
+        if (!item.execStarted) item.execStartedAt = Math.max(item.execStartedAt, prepFinishedAt);
+      }
+    },
+    buildToolResultRecord: ({ event, call, closedSpan, aborted, activeModel, capability, now = performance.now() }) => {
+      const execDurationMs = call ? Math.max(0, Math.round(now - call.execStartedAt)) : null;
+      const approvalWaitMs = call?.approvalWaitMs ?? 0;
+      const queueWaitMs = call ? Math.max(0, Math.round(call.execStartedAt - call.queuedAt) - approvalWaitMs) : 0;
+      return {
+        execDurationMs,
+        payload: {
+          kind: "tool",
+          phase: "executing",
+          level: aborted ? "warn" : (event.isError ? "error" : "info"),
+          status: event.isError && !aborted ? "error" : "ok",
+          ...(closedSpan ? { traceId: closedSpan.traceId, spanId: closedSpan.spanId, ...(closedSpan.parentSpanId ? { parentSpanId: closedSpan.parentSpanId } : {}) } : {}),
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          target: event.toolName,
+          isError: Boolean(event.isError),
+          ...(aborted ? { aborted: true, abortReason: abortReason ?? "user_stop" } : {}),
+          durationMs: execDurationMs,
+          ...(execDurationMs !== null ? { execDurationMs } : {}),
+          ...(queueWaitMs > 0 ? { queueWaitMs } : {}),
+          ...(approvalWaitMs > 0 ? { approvalWaitMs } : {}),
+          risk: call?.risk ?? null,
+          capability,
+          model: activeModel
+        }
+      };
+    },
+    resolveTurnEndOutcome: ({ deltaFailed, deltaBlocked, toolCallsThisTurn, ctx, stopReason, prevOutcome }) =>
+      resolveTurnOutcome({
+        deltaFailed,
+        deltaBlocked,
+        toolCallsThisTurn,
+        turnAborted: runAborted || signalAborted || Boolean(ctx?.signal?.aborted),
+        stopReason,
+        runHadFailure,
+        runHadBlock,
+        prevOutcome
+      })
+  };
 }

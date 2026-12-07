@@ -99,10 +99,11 @@ interface PrefixStats {
   prevLength: number;
   currLength: number;
   commonPrefixLength: number;
-  stableRatio: number;
+  stableRatio: number | null;
+  isBaseline?: boolean;
   window: number;
-  minStableRatio: number;
-  avgStableRatio: number;
+  minStableRatio: number | null;
+  avgStableRatio: number | null;
 }
 
 export default function equaxisPrefixStability(pi: ExtensionAPI): void {
@@ -111,6 +112,7 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
   const SAMPLE_CHARS = 120000;
   let loadedStateFile = "";
   let lastSessionSample = "";
+  let lastSystemPrompt = "";
 
   function ensureStateLoaded(ctx?: { cwd?: string }): string {
     if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
@@ -129,6 +131,11 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
   }
 
   function updateStatus(ctx: ExtensionContext, stats: PrefixStats): void {
+    // 第 0 轮冷启动基线尚无前序样本可比对，明确展示 baseline 状态而非 0%
+    if (stats.isBaseline || stats.stableRatio === null) {
+      services.status.set(ctx, "equaxis-prefix", `Prefix baseline (${stats.currLength} chars)`);
+      return;
+    }
     const pct = Math.round(stats.stableRatio * 100);
     services.status.set(ctx, "equaxis-prefix", `Prefix ${pct}% stable (${stats.commonPrefixLength}/${stats.currLength} chars)`);
   }
@@ -145,11 +152,15 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
       const crossSession = lastSessionSample
         ? stablePrefixStats(lastSessionSample, sampleSlice)
         : null;
+      const systemPromptCrossTurn = lastSystemPrompt
+        ? stablePrefixStats(lastSystemPrompt, currentSystemPrompt)
+        : null;
       const stats = tracker.snapshot(measuredPrompt) as PrefixStats;
       const merged = {
         ...stats,
         crossSessionRatio: crossSession ? crossSession.stableRatio : null,
         crossSessionCommon: crossSession ? crossSession.commonPrefixLength : null,
+        systemPromptStableRatio: systemPromptCrossTurn ? systemPromptCrossTurn.stableRatio : null,
         promptSha: hashPrompt(measuredPrompt),
         systemPromptSha: hashPrompt(currentSystemPrompt),
         toolCount,
@@ -157,6 +168,7 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
       };
       trace(ctx, "prefix_stability", merged);
       updateStatus(ctx, merged);
+      lastSystemPrompt = currentSystemPrompt;
       lastSessionSample = sampleSlice;
       writeState(stateFile, { sample: lastSessionSample, at: new Date().toISOString() });
     } catch {

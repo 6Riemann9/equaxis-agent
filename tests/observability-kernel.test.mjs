@@ -579,8 +579,11 @@ test("harness-panel subscribes to shared TelemetryHub, keeps input metadata-only
   const diskText = fs.readFileSync(ro.filePath, "utf8");
   assert.doesNotMatch(diskText, /RAW_PROMPT_SECRET_DO_NOT_LOG/);
   assert.doesNotMatch(diskText, /userinputsecret123456/);
-  const inputEvent = ro.events.find((e) => e.source === "harness-panel" && e.event === "input");
-  assert.equal(inputEvent?.data?.chars, secretUserInput.length);
+  // debug 级 input 事件保留在内存环缓冲区供实时面板查询，默认 persistMinLevel=info 不写爆磁盘 JSONL
+  const memInputEvent = allEvents.find((e) => e.source === "harness-panel" && e.event === "input");
+  assert.equal(memInputEvent?.data?.chars, secretUserInput.length);
+  assert.equal(ro.events.some((e) => e.source === "harness-panel" && e.event === "input"), false);
+  assert.ok(ro.events.some((e) => e.source === "reliability" && e.event === "tool_allowed"));
 });
 
 test("createDiagnosticBundle enforces redaction even when redactionMode=disabled is passed", (t) => {
@@ -837,4 +840,32 @@ test("memory extension protects systemPrompt KV prefix via message injection, fi
 
   for (const h of panelExt.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctx);
   for (const h of memExt.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctx);
+});
+
+test("redactWithStats preserves DAG shared references without false [CIRCULAR] while catching real cycles", () => {
+  const sharedLeaf = { path: "src/app.ts", token: ["sk", "shared_secret_987654321"].join("-") };
+  const sharedArr = ["alpha", "beta"];
+  const dagPayload = {
+    first: sharedLeaf,
+    second: sharedLeaf,
+    tagsA: sharedArr,
+    tagsB: sharedArr
+  };
+
+  const { value: safeDag, stats: dagStats } = redactWithStats(dagPayload, { mode: "full" });
+  assert.equal(safeDag.first.path, "src/app.ts");
+  assert.equal(safeDag.second.path, "src/app.ts");
+  assert.equal(safeDag.first.token, "[REDACTED]");
+  assert.equal(safeDag.second.token, "[REDACTED]");
+  assert.deepEqual(safeDag.tagsA, ["alpha", "beta"]);
+  assert.deepEqual(safeDag.tagsB, ["alpha", "beta"]);
+  assert.doesNotMatch(JSON.stringify(safeDag), /\[CIRCULAR\]/);
+  assert.equal(dagStats.total, 2);
+
+  // 真实循环引用仍必须拦截并标为 "[CIRCULAR]"
+  const cyclic = { name: "root" };
+  cyclic.self = cyclic;
+  const { value: safeCyclic } = redactWithStats(cyclic, { mode: "full" });
+  assert.equal(safeCyclic.name, "root");
+  assert.equal(safeCyclic.self, "[CIRCULAR]");
 });
