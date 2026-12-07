@@ -36,7 +36,8 @@ export interface PiRpcClientInstance {
     images?: unknown[],
     streamingBehavior?: "steer" | "followUp"
   ): Promise<string>;
-  abort(): Promise<void>;
+  abort(timeoutMs?: number): Promise<void>;
+  clearQueue?(): Promise<unknown>;
   compact(customInstructions?: string): Promise<unknown>;
   setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }>;
   setThinkingLevel(level: string): Promise<void>;
@@ -47,6 +48,7 @@ export interface PiRpcClientInstance {
     sessionFile?: string;
     sessionId?: string;
     sessionName?: string;
+    pendingMessageCount?: number;
   }>;
   getAvailableModels(): Promise<ManagedPiRpcModelInfo[]>;
   getCommands(): Promise<Array<{ name: string; description?: string; source?: string }>>;

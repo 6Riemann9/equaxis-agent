@@ -129,7 +129,8 @@ export function createDefaultPiRpcSessionBackend({
     }
   };
 
-  const sendRpc = (command, timeoutMs = 30_000) => {
+  const sendRpc = (command, timeoutMs = 30_000, options = {}) => {
+    const { refTimer = false } = options;
     const stdin = child?.stdin;
     if (
       !child ||
@@ -148,7 +149,9 @@ export function createDefaultPiRpcSessionBackend({
         pendingRequests.delete(id);
         reject(new Error(`Timeout waiting for Pi RPC response to ${command.type}`));
       }, timeoutMs);
-      timer.unref?.();
+      if (!refTimer) {
+        timer.unref?.();
+      }
       pendingRequests.set(id, {
         resolve: (resp) => {
           clearTimeout(timer);
@@ -713,9 +716,15 @@ export function createDefaultPiRpcSessionBackend({
       stallWatchdog?.endTurn();
       clearPendingApprovals();
       if (api.isAlive()) {
-        const resp = await sendRpc({ type: "abort" }, 3000).catch(() => null);
+        // Keep the timer ref'd while abort awaits responses so mocked/idle subprocesses
+        // cannot exit Node's event loop before the pending Promise settles.
+        await sendRpc({ type: "clear_queue" }, 500, { refTimer: true }).catch(() => null);
+        const resp = await sendRpc({ type: "abort" }, 8000, { refTimer: true }).catch(() => null);
         if (resp && resp.success === false) {
           throw new Error(resp.error || "Pi RPC abort failed");
+        }
+        if (resp === null && api.isAlive()) {
+          await api.stop().catch(() => false);
         }
       }
       isRunning = false;

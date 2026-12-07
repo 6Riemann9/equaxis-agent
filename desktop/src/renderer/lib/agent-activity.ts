@@ -27,6 +27,16 @@ export function formatElapsedCompact(ms: number): string {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
+function findLastRunningTool(tools: ChatMessage["tools"]): NonNullable<ChatMessage["tools"]>[number] | null {
+  const list = tools ?? [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]?.status === "running") {
+      return list[i];
+    }
+  }
+  return null;
+}
+
 /**
  * 根据会话运行标记与消息流，推导全局底部活动指示条应展示的实时阶段与细节。
  */
@@ -71,6 +81,21 @@ export function deriveAgentActivity(options: {
   }
 
   if (!latestAssistant) {
+    for (let i = lastUserIdx - 1; i >= 0; i -= 1) {
+      const prevMsg = messages[i];
+      if (prevMsg?.role !== "assistant") continue;
+      const runningPrevTool = findLastRunningTool(prevMsg.tools);
+      if (runningPrevTool) {
+        return {
+          phase: "tool",
+          label: t("activity.runningTool", { name: runningPrevTool.name }),
+          ...(runningPrevTool.argsSummary ? { detail: runningPrevTool.argsSummary } : {}),
+          toolName: runningPrevTool.name,
+          startedAt: runningPrevTool.startedAt ?? prevMsg.timestamp ?? fallbackStart
+        };
+      }
+      break;
+    }
     return {
       phase: "waiting",
       label: t("activity.waitingModel"),
@@ -79,13 +104,7 @@ export function deriveAgentActivity(options: {
   }
 
   const tools = latestAssistant.tools ?? [];
-  let runningTool = null;
-  for (let i = tools.length - 1; i >= 0; i -= 1) {
-    if (tools[i]?.status === "running") {
-      runningTool = tools[i];
-      break;
-    }
-  }
+  const runningTool = findLastRunningTool(tools);
 
   if (runningTool) {
     return {

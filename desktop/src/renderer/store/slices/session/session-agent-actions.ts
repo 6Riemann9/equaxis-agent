@@ -56,6 +56,7 @@ export function createSessionAgentActions(deps: {
   approvalSessionById: Map<string, string>;
   explicitSessionPermissionModes: Map<string, PermissionMode>;
   manuallyAbortedSessions: Set<string>;
+  abortingSessions?: Map<string, Promise<void>>;
 }): SessionAgentActions {
   const {
     set,
@@ -66,12 +67,13 @@ export function createSessionAgentActions(deps: {
     lastEventAtBySession,
     approvalSessionById,
     explicitSessionPermissionModes,
-    manuallyAbortedSessions
+    manuallyAbortedSessions,
+    abortingSessions
   } = deps;
 
   let refreshGitDebounce: ReturnType<typeof setTimeout> | null = null;
   let pendingAgentEndRefresh = false;
-  const inFlightAborts = new Set<string>();
+  const inFlightAborts = abortingSessions ?? new Map<string, Promise<void>>();
   const inFlightSends = new Set<string>();
 
   const settleMessagesOnAbort = (messages: readonly ChatMessage[]): ChatMessage[] => {
@@ -279,6 +281,12 @@ export function createSessionAgentActions(deps: {
             return false;
           }
         }
+        const pendingAbort = inFlightAborts.get(sessionId);
+        if (pendingAbort) {
+          await pendingAbort.catch(() => {
+            // catch-ok: 等待在途手动停止结束后再发送后续消息
+          });
+        }
         manuallyAbortedSessions.delete(sessionId);
         inFlightAborts.delete(sessionId);
         setSessionAbortingState(sessionId, false);
@@ -290,7 +298,11 @@ export function createSessionAgentActions(deps: {
         const wasRunning = Boolean(
           activeSessionRecord?.isRunning || get().streamingSessionIds.includes(sessionId!)
         );
-        const streamingBehavior = opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
+        const streamingBehavior = pendingAbort
+          ? opts?.streamingBehavior === "followUp"
+            ? "followUp"
+            : undefined
+          : opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
         const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
         const permissionMode = get().permissionMode;
         const displayText =
@@ -426,6 +438,34 @@ export function createSessionAgentActions(deps: {
             rollbackWithNotice(result.disposition || "Request was rejected by policy.", "sys");
             return false;
           }
+          if (result.disposition === "aborted") {
+            set((state) => {
+              const nextSessions = state.sessions.map((s) =>
+                s.id === sessionId ? { ...s, isRunning: false } : s
+              );
+              const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
+              const settledMessages = settleMessagesOnAbort(state.messagesBySession[sessionId!] ?? []);
+              const cache = commitSessionCacheUpdate({
+                state,
+                sessionId: sessionId!,
+                messages: settledMessages,
+                windowMode: "append",
+                touch: true,
+                prune: true,
+                streamingSessionIds: nextStreamingIds,
+                sessions: nextSessions
+              });
+              return {
+                sessions: nextSessions,
+                streamingSessionIds: nextStreamingIds,
+                messagesBySession: cache.messagesBySession,
+                sessionAccessOrder: cache.sessionAccessOrder,
+                messageWindowBySession: cache.messageWindowBySession
+              };
+            });
+            watchdog.syncStreamingWatchdog();
+            return false;
+          }
           return true;
         } catch (err) {
           rollbackWithNotice(err instanceof Error ? err.message : String(err), "err");
@@ -440,35 +480,13 @@ export function createSessionAgentActions(deps: {
       streamBuffer.flushPendingDeltas();
       const sessionId = get().activeSessionId;
       if (!sessionId) return;
-      inFlightAborts.add(sessionId);
-      manuallyAbortedSessions.add(sessionId);
-      setSessionAbortingState(sessionId, true);
-      streamBuffer.clearSessionPendingDeltas(sessionId);
-      lastEventAtBySession.delete(sessionId);
-      // 立即将流式消息与运行中工具切换为已中止态，阻断点击停止后的竞态复活
-      set((state) => {
-        const settledMessages = settleMessagesOnAbort(state.messagesBySession[sessionId] ?? []);
-        const cache = commitSessionCacheUpdate({
-          state,
-          sessionId,
-          messages: settledMessages,
-          windowMode: "append",
-          touch: true,
-          prune: true
-        });
-        return {
-          messagesBySession: cache.messagesBySession,
-          sessionAccessOrder: cache.sessionAccessOrder,
-          messageWindowBySession: cache.messageWindowBySession
-        };
-      });
-      try {
-        await getDesktopClient().agentAbort({ sessionId });
-      } catch (err) {
-        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
-      } finally {
-        inFlightAborts.delete(sessionId);
-        setSessionAbortingState(sessionId, false);
+      const existingAbort = inFlightAborts.get(sessionId);
+      if (existingAbort) {
+        await existingAbort;
+        return;
+      }
+
+      const settleUiStopped = () => {
         streamBuffer.clearSessionPendingDeltas(sessionId);
         lastEventAtBySession.delete(sessionId);
         set((state) => {
@@ -496,7 +514,28 @@ export function createSessionAgentActions(deps: {
           };
         });
         watchdog.syncStreamingWatchdog();
-      }
+      };
+
+      manuallyAbortedSessions.add(sessionId);
+      setSessionAbortingState(sessionId, true);
+      settleUiStopped();
+
+      let task: Promise<void> | null = null;
+      task = (async () => {
+        try {
+          await getDesktopClient().agentAbort({ sessionId });
+        } catch (err) {
+          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+        } finally {
+          if (task && inFlightAborts.get(sessionId) === task) {
+            inFlightAborts.delete(sessionId);
+          }
+          setSessionAbortingState(sessionId, false);
+          settleUiStopped();
+        }
+      })();
+      inFlightAborts.set(sessionId, task);
+      await task;
     },
 
     compactSession: (async (): Promise<boolean> => {
