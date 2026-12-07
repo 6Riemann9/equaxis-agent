@@ -5,6 +5,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  clearWorkspaceTrustCaches,
+  computeWorkspaceGitFingerprint,
   isWorkspaceTrusted,
   listTrustedWorkspaces,
   revokeWorkspaceTrust,
@@ -225,4 +227,55 @@ test("M13-1: Git 仓库指纹变化时自动失效信任，且交互 UI confirm 
   assert.equal(confirmCalls, 1);
   assert.equal(fs.existsSync(confirmOkFile), true);
   assert.equal(isWorkspaceTrusted(workspace, { homeDir, trustFile }).trusted, true);
+});
+
+test("BUG-017: Git 指纹与信任判定命中轻量缓存并在变更/撤销后立即失效，非 Git 目录零子进程", (t) => {
+  clearWorkspaceTrustCaches();
+  const { homeDir, workspace, root } = makeTempEnv(t, "equaxis-trust-perf-");
+  const trustFile = path.join(homeDir, ".equaxis", "trust.json");
+  const nonGitDir = path.join(root, "plain-dir");
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  assert.equal(computeWorkspaceGitFingerprint(nonGitDir), null);
+
+  execFileSync("git", ["init"], { cwd: workspace, windowsHide: true });
+  execFileSync("git", ["config", "user.name", "Equaxis Perf"], { cwd: workspace, windowsHide: true });
+  execFileSync("git", ["config", "user.email", "perf@equaxis.local"], { cwd: workspace, windowsHide: true });
+  fs.writeFileSync(path.join(workspace, "README.md"), "# perf\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: workspace, windowsHide: true });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: workspace, windowsHide: true });
+  execFileSync("git", ["remote", "add", "origin", "https://example.com/team/perf.git"], {
+    cwd: workspace,
+    windowsHide: true
+  });
+
+  const fp1 = computeWorkspaceGitFingerprint(workspace);
+  assert.ok(typeof fp1 === "string" && fp1.length === 64);
+  trustWorkspace(workspace, { trustFile });
+
+  const startMs = performance.now();
+  for (let i = 0; i < 50; i += 1) {
+    const res = isWorkspaceTrusted(workspace, { trustFile });
+    assert.equal(res.trusted, true);
+  }
+  const elapsedMs = performance.now() - startMs;
+  assert.ok(elapsedMs < 500, `50 cached trust checks should complete quickly without spawning git (got ${elapsedMs.toFixed(1)}ms)`);
+
+  // Git worktree shares common remote config cleanly
+  const worktreeDir = path.join(root, "wt-branch");
+  execFileSync("git", ["worktree", "add", "-b", "wt-feat", worktreeDir], { cwd: workspace, windowsHide: true });
+  assert.equal(computeWorkspaceGitFingerprint(worktreeDir), fp1);
+
+  // Remote URL mutation invalidates cache immediately
+  execFileSync("git", ["remote", "set-url", "origin", "https://example.com/team/changed.git"], {
+    cwd: workspace,
+    windowsHide: true
+  });
+  const changedRes = isWorkspaceTrusted(workspace, { trustFile });
+  assert.equal(changedRes.trusted, false);
+  assert.equal(changedRes.reason, "git_fingerprint_changed");
+
+  trustWorkspace(workspace, { trustFile });
+  assert.equal(isWorkspaceTrusted(workspace, { trustFile }).trusted, true);
+  revokeWorkspaceTrust(workspace, { trustFile });
+  assert.equal(isWorkspaceTrusted(workspace, { trustFile }).trusted, false);
 });

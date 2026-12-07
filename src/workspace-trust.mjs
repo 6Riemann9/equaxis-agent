@@ -60,6 +60,207 @@ export function normalizeWorkspaceTrustPath(cwd) {
   return { canonicalPath, storageKey };
 }
 
+const MAX_TRUST_CACHE_ENTRIES = 128;
+const gitFingerprintCache = new Map();
+const rootCommitCache = new Map();
+const trustStoreCache = new Map();
+const globalGitConfigCache = new Map();
+const smallTextCache = new Map();
+const workspaceTrustResultCache = new Map();
+
+function setBoundedCacheEntry(cache, key, value) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_TRUST_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+function statSignature(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function readSmallTextCached(filePath, maxBytes = 65536) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size > maxBytes) {
+      smallTextCache.delete(filePath);
+      return { exists: st.isFile(), sig: `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`, text: null };
+    }
+    const sig = `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    const cached = smallTextCache.get(filePath);
+    if (cached && cached.sig === sig) {
+      return { exists: true, sig, text: cached.text };
+    }
+    const text = fs.readFileSync(filePath, "utf8");
+    setBoundedCacheEntry(smallTextCache, filePath, { sig, text });
+    return { exists: true, sig, text };
+  } catch {
+    smallTextCache.delete(filePath);
+    return { exists: false, sig: "missing", text: null };
+  }
+}
+
+function resolveGitDirectories(canonicalPath) {
+  let cursor = canonicalPath;
+  while (true) {
+    const dotGit = path.join(cursor, ".git");
+    try {
+      const st = fs.lstatSync(dotGit);
+      let gitDir = "";
+      if (st.isDirectory() || st.isSymbolicLink()) {
+        const resolved = st.isSymbolicLink() ? fs.realpathSync.native(dotGit) : dotGit;
+        if (fs.existsSync(path.join(resolved, "HEAD"))) {
+          gitDir = resolved;
+        }
+      } else if (st.isFile()) {
+        const raw = fs.readFileSync(dotGit, "utf8");
+        const match = raw.match(/^\s*gitdir:\s*(.+?)\s*$/im);
+        if (match?.[1]) {
+          const candidate = path.resolve(cursor, match[1]);
+          if (fs.existsSync(path.join(candidate, "HEAD"))) {
+            gitDir = candidate;
+          }
+        }
+      }
+      if (gitDir) {
+        let commonDir = gitDir;
+        const commonDirFile = path.join(gitDir, "commondir");
+        if (fs.existsSync(commonDirFile)) {
+          const rel = fs.readFileSync(commonDirFile, "utf8").trim();
+          if (rel) {
+            commonDir = path.resolve(gitDir, rel);
+          }
+        }
+        const { storageKey: repoKey } = normalizeWorkspaceTrustPath(cursor);
+        return { repoRoot: cursor, repoKey, gitDir, commonDir };
+      }
+    } catch {
+      // catch-ok: 无权访问或不存在 .git 时继续向父目录探测。
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return null;
+}
+
+function readPackedRefSha(packedRefsPath, refName) {
+  const info = readSmallTextCached(packedRefsPath, 512 * 1024);
+  if (!info.exists || typeof info.text !== "string") return "";
+  const suffix = ` ${refName}`;
+  for (const line of info.text.split(/\r?\n/)) {
+    if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+    if (line.endsWith(suffix)) {
+      const spaceIdx = line.indexOf(" ");
+      if (spaceIdx > 0) return line.slice(0, spaceIdx).trim().toLowerCase();
+    }
+  }
+  return "";
+}
+
+function resolveGitHeadState(gitDir, commonDir) {
+  const headInfo = readSmallTextCached(path.join(gitDir, "HEAD"), 4096);
+  if (!headInfo.exists || typeof headInfo.text !== "string") {
+    return { valid: false, headRaw: "", headTipSha: "", headSig: headInfo.sig };
+  }
+  const headRaw = headInfo.text.trim();
+  if (/^[0-9a-f]{40,64}$/i.test(headRaw)) {
+    return { valid: true, headRaw, headTipSha: headRaw.toLowerCase(), headSig: headInfo.sig };
+  }
+  if (!headRaw.startsWith("ref:")) {
+    return { valid: false, headRaw, headTipSha: "", headSig: headInfo.sig };
+  }
+  const refName = headRaw.slice(4).trim();
+  const relParts = refName.split("/").filter(Boolean);
+  for (const baseDir of gitDir === commonDir ? [gitDir] : [gitDir, commonDir]) {
+    const refInfo = readSmallTextCached(path.join(baseDir, ...relParts), 4096);
+    if (refInfo.exists && typeof refInfo.text === "string") {
+      const sha = refInfo.text.trim().toLowerCase();
+      if (/^[0-9a-f]{40,64}$/i.test(sha)) {
+        return { valid: true, headRaw, headTipSha: sha, headSig: `${headInfo.sig}|${refInfo.sig}` };
+      }
+    }
+  }
+  const packedCandidates = gitDir === commonDir ? [path.join(commonDir, "packed-refs")] : [path.join(gitDir, "packed-refs"), path.join(commonDir, "packed-refs")];
+  for (const packedPath of packedCandidates) {
+    const packedSha = readPackedRefSha(packedPath, refName);
+    if (packedSha) {
+      return { valid: true, headRaw, headTipSha: packedSha, headSig: `${headInfo.sig}|packed:${packedSha}` };
+    }
+  }
+  return { valid: true, headRaw, headTipSha: "", headSig: `${headInfo.sig}|unborn` };
+}
+
+function hasComplexGlobalGitDirectives() {
+  if (process.env.GIT_CONFIG_COUNT || process.env.GIT_CONFIG_PARAMETERS) {
+    return { complex: true, sig: `env:${process.env.GIT_CONFIG_COUNT ?? ""}:${process.env.GIT_CONFIG_PARAMETERS ?? ""}` };
+  }
+  const home = os.homedir();
+  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
+  const candidates = [
+    process.env.GIT_CONFIG_GLOBAL || path.join(home, ".gitconfig"),
+    path.join(xdgConfig, "git", "config")
+  ];
+  const sigParts = [];
+  for (const filePath of candidates) {
+    const sig = statSignature(filePath);
+    sigParts.push(`${filePath}=${sig}`);
+    if (sig === "missing") continue;
+    const cached = globalGitConfigCache.get(filePath);
+    if (cached && cached.sig === sig) {
+      if (cached.complex) return { complex: true, sig: sigParts.join(";") };
+      continue;
+    }
+    const info = readSmallTextCached(filePath, 256 * 1024);
+    const complex =
+      !info.text ||
+      /^\s*\[\s*(?:url|include|includeif)\b/im.test(info.text) ||
+      /^\s*\[\s*remote\s+"origin"\s*\]/im.test(info.text);
+    setBoundedCacheEntry(globalGitConfigCache, filePath, { sig, complex });
+    if (complex) return { complex: true, sig: sigParts.join(";") };
+  }
+  return { complex: false, sig: sigParts.join(";") };
+}
+
+function parseOriginUrlFromGitConfig(configText) {
+  let inRemoteOrigin = false;
+  let foundUrl = "";
+  for (const rawLine of configText.split(/\r?\n/)) {
+    const stripped = rawLine.replace(/^\s+/, "");
+    if (!stripped || stripped.startsWith("#") || stripped.startsWith(";")) continue;
+    const secMatch = stripped.match(/^\[([^\]]+)\]/);
+    if (secMatch) {
+      const inner = secMatch[1].trim();
+      const parts = inner.match(/^([a-z0-9-]+)(?:\s+"(.*)")?$/i);
+      const sectionName = parts?.[1]?.toLowerCase() ?? "";
+      if (sectionName === "include" || sectionName === "includeif" || sectionName === "url") {
+        return { complex: true, url: "" };
+      }
+      inRemoteOrigin = sectionName === "remote" && parts?.[2] === "origin";
+      continue;
+    }
+    if (!inRemoteOrigin || foundUrl) continue;
+    const kvMatch = stripped.match(/^url\s*=\s*(.+)$/i);
+    if (!kvMatch) continue;
+    let rawVal = kvMatch[1].trim();
+    if (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) {
+      rawVal = rawVal.slice(1, -1).replace(/\\(.)/g, "$1");
+    } else {
+      rawVal = rawVal.replace(/\s+[#;].*$/, "").trim();
+    }
+    foundUrl = rawVal;
+  }
+  return { complex: false, url: foundUrl };
+}
+
 function runGitReadOnly(cwd, args) {
   try {
     const res = spawnSync("git", args, {
@@ -79,29 +280,89 @@ function runGitReadOnly(cwd, args) {
 }
 
 /**
+ * 清空工作区信任与 Git 指纹内存缓存（供写操作或测试调用）。
+ */
+export function clearWorkspaceTrustCaches() {
+  gitFingerprintCache.clear();
+  rootCommitCache.clear();
+  trustStoreCache.clear();
+  globalGitConfigCache.clear();
+  smallTextCache.clear();
+  workspaceTrustResultCache.clear();
+}
+
+/**
  * 计算工作区 Git 仓库指纹（origin URL + 首个根提交哈希的 SHA-256 摘要）。
+ * 优先直接读取 `.git` 元数据并使用带校验的轻量缓存，避免热路径反复 spawn `git`。
  *
  * @param {string} cwd
  * @returns {string | null}
  */
 export function computeWorkspaceGitFingerprint(cwd) {
-  const { canonicalPath } = normalizeWorkspaceTrustPath(cwd);
+  const { canonicalPath, storageKey: cwdKey } = normalizeWorkspaceTrustPath(cwd);
   if (!fs.existsSync(canonicalPath)) return null;
-  const topLevel = runGitReadOnly(canonicalPath, ["rev-parse", "--show-toplevel"]);
-  if (!topLevel) return null;
-  const { storageKey: repoKey } = normalizeWorkspaceTrustPath(topLevel);
-  const { storageKey: cwdKey } = normalizeWorkspaceTrustPath(canonicalPath);
-  if (cwdKey !== repoKey && !cwdKey.startsWith(`${repoKey}/`)) {
+
+  const gitDirs = resolveGitDirectories(canonicalPath);
+  if (!gitDirs) return null;
+  if (cwdKey !== gitDirs.repoKey && !cwdKey.startsWith(`${gitDirs.repoKey}/`)) {
     return null;
   }
-  const originUrl = runGitReadOnly(canonicalPath, ["remote", "get-url", "origin"]);
-  const rootCommitsRaw = runGitReadOnly(canonicalPath, ["rev-list", "--max-parents=0", "HEAD"]);
-  const firstRootCommit = rootCommitsRaw ? rootCommitsRaw.split(/\r?\n/)[0].trim() : "";
-  if (!originUrl && !firstRootCommit) return null;
-  return crypto
-    .createHash("sha256")
-    .update(`${originUrl}|${firstRootCommit}`)
-    .digest("hex");
+
+  const configPath = path.join(gitDirs.commonDir, "config");
+  const configInfo = readSmallTextCached(configPath, 128 * 1024);
+  const headState = resolveGitHeadState(gitDirs.gitDir, gitDirs.commonDir);
+  const globalCheck = hasComplexGlobalGitDirectives();
+  const configHash =
+    typeof configInfo.text === "string"
+      ? crypto.createHash("sha1").update(configInfo.text).digest("hex")
+      : configInfo.sig;
+  const metaKey = `${gitDirs.repoKey}|${gitDirs.commonDir}|${headState.headRaw}|${headState.headTipSha}|${configHash}|${globalCheck.sig}`;
+
+  const cachedFp = gitFingerprintCache.get(metaKey);
+  if (cachedFp !== undefined) {
+    setBoundedCacheEntry(gitFingerprintCache, metaKey, cachedFp);
+    return cachedFp;
+  }
+
+  let originUrl = "";
+  let usedConfigFallback = globalCheck.complex || typeof configInfo.text !== "string";
+  if (!usedConfigFallback) {
+    const parsed = parseOriginUrlFromGitConfig(configInfo.text);
+    if (parsed.complex) {
+      usedConfigFallback = true;
+    } else {
+      originUrl = parsed.url;
+    }
+  }
+  if (usedConfigFallback) {
+    originUrl = runGitReadOnly(canonicalPath, ["remote", "get-url", "origin"]);
+  }
+
+  let firstRootCommit = "";
+  if (!headState.valid) {
+    const rootCommitsRaw = runGitReadOnly(canonicalPath, ["rev-list", "--max-parents=0", "HEAD"]);
+    firstRootCommit = rootCommitsRaw ? rootCommitsRaw.split(/\r?\n/)[0].trim() : "";
+  } else if (headState.headTipSha) {
+    const rootKey = `${gitDirs.commonDir}|${headState.headTipSha}`;
+    if (rootCommitCache.has(rootKey)) {
+      firstRootCommit = rootCommitCache.get(rootKey);
+      setBoundedCacheEntry(rootCommitCache, rootKey, firstRootCommit);
+    } else {
+      const rootCommitsRaw = runGitReadOnly(canonicalPath, ["rev-list", "--max-parents=0", headState.headTipSha]);
+      firstRootCommit = rootCommitsRaw ? rootCommitsRaw.split(/\r?\n/)[0].trim() : "";
+      if (firstRootCommit) {
+        setBoundedCacheEntry(rootCommitCache, rootKey, firstRootCommit);
+      }
+    }
+  }
+
+  const fingerprint =
+    !originUrl && !firstRootCommit
+      ? null
+      : crypto.createHash("sha256").update(`${originUrl}|${firstRootCommit}`).digest("hex");
+
+  setBoundedCacheEntry(gitFingerprintCache, metaKey, fingerprint);
+  return fingerprint;
 }
 
 /**
@@ -153,25 +414,41 @@ export function inspectWorkspaceExecutableRisks(cwd) {
 }
 
 function readTrustStore(storePath) {
-  if (!fs.existsSync(storePath)) {
+  const resolved = path.resolve(storePath);
+  const info = readSmallTextCached(resolved, 512 * 1024);
+  if (!info.exists) {
+    trustStoreCache.delete(resolved);
     return { schemaVersion: TRUST_SCHEMA_VERSION, entries: {} };
   }
   try {
-    const raw = fs.readFileSync(storePath, "utf8").replace(/^\uFEFF/, "");
+    const rawText =
+      typeof info.text === "string"
+        ? info.text
+        : fs.readFileSync(resolved, "utf8");
+    const raw = rawText.replace(/^\uFEFF/, "");
+    const cached = trustStoreCache.get(resolved);
+    if (cached && cached.raw === raw) {
+      return { schemaVersion: TRUST_SCHEMA_VERSION, entries: { ...cached.entries } };
+    }
     const parsed = JSON.parse(raw);
     const entries =
       parsed && typeof parsed === "object" && parsed.entries && typeof parsed.entries === "object" && !Array.isArray(parsed.entries)
         ? { ...parsed.entries }
         : {};
-    return { schemaVersion: TRUST_SCHEMA_VERSION, entries };
+    setBoundedCacheEntry(trustStoreCache, resolved, { raw, entries });
+    return { schemaVersion: TRUST_SCHEMA_VERSION, entries: { ...entries } };
   } catch {
     // catch-ok: 信任清单损坏时 Fail-Closed 视为空信任集，避免放行不可信仓库。
+    trustStoreCache.delete(resolved);
     return { schemaVersion: TRUST_SCHEMA_VERSION, entries: {} };
   }
 }
 
 function writeTrustStoreAtomic(storePath, doc) {
   const resolved = path.resolve(storePath);
+  trustStoreCache.delete(resolved);
+  smallTextCache.delete(resolved);
+  workspaceTrustResultCache.clear();
   const dir = path.dirname(resolved);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = path.join(dir, `.trust-tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.json`);
@@ -197,6 +474,32 @@ function writeTrustStoreAtomic(storePath, doc) {
   }
 }
 
+function collectGitWatchedPaths(cwd) {
+  const { canonicalPath, storageKey: cwdKey } = normalizeWorkspaceTrustPath(cwd);
+  const gitDirs = fs.existsSync(canonicalPath) ? resolveGitDirectories(canonicalPath) : null;
+  if (!gitDirs || (cwdKey !== gitDirs.repoKey && !cwdKey.startsWith(`${gitDirs.repoKey}/`))) {
+    return [[path.join(canonicalPath, ".git", "HEAD"), "missing"]];
+  }
+  const watched = [
+    [path.join(gitDirs.commonDir, "config"), statSignature(path.join(gitDirs.commonDir, "config"))],
+    [path.join(gitDirs.gitDir, "HEAD"), statSignature(path.join(gitDirs.gitDir, "HEAD"))]
+  ];
+  const headInfo = readSmallTextCached(path.join(gitDirs.gitDir, "HEAD"), 4096);
+  const headRaw = typeof headInfo.text === "string" ? headInfo.text.trim() : "";
+  if (headRaw.startsWith("ref:")) {
+    const refParts = headRaw.slice(4).trim().split("/").filter(Boolean);
+    const refPath = path.join(gitDirs.commonDir, ...refParts);
+    watched.push([refPath, statSignature(refPath)]);
+    if (gitDirs.gitDir !== gitDirs.commonDir) {
+      const wtRefPath = path.join(gitDirs.gitDir, ...refParts);
+      watched.push([wtRefPath, statSignature(wtRefPath)]);
+    }
+    const packedPath = path.join(gitDirs.commonDir, "packed-refs");
+    watched.push([packedPath, statSignature(packedPath)]);
+  }
+  return watched;
+}
+
 /**
  * 检查工作区是否已获用户显式信任，并校核 Git 指纹一致性。
  *
@@ -205,14 +508,28 @@ function writeTrustStoreAtomic(storePath, doc) {
  */
 export function isWorkspaceTrusted(cwd, options = {}) {
   const storePath = resolveTrustStorePath(options);
+  const rawCwdKey = `${path.resolve(storePath)}|${String(cwd || "")}`;
+
+  if (options.gitFingerprint === undefined) {
+    const cachedEntry = workspaceTrustResultCache.get(rawCwdKey);
+    if (cachedEntry) {
+      const storeSigNow = statSignature(storePath);
+      if (storeSigNow === cachedEntry.storeSig && cachedEntry.watched.every(([p, sig]) => statSignature(p) === sig)) {
+        setBoundedCacheEntry(workspaceTrustResultCache, rawCwdKey, cachedEntry);
+        return cachedEntry.result;
+      }
+    }
+  }
+
   const { canonicalPath, storageKey } = normalizeWorkspaceTrustPath(cwd);
   const currentFingerprint =
     options.gitFingerprint !== undefined ? options.gitFingerprint : computeWorkspaceGitFingerprint(canonicalPath);
   const store = readTrustStore(storePath);
   const record = store.entries[storageKey] ?? null;
 
+  let result;
   if (!record || typeof record !== "object") {
-    return {
+    result = {
       trusted: false,
       reason: "untrusted",
       canonicalPath,
@@ -221,10 +538,8 @@ export function isWorkspaceTrusted(cwd, options = {}) {
       gitFingerprint: currentFingerprint,
       record: null
     };
-  }
-
-  if (record.gitFingerprint && currentFingerprint !== record.gitFingerprint) {
-    return {
+  } else if (record.gitFingerprint && currentFingerprint !== record.gitFingerprint) {
+    result = {
       trusted: false,
       reason: "git_fingerprint_changed",
       canonicalPath,
@@ -233,17 +548,26 @@ export function isWorkspaceTrusted(cwd, options = {}) {
       gitFingerprint: currentFingerprint,
       record
     };
+  } else {
+    result = {
+      trusted: true,
+      reason: "trusted",
+      canonicalPath,
+      storageKey,
+      trustFile: storePath,
+      gitFingerprint: currentFingerprint,
+      record
+    };
   }
 
-  return {
-    trusted: true,
-    reason: "trusted",
-    canonicalPath,
-    storageKey,
-    trustFile: storePath,
-    gitFingerprint: currentFingerprint,
-    record
-  };
+  if (options.gitFingerprint === undefined) {
+    setBoundedCacheEntry(workspaceTrustResultCache, rawCwdKey, {
+      storeSig: statSignature(storePath),
+      watched: collectGitWatchedPaths(canonicalPath),
+      result
+    });
+  }
+  return result;
 }
 
 /**

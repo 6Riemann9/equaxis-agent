@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import { RISK } from "#protocol/permission";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PLAN_READ_ONLY_TOOLS, RISK } from "#protocol/permission";
 import { analyzeShellAst } from "./shell-ast.mjs";
 import { classifyBash, classifyBashLegacy } from "./policy/bash-rules.mjs";
 import { parseConnectorToolTarget, resolveConnectorToolPolicy } from "./policy/connector.mjs";
@@ -56,9 +59,361 @@ export const UNREGISTERED_SHELL_TOOLS = new Set([
   "shell_exec", "bash_exec", "pwsh_exec", "powershell_exec", "win_shell"
 ]);
 
-function classifyRegisteredShellCall(dialect, input, config) {
+function collectKnownHomeDirs() {
+  const rawHomes = [os.homedir(), process.env.HOME, process.env.USERPROFILE];
+  const homes = [];
+  for (const raw of rawHomes) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const norm = raw.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+    if (norm && !homes.includes(norm)) homes.push(norm);
+  }
+  const rawAgentDir = typeof process.env.PI_CODING_AGENT_DIR === "string" ? process.env.PI_CODING_AGENT_DIR.trim() : "";
+  const agentDir = rawAgentDir
+    ? rawAgentDir.replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase()
+    : "";
+  homes.sort((a, b) => b.length - a.length);
+  return { homes, agentDir };
+}
+
+function canonicalizeSlashPath(slashPath) {
+  const raw = String(slashPath ?? "");
+  const isHome = raw === "<home>" || raw.startsWith("<home>/");
+  const prefix = isHome ? "<home>" : "";
+  const body = isHome ? raw.slice(prefix.length) : raw;
+  const driveMatch = !isHome ? /^([a-z]:)\/(.*)$/.exec(body) : null;
+  const rootPrefix = isHome ? "<home>" : driveMatch ? driveMatch[1] : body.startsWith("/") ? "" : null;
+  const rest = driveMatch ? driveMatch[2] : body;
+  const stack = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") stack.pop();
+      else if (rootPrefix === null) stack.push("..");
+      continue;
+    }
+    stack.push(seg);
+  }
+  if (rootPrefix === "<home>") return stack.length > 0 ? `<home>/${stack.join("/")}` : "<home>";
+  if (rootPrefix !== null) return `${rootPrefix}/${stack.join("/")}`;
+  return stack.join("/");
+}
+
+function stripShellPathObfuscation(raw) {
+  return String(raw ?? "")
+    .replace(/`/g, "")
+    .replace(/\\([^\\/:*?"<>|\s])/g, "$1")
+    .replace(/['"]+/g, "");
+}
+
+function normalizeSymbolicHome(rawSlash, homes, agentDir) {
+  let s = rawSlash.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+/g, "/");
+  s = s
+    .replace(/^(?:\$\{env:pi_coding_agent_dir\}|\$env:pi_coding_agent_dir|\$\{pi_coding_agent_dir\}|\$pi_coding_agent_dir|%pi_coding_agent_dir%)(?=$|\/)/i, "<home>/.pi/agent")
+    .replace(/^(?:~|\$\{env:(?:userprofile|home)\}|\$env:(?:userprofile|home)|\$\{(?:userprofile|home|homepath)\}|\$(?:userprofile|home|homepath)|%(?:userprofile|home|homepath)%|%homedrive%%homepath%|\$env:homedrive\$env:homepath)(?=$|\/)/i, "<home>");
+  const lower = s.toLowerCase();
+  if (agentDir && (lower === agentDir || lower.startsWith(`${agentDir}/`))) {
+    return `<home>/.pi/agent${lower.slice(agentDir.length)}`;
+  }
+  for (const h of homes) {
+    if (lower === h || lower.startsWith(`${h}/`)) {
+      return `<home>${lower.slice(h.length)}`;
+    }
+  }
+  return lower;
+}
+
+function matchNormalizedCredentialCandidate(norm) {
+  if (!norm) return null;
+  if (norm.includes("\0")) return "null-byte";
+  const canon = canonicalizeSlashPath(norm);
+
+  if (/(?:^|\/)\.ssh(?:\/|$)/.test(canon)) return "~/.ssh";
+  if (/(?:^|\/)\.aws(?:\/|$)/.test(canon)) return "~/.aws";
+  if (/(?:^|\/)\.gnupg(?:\/|$)/.test(canon)) return "~/.gnupg";
+  if (/(?:^|\/)\.pi\/auth\.json$/.test(canon)) return ".pi/auth.json";
+  if (/(?:^|\/)\.pi\/agent\/(?:auth\.json|oauth[^/]*|credentials[^/]*|models\.json)$/.test(canon)) {
+    return "~/.pi/agent/auth.json";
+  }
+  if (/(?:^|\/)\.pi\/agent(?:$|\/\*|\/\*\*|\/[^/]*\*)/.test(canon)) {
+    return "~/.pi/agent/**";
+  }
+
+  if (canon === "<home>" || canon.startsWith("<home>/")) {
+    const rel = canon === "<home>" ? "" : canon.slice("<home>/".length);
+    if (!rel) return null;
+    if (rel === ".pi" || /^\.pi\/(?:\*|\*\*)/.test(rel)) return "~/.pi/**";
+    if (rel === ".pi/agent" || rel.startsWith(".pi/agent/")) {
+      const sub = rel === ".pi/agent" ? "" : rel.slice(".pi/agent/".length);
+      const isExplicitSkill =
+        (sub === "skills" || sub.startsWith("skills/")) &&
+        !sub.includes("*") &&
+        !sub.includes("?") &&
+        !/(?:^|\/)(?:auth|oauth|credential|secret|token)/.test(sub);
+      return isExplicitSkill ? null : "~/.pi/agent/**";
+    }
+    if (/^\.(?:\*|(?:p|s|a|g|k)[^/]*\*)(?:\/|$)/.test(rel) || /^\.p[^/]*\*\/(?:\*|agent\b)/.test(rel)) {
+      return "~/.credentials-glob";
+    }
+    if (rel === ".kube" || rel.startsWith(".kube/")) return "~/.kube";
+    if (rel === ".docker/config.json" || /^\.docker\/(?:\*|\*\*)/.test(rel)) return "~/.docker/config.json";
+    if (rel === ".config/gh" || rel.startsWith(".config/gh/")) return "~/.config/gh";
+    if (rel === ".config/gcloud" || rel.startsWith(".config/gcloud/")) return "~/.config/gcloud";
+    if (rel === ".azure" || rel.startsWith(".azure/")) return "~/.azure";
+    if (rel === ".npmrc" || rel === ".pypirc" || rel === ".netrc" || rel === ".git-credentials" || rel === ".vault-token") {
+      return `~/${rel}`;
+    }
+    if (rel === ".equaxis/hub" || rel.startsWith(".equaxis/hub/") || /^\.equaxis\/(?:auth|credential|secret)/.test(rel)) {
+      return "~/.equaxis/hub";
+    }
+    if (rel === "**" || /^\*\*(?:\/|$)/.test(rel) || /^\*\/.*(?:json|key|pem|auth|ssh|aws|gnupg|pi)/.test(rel)) {
+      return "~/**";
+    }
+  }
+  return null;
+}
+
+function splitCredentialPathCandidates(rawValue) {
+  const raw = String(rawValue ?? "").trim();
+  if (!raw) return [];
+  const items = [];
+  const rawItems = raw.includes(",") ? raw.split(",") : [raw];
+  for (const part of rawItems) {
+    const cleaned = part.trim().replace(/^['"]+|['"]+$/g, "");
+    if (cleaned) items.push(cleaned);
+  }
+  return items;
+}
+
+function expandEnvRefsForCredentialCheck(text, envMap) {
+  if (!envMap || envMap.size === 0) return [text];
+  const expanded = text
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, k) => envMap.get(k) ?? envMap.get(k.toUpperCase()) ?? m)
+    .replace(/\$(?!env:)([A-Za-z_][A-Za-z0-9_]*)/g, (m, k) => envMap.get(k) ?? envMap.get(k.toUpperCase()) ?? m)
+    .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => envMap.get(k.toUpperCase()) ?? envMap.get(k) ?? m);
+  return expanded !== text ? [text, expanded] : [text];
+}
+
+export function inspectHostCredentialPath(targetPath, cwd, envMap = null) {
+  const candidates = splitCredentialPathCandidates(targetPath);
+  if (candidates.length === 0) return null;
+  const { homes, agentDir } = collectKnownHomeDirs();
+
+  for (const candidate of candidates) {
+    if (candidate.includes("\0")) return { pattern: "null-byte", target: candidate };
+    for (const expanded of expandEnvRefsForCredentialCheck(candidate, envMap)) {
+      const variants = [expanded];
+      const deobf = stripShellPathObfuscation(expanded);
+      if (deobf && deobf !== expanded) variants.push(deobf);
+
+      for (const variant of variants) {
+        const symNorm = normalizeSymbolicHome(variant, homes, agentDir);
+        const directHit = matchNormalizedCredentialCandidate(symNorm);
+        if (directHit) return { pattern: directHit, target: candidate };
+
+        const hasSymbolicPrefix = symNorm.startsWith("<home>") || /[$%]/.test(variant);
+        if (cwd && !hasSymbolicPrefix && !variant.includes("*") && !variant.includes("?")) {
+          try {
+            const abs = path.resolve(cwd, variant);
+            const absHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(abs, homes, agentDir));
+            if (absHit) return { pattern: absHit, target: candidate };
+            try {
+              const real = fs.realpathSync.native(abs);
+              const realHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(real, homes, agentDir));
+              if (realHit) return { pattern: realHit, target: candidate };
+            } catch {
+              // catch-ok: 目标尚未存在或不可解析真实路径时沿用词法结果
+            }
+          } catch {
+            // catch-ok: 非法路径字符忽略
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function collectAssignmentEnvMap(command, analysis) {
+  const envMap = new Map();
+  const record = (name, val) => {
+    if (!name || typeof val !== "string") return;
+    const cleaned = val.trim().replace(/^['"]+|['"]+$/g, "");
+    envMap.set(name, cleaned);
+    envMap.set(name.toUpperCase(), cleaned);
+  };
+  for (const item of analysis?.assignments ?? []) {
+    record(item?.name, item?.value);
+  }
+  for (const cmd of analysis?.commands ?? []) {
+    for (const item of cmd?.assignments ?? []) {
+      record(item?.name, item?.value);
+    }
+  }
+  const assignRe = /(?:^|[;\r\n&|]\s*)(?:\$)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("[^"]*"|'[^']*'|[^\s;&|\r\n]+)/g;
+  for (const match of String(command ?? "").matchAll(assignRe)) {
+    record(match[1], match[2]);
+  }
+  return envMap;
+}
+
+const SKIP_PATTERN_ARG_COMMANDS = new Set(["grep", "egrep", "fgrep", "rg"]);
+const LITERAL_PRINT_COMMANDS = new Set(["echo", "printf", "write-output", "true", "false"]);
+
+function extractShellCommandPathCandidates(cmd) {
+  const name = cmd?.name ?? "";
+  const rawArgs = Array.isArray(cmd?.rawArgs) ? cmd.rawArgs : [];
+  const argPairs = rawArgs.map((w, idx) => ({
+    norm: w?.normalizedText || w?.text || cmd.args?.[idx] || "",
+    win: w?.windowsText || w?.normalizedText || w?.text || cmd.args?.[idx] || ""
+  }));
+  const targets = [];
+  const pushArg = (pair) => {
+    if (!pair) return;
+    if (pair.win) targets.push(pair.win);
+    if (pair.norm && pair.norm !== pair.win) targets.push(pair.norm);
+  };
+
+  if (LITERAL_PRINT_COMMANDS.has(name)) {
+    return targets;
+  }
+
+  if (SKIP_PATTERN_ARG_COMMANDS.has(name)) {
+    let hasExplicitPattern = false;
+    let skipFirstPositional = true;
+    for (let i = 0; i < argPairs.length; i += 1) {
+      const a = argPairs[i].norm;
+      const low = a.toLowerCase();
+      if (a === "--") {
+        skipFirstPositional = !hasExplicitPattern;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        if (low === "-e" || low === "--regexp") {
+          hasExplicitPattern = true;
+          i += 1;
+        } else if (low === "-f" || low === "--file") {
+          hasExplicitPattern = true;
+          if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
+        } else if (low === "-g" || low === "--glob") {
+          if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
+        } else if (low.startsWith("--file=") || low.startsWith("--glob=") || low.startsWith("-g=")) {
+          targets.push(argPairs[i].win.slice(argPairs[i].win.indexOf("=") + 1));
+        } else if (low === "-m" || low === "--max-count" || low === "-a" || low === "-b" || low === "-c" || low === "-t" || low === "--type") {
+          i += 1;
+        }
+        continue;
+      }
+      if (skipFirstPositional && !hasExplicitPattern) {
+        skipFirstPositional = false;
+        continue;
+      }
+      pushArg(argPairs[i]);
+    }
+    return targets;
+  }
+
+  if (name === "select-string" || name === "sls") {
+    let hasExplicitPattern = false;
+    let hasExplicitPath = false;
+    for (let i = 0; i < argPairs.length; i += 1) {
+      const low = argPairs[i].norm.toLowerCase();
+      if (/^[-/](?:pat|patt|patte|patter|pattern)(?:[:=]|$)/i.test(low)) {
+        hasExplicitPattern = true;
+        if (!low.includes(":") && !low.includes("=") && i + 1 < argPairs.length) i += 1;
+        continue;
+      }
+      if (/^[-/](?:path|literalpath|lp)(?:[:=]|$)/i.test(low)) {
+        hasExplicitPath = true;
+        if (low.includes(":") || low.includes("=")) {
+          targets.push(argPairs[i].win.slice(argPairs[i].win.search(/[:=]/) + 1));
+        } else if (i + 1 < argPairs.length) {
+          pushArg(argPairs[++i]);
+        }
+        continue;
+      }
+      if (low.startsWith("-") || low.startsWith("/")) {
+        if ((low === "-encoding" || low === "-context") && i + 1 < argPairs.length) i += 1;
+        continue;
+      }
+      if (!hasExplicitPattern && !hasExplicitPath) {
+        hasExplicitPattern = true;
+        continue;
+      }
+      pushArg(argPairs[i]);
+    }
+    return targets;
+  }
+
+  for (const pair of argPairs) {
+    const eqOrColon = pair.win.search(/[:=]/);
+    if ((pair.win.startsWith("-") || pair.win.startsWith("/")) && eqOrColon !== -1) {
+      targets.push(pair.win.slice(eqOrColon + 1));
+    }
+    pushArg(pair);
+  }
+  return targets;
+}
+
+const INLINE_CREDENTIAL_TEXT_RE =
+  /(?:^|[\s"'`(/\\])(?:~|[.$%]?(?:env:)?(?:userprofile|home|pi_coding_agent_dir)|[a-z]:)?[/\\]*(?:\.pi[/\\]+agent(?:[/\\]+(?:auth\.json|oauth|credentials|models\.json|\*\*?)|$)|\.pi[/\\]+auth\.json|\.ssh(?:[/\\]|$)|\.aws(?:[/\\]|$)|\.gnupg(?:[/\\]|$)|\.kube(?:[/\\]|$)|\.docker[/\\]+config\.json|\.git-credentials|\.netrc|\.npmrc|\.pypirc|\.equaxis[/\\]+hub)/i;
+
+function inspectHostCredentialShellCall(command, { dialect = "auto", analysis, cwd } = {}) {
+  const ast = analysis ?? analyzeShellAst(command, { dialect });
+  const envMap = collectAssignmentEnvMap(command, ast);
+
+  for (const [, val] of envMap.entries()) {
+    const hit = inspectHostCredentialPath(val, cwd, envMap);
+    if (hit) return hit;
+  }
+
+  for (const cmd of ast.commands) {
+    for (const candidate of extractShellCommandPathCandidates(cmd)) {
+      const hit = inspectHostCredentialPath(candidate, cwd, envMap);
+      if (hit) return hit;
+    }
+  }
+
+  for (const redir of ast.redirects) {
+    const cand = redir?.target?.windowsText || redir?.target?.normalizedText || redir?.target?.text;
+    if (cand) {
+      const hit = inspectHostCredentialPath(cand, cwd, envMap);
+      if (hit) return hit;
+    }
+  }
+
+  for (const interp of ast.inlineInterpreters) {
+    if (interp?.code && INLINE_CREDENTIAL_TEXT_RE.test(interp.code)) {
+      return { pattern: "host credential directory", target: interp.command };
+    }
+  }
+
+  if (ast.parseError || ast.dynamicEvaluations.length > 0) {
+    for (const token of String(command ?? "").split(/[\s;|&()<>]+/)) {
+      const hit = inspectHostCredentialPath(token, cwd, envMap);
+      if (hit) return hit;
+    }
+  }
+
+  return null;
+}
+
+function credentialBlockVerdict(hit) {
+  return {
+    risk: RISK.BLOCKED,
+    reason: `host credential path access blocked: ${hit.pattern}`,
+    approval: false,
+    ruleId: "policy.credential_path_blocked",
+    allowHint: "Never read, scan, or modify host credential directories (~/.pi/agent/auth.json, ~/.ssh, ~/.aws, ~/.gnupg)."
+  };
+}
+
+function classifyRegisteredShellCall(dialect, input, config, cwd) {
   const command = String(input?.command ?? "");
   const analysis = analyzeShellAst(command, { dialect });
+  const credHit = inspectHostCredentialShellCall(command, { dialect, analysis, cwd });
+  if (credHit) {
+    return credentialBlockVerdict(credHit);
+  }
   const targetHit = inspectProtectedShellTarget(command, config?.protectPaths, { dialect, analysis });
   if (targetHit && targetHit.kind !== "inline-read") {
     return {
@@ -91,7 +446,7 @@ function classifyRegisteredShellCall(dialect, input, config) {
   };
 }
 
-function classifyUnregisteredShellCall(toolName, input, config) {
+function classifyUnregisteredShellCall(toolName, input, config, cwd) {
   const rawCmd =
     typeof input?.command === "string"
       ? input.command
@@ -101,6 +456,10 @@ function classifyUnregisteredShellCall(toolName, input, config) {
           ? input.script
           : "";
   if (rawCmd) {
+    const credHit = inspectHostCredentialShellCall(rawCmd, { dialect: "auto", cwd });
+    if (credHit) {
+      return credentialBlockVerdict(credHit);
+    }
     const protectedPattern = protectedShellWriteTarget(rawCmd, config?.protectPaths, { dialect: "auto" });
     if (protectedPattern) {
       return {
@@ -121,8 +480,23 @@ function classifyUnregisteredShellCall(toolName, input, config) {
   };
 }
 
+function classifyReadInspectionTool(ruleId, input, cwd, { checkPatternAsPath = false } = {}) {
+  const candidates = [input?.path, input?.file_path, input?.dir, input?.glob];
+  if (checkPatternAsPath) candidates.push(input?.pattern);
+  for (const cand of candidates) {
+    if (typeof cand !== "string" || !cand.trim()) continue;
+    const credHit = inspectHostCredentialPath(cand, cwd);
+    if (credHit) return credentialBlockVerdict(credHit);
+  }
+  return { risk: RISK.LOW, reason: "read-only workspace inspection", approval: false, ruleId };
+}
+
 function classifyFileMutation(input, config, cwd) {
   const targetPath = String(input?.path ?? "");
+  const credHit = inspectHostCredentialPath(targetPath, cwd);
+  if (credHit) {
+    return credentialBlockVerdict(credHit);
+  }
   const protectedPattern = matchesProtectedPath(targetPath, config?.protectPaths);
   if (protectedPattern) {
     return {
@@ -176,26 +550,62 @@ function classifyFileMutation(input, config, cwd) {
   };
 }
 
+function classifyMultiEdit(input, config, cwd) {
+  const paths = [];
+  if (typeof input?.path === "string" && input.path.trim()) paths.push(input.path);
+  for (const list of [input?.files, input?.edits]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (typeof entry?.path === "string" && entry.path.trim()) paths.push(entry.path);
+    }
+  }
+  if (paths.length === 0) {
+    return { risk: RISK.MEDIUM, reason: "workspace file mutation", approval: false, ruleId: "fs.workspace_mutation" };
+  }
+  let highest = null;
+  for (const p of paths) {
+    const verdict = classifyFileMutation({ path: p }, config, cwd);
+    if (verdict.risk === RISK.BLOCKED) return verdict;
+    if (verdict.risk === RISK.HIGH) highest = verdict;
+    else if (!highest) highest = verdict;
+  }
+  return highest ?? { risk: RISK.MEDIUM, reason: "workspace file mutation", approval: false, ruleId: "fs.workspace_mutation" };
+}
+
 const READ_ONLY_BROWSER_ACTIONS = new Set([
   "status", "snapshot", "console", "network", "tabs", "screenshot"
 ]);
 
-/** 工具名 → 策略分类器注册表（统一覆盖 Shell 方言与内建工具）。 */
+const SWARM_READ_ACTIONS = new Set(["status", "models", "diff"]);
+
+/** 工具名 → 策略分类器注册表（统一覆盖 Shell 方言、内建工具及与 PLAN_READ_ONLY_TOOLS 对齐的只读扩展工具）。 */
 export const TOOL_CLASSIFIER_REGISTRY = new Map([
-  ["bash", (input, config) => classifyRegisteredShellCall("auto", input, config)],
-  ["powershell", (input, config) => classifyRegisteredShellCall("powershell", input, config)],
-  ["pwsh", (input, config) => classifyRegisteredShellCall("powershell", input, config)],
-  ["ast_inspect", () => ({ risk: RISK.LOW, reason: "read-only AST inspection", approval: false, ruleId: "ast.inspect" })],
+  ["bash", (input, config, cwd) => classifyRegisteredShellCall("auto", input, config, cwd)],
+  ["powershell", (input, config, cwd) => classifyRegisteredShellCall("powershell", input, config, cwd)],
+  ["pwsh", (input, config, cwd) => classifyRegisteredShellCall("powershell", input, config, cwd)],
+  ["read", (input, _config, cwd) => classifyReadInspectionTool("fs.read", input, cwd)],
+  ["grep", (input, _config, cwd) => classifyReadInspectionTool("fs.grep", input, cwd)],
+  ["find", (input, _config, cwd) => classifyReadInspectionTool("fs.find", input, cwd, { checkPatternAsPath: true })],
+  ["ls", (input, _config, cwd) => classifyReadInspectionTool("fs.ls", input, cwd)],
+  ["ast_inspect", (input, _config, cwd) => classifyReadInspectionTool("ast.inspect", input, cwd)],
   [
     "ast_rename",
     (input, config, cwd) =>
       input?.apply !== true
-        ? { risk: RISK.LOW, reason: "AST rename preview", approval: false, ruleId: "ast.rename_preview" }
+        ? classifyReadInspectionTool("ast.rename_preview", input, cwd)
         : classifyFileMutation(input, config, cwd)
   ],
   ["write", (input, config, cwd) => classifyFileMutation(input, config, cwd)],
   ["edit", (input, config, cwd) => classifyFileMutation(input, config, cwd)],
+  ["multi_edit", (input, config, cwd) => classifyMultiEdit(input, config, cwd)],
+  ["tool_search", () => ({ risk: RISK.LOW, reason: "read-only tool catalog search", approval: false, ruleId: "tool.search" })],
+  ["tool_schedule", () => ({ risk: RISK.LOW, reason: "read-only tool execution schedule planning", approval: false, ruleId: "tool.schedule" })],
+  ["settings_panel", () => ({ risk: RISK.LOW, reason: "read-only settings inspection", approval: false, ruleId: "settings.panel" })],
+  ["web_search", () => ({ risk: RISK.LOW, reason: "read-only web search", approval: false, ruleId: "network.web_search" })],
+  ["search", () => ({ risk: RISK.LOW, reason: "read-only web search", approval: false, ruleId: "network.search" })],
   ["web_crawl", () => ({ risk: RISK.MEDIUM, reason: "external network request", approval: false, ruleId: "network.web_crawl" })],
+  ["crawl", () => ({ risk: RISK.MEDIUM, reason: "external network request", approval: false, ruleId: "network.crawl" })],
+  ["scrape", () => ({ risk: RISK.MEDIUM, reason: "external network request", approval: false, ruleId: "network.scrape" })],
   [
     "browser_action",
     (input) =>
@@ -218,14 +628,84 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
         ? { risk: RISK.HIGH, reason: "external protocol adapter process", approval: true, ruleId: "protocol.process_probe", allowHint: "Use in-memory probe mode or approve adapter launch." }
         : { risk: RISK.LOW, reason: "in-memory protocol probe", approval: false, ruleId: "protocol.memory_probe" }
   ],
+  ["lsp_query", (input, _config, cwd) => classifyReadInspectionTool("code_intel.lsp_query", input, cwd)],
   [
     "memory",
-    (input) =>
-      input?.command === "view"
+    (input, _config, cwd) => {
+      const credHit = typeof input?.path === "string" ? inspectHostCredentialPath(input.path, cwd) : null;
+      if (credHit) return credentialBlockVerdict(credHit);
+      return input?.command === "view"
         ? { risk: RISK.LOW, reason: "read-only memory view", approval: false, ruleId: "memory.view" }
-        : { risk: RISK.MEDIUM, reason: "durable file memory mutation", approval: false, ruleId: "memory.mutation" }
-  ]
+        : { risk: RISK.MEDIUM, reason: "durable file memory mutation", approval: false, ruleId: "memory.mutation" };
+    }
+  ],
+  ["code_graph_query", () => ({ risk: RISK.LOW, reason: "read-only code graph query", approval: false, ruleId: "code_graph.query" })],
+  ["code_graph_rebuild", () => ({ risk: RISK.MEDIUM, reason: "code graph index rebuild", approval: false, ruleId: "code_graph.rebuild" })],
+  ["wiki_search", () => ({ risk: RISK.LOW, reason: "read-only documentation wiki search", approval: false, ruleId: "wiki.search" })],
+  ["wiki_graph", () => ({ risk: RISK.LOW, reason: "read-only documentation wiki graph", approval: false, ruleId: "wiki.graph" })],
+  ["wiki_ingest", () => ({ risk: RISK.MEDIUM, reason: "documentation wiki index rebuild", approval: false, ruleId: "wiki.ingest" })],
+  ["goal_status", () => ({ risk: RISK.LOW, reason: "read-only goal status inspection", approval: false, ruleId: "goal.status" })],
+  ["todo_write", () => ({ risk: RISK.LOW, reason: "session task checklist update", approval: false, ruleId: "task.todo_write" })],
+  ["task_update", () => ({ risk: RISK.LOW, reason: "session task item update", approval: false, ruleId: "task.update" })],
+  ["task_list", () => ({ risk: RISK.LOW, reason: "read-only task list inspection", approval: false, ruleId: "task.list" })],
+  ["skill_search", () => ({ risk: RISK.LOW, reason: "read-only skill search", approval: false, ruleId: "skill.search" })],
+  ["skill_list", () => ({ risk: RISK.LOW, reason: "read-only skill list", approval: false, ruleId: "skill.list" })],
+  ["skill_learn", () => ({ risk: RISK.MEDIUM, reason: "procedural skill candidate write", approval: false, ruleId: "skill.learn" })],
+  ["skill_install", () => ({ risk: RISK.MEDIUM, reason: "external skill installation", approval: false, ruleId: "skill.install" })],
+  ["ask_user", () => ({ risk: RISK.LOW, reason: "interactive user clarification", approval: false, ruleId: "ui.ask_user" })],
+  [
+    "swarm",
+    (input) => {
+      const action = String(input?.action ?? "");
+      if (SWARM_READ_ACTIONS.has(action) || (action === "merge" && input?.dryRun === true)) {
+        return { risk: RISK.LOW, reason: "read-only swarm inspection", approval: false, ruleId: "swarm.read" };
+      }
+      if (action === "kill" && input?.force === true) {
+        return { risk: RISK.HIGH, reason: "forced swarm worker termination", approval: true, ruleId: "swarm.force_kill", allowHint: "Verify unmerged worktree changes or approve forced termination." };
+      }
+      return { risk: RISK.MEDIUM, reason: "swarm worker coordination", approval: false, ruleId: "swarm.control" };
+    }
+  ],
+  ["post_message", () => ({ risk: RISK.MEDIUM, reason: "swarm board message post", approval: false, ruleId: "swarm.post_message" })],
+  ["read_board", () => ({ risk: RISK.LOW, reason: "read-only swarm board inspection", approval: false, ruleId: "swarm.read_board" })],
+  ["swarm_wait", () => ({ risk: RISK.LOW, reason: "read-only swarm board wait", approval: false, ruleId: "swarm.wait" })],
+  ["subagent_list", () => ({ risk: RISK.LOW, reason: "read-only subagent list", approval: false, ruleId: "subagent.list" })],
+  ["subagent_check", () => ({ risk: RISK.LOW, reason: "read-only subagent status check", approval: false, ruleId: "subagent.check" })],
+  ["subagent_messages", () => ({ risk: RISK.LOW, reason: "read-only subagent inbox read", approval: false, ruleId: "subagent.messages" })],
+  ["subagent_wait", () => ({ risk: RISK.LOW, reason: "read-only subagent wait", approval: false, ruleId: "subagent.wait" })],
+  ["subagent_schedule", () => ({ risk: RISK.MEDIUM, reason: "subagent DAG execution", approval: false, ruleId: "subagent.schedule" })],
+  ["subagent_spawn", () => ({ risk: RISK.MEDIUM, reason: "subagent process spawn", approval: false, ruleId: "subagent.spawn" })],
+  ["subagent_cancel", () => ({ risk: RISK.MEDIUM, reason: "subagent cancellation", approval: false, ruleId: "subagent.cancel" })],
+  ["subagent_message", () => ({ risk: RISK.MEDIUM, reason: "subagent message dispatch", approval: false, ruleId: "subagent.message" })],
+  ["companion_list_teammates", () => ({ risk: RISK.LOW, reason: "read-only companion teammates list", approval: false, ruleId: "companion.list_teammates" })],
+  ["companion_task_status", () => ({ risk: RISK.LOW, reason: "read-only companion task status", approval: false, ruleId: "companion.task_status" })],
+  ["companion_logs", () => ({ risk: RISK.LOW, reason: "read-only companion task logs", approval: false, ruleId: "companion.logs" })],
+  ["companion_artifacts", () => ({ risk: RISK.LOW, reason: "read-only companion task artifacts", approval: false, ruleId: "companion.artifacts" })],
+  ["companion_backends", () => ({ risk: RISK.LOW, reason: "read-only companion backends inspection", approval: false, ruleId: "companion.backends" })],
+  ["companion_topology", () => ({ risk: RISK.LOW, reason: "read-only companion topology inspection", approval: false, ruleId: "companion.topology" })],
+  ["companion_create_teammate", () => ({ risk: RISK.MEDIUM, reason: "companion teammate mutation", approval: false, ruleId: "companion.create_teammate" })],
+  ["companion_submit_task", () => ({ risk: RISK.MEDIUM, reason: "companion task submission", approval: false, ruleId: "companion.submit_task" })],
+  ["companion_send_message", () => ({ risk: RISK.MEDIUM, reason: "companion message dispatch", approval: false, ruleId: "companion.send_message" })],
+  ["companion_routines", () => ({ risk: RISK.MEDIUM, reason: "companion routine management", approval: false, ruleId: "companion.routines" })],
+  ["companion_credentials", () => ({ risk: RISK.MEDIUM, reason: "companion credential lifecycle", approval: false, ruleId: "companion.credentials" })],
+  ["companion_approvals", () => ({ risk: RISK.MEDIUM, reason: "companion approval decision", approval: false, ruleId: "companion.approvals" })],
+  ["companion_template", () => ({ risk: RISK.MEDIUM, reason: "companion template export/import", approval: false, ruleId: "companion.template" })],
+  ["companion_patch", () => ({ risk: RISK.MEDIUM, reason: "companion patch generation", approval: false, ruleId: "companion.patch" })],
+  ["companion_revert", () => ({ risk: RISK.MEDIUM, reason: "companion workspace revert", approval: false, ruleId: "companion.revert" })],
+  ["workflow", () => ({ risk: RISK.MEDIUM, reason: "workflow execution", approval: false, ruleId: "workflow.run" })]
 ]);
+
+// 与 #protocol/permission 的 PLAN_READ_ONLY_TOOLS 保持注册对齐（缺失时按只读低危兜底）
+for (const readOnlyTool of PLAN_READ_ONLY_TOOLS) {
+  if (!TOOL_CLASSIFIER_REGISTRY.has(readOnlyTool)) {
+    TOOL_CLASSIFIER_REGISTRY.set(readOnlyTool, () => ({
+      risk: RISK.LOW,
+      reason: "read-only protocol-registered tool",
+      approval: false,
+      ruleId: `protocol.readonly.${readOnlyTool}`
+    }));
+  }
+}
 
 function classifyBaseToolCall(toolName, input, config, cwd) {
   if (containsSecretLikeInput(input, { ignoreKeys: ["old_str", "oldText"] })) {
@@ -246,7 +726,7 @@ function classifyBaseToolCall(toolName, input, config, cwd) {
   }
 
   if (UNREGISTERED_SHELL_TOOLS.has(normalizedName)) {
-    return classifyUnregisteredShellCall(toolName, input, config);
+    return classifyUnregisteredShellCall(toolName, input, config, cwd);
   }
 
   return {

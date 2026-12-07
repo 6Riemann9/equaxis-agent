@@ -304,6 +304,7 @@ function applyModeTransition({
   });
   if (!transition.ok) {
     trace?.(ctx, "permission_mode_rejected", {
+      kind: "policy",
       currentMode: currentMode ?? null,
       targetMode,
       sandboxed,
@@ -315,8 +316,9 @@ function applyModeTransition({
   }
   setActiveMode(transition.mode);
   trace?.(ctx, "permission_mode_changed", {
+    kind: "policy",
     previousMode: currentMode ?? null,
-    mode: transition.mode,
+    permissionMode: transition.mode,
     sandboxed,
     source
   });
