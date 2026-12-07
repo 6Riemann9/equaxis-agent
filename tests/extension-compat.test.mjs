@@ -322,12 +322,22 @@ test("tool-catalog indexes live extension tools, intent-gate avoids systemPrompt
     getAllTools() {
       return [
         { name: "ast_inspect", description: "Inspect TypeScript AST symbol" },
-        { name: "companion_submit_task", description: "Submit persistent teammate task" }
+        { name: "companion_submit_task", description: "Submit persistent teammate task" },
+        { name: "swarm_wait", description: "Park until swarm board message arrives" },
+        { name: "read_board", description: "Read swarm message board entries" },
+        { name: "post_message", description: "Post a message onto shared swarm board" }
       ];
     }
   });
   const searchRes = await catalogTools.get("tool_search").execute("tc-ext", { query: "companion teammate", limit: 5 });
   assert.ok(searchRes.details.candidates.some((c) => c.name === "companion_submit_task"));
+  const swarmSearchRes = await catalogTools.get("tool_search").execute("tc-swarm", {
+    query: "swarm_wait read_board",
+    namespace: "swarm",
+    limit: 10
+  });
+  assert.ok(swarmSearchRes.details.candidates.some((c) => c.name === "swarm_wait" && c.namespace === "swarm"));
+  assert.ok(swarmSearchRes.details.candidates.some((c) => c.name === "read_board" && c.namespace === "swarm"));
 
   // 2) intent-gate injects dynamic message without rewriting systemPrompt
   const gateHandlers = new Map();

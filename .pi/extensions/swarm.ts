@@ -83,16 +83,38 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
   let client: ReturnType<typeof createSwarmClient> | null = null;
   let clientRoot = "";
 
+  function activateSwarmBoardTools(): void {
+    try {
+      const controller = pi as unknown as {
+        getActiveTools?: () => string[];
+        setActiveTools?: (names: string[]) => void;
+      };
+      if (typeof controller.getActiveTools === "function" && typeof controller.setActiveTools === "function") {
+        const active = controller.getActiveTools.call(pi) ?? [];
+        const activeSet = new Set(active);
+        const boardTools = ["post_message", "read_board", "swarm_wait"];
+        const additions = boardTools.filter((name) => !activeSet.has(name));
+        if (additions.length > 0) {
+          controller.setActiveTools.call(pi, [...active, ...additions]);
+        }
+      }
+    } catch {
+      // catch-ok: 旧版运行期或受限上下文未实现 setActiveTools 时安全降级，仍可通过 tool_search 激活
+    }
+  }
+
   function ensureClient(ctx?: Pick<ExtensionContext, "cwd">) {
     const cwd = ctx?.cwd ? path.resolve(ctx.cwd) : services.paths.workspace;
     if (cwd !== services.cwd) services.configure(cwd);
-    if (client && clientRoot !== cwd) {
+    const envProjectRoot = process.env.EQUAXIS_SWARM_PROJECT_ROOT?.trim();
+    const swarmRoot = envProjectRoot ? path.resolve(envProjectRoot) : cwd;
+    if (client && clientRoot !== swarmRoot) {
       void client.dispose().catch(() => null);
       client = null;
     }
     if (!client) {
-      client = createSwarmClient({ projectRoot: cwd, owner: SWARM_OWNER });
-      clientRoot = cwd;
+      client = createSwarmClient({ projectRoot: swarmRoot, owner: SWARM_OWNER });
+      clientRoot = swarmRoot;
     }
     return client;
   }
@@ -104,7 +126,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
 
   function broadcastOverview(ctx: ExtensionContext | undefined, overview: SwarmOverviewView | undefined): void {
     if (!overview) return;
-    const fallbackCwd = ctx?.cwd ? path.resolve(ctx.cwd) : clientRoot || services.paths.workspace;
+    const fallbackCwd = clientRoot || (ctx?.cwd ? path.resolve(ctx.cwd) : services.paths.workspace);
     emitStatusEvent(ctx, buildSwarmUpdatePayload(overview, fallbackCwd));
   }
 
@@ -136,7 +158,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     label: "Swarm Control",
     defaultActive: false,
     description:
-      "Coordinate multi-agent swarm workers sharing a message board: status, models, add (single/pool/tasks/fork/worktree), model (in-place hot switch), kill (guarded against unmerged worktree), title, diff, and conflict-prechecked merge.",
+      "Coordinate multi-agent swarm workers sharing a message board: status, models, add (single/pool/tasks/fork/worktree), model (in-place hot switch), kill (guarded against unmerged worktree), title, diff, and conflict-prechecked merge. Wait for worker replies with swarm_wait / read_board (do NOT poll with bash sleep), and pass autoCommit: true on merge to commit worktree edits cleanly.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("status"),
@@ -176,6 +198,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
         case "status": {
           result = await swarmClient.overview(swarmId);
           broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          activateSwarmBoardTools();
           break;
         }
         case "models": {
@@ -216,6 +239,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             ...(traceId || spanId ? { traceContext: { ...(traceId ? { traceId } : {}), ...(spanId ? { spanId } : {}) } } : {})
           });
           broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          activateSwarmBoardTools();
           break;
         }
         case "model": {
@@ -231,6 +255,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             await applyLocalModelIfMatching(ctx, result.model as { provider?: string; modelId?: string });
           }
           broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          activateSwarmBoardTools();
           break;
         }
         case "kill": {
@@ -241,6 +266,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             force: params.force
           });
           broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          activateSwarmBoardTools();
           break;
         }
         case "title": {
@@ -251,6 +277,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             plan: params.plan
           });
           broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
+          activateSwarmBoardTools();
           break;
         }
         case "diff": {
@@ -366,6 +393,8 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     services.configure(ctx?.cwd);
     const workerAgent = process.env.EQUAXIS_SWARM_AGENT?.trim();
     if (!workerAgent) return;
+    // 仅在 Swarm Worker 子进程预激活公告板协作工具，保持主会话 KV 前缀稳定
+    activateSwarmBoardTools();
     services.status.set(ctx, "swarm-worker", `swarm:${envSwarmId}/${workerAgent}`);
     services.trace.record(ctx, "swarm_worker_session_start", {
       kind: "lifecycle",

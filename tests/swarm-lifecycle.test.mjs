@@ -12,7 +12,7 @@ import { createHubDaemonManager } from "../src/hub-daemon.mjs";
 import { SubagentRuntime } from "../src/subagent-runtime.mjs";
 import { SubagentStateStore } from "../src/subagent-state-store.mjs";
 import { createPiJsonExecutor } from "../src/subagent-executor.mjs";
-import { extractBoardMentions, forkPiSessionFile } from "../src/swarm/board-store.mjs";
+import { extractBoardMentions, forkPiSessionFile, formatWorkerBriefPrompt } from "../src/swarm/board-store.mjs";
 import { createSwarmClient } from "../src/swarm/swarm-client.mjs";
 import { createSwarmManager } from "../src/swarm/swarm-manager.mjs";
 
@@ -81,6 +81,9 @@ function createFakeSessionsRegistry() {
         s.status = code === 0 ? "exited" : "error";
       }
       managerRef?.handleSessionExit(sessionId, { code });
+    },
+    emitEvent(ev) {
+      managerRef?.handleSessionEvent(ev);
     },
     promptCalls,
     modelCalls,
@@ -623,4 +626,268 @@ test("legacy subagent-executor/runtime 透传 --provider/--model 并保留未合
   assert.equal(doneClean.status, "completed");
   assert.equal(doneClean.worktree.retained, false);
   assert.equal(fs.existsSync(doneClean.worktree.worktreePath), false, "clean empty subagent worktree should be cleaned up");
+});
+
+test("Worktree Worker 扩展绑定 EQUAXIS_SWARM_PROJECT_ROOT 主公告板、预激活板工具且 Coordinator 不受影响", async (t) => {
+  // 1. formatWorkerBriefPrompt 仅在 worktree 模式追加沙箱免 git commit 指引
+  const wtPrompt = formatWorkerBriefPrompt({
+    swarmId: "default",
+    member: { name: "math-worker", depth: 1, workspaceMode: "worktree", worktreeBranch: "swarm/default/math-worker" },
+    parentName: "coordinator",
+    brief: "implement subtract",
+    seq: 1,
+    headSeq: 1
+  });
+  assert.match(wtPrompt, /autoCommit:\s*true/);
+  assert.match(wtPrompt, /do NOT run "git add" or "git commit"/);
+
+  const inheritPrompt = formatWorkerBriefPrompt({
+    swarmId: "default",
+    member: { name: "reader", depth: 1, workspaceMode: "inherit" },
+    parentName: "coordinator",
+    brief: "inspect files",
+    seq: 1,
+    headSeq: 1
+  });
+  assert.equal(inheritPrompt.includes("Worktree note:"), false);
+
+  // 2. 启动外部 Hub 并在主项目公告板写入 Coordinator #1 号消息
+  const mainRepo = makeTempDir(t, "equaxis-swarm-main-");
+  const worktreeDir = path.join(mainRepo, ".pi", "runtime", "worktrees", "default-math-worker");
+  fs.mkdirSync(worktreeDir, { recursive: true });
+  const stateDir = makeTempDir(t, "equaxis-swarm-hub-");
+  const { factory } = createFakeHubBackendFactory();
+
+  const daemon = createHubDaemonManager({ stateDir, port: 0, sessionBackendFactory: factory });
+  await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const coordClient = createSwarmClient({ projectRoot: mainRepo, stateDir });
+  await coordClient.ensure();
+  const post1 = await coordClient.post({ agent: "coordinator", text: "@math-worker 请实现 subtract" });
+  assert.equal(post1.message.seq, 1);
+  await coordClient.dispose();
+
+  const prevEnv = {
+    EQUAXIS_HUB_STATE_DIR: process.env.EQUAXIS_HUB_STATE_DIR,
+    EQUAXIS_SWARM_AGENT: process.env.EQUAXIS_SWARM_AGENT,
+    EQUAXIS_SWARM_ID: process.env.EQUAXIS_SWARM_ID,
+    EQUAXIS_SWARM_PROJECT_ROOT: process.env.EQUAXIS_SWARM_PROJECT_ROOT
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  process.env.EQUAXIS_HUB_STATE_DIR = stateDir;
+  delete process.env.EQUAXIS_SWARM_AGENT;
+  delete process.env.EQUAXIS_SWARM_ID;
+  delete process.env.EQUAXIS_SWARM_PROJECT_ROOT;
+
+  const { default: swarmExt } = await import("../.pi/extensions/swarm.ts");
+
+  // 3. Coordinator 启动不应修改 activeTools（保持 KV 前缀稳定）
+  const coordHandlers = new Map();
+  const coordSetActiveCalls = [];
+  swarmExt({
+    registerTool() {},
+    registerCommand() {},
+    getActiveTools: () => ["read", "bash"],
+    setActiveTools: (names) => coordSetActiveCalls.push(names),
+    on(ev, fn) {
+      if (!coordHandlers.has(ev)) coordHandlers.set(ev, []);
+      coordHandlers.get(ev).push(fn);
+    },
+    setModel: async () => true
+  });
+  for (const fn of coordHandlers.get("session_start") ?? []) {
+    await fn({ reason: "startup" }, { cwd: mainRepo });
+  }
+  assert.equal(coordSetActiveCalls.length, 0, "Coordinator session_start 不得篡改 activeTools");
+  for (const fn of coordHandlers.get("session_shutdown") ?? []) {
+    await fn();
+  }
+
+  // 4. Worktree Worker 启动预激活板工具，并绑定到 EQUAXIS_SWARM_PROJECT_ROOT 主公告板
+  process.env.EQUAXIS_SWARM_AGENT = "math-worker";
+  process.env.EQUAXIS_SWARM_ID = "default";
+  process.env.EQUAXIS_SWARM_PROJECT_ROOT = mainRepo;
+
+  const workerTools = new Map();
+  const workerHandlers = new Map();
+  const workerSetActiveCalls = [];
+  swarmExt({
+    registerTool(def) { workerTools.set(def.name, def); },
+    registerCommand() {},
+    getActiveTools: () => ["read", "bash"],
+    setActiveTools: (names) => workerSetActiveCalls.push(names),
+    on(ev, fn) {
+      if (!workerHandlers.has(ev)) workerHandlers.set(ev, []);
+      workerHandlers.get(ev).push(fn);
+    },
+    setModel: async () => true
+  });
+
+  const workerCtx = {
+    cwd: worktreeDir,
+    ui: { setStatus() {}, notify() {} },
+    sessionManager: { getSessionId: () => "wt-worker-sess", getSessionFile: () => undefined }
+  };
+  for (const fn of workerHandlers.get("session_start") ?? []) {
+    await fn({ reason: "startup" }, workerCtx);
+  }
+  assert.equal(workerSetActiveCalls.length, 1);
+  assert.deepEqual(workerSetActiveCalls[0], ["read", "bash", "post_message", "read_board", "swarm_wait"]);
+
+  const boardReadRes = await workerTools.get("read_board").execute("rb-1", { since: 0 }, undefined, undefined, workerCtx);
+  const readPayload = JSON.parse(boardReadRes.content[0].text);
+  assert.equal(readPayload.messages.length, 1, "worktree worker 必须能读到主项目 Coordinator 的 #1 消息");
+  assert.equal(readPayload.messages[0].seq, 1);
+
+  const post2Res = await workerTools.get("post_message").execute(
+    "pm-2",
+    { text: "@coordinator [done] subtract completed in worktree" },
+    undefined,
+    undefined,
+    workerCtx
+  );
+  const post2Payload = JSON.parse(post2Res.content[0].text);
+  assert.equal(post2Payload.message.seq, 2, "worktree worker 的回复必须写入主项目共享公告板 seq=2（而非 worktree 脑裂板 seq=1）");
+  assert.equal(
+    fs.existsSync(path.join(worktreeDir, ".pi", "runtime", "swarms")),
+    false,
+    "worktree 内绝不能初始化第二套独立 Swarm board"
+  );
+
+  for (const fn of workerHandlers.get("session_shutdown") ?? []) {
+    await fn();
+  }
+});
+
+test("SwarmManager 对 Worker 流假死自动续跑一次，二次失败或静默/崩溃结束即时唤醒 Coordinator，且 swarm add 后自动激活板工具", async (t) => {
+  const dir = makeTempDir(t, "equaxis-swarm-rec-");
+  const sessions = createFakeSessionsRegistry();
+  const mgr = createSwarmManager({
+    projectRoot: dir,
+    sessions,
+    modelCatalogLoader: createFakeCatalogLoader()
+  });
+  sessions.bindManager(mgr);
+
+  await mgr.add({ swarmId: "rec", name: "bee-1", brief: "do task" });
+  const bee1Sid = "swarm-rec-bee-1";
+
+  // 1) 首次 stream_stalled -> 自动续跑 1 次，保持 working 且不发误告警
+  const promptsBeforeRec = sessions.promptCalls.length;
+  sessions.emitEvent({ sessionId: bee1Sid, type: "error", message: "stream_stalled: stream idle timeout (90000ms)" });
+  sessions.emitEvent({ sessionId: bee1Sid, type: "message_end", aborted: true });
+  sessions.setRunning(bee1Sid, false);
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(sessions.promptCalls.length, promptsBeforeRec + 1);
+  assert.match(sessions.promptCalls.at(-1).message, /Swarm Auto-Recovery/);
+  assert.equal(mgr.getOverview("rec").workers.find((w) => w.name === "bee-1").state, "working");
+  assert.equal(
+    mgr.readBoard({ swarmId: "rec", since: 0 }).messages.some((m) => /worker-interrupted/.test(m.text)),
+    false
+  );
+
+  // 2) 第二次 stream_stalled -> 切 waiting 并通过 [worker-interrupted] 立即唤醒阻塞中的 Coordinator swarm_wait
+  const headBeforeSecondStall = mgr.readBoard({ swarmId: "rec", since: 0 }).head;
+  const waitP = mgr.swarmWait({ swarmId: "rec", agent: "coordinator", since: headBeforeSecondStall, block: true, timeoutMs: 2000 });
+  sessions.emitEvent({ sessionId: bee1Sid, type: "error", message: "stream_stalled: stream idle timeout (90000ms)" });
+  sessions.setRunning(bee1Sid, false);
+  const wokeSecond = await waitP;
+  assert.equal(wokeSecond.woke, true);
+  assert.match(wokeSecond.messages[0].text, /\[worker-interrupted\]/);
+  assert.equal(mgr.getOverview("rec").workers.find((w) => w.name === "bee-1").state, "waiting");
+
+  // 3) 未调 post_message 直接回复文本结束回合 -> 发 [worker-idle] 附带末句摘要唤醒 Coordinator
+  const wakePost = await mgr.postMessage({ swarmId: "rec", agent: "coordinator", text: "@bee-1 retry now" });
+  assert.ok(wakePost.wokeAgents.includes("bee-1"));
+  sessions.emitEvent({ sessionId: bee1Sid, type: "text_delta", delta: "all edits verified locally" });
+  sessions.setRunning(bee1Sid, false);
+  const afterIdle = mgr.readBoard({ swarmId: "rec", since: wakePost.message.seq });
+  assert.ok(
+    afterIdle.messages.some((m) => /\[worker-idle\]/.test(m.text) && m.text.includes("all edits verified locally")),
+    "静默回合结束应立即向 coordinator 发 [worker-idle]"
+  );
+
+  // 4) 运行中进程异常退出 -> 发 [worker-exited] 唤醒 Coordinator
+  const wakeBeforeCrash = await mgr.postMessage({ swarmId: "rec", agent: "coordinator", text: "@bee-1 run check" });
+  sessions.crashExit(bee1Sid, 1);
+  const afterCrash = mgr.readBoard({ swarmId: "rec", since: wakeBeforeCrash.message.seq });
+  assert.ok(afterCrash.messages.some((m) => /\[worker-exited\]/.test(m.text)));
+
+  // 5) 正常调用过 post_message 或已主动调用 swarm_wait 的 Worker 结束回合不产生多余告警
+  await mgr.add({ swarmId: "rec", name: "bee-good", brief: "report properly" });
+  const doneMsg = await mgr.postMessage({ swarmId: "rec", agent: "bee-good", text: "@coordinator [done] finished" });
+  sessions.setRunning("swarm-rec-bee-good", false);
+  const afterGood = mgr.readBoard({ swarmId: "rec", since: doneMsg.message.seq });
+  assert.equal(afterGood.messages.length, 0);
+
+  await mgr.add({ swarmId: "rec", name: "bee-park", brief: "park cleanly" });
+  const parkHead = mgr.readBoard({ swarmId: "rec", since: 0 }).head;
+  await mgr.swarmWait({ swarmId: "rec", agent: "bee-park", since: parkHead, block: false });
+  sessions.setRunning("swarm-rec-bee-park", false);
+  assert.equal(mgr.readBoard({ swarmId: "rec", since: parkHead }).messages.length, 0);
+
+  await mgr.dispose();
+
+  // 6) Coordinator 调用 swarm({ action: "add" }) 后自动激活 post_message / read_board / swarm_wait
+  const projDir = makeTempDir(t, "equaxis-coord-activate-");
+  const stateDir = makeTempDir(t, "equaxis-coord-hub-");
+  const { factory } = createFakeHubBackendFactory();
+  const daemon = createHubDaemonManager({ stateDir, port: 0, sessionBackendFactory: factory });
+  await daemon.startDetached({ inProcess: true });
+  t.after(async () => await daemon.stop().catch(() => null));
+
+  const prevEnv = {
+    EQUAXIS_HUB_STATE_DIR: process.env.EQUAXIS_HUB_STATE_DIR,
+    EQUAXIS_SWARM_AGENT: process.env.EQUAXIS_SWARM_AGENT,
+    EQUAXIS_SWARM_ID: process.env.EQUAXIS_SWARM_ID,
+    EQUAXIS_SWARM_PROJECT_ROOT: process.env.EQUAXIS_SWARM_PROJECT_ROOT
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  process.env.EQUAXIS_HUB_STATE_DIR = stateDir;
+  delete process.env.EQUAXIS_SWARM_AGENT;
+  delete process.env.EQUAXIS_SWARM_ID;
+  delete process.env.EQUAXIS_SWARM_PROJECT_ROOT;
+
+  const { default: swarmExt } = await import("../.pi/extensions/swarm.ts");
+  const tools = new Map();
+  const handlers = new Map();
+  let active = ["read", "bash", "swarm"];
+  const activeHistory = [];
+  swarmExt({
+    registerTool(def) { tools.set(def.name, def); },
+    registerCommand() {},
+    getActiveTools: () => [...active],
+    setActiveTools: (next) => {
+      active = [...next];
+      activeHistory.push([...next]);
+    },
+    on(ev, fn) {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    },
+    setModel: async () => true
+  });
+  const ctx = { cwd: projDir, ui: { setStatus() {}, notify() {} }, sessionManager: { getSessionId: () => "c1", getSessionFile: () => undefined } };
+  for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+  assert.equal(activeHistory.length, 0, "Coordinator session_start 保持零激活改动");
+
+  await tools.get("swarm").execute("add-1", { action: "add", name: "helper-a", brief: "do work" }, undefined, undefined, ctx);
+  assert.equal(activeHistory.length, 1);
+  assert.deepEqual(activeHistory[0], ["read", "bash", "swarm", "post_message", "read_board", "swarm_wait"]);
+  for (const fn of handlers.get("session_shutdown") ?? []) await fn();
 });
