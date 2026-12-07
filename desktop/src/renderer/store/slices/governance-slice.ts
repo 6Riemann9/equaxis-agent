@@ -226,7 +226,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
       localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
       localStorage.setItem(LOCALE_STORAGE_KEY, optimistic.appearance.locale);
     } catch {
-      // 忽略本地存储异常
+      // catch-ok: localStorage 不可用或配额超限时跳过乐观缓存写入
     }
     set({
       settings: optimistic,
@@ -254,7 +254,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
           localStorage.setItem(BRAND_THEME_STORAGE_KEY, prevResolved.brandTheme);
           localStorage.setItem(LOCALE_STORAGE_KEY, prevSettings.appearance.locale);
         } catch {
-          // 忽略本地存储异常
+          // catch-ok: localStorage 不可用或配额超限时跳过设置回滚写入
         }
         set({
           settings: prevSettings,
@@ -280,7 +280,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
           (models[0] ? { provider: models[0].provider, id: models[0].id } : null)
       }));
     } catch {
-      // 忽略刷新失败
+      // catch-ok: 桥接未就绪或查询瞬态失败时保留当前模型列表缓存
     }
   },
 

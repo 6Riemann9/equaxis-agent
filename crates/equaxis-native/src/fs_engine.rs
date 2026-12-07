@@ -245,12 +245,7 @@ pub fn fs_tree(params: FsTreeParams) -> Result<Vec<FileTreeNode>, String> {
         });
     }
 
-    Ok(assemble_tree_nodes(
-        Path::new(""),
-        1,
-        max_depth,
-        &buckets,
-    ))
+    Ok(assemble_tree_nodes(Path::new(""), 1, max_depth, &buckets))
 }
 
 fn is_boundary_char(ch: char) -> bool {
@@ -275,9 +270,7 @@ fn score_subsequence(token_chars: &[char], target_chars: &[char]) -> Option<f64>
             break;
         }
         let qch = token_chars[ti];
-        if ch.to_ascii_lowercase() == qch.to_ascii_lowercase()
-            || ch.to_lowercase().eq(qch.to_lowercase())
-        {
+        if ch.eq_ignore_ascii_case(&qch) || ch.to_lowercase().eq(qch.to_lowercase()) {
             score += 10.0;
             if ch == qch {
                 score += 1.5;
@@ -724,7 +717,10 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
             ));
         }
         if canon_target.is_dir() {
-            return Err(format!("Path is a directory, not a file: '{}'", params.rel_path));
+            return Err(format!(
+                "Path is a directory, not a file: '{}'",
+                params.rel_path
+            ));
         }
         canon_target
     } else {
@@ -823,7 +819,14 @@ mod tests {
         fs::create_dir_all(root.join("node_modules").join("app")).unwrap();
 
         fs::write(root.join("src").join("a_p_p").join("helper.ts"), "").unwrap();
-        fs::write(root.join("desktop").join("src").join("shared").join("protocol.ts"), "").unwrap();
+        fs::write(
+            root.join("desktop")
+                .join("src")
+                .join("shared")
+                .join("protocol.ts"),
+            "",
+        )
+        .unwrap();
         fs::write(root.join("desktop").join("src").join("app.tsx"), "").unwrap();
         fs::write(root.join("node_modules").join("app").join("index.js"), "").unwrap();
 
@@ -903,7 +906,10 @@ mod tests {
         assert!(res1.ok);
         assert_eq!(res1.rel_path, "hello.txt");
         assert_eq!(res1.bytes, 12);
-        assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "你好世界");
+        assert_eq!(
+            fs::read_to_string(root.join("hello.txt")).unwrap(),
+            "你好世界"
+        );
 
         // Overwrite existing file cleanly
         let res_overwrite = fs_write(FsWriteParams {
@@ -913,7 +919,10 @@ mod tests {
         })
         .expect("overwrite ok");
         assert_eq!(res_overwrite.bytes, 7);
-        assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "updated");
+        assert_eq!(
+            fs::read_to_string(root.join("hello.txt")).unwrap(),
+            "updated"
+        );
 
         // 2. Write creating missing nested subdirectories
         let res2 = fs_write(FsWriteParams {

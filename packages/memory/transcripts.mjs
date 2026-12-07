@@ -38,7 +38,7 @@ function rotateTranscriptIfNeeded(filePath, incomingBytes, maxFileBytes, maxArch
       if (fs.existsSync(dst)) fs.rmSync(dst, { force: true });
       if (fs.existsSync(src)) fs.renameSync(src, dst);
     } catch {
-      // 并发轮转冲突时不阻塞新轮次写入
+      // catch-ok: 多进程并发轮转日志归档冲突时不阻塞新轮次追加写入
     }
   }
 }
@@ -126,7 +126,7 @@ export function listTranscriptSessions(memoryRoot, { sinceMs = 0 } = {}) {
         sizeBytes: stat.size
       });
     } catch {
-      // 忽略单文件 stat 错误
+      // catch-ok: 扫描目录过程中个别日志文件被清理或无权限读取 stat 时跳过
     }
   }
 
@@ -163,7 +163,7 @@ function parseTurnLines(raw) {
       const parsed = JSON.parse(line);
       if (parsed && typeof parsed === "object") turns.push(parsed);
     } catch {
-      // 跳过损坏行
+      // catch-ok: JSONL 容错解析单行，跳过半写入或损坏记录
     }
   }
   return turns;
@@ -208,7 +208,7 @@ export function readRecentTranscripts(
         const { raw: archRaw } = readTailUtf8(archive1, archStat.size, tailCap);
         turns = [...parseTurnLines(archRaw), ...turns];
       } catch {
-        // 忽略归档读取异常
+        // catch-ok: 补读刚轮转的归档文件失败时不阻断当前活跃对话日志读取
       }
     }
 

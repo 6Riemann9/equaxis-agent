@@ -25,7 +25,7 @@ jobs:
       run_desktop: ${{ steps.classify.outputs.run_desktop }}
       native_changed: ${{ steps.classify.outputs.native_changed }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
@@ -36,6 +36,24 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: node .github/scripts/classify-changes.mjs
 
+  actionlint:
+    name: Lint Workflows (actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install and run actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          SHA="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl -fsSL "$URL" -o "${RUNNER_TEMP}/actionlint.tar.gz"
+          echo "${SHA}  ${RUNNER_TEMP}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/actionlint.tar.gz" -C "${RUNNER_TEMP}" actionlint
+          "${RUNNER_TEMP}/actionlint"
+
   core:
     name: Verify Core (${{ matrix.os }} / Node ${{ matrix.node-version }})
     needs: [changes]
@@ -45,13 +63,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ["24"]
         include:
           - os: ubuntu-latest
             node-version: "22.19.0"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Verify scripts/equaxis.mjs executable git mode
         if: runner.os == 'Linux'
@@ -67,19 +85,19 @@ jobs:
               ;;
           esac
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
       - name: Cache debugpy site packages
         id: debugpy-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.equaxis-ci/debugpy-site
           key: ${{ runner.os }}-py312-debugpy-site-v1
@@ -88,8 +106,7 @@ jobs:
         if: steps.debugpy-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          DEBUGPY_SITE=$(python -c "import pathlib; print(pathlib.Path.home() / '.equaxis-ci' / 'debugpy-site')")
-          mkdir -p "$HOME/.equaxis-ci/debugpy-site"
+          DEBUGPY_SITE=$(python -c 'import pathlib; p = pathlib.Path.home() / ".equaxis-ci" / "debugpy-site"; p.mkdir(parents=True, exist_ok=True); print(p)')
           python -m pip install --no-cache-dir --target "$DEBUGPY_SITE" debugpy
 
       - name: Configure & verify debugpy PYTHONPATH
@@ -116,12 +133,7 @@ jobs:
         run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Type check & architecture dependency gates
-        if: runner.os == 'Linux'
         run: npm run check
-
-      - name: Check source file line budgets (non-blocking warning)
-        if: runner.os == 'Linux'
-        run: node scripts/check-file-size.mjs
 
       - name: Root Node test suite
         env:
@@ -129,12 +141,26 @@ jobs:
         run: npm test
 
       - name: Vendored extensions test suite
-        if: runner.os == 'Linux'
         run: npm --prefix .pi/extensions/vendor/my-pi-setup test
 
       - name: Offline eval benchmark suite
-        if: runner.os == 'Linux'
-        run: npm run eval:bench -- --json
+        shell: bash
+        env:
+          npm_config_loglevel: silent
+          EVAL_OUT_PATH: ${{ runner.temp }}/eval-benchmark.json
+        run: |
+          set -o pipefail
+          mkdir -p "$(dirname "${EVAL_OUT_PATH}")"
+          npm run eval:bench -- --baseline --json | tee "${EVAL_OUT_PATH}"
+
+      - name: Upload eval-benchmark JSON artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eval-benchmark-${{ matrix.os }}-node-${{ matrix.node-version }}
+          path: ${{ runner.temp }}/eval-benchmark.json
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Protocol regression
         env:
@@ -190,21 +216,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Cache compiled native binary
         id: native-bin-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.equaxis-ci/native-bin
           key: equaxis-native-bin-${{ runner.os }}-${{ hashFiles('crates/equaxis-native/**') }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
         with:
           workspaces: crates/equaxis-native -> target
+
+      - name: Rust formatting & clippy lint gates
+        if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
+        run: |
+          cargo fmt --manifest-path crates/equaxis-native/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/equaxis-native/Cargo.toml --all-targets -- -D warnings
 
       - name: Shared Rust native core tests & release build
         if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
@@ -235,7 +267,7 @@ jobs:
           ls -la "crates/equaxis-native/target/release/${BIN_NAME}"
 
       - name: Upload native binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: equaxis-native-${{ matrix.os }}
           path: crates/equaxis-native/target/release/${{ runner.os == 'Windows' && 'equaxis-native.exe' || 'equaxis-native' }}
@@ -251,11 +283,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
           cache: npm
@@ -264,7 +296,7 @@ jobs:
             desktop/package-lock.json
 
       - name: Download native binary artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: equaxis-native-${{ matrix.os }}
           path: crates/equaxis-native/target/release
@@ -275,9 +307,9 @@ jobs:
         run: chmod +x crates/equaxis-native/target/release/equaxis-native
 
       - name: Cache Electron binary
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.os == 'Windows' && '~/AppData/Local/electron/Cache' || '~/.cache/electron' }}
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/electron/Cache' || runner.os == 'macOS' && '~/Library/Caches/electron' || '~/.cache/electron' }}
           key: ${{ runner.os }}-electron-${{ hashFiles('desktop/package-lock.json') }}
           restore-keys: |
             ${{ runner.os }}-electron-
@@ -295,11 +327,9 @@ jobs:
         run: npm --prefix desktop ci --prefer-offline --no-audit --no-fund
 
       - name: Desktop ESLint & a11y lint
-        if: runner.os == 'Linux'
         run: npm --prefix desktop run lint
 
       - name: Desktop type check
-        if: runner.os == 'Linux'
         run: npm --prefix desktop run typecheck
 
       - name: Desktop test suite
@@ -329,9 +359,31 @@ jobs:
           EQUAXIS_HUB_PORT: "0"
         run: npm --prefix desktop run test:e2e
 
+      - name: Locate Playwright E2E failure artifacts
+        if: failure() && (runner.os == 'Linux' || runner.os == 'Windows')
+        id: playwright-artifacts
+        shell: bash
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+          const dir = path.join(os.tmpdir(), "equaxis-playwright-e2e-results");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `dir=${dir}\n`);
+          EOF
+
+      - name: Upload Playwright E2E failure traces & screenshots
+        if: failure() && (runner.os == 'Linux' || runner.os == 'Windows')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playwright-e2e-results-${{ matrix.os }}
+          path: ${{ steps.playwright-artifacts.outputs.dir }}
+          retention-days: 7
+          if-no-files-found: ignore
+
   verify-summary:
     name: Verify All
-    needs: [changes, core, native, desktop]
+    needs: [changes, actionlint, core, native, desktop]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -341,6 +393,7 @@ jobs:
         env:
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           CHANGES_RESULT: ${{ needs.changes.result }}
+          ACTIONLINT_RESULT: ${{ needs.actionlint.result }}
           RUN_CORE: ${{ needs.changes.outputs.run_core }}
           CORE_RESULT: ${{ needs.core.result }}
           RUN_NATIVE: ${{ needs.changes.outputs.run_native }}
@@ -348,9 +401,13 @@ jobs:
           RUN_DESKTOP: ${{ needs.changes.outputs.run_desktop }}
           DESKTOP_RESULT: ${{ needs.desktop.result }}
         run: |
-          echo "docs_only=${DOCS_ONLY} changes=${CHANGES_RESULT} core=${CORE_RESULT}(run=${RUN_CORE}) native=${NATIVE_RESULT}(run=${RUN_NATIVE}) desktop=${DESKTOP_RESULT}(run=${RUN_DESKTOP})"
+          echo "docs_only=${DOCS_ONLY} changes=${CHANGES_RESULT} actionlint=${ACTIONLINT_RESULT} core=${CORE_RESULT}(run=${RUN_CORE}) native=${NATIVE_RESULT}(run=${RUN_NATIVE}) desktop=${DESKTOP_RESULT}(run=${RUN_DESKTOP})"
           if [ "${CHANGES_RESULT}" != "success" ]; then
             echo "ERROR: changes detection failed (${CHANGES_RESULT})" >&2
+            exit 1
+          fi
+          if [ "${ACTIONLINT_RESULT}" != "success" ]; then
+            echo "ERROR: actionlint failed (${ACTIONLINT_RESULT})" >&2
             exit 1
           fi
           check_job() {

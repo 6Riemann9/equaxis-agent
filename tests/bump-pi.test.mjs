@@ -6,10 +6,13 @@ import test from "node:test";
 import {
   applyPiVersionBumpToManifest,
   compareSemver,
+  expandPiRangeForVersion,
   fetchLatestAlignedPiVersion,
   parseBumpPiArgs,
-  runBumpPi
+  runBumpPi,
+  updatePiVersionInMarkdownContent
 } from "../scripts/bump-pi.mjs";
+import { validateExtensionManifest } from "../src/extension-compat.mjs";
 
 function makeTempRepo(t, { version = "1.8.0", piRange = ">=1.3.0 <2.0.0", eol = "\n" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-bump-pi-"));
@@ -249,4 +252,132 @@ test("runBumpPi 覆盖 check、dry-run、已是最新跳过、no-install 与 moc
     JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).dependencies["@earendil-works/pi-coding-agent"],
     "1.3.0"
   );
+});
+
+test("bump-pi 同步更新 README.md、README.zh-CN.md 与 docs/ 中的 Pi 版本且不误伤 Equaxis/Node/Electron 版本", (t) => {
+  const dir = makeTempRepo(t, { version: "1.8.0", piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0", eol: "\n" });
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+
+  // 复制真实仓库文档到隔离临时目录，核验所有真实文档语句均可平滑升级
+  fs.copyFileSync(path.join(repoRoot, "README.md"), path.join(dir, "README.md"));
+  fs.copyFileSync(path.join(repoRoot, "README.zh-CN.md"), path.join(dir, "README.zh-CN.md"));
+  fs.cpSync(path.join(repoRoot, "docs"), path.join(dir, "docs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "docs", "LEGACY_PI.md"),
+    [
+      "**版本对齐**：Equaxis `1.9.0` · Pi 内核 `1.7.2` · Node.js `>= 22.19.0` · Electron `^45.6.1`",
+      "兼容范围 `piRange: \">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0\"`",
+      ""
+    ].join("\n"),
+    "utf8"
+  );
+
+  // dryRun 只报告不改盘
+  const dry = applyPiVersionBumpToManifest(dir, "1.9.0", { dryRun: true });
+  assert.equal(dry.changed, true);
+  assert.ok(dry.updatedFiles.includes("README.md"));
+  assert.ok(dry.updatedFiles.includes("README.zh-CN.md"));
+  assert.ok(dry.updatedFiles.includes("docs/ARCHITECTURE.md"));
+  assert.ok(dry.updatedFiles.includes("docs/LEGACY_PI.md"));
+  assert.match(fs.readFileSync(path.join(dir, "README.md"), "utf8"), /pi%20kernel-1\.8\.0-0EA5E9/);
+
+  // 实际落盘
+  const applied = applyPiVersionBumpToManifest(dir, "1.9.0");
+  assert.equal(applied.changed, true);
+  assert.equal(applied.updatedContracts, 0);
+
+  const readmeEn = fs.readFileSync(path.join(dir, "README.md"), "utf8");
+  const readmeZh = fs.readFileSync(path.join(dir, "README.zh-CN.md"), "utf8");
+  assert.match(readmeEn, /pi%20kernel-1\.9\.0-0EA5E9/);
+  assert.match(readmeEn, /<code>@earendil-works\/pi-coding-agent<\/code> <code>1\.9\.0<\/code>/);
+  assert.match(readmeEn, /Baseline upstream Pi `1\.9\.0`/);
+  assert.match(readmeEn, /strict Pi `1\.9\.0` lockfile check/);
+  assert.match(readmeEn, /Equaxis v1\.5\.0/);
+
+  assert.match(readmeZh, /pi%20kernel-1\.9\.0-0EA5E9/);
+  assert.match(readmeZh, /<code>@earendil-works\/pi-coding-agent<\/code> <code>1\.9\.0<\/code>/);
+  assert.match(readmeZh, /上游 Pi `1\.9\.0` 纯净基线/);
+  assert.match(readmeZh, /Pi `1\.9\.0` `--strict-lockfile`/);
+
+  const archDoc = fs.readFileSync(path.join(dir, "docs", "ARCHITECTURE.md"), "utf8");
+  assert.match(archDoc, /Equaxis `1\.5\.0` · Pi 内核 `@earendil-works\/pi-coding-agent` \/ `@earendil-works\/pi-ai` \/ `@earendil-works\/pi-tui` `1\.9\.0`/);
+  assert.match(archDoc, /\| Pi 1\.9\.0 核心内核/);
+  assert.doesNotMatch(archDoc, /Pi `1\.8\.0`/);
+
+  const relDoc = fs.readFileSync(path.join(dir, "docs", "RELEASE_ENGINEERING.md"), "utf8");
+  assert.match(relDoc, /严格锁定一致（当前 `1\.9\.0`）/);
+
+  const legacyDoc = fs.readFileSync(path.join(dir, "docs", "LEGACY_PI.md"), "utf8");
+  assert.equal(
+    legacyDoc.includes("Equaxis `1.9.0` · Pi 内核 `1.9.0` · Node.js `>= 22.19.0` · Electron `^45.6.1`"),
+    true
+  );
+
+  // 同版本号不误伤无 Pi 上下文的版本号
+  const preserved = updatePiVersionInMarkdownContent(
+    "Equaxis `1.8.0` and Node `1.8.0` vs Pi `1.8.0`\r\n",
+    "1.9.0"
+  );
+  assert.equal(preserved, "Equaxis `1.8.0` and Node `1.8.0` vs Pi `1.9.0`\r\n");
+});
+
+test("bump-pi 在 allowOutOfRange 时同步扩展 .pi/extensions/contracts.json 与 docs 的 piRange", (t) => {
+  assert.equal(
+    expandPiRangeForVersion(">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0", "2.0.0"),
+    ">=0.83.0 <0.84.0 || >=1.3.0 <3.0.0"
+  );
+  assert.equal(expandPiRangeForVersion("^1.8.0", "2.0.0"), "^1.8.0 || >=2.0.0 <3.0.0");
+
+  const dir = makeTempRepo(t, { version: "1.8.0", piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0", eol: "\n" });
+  fs.mkdirSync(path.join(dir, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "extensions", "provider.ts"), "export default () => {};\n", "utf8");
+  fs.writeFileSync(
+    path.join(dir, ".pi", "extensions", "contracts.json"),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        manifestVersion: 1,
+        piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+        extensions: [
+          {
+            id: "provider",
+            entry: "provider.ts",
+            contractVersion: 1,
+            piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+            failureMode: "fatal",
+            requires: [],
+            provides: ["provider:demo"]
+          }
+        ]
+      },
+      null,
+      2
+    ) + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(dir, "docs", "EXTENSION_PACKAGING.md"),
+    "兼容范围 `piRange: \">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0\"`\n",
+    "utf8"
+  );
+
+  assert.throws(() => applyPiVersionBumpToManifest(dir, "2.0.0"), /piRange/);
+
+  const applied = applyPiVersionBumpToManifest(dir, "2.0.0", { allowOutOfRange: true });
+  assert.equal(applied.changed, true);
+  assert.equal(applied.updatedContracts, 2);
+  assert.ok(applied.updatedFiles.includes(".pi/extensions/contracts.json"));
+  assert.ok(applied.updatedFiles.includes("docs/EXTENSION_PACKAGING.md"));
+
+  const updatedContracts = JSON.parse(
+    fs.readFileSync(path.join(dir, ".pi", "extensions", "contracts.json"), "utf8")
+  );
+  assert.equal(updatedContracts.piRange, ">=0.83.0 <0.84.0 || >=1.3.0 <3.0.0");
+  assert.equal(updatedContracts.extensions[0].piRange, ">=0.83.0 <0.84.0 || >=1.3.0 <3.0.0");
+
+  const validation = validateExtensionManifest(updatedContracts, { projectRoot: dir, piVersion: "2.0.0" });
+  assert.equal(validation.ok, true, validation.errors.map((e) => e.message).join("; "));
+
+  const updatedDoc = fs.readFileSync(path.join(dir, "docs", "EXTENSION_PACKAGING.md"), "utf8");
+  assert.match(updatedDoc, /piRange: ">=0\.83\.0 <0\.84\.0 \|\| >=1\.3\.0 <3\.0\.0"/);
 });

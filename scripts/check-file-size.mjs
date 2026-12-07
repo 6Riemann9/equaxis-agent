@@ -3,6 +3,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripRustCfgTest } from "./lib/rust-cfg-test.mjs";
+
+export { stripRustCfgTest };
 
 export const DEFAULT_MAX_LINES = 1500;
 export const DEFAULT_BASELINE_REL_PATH = path.join("scripts", "file-size-baseline.json");
@@ -15,7 +18,8 @@ const DEFAULT_SCAN_TARGETS = [
   { dir: "src", exts: /\.mjs$/, excludeDirs: new Set() },
   { dir: "packages", exts: /\.mjs$/, excludeDirs: new Set() },
   { dir: "scripts", exts: /\.mjs$/, excludeDirs: new Set() },
-  { dir: ".pi/extensions", exts: /\.(ts|tsx|mjs)$/, excludeDirs: new Set(["vendor"]) }
+  { dir: ".pi/extensions", exts: /\.(ts|tsx|mjs)$/, excludeDirs: new Set(["vendor"]) },
+  { dir: "crates/equaxis-native/src", exts: /\.rs$/, excludeDirs: new Set() }
 ];
 
 function walkFiles(dir, { exts, excludeDirs = new Set() }) {
@@ -63,20 +67,30 @@ export function countFileLines(content) {
   return content.endsWith("\n") ? newlines : newlines + 1;
 }
 
+/** 按文件类型计算有效源码行数（`.rs` 自动剔除 `#[cfg(test)]` 段落，其余保持原行数语义） */
+export function countSourceFileLines(content, filePath = "") {
+  if (typeof filePath === "string" && filePath.toLowerCase().endsWith(".rs")) {
+    return countFileLines(stripRustCfgTest(content));
+  }
+  return countFileLines(content);
+}
+
 /** 解析默认 baseline 路径 */
 export function resolveDefaultBaselinePath(repoRoot = DEFAULT_ROOT) {
   return path.join(path.resolve(repoRoot), DEFAULT_BASELINE_REL_PATH);
 }
 
-/** 解析命令行参数：支持 --max-lines <N>、--json、--strict、--root <dir>、--baseline [path] 与 --update-baseline */
+/** 解析命令行参数：支持 --max-lines <N>、--json、--strict、--root <dir>、--baseline [path]、--update-baseline 与 --allow-increase */
 export function parseCheckFileSizeArgs(argv = []) {
   let maxLines = DEFAULT_MAX_LINES;
+  let hasExplicitMaxLines = false;
   let json = false;
   let strict = false;
   let repoRoot = DEFAULT_ROOT;
   let useBaseline = false;
   let explicitBaselinePath = null;
   let updateBaseline = false;
+  let allowIncrease = false;
 
   const readValue = (index, flag) => {
     const next = argv[index + 1];
@@ -94,6 +108,8 @@ export function parseCheckFileSizeArgs(argv = []) {
       strict = true;
     } else if (token === "--update-baseline") {
       updateBaseline = true;
+    } else if (token === "--allow-increase") {
+      allowIncrease = true;
     } else if (token === "--baseline" || token.startsWith("--baseline=")) {
       useBaseline = true;
       if (token.includes("=")) {
@@ -120,6 +136,7 @@ export function parseCheckFileSizeArgs(argv = []) {
         throw new Error(`--max-lines 取值无效："${raw}"（必须为正整数）`);
       }
       maxLines = parsed;
+      hasExplicitMaxLines = true;
     } else if (token === "--root" || token.startsWith("--root=")) {
       const raw = token.includes("=") ? token.slice("--root=".length) : readValue(i, "--root");
       if (!token.includes("=")) i += 1;
@@ -135,12 +152,14 @@ export function parseCheckFileSizeArgs(argv = []) {
   const baselinePath = explicitBaselinePath ?? resolveDefaultBaselinePath(repoRoot);
   return {
     maxLines,
+    hasExplicitMaxLines,
     json,
     strict,
     repoRoot,
     useBaseline,
     baselinePath,
-    updateBaseline
+    updateBaseline,
+    allowIncrease
   };
 }
 
@@ -246,30 +265,97 @@ export function evaluateBaselineRatchet(report, baselineFiles) {
   };
 }
 
+/** 校验 `--update-baseline` 是否出现回归增长（只允许单调下调或清零，除非显式 `--allow-increase`） */
+export function validateBaselineMonotonicUpdate(report, existingBaseline, { allowIncrease = false } = {}) {
+  if (!existingBaseline || allowIncrease) {
+    return { ok: true, regressions: [] };
+  }
+
+  const regressions = [];
+  const oldMax =
+    typeof existingBaseline.maxLines === "number" && Number.isInteger(existingBaseline.maxLines)
+      ? existingBaseline.maxLines
+      : null;
+  const oldFiles = existingBaseline.files ?? {};
+
+  if (oldMax !== null && report.maxLines > oldMax) {
+    regressions.push({
+      kind: "max_lines_increased",
+      file: "<maxLines>",
+      lines: report.maxLines,
+      baselineLines: oldMax,
+      delta: report.maxLines - oldMax
+    });
+  }
+
+  for (const entry of report.oversized) {
+    const file = entry.file.replace(/\\/g, "/");
+    if (Object.hasOwn(oldFiles, file)) {
+      if (entry.lines > oldFiles[file]) {
+        regressions.push({
+          kind: "regressed",
+          file,
+          lines: entry.lines,
+          baselineLines: oldFiles[file],
+          delta: entry.lines - oldFiles[file]
+        });
+      }
+    } else if (oldMax === null || report.maxLines >= oldMax || entry.lines > oldMax) {
+      const refCap = oldMax ?? report.maxLines;
+      regressions.push({
+        kind: "new_oversized",
+        file,
+        lines: entry.lines,
+        baselineLines: refCap,
+        delta: entry.lines - refCap
+      });
+    }
+  }
+
+  return {
+    ok: regressions.length === 0,
+    regressions
+  };
+}
+
 /** 扫描源码文件行数并输出超出上限的汇总统计（可选启用基线棘轮） */
 export function checkFileSizes({
   repoRoot = DEFAULT_ROOT,
-  maxLines = DEFAULT_MAX_LINES,
+  maxLines,
   baselinePath = null,
   useBaseline = false
 } = {}) {
+  let resolvedBaseline = null;
+  let loadedBaseline = null;
+  if (useBaseline) {
+    resolvedBaseline = baselinePath ?? resolveDefaultBaselinePath(repoRoot);
+    loadedBaseline = loadFileSizeBaseline(resolvedBaseline);
+  }
+
+  const effectiveMaxLines =
+    typeof maxLines === "number"
+      ? maxLines
+      : loadedBaseline && typeof loadedBaseline.maxLines === "number" && loadedBaseline.maxLines > 0
+        ? loadedBaseline.maxLines
+        : DEFAULT_MAX_LINES;
+
   const entries = collectSourceFiles(repoRoot).map(({ absFile, relFile }) => {
     const content = fs.readFileSync(absFile, "utf8");
-    const lines = countFileLines(content);
+    const lines = countSourceFileLines(content, relFile);
     return { file: relFile, lines };
   });
 
   const sortedBySize = [...entries].sort((a, b) => b.lines - a.lines || a.file.localeCompare(b.file));
   const oversized = sortedBySize
-    .filter((entry) => entry.lines > maxLines)
+    .filter((entry) => entry.lines > effectiveMaxLines)
     .map((entry) => ({
       file: entry.file,
       lines: entry.lines,
-      excess: entry.lines - maxLines
+      excess: entry.lines - effectiveMaxLines
     }));
 
   const baseReport = {
-    maxLines,
+    maxLines: effectiveMaxLines,
     totalFiles: entries.length,
     oversizedCount: oversized.length,
     withinLimit: oversized.length === 0,
@@ -277,10 +363,8 @@ export function checkFileSizes({
     oversized
   };
 
-  if (useBaseline) {
-    const resolvedBaseline = baselinePath ?? resolveDefaultBaselinePath(repoRoot);
-    const baseline = loadFileSizeBaseline(resolvedBaseline);
-    const ratchet = evaluateBaselineRatchet(baseReport, baseline.files);
+  if (useBaseline && loadedBaseline && resolvedBaseline) {
+    const ratchet = evaluateBaselineRatchet(baseReport, loadedBaseline.files);
     return {
       ...baseReport,
       baselinePath: path.resolve(resolvedBaseline),
@@ -357,6 +441,18 @@ function formatRatchetErrorLines(ratchet) {
   );
 }
 
+function formatUpdateRegressionLines(regressions) {
+  return regressions.map((item) => {
+    if (item.kind === "max_lines_increased") {
+      return `[file-size] 拒绝更新基线：阈值 maxLines 从 ${item.baselineLines} 放宽至 ${item.lines}（+ ${item.delta}），请移除放宽或显式传入 --allow-increase。`;
+    }
+    if (item.kind === "new_oversized") {
+      return `[file-size] 拒绝更新基线（新增超限）：${item.file} 为 ${item.lines} 行（超出既有上限 ${item.baselineLines} 行 +${item.delta}），请拆分或显式传入 --allow-increase。`;
+    }
+    return `[file-size] 拒绝更新基线（存量增长）：${item.file} 为 ${item.lines} 行（高于当前基线 ${item.baselineLines} 行 +${item.delta}），仅允许单调下调或清零（或传入 --allow-increase）。`;
+  });
+}
+
 function runCheckFileSizeCli(argv = process.argv.slice(2)) {
   let args;
   try {
@@ -369,11 +465,30 @@ function runCheckFileSizeCli(argv = process.argv.slice(2)) {
     return;
   }
 
+  let existingBaseline = null;
+  if (args.updateBaseline && fs.existsSync(args.baselinePath)) {
+    try {
+      existingBaseline = loadFileSizeBaseline(args.baselinePath);
+    } catch (err) {
+      process.stderr.write(
+        `[file-size] 读取现有基线失败：${err instanceof Error ? err.message : String(err)}\n`
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const cliMaxLines = args.hasExplicitMaxLines
+    ? args.maxLines
+    : args.updateBaseline && existingBaseline && typeof existingBaseline.maxLines === "number"
+      ? existingBaseline.maxLines
+      : undefined;
+
   let report;
   try {
     report = checkFileSizes({
       repoRoot: args.repoRoot,
-      maxLines: args.maxLines,
+      maxLines: cliMaxLines,
       baselinePath: args.baselinePath,
       useBaseline: args.useBaseline && !args.updateBaseline
     });
@@ -386,6 +501,32 @@ function runCheckFileSizeCli(argv = process.argv.slice(2)) {
   }
 
   if (args.updateBaseline) {
+    const monotonicCheck = validateBaselineMonotonicUpdate(report, existingBaseline, {
+      allowIncrease: args.allowIncrease
+    });
+    if (!monotonicCheck.ok) {
+      if (args.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ...report,
+              strict: args.strict,
+              baselinePath: args.baselinePath,
+              updatedBaseline: false,
+              regressions: monotonicCheck.regressions,
+              ok: false
+            },
+            null,
+            2
+          )}\n`
+        );
+      } else {
+        process.stderr.write(`${formatUpdateRegressionLines(monotonicCheck.regressions).join("\n")}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
     const written = writeFileSizeBaseline(args.baselinePath, report);
     if (args.json) {
       process.stdout.write(
