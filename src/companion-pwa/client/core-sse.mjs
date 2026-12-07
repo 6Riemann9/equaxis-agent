@@ -3,6 +3,7 @@ export const APP_CORE_AND_SSE_JS = `/* Companion web app. Talks to the same HTTP
 
 const TOKEN_KEY = "companion-token";
 const NAMES_KEY = "companion-open";
+const APPROVALS_CACHE_KEY = "companion-approvals-cache-v1";
 const NL = String.fromCharCode(10);
 const CR_RE = new RegExp(String.fromCharCode(13) + "$");
 const POLL_MS = 4000;
@@ -16,6 +17,9 @@ const state = {
   progress: null,
   budget: null,
   topology: null,
+  approvals: null,
+  diffViews: {},
+  online: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
   panel: "",
   timer: null,
   live: null,
@@ -26,6 +30,73 @@ const state = {
   taskAbort: null,
   taskStreamId: ""
 };
+let _offlineQueue = null;
+
+function readApprovalsCache() {
+  try {
+    const raw = localStorage.getItem(APPROVALS_CACHE_KEY);
+    return raw ? JSON.parse(raw) : { pending: [], history: [] };
+  } catch (e) {
+    void e;
+    return { pending: [], history: [] };
+  }
+}
+
+function saveApprovalsCache(payload) {
+  state.approvals = payload;
+  try { localStorage.setItem(APPROVALS_CACHE_KEY, JSON.stringify(payload || { pending: [], history: [] })); } catch (e) { void e; }
+}
+
+function updateApprovalsBadge(payload) {
+  const badge = $("approvals-badge");
+  if (!badge) return;
+  const serverPending = ((payload && payload.pending) || []).length;
+  const offlineCount = _offlineQueue ? _offlineQueue.list().length : 0;
+  const total = serverPending + offlineCount;
+  badge.hidden = !total;
+  badge.textContent = String(total);
+}
+
+async function submitApprovalPayload(entry) {
+  const res = await fetch("/approval/" + encodeURIComponent(entry.requestId), {
+    method: "POST",
+    headers: { authorization: "Bearer " + token(), "content-type": "application/json" },
+    body: JSON.stringify({ decision: entry.decision, clientDecisionId: entry.clientDecisionId, note: entry.note || "" })
+  });
+  let body = null;
+  try { body = await res.json(); } catch (e) { void e; }
+  if (res.status === 409) return Object.assign({ status: 409, conflict: true }, body || {});
+  if (!res.ok) throw Object.assign(new Error((body && body.error) || ("HTTP " + res.status)), { status: res.status, code: res.status, body });
+  return body || { ok: true };
+}
+
+function getOfflineQueue() {
+  if (_offlineQueue) return _offlineQueue;
+  _offlineQueue = createOfflineApprovalQueue({
+    storage: typeof localStorage !== "undefined" ? localStorage : null,
+    storageKey: "companion-offline-approvals-v1",
+    online: state.online,
+    submit: submitApprovalPayload,
+    onStateChange() {
+      updateApprovalsBadge(state.approvals || readApprovalsCache());
+      if (state.panel === "approvals" && typeof renderApprovals === "function") {
+        renderApprovals(state.approvals || readApprovalsCache());
+      }
+    },
+    onSynced(entry) {
+      toast("Synced " + entry.decision + " for " + entry.requestId.slice(0, 8));
+      scheduleRefresh();
+    },
+    onConverged(entry) {
+      toast("Already decided elsewhere: " + (entry.existingDecision || entry.requestId.slice(0, 8)));
+      scheduleRefresh();
+    },
+    onError(entry) {
+      toast("Approval failed for " + entry.requestId.slice(0, 8) + ": " + (entry.lastError || "error"));
+    }
+  });
+  return _offlineQueue;
+}
 
 function token() { return localStorage.getItem(TOKEN_KEY) || ""; }
 

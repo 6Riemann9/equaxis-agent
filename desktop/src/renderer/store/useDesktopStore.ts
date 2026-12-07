@@ -281,7 +281,11 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           await get().refreshWorkspace(initialCwd);
         }
 
-        if ((serverSettings ?? get().settings).privacy.checkUpdatesOnStart) {
+        const resolvedSettings = serverSettings ?? get().settings;
+        if (
+          resolvedSettings.privacy.checkUpdatesOnStart &&
+          resolvedSettings.system.networkProfile !== "offline"
+        ) {
           void get().checkUpdates().catch(() => undefined);
         }
       } catch (err) {

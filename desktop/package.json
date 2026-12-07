@@ -27,7 +27,9 @@
     "dist:win:x64": "npm run build && node scripts/stage-package.mjs --target-arch x64 && node scripts/package-arch.mjs --platform win --arch x64",
     "dist:win:arm64": "npm run build && node scripts/stage-package.mjs --target-arch arm64 && node scripts/package-arch.mjs --platform win --arch arm64",
     "dist:mac": "npm run build && node scripts/stage-package.mjs && electron-builder --mac --publish never",
-    "dist:linux": "npm run build && node scripts/stage-package.mjs && electron-builder --linux --publish never"
+    "dist:linux": "npm run build && npm run dist:linux:x64 && npm run dist:linux:arm64",
+    "dist:linux:x64": "npm run build && node scripts/stage-package.mjs --target-arch x64 && node scripts/package-arch.mjs --platform linux --arch x64",
+    "dist:linux:arm64": "npm run build && node scripts/stage-package.mjs --target-arch arm64 && node scripts/package-arch.mjs --platform linux --arch arm64"
   },
   "repository": {
     "type": "git",
@@ -135,13 +137,28 @@
         {
           "target": "AppImage",
           "arch": [
-            "x64"
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "rpm",
+          "arch": [
+            "x64",
+            "arm64"
           ]
         }
       ],
       "category": "Development",
       "icon": "build/icon.png",
-      "artifactName": "Equaxis-Desktop-${version}-linux-x64.${ext}"
+      "artifactName": "Equaxis-Desktop-${version}-linux-${arch}.${ext}"
     }
   },
   "dependencies": {

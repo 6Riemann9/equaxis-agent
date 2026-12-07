@@ -7,6 +7,7 @@ import { zhCommon } from "./common";
 import { zhDiagnostics } from "./diagnostics";
 import { zhEvalBench } from "./eval-bench";
 import { zhHooks } from "./hooks";
+import { zhM18NetworkSsh } from "./m18-network-ssh";
 import { zhPreview } from "./preview";
 import { zhProjects } from "./projects";
 import { zhSettings } from "./settings";
@@ -27,6 +28,7 @@ export const zhMessages = {
   ...zhChatTools,
   ...zhPreview,
   ...zhHooks,
+  ...zhM18NetworkSsh,
   ...zhSettings,
   ...zhSxSettings,
   ...zhSxSidebar,
@@ -46,6 +48,7 @@ export {
   zhDiagnostics,
   zhEvalBench,
   zhHooks,
+  zhM18NetworkSsh,
   zhPreview,
   zhProjects,
   zhSettings,

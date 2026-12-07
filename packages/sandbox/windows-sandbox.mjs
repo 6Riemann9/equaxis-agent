@@ -3,16 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveNativeAccelerator } from "./native-accelerator.mjs";
 import { killProcessTree } from "./process-tree.mjs";
+import {
+  FWPM_CONDITION_ALE_PACKAGE_ID_GUID,
+  createWfpEnforcedCheck,
+  evaluateWfpServiceStatus
+} from "./windows-wfp-service.mjs";
 
 const DEFAULT_ELEVATED_USER = "equaxis-sandbox";
-const FWPM_CONDITION_ALE_PACKAGE_ID_GUID = "71bc78fa-f17c-4997-a602-6abb261f351c";
 
 /**
- * 规范化来自原生探针或兜底逻辑的 Windows WFP AppContainer SID 评估结果，严禁未提权或无规则时虚标内核白名单。
+ * 规范化来自原生探针或兜底逻辑的 Windows WFP AppContainer SID 评估结果，仅提权且规则激活时返回 kernel-wfp。
  */
 export function normalizeWfpAppContainerEval(raw, { appContainer = false, defaultReason } = {}) {
   if (raw && typeof raw === "object") {
-    const tokenElevated = Boolean(raw.tokenElevated);
+    const tokenElevated =
+      raw.tokenElevated !== undefined ? Boolean(raw.tokenElevated) : raw.requiresElevation === false;
     const bfeServiceRunning = Boolean(raw.bfeServiceRunning);
     const wfpApiAvailable = Boolean(raw.wfpApiAvailable);
     const alePackageIdSupported = Boolean(raw.alePackageIdSupported);
@@ -25,8 +30,19 @@ export function normalizeWfpAppContainerEval(raw, { appContainer = false, defaul
     const requiresElevation =
       raw.requiresElevation !== undefined ? Boolean(raw.requiresElevation) : !tokenElevated;
     const wfpRulesActive = Boolean(raw.wfpRulesActive);
-    const supported = Boolean(raw.supported && wfpRulesActive && !requiresElevation);
-    const mode = supported ? "kernel-allowlist" : String(raw.mode || "proxy-env");
+    const status = evaluateWfpServiceStatus({
+      ...raw,
+      tokenElevated,
+      requiresElevation,
+      bfeServiceRunning,
+      wfpApiAvailable,
+      alePackageIdSupported,
+      appContainerSupported,
+      prerequisitesMet,
+      wfpRulesActive
+    });
+    const supported = status.active;
+    const mode = supported ? "kernel-wfp" : String(raw.mode || "proxy-env");
     const reason =
       String(raw.reason ?? "").trim() ||
       defaultReason ||
@@ -43,6 +59,8 @@ export function normalizeWfpAppContainerEval(raw, { appContainer = false, defaul
       wfpRulesActive,
       conditionGuid: String(raw.conditionGuid || FWPM_CONDITION_ALE_PACKAGE_ID_GUID),
       mode,
+      networkIsolationMode: mode,
+      networkEnforcedByKernel: supported,
       reason
     };
   }
@@ -59,6 +77,8 @@ export function normalizeWfpAppContainerEval(raw, { appContainer = false, defaul
     wfpRulesActive: false,
     conditionGuid: FWPM_CONDITION_ALE_PACKAGE_ID_GUID,
     mode: "proxy-env",
+    networkIsolationMode: "proxy-env",
+    networkEnforcedByKernel: false,
     reason:
       defaultReason ||
       "Windows WFP AppContainer SID filtering inactive (requires elevation & active WFP rules); using soft proxy-env"
@@ -422,7 +442,8 @@ export async function execInWindowsNativeSandbox(
     isolatedTempDir,
     onData,
     signal,
-    spawnImpl = spawn
+    spawnImpl = spawn,
+    wfpServiceStatus = null
   } = {}
 ) {
   if (!binaryPath) {
@@ -470,7 +491,16 @@ export async function execInWindowsNativeSandbox(
       env?.https_proxy ||
       env?.EQUAXIS_SANDBOX_PROXY
   );
-  const wfpActive = Boolean(result?.wfpRulesActive && result?.networkEnforcedByKernel);
+  const wfpCheck = createWfpEnforcedCheck({
+    ...(wfpServiceStatus && typeof wfpServiceStatus === "object" ? wfpServiceStatus : {}),
+    ...(result?.wfpAppContainerEval && typeof result.wfpAppContainerEval === "object" ? result.wfpAppContainerEval : {}),
+    ...(result?.wfpRulesActive !== undefined ? { wfpRulesActive: result.wfpRulesActive } : {}),
+    ...(result?.requiresElevation !== undefined ? { requiresElevation: result.requiresElevation } : {}),
+    ...(result?.tokenElevated !== undefined ? { tokenElevated: result.tokenElevated } : {}),
+    proxyConfigured: hasProxyEnv
+  });
+  const wfpDecision = wfpCheck({ spec });
+  const wfpActive = Boolean(wfpDecision.enforced && result?.networkEnforcedByKernel !== false);
 
   let networkEnforcedByKernel;
   let networkIsolationMode;
@@ -480,9 +510,9 @@ export async function execInWindowsNativeSandbox(
     // 非管理员未提权或无活跃 WFP 规则时，严格诚实标记 networkEnforcedByKernel=false 与 proxy-env，绝不虚标
     if (wfpActive) {
       networkEnforcedByKernel = true;
-      networkIsolationMode = spec.network === "loopback" ? "kernel-loopback" : "kernel-allowlist";
+      networkIsolationMode = "kernel-wfp";
       networkIsolationReason = String(
-        result?.networkIsolationReason ?? "Windows WFP AppContainer SID rules active"
+        result?.networkIsolationReason ?? "Windows WFP AppContainer SID kernel allowlist service active"
       );
     } else {
       networkEnforcedByKernel = false;
@@ -490,7 +520,7 @@ export async function execInWindowsNativeSandbox(
       networkIsolationReason = String(
         result?.networkIsolationReason ??
           (hasProxyEnv
-            ? "Windows allowlist/loopback has no active WFP AppContainer SID filter rules (non-elevated or read-only eval); using soft proxy-env"
+            ? "Windows allowlist/loopback has no active elevated WFP service rules; using soft proxy-env"
             : "Windows allowlist/loopback has no filtering proxy configured; outbound sockets unrestricted")
       );
     }

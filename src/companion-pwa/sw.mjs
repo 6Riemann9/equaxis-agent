@@ -29,7 +29,7 @@ self.addEventListener("fetch", (event) => {
     || url.pathname.startsWith("/thread/") || url.pathname.startsWith("/progress/")
     || url.pathname.startsWith("/log/") || url.pathname.startsWith("/artifacts/")
     || url.pathname.startsWith("/artifact/") || url.pathname.startsWith("/patch/")
-    || url.pathname === "/approvals"
+    || url.pathname === "/approvals" || url.pathname.startsWith("/notifications/")
   ) return;
   event.respondWith(
     caches.match(event.request).then((cached) => cached || fetch(event.request).then((res) => {

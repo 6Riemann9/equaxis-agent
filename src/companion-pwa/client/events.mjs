@@ -37,10 +37,29 @@ $("input").addEventListener("input", (event) => {
   el.style.height = Math.min(140, el.scrollHeight) + "px";
 });
 
+function handleHunkDiffToggle(event) {
+  const hunkBtn = event.target.closest("[data-hdiff-hunk-toggle]");
+  const fileBtn = event.target.closest("[data-hdiff-file-toggle]");
+  if (!hunkBtn && !fileBtn) return false;
+  const host = event.target.closest("[data-diff-key]");
+  if (!host) return false;
+  const view = state.diffViews[host.dataset.diffKey];
+  if (!view) return false;
+  if (hunkBtn) {
+    view.state = __companionHunkDiff.toggleHunkState(view.state, hunkBtn.dataset.hdiffHunkToggle);
+  } else if (fileBtn) {
+    view.state = __companionHunkDiff.toggleFileState(view.state, fileBtn.dataset.hdiffFileToggle);
+  }
+  host.innerHTML = __companionHunkDiff.renderHunkDiffHtml(view.parsed, { state: view.state });
+  return true;
+}
+
 $("messages").addEventListener("click", async (event) => {
+  if (handleHunkDiffToggle(event)) return;
   const target = event.target;
   if (target.classList.contains("show-files")) { showFiles(target.dataset.id); return; }
   if (target.classList.contains("diff-btn")) { showDiff(target.dataset.id, target.dataset.path); return; }
+  if (target.classList.contains("patch-diff-btn")) { showTaskPatchDiff(target.dataset.id); return; }
   if (target.classList.contains("revert-task")) {
     const id = target.dataset.id;
     if (!confirm("Undo every change this task made in its workspace?")) return;
@@ -66,7 +85,11 @@ $("messages").addEventListener("click", async (event) => {
 });
 
 $("panel-body").addEventListener("click", async (event) => {
+  if (handleHunkDiffToggle(event)) return;
   const target = event.target;
+  if (target.id === "offline-replay") { await getOfflineQueue().setOnline(true); return; }
+  if (target.id === "offline-retry") { getOfflineQueue().retryFailed(); return; }
+  if (target.id === "offline-clear") { getOfflineQueue().clearResolved(); return; }
   if (target.id === "routine-save") {
     const teammate = $("routine-teammate").value;
     const every = $("routine-every").value;
@@ -127,12 +150,49 @@ $("panel-body").addEventListener("click", async (event) => {
   if (decision) {
     target.disabled = true;
     try {
-      await post("/approval/" + encodeURIComponent(target.dataset.id), { decision });
-      await loadApprovals();
-      await refresh();
+      const oq = getOfflineQueue();
+      const result = await oq.submitOrQueue({ requestId: target.dataset.id, decision });
+      if (result.queuedOffline) {
+        toast("Offline: queued " + decision + " for reconnect");
+      } else if (result.flushed && result.flushed.deferred) {
+        toast("Network issue: staged for retry");
+      } else {
+        await loadApprovals();
+        await refresh();
+      }
     } catch (error) { toast(error.message); target.disabled = false; }
   }
 });
+
+$("panel-body").addEventListener("submit", async (event) => {
+  const form = event.target;
+  if (!form || form.id !== "offline-approval-form") return;
+  event.preventDefault();
+  const submitter = event.submitter;
+  const decision = submitter && submitter.value ? submitter.value : "approve";
+  const reqEl = $("offline-req-select");
+  const noteEl = $("offline-note-input");
+  const requestId = reqEl ? reqEl.value : "";
+  const note = noteEl ? noteEl.value : "";
+  if (!requestId) return;
+  const result = await getOfflineQueue().submitOrQueue({ requestId, decision, note });
+  if (result.queuedOffline) toast("Queued offline: " + decision);
+  if (noteEl) noteEl.value = "";
+  renderApprovals(state.approvals || readApprovalsCache());
+});
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("online", () => {
+    state.online = true;
+    void getOfflineQueue().setOnline(true);
+    void refresh();
+  });
+  window.addEventListener("offline", () => {
+    state.online = false;
+    void getOfflineQueue().setOnline(false);
+    setConn("err", "offline");
+  });
+}
 
 $("refresh").addEventListener("click", refresh);
 $("back").addEventListener("click", showList);

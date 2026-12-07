@@ -154,6 +154,9 @@ async function refresh() {
     const status = await api("/status");
     state.status = status;
     state.budget = status.budget || null;
+    state.online = true;
+    const oq = getOfflineQueue();
+    if (!oq.isOnline() || oq.list().length) void oq.setOnline(true);
     renderBots(status);
     renderBudgetStrip(state.budget);
     setConn("ok", state.sseMode ? "live · sse" : "live");
@@ -182,16 +185,24 @@ async function refresh() {
     } else {
       stopTaskStream();
     }
-    const approvals = await api("/approvals").catch(() => ({ pending: [] }));
+    const approvals = await api("/approvals").catch(() => readApprovalsCache());
+    saveApprovalsCache(approvals);
     const badge = $("approvals-badge");
-    badge.hidden = !(approvals.pending || []).length;
-    badge.textContent = String((approvals.pending || []).length);
+    badge.hidden = !((approvals.pending || []).length + oq.list().length);
+    updateApprovalsBadge(approvals);
     if (state.panel === "approvals") renderApprovals(approvals);
     else if (state.panel === "topology") loadTopology();
     else if (state.panel === "budget") loadBudget();
   } catch (error) {
     if (error.code === 401) { stopGlobalStream(); stopTaskStream(); setConn("err", "bad token"); openPanel("settings"); }
-    else setConn("err", "offline");
+    else {
+      state.online = false;
+      const oq = getOfflineQueue();
+      void oq.setOnline(false);
+      const qCount = oq.list().length;
+      setConn("err", qCount ? "offline · " + qCount + " queued" : "offline");
+      updateApprovalsBadge(state.approvals || readApprovalsCache());
+    }
   }
 }
 

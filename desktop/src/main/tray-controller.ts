@@ -528,6 +528,7 @@ export interface TrayRefreshControllerOptions {
   fetchSnapshot: () => Promise<BackgroundTasksSnapshot>;
   onSnapshot: (snapshot: BackgroundTasksSnapshot) => void;
   intervalMs?: number;
+  resolveIntervalMs?: () => number;
 }
 
 export interface TrayRefreshController {
@@ -545,11 +546,11 @@ export interface TrayRefreshController {
 export function createTrayRefreshController(
   options: TrayRefreshControllerOptions
 ): TrayRefreshController {
-  const intervalMs =
-    typeof options.intervalMs === "number" && Number.isFinite(options.intervalMs) && options.intervalMs >= 200
-      ? Math.floor(options.intervalMs)
-      : 3000;
+  const normalizeInterval = (raw?: number): number =>
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 200 ? Math.floor(raw) : 3000;
+  const baseIntervalMs = normalizeInterval(options.intervalMs);
 
+  let activeIntervalMs = baseIntervalMs;
   let timer: ReturnType<typeof setInterval> | null = null;
   let inFlight = false;
   let queued = false;
@@ -569,14 +570,22 @@ export function createTrayRefreshController(
       stop();
       return;
     }
+    const nextIntervalMs = options.resolveIntervalMs
+      ? normalizeInterval(options.resolveIntervalMs())
+      : baseIntervalMs;
     if (hasActiveBackgroundTasks(snapshot)) {
+      if (timer !== null && activeIntervalMs !== nextIntervalMs) {
+        stop();
+      }
+      activeIntervalMs = nextIntervalMs;
       if (timer === null) {
         timer = setInterval(() => {
           void refreshNow();
-        }, intervalMs);
+        }, activeIntervalMs);
         timer.unref?.();
       }
     } else {
+      activeIntervalMs = nextIntervalMs;
       stop();
     }
   };

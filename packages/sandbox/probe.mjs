@@ -4,6 +4,7 @@ import { ISOLATED_SANDBOX_BACKENDS } from "#protocol/permission";
 import { startUnixSocketProxyBridge } from "./network-proxy.mjs";
 import { probeSshBackend } from "./ssh-backend.mjs";
 import { normalizeWfpAppContainerEval, probeWindowsNativeSandbox } from "./windows-sandbox.mjs";
+import { createWfpEnforcedCheck } from "./windows-wfp-service.mjs";
 
 const ISOLATED_BACKENDS = new Set(ISOLATED_SANDBOX_BACKENDS);
 
@@ -148,6 +149,12 @@ export async function probeSandboxEnvironments(options = {}) {
     const winNativeReady = Boolean(winProbe.available && winProbe.binary);
     const appContainer = Boolean(winProbe.appContainer && winNativeReady);
     const networkIsolation = Boolean((winProbe.networkIsolation ?? winProbe.appContainer) && winNativeReady);
+    const mergedWfpEval = winProbe.wfpAppContainerEval
+      ? normalizeWfpAppContainerEval({
+          ...winProbe.wfpAppContainerEval,
+          ...(options.wfpServiceStatus && typeof options.wfpServiceStatus === "object" ? options.wfpServiceStatus : {})
+        })
+      : null;
     tiers.push({
       tier: "os-sandbox",
       label: winProbe.kernelIsolated ? "Windows Restricted Token" : "Windows Process Confine",
@@ -157,7 +164,13 @@ export async function probeSandboxEnvironments(options = {}) {
       kernelIsolated: Boolean(winProbe.kernelIsolated && winNativeReady),
       appContainer,
       networkIsolation,
-      ...(winProbe.wfpAppContainerEval ? { wfpAppContainerEval: winProbe.wfpAppContainerEval } : {}),
+      ...(mergedWfpEval ? { wfpAppContainerEval: mergedWfpEval } : {}),
+      ...(mergedWfpEval
+        ? {
+            networkEnforcedByKernel: Boolean(mergedWfpEval.supported),
+            networkIsolationMode: mergedWfpEval.networkIsolationMode
+          }
+        : {}),
       elevatedUserReady: winProbe.elevatedUserReady,
       detail: winProbe.detail
     });
@@ -268,7 +281,7 @@ async function probeWindowsElevationFallback({ platform, execFileImpl }) {
  * 探测当前平台是否真正具备内核级网络白名单（allowlist / loopback）强制能力。
  * - Linux：实测探测 `bwrap --unshare-net` + `0o600` UDS 过滤代理桥接跨命名空间联通性；
  * - Windows：调用原生 WFP AppContainer SID 只读评估（检测 TokenElevation、BFE 服务与 FWPM_CONDITION_ALE_PACKAGE_ID 先决条件），未提权或无活跃规则时诚实返回 `mode: "proxy-env"`。
- * @returns {Promise<{ supported: boolean; requiresElevation: boolean; mode: "kernel-allowlist" | "proxy-env" | "unrestricted"; reason: string; backend?: string; binary?: string | null; wfp?: any }>}
+ * @returns {Promise<{ supported: boolean; requiresElevation: boolean; mode: "kernel-allowlist" | "kernel-wfp" | "proxy-env" | "unrestricted"; networkEnforcedByKernel?: boolean; networkIsolationMode?: string; reason: string; backend?: string; binary?: string | null; wfp?: any }>}
  */
 export async function probeKernelNetworkAllowlist(options = {}) {
   const platform = options.platform ?? process.platform;
@@ -388,30 +401,42 @@ export async function probeKernelNetworkAllowlist(options = {}) {
       }));
 
     if (winProbe.available && winProbe.wfpAppContainerEval) {
-      const wfp = normalizeWfpAppContainerEval(winProbe.wfpAppContainerEval, {
+      const mergedWfpInput = {
+        ...winProbe.wfpAppContainerEval,
+        ...(options.wfpServiceStatus && typeof options.wfpServiceStatus === "object" ? options.wfpServiceStatus : {})
+      };
+      const wfp = normalizeWfpAppContainerEval(mergedWfpInput, {
         appContainer: winProbe.appContainer
       });
-      const supported = Boolean(wfp.supported && wfp.wfpRulesActive && !wfp.requiresElevation);
+      const checkWfp = createWfpEnforcedCheck(wfp);
+      const decision = checkWfp({ spec: options.spec });
       return {
-        supported,
-        requiresElevation: wfp.requiresElevation,
-        mode: supported ? "kernel-allowlist" : "proxy-env",
+        supported: decision.enforced,
+        requiresElevation: decision.requiresElevation,
+        mode: decision.mode,
+        networkEnforcedByKernel: decision.networkEnforcedByKernel,
+        networkIsolationMode: decision.networkIsolationMode,
         backend: winProbe.engine || "windows-restricted-token",
-        reason: wfp.reason,
+        reason: decision.reason,
         wfp
       };
     }
 
     const tokenElev = await probeWindowsElevationFallback({ platform, execFileImpl });
     const requiresElevation = tokenElev === null ? true : !tokenElev;
-    const wfp = normalizeWfpAppContainerEval(winProbe.wfpAppContainerEval, {
-      appContainer: Boolean(winProbe.appContainer),
-      defaultReason: winProbe.detail || "Windows native WFP evaluator unavailable; using soft proxy-env"
-    });
+    const wfp = normalizeWfpAppContainerEval(
+      options.wfpServiceStatus ?? winProbe.wfpAppContainerEval,
+      {
+        appContainer: Boolean(winProbe.appContainer),
+        defaultReason: winProbe.detail || "Windows native WFP evaluator unavailable; using soft proxy-env"
+      }
+    );
     return {
       supported: false,
       requiresElevation,
       mode: "proxy-env",
+      networkEnforcedByKernel: false,
+      networkIsolationMode: "proxy-env",
       backend: winProbe.engine || "win-restricted",
       reason: wfp.reason,
       wfp

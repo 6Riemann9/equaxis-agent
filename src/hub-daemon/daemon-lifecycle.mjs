@@ -312,7 +312,7 @@ export function createDaemonLifecycleOps({
     }
   }
 
-  async function requestControl(method, reqPath, body = undefined, timeoutMs = 3000) {
+  async function requestControl(method, reqPath, body = undefined, timeoutMs = 3000, extraHeaders = undefined) {
     const current = await status();
     if (!current.running || !current.port) {
       throw createHubError("Hub daemon is not running", "ENOTRUNNING");
@@ -328,14 +328,22 @@ export function createDaemonLifecycleOps({
       method,
       reqPath,
       token,
+      headers: extraHeaders,
       body,
       timeoutMs
     });
     if (res.status < 200 || res.status >= 300 || !res.json?.ok) {
       throw createHubError(
         res.json?.error || `Hub control request failed (${method} ${reqPath}, HTTP ${res.status})`,
-        "ECONTROLFAILED",
-        { status: res.status }
+        res.json?.code || "ECONTROLFAILED",
+        {
+          status: res.status,
+          statusCode: res.status,
+          ...(res.json?.holder !== undefined ? { holder: res.json.holder } : {}),
+          ...(res.json?.holderClientId ? { holderClientId: res.json.holderClientId } : {}),
+          ...(res.json?.lockEpoch !== undefined ? { lockEpoch: res.json.lockEpoch } : {}),
+          ...(res.json?.seq !== undefined ? { seq: res.json.seq } : {})
+        }
       );
     }
     return res.json;

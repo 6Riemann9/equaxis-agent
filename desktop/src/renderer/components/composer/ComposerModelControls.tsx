@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Check, ChevronRight, Search } from "lucide-react";
+import { Check, ChevronRight, Search, WifiOff } from "lucide-react";
 import {
   ALL_THINKING_LEVELS,
   THINKING_LEVEL_META,
@@ -9,6 +9,7 @@ import {
   supportsThinkingAdjustment
 } from "../../../shared/thinking-levels";
 import { selectByLocale, useT } from "../../lib/i18n";
+import { filterModelsForNetworkProfile, isLocalModelProvider, normalizeNetworkProfile } from "../../lib/network-profile";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
 
@@ -31,11 +32,15 @@ export const ComposerModelMenu: React.FC<{
   const activeModel = useDesktopStore((s) => s.activeModel);
   const projectDefaultModel = useDesktopStore((s) => s.projectDefaultModel);
   const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
+  const networkProfile = useDesktopStore((s) =>
+    normalizeNetworkProfile(s.settings?.system?.networkProfile)
+  );
   const setModel = useDesktopStore((s) => s.setModel);
   const setThinkingLevel = useDesktopStore((s) => s.setThinkingLevel);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const t = useT(locale);
   const [query, setQuery] = useState("");
+  const isOffline = networkProfile === "offline";
 
   useEffect(() => {
     if (!open) {
@@ -44,9 +49,10 @@ export const ComposerModelMenu: React.FC<{
   }, [open]);
 
   const displayModels = useMemo(() => {
-    const list = [...models];
+    const list = filterModelsForNetworkProfile(models, networkProfile);
     if (
       projectDefaultModel &&
+      (!isOffline || isLocalModelProvider({ provider: projectDefaultModel.provider })) &&
       !list.some(
         (m) => m.provider === projectDefaultModel.provider && m.id === projectDefaultModel.id
       )
@@ -59,6 +65,7 @@ export const ComposerModelMenu: React.FC<{
     }
     if (
       activeModel &&
+      (!isOffline || isLocalModelProvider({ provider: activeModel.provider })) &&
       !list.some((m) => m.provider === activeModel.provider && m.id === activeModel.id)
     ) {
       list.unshift({
@@ -68,7 +75,7 @@ export const ComposerModelMenu: React.FC<{
       });
     }
     return list;
-  }, [models, activeModel, projectDefaultModel]);
+  }, [models, activeModel, projectDefaultModel, networkProfile, isOffline]);
 
   const activeModelObj = useMemo(
     () =>
@@ -225,6 +232,15 @@ export const ComposerModelMenu: React.FC<{
       </div>
 
       <div>
+        {isOffline && (
+          <div
+            data-testid="composer-offline-banner"
+            className="mb-1.5 flex items-center gap-1.5 rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger)]/10 px-2 py-1 text-[10.5px] font-medium text-[var(--status-danger)]"
+          >
+            <WifiOff className="h-3 w-3 shrink-0" />
+            <span>{t("m18.net.composerOfflineBanner")}</span>
+          </div>
+        )}
         <div className="mb-1 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
           {t("modelLabel")}
         </div>
@@ -244,7 +260,7 @@ export const ComposerModelMenu: React.FC<{
           {displayModels.length === 0 ? (
             <div className="space-y-2 px-2 py-2.5">
               <div className="text-[11.5px] text-[var(--text-muted)]">
-                {t("ccs.composer.noModelsConfigured")}
+                {isOffline ? t("m18.net.composerOfflineEmpty") : t("ccs.composer.noModelsConfigured")}
               </div>
               <button
                 type="button"
@@ -347,6 +363,9 @@ export const ComposerModelButton: React.FC<{
   const models = useDesktopStore((s) => s.models);
   const activeModel = useDesktopStore((s) => s.activeModel);
   const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
+  const isOffline = useDesktopStore(
+    (s) => normalizeNetworkProfile(s.settings?.system?.networkProfile) === "offline"
+  );
   const t = useT(locale);
 
   const activeModelObj = models.find(
@@ -382,6 +401,14 @@ export const ComposerModelButton: React.FC<{
         />
       )}
       <span className="truncate font-medium text-[var(--text-primary)]">{modelLabel}</span>
+      {isOffline && (
+        <span
+          data-testid="composer-offline-tag"
+          className="shrink-0 rounded bg-[var(--status-danger)]/15 px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]"
+        >
+          {t("m18.net.composerOfflineButtonTag")}
+        </span>
+      )}
       {!hideThinkingSuffix && (
         <span className="shrink-0 text-[var(--text-muted)]">{thinkingLabel}</span>
       )}

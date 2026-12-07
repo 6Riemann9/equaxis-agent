@@ -4,6 +4,7 @@ import type { ExecutionEnv } from "@shared/protocol";
 import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl, SettingRow, SettingSection } from "../SettingsPrimitives";
+import { SshWorkspaceConsole } from "./SshWorkspaceConsole";
 
 export const SshRemoteTab: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
@@ -139,6 +140,8 @@ export const SshRemoteTab: React.FC = () => {
           </div>
         )}
       </section>
+
+      <SshWorkspaceConsole />
     </div>
   );
 };
