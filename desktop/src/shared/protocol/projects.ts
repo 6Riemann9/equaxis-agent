@@ -23,6 +23,8 @@ export interface RegisteredProjectItem {
   sessionCount: number;
 }
 
+export type ExternalEditPolicy = "prompt" | "auto" | "deny";
+
 export interface ProjectEnvEntry {
   key: string;
   value: string;
@@ -44,6 +46,8 @@ export interface ProjectConfigData {
   defaultPermissionMode: PermissionMode | "";
   runtimeProfile: RuntimeProfileId;
   reliabilityMode: ReliabilityMode;
+  externalEditPolicy?: ExternalEditPolicy;
+  externalEditRoots?: string[];
   worktreeEnabled: boolean;
   worktreeLocation: WorktreeLocationMode;
   env: ProjectEnvEntry[];
@@ -58,6 +62,8 @@ export interface ProjectConfigPatch {
   defaultPermissionMode?: PermissionMode | "";
   runtimeProfile?: RuntimeProfileId;
   reliabilityMode?: ReliabilityMode;
+  externalEditPolicy?: ExternalEditPolicy;
+  externalEditRoots?: string[];
   worktreeEnabled?: boolean;
   worktreeLocation?: WorktreeLocationMode;
   env?: ProjectEnvEntry[];

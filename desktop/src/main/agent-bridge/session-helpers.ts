@@ -11,6 +11,11 @@ import type {
   PermissionMode,
   SessionDetailPayload
 } from "../../shared/protocol.js";
+import {
+  deriveSessionTitleFromMessage,
+  isPlaceholderSessionName,
+  stripEquaxisControlBlocks
+} from "../../shared/session-naming.js";
 import type { AgentBackendKind } from "../agent-backend.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
 import { readDefaultMainModel } from "../model-config-service.js";
@@ -154,6 +159,7 @@ export async function composeAgentPromptMessage(params: {
   reviewComments?: InlineReviewComment[];
   desktopSettings: DesktopSettings;
   projectOverrides: ProjectRuntimeOverrides;
+  backendKind?: string;
 }): Promise<string> {
   const trimmed = params.message.trim();
   let outgoing = params.message;
@@ -194,7 +200,7 @@ export async function composeAgentPromptMessage(params: {
     outgoing = `<equaxis_user_preferences>\n${prefParts.join("\n\n")}\n</equaxis_user_preferences>\n\n${outgoing}`;
   }
 
-  if (params.permissionMode === "plan") {
+  if (params.permissionMode === "plan" && params.backendKind !== "pi" && params.backendKind !== "hub") {
     outgoing = `${buildPlanModeSystemConstraint()}\n\nUser request:\n${outgoing}`;
   }
 
@@ -284,16 +290,29 @@ export async function sessionsListOperation(
     const updatedAt =
       item.modified instanceof Date ? item.modified.toISOString() : String(item.modified);
     const itemCwd = item.cwd || targetCwd || process.cwd();
+    const cleanFirst = stripEquaxisControlBlocks(item.firstMessage);
+    const mem = ctx.inMemorySessions.get(item.id);
+    const explicitItemName = !isPlaceholderSessionName(item.name, item.id) ? item.name!.trim() : "";
+    const memExplicitName = mem && !isPlaceholderSessionName(mem.name, item.id) ? mem.name.trim() : "";
+    const resolvedName =
+      explicitItemName ||
+      deriveSessionTitleFromMessage(cleanFirst) ||
+      memExplicitName ||
+      mem?.name ||
+      `Session ${item.id.slice(0, 8)}`;
+    if (mem && !isPlaceholderSessionName(resolvedName, item.id)) {
+      mem.name = resolvedName;
+    }
 
     byId.set(item.id, {
       id: item.id,
       path: item.path,
       cwd: itemCwd,
-      name: item.name || item.firstMessage?.slice(0, 48) || `Session ${item.id.slice(0, 8)}`,
+      name: resolvedName,
       createdAt,
       updatedAt,
       messageCount: item.messageCount ?? 0,
-      firstMessage: item.firstMessage ?? "",
+      firstMessage: cleanFirst,
       isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(item.id)),
       permissionMode: ctx.getSessionPermissionMode(item.id, itemCwd, defaultModeCache)
     });
@@ -420,7 +439,7 @@ export async function sessionsReadOperation(
   const header = sm.getHeader();
   const projection = sm.buildSessionProjection();
   const messages = mapSessionMessagesToChat(projection.messages);
-  const firstUser = messages.find((m) => m.role === "user")?.text ?? "";
+  const firstUser = stripEquaxisControlBlocks(messages.find((m) => m.role === "user")?.text ?? "");
 
   if (params.permissionMode) {
     await ctx.setPermissionMode({
@@ -446,12 +465,15 @@ export async function sessionsReadOperation(
       ? { provider: rememberedModel.provider, id: rememberedModel.modelId }
       : undefined;
 
+  const rawSmName = sm.getSessionName();
+  const explicitSmName = !isPlaceholderSessionName(rawSmName, id) ? rawSmName!.trim() : "";
+
   return {
     session: {
       id,
       path: resolvedPath,
       cwd,
-      name: sm.getSessionName() || firstUser.slice(0, 48) || `Session ${id.slice(0, 8)}`,
+      name: explicitSmName || deriveSessionTitleFromMessage(firstUser) || `Session ${id.slice(0, 8)}`,
       branch,
       createdAt: header?.timestamp ?? updatedAt,
       updatedAt,

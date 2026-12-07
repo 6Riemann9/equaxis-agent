@@ -875,12 +875,20 @@ test("集成校验: bootstrapElectronApp 完整覆盖托盘退出清理、--hidd
   assert.equal(closeToTrayEvent.defaultPrevented, true);
   assert.equal(win1.hideCount, 1);
 
+  async function waitForCondition(predicate, timeoutMs = 1000, intervalMs = 10) {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+  }
+
   // 点击托盘菜单“退出”：必须先允许关闭，再进入 before-quit 执行 cleanup 并最终调用 app.exit(0)
   const quitItem = tray1.menuTemplate.find((item) => item.label === "退出");
   assert.ok(quitItem?.click);
   quitItem.click();
   assert.equal(h1.getQuitCalls(), 1);
-  await new Promise((r) => setTimeout(r, 80));
+  await waitForCondition(() => h1.exitCalls.length > 0 && tray1.destroyed, 1000);
   assert.deepEqual(h1.exitCalls, [0]);
   assert.equal(tray1.destroyed, true);
   win1.destroyed = true;
@@ -891,7 +899,7 @@ test("集成校验: bootstrapElectronApp 完整覆盖托盘退出清理、--hidd
   const win2 = h2.windows[0];
   const tray2 = h2.trays[0];
   h2.mockApp.emit("session-end");
-  await new Promise((r) => setTimeout(r, 180));
+  await waitForCondition(() => tray2.destroyed, 1000);
   assert.equal(tray2.destroyed, true);
   const closeOnShutdownEvent = {
     defaultPrevented: false,

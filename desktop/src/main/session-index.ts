@@ -15,6 +15,7 @@ import {
   scoreAndRankIndexedRecords,
   type SessionSearchMatchedField
 } from "./session-index-fts.js";
+import { deriveSessionTitleFromMessage, isPlaceholderSessionName, stripEquaxisControlBlocks } from "../shared/session-naming.js";
 
 export { DEFAULT_MAX_SEARCH_TEXT_LENGTH, SESSION_INDEX_SCHEMA_VERSION, type SessionSearchMatchedField };
 
@@ -204,9 +205,7 @@ const MAX_DATE_EPOCH_MS = 8.64e15;
 function toValidIsoTimestamp(raw: unknown, fallbackMs: number): string {
   if (typeof raw === "string" && raw.trim()) {
     const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed) && Math.abs(parsed) <= MAX_DATE_EPOCH_MS) {
-      return new Date(parsed).toISOString();
-    }
+    if (!Number.isNaN(parsed) && Math.abs(parsed) <= MAX_DATE_EPOCH_MS) return new Date(parsed).toISOString();
   }
   return safeIsoFromMs(fallbackMs, Date.now());
 }
@@ -415,8 +414,7 @@ export function parsePiSessionFile(
         }
       }
 
-      const textContent = extractMessageText(msgRec.content);
-      const normalized = collapseWhitespace(textContent);
+      const normalized = stripEquaxisControlBlocks(extractMessageText(msgRec.content));
       if (!normalized) return;
 
       if (!state.firstMessage && role === "user") {
@@ -443,10 +441,8 @@ export function parsePiSessionFile(
         : stats.mtimeMs;
   const modifiedAt = safeIsoFromMs(modifiedFallbackMs, stats.mtimeMs);
 
-  const derivedName =
-    state.sessionInfoName ||
-    (state.firstMessage ? state.firstMessage.slice(0, 48) : "") ||
-    `Session ${state.header.id.slice(0, 8)}`;
+  const explicitName = !isPlaceholderSessionName(state.sessionInfoName, state.header.id) ? state.sessionInfoName : "";
+  const derivedName = explicitName || deriveSessionTitleFromMessage(state.firstMessage) || `Session ${state.header.id.slice(0, 8)}`;
 
   const searchHeadParts = [derivedName, state.header.cwd, state.header.id].filter(Boolean);
   const combinedSearch = collapseWhitespace(

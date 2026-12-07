@@ -3,21 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
-  DesktopSessionInfo,
-  GlobalSessionEntry,
-  ModelDescriptor,
-  PermissionMode,
-  ProjectConfigData,
-  ProjectConfigPatch,
-  ProjectEnvEntry,
-  RegisteredProjectItem,
-  ReliabilityMode,
-  RuntimeProfileId,
-  SessionDetailPayload,
-  SessionExportResult,
-  SessionMetaOverride,
-  WorktreeLocationMode
+  DesktopSessionInfo, ExternalEditPolicy, GlobalSessionEntry, ModelDescriptor, PermissionMode,
+  ProjectConfigData, ProjectConfigPatch, ProjectEnvEntry, RegisteredProjectItem,
+  ReliabilityMode, RuntimeProfileId, SessionDetailPayload, SessionExportResult,
+  SessionMetaOverride, WorktreeLocationMode
 } from "../shared/protocol.js";
+import { deriveSessionTitleFromMessage, isPlaceholderSessionName, stripEquaxisControlBlocks } from "../shared/session-naming.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import { formatSessionHtmlExport, sanitizeExportFileSlug } from "./session-export-html.js";
@@ -38,6 +29,7 @@ import {
 
 export {
   SessionIndexStore,
+  isPlaceholderSessionName,
   resolveCachedGitBranch,
   type IndexedSessionRecord,
   type SessionIndexBackend,
@@ -87,50 +79,50 @@ const MAX_PROJECT_ENV_VARS = 64;
 const MAX_ENV_VALUE_LENGTH = 16_384;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
-const VALID_PERMISSION_MODES = new Set<PermissionMode>([
-  "default",
-  "acceptEdits",
-  "plan",
-  "auto",
-  "dontAsk",
-  "bypass"
-]);
+const VALID_PERMISSION_MODES = new Set<PermissionMode>(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]);
+const VALID_RUNTIME_PROFILES = new Set<RuntimeProfileId>(["raw", "minimal", "standard", "full"]);
+const VALID_RELIABILITY_MODES = new Set<ReliabilityMode>(["enforce", "audit", "off"]);
+const VALID_EXTERNAL_EDIT_POLICIES = new Set<ExternalEditPolicy>(["prompt", "auto", "deny"]);
+const VALID_WORKTREE_LOCATIONS = new Set<WorktreeLocationMode>(["project-local", "global-root"]);
 
-const VALID_RUNTIME_PROFILES = new Set<RuntimeProfileId>([
-  "raw",
-  "minimal",
-  "standard",
-  "full"
-]);
+function isPortableExternalRoot(value: string): boolean {
+  return value === "<workspace>" || path.isAbsolute(value) || /^([A-Za-z]:[\\/]|[\\/]{2})/.test(value);
+}
 
-const VALID_RELIABILITY_MODES = new Set<ReliabilityMode>([
-  "enforce",
-  "audit",
-  "off"
-]);
-
-const VALID_WORKTREE_LOCATIONS = new Set<WorktreeLocationMode>([
-  "project-local",
-  "global-root"
-]);
+function sanitizeExternalEditRoots(raw: unknown, strict: boolean): string[] {
+  if (!Array.isArray(raw)) {
+    if (strict) throw new Error("reliability.approval.externalEditRoots must be an array of strings");
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || item.includes("\0")) {
+      if (strict) throw new Error("externalEditRoots contains an invalid path entry");
+      continue;
+    }
+    const trimmed = item.trim();
+    if (!trimmed) {
+      if (strict) throw new Error("externalEditRoots cannot contain empty paths");
+      continue;
+    }
+    if (!isPortableExternalRoot(trimmed)) {
+      if (strict) throw new Error(`External edit root must be an absolute path: "${trimmed}"`);
+      continue;
+    }
+    const key = trimmed === "<workspace>" ? "<workspace>" : normalizePathForCompare(trimmed);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
 
 const DANGEROUS_ENV_KEYS = new Set<string>([
-  "PATH",
-  "PATHEXT",
-  "NODE_OPTIONS",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "ELECTRON_RUN_AS_NODE",
-  "COMSPEC",
-  "SHELL",
-  "HOME",
-  "USERPROFILE",
-  "APPDATA",
-  "LOCALAPPDATA",
-  "PI_CODING_AGENT_DIR",
-  "TEMP",
-  "TMP",
-  "TMPDIR"
+  "PATH", "PATHEXT", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "ELECTRON_RUN_AS_NODE",
+  "COMSPEC", "SHELL", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PI_CODING_AGENT_DIR",
+  "TEMP", "TMP", "TMPDIR"
 ]);
 
 const DANGEROUS_ENV_PREFIXES = ["DYLD_", "EQUAXIS_", "LD_"] as const;
@@ -587,10 +579,7 @@ export async function getProjectConfig(params: {
 
   if (files.exists && !validationError) {
     try {
-      const mod = await importRepoModule<EquaxisConfigModule>(
-        "src/equaxis-config.mjs",
-        repoRoot
-      );
+      const mod = await importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", repoRoot);
       effective = mod.loadEquaxisConfigLayers(files.resolved).effective;
     } catch (err) {
       validationError = err instanceof Error ? err.message : String(err);
@@ -608,6 +597,12 @@ export async function getProjectConfig(params: {
   const reliabilityMode: ReliabilityMode = VALID_RELIABILITY_MODES.has(reliabilityModeRaw)
     ? reliabilityModeRaw
     : "enforce";
+
+  const rawApproval = rawEquaxis.reliability?.approval && typeof rawEquaxis.reliability.approval === "object" ? rawEquaxis.reliability.approval : {};
+  const effApproval = effective?.reliability?.approval && typeof effective.reliability.approval === "object" ? effective.reliability.approval : {};
+  const extPolicyRaw = rawApproval.externalEditPolicy ?? effApproval.externalEditPolicy ?? "prompt";
+  const externalEditPolicy: ExternalEditPolicy = VALID_EXTERNAL_EDIT_POLICIES.has(extPolicyRaw) ? extPolicyRaw : "prompt";
+  const externalEditRoots = sanitizeExternalEditRoots(rawApproval.externalEditRoots ?? effApproval.externalEditRoots ?? [], false);
 
   const worktreeEnabled =
     typeof rawEquaxis.subagents?.isolation?.worktree === "boolean"
@@ -671,6 +666,8 @@ export async function getProjectConfig(params: {
     defaultPermissionMode,
     runtimeProfile,
     reliabilityMode,
+    externalEditPolicy,
+    externalEditRoots,
     worktreeEnabled,
     worktreeLocation,
     env,
@@ -780,11 +777,29 @@ export async function updateProjectConfig(params: {
       throw new Error(`Invalid reliabilityMode: "${String(patch.reliabilityMode)}"`);
     }
     candidate.reliability = {
-      ...(candidate.reliability && typeof candidate.reliability === "object"
-        ? candidate.reliability
-        : {}),
+      ...(candidate.reliability && typeof candidate.reliability === "object" ? candidate.reliability : {}),
       mode: patch.reliabilityMode
     };
+  }
+
+  if (patch.externalEditPolicy !== undefined || patch.externalEditRoots !== undefined) {
+    equaxisTouched = true;
+    const relObj = candidate.reliability && typeof candidate.reliability === "object" ? { ...candidate.reliability } : {};
+    const appObj = relObj.approval && typeof relObj.approval === "object" ? { ...relObj.approval } : {};
+    if (patch.externalEditPolicy !== undefined) {
+      if (!VALID_EXTERNAL_EDIT_POLICIES.has(patch.externalEditPolicy)) {
+        throw new Error(`Invalid externalEditPolicy: "${String(patch.externalEditPolicy)}"`);
+      }
+      appObj.externalEditPolicy = patch.externalEditPolicy;
+    }
+    if (patch.externalEditRoots !== undefined) {
+      appObj.externalEditRoots = sanitizeExternalEditRoots(patch.externalEditRoots, true);
+    }
+    if (appObj.externalEditPolicy === "auto" && Array.isArray(appObj.externalEditRoots) && appObj.externalEditRoots.length === 0) {
+      throw new Error("externalEditRoots must not be empty when externalEditPolicy is auto");
+    }
+    relObj.approval = appObj;
+    candidate.reliability = relObj;
   }
 
   if (patch.worktreeEnabled !== undefined) {
@@ -836,13 +851,8 @@ export async function updateProjectConfig(params: {
   }
 
   if (equaxisTouched) {
-    const mod = await importRepoModule<EquaxisConfigModule>(
-      "src/equaxis-config.mjs",
-      repoRoot
-    );
-    const layers = mod.loadEquaxisConfigLayers(
-      path.join(os.tmpdir(), "__equaxis_validate_base__")
-    );
+    const mod = await importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", repoRoot);
+    const layers = mod.loadEquaxisConfigLayers(path.join(os.tmpdir(), "__equaxis_validate_base__"));
     let base = mod.DEFAULT_EQUAXIS_CONFIG;
     base = mod.mergeConfig(base, mod.migrateEquaxisConfig(layers.bundled ?? {}));
     base = mod.mergeConfig(base, mod.migrateEquaxisConfig(layers.global ?? {}));
@@ -855,11 +865,7 @@ export async function updateProjectConfig(params: {
     atomicWriteJsonFile(files.piSettingsPath, nextPiSettings);
   }
 
-  return await getProjectConfig({
-    projectPath: files.resolved,
-    repoRoot,
-    availableModels: params.availableModels
-  });
+  return await getProjectConfig({ projectPath: files.resolved, repoRoot, availableModels: params.availableModels });
 }
 
 /**
@@ -1098,11 +1104,6 @@ function statFileSizeSafe(filePath: string | undefined): number {
   }
 }
 
-function isPlaceholderSessionName(name: string | undefined, sessionId: string): boolean {
-  if (!name || !name.trim()) return true;
-  return name.trim() === `Session ${sessionId.slice(0, 8)}`;
-}
-
 /**
  * 将 SessionIndexStore 索引记录映射为 DesktopSessionInfo。
  */
@@ -1206,11 +1207,12 @@ export function buildGlobalSessionEntries(params: {
         : undefined;
 
       const fileSizeBytes = indexed ? indexed.fileSizeBytes : statFileSizeSafe(session.path);
+      const resolvedFirstMessage = stripEquaxisControlBlocks(session.firstMessage) || indexed?.firstMessage || "";
+      const derivedFromFirst = deriveSessionTitleFromMessage(resolvedFirstMessage);
       const baseName = !isPlaceholderSessionName(session.name, session.id)
         ? session.name
-        : indexed?.name || session.name;
+        : indexed?.name || derivedFromFirst || session.name;
       const resolvedName = meta?.customName?.trim() ? meta.customName.trim() : baseName;
-      const resolvedFirstMessage = session.firstMessage || indexed?.firstMessage || "";
       const resolvedMessageCount =
         session.messageCount > 0
           ? session.messageCount
@@ -1392,20 +1394,11 @@ export async function listGlobalSessionsFromIndex(params: {
 export function enrichRegisteredProjectsFromIndex(
   records: StoredProjectRecord[],
   sessionIndex: SessionIndexStore,
-  options?: {
-    sync?: boolean;
-    sessionsRootDir?: string;
-    piAgentHomeDir?: string;
-  }
+  options?: { sync?: boolean; sessionsRootDir?: string; piAgentHomeDir?: string }
 ): RegisteredProjectItem[] {
   if (options?.sync !== false) {
-    sessionIndex.syncAllSessions({
-      sessionsRootDir: options?.sessionsRootDir,
-      piAgentHomeDir: options?.piAgentHomeDir
-    });
+    sessionIndex.syncAllSessions({ sessionsRootDir: options?.sessionsRootDir, piAgentHomeDir: options?.piAgentHomeDir });
   }
-  const sessions = sessionIndex
-    .listIndexedSessions()
-    .map((rec) => indexedSessionToDesktopInfo(rec));
+  const sessions = sessionIndex.listIndexedSessions().map((rec) => indexedSessionToDesktopInfo(rec));
   return enrichRegisteredProjects(records, sessions);
 }

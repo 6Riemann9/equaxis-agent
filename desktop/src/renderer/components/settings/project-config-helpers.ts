@@ -1,4 +1,12 @@
-import type { ProjectConfigData, ProjectEnvEntry, PermissionMode, ReliabilityMode, RuntimeProfileId, WorktreeLocationMode } from "@shared/protocol";
+import type {
+  ExternalEditPolicy,
+  ProjectConfigData,
+  ProjectEnvEntry,
+  PermissionMode,
+  ReliabilityMode,
+  RuntimeProfileId,
+  WorktreeLocationMode
+} from "@shared/protocol";
 import { createTranslator, type Locale } from "../../lib/i18n";
 
 function resolveProjectHelperLocale(localeOrIsZh: Locale | boolean): Locale {
@@ -12,6 +20,8 @@ export interface ProjectDraft {
   defaultPermissionMode: PermissionMode | "";
   runtimeProfile: RuntimeProfileId;
   reliabilityMode: ReliabilityMode;
+  externalEditPolicy: ExternalEditPolicy;
+  externalEditRoots: string[];
   worktreeEnabled: boolean;
   worktreeLocation: WorktreeLocationMode;
   env: ProjectEnvEntry[];
@@ -39,12 +49,20 @@ export function isSameWorkspacePath(a: string, b: string): boolean {
 }
 
 export function configToDraft(cfg: ProjectConfigData): ProjectDraft {
+  const policy = cfg.externalEditPolicy;
+  const externalEditPolicy: ExternalEditPolicy =
+    policy === "auto" || policy === "deny" ? policy : "prompt";
+  const externalEditRoots = Array.isArray(cfg.externalEditRoots)
+    ? cfg.externalEditRoots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+    : [];
   return {
     instructions: cfg.instructions,
     modelKey: encodeModelKey(cfg.defaultProvider, cfg.defaultModel),
     defaultPermissionMode: cfg.defaultPermissionMode,
     runtimeProfile: cfg.runtimeProfile,
     reliabilityMode: cfg.reliabilityMode,
+    externalEditPolicy,
+    externalEditRoots,
     worktreeEnabled: cfg.worktreeEnabled,
     worktreeLocation: cfg.worktreeLocation,
     env: cfg.env.map((item) => ({ ...item }))

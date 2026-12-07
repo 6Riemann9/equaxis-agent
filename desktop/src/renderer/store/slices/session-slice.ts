@@ -1,4 +1,10 @@
-import type { PermissionMode } from "@shared/protocol";
+import type { DesktopSessionInfo, PermissionMode } from "@shared/protocol";
+import {
+  deriveSessionTitleFromMessage,
+  isPlaceholderSessionName,
+  stripEquaxisControlBlocks
+} from "@shared/session-naming";
+import { getDesktopClient } from "../../lib/client";
 import { createSessionWindowActions } from "./session-cache-helpers";
 import { createPromptQueueActions } from "./session-queue-actions";
 import { createReviewCommentsActions } from "./session/review-comments-actions";
@@ -19,6 +25,41 @@ export {
   type WatchdogApprovalLike
 } from "./session/session-watchdog";
 
+function promoteSessionTitleFromFirstMessage(
+  session: DesktopSessionInfo,
+  fallbackMessage?: string
+): DesktopSessionInfo {
+  const cleanFirst =
+    stripEquaxisControlBlocks(session.firstMessage) ||
+    stripEquaxisControlBlocks(fallbackMessage);
+  const nextFirst = cleanFirst || session.firstMessage;
+  if (!isPlaceholderSessionName(session.name, session.id)) {
+    return nextFirst !== session.firstMessage ? { ...session, firstMessage: nextFirst } : session;
+  }
+  const derived = deriveSessionTitleFromMessage(nextFirst);
+  if (!derived) return session;
+  return {
+    ...session,
+    name: derived,
+    ...(nextFirst ? { firstMessage: nextFirst } : {})
+  };
+}
+
+function applyAutoTitleToSessionList(
+  sessions: readonly DesktopSessionInfo[],
+  targetSessionId?: string,
+  fallbackMessage?: string
+): DesktopSessionInfo[] {
+  let changed = false;
+  const next = sessions.map((session) => {
+    if (targetSessionId && session.id !== targetSessionId) return session;
+    const updated = promoteSessionTitleFromFirstMessage(session, fallbackMessage);
+    if (updated !== session) changed = true;
+    return updated;
+  });
+  return changed ? next : (sessions as DesktopSessionInfo[]);
+}
+
 /** 创建会话管理、有界缓存淘汰、Agent 流式事件节流与 SideChat Slice */
 export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) => {
   const lastEventAtBySession = new Map<string, number>();
@@ -26,6 +67,33 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
   const explicitSessionPermissionModes = new Map<string, PermissionMode>();
   const manuallyAbortedSessions = new Set<string>();
   const flushingQueueSessions = new Set<string>();
+
+  const autoNamedSet: typeof set = (partial, replace) => {
+    if (typeof partial === "function") {
+      set((state) => {
+        const patch = partial(state);
+        if (patch && typeof patch === "object" && Array.isArray((patch as Partial<SessionSlice>).sessions)) {
+          return {
+            ...patch,
+            sessions: applyAutoTitleToSessionList((patch as Partial<SessionSlice>).sessions!)
+          };
+        }
+        return patch;
+      }, replace as never);
+      return;
+    }
+    if (partial && typeof partial === "object" && Array.isArray((partial as Partial<SessionSlice>).sessions)) {
+      set(
+        {
+          ...partial,
+          sessions: applyAutoTitleToSessionList((partial as Partial<SessionSlice>).sessions!)
+        },
+        replace as never
+      );
+      return;
+    }
+    set(partial, replace as never);
+  };
 
   let watchdogRef: ReturnType<typeof createSessionWatchdog> | null = null;
   const streamBuffer = createSessionStreamBuffer({
@@ -71,7 +139,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     flushingQueueSessions
   });
   const sessionAgentActions = createSessionAgentActions({
-    set,
+    set: autoNamedSet,
     get,
     streamBuffer,
     watchdog,
@@ -83,6 +151,69 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
   });
   const sideChatActions = createSideChatActions(set, get);
   const reviewCommentsActions = createReviewCommentsActions(set);
+
+  const sendPromptWithAutoNaming: SessionSlice["sendPrompt"] = async (
+    text,
+    overrideComments,
+    opts
+  ) => {
+    const targetIdBefore = opts?.targetSessionId ?? get().activeSessionId;
+    const prevSession = targetIdBefore
+      ? get().sessions.find((s) => s.id === targetIdBefore)
+      : undefined;
+    const ok = await sessionAgentActions.sendPrompt(text, overrideComments, opts);
+    if (ok === false && prevSession && prevSession.messageCount === 0 && !prevSession.firstMessage) {
+      set((state) => ({
+        sessions: state.sessions.map((s) =>
+          s.id === prevSession.id
+            ? { ...s, name: prevSession.name, firstMessage: prevSession.firstMessage }
+            : s
+        )
+      }));
+    }
+    return ok;
+  };
+
+  const handleAgentEventWithRefresh: SessionSlice["handleAgentEvent"] = (event) => {
+    sessionAgentActions.handleAgentEvent(event);
+    if (event.type !== "agent_end") return;
+
+    const firstUserText = (get().messagesBySession[event.sessionId] ?? []).find(
+      (m) => m.role === "user" && m.text.trim()
+    )?.text;
+    set((state) => {
+      const updated = applyAutoTitleToSessionList(state.sessions, event.sessionId, firstUserText);
+      return updated === state.sessions ? {} : { sessions: updated };
+    });
+
+    const client = getDesktopClient();
+    if (typeof client.sessionsList !== "function") return;
+    void client
+      .sessionsList()
+      .then((fresh) => {
+        if (!Array.isArray(fresh) || fresh.length === 0) return;
+        set((state) => {
+          const prevById = new Map(state.sessions.map((s) => [s.id, s]));
+          const merged = fresh.map((item) => {
+            const prev = prevById.get(item.id);
+            const fallbackMsg = prev?.firstMessage || (item.id === event.sessionId ? firstUserText : "");
+            const promoted = promoteSessionTitleFromFirstMessage(item, fallbackMsg);
+            if (
+              isPlaceholderSessionName(promoted.name, promoted.id) &&
+              prev &&
+              !isPlaceholderSessionName(prev.name, prev.id)
+            ) {
+              return { ...promoted, name: prev.name };
+            }
+            return promoted;
+          });
+          return { sessions: merged };
+        });
+      })
+      .catch(() => {
+        // catch-ok: Turn 结束后后台刷新会话列表失败时保留本地派生会话名
+      });
+  };
 
   return {
     sessions: [],
@@ -117,6 +248,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     ...sessionCrudActions,
     ...sessionWindowActions,
     ...sessionAgentActions,
+    sendPrompt: sendPromptWithAutoNaming,
+    handleAgentEvent: handleAgentEventWithRefresh,
     ...promptQueueActions,
     refreshBackgroundTasks,
     resolveBackgroundApproval,

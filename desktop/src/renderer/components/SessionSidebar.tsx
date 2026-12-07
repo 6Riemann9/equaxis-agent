@@ -5,6 +5,7 @@ import {
   SplitSquareHorizontal, X
 } from "lucide-react";
 import type { BackgroundApprovalItem, BackgroundSessionTaskItem, DesktopSessionInfo, GitWorktreeInfo, RegisteredProjectItem } from "@shared/protocol";
+import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { getDesktopClient } from "../lib/client";
@@ -232,7 +233,7 @@ export const SessionSidebar: React.FC = () => {
   }, [inlineEdit?.kind, inlineEdit?.key]);
 
   const getSessionTitle = (session: DesktopSessionInfo): string =>
-    sessionMeta[session.id]?.customName || session.name || session.firstMessage || session.id.slice(0, 8);
+    resolveSessionDisplayTitle(session, sessionMeta[session.id]?.customName);
 
   // 按归档状态过滤并排序后的基础会话列表（搜索词交给 buildSidebarProjectGroups 统一匹配项目名与会话名）
   const filteredSessions = useMemo(() => {
@@ -791,7 +792,7 @@ export const SessionSidebar: React.FC = () => {
         <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => useDesktopStore.getState().setShortcutCheatsheetOpen(true)} title={t("sx.sidebar.keyboardShortcuts")} aria-label={t("sx.sidebar.keyboardShortcuts")} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><Keyboard className="h-3.5 w-3.5" /></button>
       </div>
       <WorktreeExitModal open={Boolean(worktreeExitPrompt)} action={worktreeExitPrompt?.action ?? "archive"} session={worktreeExitPrompt?.session ?? null} worktree={worktreeExitPrompt?.worktree ?? null} mainBranch={worktreeExitPrompt ? resolveMainBranch(worktreeExitPrompt.worktrees) : "main"} onRemoveWorktree={worktreeExitPrompt ? (wt, force) => removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force) : undefined} onClose={() => setWorktreeExitPrompt(null)} />
-      <ProjectCreateModal open={projectModalOpen} initialMode="create" switchOnSuccess onClose={() => setProjectModalOpen(false)} />
+      <ProjectCreateModal open={projectModalOpen} initialMode="open" switchOnSuccess onClose={() => setProjectModalOpen(false)} />
     </aside>
   );
 };

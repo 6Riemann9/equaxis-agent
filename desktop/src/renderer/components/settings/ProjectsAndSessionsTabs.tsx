@@ -56,6 +56,7 @@ import {
   isSameWorkspacePath,
   type ProjectDraft
 } from "./project-config-helpers";
+import { ProjectExternalRootsSection } from "./ProjectExternalRootsSection";
 
 function formatShortTime(iso: string, t: TranslatorFn): string {
   if (!iso) return "";
@@ -236,6 +237,8 @@ export const ProjectDetailTab: React.FC = () => {
           defaultPermissionMode: draft.defaultPermissionMode,
           runtimeProfile: draft.runtimeProfile,
           reliabilityMode: draft.reliabilityMode,
+          externalEditPolicy: draft.externalEditPolicy,
+          externalEditRoots: draft.externalEditRoots,
           worktreeEnabled: draft.worktreeEnabled,
           worktreeLocation: draft.worktreeLocation,
           env: draft.env
@@ -448,50 +451,23 @@ export const ProjectDetailTab: React.FC = () => {
         description={selectedProject.path}
         action={
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => void updateProject(selectedProject.path, { pinned: !selectedProject.pinned })}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]"
-            >
-              {selectedProject.pinned ? (
-                <>
-                  <PinOff className="h-3.5 w-3.5" />
-                  <span>{t("projects.unpin")}</span>
-                </>
-              ) : (
-                <>
-                  <Pin className="h-3.5 w-3.5" />
-                  <span>{t("projects.pin")}</span>
-                </>
-              )}
+            <button type="button" data-testid="project-add-btn" disabled={addingProject} onClick={() => void handlePickOrOpenManual()} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45">
+              <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <span>{selectByLocale(t.locale, "添加项目", "Add Project")}</span>
             </button>
-            <button
-              type="button"
-              disabled={!selectedProject.exists}
-              onClick={() => {
-                void switchWorkspace(selectedProject.path);
-                setOpen(false);
-              }}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45"
-            >
+            <button type="button" data-testid="project-manual-path-toggle-btn" onClick={() => setManualPathOpen((v) => !v)} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+              <span>{t("projects.enterPath")}</span>
+            </button>
+            <button type="button" onClick={() => void updateProject(selectedProject.path, { pinned: !selectedProject.pinned })} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]">
+              {selectedProject.pinned ? <><PinOff className="h-3.5 w-3.5" /><span>{t("projects.unpin")}</span></> : <><Pin className="h-3.5 w-3.5" /><span>{t("projects.pin")}</span></>}
+            </button>
+            <button type="button" disabled={!selectedProject.exists} onClick={() => { void switchWorkspace(selectedProject.path); setOpen(false); }} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45">
               <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
               <span>{activeCwd === selectedProject.path ? t("projects.activeWorkspace") : t("projects.openWorkspace")}</span>
             </button>
-            <button
-              type="button"
-              data-testid="project-remove-btn"
-              disabled={removing || pruningMissing}
-              onClick={() => void handleRemoveProject()}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-[var(--status-danger)]/40 hover:text-[var(--status-danger)] disabled:cursor-wait disabled:opacity-50"
-            >
-              {removing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {removing ? t("projects.removing") : t("projects.removeFromList")}
-              </span>
+            <button type="button" data-testid="project-remove-btn" disabled={removing || pruningMissing} onClick={() => void handleRemoveProject()} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-[var(--status-danger)]/40 hover:text-[var(--status-danger)] disabled:cursor-wait disabled:opacity-50">
+              {removing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              <span>{removing ? t("projects.removing") : t("projects.removeFromList")}</span>
             </button>
           </div>
         }
@@ -519,29 +495,18 @@ export const ProjectDetailTab: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5">
-            <input
-              value={nameInput}
-              onChange={(e) => setNameInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void handleRenameProject();
-                }
-              }}
-              aria-label={t("projects.displayNameAria")}
-              className="h-7 w-40 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-            />
-            <button
-              type="button"
-              disabled={!nameInput.trim() || nameInput.trim() === selectedProject.name}
-              onClick={() => void handleRenameProject()}
-              className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-40"
-            >
-              {t("projects.rename")}
-            </button>
+            <input value={nameInput} onChange={(e) => setNameInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void handleRenameProject(); } }} aria-label={t("projects.displayNameAria")} className="h-7 w-40 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]" />
+            <button type="button" disabled={!nameInput.trim() || nameInput.trim() === selectedProject.name} onClick={() => void handleRenameProject()} className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-40">{t("projects.rename")}</button>
           </div>
         </div>
       </SettingSection>
+
+      {manualPathOpen && (
+        <form data-testid="project-manual-add-form" onSubmit={handleAddManualPath} className="flex gap-2">
+          <input value={manualPathInput} onChange={(e) => setManualPathInput(e.target.value)} placeholder={t("projects.manualPathPlaceholder")} className="h-8 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]" />
+          <button type="submit" disabled={addingProject || !manualPathInput.trim()} className="rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-50">{t("projects.addBtn")}</button>
+        </form>
+      )}
 
       {error && (
         <div
@@ -711,6 +676,15 @@ export const ProjectDetailTab: React.FC = () => {
               }
             />
           </SettingSection>
+
+          <ProjectExternalRootsSection
+            locale={t.locale}
+            projectPath={selectedProject.path}
+            externalEditPolicy={draft.externalEditPolicy}
+            externalEditRoots={draft.externalEditRoots}
+            onChangePolicy={(externalEditPolicy) => setDraft({ ...draft, externalEditPolicy })}
+            onChangeRoots={(externalEditRoots) => setDraft({ ...draft, externalEditRoots })}
+          />
 
           <SettingSection
             title={t("projects.envSection")}

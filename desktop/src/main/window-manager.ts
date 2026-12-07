@@ -57,6 +57,94 @@ export interface ManagedWindowRecord {
   pendingMaximizeOnShow: boolean;
 }
 
+export interface WebContentsContextMenuParamsLike {
+  isEditable?: boolean;
+  selectionText?: string;
+  editFlags?: {
+    canCut?: boolean;
+    canCopy?: boolean;
+    canPaste?: boolean;
+    canSelectAll?: boolean;
+  };
+}
+
+export interface WebContentsContextMenuItemTemplate {
+  label?: string;
+  role?: "cut" | "copy" | "paste" | "selectAll";
+  type?: "separator";
+  enabled?: boolean;
+}
+
+export interface NativeContextMenuLike {
+  popup?: (options?: { window?: BrowserWindow }) => void;
+}
+
+const registeredContextMenuWebContents = new WeakSet<object>();
+
+/**
+ * 按选区与可编辑态动态生成中/英原生编辑上下文菜单模板；非可编辑且无选中文本时返回空数组以避让自定义右键区域。
+ */
+export function buildWebContentsContextMenuTemplate(
+  params: WebContentsContextMenuParamsLike | null | undefined,
+  locale?: string | null
+): WebContentsContextMenuItemTemplate[] {
+  const isEn = locale === "en";
+  const selection = typeof params?.selectionText === "string" ? params.selectionText.trim() : "";
+  const hasSelection = selection.length > 0;
+  const isEditable = Boolean(params?.isEditable);
+  const flags = params?.editFlags ?? {};
+
+  if (isEditable) {
+    return [
+      { label: isEn ? "Cut" : "剪切", role: "cut", enabled: flags.canCut ?? hasSelection },
+      { label: isEn ? "Copy" : "复制", role: "copy", enabled: flags.canCopy ?? hasSelection },
+      { label: isEn ? "Paste" : "粘贴", role: "paste", enabled: flags.canPaste ?? true },
+      { type: "separator" },
+      { label: isEn ? "Select All" : "全选", role: "selectAll", enabled: flags.canSelectAll ?? true }
+    ];
+  }
+
+  if (hasSelection) {
+    return [{ label: isEn ? "Copy" : "复制", role: "copy", enabled: flags.canCopy ?? true }];
+  }
+
+  return [];
+}
+
+/**
+ * 为受管窗口的 webContents 幂等挂载原生 `context-menu` 处理器，遵循 `event.defaultPrevented` 避让内部自定义右键菜单。
+ */
+export function registerWebContentsContextMenu(
+  win: BrowserWindow | null | undefined,
+  options: {
+    buildMenu: (template: WebContentsContextMenuItemTemplate[]) => NativeContextMenuLike | null | undefined;
+    getLocale?: () => string | null | undefined;
+  }
+): boolean {
+  const wc = (win as unknown as {
+    webContents?: {
+      on?: (
+        event: string,
+        listener: (event: { defaultPrevented?: boolean } | undefined, params: WebContentsContextMenuParamsLike) => void
+      ) => unknown;
+      isDestroyed?: () => boolean;
+    };
+  } | null | undefined)?.webContents;
+  if (!win || !wc || typeof wc.on !== "function") return false;
+  if (registeredContextMenuWebContents.has(wc)) return false;
+  registeredContextMenuWebContents.add(wc);
+
+  wc.on("context-menu", (event, params) => {
+    if (event?.defaultPrevented) return;
+    if (win.isDestroyed?.() || wc.isDestroyed?.()) return;
+    const template = buildWebContentsContextMenuTemplate(params, options.getLocale?.());
+    if (template.length === 0) return;
+    const menu = options.buildMenu(template);
+    menu?.popup?.({ window: win });
+  });
+  return true;
+}
+
 export interface WindowManagerOptions {
   getUserDataDir: () => string | null;
   isE2e?: boolean;
@@ -74,6 +162,8 @@ export interface WindowManagerOptions {
   createBrowserWindow: (options: BrowserWindowConstructorOptions) => BrowserWindow;
   getEntryTarget: () => WindowEntryTarget;
   configureWebContents?: (win: BrowserWindow, record: ManagedWindowRecord) => void;
+  buildContextMenu?: (template: WebContentsContextMenuItemTemplate[]) => NativeContextMenuLike | null | undefined;
+  getContextMenuLocale?: () => string | null | undefined;
   applyWindowChrome?: (win: BrowserWindow) => void;
   onPrimaryWindowReady?: (win: BrowserWindow) => void;
   onWindowSessionEnd?: () => void;
@@ -178,6 +268,12 @@ export class WindowManager {
     if (opts.isPrimary) this.primaryWindowId = opts.windowId;
 
     this.options.configureWebContents?.(win, record);
+    if (this.options.buildContextMenu) {
+      registerWebContentsContextMenu(win, {
+        buildMenu: this.options.buildContextMenu,
+        getLocale: this.options.getContextMenuLocale
+      });
+    }
     attachWindowBoundsController({
       win,
       screenApi,
