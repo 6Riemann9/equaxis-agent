@@ -229,3 +229,22 @@ test("BUG-026 & BUG-024: PiRpcAdapter 主进程短窗去重、TTFT 0-token 假�
   const afterAbort = await adapter.prompt({ message: "hello" });
   assert.equal(afterAbort.disposition, "started");
 });
+
+test("ManagedPiRpcClient.start 对不存在的 cwd 精准提示 Workspace directory does not exist", async (t) => {
+  const dir = makeTempDir(t, "equaxis-missing-cwd-");
+  const missingCwd = path.join(dir, "deleted-subdir");
+  const client = new ManagedPiRpcClient({
+    repoRoot,
+    cwd: missingCwd
+  });
+
+  await assert.rejects(
+    () => client.start(),
+    (err) => {
+      assert.match(err.message, /Workspace directory does not exist/);
+      assert.ok(err.message.includes("deleted-subdir"));
+      assert.equal(/\bENOENT\b/.test(err.message), false);
+      return true;
+    }
+  );
+});

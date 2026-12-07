@@ -494,6 +494,17 @@ export function createSessionAgentActions(deps: {
             s.id === sessionId ? { ...s, isRunning: false } : s
           );
           const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId);
+          const nextApprovals = state.approvals.filter((item) => {
+            const owner = item.sessionId ?? approvalSessionById.get(item.id);
+            if (owner === sessionId) {
+              approvalSessionById.delete(item.id);
+              return false;
+            }
+            return true;
+          });
+          for (const [aid, sid] of approvalSessionById.entries()) {
+            if (sid === sessionId) approvalSessionById.delete(aid);
+          }
           const settledMessages = settleMessagesOnAbort(state.messagesBySession[sessionId] ?? []);
           const cache = commitSessionCacheUpdate({
             state,
@@ -508,6 +519,7 @@ export function createSessionAgentActions(deps: {
           return {
             sessions: nextSessions,
             streamingSessionIds: nextStreamingIds,
+            approvals: nextApprovals,
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             messageWindowBySession: cache.messageWindowBySession
@@ -532,6 +544,7 @@ export function createSessionAgentActions(deps: {
           }
           setSessionAbortingState(sessionId, false);
           settleUiStopped();
+          backgroundSync.scheduleBackgroundRefresh(0);
         }
       })();
       inFlightAborts.set(sessionId, task);
@@ -699,9 +712,11 @@ export function createSessionAgentActions(deps: {
       }
 
       if (
-        event.type === "approval_requested" ||
-        event.type === "approval_resolved" ||
-        (event.type === "system_notice" && /approval|审批/i.test(event.message))
+        !inFlightAborts.has(sessionId) &&
+        !(isAbortedWindow && event.type !== "approval_resolved") &&
+        (event.type === "approval_requested" ||
+          event.type === "approval_resolved" ||
+          (event.type === "system_notice" && /approval|审批/i.test(event.message)))
       ) {
         const currentCwd = get().cwd;
         if (currentCwd) {
@@ -709,7 +724,7 @@ export function createSessionAgentActions(deps: {
           void client
             .approvalsList({ cwd: currentCwd })
             .then((approvals) => {
-              if (get().cwd === currentCwd) {
+              if (get().cwd === currentCwd && !inFlightAborts.has(sessionId)) {
                 set({
                   approvals: filterApprovalsForSession(
                     approvals,

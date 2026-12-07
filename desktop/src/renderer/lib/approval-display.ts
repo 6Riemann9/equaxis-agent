@@ -130,6 +130,24 @@ export function localizeApprovalReason(
     return `Plan Mode 为严格只读模式：已阻断「${planBlocked[1]}」写入或变更操作`;
   }
 
+  const planShellBlocked =
+    /^Plan Mode read-only guard blocked non-read-only ([a-z0-9_:-]+) command(?:\s*\((.+)\))?$/i.exec(
+      trimmed
+    );
+  if (planShellBlocked) {
+    const detail = planShellBlocked[2]
+      ? `：${translateInnerReasonZh(planShellBlocked[2])}`
+      : "";
+    return `Plan Mode 只读护栏已阻断非只读 ${planShellBlocked[1]} 命令${detail}`;
+  }
+
+  const dontAskRejected = /^Don't Ask mode rejected interactive-approval operation:\s*(.+)$/i.exec(
+    trimmed
+  );
+  if (dontAskRejected) {
+    return `Don't Ask 模式已自动拒绝需审批操作：${translateInnerReasonZh(dontAskRejected[1])}`;
+  }
+
   const blockedMode = /^Blocked interactive approval in (\S+) mode$/i.exec(trimmed);
   if (blockedMode) {
     return `在 ${blockedMode[1]} 模式下已拦截交互审批`;

@@ -54,10 +54,11 @@ export async function approvalsListOperation(
     Promise.resolve(ctx.agentBridge.getPendingApprovals(cwd))
   ]);
   const byId = new Map<string, ApprovalItem>();
-  for (const item of queued) {
+  // 优先保留内存态结构化审批元数据（真实 risk / reason / ruleId / allowHint / timeoutMs），再由文件队列补齐孤立或守护进程条目
+  for (const item of liveDialogs) {
     byId.set(item.id, item);
   }
-  for (const item of liveDialogs) {
+  for (const item of queued) {
     if (!byId.has(item.id)) {
       byId.set(item.id, item);
     }

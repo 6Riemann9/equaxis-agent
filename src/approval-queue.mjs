@@ -51,11 +51,13 @@ export function writeApprovalRequest(projectRoot, traceDir, request) {
   const root = approvalRoot(projectRoot, traceDir);
   fs.mkdirSync(path.join(root, "requests"), { recursive: true });
   const filePath = approvalRequestPath(root, request.requestId);
+  const risk = typeof request.risk === "string" && request.risk.trim() ? request.risk.trim() : undefined;
   fs.writeFileSync(filePath, JSON.stringify({
     requestId: request.requestId,
     toolName: request.toolName,
     summary: request.summary ?? "",
     reason: request.reason ?? "",
+    ...(risk ? { risk } : {}),
     requestedAt: new Date().toISOString()
   }, null, 2), "utf8");
   return filePath;

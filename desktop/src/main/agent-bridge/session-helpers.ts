@@ -27,6 +27,7 @@ import {
 } from "../permission-modes.js";
 import type { ProjectRuntimeOverrides } from "../projects-service.js";
 import type { EquaxisServices } from "../equaxis-services.js";
+import { buildMissingWorkspaceError, isExistingDirectory } from "../pi-rpc-transport.js";
 import { validateExecutionEnv, validateSshHost } from "./config-signature.js";
 import { mapSessionMessagesToChat } from "./message-mapper.js";
 import type {
@@ -515,6 +516,9 @@ export async function sessionsCreateOperation(
   }
 ): Promise<SessionDetailPayload> {
   let targetCwd = path.resolve(params.cwd);
+  if (!isExistingDirectory(targetCwd)) {
+    throw buildMissingWorkspaceError(targetCwd);
+  }
   const requestedMode = params.permissionMode ?? ctx.resolveDefaultPermissionMode?.(targetCwd) ?? "default";
   const executionEnv = validateExecutionEnv(params.executionEnv);
   const sshHost = validateSshHost(params.sshHost);

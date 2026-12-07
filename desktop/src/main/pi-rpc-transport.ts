@@ -3,6 +3,7 @@ import {
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio
 } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
@@ -242,6 +243,37 @@ function decodeStreamChunk(decoder: StringDecoder, chunk: unknown): string {
   return decoder.write(Buffer.from(String(chunk)));
 }
 
+/** 检查给定路径是否为磁盘上真实存在的目录 */
+export function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** 生成缺失工作区目录的明确错误提示（避免 Windows spawn ENOENT 误报为 executable 缺失） */
+export function buildMissingWorkspaceError(dirPath: string): Error {
+  return new Error(
+    `Workspace directory does not exist (it may have been deleted, moved, or cleaned): ${dirPath}`
+  );
+}
+
+function formatSpawnProcessError(
+  err: Error,
+  ctx: { resolvedCwd?: string; cliPath: string; stderr: string }
+): Error {
+  if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+    if (ctx.resolvedCwd && !isExistingDirectory(ctx.resolvedCwd)) {
+      return buildMissingWorkspaceError(ctx.resolvedCwd);
+    }
+    if (!fs.existsSync(ctx.cliPath)) {
+      return new Error(`Equaxis CLI entry does not exist: ${ctx.cliPath}`);
+    }
+  }
+  return new Error(`Agent process error: ${err.message}. Stderr: ${ctx.stderr}`);
+}
+
 /**
  * 自建 Pi `--mode rpc` stdio JSONL 传输客户端。
  * 强制通过 `process.execPath` + `ELECTRON_RUN_AS_NODE=1` + `windowsHide: true` + `shell: false` 启动，
@@ -305,6 +337,15 @@ export class ManagedPiRpcClient {
 
     const cliPath =
       this.options.cliPath ?? path.join(this.repoRoot, "scripts", "equaxis.mjs");
+    const resolvedCwd = this.options.cwd ? path.resolve(this.options.cwd) : undefined;
+    if (!this.options.spawnImpl) {
+      if (resolvedCwd && !isExistingDirectory(resolvedCwd)) {
+        throw buildMissingWorkspaceError(resolvedCwd);
+      }
+      if (!fs.existsSync(cliPath)) {
+        throw new Error(`Equaxis CLI entry does not exist: ${cliPath}`);
+      }
+    }
     const spawnArgs = [cliPath, "--mode", "rpc"];
     if (this.options.provider) {
       spawnArgs.push("--provider", this.options.provider);
@@ -323,7 +364,7 @@ export class ManagedPiRpcClient {
     };
 
     const child = this.spawnImpl(process.execPath, spawnArgs, {
-      cwd: this.options.cwd ? path.resolve(this.options.cwd) : undefined,
+      cwd: resolvedCwd,
       env: childEnv as NodeJS.ProcessEnv,
       windowsHide: true,
       shell: false,
@@ -428,7 +469,11 @@ export class ManagedPiRpcClient {
 
       child.once?.("error", (err: Error) => {
         if (this.process !== child) return;
-        const wrapped = new Error(`Agent process error: ${err.message}. Stderr: ${this.stderr}`);
+        const wrapped = formatSpawnProcessError(err, {
+          resolvedCwd,
+          cliPath,
+          stderr: this.stderr
+        });
         this.exitError = wrapped;
         earlyExit = wrapped;
         this.rejectPendingRequests(wrapped);
