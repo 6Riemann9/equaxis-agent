@@ -232,7 +232,9 @@
         "core:policy"
       ],
       "provides": [
+        "tool:web_search",
         "tool:web_crawl",
+        "command:web-search",
         "command:web-fetch"
       ]
     },

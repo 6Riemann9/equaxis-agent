@@ -78,9 +78,18 @@ function compactToolInput(event, redact = false) {
     return out;
   }
 
+  if (toolName === "web_search") {
+    const out = {};
+    if (typeof input.query === "string") out.query = input.query.slice(0, 200);
+    if (input.maxResults !== undefined) out.maxResults = input.maxResults;
+    if (input.fetchTop !== undefined) out.fetchTop = input.fetchTop;
+    return out;
+  }
+
   if (toolName === "web_crawl") {
     const out = {};
     if (typeof input.url === "string") out.url = input.url.slice(0, 240);
+    if (Array.isArray(input.urls)) out.urlsCount = input.urls.length;
     if (input.maxPages !== undefined) out.maxPages = input.maxPages;
     if (input.depth !== undefined) out.depth = input.depth;
     return out;

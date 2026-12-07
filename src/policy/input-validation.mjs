@@ -7,7 +7,7 @@ const REQUIRED_STRING_FIELDS = Object.freeze({
   bash: ["command"],
   powershell: ["command"],
   pwsh: ["command"],
-  web_crawl: ["url"],
+  web_search: ["query"],
   browser_action: ["action"],
   memory: ["command"],
   advisor_consult: ["kind"],
@@ -54,10 +54,22 @@ export function validateToolInput(toolName, input) {
     return { code: "INVALID_PATH", field: "path", message: "path must not contain null bytes", retryable: false };
   }
   if (toolName === "web_crawl") {
-    let url;
-    try { url = new URL(input.url); } catch { return { code: "INVALID_URL", field: "url", message: "url must be an absolute HTTP(S) URL", retryable: true }; }
-    if (!/^https?:$/.test(url.protocol)) {
-      return { code: "INVALID_URL_SCHEME", field: "url", message: "only http and https are allowed", retryable: true };
+    const rawUrls = [];
+    if (typeof input.url === "string" && input.url.trim()) rawUrls.push(input.url.trim());
+    if (Array.isArray(input.urls)) {
+      for (const item of input.urls) {
+        if (typeof item === "string" && item.trim()) rawUrls.push(item.trim());
+      }
+    }
+    if (rawUrls.length === 0) {
+      return { code: "MISSING_ARGUMENT", field: "url", message: "url or non-empty urls array is required", retryable: true };
+    }
+    for (const rawUrl of rawUrls) {
+      let url;
+      try { url = new URL(rawUrl); } catch { return { code: "INVALID_URL", field: "url", message: "url must be an absolute HTTP(S) URL", retryable: true }; }
+      if (!/^https?:$/.test(url.protocol)) {
+        return { code: "INVALID_URL_SCHEME", field: "url", message: "only http and https are allowed", retryable: true };
+      }
     }
   }
   if (toolName === "browser_action") {
