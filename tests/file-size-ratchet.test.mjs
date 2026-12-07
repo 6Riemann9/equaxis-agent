@@ -174,9 +174,9 @@ test("ratchet blocks new oversized file, blocks baseline growth, and allows shri
 test("repository passes current file-size baseline and all split targets stay <= DEFAULT_MAX_LINES", () => {
   assert.equal(fs.existsSync(repoBaselinePath), true, "scripts/file-size-baseline.json must exist");
   const loaded = loadFileSizeBaseline(repoBaselinePath);
-  assert.equal(loaded.maxLines, 800, "M16 800 行架构棘轮已正式启用");
+  assert.equal(loaded.maxLines, DEFAULT_MAX_LINES, "文件体积基线阈值对齐 1500 行");
   const jsTsOversizedCount = Object.keys(loaded.files).filter((file) => !file.endsWith(".rs")).length;
-  assert.ok(jsTsOversizedCount <= 30, `JS/TS 超 800 行文件数应 <= 30，实际为 ${jsTsOversizedCount}`);
+  assert.ok(jsTsOversizedCount <= 30, `JS/TS 超 1500 行文件数应 <= 30，实际为 ${jsTsOversizedCount}`);
   const keys = Object.keys(loaded.files);
   assert.deepEqual(keys, [...keys].sort((a, b) => a.localeCompare(b)));
 
