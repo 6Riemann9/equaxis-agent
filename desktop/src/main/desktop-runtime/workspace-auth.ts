@@ -3,6 +3,7 @@ import path from "node:path";
 import type { DesktopSettings } from "../../shared/protocol.js";
 import {
   isExistingDirectory,
+  isInternalWorktreePath,
   isRootFilesystemPath,
   normalizePathForCompare,
   readProjectRegistry,
@@ -86,7 +87,7 @@ export class WorkspaceAuthManager {
 
   authorizeWorkspace(cwd: string | undefined): string | null {
     if (!cwd) return null;
-    if (this.isScratchWorkspace(cwd)) {
+    if (this.isScratchWorkspace(cwd) || isInternalWorktreePath(cwd)) {
       return this.authorizeDirectoryOnly(cwd);
     }
     const resolved = path.resolve(cwd);
@@ -186,6 +187,7 @@ export class WorkspaceAuthManager {
     const resolved = path.resolve(cwd);
     if (
       this.isScratchWorkspace(resolved) ||
+      isInternalWorktreePath(resolved) ||
       isRootFilesystemPath(resolved) ||
       !isExistingDirectory(resolved)
     ) {

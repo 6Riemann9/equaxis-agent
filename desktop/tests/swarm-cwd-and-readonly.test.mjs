@@ -316,3 +316,70 @@ test("B3: resolveSwarmCwd 与 swarm-slice 优先使用 Swarm/活跃会话 cwd �
   const after = store.getState().swarmsById.default;
   assert.equal(after?.workers?.length, 5, "既有 5 个 worker 不应因空快照或 null 而消失");
 });
+
+test("B4: WorkspaceAuthManager.authorizeWorkspace 不注册 worktree 为项目，且 selectSession 打开蜜蜂会话不切换主工作区", async (t) => {
+  const { main, ui } = await loadModules();
+  const baseDir = fs.mkdtempSync(path.join(cacheDir, "wt-auth-"));
+  const repoDir = path.join(baseDir, "main-repo");
+  const wtDir = path.join(repoDir, ".pi", "runtime", "worktrees", "default-math-worker");
+  const projectsFile = path.join(baseDir, "projects.json");
+  const scratchDir = path.join(baseDir, "scratch");
+  fs.mkdirSync(wtDir, { recursive: true });
+  fs.mkdirSync(scratchDir, { recursive: true });
+
+  const auth = new main.WorkspaceAuthManager({
+    defaultCwd: repoDir,
+    projectsFile,
+    scratchSessionsDir: scratchDir
+  });
+  auth.authorizeWorkspace(repoDir);
+  auth.authorizeWorkspace(wtDir);
+
+  assert.equal(auth.isAuthorizedPath(wtDir), true, "worktree 目录应具有内存读写授权");
+  const saved = JSON.parse(fs.readFileSync(projectsFile, "utf8"));
+  assert.equal(saved.projects.length, 1, "worktree 不得写入 projects.json");
+  assert.equal(path.resolve(saved.projects[0].path), path.resolve(repoDir));
+
+  // selectSession 选择 Swarm Worker（cwd 位于 worktree）时，必须保持 store.cwd 为主项目路径
+  const prevWindow = globalThis.window;
+  const switchCalls = [];
+  globalThis.window = {
+    equaxis: {
+      switchWorkspace: async (p) => {
+        switchCalls.push(p);
+        return { ok: true, cwd: p.cwd };
+      },
+      sessionsRead: async () => ({
+        session: { id: "swarm-default-math-worker", cwd: wtDir, path: path.join(wtDir, "s.jsonl") },
+        messages: []
+      })
+    }
+  };
+  t.after(() => {
+    globalThis.window = prevWindow;
+  });
+
+  const store = ui.useDesktopStore;
+  store.setState({
+    cwd: repoDir,
+    activeSessionId: "main-sess-1",
+    activeSessionCwd: repoDir,
+    sessions: [
+      { id: "main-sess-1", path: path.join(repoDir, "m.jsonl"), cwd: repoDir, createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z" }
+    ],
+    sessionMeta: {}
+  });
+
+  await store.getState().selectSession({
+    id: "swarm-default-math-worker",
+    path: path.join(wtDir, "s.jsonl"),
+    cwd: wtDir,
+    name: 'You are "math-worker" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+    firstMessage: 'You are "math-worker" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+    createdAt: "2026-12-07T00:01:00Z",
+    updatedAt: "2026-12-07T00:01:00Z"
+  });
+
+  assert.equal(switchCalls.length, 0, "打开 Swarm Worker 会话不得触发 switchWorkspace 切入 worktree");
+  assert.equal(store.getState().cwd, repoDir);
+});

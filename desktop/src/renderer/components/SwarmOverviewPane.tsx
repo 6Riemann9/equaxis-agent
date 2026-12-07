@@ -191,7 +191,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
       await refreshSessions();
       target = findMatch(useDesktopStore.getState().sessions);
     }
-    if (target) await selectSession(target);
+    if (target) await selectSession(target, { keepWorkspace: true });
   };
 
   const handleOpenWorkerWindow = async (worker: SwarmWorkerCard) => {

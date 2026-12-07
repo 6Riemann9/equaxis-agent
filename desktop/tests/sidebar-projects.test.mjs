@@ -647,3 +647,46 @@ test("ProjectGroupMenu 与 SessionRowMenus 可正常编译渲染并保留全部�
     }
   }
 });
+
+test("isInternalWorktreePath 识别并过滤 .pi/runtime/worktrees 等伪项目且正常收敛子 worktree 会话", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const { isInternalWorktreePath, buildSidebarProjectGroups } = sidebarProjects;
+
+  assert.equal(
+    isInternalWorktreePath("C:\\Users\\EDY\\workspace-main\\.pi\\runtime\\worktrees\\default-math-worker"),
+    true
+  );
+  assert.equal(isInternalWorktreePath("/srv/repo/.worktrees/feat-1"), true);
+  assert.equal(isInternalWorktreePath("/srv/repo/.equaxis/worktrees/autofix"), true);
+  assert.equal(isInternalWorktreePath("C:\\Users\\EDY\\workspace-main"), false);
+
+  const groups = buildSidebarProjectGroups({
+    registeredProjects: [
+      makeProject({ id: "p-main", name: "workspace-main", path: "D:\\qa\\workspace-main", lastOpenedAt: 2000 }),
+      makeProject({
+        id: "p-dirty-wt",
+        name: "default-math-worker",
+        path: "D:\\qa\\workspace-main\\.pi\\runtime\\worktrees\\default-math-worker",
+        lastOpenedAt: 9999
+      })
+    ],
+    sessions: [
+      makeSession({ id: "s-main", cwd: "D:\\qa\\workspace-main", name: "主对话" }),
+      makeSession({
+        id: "s-manual-wt",
+        cwd: "D:\\qa\\workspace-main\\.pi\\runtime\\worktrees\\manual-tab",
+        name: "手工 Worktree"
+      })
+    ],
+    activeCwd: "D:\\qa\\workspace-main",
+    sessionGroupBy: "project",
+    isZh: true
+  });
+
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].key, "p-main");
+  assert.deepEqual(
+    groups[0].items.map((s) => s.id),
+    ["s-main", "s-manual-wt"]
+  );
+});

@@ -143,6 +143,19 @@ export function normalizePathForCompare(targetPath: string): string {
   return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
+const INTERNAL_WORKTREE_PATH_RE =
+  /(?:^|\/)(?:\.pi\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/;
+
+/**
+ * 判断路径是否位于内部 Worktree 隔离目录（不得注册为侧边栏顶层项目）。
+ */
+export function isInternalWorktreePath(targetPath: string): boolean {
+  if (typeof targetPath !== "string") return false;
+  const normalized = targetPath.trim().replace(/\\/g, "/").toLowerCase();
+  if (!normalized) return false;
+  return INTERNAL_WORKTREE_PATH_RE.test(normalized);
+}
+
 export function isRootFilesystemPath(targetPath: string): boolean {
   const resolved = path.resolve(targetPath);
   const parsed = path.parse(resolved);
@@ -319,7 +332,7 @@ export function readProjectRegistry(
     const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
     if (!rawPath) continue;
     const resolved = path.resolve(rawPath);
-    if (isRootFilesystemPath(resolved)) continue;
+    if (isRootFilesystemPath(resolved) || isInternalWorktreePath(resolved)) continue;
     const key = normalizePathForCompare(resolved);
     const defaultName = path.basename(resolved) || resolved;
     const name =

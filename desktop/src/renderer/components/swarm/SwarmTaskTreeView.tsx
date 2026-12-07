@@ -135,11 +135,11 @@ export const SwarmTaskTreeView: React.FC<SwarmTaskTreeViewProps> = ({
       data-testid={`swarm-jump-worker-${node.id}`}
       aria-label={t("evalBench.jumpWorkerAria", { name: worker.name })}
       onClick={() => onJumpToWorker?.(worker)}
-      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)]"
+      className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)]"
     >
-      <ExternalLink className="h-2.5 w-2.5" />
-      <span>@{worker.name}</span>
-      <span className="hidden sm:inline">· {t("evalBench.jumpToWorker")}</span>
+      <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+      <span className="truncate">@{worker.name}</span>
+      <span className="hidden shrink-0 sm:inline">· {t("evalBench.jumpToWorker")}</span>
     </button>
   );
 
@@ -171,12 +171,12 @@ export const SwarmTaskTreeView: React.FC<SwarmTaskTreeViewProps> = ({
                 <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">{node.title}</span>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex max-w-full flex-wrap items-center gap-1.5">
               <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                 {formatDurationMs(node.durationMs)} ({node.durationSharePct}%)
               </span>
               {boundWorker && onJumpToWorker && renderJumpButton(node, boundWorker)}
-              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${meta.badgeCls}`}>
+              <span className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium ${meta.badgeCls}`}>
                 {meta.label}
               </span>
             </div>
