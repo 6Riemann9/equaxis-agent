@@ -23,6 +23,17 @@ test("empty query returns deterministic top candidates", () => {
   assert.deepEqual(catalog.search("", { limit: 2 }).map((item) => item.name), ["a_tool", "z_tool"]);
 });
 
+test("swarm namespace includes board collaboration tools (swarm_wait, read_board, post_message)", () => {
+  const results = defaultToolCatalog.search("swarm_wait read_board post_message", {
+    namespace: "swarm",
+    limit: 10
+  });
+  const names = new Set(results.map((item) => item.name));
+  assert.equal(names.has("swarm_wait"), true);
+  assert.equal(names.has("read_board"), true);
+  assert.equal(names.has("post_message"), true);
+});
+
 test("finds protocol advisor and memory product tools", () => {
   assert.equal(defaultToolCatalog.search("debug breakpoint stack", { limit: 1 })[0].name, "dap_probe");
   assert.equal(defaultToolCatalog.search("advisor risk recommendation", { limit: 1 })[0].name, "advisor_consult");

@@ -142,6 +142,12 @@ export function messageMatchesAgent(entry, agent, group = null, mentionsOnly = t
 }
 
 export function formatWorkerBriefPrompt({ swarmId, member, parentName, brief, seq, headSeq }) {
+  const worktreeNote =
+    member.workspaceMode === "worktree"
+      ? [
+          `- Worktree note: ".git/" may be read-only inside the OS sandbox; do NOT run "git add" or "git commit" if blocked — leave verified edits in your worktree and report completion via \`post_message\` so @${parentName} can inspect diff and merge with \`autoCommit: true\`.`
+        ]
+      : [];
   return [
     `You are "${member.name}" in Equaxis Swarm "${swarmId}" (parent: @${parentName}, depth: ${member.depth}).`,
     `Workspace mode: ${member.workspaceMode}${member.worktreeBranch ? ` (branch: ${member.worktreeBranch})` : ""}.`,
@@ -152,7 +158,8 @@ export function formatWorkerBriefPrompt({ swarmId, member, parentName, brief, se
     "Board protocol:",
     `- Use \`read_board\` with \`since: ${headSeq}\` for newer context or \`seqs: [${seq}]\` for specific posts.`,
     `- Report findings or completion to @${parentName} via \`post_message\` (start final delivery with "@${parentName} [done] ...").`,
-    "- When idle and waiting for replies, call `swarm_wait` with your highest seen `seq` and end your turn immediately (0 idle tokens)."
+    "- When idle and waiting for replies, call `swarm_wait` with your highest seen `seq` and end your turn immediately (0 idle tokens).",
+    ...worktreeNote
   ].join("\n");
 }
 

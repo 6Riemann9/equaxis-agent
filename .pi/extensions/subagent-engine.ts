@@ -10,6 +10,7 @@ import { createPiJsonExecutor } from "../../src/subagent-executor.mjs";
 import { SubagentStateStore } from "../../src/subagent-state-store.mjs";
 import { buildRolePrompt, roleTools } from "../../src/role-templates.mjs";
 import { createDeferredResultDelivery } from "../../src/deferred-result-delivery.mjs";
+import { readDesktopPermissionMode } from "../../src/harness/permission-cli.mjs";
 
 interface SubagentEngineConfig {
   enabled: boolean;
@@ -124,13 +125,43 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       ? svc.config.reliability.protectPaths
       : [];
     const iso = cfg?.isolation ?? {};
-    const resolvedTier = iso.tier ?? (iso.enabled === false || sbxCfg.enabled === false ? "host" : sbxCfg.defaultTier);
-    const controlledExts = Array.isArray(cfg?.extensions)
+    // 方案 A：仅当配置显式指定 subagents.isolation.tier 时才将外层 pi 进程套入沙箱；
+    // 默认跑在宿主机以访问 ~/.pi/agent 锁/凭据与模型 API，同时通过受控安全扩展（sandbox + reliability-harness）约束 bash 与文件边界。
+    const explicitTier = typeof iso.tier === "string" && iso.tier.trim() ? iso.tier.trim() : "";
+    const resolvedTier = explicitTier || "host";
+    const configuredExts = Array.isArray(cfg?.extensions)
       ? cfg.extensions
           .map((item) => String(item ?? "").trim())
           .filter(Boolean)
           .map((item) => assertPathInsideBase(item, packageRoot, { allowAbsolute: true, rejectTraversal: true }).absPath)
       : [];
+    const defaultHostSecurityExts =
+      resolvedTier === "host" && iso.enabled !== false
+        ? [
+            ...(sbxCfg.enabled !== false
+              ? [path.join(packageRoot, ".pi", "extensions", "sandbox.ts")]
+              : []),
+            path.join(packageRoot, ".pi", "extensions", "reliability-harness.ts")
+          ]
+        : [];
+    const controlledExts = [...new Set([...defaultHostSecurityExts, ...configuredExts])];
+    const defaultEnvAllowlist = [
+      "PI_CODING_AGENT_DIR",
+      "EQUAXIS_HOME",
+      "EQUAXIS_DESKTOP_PERMISSION_MODE",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "no_proxy"
+    ];
+    const mergedEnvAllowlist = [
+      ...new Set([
+        ...(Array.isArray(iso.extraEnvAllowlist) ? iso.extraEnvAllowlist : []),
+        ...defaultEnvAllowlist
+      ])
+    ];
     return createPiJsonExecutor({
       piEntry: cfg?.piEntry || defaultPiEntry,
       args: cfg?.jsonArgs ?? [],
@@ -153,7 +184,11 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         ssh: iso.ssh ?? (sbxCfg.ssh?.host ? sbxCfg.ssh : undefined),
         scrubEnv: iso.scrubEnv,
         outputRoot: iso.outputRoot,
-        extraEnvAllowlist: iso.extraEnvAllowlist,
+        extraEnvAllowlist: mergedEnvAllowlist,
+        extraEnv: () => {
+          const liveMode = readDesktopPermissionMode();
+          return liveMode ? { EQUAXIS_DESKTOP_PERMISSION_MODE: liveMode } : {};
+        },
         worktree: iso.worktree === true
       }
     });

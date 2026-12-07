@@ -524,8 +524,8 @@ export function createBackendTurnWatchdog({
       onForceIdle({ clearTools: true, emitStatus: true });
     },
     onIdleStall: async () => {
-      await sendRpc({ type: "abort" }, 3000).catch(() => null);
       emit({ sessionId, type: "error", message: `stream_stalled: stream idle timeout (${idleTimeoutMs}ms)` });
+      await sendRpc({ type: "abort" }, 3000).catch(() => null);
       onForceIdle({ clearTools: true, emitStatus: true });
     }
   });

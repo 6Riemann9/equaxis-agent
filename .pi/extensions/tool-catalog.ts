@@ -62,6 +62,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
       return String((tool.namespace as { name: string }).name);
     }
     const name = tool.name;
+    if (name === "swarm" || name.startsWith("swarm_") || name === "post_message" || name === "read_board") return "swarm";
     if (name.startsWith("subagent_")) return "subagent";
     if (name.startsWith("companion_")) return "companion";
     if (name.startsWith("ast_")) return "ast";

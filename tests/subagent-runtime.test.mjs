@@ -624,3 +624,88 @@ test("subagent-engine extension: rebuilds workspace on session_start, forwards r
   const checked = await tools.get("subagent_check").execute("tc-chk", { id: scheduled.details.nodes[0].id });
   assert.equal(checked.details.status.status, "cancelled");
 });
+
+test("方案 A: sandbox.defaultTier=os-sandbox 且未显式覆写 tier 时，subagent-engine 在宿主机启动并注入受控安全扩展与动态权限模式", async (t) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sub-plan-a-"));
+  const prevCwd = process.cwd();
+  const prevMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  t.after(async () => {
+    process.chdir(prevCwd);
+    if (prevMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevMode;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+    await resetTelemetryHubs();
+    fs.rmSync(ws, { recursive: true, force: true });
+  });
+
+  const captureScript = path.join(ws, "capture-args.mjs");
+  fs.writeFileSync(
+    captureScript,
+    "console.log(JSON.stringify({ argv: process.argv.slice(2), mode: process.env.EQUAXIS_DESKTOP_PERMISSION_MODE, agentDir: process.env.PI_CODING_AGENT_DIR, isolated: process.env.EQUAXIS_ISOLATED_RUN }));\n",
+    "utf8"
+  );
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      sandbox: { enabled: true, defaultTier: "os-sandbox" },
+      subagents: {
+        piEntry: captureScript,
+        isolation: { enabled: true }
+      }
+    }),
+    "utf8"
+  );
+
+  process.env.PI_CODING_AGENT_DIR = path.join(ws, "fake-agent-dir");
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "default";
+
+  const { default: subagentEngine } = await import("../.pi/extensions/subagent-engine.ts");
+  const tools = new Map();
+  const handlers = new Map();
+  const mockPi = {
+    registerTool(def) { tools.set(def.name, def); },
+    on(ev, fn) {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    },
+    events: { emit() {} },
+    sendMessage() {}
+  };
+  process.chdir(ws);
+
+  subagentEngine(mockPi);
+  for (const h of handlers.get("session_start") ?? []) {
+    await h({ reason: "startup" }, { cwd: ws, sessionManager: { getSessionId: () => "s-plan-a" } });
+  }
+
+  // 会话运行期间切换模式为 auto，subagent 必须实时感知而非停留在 default
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "auto";
+  const spawned = await tools.get("subagent_spawn").execute("tc-plan-a-spawn", {
+    prompt: "reply ok"
+  });
+  const waited = await tools.get("subagent_wait").execute("tc-plan-a-wait", {
+    ids: [spawned.details.id]
+  });
+  assert.equal(waited.details[0].status, "completed", waited.details[0].error ?? "");
+  const rawResult = waited.details[0].result;
+  const payload = typeof rawResult === "string" ? JSON.parse(rawResult) : rawResult;
+  assert.ok(payload.argv.includes("--no-extensions"));
+  assert.ok(payload.argv.includes("--no-approve"));
+  assert.ok(payload.argv.includes("--no-session"));
+  assert.ok(payload.argv.some((arg) => arg.endsWith("sandbox.ts")), "must inject controlled sandbox.ts extension");
+  assert.ok(
+    payload.argv.some((arg) => arg.endsWith("reliability-harness.ts")),
+    "must inject controlled reliability-harness.ts extension"
+  );
+  assert.equal(payload.mode, "auto");
+  assert.equal(payload.agentDir, path.join(ws, "fake-agent-dir"));
+  assert.equal(payload.isolated, "1");
+});
