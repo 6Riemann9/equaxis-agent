@@ -449,6 +449,27 @@ export function createHubError(message, code, extra = {}) {
   return err;
 }
 
+const BENIGN_STARTUP_WARNING_RE = /Warning:\s*No project session found with id\b[^\r\n]*/gi;
+
+/**
+ * 清理良性会话启动警告、栈帧尾部与控制字符并执行凭据脱敏，输出可控有界的单行诊断摘要。
+ */
+export function sanitizeDiagnosticSummary(raw, { maxLength = 320, activeToken = "" } = {}) {
+  const withoutBenign = String(raw ?? "")
+    .replace(BENIGN_STARTUP_WARNING_RE, " ")
+    .replace(/\r?\n\s+at\s+[^\r\n]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!withoutBenign) return "";
+  let redacted = redactSecretText(withoutBenign, { mode: "full" });
+  if (activeToken && activeToken.length >= 8) {
+    redacted = redacted.split(activeToken).join("[REDACTED:hub_token]");
+  }
+  const limit = Number.isInteger(maxLength) && maxLength > 16 ? maxLength : 320;
+  return redacted.length <= limit ? redacted : `${redacted.slice(0, limit - 1)}…`;
+}
+
 /**
  * 安全读取 `hub.log` 末尾最多 `maxLines` 行，供守护进程启动失败或超时时附带排障上下文。
  */

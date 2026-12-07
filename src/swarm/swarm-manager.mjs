@@ -78,18 +78,24 @@ export function createSwarmManager({
     });
   }
 
-  function buildWorkerEnv(ctx, member) {
+  function buildWorkerEnv(ctx, member, traceContext = {}) {
+    const traceId = String(traceContext?.traceId ?? process.env.EQUAXIS_TRACE_ID ?? "").trim();
+    const parentSpanId = String(
+      traceContext?.spanId ?? traceContext?.parentSpanId ?? process.env.EQUAXIS_SPAN_ID ?? ""
+    ).trim();
     return {
       EQUAXIS_SWARM_ID: ctx.swarmId,
       EQUAXIS_SWARM_AGENT: member.name,
       EQUAXIS_SWARM_PARENT: member.parent ?? "coordinator",
       EQUAXIS_SWARM_DEPTH: String(member.depth),
       EQUAXIS_SWARM_PROJECT_ROOT: resolvedRoot,
-      ...(hubStateDir ? { EQUAXIS_HUB_STATE_DIR: hubStateDir } : {})
+      ...(hubStateDir ? { EQUAXIS_HUB_STATE_DIR: hubStateDir } : {}),
+      ...(traceId ? { EQUAXIS_TRACE_ID: traceId } : {}),
+      ...(parentSpanId ? { EQUAXIS_PARENT_SPAN_ID: parentSpanId } : {})
     };
   }
 
-  async function ensureWorkerSession(ctx, member, modelOverride) {
+  async function ensureWorkerSession(ctx, member, modelOverride, traceContext) {
     const model = modelOverride ?? member.model;
     return await sessions.ensureManagedSession({
       sessionId: member.sessionId,
@@ -97,7 +103,7 @@ export function createSwarmManager({
       ...(member.sessionFile ? { sessionFile: member.sessionFile } : {}),
       permissionMode: member.permissionMode ?? "default",
       ...(model ? { model } : {}),
-      env: buildWorkerEnv(ctx, member)
+      env: buildWorkerEnv(ctx, member, traceContext)
     });
   }
 
@@ -173,25 +179,97 @@ export function createSwarmManager({
     return { woke: true };
   }
 
-  async function spawnOneWorker(ctx, spec, { callerAgent, nextDepth, workspaceMode, modelSpec, sourceSessionFile, inheritedMode }) {
+  async function rollbackSpawnArtifacts(ctx, {
+    specName,
+    prevMember,
+    sessionId,
+    forkedSessionFile,
+    briefSeq,
+    memberPersisted,
+    worktreeInfo
+  }) {
+    sessionToMember.delete(sessionId);
+    try {
+      await sessions.stopManagedSession({ sessionId });
+    } catch {
+      // catch-ok: 回滚阶段停止失败子进程不得掩盖根因异常
+    }
+    if (forkedSessionFile) {
+      try {
+        fs.rmSync(forkedSessionFile, { force: true });
+      } catch {
+        // catch-ok: 回滚清理分支会话文件失败不影响主状态恢复
+      }
+    }
+    if (briefSeq !== null) {
+      try {
+        ctx.board.rollbackMessage?.(briefSeq);
+      } catch {
+        // catch-ok: 回滚孤立 brief 消息失败不得阻塞名册恢复
+      }
+    }
+    if (memberPersisted) {
+      ctx.store.restoreMember?.(specName, prevMember);
+      emitUpdate(ctx);
+    }
+    if (worktreeInfo) {
+      try {
+        await cleanupSwarmWorktree({
+          projectRoot: resolvedRoot,
+          worktreeId: worktreeInfo.worktreeId,
+          branch: worktreeInfo.branch,
+          deleteBranch: true,
+          execImpl: gitImpl
+        });
+      } catch {
+        // catch-ok: 回滚清理临时 worktree 失败时不覆盖原始异常
+      }
+    }
+  }
+
+  async function spawnOneWorker(ctx, spec, {
+    callerAgent,
+    nextDepth,
+    workspaceMode,
+    modelSpec,
+    sourceSessionFile,
+    inheritedMode,
+    traceContext
+  }) {
     const prev = ctx.store.getMember(spec.name);
+    const prevMember = prev ? { ...prev, pendingMentions: [...(prev.pendingMentions ?? [])] } : null;
     const suffix = prev?.state === "killed" ? `-${crypto.randomUUID().slice(0, 6)}` : "";
     const sessionId = sanitizeHubSessionId(`swarm-${ctx.swarmId}-${spec.name}${suffix}`);
     let worktreeInfo = null;
     let workerCwd = resolvedRoot;
-    if (workspaceMode === "worktree") {
-      worktreeInfo = await createSwarmWorktree({ projectRoot: resolvedRoot, swarmId: ctx.swarmId, memberName: spec.name, execImpl: gitImpl });
-      workerCwd = worktreeInfo.worktreePath;
-    }
+    let forkedSessionFile = null;
+    let briefSeq = null;
+    let memberPersisted = false;
+    let phase = workspaceMode === "worktree" ? "create_worktree" : "fork_session";
+
     try {
+      if (workspaceMode === "worktree") {
+        worktreeInfo = await createSwarmWorktree({
+          projectRoot: resolvedRoot,
+          swarmId: ctx.swarmId,
+          memberName: spec.name,
+          execImpl: gitImpl
+        });
+        workerCwd = worktreeInfo.worktreePath;
+      }
+
+      phase = "fork_session";
       const forked = sourceSessionFile
         ? await forkSessionImpl(sourceSessionFile, workerCwd, path.join(ctx.store.dir, "sessions"), sessionId)
         : null;
+      forkedSessionFile = forked?.sessionFile ?? null;
+
+      phase = "persist_member";
       const member = ctx.store.upsertMember({
         _allowRecreate: true,
         ...createMemberRecord({
           name: spec.name, role: nextDepth > 1 ? "helper" : "worker", parent: callerAgent, depth: nextDepth,
-          group: spec.group, state: "working", sessionId, sessionFile: forked?.sessionFile ?? null,
+          group: spec.group, state: "working", sessionId, sessionFile: forkedSessionFile,
           model: modelSpec ? { provider: modelSpec.provider, modelId: modelSpec.modelId } : null,
           modelLabel: modelSpec?.modelLabel ?? null, workspaceMode, cwd: workerCwd,
           worktreeId: worktreeInfo?.worktreeId ?? null, worktreePath: worktreeInfo?.worktreePath ?? null,
@@ -199,21 +277,60 @@ export function createSwarmManager({
           permissionMode: inheritedMode
         })
       });
-      await ensureWorkerSession(ctx, member);
+      memberPersisted = true;
+
+      phase = "ensure_session";
+      await ensureWorkerSession(ctx, member, undefined, traceContext);
       sessionToMember.set(sessionId, { swarmId: ctx.swarmId, name: spec.name });
-      const briefEntry = ctx.board.appendMessage({ agent: callerAgent, kind: "brief", text: `@${spec.name} ${spec.brief}`, mentions: [spec.name] });
+
+      phase = "append_brief";
+      const briefEntry = ctx.board.appendMessage({
+        agent: callerAgent,
+        kind: "brief",
+        text: `@${spec.name} ${spec.brief}`,
+        mentions: [spec.name]
+      });
+      briefSeq = briefEntry.seq;
       emitBoardMsg(ctx, briefEntry);
       ctx.store.setMemberState(spec.name, "working", { lastReadSeq: briefEntry.seq });
+
+      phase = "deliver_brief_prompt";
       await sessions.promptManagedSession({
         sessionId,
-        message: formatWorkerBriefPrompt({ swarmId: ctx.swarmId, member, parentName: callerAgent, brief: spec.brief, seq: briefEntry.seq, headSeq: briefEntry.seq })
+        message: formatWorkerBriefPrompt({
+          swarmId: ctx.swarmId,
+          member,
+          parentName: callerAgent,
+          brief: spec.brief,
+          seq: briefEntry.seq,
+          headSeq: briefEntry.seq
+        })
       });
       syncMemberMetadata(ctx, ctx.store.getMember(spec.name));
-      return ctx.store.getMember(spec.name);
+      return {
+        member: ctx.store.getMember(spec.name),
+        rollbackRecord: { specName: spec.name, prevMember, sessionId, forkedSessionFile, briefSeq, memberPersisted, worktreeInfo }
+      };
     } catch (err) {
-      await sessions.stopManagedSession({ sessionId }).catch(() => null);
-      if (worktreeInfo) {
-        await cleanupSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: worktreeInfo.worktreeId, branch: worktreeInfo.branch, deleteBranch: true, execImpl: gitImpl });
+      await rollbackSpawnArtifacts(ctx, {
+        specName: spec.name,
+        prevMember,
+        sessionId,
+        forkedSessionFile,
+        briefSeq,
+        memberPersisted,
+        worktreeInfo
+      });
+      if (err && typeof err === "object") {
+        if (!err.swarmPhase) err.swarmPhase = phase;
+        if (!err.workerName) err.workerName = spec.name;
+        if (!err.sessionId) err.sessionId = sessionId;
+        if (!err.workspaceMode) err.workspaceMode = workspaceMode;
+        const msg = err instanceof Error ? err.message : "";
+        const exitMatch = /\(code=(\d+)/.exec(msg);
+        if (err.exitCode === undefined && exitMatch) {
+          err.exitCode = Number(exitMatch[1]);
+        }
       }
       throw err;
     }
@@ -264,11 +381,30 @@ export function createSwarmManager({
     }
 
     const inheritedMode = params.permissionMode ?? parentMember.permissionMode ?? "default";
+    const traceContext = params.traceContext && typeof params.traceContext === "object" ? params.traceContext : {};
     const added = [];
-    for (const spec of specs) {
-      added.push(await spawnOneWorker(ctx, spec, { callerAgent, nextDepth, workspaceMode, modelSpec, sourceSessionFile, inheritedMode }));
+    const rollbackRecords = [];
+    try {
+      for (const spec of specs) {
+        const res = await spawnOneWorker(ctx, spec, {
+          callerAgent,
+          nextDepth,
+          workspaceMode,
+          modelSpec,
+          sourceSessionFile,
+          inheritedMode,
+          traceContext
+        });
+        added.push(res.member);
+        rollbackRecords.push(res.rollbackRecord);
+      }
+      return { ok: true, swarmId: ctx.swarmId, added, overview: emitUpdate(ctx) };
+    } catch (err) {
+      for (const rec of rollbackRecords.reverse()) {
+        await rollbackSpawnArtifacts(ctx, rec);
+      }
+      throw err;
     }
-    return { ok: true, swarmId: ctx.swarmId, added, overview: emitUpdate(ctx) };
   }
 
   async function postMessage({ swarmId = "default", agent = "coordinator", text, kind = "post" } = {}) {

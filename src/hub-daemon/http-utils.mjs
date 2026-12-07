@@ -4,6 +4,7 @@ import {
   MAX_CONTROL_BODY_BYTES,
   normalizeHostname,
   nowIso,
+  sanitizeDiagnosticSummary,
   sanitizeIdentifier,
   scrubValueSecrets
 } from "./security-utils.mjs";
@@ -95,11 +96,22 @@ const HUB_HTTP_ERROR_MESSAGES = {
   ENOTFOUND: "Requested resource not found",
   EFORBIDDEN: "Forbidden request",
   ENOTSUP: "Managed session backend operation not supported",
-  EDIRTYWORKTREE: "Swarm worktree has uncommitted changes"
+  EDIRTYWORKTREE: "Swarm worktree has uncommitted changes",
+  ESWARMSPAWN: "Swarm worker spawn failed",
+  ESWARMWORKTREE: "Swarm worktree operation failed",
+  ERPCEXIT: "Swarm worker RPC process exited unexpectedly",
+  ETIMEOUT: "Swarm operation timed out"
 };
 
-/** 按状态码与已知错误码映射完全静态的安全 HTTP 错误文案，避免将内部异常栈暴露给调用方 */
-export function safeHubHttpErrorMessage(statusCode, errCode) {
+/**
+ * 按状态码、已知错误码与经过脱敏裁剪的可控诊断信息映射安全 HTTP 错误文案；
+ * 非可控内部异常栈始终收敛为静态消息，`/swarms/*` 等显式 vetted 的 `publicMessage` 会保留摘要上下文。
+ */
+export function safeHubHttpErrorMessage(statusCode, errCode, error = null) {
+  const publicMsg = typeof error?.publicMessage === "string" ? sanitizeDiagnosticSummary(error.publicMessage) : "";
+  if (publicMsg) {
+    return publicMsg;
+  }
   if (errCode && Object.hasOwn(HUB_HTTP_ERROR_MESSAGES, errCode)) {
     return HUB_HTTP_ERROR_MESSAGES[errCode];
   }

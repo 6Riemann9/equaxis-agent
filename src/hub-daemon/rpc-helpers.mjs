@@ -1,8 +1,11 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
   parseStructuredApprovalStatus
 } from "#protocol/approval-events";
 import { decodeWorkspaceEvent } from "#protocol/workspace-events";
+import { REPO_ROOT, createHubError, sanitizeDiagnosticSummary } from "./security-utils.mjs";
 
 export function summarizeToolArgs(args) {
   if (!args || typeof args !== "object") return "";
@@ -238,4 +241,340 @@ export async function sendPromptRpcWithAutoSteer(sendRpc, params, isCurrentlyRun
     resp = await sendRpc({ ...basePayload, streamingBehavior });
   }
   return { resp, streamingBehavior };
+}
+
+/**
+ * 解析超时配置（支持 `0` 显式关闭，优先使用调用参数，其次回退环境变量与默认值）。
+ */
+export function resolveTimeoutSetting(explicitValue, envVarName, fallbackMs) {
+  const candidate =
+    explicitValue !== undefined && explicitValue !== null && explicitValue !== ""
+      ? explicitValue
+      : envVarName
+        ? process.env[envVarName]
+        : undefined;
+  if (candidate !== undefined && candidate !== null && String(candidate).trim() !== "") {
+    const parsed = Number(candidate);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return fallbackMs;
+}
+
+/**
+ * 组装 Pi RPC 子进程环境变量：强制注入 `ELECTRON_RUN_AS_NODE=1`，避免 Windows Electron GUI 模式 EOF 立即 code=0 退出。
+ */
+export function buildPiRpcChildEnv(startOpts = {}, permissionMode = "default") {
+  const executionEnv = startOpts.executionEnv ?? "local";
+  const childEnv = {
+    ...process.env,
+    ...(startOpts.env && typeof startOpts.env === "object" ? startOpts.env : {}),
+    ELECTRON_RUN_AS_NODE: "1",
+    EQUAXIS_DESKTOP_PERMISSION_MODE: permissionMode,
+    EQUAXIS_DESKTOP_EXECUTION_ENV: executionEnv
+  };
+  if (executionEnv === "ssh" && startOpts.sshHost) {
+    childEnv.EQUAXIS_DESKTOP_SSH_HOST = startOpts.sshHost;
+  }
+  return childEnv;
+}
+
+/**
+ * 通过 `get_state` 探测完成 Pi RPC 冷启动真实就绪握手，替代固定 `100ms` 盲等并捕获早期退出/超时诊断信息。
+ */
+export async function waitForPiRpcReady({
+  sendRpc,
+  getEarlyExitError,
+  getStderr = () => "",
+  timeoutMs = 15_000
+} = {}) {
+  const early = getEarlyExitError?.();
+  if (early) throw early;
+
+  let resp;
+  try {
+    resp = await sendRpc({ type: "get_state" }, timeoutMs);
+  } catch (err) {
+    const earlyAfter = getEarlyExitError?.();
+    if (earlyAfter) throw earlyAfter;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const stderrSummary = sanitizeDiagnosticSummary(getStderr(), { maxLength: 240 });
+    const suffix = stderrSummary ? ` (stderr: ${stderrSummary})` : "";
+    throw createHubError(
+      `Pi RPC readiness handshake failed after ${timeoutMs}ms: ${sanitizeDiagnosticSummary(rawMsg, { maxLength: 200 })}${suffix}`,
+      /timed?\s*out/i.test(rawMsg) ? "ETIMEOUT" : "ERPCREADY",
+      { statusCode: /timed?\s*out/i.test(rawMsg) ? 504 : 500 }
+    );
+  }
+
+  const earlyPost = getEarlyExitError?.();
+  if (earlyPost) throw earlyPost;
+
+  if (!resp || resp.success === false) {
+    throw createHubError(
+      `Pi RPC get_state readiness probe failed: ${sanitizeDiagnosticSummary(resp?.error || "unknown error")}`,
+      "ESWARMSPAWN",
+      { statusCode: 500 }
+    );
+  }
+  return resp.data ?? null;
+}
+
+/**
+ * 基于就绪握手返回值判断是否可跳过冗余的 `set_model` / `set_thinking_level` RPC，并在失败时脱敏告警。
+ */
+export async function syncInitialModelAndThinking({
+  startOpts = {},
+  readyState = null,
+  setModel,
+  setThinkingLevel,
+  onMatchedModel = () => {},
+  onMatchedThinking = () => {},
+  emit,
+  sessionId
+}) {
+  if (startOpts.model?.provider && startOpts.model?.modelId) {
+    const targetProvider = String(startOpts.model.provider);
+    const targetModelId = String(startOpts.model.modelId);
+    const matched =
+      readyState?.model?.provider === targetProvider &&
+      readyState?.model?.id === targetModelId;
+    if (matched) {
+      onMatchedModel(`${targetProvider}/${targetModelId}`);
+    } else {
+      try {
+        await setModel(targetProvider, targetModelId);
+      } catch (err) {
+        const rawReason = err instanceof Error ? err.message : String(err);
+        const reason = sanitizeDiagnosticSummary(rawReason) || rawReason;
+        console.warn("[hub-daemon] initial setModel skipped:", reason);
+        emit({
+          sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `初始化模型 ${targetProvider}/${targetModelId} 失败: ${reason}`
+        });
+      }
+    }
+  }
+
+  if (startOpts.thinkingLevel) {
+    const targetThinking = String(startOpts.thinkingLevel);
+    if (readyState?.thinkingLevel === targetThinking) {
+      onMatchedThinking(targetThinking);
+    } else {
+      try {
+        await setThinkingLevel(targetThinking);
+      } catch (err) {
+        const rawReason = err instanceof Error ? err.message : String(err);
+        const reason = sanitizeDiagnosticSummary(rawReason) || rawReason;
+        console.warn("[hub-daemon] initial setThinkingLevel skipped:", reason);
+        emit({
+          sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `初始化思考等级 ${targetThinking} 失败: ${reason}`
+        });
+      }
+    }
+  }
+}
+
+/**
+ * 创建流式 TTFT 首字假死与分块空闲超时看门狗；存在在途工具或等待人工审批时自动挂起计时避免误杀。
+ */
+export function createStreamStallWatchdog({
+  ttftTimeoutMs = 45_000,
+  idleTimeoutMs = 90_000,
+  onTtftStall = () => {},
+  onIdleStall = () => {}
+} = {}) {
+  let active = false;
+  let hasProgress = false;
+  let holdCount = 0;
+  let timer = null;
+  let generation = 0;
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const schedule = () => {
+    clearTimer();
+    if (!active || holdCount > 0) return;
+    const delayMs = hasProgress ? idleTimeoutMs : ttftTimeoutMs;
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+    const expectedGen = generation;
+    const waitingTtft = !hasProgress;
+    timer = setTimeout(() => {
+      if (!active || generation !== expectedGen || holdCount > 0) return;
+      timer = null;
+      active = false;
+      if (waitingTtft) {
+        void onTtftStall();
+      } else {
+        void onIdleStall();
+      }
+    }, delayMs);
+    timer.unref?.();
+  };
+
+  return {
+    startTurn() {
+      generation += 1;
+      active = true;
+      hasProgress = false;
+      holdCount = 0;
+      schedule();
+    },
+    noteProgress() {
+      if (!active) return;
+      hasProgress = true;
+      schedule();
+    },
+    setHoldCount(nextCount) {
+      holdCount = Math.max(0, Number(nextCount) || 0);
+      if (!active) return;
+      if (holdCount > 0) clearTimer();
+      else schedule();
+    },
+    endTurn() {
+      generation += 1;
+      active = false;
+      hasProgress = false;
+      holdCount = 0;
+      clearTimer();
+    }
+  };
+}
+
+/**
+ * 构建 Hub Pi RPC 子进程 CLI 启动参数。
+ */
+export function buildPiRpcSpawnArgs({ cliPath, sessionId, startOpts = {} }) {
+  const resolvedCliPath = path.resolve(String(cliPath ?? path.join(REPO_ROOT, "scripts", "equaxis.mjs")));
+  const args = [resolvedCliPath, "--mode", "rpc", "--no-banner"];
+  if (startOpts.sessionFile && fs.existsSync(startOpts.sessionFile)) {
+    args.push("--session", startOpts.sessionFile);
+  } else if (/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sessionId)) {
+    args.push("--session-id", sessionId);
+  }
+  if (Array.isArray(startOpts.args) && startOpts.args.length > 0) {
+    args.push(...startOpts.args.map(String));
+  }
+  ensureDefaultSearchToolsFlag(args);
+  if (startOpts.model?.provider && startOpts.model?.modelId && !args.includes("--provider")) {
+    args.push("--provider", String(startOpts.model.provider), "--model", String(startOpts.model.modelId));
+  }
+  if (typeof startOpts.thinkingLevel === "string" && startOpts.thinkingLevel.trim() && !args.includes("--thinking")) {
+    args.push("--thinking", startOpts.thinkingLevel.trim());
+  }
+  return args;
+}
+
+/**
+ * 创建带 0-token TTFT 自动中止重试一次与 mid-stream 假死清理回调的看门狗。
+ */
+export function createBackendTurnWatchdog({
+  sessionId,
+  startOpts = {},
+  sendRpc,
+  emit,
+  hasRetried,
+  markRetried,
+  getLastPromptParams,
+  retryPrompt,
+  onForceIdle
+}) {
+  const ttftTimeoutMs = resolveTimeoutSetting(startOpts.ttftTimeoutMs, "EQUAXIS_LLM_TTFT_TIMEOUT_MS", 45_000);
+  const idleTimeoutMs = resolveTimeoutSetting(startOpts.streamIdleTimeoutMs, "EQUAXIS_STREAM_IDLE_TIMEOUT_MS", 90_000);
+  return createStreamStallWatchdog({
+    ttftTimeoutMs,
+    idleTimeoutMs,
+    onTtftStall: async () => {
+      const lastPrompt = getLastPromptParams();
+      const canRetry = !hasRetried() && Boolean(lastPrompt) && startOpts.autoRetryOnTtftStall !== false;
+      await sendRpc({ type: "abort" }, 3000).catch(() => null);
+      if (canRetry) {
+        markRetried();
+        onForceIdle({ clearTools: false, emitStatus: false });
+        emit({
+          sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+        });
+        try {
+          await retryPrompt({ ...lastPrompt, __stallRetry: true });
+          return;
+        } catch (retryErr) {
+          emit({
+            sessionId,
+            type: "error",
+            message: `stream_stalled: auto-retry failed (${retryErr instanceof Error ? retryErr.message : String(retryErr)})`
+          });
+        }
+      } else {
+        emit({ sessionId, type: "error", message: `stream_stalled: 0-token TTFT timeout (${ttftTimeoutMs}ms)` });
+      }
+      onForceIdle({ clearTools: true, emitStatus: true });
+    },
+    onIdleStall: async () => {
+      await sendRpc({ type: "abort" }, 3000).catch(() => null);
+      emit({ sessionId, type: "error", message: `stream_stalled: stream idle timeout (${idleTimeoutMs}ms)` });
+      onForceIdle({ clearTools: true, emitStatus: true });
+    }
+  });
+}
+
+/**
+ * 解析并移除待决审批弹窗记录，向 Pi 子进程回发响应并广播 `approval_resolved` 事件。
+ */
+export function resolveApprovalDialogEntry({
+  pendingApprovalDialogs,
+  approvalId,
+  decision,
+  sendExtensionUiResponse,
+  emit,
+  sessionId,
+  syncHold
+}) {
+  let dialog = pendingApprovalDialogs.get(approvalId);
+  let dialogKey = approvalId;
+  if (!dialog) {
+    for (const [k, candidate] of pendingApprovalDialogs.entries()) {
+      if (candidate.id === approvalId) {
+        dialog = candidate;
+        dialogKey = k;
+        break;
+      }
+    }
+  }
+  if (!dialog) return false;
+  if (dialog.timer) clearTimeout(dialog.timer);
+  pendingApprovalDialogs.delete(dialogKey);
+  syncHold?.();
+  sendExtensionUiResponse(
+    dialog.id,
+    dialog.method === "confirm"
+      ? { confirmed: decision === "approve" }
+      : pickSelectOptionForDecision(dialog.options, decision)
+  );
+  emit({ sessionId, type: "approval_resolved", id: dialog.approvalId, decision });
+  return true;
+}
+
+export function listPendingApprovalsSnapshot(pendingApprovalDialogs) {
+  return [...pendingApprovalDialogs.values()].map((d) => ({
+    id: d.approvalId,
+    toolName: d.toolName,
+    summary: d.summary,
+    risk: d.risk ?? "high",
+    createdAt: d.createdAt,
+    status: "pending"
+  }));
 }

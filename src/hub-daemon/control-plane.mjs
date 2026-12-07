@@ -25,6 +25,7 @@ import {
   readPidFile,
   runWithFsRetry,
   sanitizeIdentifier,
+  scrubValueSecrets,
   timingSafeTokenEqual,
   validateLoopbackRequestHeaders,
   validateNonLoopbackRequestHeaders
@@ -669,7 +670,10 @@ export async function startHubControlPlane(
       sendJsonResponse(res, code, {
         ok: false,
         ...(errCode ? { code: errCode } : {}),
-        error: safeHubHttpErrorMessage(code, errCode),
+        error: safeHubHttpErrorMessage(code, errCode, error),
+        ...(error?.diagnostic && typeof error.diagnostic === "object"
+          ? { diagnostic: scrubValueSecrets(error.diagnostic, token) }
+          : {}),
         ...(error?.sessionId ? { sessionId: error.sessionId } : {}),
         ...(error?.holder !== undefined ? { holder: error.holder } : {}),
         ...(error?.holderClientId ? { holderClientId: error.holderClientId } : {}),

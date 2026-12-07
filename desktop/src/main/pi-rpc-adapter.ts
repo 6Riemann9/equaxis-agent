@@ -1,77 +1,45 @@
 import path from "node:path";
 import type {
-  AgentStreamEvent,
-  ApprovalDecision,
-  ApprovalItem,
-  ModelDescriptor,
-  PermissionMode,
-  SessionApprovalRuleItem,
-  SlashCommandItem,
-  ToolExecutionCard
+  AgentStreamEvent, ApprovalDecision, ApprovalItem, ModelDescriptor,
+  PermissionMode, SessionApprovalRuleItem, SlashCommandItem, ToolExecutionCard
 } from "../shared/protocol.js";
 import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
 import {
-  formatCredentialHint,
-  isCredentialErrorText,
-  type AgentBackend,
-  type AgentBackendExitEvent,
-  type AgentBackendPromptParams,
-  type AgentBackendPromptResult,
-  type AgentBackendStartOptions,
-  type AgentBackendState
+  formatCredentialHint, isCredentialErrorText,
+  type AgentBackend, type AgentBackendExitEvent, type AgentBackendPromptParams,
+  type AgentBackendPromptResult, type AgentBackendStartOptions, type AgentBackendState
 } from "./agent-backend.js";
 import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 import { buildPiRpcCliArgs } from "./pi-cli-args.js";
-import { ManagedPiRpcClient } from "./pi-rpc-transport.js";
 import {
-  clearPendingApprovalDialogs,
-  getPendingApprovalsList,
-  isApprovalDialogRequest,
-  resolvePendingApprovalDialog,
-  type ApprovalDialogHost
+  ManagedPiRpcClient, StreamStallWatchdog, buildPromptDedupSignature,
+  resolveNonNegativeTimeoutMs, sanitizeStartupNoticeReason
+} from "./pi-rpc-transport.js";
+import {
+  clearPendingApprovalDialogs, getPendingApprovalsList, isApprovalDialogRequest,
+  resolvePendingApprovalDialog, type ApprovalDialogHost
 } from "./pi-rpc/approval-dialog.js";
+import { fallbackRedactText, formatUnexpectedExitErrorMessage } from "./pi-rpc/approval-protocol-fallback.js";
 import {
-  fallbackRedactText,
-  formatUnexpectedExitErrorMessage
-} from "./pi-rpc/approval-protocol-fallback.js";
-import {
-  getApprovalEventsProtocolDiagnostics,
-  getApprovalEventsProtocolSource,
-  isApprovalEventsProtocolLoaded,
-  preloadApprovalEventsProtocol
+  getApprovalEventsProtocolDiagnostics, getApprovalEventsProtocolSource,
+  isApprovalEventsProtocolLoaded, preloadApprovalEventsProtocol
 } from "./pi-rpc/approval-protocol-loader.js";
-import {
-  handlePiRpcEvent,
-  type PiRpcStreamState
-} from "./pi-rpc/pi-rpc-event-handler.js";
+import { handlePiRpcEvent, type PiRpcStreamState } from "./pi-rpc/pi-rpc-event-handler.js";
 import { revokeSessionApprovalRuleWithSync } from "./pi-rpc/session-approval-rules.js";
 import type {
-  ExtensionUiResponsePayload,
-  ParsedStructuredApprovalPayload,
-  PendingApprovalDialogEntry,
-  PiCodingAgentModule,
-  PiRpcAdapterOptions,
-  PiRpcClientInstance,
-  StagedStructuredApprovalEntry,
-  StructuredApprovalEventPayload,
-  StructuredApprovalResolvedPayload
+  ExtensionUiResponsePayload, ParsedStructuredApprovalPayload, PendingApprovalDialogEntry,
+  PiCodingAgentModule, PiRpcAdapterOptions, PiRpcClientInstance,
+  StagedStructuredApprovalEntry, StructuredApprovalEventPayload, StructuredApprovalResolvedPayload
 } from "./pi-rpc/types.js";
 
 export type {
-  ParsedStructuredApprovalPayload,
-  PiCodingAgentModule,
-  PiRpcAdapterOptions,
-  PiRpcClientInstance,
-  StructuredApprovalEventPayload,
-  StructuredApprovalResolvedPayload
+  ParsedStructuredApprovalPayload, PiCodingAgentModule, PiRpcAdapterOptions,
+  PiRpcClientInstance, StructuredApprovalEventPayload, StructuredApprovalResolvedPayload
 };
 
 export {
-  getApprovalEventsProtocolDiagnostics,
-  getApprovalEventsProtocolSource,
-  isApprovalDialogRequest,
-  isApprovalEventsProtocolLoaded,
-  preloadApprovalEventsProtocol
+  getApprovalEventsProtocolDiagnostics, getApprovalEventsProtocolSource,
+  isApprovalDialogRequest, isApprovalEventsProtocolLoaded, preloadApprovalEventsProtocol
 };
 
 /**
@@ -167,12 +135,43 @@ export class PiRpcAdapter implements AgentBackend {
   private readonly eventListeners = new Set<(event: AgentStreamEvent) => void>();
   private readonly exitListeners = new Set<(info: AgentBackendExitEvent) => void>();
 
-  constructor(options: PiRpcAdapterOptions = {}) {
+  private readonly defaultTtftTimeoutMs?: number;
+  private readonly defaultStreamIdleTimeoutMs?: number;
+  private readonly defaultDedupWindowMs?: number;
+  private readonly autoRetryOnTtftStallDefault: boolean;
+
+  private activeTtftTimeoutMs = 45_000;
+  private activeStreamIdleTimeoutMs = 90_000;
+  private readonly stallWatchdog = new StreamStallWatchdog(
+    () => ({
+      ttftMs: this.activeTtftTimeoutMs,
+      idleMs: this.activeStreamIdleTimeoutMs,
+      paused: this.activeTools.size > 0 || this.pendingApprovalDialogs.size > 0
+    }),
+    (waitingTtft) => this.handleStreamStall(waitingTtft)
+  );
+  private ttftRetriedForTurn = false;
+  private lastPromptParams: AgentBackendPromptParams | null = null;
+  private lastPromptSignature: string | null = null;
+  private lastPromptAt = 0;
+
+  constructor(
+    options: PiRpcAdapterOptions & {
+      ttftTimeoutMs?: number;
+      streamIdleTimeoutMs?: number;
+      promptDedupWindowMs?: number;
+      autoRetryOnTtftStall?: boolean;
+    } = {}
+  ) {
     this.explicitRepoRoot = options.repoRoot;
     this.repoRoot = options.repoRoot ?? resolveRepoRoot();
     this.cliPathOverride = options.cliPath;
     this.isSandboxedFn = options.isSandboxed ?? (() => Boolean(options.sandboxed));
     this.loadPiModuleFn = options.loadPiModule;
+    this.defaultTtftTimeoutMs = options.ttftTimeoutMs;
+    this.defaultStreamIdleTimeoutMs = options.streamIdleTimeoutMs;
+    this.defaultDedupWindowMs = options.promptDedupWindowMs;
+    this.autoRetryOnTtftStallDefault = options.autoRetryOnTtftStall !== false;
   }
 
   private async loadPiModule(): Promise<PiCodingAgentModule> {
@@ -254,7 +253,77 @@ export class PiRpcAdapter implements AgentBackend {
     };
   }
 
+  private async applyStartupSetting(
+    kindLabel: string,
+    targetLabel: string,
+    retained: string,
+    applyFn: () => Promise<void>,
+    onApplied: () => void
+  ): Promise<void> {
+    try {
+      await applyFn();
+      onApplied();
+    } catch (err) {
+      const reason = sanitizeStartupNoticeReason(err instanceof Error ? err.message : String(err));
+      this.emit({
+        sessionId: this.sessionId,
+        type: "system_notice",
+        level: "warn",
+        message: `Failed to apply ${kindLabel} "${targetLabel}" on start (${reason}); keeping ${retained}.`
+      });
+    }
+  }
+
+  private async handleStreamStall(waitingTtft: boolean): Promise<void> {
+    const rpc = this.rpc;
+    if (!rpc || this.stopping) return;
+    await rpc.abort().catch(() => {});
+
+    if (waitingTtft && !this.ttftRetriedForTurn && this.lastPromptParams && this.autoRetryOnTtftStallDefault) {
+      this.ttftRetriedForTurn = true;
+      this.streamState.isRunning = false;
+      this.emit({
+        sessionId: this.sessionId,
+        type: "system_notice",
+        level: "warn",
+        message: `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+      });
+      try {
+        await this.dispatchPromptInternal(this.lastPromptParams, true);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.emit({ sessionId: this.sessionId, type: "error", message: `stream_stalled: auto-retry failed (${msg})` });
+      }
+    } else {
+      const reason = waitingTtft
+        ? `stream_stalled: 0-token TTFT timeout (${this.activeTtftTimeoutMs}ms)`
+        : `stream_stalled: stream idle timeout (${this.activeStreamIdleTimeoutMs}ms)`;
+      this.emit({ sessionId: this.sessionId, type: "error", message: reason });
+    }
+
+    this.streamState.isRunning = false;
+    this.activeTools.clear();
+    this.toolMessageByCallId.clear();
+    this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+  }
+
   private handleRpcEvent(raw: Record<string, any>): void {
+    const evType = String(raw?.type ?? "");
+    if (evType === "agent_start") {
+      this.stallWatchdog.startTurn();
+    } else if (evType === "message_update") {
+      const delta = raw?.assistantMessageEvent?.delta;
+      const aeType = raw?.assistantMessageEvent?.type;
+      if ((aeType === "text_delta" || aeType === "thinking_delta") && typeof delta === "string" && delta.length > 0) {
+        this.stallWatchdog.noteProgress();
+      }
+    } else if (evType === "tool_execution_start") {
+      this.stallWatchdog.noteProgress();
+    } else if (evType === "agent_end" || evType === "agent_settled") {
+      this.stallWatchdog.endTurn();
+    }
+
     handlePiRpcEvent(
       {
         ...this.createDialogHost(),
@@ -264,6 +333,13 @@ export class PiRpcAdapter implements AgentBackend {
       },
       raw
     );
+
+    if (
+      this.stallWatchdog.isActive() &&
+      (evType === "tool_execution_start" || evType === "tool_execution_end" || evType === "extension_ui_request")
+    ) {
+      this.stallWatchdog.reschedule();
+    }
   }
 
   private sendExtensionUiResponse(id: string, payload: ExtensionUiResponsePayload): void {
@@ -311,6 +387,25 @@ export class PiRpcAdapter implements AgentBackend {
     this.toolMessageByCallId.clear();
     this.stagedStructuredEvents.length = 0;
     this.sessionApprovalRules.length = 0;
+    this.stallWatchdog.endTurn();
+    this.ttftRetriedForTurn = false;
+    this.lastPromptParams = null;
+    this.lastPromptSignature = null;
+    this.lastPromptAt = 0;
+    const startExtra = options as AgentBackendStartOptions & {
+      ttftTimeoutMs?: number;
+      streamIdleTimeoutMs?: number;
+    };
+    this.activeTtftTimeoutMs = resolveNonNegativeTimeoutMs(
+      startExtra.ttftTimeoutMs ?? this.defaultTtftTimeoutMs,
+      "EQUAXIS_LLM_TTFT_TIMEOUT_MS",
+      45_000
+    );
+    this.activeStreamIdleTimeoutMs = resolveNonNegativeTimeoutMs(
+      startExtra.streamIdleTimeoutMs ?? this.defaultStreamIdleTimeoutMs,
+      "EQUAXIS_STREAM_IDLE_TIMEOUT_MS",
+      90_000
+    );
 
     const [{ RpcClient }] = await Promise.all([
       this.loadPiModule(),
@@ -362,6 +457,7 @@ export class PiRpcAdapter implements AgentBackend {
       }
 
       clearPendingApprovalDialogs(this.createDialogHost(), "agent process exited");
+      this.stallWatchdog.endTurn();
       this.stagedStructuredEvents.length = 0;
       this.permissionModeSynced = false;
       this.unsubscribeRpc?.();
@@ -379,36 +475,56 @@ export class PiRpcAdapter implements AgentBackend {
       });
     });
 
+    const rpcWithInit = rpc as PiRpcClientInstance & {
+      getInitialState?: () => { model?: { provider?: string; id?: string }; thinkingLevel?: string } | null;
+    };
+    let readyState: { model?: { provider?: string; id?: string }; thinkingLevel?: string } | null =
+      rpcWithInit.getInitialState?.() ?? null;
+    if (!readyState && typeof rpc.getState === "function") {
+      try {
+        readyState = await rpc.getState();
+      } catch {
+        // catch-ok: 旧版或精简 mock 的 getState 失败时继续走显式模型/思考等级初始化
+      }
+    }
+
     if (options.model?.provider && options.model?.modelId) {
       const targetModel = `${options.model.provider}/${options.model.modelId}`;
-      try {
-        await rpc.setModel(options.model.provider, options.model.modelId);
+      const matched =
+        readyState?.model?.provider === options.model.provider &&
+        readyState?.model?.id === options.model.modelId;
+      if (matched) {
         this.streamState.currentModelLabel = targetModel;
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        const retained = this.streamState.currentModelLabel ?? "current default model";
-        this.emit({
-          sessionId: this.sessionId,
-          type: "system_notice",
-          level: "warn",
-          message: `Failed to apply model "${targetModel}" on start (${reason}); keeping ${retained}.`
-        });
+      } else {
+        await this.applyStartupSetting(
+          "model",
+          targetModel,
+          this.streamState.currentModelLabel ?? "current default model",
+          async () => {
+            await rpc.setModel(options.model!.provider, options.model!.modelId);
+          },
+          () => {
+            this.streamState.currentModelLabel = targetModel;
+          }
+        );
       }
     }
 
     if (options.thinkingLevel) {
-      try {
-        await rpc.setThinkingLevel(options.thinkingLevel);
+      if (readyState?.thinkingLevel === options.thinkingLevel) {
         this.thinkingLevel = options.thinkingLevel;
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        const retained = this.thinkingLevel ?? "current default level";
-        this.emit({
-          sessionId: this.sessionId,
-          type: "system_notice",
-          level: "warn",
-          message: `Failed to apply thinking level "${options.thinkingLevel}" on start (${reason}); keeping ${retained}.`
-        });
+      } else {
+        await this.applyStartupSetting(
+          "thinking level",
+          options.thinkingLevel,
+          this.thinkingLevel ?? "current default level",
+          async () => {
+            await rpc.setThinkingLevel(options.thinkingLevel!);
+          },
+          () => {
+            this.thinkingLevel = options.thinkingLevel;
+          }
+        );
       }
     }
   }
@@ -420,6 +536,9 @@ export class PiRpcAdapter implements AgentBackend {
     this.permissionModeSynced = false;
 
     clearPendingApprovalDialogs(this.createDialogHost(), "backend stopped");
+    this.stallWatchdog.endTurn();
+    this.lastPromptSignature = null;
+    this.lastPromptAt = 0;
     this.stagedStructuredEvents.length = 0;
     this.unsubscribeRpc?.();
     this.unsubscribeRpc = null;
@@ -434,8 +553,41 @@ export class PiRpcAdapter implements AgentBackend {
   }
 
   async prompt(params: AgentBackendPromptParams): Promise<AgentBackendPromptResult> {
+    return await this.dispatchPromptInternal(params, false);
+  }
+
+  private async dispatchPromptInternal(
+    params: AgentBackendPromptParams,
+    isStallRetry: boolean
+  ): Promise<AgentBackendPromptResult> {
     if (!this.rpc) {
       throw new Error("Pi RPC backend is not started");
+    }
+
+    const dedupWindowMs = resolveNonNegativeTimeoutMs(
+      this.defaultDedupWindowMs,
+      "EQUAXIS_PROMPT_DEDUP_MS",
+      1500
+    );
+    const signature = buildPromptDedupSignature(this.sessionId, params);
+    const now = Date.now();
+    if (
+      !isStallRetry &&
+      dedupWindowMs > 0 &&
+      this.lastPromptSignature === signature &&
+      now - this.lastPromptAt <= dedupWindowMs
+    ) {
+      return { disposition: "deduplicated" };
+    }
+    this.lastPromptSignature = signature;
+    this.lastPromptAt = now;
+    if (!isStallRetry) {
+      this.ttftRetriedForTurn = false;
+      this.lastPromptParams = {
+        message: params.message,
+        ...(params.images ? { images: params.images } : {}),
+        ...(params.streamingBehavior ? { streamingBehavior: params.streamingBehavior } : {})
+      };
     }
 
     const startSeqBefore = this.streamState.agentStartCounter;
@@ -460,6 +612,7 @@ export class PiRpcAdapter implements AgentBackend {
         const alreadySettled = this.streamState.settledCounter > settledSeqBefore;
         const alreadyStarted = this.streamState.agentStartCounter > startSeqBefore;
         if (alreadySettled) {
+          this.stallWatchdog.endTurn();
           if (!effectiveBehavior && !alreadyStarted) {
             this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
           }
@@ -468,11 +621,15 @@ export class PiRpcAdapter implements AgentBackend {
           }
         } else {
           this.streamState.isRunning = true;
+          if (!this.stallWatchdog.isActive()) {
+            this.stallWatchdog.startTurn();
+          }
           this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
         }
       }
       return { disposition };
     } catch (err) {
+      this.stallWatchdog.endTurn();
       const raw = err instanceof Error ? err.message : String(err);
       const alreadyBusy = /already processing|specify streamingBehavior/i.test(raw);
       if (!alreadyBusy) {
@@ -487,6 +644,9 @@ export class PiRpcAdapter implements AgentBackend {
 
   async abort(): Promise<void> {
     if (!this.rpc) return;
+    this.stallWatchdog.endTurn();
+    this.lastPromptSignature = null;
+    this.lastPromptAt = 0;
     clearPendingApprovalDialogs(this.createDialogHost(), "agent aborted");
     this.stagedStructuredEvents.length = 0;
     await this.rpc.abort();
@@ -534,11 +694,8 @@ export class PiRpcAdapter implements AgentBackend {
       return false;
     }
     try {
-      const commands =
-        typeof this.rpc.getCommands === "function" ? await this.rpc.getCommands() : [];
-      const hasModeCmd = Array.isArray(commands)
-        ? commands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "mode")
-        : false;
+      const commands = typeof this.rpc.getCommands === "function" ? await this.rpc.getCommands() : [];
+      const hasModeCmd = Array.isArray(commands) && commands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "mode");
       if (!hasModeCmd) {
         this.permissionModeSynced = false;
         return false;
@@ -547,6 +704,7 @@ export class PiRpcAdapter implements AgentBackend {
       this.permissionModeSynced = disposition === "handled" || disposition === undefined;
       return this.permissionModeSynced;
     } catch {
+      // catch-ok: 查询或热切权限模式失败时回退为未同步状态，由下次 prompt 重试
       this.permissionModeSynced = false;
       return false;
     }

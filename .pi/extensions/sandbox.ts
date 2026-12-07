@@ -17,6 +17,29 @@ import { createExtensionRuntimeServices } from "../../src/extension-runtime-serv
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
+export function resolveExternalApprovalPaths(
+  config: { reliability?: { approval?: { externalEditPolicy?: string; externalEditRoots?: unknown[] } } } | undefined,
+  baseCwd: string
+): { writable: string[]; readOnly: string[] } {
+  const approval = config?.reliability?.approval;
+  const externalPolicy = String(approval?.externalEditPolicy ?? "prompt").trim().toLowerCase();
+  if (externalPolicy === "deny") {
+    return { writable: [], readOnly: [] };
+  }
+  const rawRoots = Array.isArray(approval?.externalEditRoots) ? approval.externalEditRoots : [];
+  const resolvedRoots: string[] = [];
+  for (const raw of rawRoots) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) continue;
+    const abs = trimmed === "<workspace>" ? path.resolve(baseCwd) : path.resolve(baseCwd, trimmed);
+    if (!resolvedRoots.includes(abs)) resolvedRoots.push(abs);
+  }
+  if (externalPolicy === "auto") {
+    return { writable: resolvedRoots, readOnly: [] };
+  }
+  return { writable: [], readOnly: resolvedRoots };
+}
+
 interface SandboxConfigShape {
   enabled?: boolean;
   defaultTier?: string;
@@ -70,6 +93,15 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     return (services.config?.sandbox ?? {}) as SandboxConfigShape;
   }
 
+  function mergeUniquePaths(base: string[], extra: string[]): string[] {
+    const out: string[] = [];
+    for (const item of [...base, ...extra]) {
+      const clean = String(item ?? "").trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+    return out;
+  }
+
   function ensureSession(cwd?: string) {
     if (cwd) services.configure(cwd);
     if (!session) {
@@ -94,6 +126,9 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       : [".env", ".git/", "*.pem", "*.key"];
 
     const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
+    const externalPaths = resolveExternalApprovalPaths(services.config, services.cwd);
+    const writablePaths = mergeUniquePaths([cwd], externalPaths.writable);
+    const readOnlyPaths = mergeUniquePaths([services.cwd], externalPaths.readOnly);
 
     if (!enabled && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
       return createSandboxSpec({
@@ -101,8 +136,8 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
         projectRoot: services.cwd,
         tier: "host",
         fallbackAllowed: true,
-        writablePaths: [cwd],
-        readOnlyPaths: [services.cwd],
+        writablePaths,
+        readOnlyPaths,
         protectedPaths: protectPaths,
         network: "full",
         envPolicy: { scrub: false }
@@ -135,8 +170,8 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       projectRoot: services.cwd,
       tier,
       fallbackAllowed,
-      writablePaths: [cwd],
-      readOnlyPaths: [services.cwd],
+      writablePaths,
+      readOnlyPaths,
       protectedPaths: protectPaths,
       network: netPolicy,
       allowedHosts: cfg.network?.allowedHosts ?? [],
@@ -229,10 +264,18 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
   const recordExecutionEvent = ({
     spec,
     command: cmd,
-    result
+    result,
+    toolCallId,
+    parentSpanId,
+    shellUsed,
+    execCtx
   }: {
     spec: { tier: string; network: string };
     command: string;
+    toolCallId?: string;
+    parentSpanId?: string | null;
+    shellUsed?: "bash" | "powershell";
+    execCtx?: ExtensionContext | null;
     result: {
       effectiveTier: string;
       networkEnforcedByKernel?: boolean;
@@ -241,13 +284,33 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       durationMs: number;
       blockedBySandbox: boolean;
       escalated?: boolean;
+      aborted?: boolean;
+      stderr?: string;
+      proxyDenials?: unknown[];
     };
   }) => {
+    const activeCtx = execCtx ?? latestCtx;
     const degradedToHost = spec.tier !== "host" && result.effectiveTier === "host";
-    if (degradedToHost && latestCtx) {
-      services.status.set(latestCtx, "sandbox", `sbx:${spec.tier}->host(degraded)`);
+    if (degradedToHost && activeCtx) {
+      services.status.set(activeCtx, "sandbox", `sbx:${spec.tier}->host(degraded)`);
     }
-    services.trace.record(latestCtx, "sandbox_exec", {
+    const aborted = Boolean(result.aborted);
+    const proxyDenials = Array.isArray(result.proxyDenials) ? result.proxyDenials : [];
+    const isError = Boolean(result.blockedBySandbox || aborted || result.exitCode !== 0);
+    const status = result.blockedBySandbox ? "blocked" : isError ? "error" : "ok";
+    const stderrPreview =
+      typeof result.stderr === "string" && result.stderr.trim() ? result.stderr.trim().slice(0, 240) : "";
+
+    services.trace.record(activeCtx, "sandbox_exec", {
+      kind: "sandbox",
+      level: isError ? "error" : "info",
+      status,
+      toolCallId: toolCallId ?? null,
+      parentSpanId: parentSpanId ?? null,
+      aborted,
+      shellUsed: shellUsed ?? "bash",
+      stderrPreview,
+      proxyDenials,
       requestedTier: spec.tier,
       effectiveTier: result.effectiveTier,
       degradedToHost,
@@ -262,54 +325,94 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     });
   };
 
-  const bashOps: BashOperations = {
-    exec: async (command, execCwd, opts) => {
-      const sbx = ensureSession(execCwd);
-      const ops = sbx.createPiBashOperations({
-        resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
-        onEscalation: handleEscalation,
-        onExecutionEvent: recordExecutionEvent
-      });
-      return ops.exec(command, execCwd, opts);
-    }
-  };
+  function resolveActiveParentSpanId(): string | null {
+    return (
+      services.telemetry?.getActiveSpan?.("active-turn")?.spanId ??
+      services.telemetry?.getActiveSpan?.("turn")?.spanId ??
+      null
+    );
+  }
 
-  const baseBashDef = createBashToolDefinition(process.cwd(), { operations: bashOps });
+  function createToolOperations(meta: {
+    toolCallId?: string;
+    shellUsed: "bash" | "powershell";
+    parentSpanId?: string | null;
+    execCtx?: ExtensionContext | null;
+  }): BashOperations {
+    return {
+      exec: async (command, execCwd, opts) => {
+        const sbx = ensureSession(execCwd);
+        const ops = sbx.createPiBashOperations({
+          resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
+          ...(meta.shellUsed === "powershell" ? { resolveShell: () => resolveDefaultPowerShell() } : {}),
+          onEscalation: handleEscalation,
+          onExecutionEvent: (ev: {
+            spec: { tier: string; network: string };
+            command: string;
+            result: {
+              effectiveTier: string;
+              networkEnforcedByKernel?: boolean;
+              networkIsolationMode?: string | null;
+              exitCode: number;
+              durationMs: number;
+              blockedBySandbox: boolean;
+              escalated?: boolean;
+              aborted?: boolean;
+              stderr?: string;
+              proxyDenials?: unknown[];
+            };
+          }) =>
+            recordExecutionEvent({
+              ...ev,
+              toolCallId: meta.toolCallId,
+              parentSpanId: meta.parentSpanId ?? null,
+              shellUsed: meta.shellUsed,
+              execCtx: meta.execCtx
+            })
+        });
+        return ops.exec(command, execCwd, opts);
+      }
+    };
+  }
+
+  const baseBashDef = createBashToolDefinition(process.cwd(), {
+    operations: createToolOperations({ shellUsed: "bash" })
+  });
   pi.registerTool({
     ...baseBashDef,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       latestCtx = ctx;
       const targetCwd = ctx?.cwd || services.cwd || process.cwd();
-      const runnerDef = targetCwd === process.cwd()
-        ? baseBashDef
-        : createBashToolDefinition(targetCwd, { operations: bashOps });
+      const runnerDef = createBashToolDefinition(targetCwd, {
+        operations: createToolOperations({
+          toolCallId,
+          shellUsed: "bash",
+          parentSpanId: resolveActiveParentSpanId(),
+          execCtx: ctx
+        })
+      });
       return runnerDef.execute(toolCallId, params, signal, onUpdate, ctx);
     }
   });
 
   if (process.platform === "win32") {
-    const psOps: PowerShellOperations = {
-      exec: async (command, execCwd, opts) => {
-        const sbx = ensureSession(execCwd);
-        const ops = sbx.createPiBashOperations({
-          resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
-          resolveShell: () => resolveDefaultPowerShell(),
-          onEscalation: handleEscalation,
-          onExecutionEvent: recordExecutionEvent
-        });
-        return ops.exec(command, execCwd, opts);
-      }
-    };
-    const basePsDef = createPowerShellToolDefinition(process.cwd(), { operations: psOps });
+    const basePsDef = createPowerShellToolDefinition(process.cwd(), {
+      operations: createToolOperations({ shellUsed: "powershell" }) as PowerShellOperations
+    });
     pi.registerTool({
       ...basePsDef,
       defaultActive: false,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
         latestCtx = ctx;
         const targetCwd = ctx?.cwd || services.cwd || process.cwd();
-        const runnerDef = targetCwd === process.cwd()
-          ? basePsDef
-          : createPowerShellToolDefinition(targetCwd, { operations: psOps });
+        const runnerDef = createPowerShellToolDefinition(targetCwd, {
+          operations: createToolOperations({
+            toolCallId,
+            shellUsed: "powershell",
+            parentSpanId: resolveActiveParentSpanId(),
+            execCtx: ctx
+          }) as PowerShellOperations
+        });
         return runnerDef.execute(toolCallId, params, signal, onUpdate, ctx);
       }
     });

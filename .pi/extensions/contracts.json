@@ -814,6 +814,7 @@
         "tool:read_board",
         "tool:swarm_wait",
         "command:swarm",
+        "event:session_start",
         "event:turn_end",
         "event:session_shutdown"
       ],

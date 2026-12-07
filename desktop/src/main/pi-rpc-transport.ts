@@ -7,9 +7,125 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+const DEFAULT_READY_TIMEOUT_MS = 45_000;
 const DEFAULT_STARTUP_SETTLE_MS = 30;
 const DEFAULT_MAX_STDERR_BYTES = 256 * 1024;
+const BENIGN_SESSION_WARNING_RE = /Warning:\s*No project session found with id\b[^\r\n]*/gi;
+
+export function sanitizeRpcStartupStderr(rawStderr: string): string {
+  return String(rawStderr ?? "")
+    .replace(BENIGN_SESSION_WARNING_RE, "")
+    .replace(/\r?\n\s*\r?\n+/g, "\n")
+    .trim();
+}
+
+export function resolveNonNegativeTimeoutMs(
+  explicit: unknown,
+  envKey: string,
+  fallbackMs: number
+): number {
+  const candidate = explicit !== undefined && explicit !== null ? explicit : process.env[envKey];
+  if (candidate !== undefined && candidate !== null && String(candidate).trim() !== "") {
+    const parsed = Number(candidate);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+  }
+  return fallbackMs;
+}
+
+export function sanitizeStartupNoticeReason(rawReason: string): string {
+  const stripped = sanitizeRpcStartupStderr(rawReason)
+    .replace(/\.\s*Stderr:\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return stripped || "RPC initialization timed out";
+}
+
+export function buildPromptDedupSignature(
+  sessionId: string,
+  params: {
+    message: string;
+    images?: Array<{ mimeType: string; data: string }>;
+    streamingBehavior?: string;
+  }
+): string {
+  const imgSig = Array.isArray(params.images)
+    ? params.images
+        .map((img) => `${img.mimeType}:${img.data.length}:${img.data.slice(0, 24)}`)
+        .join("|")
+    : "";
+  return `${sessionId}::${params.streamingBehavior ?? ""}::${params.message}::${imgSig}`;
+}
+
+export class StreamStallWatchdog {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private generation = 0;
+  private active = false;
+  private hasProgress = false;
+
+  constructor(
+    private readonly getDelays: () => { ttftMs: number; idleMs: number; paused: boolean },
+    private readonly onStall: (waitingTtft: boolean) => Promise<void> | void
+  ) {}
+
+  startTurn(): void {
+    this.generation += 1;
+    this.active = true;
+    this.hasProgress = false;
+    this.reschedule();
+  }
+
+  noteProgress(): void {
+    if (!this.active) return;
+    this.hasProgress = true;
+    this.reschedule();
+  }
+
+  reschedule(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (!this.active) return;
+    const { ttftMs, idleMs, paused } = this.getDelays();
+    if (paused) return;
+    const waitingTtft = !this.hasProgress;
+    const delayMs = waitingTtft ? ttftMs : idleMs;
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+    const expectedGen = this.generation;
+    this.timer = setTimeout(() => {
+      if (!this.active || this.generation !== expectedGen) return;
+      if (this.getDelays().paused) return;
+      this.timer = null;
+      this.active = false;
+      void this.onStall(waitingTtft);
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
+  isActive(): boolean {
+    return this.active;
+  }
+
+  endTurn(): void {
+    this.generation += 1;
+    this.active = false;
+    this.hasProgress = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+function resolveTransportTimeoutMs(explicit: unknown, envKey: string, fallbackMs: number): number {
+  const raw = explicit !== undefined && explicit !== null ? explicit : process.env[envKey];
+  if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return fallbackMs;
+}
 
 export interface ManagedPiRpcProcessLike {
   pid?: number;
@@ -51,6 +167,8 @@ export interface ManagedPiRpcClientOptions {
   args?: string[];
   repoRoot?: string;
   requestTimeoutMs?: number;
+  readyTimeoutMs?: number;
+  waitForReady?: boolean;
   startupSettleMs?: number;
   maxStderrBytes?: number;
   onMalformedLine?: (line: string, error: unknown) => void;
@@ -132,6 +250,7 @@ export class ManagedPiRpcClient {
   private readonly options: ManagedPiRpcClientOptions;
   private readonly repoRoot: string;
   private readonly requestTimeoutMs: number;
+  private readonly readyTimeoutMs: number;
   private readonly startupSettleMs: number;
   private readonly maxStderrBytes: number;
   private readonly spawnImpl: NonNullable<ManagedPiRpcClientOptions["spawnImpl"]>;
@@ -143,15 +262,22 @@ export class ManagedPiRpcClient {
   private requestId = 0;
   private stderr = "";
   private exitError: Error | null = null;
+  private initialState: ManagedPiRpcState | null = null;
   private cleanupStreamListeners: (() => void) | null = null;
 
   constructor(options: ManagedPiRpcClientOptions = {}) {
     this.options = options;
     this.repoRoot = options.repoRoot ?? resolveRepoRoot();
-    this.requestTimeoutMs =
-      typeof options.requestTimeoutMs === "number" && options.requestTimeoutMs > 0
-        ? options.requestTimeoutMs
-        : DEFAULT_REQUEST_TIMEOUT_MS;
+    this.requestTimeoutMs = resolveTransportTimeoutMs(
+      options.requestTimeoutMs,
+      "EQUAXIS_PI_RPC_REQUEST_TIMEOUT_MS",
+      DEFAULT_REQUEST_TIMEOUT_MS
+    );
+    this.readyTimeoutMs = resolveTransportTimeoutMs(
+      options.readyTimeoutMs,
+      "EQUAXIS_PI_RPC_READY_TIMEOUT_MS",
+      DEFAULT_READY_TIMEOUT_MS
+    );
     this.startupSettleMs =
       typeof options.startupSettleMs === "number" && options.startupSettleMs >= 0
         ? options.startupSettleMs
@@ -171,6 +297,7 @@ export class ManagedPiRpcClient {
 
     this.exitError = null;
     this.stderr = "";
+    this.initialState = null;
 
     const cliPath =
       this.options.cliPath ?? path.join(this.repoRoot, "scripts", "equaxis.mjs");
@@ -342,6 +469,29 @@ export class ManagedPiRpcClient {
       }
       throw exitErr;
     }
+
+    if (this.options.waitForReady !== false) {
+      try {
+        await this.waitForReady(this.readyTimeoutMs);
+      } catch (err) {
+        await this.stop().catch(() => {});
+        throw err;
+      }
+    }
+  }
+
+  getInitialState(): ManagedPiRpcState | null {
+    return this.initialState;
+  }
+
+  async waitForReady(timeoutMs = this.readyTimeoutMs): Promise<ManagedPiRpcState> {
+    if (this.exitError) {
+      throw this.exitError;
+    }
+    const response = await this.send({ type: "get_state" }, timeoutMs);
+    const state = this.getData<ManagedPiRpcState>(response);
+    this.initialState = state ?? null;
+    return state;
   }
 
   async stop(): Promise<void> {
@@ -548,8 +698,10 @@ export class ManagedPiRpcClient {
     code: number | null | undefined,
     signal: NodeJS.Signals | string | null | undefined
   ): Error {
+    const cleanStderr = sanitizeRpcStartupStderr(this.stderr);
+    const suffix = cleanStderr ? `. Stderr: ${cleanStderr}` : "";
     return new Error(
-      `Agent process exited (code=${code ?? "null"} signal=${signal ?? "null"}). Stderr: ${this.stderr}`
+      `Agent process exited (code=${code ?? "null"} signal=${signal ?? "null"})${suffix}`
     );
   }
 
@@ -565,7 +717,10 @@ export class ManagedPiRpcClient {
     }
   }
 
-  private send(command: Record<string, unknown>): Promise<RpcResponseEnvelope> {
+  private send(
+    command: Record<string, unknown>,
+    timeoutMsOverride?: number
+  ): Promise<RpcResponseEnvelope> {
     const child = this.process;
     const stdin = child?.stdin;
     if (!child || !stdin) {
@@ -580,7 +735,10 @@ export class ManagedPiRpcClient {
       return Promise.reject(error);
     }
     if (stdin.destroyed || !stdin.writable) {
-      const error = new Error(`Agent process stdin is not writable. Stderr: ${this.stderr}`);
+      const cleanStderr = sanitizeRpcStartupStderr(this.stderr);
+      const error = new Error(
+        `Agent process stdin is not writable${cleanStderr ? `. Stderr: ${cleanStderr}` : ""}`
+      );
       this.exitError = error;
       return Promise.reject(error);
     }
@@ -588,12 +746,18 @@ export class ManagedPiRpcClient {
     const id = `req_${++this.requestId}`;
     const cmdName = String(command.type ?? "unknown");
     const fullCommand = { ...command, id };
+    const effectiveTimeoutMs =
+      typeof timeoutMsOverride === "number" && timeoutMsOverride > 0
+        ? timeoutMsOverride
+        : this.requestTimeoutMs;
 
     return new Promise<RpcResponseEnvelope>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id);
-        reject(new Error(`Timeout waiting for response to ${cmdName}. Stderr: ${this.stderr}`));
-      }, this.requestTimeoutMs);
+        const cleanStderr = sanitizeRpcStartupStderr(this.stderr);
+        const suffix = cleanStderr ? `. Stderr: ${cleanStderr}` : "";
+        reject(new Error(`Timeout waiting for response to ${cmdName}${suffix}`));
+      }, effectiveTimeoutMs);
       timer.unref?.();
 
       this.pendingRequests.set(id, {

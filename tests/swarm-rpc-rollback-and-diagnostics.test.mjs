@@ -1,0 +1,372 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+import { createHubDaemonManager } from "../src/hub-daemon.mjs";
+import { createDaemonLifecycleOps } from "../src/hub-daemon/daemon-lifecycle.mjs";
+import { createDefaultPiRpcSessionBackend } from "../src/hub-daemon/pi-rpc-backend.mjs";
+import { createHubStorage } from "../src/hub-daemon/state-storage.mjs";
+import { createSwarmClient } from "../src/swarm/swarm-client.mjs";
+import { createSwarmManager } from "../src/swarm/swarm-manager.mjs";
+
+function makeTempDir(t, prefix = "equaxis-swarm-fix-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 40 }));
+  return dir;
+}
+
+function createFakeChild(onCmd) {
+  const child = new EventEmitter();
+  child.pid = 40000 + Math.floor(Math.random() * 10000);
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = {
+    writable: true,
+    destroyed: false,
+    on() {},
+    once() {},
+    write(chunk) {
+      for (const raw of String(chunk).split(/\r?\n/)) {
+        if (!raw.trim()) continue;
+        const cmd = JSON.parse(raw);
+        queueMicrotask(() => onCmd(cmd, child));
+      }
+    },
+    end() {},
+    destroy() {}
+  };
+  return child;
+}
+
+test("BUG-023: spawnOneWorker 在 ensure/prompt 失败时原子回滚 roster/board/fork/worktree 并允许同名重试", async (t) => {
+  const dir = makeTempDir(t);
+  let failEnsure = true;
+  let failPrompt = false;
+  const stoppedSessions = [];
+  const emittedUpdates = [];
+  const forkedFiles = [];
+
+  const sessions = {
+    ensureCalls: [],
+    async ensureManagedSession(opts) {
+      this.ensureCalls.push(opts);
+      if (failEnsure) {
+        const err = new Error("Pi RPC process exited (code=0, signal=null)");
+        throw err;
+      }
+      return { sessionId: opts.sessionId, status: "running", isRunning: false };
+    },
+    async promptManagedSession() {
+      if (failPrompt) throw new Error("prompt delivery timed out");
+      return { ok: true, disposition: "started" };
+    },
+    async stopManagedSession({ sessionId }) {
+      stoppedSessions.push(sessionId);
+    },
+    listManagedSessions() {
+      return [];
+    }
+  };
+
+  const srcSession = path.join(dir, "coord.jsonl");
+  fs.writeFileSync(srcSession, "{}\n", "utf8");
+
+  const mgr = createSwarmManager({
+    projectRoot: dir,
+    sessions,
+    forkSessionImpl: async (_src, _cwd, sessionDir, sessionId) => {
+      fs.mkdirSync(sessionDir, { recursive: true });
+      const file = path.join(sessionDir, `${sessionId}.jsonl`);
+      fs.writeFileSync(file, "{}\n", "utf8");
+      forkedFiles.push(file);
+      return { sessionFile: file, sessionId };
+    },
+    onEvent(ev) {
+      if (ev.kind === "swarm.update") emittedUpdates.push(ev.overview);
+    }
+  });
+
+  // 1) ensureManagedSession 失败（code=0）：无幽灵 stopped 成员、无孤立 fork 文件、trace 透传
+  await assert.rejects(
+    () =>
+      mgr.add({
+        name: "math-worker",
+        brief: "solve math",
+        fork: "coordinator",
+        callerSessionFile: srcSession,
+        traceContext: { traceId: "tr-coord-1", spanId: "sp-coord-1" }
+      }),
+    /code=0/
+  );
+  assert.equal(mgr.getOverview("default").workers.length, 0);
+  assert.equal(mgr.readBoard({ swarmId: "default" }).messages.length, 0);
+  assert.equal(fs.existsSync(forkedFiles[0]), false, "回滚必须清理孤立 fork 会话文件");
+  assert.equal(sessions.ensureCalls[0].env.EQUAXIS_TRACE_ID, "tr-coord-1");
+  assert.equal(sessions.ensureCalls[0].env.EQUAXIS_PARENT_SPAN_ID, "sp-coord-1");
+  assert.equal(sessions.ensureCalls[0].env.EQUAXIS_SWARM_AGENT, "math-worker");
+
+  // 2) 同名立即重试且在 brief append 之后、prompt 失败时，需同时回滚 board.jsonl 与 roster.json
+  failEnsure = false;
+  failPrompt = true;
+  await assert.rejects(
+    () => mgr.add({ name: "math-worker", brief: "retry brief rollback" }),
+    /prompt delivery timed out/
+  );
+  assert.equal(mgr.getOverview("default").workers.length, 0);
+  assert.equal(mgr.readBoard({ swarmId: "default" }).messages.length, 0, "回滚必须移除未成功投递的孤立 brief");
+  assert.equal(stoppedSessions.includes("swarm-default-math-worker"), true);
+
+  // 3) 批量 n=2 时第 2 个失败，应回滚第 1 个成员
+  let count = 0;
+  failPrompt = false;
+  sessions.ensureManagedSession = async (opts) => {
+    count += 1;
+    if (count === 2) throw new Error("worker-2 failed");
+    return { sessionId: opts.sessionId, status: "running", isRunning: false };
+  };
+  await assert.rejects(
+    () => mgr.add({ name: "bee", n: 2, brief: "parallel slice" }),
+    /worker-2 failed/
+  );
+  assert.equal(mgr.getOverview("default").workers.length, 0, "批量失败应原子回滚已孵化成员");
+
+  // 4) 同名恢复：之前为 killed 的成员重试失败时必须保留 killed 快照而非直接抹除
+  count = -10;
+  const okRes = await mgr.add({ name: "math-worker", brief: "succeeds now" });
+  assert.equal(okRes.added.length, 1);
+  await mgr.killWorker({ name: "math-worker" });
+  assert.equal(mgr.getOverview("default").workers[0].state, "killed");
+
+  failEnsure = true;
+  sessions.ensureManagedSession = async () => {
+    throw new Error("boom on recreate");
+  };
+  await assert.rejects(() => mgr.add({ name: "math-worker", brief: "recreate fail" }), /boom/);
+  assert.equal(mgr.getOverview("default").workers[0].state, "killed", "重建失败必须恢复既有 killed 快照");
+});
+
+test("BUG-023: pi-rpc-backend 与 daemon-lifecycle 注入 ELECTRON_RUN_AS_NODE=1 并执行 get_state 就绪握手", async (t) => {
+  const seenSpawns = [];
+  const sentCommands = [];
+
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "mock-worker-cli.mjs",
+    spawnImpl: (_cmd, _args, opts) => {
+      seenSpawns.push(opts);
+      const child = createFakeChild((cmd, ch) => {
+        sentCommands.push(cmd.type);
+        if (cmd.type === "get_state") {
+          // 模拟 Windows 冷启动耗时 160ms（大于旧固定 100ms），且返回匹配模型以跳过多余 set_model
+          setTimeout(() => {
+            ch.stdout.write(
+              `${JSON.stringify({
+                type: "response",
+                id: cmd.id,
+                command: "get_state",
+                success: true,
+                data: {
+                  sessionId: "worker-sess",
+                  model: { provider: "openai", id: "gpt-5" },
+                  thinkingLevel: "medium"
+                }
+              })}\n`
+            );
+          }, 160);
+          return;
+        }
+        ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+      });
+      return child;
+    }
+  });
+  t.after(() => backend.stop().catch(() => null));
+
+  await backend.start({
+    sessionId: "swarm-default-math",
+    cwd: process.cwd(),
+    model: { provider: "openai", modelId: "gpt-5" },
+    thinkingLevel: "medium",
+    env: { ELECTRON_RUN_AS_NODE: "0", EQUAXIS_SWARM_AGENT: "math" }
+  });
+
+  assert.equal(seenSpawns.length, 1);
+  assert.equal(seenSpawns[0].env.ELECTRON_RUN_AS_NODE, "1", "必须强制注入 ELECTRON_RUN_AS_NODE=1");
+  assert.equal(seenSpawns[0].env.EQUAXIS_SWARM_AGENT, "math");
+  assert.deepEqual(sentCommands, ["get_state"], "get_state 已匹配模型与思考等级时应跳过冗余 set_model/set_thinking_level");
+
+  // 验证 daemon-lifecycle 启动参数同样包含 ELECTRON_RUN_AS_NODE=1
+  const stateDir = makeTempDir(t, "equaxis-daemon-env-");
+  const baseMgr = createHubDaemonManager({ stateDir, port: 0 });
+  const files = baseMgr.files;
+  const storage = createHubStorage({
+    stateDir,
+    files,
+    platform: process.platform,
+    effectiveHost: "127.0.0.1",
+    parsedPort: 0,
+    maxLogBytes: 8192,
+    maxLogFiles: 2
+  });
+  const daemonSpawns = [];
+  const ops = createDaemonLifecycleOps({
+    stateDir,
+    files,
+    effectiveHost: "127.0.0.1",
+    parsedPort: 0,
+    version: "1.5.0-test",
+    maxLogBytes: 8192,
+    maxLogFiles: 2,
+    allowNonLoopback: false,
+    containerBridge: false,
+    allowPortFallback: false,
+    daemonEntry: "scripts/hub-daemon.mjs",
+    spawnImpl: (_cmd, _args, opts) => {
+      daemonSpawns.push(opts);
+      const ch = new EventEmitter();
+      ch.pid = 999_888;
+      ch.exitCode = null;
+      ch.signalCode = null;
+      ch.unref = () => {};
+      queueMicrotask(() => ch.emit("exit", 0, null));
+      return ch;
+    },
+    storage,
+    getOwnedServer: () => null,
+    startControlPlane: async () => {
+      throw new Error("unused");
+    }
+  });
+  await assert.rejects(() => ops.startDetached({ startTimeoutMs: 500 }), /exited before becoming ready/i);
+  assert.equal(daemonSpawns[0].env.ELECTRON_RUN_AS_NODE, "1");
+});
+
+test("BUG-023: /swarms/* HTTP 控制面与 SwarmClient 透传脱敏后的结构化诊断摘要（非黑盒 Internal server error）", async (t) => {
+  const dir = makeTempDir(t, "equaxis-swarm-diag-");
+  const stateDir = path.join(dir, "hub-state");
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: () => ({
+      async start() {
+        throw new Error("Pi RPC process exited (code=0, signal=null): Authorization: Bearer sk-secret-1234567890123456");
+      },
+      async stop() {},
+      isAlive: () => false,
+      onEvent: () => () => {},
+      onExit: () => () => {}
+    })
+  });
+  await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const token = daemon.readToken();
+  const client = createSwarmClient({
+    projectRoot: dir,
+    stateDir,
+    preferExternal: true,
+    autoStartInProcess: false
+  });
+  t.after(() => client.dispose());
+
+  await assert.rejects(
+    () => client.add({ name: "crash-bee", brief: "diagnose me" }),
+    (err) => {
+      assert.notEqual(err.message, "Internal server error");
+      assert.equal(err.code, "ERPCEXIT");
+      assert.match(err.message, /code=0/);
+      assert.equal(err.message.includes("sk-secret-1234567890123456"), false, "诊断摘要必须脱敏凭据");
+      assert.equal(err.message.includes(token), false, "诊断摘要不得泄露 Hub token");
+      assert.equal(err.diagnostic?.workerName, "crash-bee");
+      assert.equal(err.diagnostic?.phase, "ensure_session");
+      assert.equal(err.diagnostic?.exitCode, 0);
+      return true;
+    }
+  );
+});
+
+test("BUG-011 & BUG-024: pi-rpc-backend 发出 aborted 独立中止态与 0-token TTFT 重试/idle stall 恢复", async (t) => {
+  let promptAttempt = 0;
+  let activeChild = null;
+
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "mock-stall-cli.mjs",
+    spawnImpl: () => {
+      activeChild = createFakeChild((cmd, ch) => {
+        if (cmd.type === "get_state") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "get_state", success: true, data: {} })}\n`);
+          return;
+        }
+        if (cmd.type === "abort") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "abort", success: true })}\n`);
+          return;
+        }
+        if (cmd.type === "prompt") {
+          promptAttempt += 1;
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_start" })}\n`);
+          if (promptAttempt === 1) {
+            // 仅发空 message_start 后 0-token 假死，触发 TTFT stall 自动中止重试
+            ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+          } else {
+            // 第 2 次成功输出并演示工具中止独立状态
+            ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "t-abort", toolName: "bash", args: { command: "sleep 10" } })}\n`);
+          }
+          return;
+        }
+        ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+      });
+      return activeChild;
+    }
+  });
+  t.after(() => backend.stop().catch(() => null));
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+
+  await backend.start({
+    sessionId: "sess-stall-1",
+    cwd: process.cwd(),
+    permissionMode: "plan",
+    ttftTimeoutMs: 60,
+    streamIdleTimeoutMs: 180
+  });
+
+  await backend.prompt({ message: "hi" });
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !events.some((e) => e.type === "tool_start")) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  assert.equal(promptAttempt, 2, "0-token TTFT 假死应触发中止并自动重试一次");
+  assert.ok(events.some((e) => e.type === "system_notice" && e.level === "warn" && /stream_stalled/.test(e.message)));
+
+  // 工具执行中应暂停 idle 看门狗超过 idleTimeoutMs (180ms) 而不会误杀
+  await new Promise((r) => setTimeout(r, 230));
+  assert.equal(events.some((e) => e.type === "error" && /stream_stalled/.test(e.message)), false);
+
+  // 中止工具与助手消息应输出独立 aborted 标记，且 plan 模式下不误标 planPending
+  await backend.abort();
+  activeChild.stdout.write(
+    `${JSON.stringify({ type: "tool_execution_end", toolCallId: "t-abort", isError: true, result: { content: [{ type: "text", text: "Operation aborted" }] } })}\n`
+  );
+  activeChild.stdout.write(
+    `${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "aborted" } })}\n`
+  );
+  await new Promise((r) => setTimeout(r, 30));
+
+  const toolEnd = events.find((e) => e.type === "tool_end" && e.toolId === "t-abort");
+  const msgEnd = events.find((e) => e.type === "message_end");
+  assert.equal(toolEnd?.status, "aborted");
+  assert.equal(toolEnd?.aborted, true);
+  assert.equal(msgEnd?.aborted, true);
+  assert.equal(msgEnd?.planPending, undefined);
+});

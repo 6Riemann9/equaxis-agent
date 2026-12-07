@@ -1,22 +1,27 @@
-import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { killProcessTree } from "#sandbox/process-tree";
 import {
-  REPO_ROOT,
   isPidAlive,
   nowIso,
-  pauseAsyncMs
+  sanitizeDiagnosticSummary
 } from "./security-utils.mjs";
 import {
-  ensureDefaultSearchToolsFlag,
+  buildPiRpcChildEnv,
+  buildPiRpcSpawnArgs,
+  createBackendTurnWatchdog,
   formatToolOutput,
+  listPendingApprovalsSnapshot,
   parseApprovalMetaFallback,
   parseEquaxisStatusPayload,
   pickSelectOptionForDecision,
+  resolveApprovalDialogEntry,
+  resolveTimeoutSetting,
   sendPromptRpcWithAutoSteer,
   summarizeToolArgs,
-  syncPermissionModeViaRpc
+  syncInitialModelAndThinking,
+  syncPermissionModeViaRpc,
+  waitForPiRpcReady
 } from "./rpc-helpers.mjs";
 
 function tryParseRpcJsonLine(line) {
@@ -68,6 +73,14 @@ export function createDefaultPiRpcSessionBackend({
   let lastAssistantMessageId = null;
   let currentModelLabel;
   let thinkingLevel;
+  let abortRequested = false;
+  let stallWatchdog = null;
+  let lastPromptParams = null;
+  let ttftRetried = false;
+
+  const syncWatchdogHold = () => {
+    stallWatchdog?.setHoldCount(activeTools.size + pendingApprovalDialogs.size);
+  };
 
   const dispatchListeners = (listeners, label, payload) => {
     for (const listener of [...listeners]) {
@@ -103,13 +116,9 @@ export function createDefaultPiRpcSessionBackend({
       if (dialog.timer) clearTimeout(dialog.timer);
       pendingApprovalDialogs.delete(key);
       sendExtensionUiResponse(dialog.id, { cancelled: true });
-      emit({
-        sessionId,
-        type: "approval_resolved",
-        id: dialog.approvalId,
-        decision: "deny"
-      });
+      emit({ sessionId, type: "approval_resolved", id: dialog.approvalId, decision: "deny" });
     }
+    syncWatchdogHold();
   };
 
   const rejectAllRequests = (error) => {
@@ -243,11 +252,13 @@ export function createDefaultPiRpcSessionBackend({
       const createdAt = nowIso();
       const existing = pendingApprovalDialogs.get(meta.approvalId);
       if (existing?.timer) clearTimeout(existing.timer);
+      const dialogKey = meta.approvalId;
 
       const timer = setTimeout(() => {
         const cur = pendingApprovalDialogs.get(meta.approvalId);
         if (!cur || cur.id !== reqId) return;
-        pendingApprovalDialogs.delete(meta.approvalId);
+        pendingApprovalDialogs.delete(dialogKey);
+        syncWatchdogHold();
         sendExtensionUiResponse(reqId, { cancelled: true });
         emit({
           sessionId,
@@ -258,7 +269,7 @@ export function createDefaultPiRpcSessionBackend({
       }, timeoutMs);
       timer.unref?.();
 
-      pendingApprovalDialogs.set(meta.approvalId, {
+      pendingApprovalDialogs.set(dialogKey, {
         id: reqId,
         approvalId: meta.approvalId,
         method,
@@ -270,6 +281,7 @@ export function createDefaultPiRpcSessionBackend({
         isEscalation: meta.isEscalation,
         timer
       });
+      syncWatchdogHold();
 
       emit({
         sessionId,
@@ -318,7 +330,9 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "agent_start") {
+      abortRequested = false;
       isRunning = true;
+      stallWatchdog?.startTurn();
       emit({ sessionId, type: "status", isRunning: true });
       return;
     }
@@ -350,14 +364,17 @@ export function createDefaultPiRpcSessionBackend({
       const ev = raw.assistantMessageEvent;
       if (!ev) return;
       if (ev.type === "text_delta" && typeof ev.delta === "string") {
+        if (ev.delta.length > 0) stallWatchdog?.noteProgress();
         emit({ sessionId, type: "text_delta", messageId, delta: ev.delta });
       } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
+        if (ev.delta.length > 0) stallWatchdog?.noteProgress();
         emit({ sessionId, type: "thinking_delta", messageId, delta: ev.delta });
       }
       return;
     }
 
     if (type === "tool_execution_start") {
+      stallWatchdog?.noteProgress();
       const messageId =
         currentMessageId ??
         lastAssistantMessageId ??
@@ -375,6 +392,7 @@ export function createDefaultPiRpcSessionBackend({
       };
       activeTools.set(tool.id, tool);
       toolMessageByCallId.set(tool.id, messageId);
+      syncWatchdogHold();
       emit({ sessionId, type: "tool_start", messageId, tool });
       return;
     }
@@ -400,14 +418,21 @@ export function createDefaultPiRpcSessionBackend({
         toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
       activeTools.delete(toolId);
       toolMessageByCallId.delete(toolId);
+      syncWatchdogHold();
       if (!messageId) return;
+      const output = formatToolOutput(raw.result);
+      const toolAborted =
+        Boolean(raw.aborted) ||
+        (Boolean(raw.isError) &&
+          (abortRequested || /^\s*(?:Operation|Tool execution|Request)\s+aborted\b/i.test(output)));
       emit({
         sessionId,
         type: "tool_end",
         messageId,
         toolId,
-        status: raw.isError ? "error" : "done",
-        output: formatToolOutput(raw.result),
+        status: toolAborted ? "aborted" : raw.isError ? "error" : "done",
+        ...(toolAborted ? { aborted: true } : {}),
+        output,
         ...(typeof raw.durationMs === "number" ? { durationMs: raw.durationMs } : {})
       });
       return;
@@ -418,16 +443,18 @@ export function createDefaultPiRpcSessionBackend({
       if (msg?.role === "assistant") {
         const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}`;
         const stopReason = String(msg.stopReason ?? "");
+        const isAborted = stopReason === "aborted";
         if (stopReason === "error" && msg.errorMessage) {
           emit({ sessionId, type: "error", message: String(msg.errorMessage) });
         }
         const planPending =
-          permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error";
+          permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error" && !isAborted;
         emit({
           sessionId,
           type: "message_end",
           messageId,
           ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
+          ...(isAborted ? { aborted: true } : {}),
           ...(planPending ? { planPending: true } : {})
         });
         currentMessageId = null;
@@ -436,11 +463,14 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "agent_end") {
+      stallWatchdog?.endTurn();
       emit({ sessionId, type: "agent_end" });
       return;
     }
 
     if (type === "agent_settled") {
+      stallWatchdog?.endTurn();
+      abortRequested = false;
       isRunning = false;
       activeTools.clear();
       toolMessageByCallId.clear();
@@ -506,46 +536,40 @@ export function createDefaultPiRpcSessionBackend({
       lastAssistantMessageId = null;
       currentModelLabel = undefined;
       thinkingLevel = startOpts.thinkingLevel;
+      abortRequested = false;
+      lastPromptParams = null;
+      ttftRetried = false;
+      const readyTimeoutMs = resolveTimeoutSetting(startOpts.readyTimeoutMs, "EQUAXIS_PI_RPC_READY_TIMEOUT_MS", 15_000);
+      stallWatchdog?.endTurn();
+      stallWatchdog = createBackendTurnWatchdog({
+        sessionId,
+        startOpts,
+        sendRpc,
+        emit,
+        hasRetried: () => ttftRetried,
+        markRetried: () => {
+          ttftRetried = true;
+        },
+        getLastPromptParams: () => lastPromptParams,
+        retryPrompt: (nextParams) => api.prompt(nextParams),
+        onForceIdle: ({ clearTools, emitStatus }) => {
+          isRunning = false;
+          if (clearTools) {
+            activeTools.clear();
+            toolMessageByCallId.clear();
+          }
+          if (emitStatus) emit({ sessionId, type: "status", isRunning: false });
+        }
+      });
       stdoutBuffer = "";
       stderrBuffer = "";
       activeTools.clear();
       toolMessageByCallId.clear();
       stagedStructuredApprovals.length = 0;
 
-      const resolvedCliPath = path.resolve(
-        String(cliPath ?? path.join(REPO_ROOT, "scripts", "equaxis.mjs"))
-      );
       const resolvedCwd = path.resolve(String(startOpts.cwd || process.cwd()));
-      const args = [resolvedCliPath, "--mode", "rpc", "--no-banner"];
-      if (startOpts.sessionFile && fs.existsSync(startOpts.sessionFile)) {
-        args.push("--session", startOpts.sessionFile);
-      } else if (/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sessionId)) {
-        args.push("--session-id", sessionId);
-      }
-      if (Array.isArray(startOpts.args) && startOpts.args.length > 0) {
-        args.push(...startOpts.args.map(String));
-      }
-      ensureDefaultSearchToolsFlag(args);
-      if (startOpts.model?.provider && startOpts.model?.modelId && !args.includes("--provider")) {
-        args.push("--provider", String(startOpts.model.provider), "--model", String(startOpts.model.modelId));
-      }
-      if (
-        typeof startOpts.thinkingLevel === "string" &&
-        startOpts.thinkingLevel.trim() &&
-        !args.includes("--thinking")
-      ) {
-        args.push("--thinking", startOpts.thinkingLevel.trim());
-      }
-
-      const childEnv = {
-        ...process.env,
-        ...(startOpts.env && typeof startOpts.env === "object" ? startOpts.env : {}),
-        EQUAXIS_DESKTOP_PERMISSION_MODE: permissionMode,
-        EQUAXIS_DESKTOP_EXECUTION_ENV: startOpts.executionEnv ?? "local"
-      };
-      if (startOpts.executionEnv === "ssh" && startOpts.sshHost) {
-        childEnv.EQUAXIS_DESKTOP_SSH_HOST = startOpts.sshHost;
-      }
+      const args = buildPiRpcSpawnArgs({ cliPath, sessionId, startOpts });
+      const childEnv = buildPiRpcChildEnv(startOpts, permissionMode);
 
       const spawned = spawnImpl(process.execPath, args, {
         cwd: resolvedCwd,
@@ -577,6 +601,7 @@ export function createDefaultPiRpcSessionBackend({
       let earlyExitError = null;
       spawned.once("error", (err) => {
         if (child !== spawned) return;
+        stallWatchdog?.endTurn();
         earlyExitError = new Error(`Failed to spawn Pi RPC process: ${err.message}`);
         rejectAllRequests(earlyExitError);
         clearPendingApprovals();
@@ -590,8 +615,10 @@ export function createDefaultPiRpcSessionBackend({
 
       spawned.once("exit", (code, signal) => {
         if (child !== spawned) return;
+        stallWatchdog?.endTurn();
+        const stderrNote = sanitizeDiagnosticSummary(stderrBuffer, { maxLength: 240 });
         earlyExitError = new Error(
-          `Pi RPC process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrBuffer ? `: ${stderrBuffer.trim()}` : ""}`
+          `Pi RPC process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrNote ? `: ${stderrNote}` : ""}`
         );
         rejectAllRequests(earlyExitError);
         clearPendingApprovals();
@@ -605,42 +632,37 @@ export function createDefaultPiRpcSessionBackend({
         emitExit({ code: typeof code === "number" ? code : null, signal: signal ?? null });
       });
 
-      await pauseAsyncMs(100);
-      if (earlyExitError) {
-        throw earlyExitError;
+      let readyState = null;
+      try {
+        readyState = await waitForPiRpcReady({
+          sendRpc,
+          getEarlyExitError: () => earlyExitError,
+          getStderr: () => stderrBuffer,
+          timeoutMs: readyTimeoutMs || 15_000
+        });
+      } catch (err) {
+        await api.stop().catch(() => null);
+        throw err;
       }
 
-      if (startOpts.model?.provider && startOpts.model?.modelId) {
-        try {
-          await api.setModel(startOpts.model.provider, startOpts.model.modelId);
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          console.warn("[hub-daemon] initial setModel skipped:", reason);
-          emit({
-            sessionId,
-            type: "system_notice",
-            level: "warn",
-            message: `初始化模型 ${startOpts.model.provider}/${startOpts.model.modelId} 失败: ${reason}`
-          });
-        }
-      }
-      if (startOpts.thinkingLevel) {
-        try {
-          await api.setThinkingLevel(startOpts.thinkingLevel);
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          console.warn("[hub-daemon] initial setThinkingLevel skipped:", reason);
-          emit({
-            sessionId,
-            type: "system_notice",
-            level: "warn",
-            message: `初始化思考等级 ${startOpts.thinkingLevel} 失败: ${reason}`
-          });
-        }
-      }
+      await syncInitialModelAndThinking({
+        startOpts,
+        readyState,
+        setModel: api.setModel,
+        setThinkingLevel: api.setThinkingLevel,
+        onMatchedModel: (label) => {
+          currentModelLabel = label;
+        },
+        onMatchedThinking: (level) => {
+          thinkingLevel = level;
+        },
+        emit,
+        sessionId
+      });
     },
     async stop() {
       stopping = true;
+      stallWatchdog?.endTurn();
       const target = child;
       const targetPid = target?.pid;
       child = null;
@@ -666,6 +688,11 @@ export function createDefaultPiRpcSessionBackend({
     },
     async prompt(params) {
       const msgText = String(params?.message ?? "");
+      if (!params?.__stallRetry) {
+        ttftRetried = false;
+        lastPromptParams = params && typeof params === "object" ? { ...params } : { message: msgText };
+      }
+      abortRequested = false;
       if (!permissionModeSynced && permissionMode && !isRunning && !msgText.trimStart().startsWith("/")) {
         await api.setMode(permissionMode).catch((err) => {
           console.warn("[hub-daemon] deferred setMode sync warning:", err instanceof Error ? err.message : String(err));
@@ -676,11 +703,14 @@ export function createDefaultPiRpcSessionBackend({
       const disposition = resp.data?.disposition ?? "started";
       if ((disposition === "started" || Boolean(streamingBehavior)) && !isRunning) {
         isRunning = true;
+        stallWatchdog?.startTurn();
         emit({ sessionId, type: "status", isRunning: true });
       }
       return { disposition };
     },
     async abort() {
+      abortRequested = true;
+      stallWatchdog?.endTurn();
       clearPendingApprovals();
       if (api.isAlive()) {
         const resp = await sendRpc({ type: "abort" }, 3000).catch(() => null);
@@ -747,43 +777,18 @@ export function createDefaultPiRpcSessionBackend({
       };
     },
     resolveApprovalDialog(approvalId, decision) {
-      let dialog = pendingApprovalDialogs.get(approvalId);
-      let dialogKey = approvalId;
-      if (!dialog) {
-        for (const [k, candidate] of pendingApprovalDialogs.entries()) {
-          if (candidate.id === approvalId) {
-            dialog = candidate;
-            dialogKey = k;
-            break;
-          }
-        }
-      }
-      if (!dialog) return false;
-      if (dialog.timer) clearTimeout(dialog.timer);
-      pendingApprovalDialogs.delete(dialogKey);
-      sendExtensionUiResponse(
-        dialog.id,
-        dialog.method === "confirm"
-          ? { confirmed: decision === "approve" }
-          : pickSelectOptionForDecision(dialog.options, decision)
-      );
-      emit({
+      return resolveApprovalDialogEntry({
+        pendingApprovalDialogs,
+        approvalId,
+        decision,
+        sendExtensionUiResponse,
+        emit,
         sessionId,
-        type: "approval_resolved",
-        id: dialog.approvalId,
-        decision
+        syncHold: syncWatchdogHold
       });
-      return true;
     },
     getPendingApprovals() {
-      return [...pendingApprovalDialogs.values()].map((d) => ({
-        id: d.approvalId,
-        toolName: d.toolName,
-        summary: d.summary,
-        risk: d.risk ?? "high",
-        createdAt: d.createdAt,
-        status: "pending"
-      }));
+      return listPendingApprovalsSnapshot(pendingApprovalDialogs);
     }
   };
 
