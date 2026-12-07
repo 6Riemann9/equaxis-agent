@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { ApprovalDecision, ApprovalItem, ScheduledTaskItem } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisSelect } from "./ui/EquaxisSelect";
 
@@ -288,6 +289,7 @@ export const CoworkModeView: React.FC = () => {
             <span>{actionError}</span>
             <button
               type="button"
+              aria-label={translate(locale, "a11y.dismissError")}
               onClick={() => setActionError(null)}
               className="rounded p-1 hover:bg-[var(--status-danger)]/20"
             >
@@ -523,7 +525,8 @@ export const CoworkModeView: React.FC = () => {
                           type="button"
                           onClick={() => void revokeSessionApprovalRule({ id: rule.id })}
                           className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-                          title={isZh ? "撤销" : "Revoke"}
+                          aria-label={translate(locale, "a11y.revoke")}
+                          title={translate(locale, "a11y.revoke")}
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -859,7 +862,8 @@ export const CoworkModeView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => void handleAbortSession(s.id)}
-                            title={isZh ? "中止执行" : "Abort"}
+                            aria-label={translate(locale, "a11y.abort")}
+                            title={translate(locale, "a11y.abort")}
                             className="rounded-lg border border-[var(--status-danger)]/30 p-1.5 text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
                           >
                             <Square className="h-3 w-3 fill-current" />

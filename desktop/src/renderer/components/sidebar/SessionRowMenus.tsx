@@ -28,7 +28,7 @@ import type {
   TeleportTarget
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
-import { translate, type Locale } from "../../lib/i18n";
+import { translate, useT, type Locale } from "../../lib/i18n";
 import type { SessionSortBy } from "../../lib/session-order";
 import { normalizeProjectPathKey } from "../../lib/sidebar-projects";
 import { NerdTerminalIcon } from "../NerdIcons";
@@ -632,6 +632,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
   menuRef,
   onClose
 }) => {
+  const t = useT();
   const [teleportStatus, setTeleportStatus] = useState<TeleportLockState | null>(null);
   const [teleportLoading, setTeleportLoading] = useState(false);
   const [teleportBusyTarget, setTeleportBusyTarget] = useState<
@@ -858,7 +859,8 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
             data-testid="teleport-refresh-btn"
             disabled={teleportLoading}
             onClick={() => void refreshTeleportStatus(session)}
-            title={isZh ? "刷新锁状态" : "Refresh lock status"}
+            aria-label={t("a11y.refreshLockStatus")}
+            title={t("a11y.refreshLockStatus")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <RefreshCw className={`h-3 w-3 ${teleportLoading ? "animate-spin" : ""}`} />

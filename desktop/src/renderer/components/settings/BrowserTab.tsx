@@ -22,6 +22,7 @@ import type {
   DetectedBrowserEntry
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   SegmentedControl,
@@ -49,7 +50,7 @@ function parseDomainText(raw: string): string[] {
 export const BrowserTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
+  const t = useT(settings.appearance.locale);
   const b = settings.browser;
   const api = getDesktopClient();
 
@@ -205,11 +206,7 @@ export const BrowserTab: React.FC = () => {
     setRuntimeError(null);
     try {
       const res = await api.browserClearProfile();
-      setProfileMessage(
-        isZh
-          ? `已清理用户目录：${res.profileDir}`
-          : `Cleared profile directory: ${res.profileDir}`
-      );
+      setProfileMessage(t("browserTab.clearedProfile", { dir: res.profileDir }));
       const st = await api.browserStatus();
       setStatus(st);
     } catch (err) {
@@ -252,12 +249,8 @@ export const BrowserTab: React.FC = () => {
   return (
     <div className="space-y-6" data-testid="browser-settings-panel">
       <SettingSection
-        title={isZh ? "浏览器模式与实时状态" : "Browser mode & live runtime"}
-        description={
-          isZh
-            ? "为 Agent 提供真实 JS 渲染、DOM 交互、截图与 Console/Network 排查能力"
-            : "Give Agent real JS rendering, DOM interaction, screenshots, and Console/Network diagnostics"
-        }
+        title={t("browserTab.sectionTitle")}
+        description={t("browserTab.sectionDesc")}
         action={
           <div className="flex items-center gap-2">
             <button
@@ -272,7 +265,7 @@ export const BrowserTab: React.FC = () => {
               ) : (
                 <Radar className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
               )}
-              <span>{isZh ? "检测环境" : "Test"}</span>
+              <span>{t("browserTab.testBtn")}</span>
             </button>
 
             <button
@@ -295,16 +288,10 @@ export const BrowserTab: React.FC = () => {
               )}
               <span>
                 {isRunning
-                  ? isZh
-                    ? "断开/停止"
-                    : "Stop"
+                  ? t("browserTab.stopBtn")
                   : b.mode === "cdp"
-                    ? isZh
-                      ? "连接 CDP"
-                      : "Attach CDP"
-                    : isZh
-                      ? "启动实例"
-                      : "Launch"}
+                    ? t("browserTab.attachCdpBtn")
+                    : t("browserTab.launchBtn")}
               </span>
             </button>
           </div>
@@ -312,19 +299,13 @@ export const BrowserTab: React.FC = () => {
       >
         <SettingRow
           icon={<Globe className="h-4 w-4 text-[var(--accent-primary)]" />}
-          title={isZh ? "运行时模式" : "Browser mode"}
+          title={t("browserTab.modeTitle")}
           description={
             b.mode === "managed"
-              ? isZh
-                ? "由 Equaxis 托管启动本机 Chromium（支持独立 Profile 持久化登录态）"
-                : "Equaxis spawns and manages a dedicated local Chromium instance"
+              ? t("browserTab.modeDescManaged")
               : b.mode === "cdp"
-                ? isZh
-                  ? "通过 DevTools CDP 协议接入你已打开登录态的本机 Chrome / Edge"
-                  : "Attach via loopback DevTools CDP to your running Chrome or Edge"
-                : isZh
-                  ? "已禁用交互式浏览器工具 browser_action"
-                  : "Interactive browser_action tool is disabled"
+                ? t("browserTab.modeDescCdp")
+                : t("browserTab.modeDescDisabled")
           }
           control={
             <SegmentedControl<BrowserMode>
@@ -335,9 +316,9 @@ export const BrowserTab: React.FC = () => {
                 void updateSettings({ browser: { mode } });
               }}
               options={[
-                { value: "managed", label: isZh ? "托管浏览器" : "Managed" },
-                { value: "cdp", label: isZh ? "本机 CDP" : "Local CDP" },
-                { value: "disabled", label: isZh ? "禁用" : "Disabled" }
+                { value: "managed", label: t("browserTab.modeManaged") },
+                { value: "cdp", label: t("browserTab.modeCdp") },
+                { value: "disabled", label: t("browserTab.modeDisabled") }
               ]}
             />
           }
@@ -356,16 +337,10 @@ export const BrowserTab: React.FC = () => {
             />
             <span className="font-medium text-[var(--text-primary)]">
               {isRunning
-                ? isZh
-                  ? "已连接"
-                  : "Connected"
+                ? t("browserTab.statusConnected")
                 : isDisabled
-                  ? isZh
-                    ? "已禁用"
-                    : "Disabled"
-                  : isZh
-                    ? "就绪（按需启动）"
-                    : "Idle (lazy launch)"}
+                  ? t("browserTab.statusDisabled")
+                  : t("browserTab.statusIdle")}
             </span>
             {status?.browserVersion && (
               <span className="font-mono text-[11px] text-[var(--text-secondary)]">
@@ -398,16 +373,14 @@ export const BrowserTab: React.FC = () => {
           <div className="min-w-0 flex-1 space-y-1">
             <div className="font-medium">
               {testResult.ok
-                ? isZh
-                  ? testResult.mode === "cdp"
-                    ? `CDP 端点可用${testResult.browserVersion ? ` (${testResult.browserVersion})` : ""}`
-                    : "托管浏览器可执行文件就绪"
-                  : isZh
-                    ? "检测通过"
-                    : "Check succeeded"
-                : isZh
-                  ? `检测未通过：${testResult.error ?? "不可用"}`
-                  : `Check failed: ${testResult.error ?? "unavailable"}`}
+                ? testResult.mode === "cdp"
+                  ? t("browserTab.testCdpOk", {
+                      version: testResult.browserVersion ? ` (${testResult.browserVersion})` : ""
+                    })
+                  : t("browserTab.testManagedOk")
+                : t("browserTab.testFailed", {
+                    msg: testResult.error ?? t("browserTab.unavailable")
+                  })}
             </div>
             <div className="flex flex-wrap gap-3 font-mono text-[11px] opacity-90">
               {testResult.executablePath && <span>exec:{testResult.executablePath}</span>}
@@ -431,13 +404,11 @@ export const BrowserTab: React.FC = () => {
 
       {isRunning && (
         <SettingSection
-          title={isZh ? "实时调试与截图预览" : "Live inspection"}
+          title={t("browserTab.liveTitle")}
           description={
             status?.activeUrl
               ? `${status.activeTitle || "Untitled"} — ${status.activeUrl}`
-              : isZh
-                ? "直接控制当前页面导航与抓屏"
-                : "Navigate active page or capture PNG screenshot"
+              : t("browserTab.liveDesc")
           }
         >
           <div className="space-y-3 px-4 py-3.5">
@@ -461,7 +432,7 @@ export const BrowserTab: React.FC = () => {
                 ) : (
                   <ExternalLink className="h-3.5 w-3.5" />
                 )}
-                <span>{isZh ? "前往" : "Go"}</span>
+                <span>{t("browserTab.goBtn")}</span>
               </button>
               <button
                 type="button"
@@ -475,7 +446,7 @@ export const BrowserTab: React.FC = () => {
                 ) : (
                   <Camera className="h-3.5 w-3.5" />
                 )}
-                <span>{isZh ? "截图" : "Screenshot"}</span>
+                <span>{t("browserTab.screenshotBtn")}</span>
               </button>
             </div>
 
@@ -494,12 +465,8 @@ export const BrowserTab: React.FC = () => {
 
       {b.mode === "managed" && (
         <SettingSection
-          title={isZh ? "托管 Chromium 与 Profile 配置" : "Managed Chromium & profile"}
-          description={
-            isZh
-              ? "自动扫描本机 Chrome / Edge / Brave / Chromium，并管理持久化用户目录"
-              : "Configure executable discovery, headless execution, viewport size, and profile state"
-          }
+          title={t("browserTab.managedTitle")}
+          description={t("browserTab.managedDesc")}
           action={
             <button
               type="button"
@@ -509,7 +476,7 @@ export const BrowserTab: React.FC = () => {
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${detecting ? "animate-spin" : ""}`} />
-              <span>{isZh ? "重新扫描" : "Re-scan"}</span>
+              <span>{t("browserTab.rescanBtn")}</span>
             </button>
           }
         >
@@ -537,15 +504,13 @@ export const BrowserTab: React.FC = () => {
               </div>
             ) : (
               <div className="text-[11.5px] text-[var(--text-muted)]">
-                {isZh
-                  ? "暂未自动探测到常见浏览器，可在下方手动指定浏览器可执行文件路径"
-                  : "No common Chromium browser auto-detected; specify executable path below"}
+                {t("browserTab.noBrowsersFound")}
               </div>
             )}
 
             <div className="space-y-1.5">
               <label className="text-[12px] font-medium text-[var(--text-primary)]">
-                {isZh ? "浏览器可执行路径（留空则自动选用首个探测结果）" : "Executable path (auto if empty)"}
+                {t("browserTab.execPathLabel")}
               </label>
               <input
                 type="text"
@@ -558,12 +523,8 @@ export const BrowserTab: React.FC = () => {
           </div>
 
           <SettingRow
-            title={isZh ? "无头模式运行 (Headless)" : "Run headless"}
-            description={
-              isZh
-                ? "开启后浏览器在后台静默运行而不弹出可见窗口；需要扫码登录时可关闭"
-                : "Hide browser window during automated runs; disable when manual sign-in is needed"
-            }
+            title={t("browserTab.headlessTitle")}
+            description={t("browserTab.headlessDesc")}
             control={
               <ToggleSwitch
                 checked={b.headless}
@@ -574,12 +535,8 @@ export const BrowserTab: React.FC = () => {
           />
 
           <SettingRow
-            title={isZh ? "持久化登录态与 Cookie" : "Persist profile & cookies"}
-            description={
-              isZh
-                ? "关闭时每次会话使用全新临时 Profile，退出自动销毁"
-                : "When off, launches a clean ephemeral profile per session and removes it on stop"
-            }
+            title={t("browserTab.persistProfileTitle")}
+            description={t("browserTab.persistProfileDesc")}
             control={
               <ToggleSwitch
                 checked={b.persistProfile}
@@ -590,7 +547,7 @@ export const BrowserTab: React.FC = () => {
           />
 
           <SettingRow
-            title={isZh ? "默认视口尺寸" : "Viewport size"}
+            title={t("browserTab.viewportTitle")}
             control={
               <SegmentedControl<ViewportPreset>
                 value={resolveViewportPreset(b.viewportWidth, b.viewportHeight)}
@@ -614,7 +571,7 @@ export const BrowserTab: React.FC = () => {
 
           <SettingRow
             icon={<FolderOpen className="h-4 w-4" />}
-            title={isZh ? "用户数据目录 (User Data Dir)" : "Profile directory"}
+            title={t("browserTab.profileDirTitle")}
             description={
               <div className="space-y-1">
                 <input
@@ -643,7 +600,7 @@ export const BrowserTab: React.FC = () => {
                 ) : (
                   <Trash2 className="h-3.5 w-3.5" />
                 )}
-                <span>{isZh ? "清空登录态" : "Clear profile"}</span>
+                <span>{t("browserTab.clearProfileBtn")}</span>
               </button>
             }
           />
@@ -652,12 +609,8 @@ export const BrowserTab: React.FC = () => {
 
       {b.mode === "cdp" && (
         <SettingSection
-          title={isZh ? "连接本机 Chrome / Edge CDP 端口" : "Local Chrome / Edge CDP"}
-          description={
-            isZh
-              ? "出于安全边界限制，CDP 端点仅允许连接本机 loopback 地址 (127.0.0.1 / localhost / ::1)"
-              : "CDP attachment is restricted to loopback endpoints (127.0.0.1 / localhost / ::1)"
-          }
+          title={t("browserTab.cdpTitle")}
+          description={t("browserTab.cdpDesc")}
         >
           <div className="space-y-3 px-4 py-3.5">
             <div className="space-y-1.5">
@@ -675,7 +628,7 @@ export const BrowserTab: React.FC = () => {
             </div>
             <div className="rounded-lg bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11.5px] text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)]/65">
               <div className="font-medium text-[var(--text-primary)]">
-                {isZh ? "以调试端口启动本机 Chrome / Edge 示例：" : "Example launch flags:"}
+                {t("browserTab.cdpExampleTitle")}
               </div>
               <code className="mt-1 block font-mono text-[11px] text-[var(--accent-primary)]">
                 chrome.exe --remote-debugging-port=9222
@@ -686,12 +639,8 @@ export const BrowserTab: React.FC = () => {
       )}
 
       <SettingSection
-        title={isZh ? "域名白名单、隐私与超时治理" : "Domain policy, proxy & timeouts"}
-        description={
-          isZh
-            ? "重定向后的最终落地 URL 同样受此策略校验；白名单留空代表允许除黑名单外所有公网域名"
-            : "Both initial URLs and final redirects are validated; leave allowlist blank to permit public domains except blocklist"
-        }
+        title={t("browserTab.policyTitle")}
+        description={t("browserTab.policyDesc")}
         action={
           <button
             type="button"
@@ -701,15 +650,7 @@ export const BrowserTab: React.FC = () => {
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15 disabled:opacity-50"
           >
             {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            <span>
-              {savedNotice
-                ? isZh
-                  ? "已保存"
-                  : "Saved"
-                : isZh
-                  ? "保存路径与策略"
-                  : "Save browser config"}
-            </span>
+            <span>{savedNotice ? t("browserTab.saved") : t("browserTab.saveConfigBtn")}</span>
           </button>
         }
       >
@@ -721,12 +662,8 @@ export const BrowserTab: React.FC = () => {
 
         <SettingRow
           icon={<Shield className="h-4 w-4 text-[var(--accent-primary)]" />}
-          title={isZh ? "允许访问本地回环 (localhost / 127.0.0.1)" : "Allow localhost / loopback"}
-          description={
-            isZh
-              ? "关闭后将禁止浏览器工具访问本机运行中的开发服务器与内部端口"
-              : "Disable to block browser_action from reaching local dev servers"
-          }
+          title={t("browserTab.allowLocalhostTitle")}
+          description={t("browserTab.allowLocalhostDesc")}
           control={
             <ToggleSwitch
               checked={b.allowLocalhost}
@@ -737,12 +674,8 @@ export const BrowserTab: React.FC = () => {
         />
 
         <SettingRow
-          title={isZh ? "继承应用网络代理设置" : "Use application proxy settings"}
-          description={
-            isZh
-              ? "托管模式启动 Chromium 时自动传入「应用设置 → 网络与代理」的直连或自定义代理参数"
-              : "Forward System / Direct / Custom proxy rules to managed Chromium launches"
-          }
+          title={t("browserTab.useProxyTitle")}
+          description={t("browserTab.useProxyDesc")}
           control={
             <ToggleSwitch
               checked={b.useSystemProxy}
@@ -753,7 +686,7 @@ export const BrowserTab: React.FC = () => {
         />
 
         <SettingRow
-          title={isZh ? "页面操作默认超时时间" : "Action timeout"}
+          title={t("browserTab.timeoutTitle")}
           control={
             <SelectControl<string>
               value={String(b.timeoutMs)}
@@ -771,7 +704,7 @@ export const BrowserTab: React.FC = () => {
         <div className="grid gap-3 px-4 py-3.5 sm:grid-cols-2">
           <div className="space-y-1.5">
             <label className="text-[12px] font-medium text-[var(--text-primary)]">
-              {isZh ? "允许域名白名单（每行一条，支持 *.example.com）" : "Allowed domains (one per line)"}
+              {t("browserTab.allowedDomainsLabel")}
             </label>
             <textarea
               rows={3}
@@ -785,7 +718,7 @@ export const BrowserTab: React.FC = () => {
 
           <div className="space-y-1.5">
             <label className="text-[12px] font-medium text-[var(--text-primary)]">
-              {isZh ? "禁止访问黑名单（每行一条）" : "Blocked domains (one per line)"}
+              {t("browserTab.blockedDomainsLabel")}
             </label>
             <textarea
               rows={3}

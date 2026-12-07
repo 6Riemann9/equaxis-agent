@@ -13,6 +13,7 @@ import type {
   UpdateDownloadResult,
   UpdateInstallResult
 } from "@shared/protocol";
+import { useT } from "../../lib/i18n";
 
 export interface SystemUpdateSectionProps {
   isZh: boolean;
@@ -46,6 +47,7 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
   onOpenExternal,
   onOpenPath
 }) => {
+  const t = useT(isZh ? "zh" : "en");
   if (!updateStatus) return null;
 
   return (
@@ -61,9 +63,10 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-[var(--accent-primary)]">
                   <CheckCircle2 className="h-4 w-4 shrink-0" />
                   <span className="font-medium">
-                    {isZh
-                      ? `发现新版本 v${updateStatus.latestVersion}（当前 v${updateStatus.currentVersion}）`
-                      : `New version v${updateStatus.latestVersion} available (current v${updateStatus.currentVersion})`}
+                    {t("updatePanel.newVersionAvailable", {
+                      latest: updateStatus.latestVersion ?? "",
+                      current: updateStatus.currentVersion
+                    })}
                   </span>
                   {updateStatus.channel && (
                     <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px]">
@@ -72,7 +75,7 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
                   )}
                   {updateStatus.blockmapAvailable && (
                     <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                      {isZh ? "支持块差分" : "Delta blockmap"}
+                      {t("updatePanel.deltaBlockmap")}
                     </span>
                   )}
                 </div>
@@ -101,13 +104,7 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
                     <Download className="h-3 w-3" />
                   )}
                   <span>
-                    {downloadingUpdate
-                      ? isZh
-                        ? "正在下载并校验..."
-                        : "Downloading & verifying..."
-                      : isZh
-                        ? "下载并校验更新包"
-                        : "Download & verify update"}
+                    {downloadingUpdate ? t("updatePanel.downloading") : t("updatePanel.downloadBtn")}
                   </span>
                 </button>
                 {updateStatus.releaseUrl && canOpenExternal && (
@@ -116,7 +113,7 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
                     onClick={() => onOpenExternal(updateStatus.releaseUrl!)}
                     className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/15"
                   >
-                    <span>{isZh ? "查看 Release" : "Open Release"}</span>
+                    <span>{t("updatePanel.openRelease")}</span>
                     <ExternalLink className="h-3 w-3" />
                   </button>
                 )}
@@ -126,9 +123,10 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
             <div className="flex items-center gap-2 text-[var(--status-ok)]">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>
-                {isZh
-                  ? `当前已是最新版本 (v${updateStatus.currentVersion}${updateStatus.channel ? ` · ${updateStatus.channel}` : ""})`
-                  : `You are up to date (v${updateStatus.currentVersion}${updateStatus.channel ? ` · ${updateStatus.channel}` : ""})`}
+                {t("updatePanel.upToDate", {
+                  version: updateStatus.currentVersion,
+                  channel: updateStatus.channel ? ` · ${updateStatus.channel}` : ""
+                })}
               </span>
             </div>
           )
@@ -136,9 +134,9 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
           <div className="flex items-center gap-2 text-[var(--text-secondary)]">
             <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--status-warn)]" />
             <span>
-              {isZh
-                ? `检查更新失败：${updateStatus.error ?? "网络不可达"}`
-                : `Update check failed: ${updateStatus.error ?? "network error"}`}
+              {t("updatePanel.checkFailed", {
+                msg: updateStatus.error ?? t("updatePanel.networkError")
+              })}
             </span>
           </div>
         )}
@@ -152,9 +150,10 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-[var(--status-ok)]">
-                {isZh
-                  ? `v${downloadResult.version} (${downloadResult.channel}) 更新包已通过双摘要校验并暂存，可直接一键安装并重启`
-                  : `Verified v${downloadResult.version} (${downloadResult.channel}) update staged; ready to install & restart`}
+                {t("updatePanel.stagedReady", {
+                  version: downloadResult.version,
+                  channel: downloadResult.channel
+                })}
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -170,13 +169,7 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
                     <RotateCcw className="h-3 w-3" />
                   )}
                   <span>
-                    {installingUpdate
-                      ? isZh
-                        ? "正在启动安装器..."
-                        : "Starting installer..."
-                      : isZh
-                        ? "立即安装并重启"
-                        : "Install & restart"}
+                    {installingUpdate ? t("updatePanel.startingInstaller") : t("updatePanel.installRestart")}
                   </span>
                 </button>
                 {canOpenPath && (
@@ -186,7 +179,7 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
                     className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
                   >
                     <FolderOpen className="h-3 w-3" />
-                    <span>{isZh ? "打开暂存文件" : "Open staged file"}</span>
+                    <span>{t("updatePanel.openStagedFile")}</span>
                   </button>
                 )}
               </div>
@@ -194,20 +187,16 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
             <div className="space-y-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
               <div className="break-all">SHA-256: {downloadResult.sha256Hex}</div>
               <div>
-                {isZh ? "下载模式" : "Transfer"}:{" "}
+                {t("updatePanel.transferLabel")}:{" "}
                 {downloadResult.differentialUsed
-                  ? isZh
-                    ? "块差分增量"
-                    : "Differential delta"
-                  : isZh
-                    ? "全量校验下载"
-                    : "Full verified download"}{" "}
-                · {isZh ? "复用" : "reused"} {formatBytes(downloadResult.reusedBytes)} ·{" "}
-                {isZh ? "实际下载" : "downloaded"} {formatBytes(downloadResult.downloadedBytes)} ·{" "}
-                {isZh ? "总大小" : "total"} {formatBytes(downloadResult.byteLength)}
+                  ? t("updatePanel.differentialDelta")
+                  : t("updatePanel.fullDownload")}{" "}
+                · {t("updatePanel.reused")} {formatBytes(downloadResult.reusedBytes)} ·{" "}
+                {t("updatePanel.downloaded")} {formatBytes(downloadResult.downloadedBytes)} ·{" "}
+                {t("updatePanel.total")} {formatBytes(downloadResult.byteLength)}
               </div>
               <div className="break-all">
-                {isZh ? "暂存位置" : "Staged path"}: {downloadResult.filePath}
+                {t("updatePanel.stagedPath")}: {downloadResult.filePath}
               </div>
             </div>
           </div>
@@ -216,9 +205,9 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
             data-testid="system-update-download-error"
             className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--status-danger)]"
           >
-            {isZh
-              ? `更新包下载或校验失败：${downloadResult.error ?? "未知错误"}`
-              : `Update download or verification failed: ${downloadResult.error ?? "unknown error"}`}
+            {t("updatePanel.downloadFailed", {
+              msg: downloadResult.error ?? t("updatePanel.unknownError")
+            })}
           </div>
         ))}
 
@@ -228,18 +217,19 @@ export const SystemUpdateSection: React.FC<SystemUpdateSectionProps> = ({
             data-testid="system-update-install-result"
             className="rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 py-2 text-[11.5px] text-[var(--accent-primary)]"
           >
-            {isZh
-              ? `已通过安全重验并启动 v${installResult.version} 安装程序${installResult.willQuit ? "，应用即将重启完成更新" : ""}`
-              : `Verified and launched v${installResult.version} installer${installResult.willQuit ? "; restarting app to finish update" : ""}`}
+            {t("updatePanel.installLaunched", {
+              version: installResult.version,
+              quitHint: installResult.willQuit ? t("updatePanel.willQuitSuffix") : ""
+            })}
           </div>
         ) : (
           <div
             data-testid="system-update-install-error"
             className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--status-danger)]"
           >
-            {isZh
-              ? `启动更新安装失败：${installResult.error ?? "未知错误"}`
-              : `Failed to launch update installer: ${installResult.error ?? "unknown error"}`}
+            {t("updatePanel.installFailed", {
+              msg: installResult.error ?? t("updatePanel.unknownError")
+            })}
           </div>
         ))}
     </div>

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Mic, MicOff, X } from "lucide-react";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
+import { useT } from "../../lib/i18n";
 import {
   appendDictationTranscript,
   arrayBufferToBase64,
@@ -266,44 +267,49 @@ export const ComposerVoiceButton: React.FC<{
   shortcutDisplay: string;
   isZh: boolean;
   onToggle: () => void;
-}> = ({ voiceState, shortcutDisplay, isZh, onToggle }) => (
-  <button
-    type="button"
-    data-testid="composer-voice-btn"
-    onClick={onToggle}
-    disabled={voiceState === "transcribing"}
-    aria-pressed={voiceState === "listening"}
-    title={
-      voiceState === "listening"
-        ? isZh
-          ? "点击停止语音听写"
-          : "Stop voice dictation"
-        : voiceState === "transcribing"
-          ? isZh
-            ? "正在转写语音..."
-            : "Transcribing speech..."
-          : `${isZh ? "语音听写" : "Voice dictation"} (${shortcutDisplay})`
-    }
-    className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
-      voiceState === "listening"
-        ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)] ring-1 ring-[var(--status-danger)]/45"
-        : voiceState === "transcribing"
-          ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-    }`}
-  >
-    {voiceState === "transcribing" ? (
-      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-    ) : voiceState === "listening" ? (
-      <>
-        <MicOff className="h-3.5 w-3.5" />
-        <span className="absolute top-1 right-1 h-1.5 w-1.5 animate-ping rounded-full bg-[var(--status-danger)]" />
-      </>
-    ) : (
-      <Mic className="h-3.5 w-3.5" />
-    )}
-  </button>
-);
+}> = ({ voiceState, shortcutDisplay, isZh: _isZh, onToggle }) => {
+  const t = useT();
+  const stateLabel =
+    voiceState === "listening"
+      ? t("a11y.stopVoiceDictation")
+      : voiceState === "transcribing"
+        ? t("a11y.transcribingSpeech")
+        : t("a11y.voiceDictation");
+
+  return (
+    <button
+      type="button"
+      data-testid="composer-voice-btn"
+      onClick={onToggle}
+      disabled={voiceState === "transcribing"}
+      aria-pressed={voiceState === "listening"}
+      aria-label={stateLabel}
+      title={
+        voiceState === "listening" || voiceState === "transcribing"
+          ? stateLabel
+          : `${stateLabel} (${shortcutDisplay})`
+      }
+      className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
+        voiceState === "listening"
+          ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)] ring-1 ring-[var(--status-danger)]/45"
+          : voiceState === "transcribing"
+            ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      }`}
+    >
+      {voiceState === "transcribing" ? (
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      ) : voiceState === "listening" ? (
+        <>
+          <MicOff className="h-3.5 w-3.5" />
+          <span className="absolute top-1 right-1 h-1.5 w-1.5 animate-ping rounded-full bg-[var(--status-danger)]" />
+        </>
+      ) : (
+        <Mic className="h-3.5 w-3.5" />
+      )}
+    </button>
+  );
+};
 
 /** 语音听写错误提示横幅 */
 export const ComposerVoiceErrorBanner: React.FC<{
@@ -312,6 +318,7 @@ export const ComposerVoiceErrorBanner: React.FC<{
   onOpenSettings: () => void;
   onDismiss: () => void;
 }> = ({ voiceError, isZh, onOpenSettings, onDismiss }) => {
+  const t = useT();
   if (!voiceError) return null;
 
   return (
@@ -324,7 +331,7 @@ export const ComposerVoiceErrorBanner: React.FC<{
         <button type="button" onClick={onOpenSettings} className="font-medium underline">
           {isZh ? "语音设置" : "Voice Settings"}
         </button>
-        <button type="button" onClick={onDismiss} className="rounded p-0.5 hover:opacity-100">
+        <button type="button" onClick={onDismiss} aria-label={t("a11y.dismissError")} className="rounded p-0.5 hover:opacity-100">
           <X className="h-3 w-3" />
         </button>
       </div>

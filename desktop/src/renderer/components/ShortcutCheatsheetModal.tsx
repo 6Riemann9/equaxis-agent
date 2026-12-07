@@ -15,6 +15,7 @@ import {
   formatShortcutForDisplay,
   type ShortcutCatalogGroupId
 } from "@shared/shortcuts";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 export const ShortcutCheatsheetModal: React.FC = () => {
@@ -28,26 +29,20 @@ export const ShortcutCheatsheetModal: React.FC = () => {
   const isZh = locale === "zh";
   const [query, setQuery] = useState("");
   const [activeGroup, setActiveGroup] = useState<ShortcutCatalogGroupId | "all">("all");
+  const dialogRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setActiveGroup("all");
-    const raf = window.requestAnimationFrame(() => searchInputRef.current?.focus());
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, setOpen]);
+  }, [open]);
+
+  useFocusTrap(dialogRef, {
+    active: open,
+    initialFocusRef: searchInputRef,
+    onEscape: () => setOpen(false)
+  });
 
   const groups = useMemo(
     () => buildShortcutCatalog(shortcuts, quickEntryShortcut),
@@ -81,6 +76,7 @@ export const ShortcutCheatsheetModal: React.FC = () => {
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         data-testid="shortcut-cheatsheet-modal"

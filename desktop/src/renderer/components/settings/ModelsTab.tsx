@@ -25,6 +25,7 @@ import type {
   ModelSlotId
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { translate } from "../../lib/i18n";
 import { pickRecommendedDefaultModel } from "../../lib/provider-icons";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
@@ -535,6 +536,7 @@ export const ModelsTab: React.FC = () => {
           <span className="flex-1 break-words">{errorMsg}</span>
           <button
             type="button"
+            aria-label={translate(locale, "a11y.dismissError")}
             onClick={() => setErrorMsg(null)}
             className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
           >
@@ -659,7 +661,8 @@ export const ModelsTab: React.FC = () => {
                 {slot.configured && (
                   <button
                     type="button"
-                    title={isZh ? "清除槽位绑定" : "Clear slot"}
+                    aria-label={translate(locale, "a11y.clearSlot")}
+                    title={translate(locale, "a11y.clearSlot")}
                     disabled={savingSlotId === slot.slot}
                     onClick={() => void handleSlotChange(slot.slot, "")}
                     className="flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -1096,6 +1099,7 @@ export const ModelsTab: React.FC = () => {
                     />
                     <button
                       type="button"
+                      aria-label={translate(locale, "a11y.removeHeader")}
                       onClick={() =>
                         setDraft({
                           ...draft,
@@ -1360,6 +1364,7 @@ export const ModelsTab: React.FC = () => {
                           </button>
                           <button
                             type="button"
+                            aria-label={translate(locale, "a11y.removeModel", { id: m.id })}
                             onClick={() =>
                               setDraft({
                                 ...draft,

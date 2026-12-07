@@ -1071,6 +1071,7 @@ export const TopNavBar: React.FC = () => {
           <span className="flex-1">{permissionNotice}</span>
           <button
             type="button"
+            aria-label={locale === "zh" ? "关闭提示" : "Dismiss notice"}
             onClick={clearPermissionNotice}
             className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >

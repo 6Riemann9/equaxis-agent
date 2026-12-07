@@ -1,4 +1,5 @@
 import type { WorkspacePaneId } from "@shared/protocol";
+import { createTranslator, type I18nKey } from "./i18n";
 import type { PaneDropZone, SplitDirection } from "./split-layout";
 
 /** 分屏分隔条拖拽状态 */
@@ -33,29 +34,21 @@ export interface DropTargetPreview {
 export const ROOT_EDGE_THRESHOLD_PX = 28;
 export const PANE_EDGE_RATIO = 0.28;
 
+const DROP_ZONE_KEYS: Record<PaneDropZone, I18nKey> = {
+  left: "drop.left",
+  right: "drop.right",
+  top: "drop.top",
+  bottom: "drop.bottom",
+  center: "drop.center",
+  "root-left": "drop.rootLeft",
+  "root-right": "drop.rootRight",
+  "root-top": "drop.rootTop",
+  "root-bottom": "drop.rootBottom"
+};
+
 /** 返回窗格拖拽停靠区域的双语提示文案 */
 export function getZoneLabel(zone: PaneDropZone, locale: "zh" | "en"): string {
-  const isZh = locale === "zh";
-  switch (zone) {
-    case "left":
-      return isZh ? "停靠到该区域左侧" : "Split left";
-    case "right":
-      return isZh ? "停靠到该区域右侧" : "Split right";
-    case "top":
-      return isZh ? "停靠到该区域上方" : "Split top";
-    case "bottom":
-      return isZh ? "停靠到该区域下方" : "Split bottom";
-    case "center":
-      return isZh ? "交换两个面板位置" : "Swap positions";
-    case "root-left":
-      return isZh ? "停靠到工作区最左侧" : "Dock workspace left";
-    case "root-right":
-      return isZh ? "停靠到工作区最右侧" : "Dock workspace right";
-    case "root-top":
-      return isZh ? "停靠到工作区顶部" : "Dock workspace top";
-    case "root-bottom":
-      return isZh ? "停靠到工作区底部" : "Dock workspace bottom";
-  }
+  return createTranslator(locale)(DROP_ZONE_KEYS[zone]);
 }
 
 /** 根据鼠标指针坐标计算当前窗格拖拽的目标停靠区域与预览高亮矩形 */

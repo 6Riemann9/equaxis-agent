@@ -15,6 +15,7 @@ import type {
 } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
+import { translate } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 const BUILTIN_CONNECTOR_ITEMS = [
@@ -202,7 +203,8 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
         type="button"
         data-testid="composer-plus-btn"
         onClick={onToggle}
-        title={isZh ? "插入附件、文件夹、命令或连接器" : "Add files, folders, commands or connectors"}
+        aria-label={translate(locale, "a11y.composerPlusMenu")}
+        title={translate(locale, "a11y.composerPlusMenu")}
         aria-expanded={isOpen}
         className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
           isOpen

@@ -37,6 +37,7 @@ import {
   type WorktreeLocationMode
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { selectByLocale, useT, type TranslatorFn } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import {
@@ -56,17 +57,17 @@ import {
   type ProjectDraft
 } from "./project-config-helpers";
 
-function formatShortTime(iso: string, isZh: boolean): string {
+function formatShortTime(iso: string, t: TranslatorFn): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";
   const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
-  if (diffMin < 1) return isZh ? "刚刚" : "just now";
-  if (diffMin < 60) return isZh ? `${diffMin} 分钟前` : `${diffMin}m ago`;
+  if (diffMin < 1) return t("projects.time.justNow");
+  if (diffMin < 60) return t("projects.time.minutesAgo", { n: diffMin });
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return isZh ? `${diffHr} 小时前` : `${diffHr}h ago`;
+  if (diffHr < 24) return t("projects.time.hoursAgo", { n: diffHr });
   const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 30) return isZh ? `${diffDay} 天前` : `${diffDay}d ago`;
+  if (diffDay < 30) return t("projects.time.daysAgo", { n: diffDay });
   return iso.slice(0, 10);
 }
 
@@ -103,8 +104,7 @@ async function triggerStoreSessionsRefresh(): Promise<void> {
 }
 
 export const ProjectDetailTab: React.FC = () => {
-  const locale = useDesktopStore((s) => s.locale);
-  const isZh = locale === "zh";
+  const t = useT();
   const activeCwd = useDesktopStore((s) => s.cwd);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
@@ -262,7 +262,7 @@ export const ProjectDetailTab: React.FC = () => {
         }
         await syncProjectDefaultPermissionMode(updated.defaultPermissionMode || null, { applyToActive: true });
       }
-      setSaveNotice(isZh ? "已保存并校验项目配置 (.pi/equaxis.json)" : "Project config validated & saved");
+      setSaveNotice(t("projects.configSaved"));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -277,7 +277,7 @@ export const ProjectDetailTab: React.FC = () => {
     setError(null);
     try {
       await updateProject(selectedProject.path, { name: trimmed });
-      setSaveNotice(isZh ? "项目显示名称已更新" : "Project name updated");
+      setSaveNotice(t("projects.nameUpdated"));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -290,9 +290,7 @@ export const ProjectDetailTab: React.FC = () => {
     setSaveNotice(null);
     try {
       await removeProject(selectedProject.path);
-      setSaveNotice(
-        isZh ? `已将「${selectedProject.name}」移出列表` : `Removed "${selectedProject.name}" from list`
-      );
+      setSaveNotice(t("projects.removedNotice", { name: selectedProject.name }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -308,11 +306,7 @@ export const ProjectDetailTab: React.FC = () => {
     setSaveNotice(null);
     try {
       await pruneMissingProjects();
-      setSaveNotice(
-        isZh
-          ? `已清理 ${count} 个失效项目记录`
-          : `Cleaned up ${count} missing project entries`
-      );
+      setSaveNotice(t("projects.prunedMissingNotice", { count }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -323,37 +317,30 @@ export const ProjectDetailTab: React.FC = () => {
   const sandboxed = Boolean(bootstrap?.sandboxed);
 
   const modelOptions = useMemo(
-    () => buildProjectModelOptions(config, draft?.modelKey, isZh),
-    [config, draft?.modelKey, isZh]
+    () => buildProjectModelOptions(config, draft?.modelKey, t.locale === "zh"),
+    [config, draft?.modelKey, t.locale]
   );
 
   const permissionOptions = useMemo(() => {
     const opts: Array<{ value: PermissionMode | ""; label: string }> = [
-      { value: "", label: isZh ? "不覆盖（保持当前模式）" : "No override (keep current)" }
+      { value: "", label: t("projects.permNoOverride") }
     ];
     for (const meta of PERMISSION_MODES) {
-      if (meta.requiresSandbox && !sandboxed) {
-        opts.push({
-          value: meta.id,
-          label: `${isZh ? meta.labelZh : meta.label} (${isZh ? "仅限沙箱" : "Sandbox only"})`
-        });
-      } else {
-        opts.push({ value: meta.id, label: isZh ? meta.labelZh : meta.label });
-      }
+      const label = selectByLocale(t.locale, meta.labelZh, meta.label);
+      opts.push({
+        value: meta.id,
+        label: meta.requiresSandbox && !sandboxed ? `${label} (${t("projects.sandboxOnlyTag")})` : label
+      });
     }
     return opts;
-  }, [isZh, sandboxed]);
+  }, [t, sandboxed]);
 
   if (!selectedProject) {
     return (
       <div className="space-y-5">
         <SettingSection
-          title={isZh ? "项目注册表与单项目配置" : "Project Registry & Overrides"}
-          description={
-            isZh
-              ? "在左侧「项目列表」中添加或选中任意项目目录，即可单独配置项目指令、默认模型、权限与环境变量。"
-              : "Add or select a project folder from the sidebar to configure per-project instructions, model, permission mode, and env vars."
-          }
+          title={t("projects.emptyTitle")}
+          description={t("projects.emptyDesc")}
           action={
             <div className="flex items-center gap-2">
               <button
@@ -363,20 +350,20 @@ export const ProjectDetailTab: React.FC = () => {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
               >
                 <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                {isZh ? "选择项目目录" : "Add Folder"}
+                {t("projects.addFolder")}
               </button>
               <button
                 type="button"
                 onClick={() => setManualPathOpen((v) => !v)}
                 className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
               >
-                {isZh ? "输入路径" : "Enter path"}
+                {t("projects.enterPath")}
               </button>
             </div>
           }
         >
           <div className="px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]">
-            {isZh ? "暂无已注册项目，点击右上角添加工作区目录。" : "No registered projects yet."}
+            {t("projects.noProjects")}
           </div>
         </SettingSection>
 
@@ -385,11 +372,7 @@ export const ProjectDetailTab: React.FC = () => {
             <input
               value={manualPathInput}
               onChange={(e) => setManualPathInput(e.target.value)}
-              placeholder={
-                isZh
-                  ? "输入项目路径（不存在将自动创建目录）"
-                  : "Enter project path (created automatically if missing)"
-              }
+              placeholder={t("projects.manualPathPlaceholder")}
               className="h-8 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <button
@@ -397,7 +380,7 @@ export const ProjectDetailTab: React.FC = () => {
               disabled={addingProject || !manualPathInput.trim()}
               className="rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-50"
             >
-              {isZh ? "添加" : "Add"}
+              {t("projects.addBtn")}
             </button>
           </form>
         )}
@@ -424,25 +407,19 @@ export const ProjectDetailTab: React.FC = () => {
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
             <div className="min-w-0 space-y-0.5">
               <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                {isZh
-                  ? `检测到 ${missingProjectsCount} 个失效项目（磁盘目录已不存在）`
-                  : `${missingProjectsCount} missing project ${missingProjectsCount === 1 ? "entry" : "entries"} detected`}
+                {missingProjectsCount === 1
+                  ? t("projects.missingBannerTitleOne", { count: missingProjectsCount })
+                  : t("projects.missingBannerTitleMany", { count: missingProjectsCount })}
               </div>
               <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                {isZh
-                  ? "多由已清理的 git worktree 或移动/删除本地文件夹引起。一键清理仅从工作台列表移除失效项，不会删除历史会话记录。"
-                  : "Likely caused by removed git worktrees or moved folders. Cleanup only removes stale entries from the workspace list and preserves session history."}
+                {t("projects.missingBannerDesc")}
               </p>
               <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
                 {missingProjects
                   .slice(0, 3)
                   .map((p) => p.name || p.path)
                   .join(" · ")}
-                {missingProjectsCount > 3
-                  ? isZh
-                    ? ` 等共 ${missingProjectsCount} 项`
-                    : ` (+${missingProjectsCount - 3} more)`
-                  : ""}
+                {missingProjectsCount > 3 ? t("projects.missingMoreSuffix", { count: missingProjectsCount - 3 }) : ""}
               </div>
             </div>
           </div>
@@ -459,13 +436,7 @@ export const ProjectDetailTab: React.FC = () => {
               <Trash2 className="h-3.5 w-3.5" />
             )}
             <span>
-              {pruningMissing
-                ? isZh
-                  ? "清理中..."
-                  : "Cleaning..."
-                : isZh
-                  ? `清理 ${missingProjectsCount} 个失效项目`
-                  : `Clean Up ${missingProjectsCount} Missing`}
+              {pruningMissing ? t("projects.cleaning") : t("projects.cleanUpMissing", { count: missingProjectsCount })}
             </span>
           </button>
         </div>
@@ -473,7 +444,7 @@ export const ProjectDetailTab: React.FC = () => {
 
       {/* Header summary card */}
       <SettingSection
-        title={isZh ? `项目配置 · ${selectedProject.name}` : `Project · ${selectedProject.name}`}
+        title={t("projects.headerTitle", { name: selectedProject.name })}
         description={selectedProject.path}
         action={
           <div className="flex flex-wrap items-center gap-1.5">
@@ -485,12 +456,12 @@ export const ProjectDetailTab: React.FC = () => {
               {selectedProject.pinned ? (
                 <>
                   <PinOff className="h-3.5 w-3.5" />
-                  <span>{isZh ? "取消置顶" : "Unpin"}</span>
+                  <span>{t("projects.unpin")}</span>
                 </>
               ) : (
                 <>
                   <Pin className="h-3.5 w-3.5" />
-                  <span>{isZh ? "置顶" : "Pin"}</span>
+                  <span>{t("projects.pin")}</span>
                 </>
               )}
             </button>
@@ -504,7 +475,7 @@ export const ProjectDetailTab: React.FC = () => {
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45"
             >
               <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{activeCwd === selectedProject.path ? (isZh ? "当前工作区" : "Active") : (isZh ? "切换工作区" : "Open")}</span>
+              <span>{activeCwd === selectedProject.path ? t("projects.activeWorkspace") : t("projects.openWorkspace")}</span>
             </button>
             <button
               type="button"
@@ -519,13 +490,7 @@ export const ProjectDetailTab: React.FC = () => {
                 <Trash2 className="h-3.5 w-3.5" />
               )}
               <span>
-                {removing
-                  ? isZh
-                    ? "移除中..."
-                    : "Removing..."
-                  : isZh
-                    ? "移出列表"
-                    : "Remove"}
+                {removing ? t("projects.removing") : t("projects.removeFromList")}
               </span>
             </button>
           </div>
@@ -540,13 +505,7 @@ export const ProjectDetailTab: React.FC = () => {
                   : "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
               }`}
             >
-              {selectedProject.exists
-                ? isZh
-                  ? "目录可用"
-                  : "Directory exists"
-                : isZh
-                  ? "目录缺失"
-                  : "Missing on disk"}
+              {selectedProject.exists ? t("projects.dirExists") : t("projects.dirMissing")}
             </span>
             <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[var(--text-secondary)]">
               .pi/equaxis.json {selectedProject.hasEquaxisConfig ? "✓" : "–"}
@@ -555,7 +514,7 @@ export const ProjectDetailTab: React.FC = () => {
               .pi/settings.json {selectedProject.hasPiSettings ? "✓" : "–"}
             </span>
             <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]">
-              {selectedProject.sessionCount} {isZh ? "个会话" : "sessions"}
+              {selectedProject.sessionCount} {t("projects.sessionsSuffix")}
             </span>
           </div>
 
@@ -569,7 +528,7 @@ export const ProjectDetailTab: React.FC = () => {
                   void handleRenameProject();
                 }
               }}
-              aria-label={isZh ? "项目显示名称" : "Project display name"}
+              aria-label={t("projects.displayNameAria")}
               className="h-7 w-40 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <button
@@ -578,7 +537,7 @@ export const ProjectDetailTab: React.FC = () => {
               onClick={() => void handleRenameProject()}
               className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-40"
             >
-              {isZh ? "重命名" : "Rename"}
+              {t("projects.rename")}
             </button>
           </div>
         </div>
@@ -608,7 +567,7 @@ export const ProjectDetailTab: React.FC = () => {
         <div className="flex items-start gap-2 rounded-xl border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-warn)]">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <span className="flex-1 break-all">
-            {isZh ? "现有配置文件存在异常：" : "Existing config warning: "}
+            {t("projects.validationWarningPrefix")}
             {config.validationError}
           </span>
         </div>
@@ -617,25 +576,17 @@ export const ProjectDetailTab: React.FC = () => {
       {loading ? (
         <div className="flex items-center gap-2 py-8 text-[12.5px] text-[var(--text-muted)]">
           <Loader2 className="h-4 w-4 animate-spin" />
-          <span>{isZh ? "正在读取项目配置..." : "Loading project config..."}</span>
+          <span>{t("projects.loadingConfig")}</span>
         </div>
       ) : !selectedProject.exists ? (
         <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-4 text-[12.5px] text-[var(--text-secondary)]">
-          <p>
-            {isZh
-              ? "该目录在磁盘上已不存在，无法编辑 .pi/equaxis.json。您可以前往「未归属项目 → 会话列表」迁移或清理其历史会话，或使用上方提示条一键清理失效项目。"
-              : "This project directory no longer exists on disk. Reassign or delete its orphaned sessions in Unassigned → Sessions list, or clean up missing entries using the banner above."}
-          </p>
+          <p>{t("projects.missingDirNotice")}</p>
         </div>
       ) : draft ? (
         <>
           <SettingSection
-            title={isZh ? "项目指令与默认行为" : "Instructions & Defaults"}
-            description={
-              isZh
-                ? "写入 .pi/equaxis.json 与 .pi/settings.json，仅对当前项目生效。"
-                : "Stored in .pi/equaxis.json and .pi/settings.json."
-            }
+            title={t("projects.instructionsSection")}
+            description={t("projects.instructionsSectionDesc")}
           >
             <div className="space-y-2 px-4 py-3">
               <div className="flex items-center justify-between">
@@ -643,7 +594,7 @@ export const ProjectDetailTab: React.FC = () => {
                   htmlFor="eq-project-instructions"
                   className="text-[13px] font-medium text-[var(--text-primary)]"
                 >
-                  {isZh ? "项目级系统指令" : "Project System Instructions"}
+                  {t("projects.systemInstructions")}
                 </label>
                 <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
                   desktop.instructions
@@ -655,19 +606,15 @@ export const ProjectDetailTab: React.FC = () => {
                 rows={4}
                 value={draft.instructions}
                 onChange={(e) => setDraft({ ...draft, instructions: e.target.value })}
-                placeholder={
-                  isZh
-                    ? "例如：代码变更必须附带 Vitest 单测；提交前运行 npm run typecheck..."
-                    : "e.g., Always write tests alongside code edits..."
-                }
+                placeholder={t("projects.instructionsPlaceholder")}
                 className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
 
             <SettingRow
               icon={<Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />}
-              title={isZh ? "项目默认模型" : "Project Default Model"}
-              description={describeProjectModelSetting(config, draft.modelKey, isZh)}
+              title={t("projects.defaultModel")}
+              description={describeProjectModelSetting(config, draft.modelKey, t.locale === "zh")}
               control={
                 <SelectControl
                   value={draft.modelKey}
@@ -680,8 +627,8 @@ export const ProjectDetailTab: React.FC = () => {
 
             <SettingRow
               icon={<Shield className="h-4 w-4 text-[var(--accent-primary)]" />}
-              title={isZh ? "项目默认权限模式" : "Project Default Permission Mode"}
-              description={isZh ? "保存后及打开该项目时自动应用，留空则沿用全局默认（非沙箱环境自动拦截 bypass）" : "Auto-applied on save & project open; leave empty to inherit global default (bypass blocked off-sandbox)"}
+              title={t("projects.defaultPermMode")}
+              description={t("projects.defaultPermDesc")}
               control={
                 <SelectControl
                   value={draft.defaultPermissionMode}
@@ -693,25 +640,25 @@ export const ProjectDetailTab: React.FC = () => {
             />
           </SettingSection>
 
-          <SettingSection title={isZh ? "Equaxis 运行时与隔离策略" : "Runtime, Reliability & Worktree"} description={isZh ? "写入 .pi/equaxis.json，保存前自动经过核心 schema 校验。" : "Validated by core equaxis-config schema before writing."}>
+          <SettingSection title={t("projects.runtimeSection")} description={t("projects.runtimeSectionDesc")}>
             {/* 常规视图去档位化：默认以全量智能按需启用呈现，Profile 降级切换收敛至可折叠高级调试选项 */}
             <div className="px-4 py-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <Layers className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
                   <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">{isZh ? "扩展与能力加载" : "Extensions & Capabilities"}</div>
-                    <div className="text-[11px] text-[var(--text-muted)]">{isZh ? `开箱已全量智能按需启用（当前：${draft.runtimeProfile}）` : `Full smart on-demand defaults active (${draft.runtimeProfile})`}</div>
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">{t("projects.extensionsCapabilities")}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">{t("projects.capabilitiesActiveHint", { profile: draft.runtimeProfile })}</div>
                   </div>
                 </div>
                 <button type="button" onClick={() => setDebugOptionsOpen((v) => !v)} className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
                   {debugOptionsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                  {isZh ? "高级调试选项" : "Advanced Debug Options"}
+                  {t("projects.advancedDebugOptions")}
                 </button>
               </div>
               {debugOptionsOpen && (
                 <div className="mt-2.5 flex items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-base)] px-3 py-2">
-                  <span className="text-[11px] text-[var(--text-secondary)]">{isZh ? "Runtime Profile（调试降级档位）" : "Runtime Profile (debug override)"}</span>
+                  <span className="text-[11px] text-[var(--text-secondary)]">{t("projects.runtimeProfileDebug")}</span>
                   <SegmentedControl<RuntimeProfileId> value={draft.runtimeProfile} options={[{ value: "raw", label: "raw" }, { value: "minimal", label: "minimal" }, { value: "standard", label: "standard" }, { value: "full", label: "full" }]} onChange={(runtimeProfile) => setDraft({ ...draft, runtimeProfile })} />
                 </div>
               )}
@@ -719,17 +666,15 @@ export const ProjectDetailTab: React.FC = () => {
 
             <SettingRow
               icon={<Shield className="h-4 w-4 text-[var(--accent-primary)]" />}
-              title={isZh ? "Reliability Guard 模式" : "Reliability Mode"}
-              description={
-                isZh ? "高风险动作与路径护栏级别 (reliability.mode)" : "Determinism & safety enforcement level"
-              }
+              title={t("projects.reliabilityMode")}
+              description={t("projects.reliabilityDesc")}
               control={
                 <SegmentedControl<ReliabilityMode>
                   value={draft.reliabilityMode}
                   options={[
-                    { value: "enforce", label: isZh ? "强制 (enforce)" : "enforce" },
-                    { value: "audit", label: isZh ? "审计 (audit)" : "audit" },
-                    { value: "off", label: isZh ? "关闭 (off)" : "off" }
+                    { value: "enforce", label: t("projects.reliabilityEnforce") },
+                    { value: "audit", label: t("projects.reliabilityAudit") },
+                    { value: "off", label: t("projects.reliabilityOff") }
                   ]}
                   onChange={(reliabilityMode) => setDraft({ ...draft, reliabilityMode })}
                 />
@@ -738,32 +683,28 @@ export const ProjectDetailTab: React.FC = () => {
 
             <SettingRow
               icon={<GitBranch className="h-4 w-4 text-[var(--accent-primary)]" />}
-              title={isZh ? "启用子智能体 Worktree 隔离" : "Subagent Worktree Isolation"}
-              description={
-                isZh ? "控制 subagents.isolation.worktree" : "Controls subagents.isolation.worktree"
-              }
+              title={t("projects.worktreeIsolation")}
+              description={t("projects.worktreeIsolationDesc")}
               control={
                 <ToggleSwitch
                   checked={draft.worktreeEnabled}
-                  label={isZh ? "启用 Worktree 隔离" : "Worktree isolation"}
+                  label={t("projects.worktreeIsolationAria")}
                   onChange={(worktreeEnabled) => setDraft({ ...draft, worktreeEnabled })}
                 />
               }
             />
 
             <SettingRow
-              title={isZh ? "Worktree 存放位置偏好" : "Worktree Location"}
-              description={
-                isZh ? "项目隔离分支工作树放置方式 (desktop.worktreeLocation)" : "Where isolated git worktrees are created"
-              }
+              title={t("projects.worktreeLocation")}
+              description={t("projects.worktreeLocationDesc")}
               indented
               control={
                 <SegmentedControl<WorktreeLocationMode>
                   value={draft.worktreeLocation}
                   disabled={!draft.worktreeEnabled}
                   options={[
-                    { value: "project-local", label: isZh ? "仓库同级" : "Project-local" },
-                    { value: "global-root", label: isZh ? "全局集中目录" : "Global root" }
+                    { value: "project-local", label: t("projects.worktreeLocal") },
+                    { value: "global-root", label: t("projects.worktreeGlobalRoot") }
                   ]}
                   onChange={(worktreeLocation) => setDraft({ ...draft, worktreeLocation })}
                 />
@@ -772,12 +713,8 @@ export const ProjectDetailTab: React.FC = () => {
           </SettingSection>
 
           <SettingSection
-            title={isZh ? "项目级环境变量" : "Project Environment Variables"}
-            description={
-              isZh
-                ? "在启动该项目 Pi RPC 子进程时注入。为保障安全，PATH、NODE_OPTIONS、LD_*、DYLD_*、EQUAXIS_*、HOME 等系统控制变量禁止覆盖。"
-                : "Injected into this project's Agent runtime. Dangerous host keys (PATH, NODE_OPTIONS, LD_*, DYLD_*, EQUAXIS_*, HOME) are blocked."
-            }
+            title={t("projects.envSection")}
+            description={t("projects.envSectionDesc")}
             action={
               <button
                 type="button"
@@ -788,13 +725,13 @@ export const ProjectDetailTab: React.FC = () => {
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>{isZh ? "添加变量" : "Add Env Var"}</span>
+                <span>{t("projects.addEnvVar")}</span>
               </button>
             }
           >
             {draft.env.length === 0 ? (
               <div className="px-4 py-4 text-[12px] text-[var(--text-muted)]">
-                {isZh ? "尚未配置项目环境变量。" : "No project environment variables configured."}
+                {t("projects.noEnvVars")}
               </div>
             ) : (
               <div className="space-y-2 p-3">
@@ -828,7 +765,7 @@ export const ProjectDetailTab: React.FC = () => {
                           env: draft.env.filter((_, i) => i !== idx)
                         })
                       }
-                      aria-label={isZh ? "删除变量" : "Remove env var"}
+                      aria-label={t("projects.removeEnvVar")}
                       className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)]"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -846,7 +783,7 @@ export const ProjectDetailTab: React.FC = () => {
               onClick={() => config && setDraft(configToDraft(config))}
               className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
             >
-              {isZh ? "重置修改" : "Reset"}
+              {t("projects.resetChanges")}
             </button>
             <button
               type="button"
@@ -856,7 +793,7 @@ export const ProjectDetailTab: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-[12px] font-semibold text-[var(--accent-ink)] transition-opacity disabled:opacity-45"
             >
               {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>{isZh ? "保存项目配置" : "Save Project Config"}</span>
+              <span>{t("projects.saveConfig")}</span>
             </button>
           </div>
         </>
@@ -866,8 +803,7 @@ export const ProjectDetailTab: React.FC = () => {
 };
 
 export const SessionsGovernanceTab: React.FC = () => {
-  const locale = useDesktopStore((s) => s.locale);
-  const isZh = locale === "zh";
+  const t = useT();
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
   const selectSession = useDesktopStore((s) => s.selectSession);
   const archiveSession = useDesktopStore((s) => s.archiveSession);
@@ -977,7 +913,7 @@ export const SessionsGovernanceTab: React.FC = () => {
       await deleteSession(sessionId);
       setConfirmDeleteId(null);
       await loadAll();
-      setNotice(isZh ? "已永久删除会话 JSONL 文件" : "Session JSONL permanently deleted");
+      setNotice(t("sessionsGov.deletedOne"));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -999,11 +935,7 @@ export const SessionsGovernanceTab: React.FC = () => {
         setError(res.errors.map((e) => `${e.sessionId}: ${e.error}`).join("; "));
       }
       if (res.deletedIds.length > 0) {
-        setNotice(
-          isZh
-            ? `已永久删除 ${res.deletedIds.length} 个会话`
-            : `Permanently deleted ${res.deletedIds.length} sessions`
-        );
+        setNotice(t("sessionsGov.deletedBatch", { count: res.deletedIds.length }));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1045,11 +977,7 @@ export const SessionsGovernanceTab: React.FC = () => {
         targetCwd
       });
       await Promise.all([loadAll(), refreshProjects(), triggerStoreSessionsRefresh()]);
-      setNotice(
-        isZh
-          ? `已将会话迁移至 ${res.session.registeredProjectName || targetCwd}`
-          : `Reassigned session to ${res.session.registeredProjectName || targetCwd}`
-      );
+      setNotice(t("sessionsGov.reassigned", { target: res.session.registeredProjectName || targetCwd }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1066,7 +994,7 @@ export const SessionsGovernanceTab: React.FC = () => {
         format
       });
       triggerBrowserDownload(res.fileName, res.content, format);
-      setNotice(isZh ? `已导出 ${res.fileName}` : `Exported ${res.fileName}`);
+      setNotice(t("sessionsGov.exported", { fileName: res.fileName }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1077,12 +1005,8 @@ export const SessionsGovernanceTab: React.FC = () => {
   return (
     <div className="space-y-5" data-testid="sessions-governance-panel">
       <SettingSection
-        title={isZh ? "未归属项目 / 全量会话治理" : "Unassigned & Global Session Governance"}
-        description={
-          isZh
-            ? "集中管理跨项目会话、无目录临时会话及目录已删除的孤立会话；支持归属迁移、Markdown/JSON 导出与永久删除。"
-            : "Inspect cross-project, scratch unassigned, and orphaned sessions; reassign to projects, export JSON/Markdown, or permanently delete."
-        }
+        title={t("sessionsGov.title")}
+        description={t("sessionsGov.desc")}
         action={
           <div className="flex items-center gap-2">
             <button
@@ -1092,7 +1016,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span>{isZh ? "刷新" : "Refresh"}</span>
+              <span>{t("sessionsGov.refresh")}</span>
             </button>
             <button
               type="button"
@@ -1102,7 +1026,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-ink)] disabled:opacity-50"
             >
               <MessageSquarePlus className="h-3.5 w-3.5" />
-              <span>{isZh ? "新建未归属会话" : "New Unassigned Session"}</span>
+              <span>{t("sessionsGov.newUnassigned")}</span>
             </button>
           </div>
         }
@@ -1113,19 +1037,19 @@ export const SessionsGovernanceTab: React.FC = () => {
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={isZh ? "搜索会话标题、首句、项目路径或 ID..." : "Search sessions by title, path, or ID..."}
+              placeholder={t("sessionsGov.searchPlaceholder")}
               className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
           <SegmentedControl<"all" | "unassigned" | "archived">
             value={filter}
             options={[
-              { value: "all", label: `${isZh ? "全部" : "All"} (${counts.all})` },
+              { value: "all", label: `${t("sessionsGov.filterAll")} (${counts.all})` },
               {
                 value: "unassigned",
-                label: `${isZh ? "未归属 / 孤立" : "Unassigned"} (${counts.unassigned})`
+                label: `${t("sessionsGov.filterUnassigned")} (${counts.unassigned})`
               },
-              { value: "archived", label: `${isZh ? "已归档" : "Archived"} (${counts.archived})` }
+              { value: "archived", label: `${t("sessionsGov.filterArchived")} (${counts.archived})` }
             ]}
             onChange={setFilter}
           />
@@ -1150,7 +1074,7 @@ export const SessionsGovernanceTab: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)]/35 px-3.5 py-2.5">
           <div className="flex items-center gap-3 text-[12px]">
             <span className="font-semibold text-[var(--text-primary)]">
-              {isZh ? `已选中 ${selectedIds.size} 个会话` : `${selectedIds.size} selected`}
+              {t("sessionsGov.selectedCount", { count: selectedIds.size })}
             </span>
             <button
               type="button"
@@ -1159,7 +1083,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               }
               className="text-[var(--accent-primary)] hover:underline"
             >
-              {isZh ? "全选当前" : "Select all"}
+              {t("sessionsGov.selectAll")}
             </button>
             <button
               type="button"
@@ -1169,7 +1093,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               }}
               className="text-[var(--text-secondary)] hover:underline"
             >
-              {isZh ? "清空选择" : "Clear"}
+              {t("sessionsGov.clearSelection")}
             </button>
           </div>
           <div className="flex items-center gap-2">
@@ -1179,7 +1103,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               onClick={() => void handleBatchArchive(true)}
               className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)]"
             >
-              {isZh ? "批量归档" : "Archive"}
+              {t("sessionsGov.batchArchive")}
             </button>
             <button
               type="button"
@@ -1187,7 +1111,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               onClick={() => void handleBatchArchive(false)}
               className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)]"
             >
-              {isZh ? "取消归档" : "Unarchive"}
+              {t("sessionsGov.unarchive")}
             </button>
             {confirmBatchDelete ? (
               <div className="flex items-center gap-1.5">
@@ -1197,14 +1121,14 @@ export const SessionsGovernanceTab: React.FC = () => {
                   onClick={() => void handleBatchDelete()}
                   className="rounded-md bg-[var(--status-danger)] px-2.5 py-1 text-[11.5px] font-semibold text-white"
                 >
-                  {isZh ? "确认永久删除" : "Confirm Delete"}
+                  {t("sessionsGov.confirmBatchDelete")}
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmBatchDelete(false)}
                   className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)]"
                 >
-                  {isZh ? "取消" : "Cancel"}
+                  {t("sessionsGov.cancel")}
                 </button>
               </div>
             ) : (
@@ -1214,7 +1138,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--status-danger)]"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>{isZh ? "批量删除" : "Delete"}</span>
+                <span>{t("sessionsGov.batchDelete")}</span>
               </button>
             )}
           </div>
@@ -1225,11 +1149,11 @@ export const SessionsGovernanceTab: React.FC = () => {
         {loading && allEntries.length === 0 ? (
           <div className="flex items-center justify-center gap-2 py-10 text-[12.5px] text-[var(--text-muted)]">
             <Loader2 className="h-4 w-4 animate-spin" />
-            <span>{isZh ? "正在扫描全部会话..." : "Scanning sessions..."}</span>
+            <span>{t("sessionsGov.scanning")}</span>
           </div>
         ) : visibleEntries.length === 0 ? (
           <div className="px-4 py-8 text-center text-[12.5px] text-[var(--text-muted)]">
-            {isZh ? "当前筛选条件下没有会话记录。" : "No sessions match the current filter."}
+            {t("sessionsGov.empty")}
           </div>
         ) : (
           visibleEntries.map((entry) => {
@@ -1261,11 +1185,11 @@ export const SessionsGovernanceTab: React.FC = () => {
                       </span>
                       {entry.isScratchSession ? (
                         <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)]">
-                          {isZh ? "未归属临时会话" : "Scratch Unassigned"}
+                          {t("sessionsGov.badgeScratch")}
                         </span>
                       ) : !entry.cwdExists ? (
                         <span className="rounded-full bg-[var(--status-danger-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-danger)]">
-                          {isZh ? "目录已失效" : "Missing Directory"}
+                          {t("sessionsGov.badgeMissingDir")}
                         </span>
                       ) : entry.registeredProjectName ? (
                         <span className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)]">
@@ -1273,12 +1197,12 @@ export const SessionsGovernanceTab: React.FC = () => {
                         </span>
                       ) : (
                         <span className="rounded-full bg-[var(--status-warn-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-warn)]">
-                          {isZh ? "未加入项目列表" : "Unregistered Folder"}
+                          {t("sessionsGov.badgeUnregistered")}
                         </span>
                       )}
                       {entry.archived && (
                         <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)]">
-                          {isZh ? "已归档" : "Archived"}
+                          {t("sessionsGov.badgeArchived")}
                         </span>
                       )}
                     </div>
@@ -1291,12 +1215,12 @@ export const SessionsGovernanceTab: React.FC = () => {
                       <span className="max-w-[340px] truncate">{entry.cwd || "(none)"}</span>
                       <span>·</span>
                       <span>
-                        {entry.messageCount} {isZh ? "条消息" : "msgs"}
+                        {entry.messageCount} {t("sessionsGov.msgsSuffix")}
                       </span>
                       <span>·</span>
                       <span>{formatFileSize(entry.fileSizeBytes)}</span>
                       <span>·</span>
-                      <span>{formatShortTime(entry.updatedAt, isZh)}</span>
+                      <span>{formatShortTime(entry.updatedAt, t)}</span>
                     </div>
                   </div>
                 </div>
@@ -1313,7 +1237,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                           onChange={(val) =>
                             setReassignTargets((prev) => ({ ...prev, [entry.id]: val }))
                           }
-                          ariaLabel={isZh ? "归属目标项目" : "Target project"}
+                          ariaLabel={t("sessionsGov.targetProjectAria")}
                           className="w-[176px]"
                           options={availableTargetProjects.map((proj) => ({
                             value: proj.path,
@@ -1326,7 +1250,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                           onClick={() => void handleReassign(entry)}
                           className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40"
                         >
-                          {isZh ? "归属到此项目" : "Move"}
+                          {t("sessionsGov.reassignBtn")}
                         </button>
                       </>
                     )}
@@ -1340,7 +1264,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
                     >
                       <ExternalLink className="h-3 w-3" />
-                      <span>{isZh ? "打开" : "Open"}</span>
+                      <span>{t("sessionsGov.open")}</span>
                     </button>
                     <button
                       type="button"
@@ -1372,12 +1296,12 @@ export const SessionsGovernanceTab: React.FC = () => {
                       {entry.archived ? (
                         <>
                           <ArchiveRestore className="h-3 w-3" />
-                          <span>{isZh ? "恢复" : "Restore"}</span>
+                          <span>{t("sessionsGov.restore")}</span>
                         </>
                       ) : (
                         <>
                           <Archive className="h-3 w-3" />
-                          <span>{isZh ? "归档" : "Archive"}</span>
+                          <span>{t("sessionsGov.archive")}</span>
                         </>
                       )}
                     </button>
@@ -1389,14 +1313,14 @@ export const SessionsGovernanceTab: React.FC = () => {
                           onClick={() => void handleDeleteOne(entry.id)}
                           className="h-7 rounded-md bg-[var(--status-danger)] px-2 text-[11px] font-semibold text-white"
                         >
-                          {isZh ? "确认删除" : "Confirm"}
+                          {t("sessionsGov.confirmDeleteOne")}
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
                           className="h-7 rounded-md border border-[var(--border-subtle)] px-2 text-[11px] text-[var(--text-secondary)]"
                         >
-                          {isZh ? "取消" : "Cancel"}
+                          {t("sessionsGov.cancel")}
                         </button>
                       </div>
                     ) : (
@@ -1406,7 +1330,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                         className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--status-danger)] hover:border-[var(--status-danger)]/40"
                       >
                         <Trash2 className="h-3 w-3" />
-                        <span>{isZh ? "删除" : "Delete"}</span>
+                        <span>{t("sessionsGov.delete")}</span>
                       </button>
                     )}
                   </div>

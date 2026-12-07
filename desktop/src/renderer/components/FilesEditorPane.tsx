@@ -356,6 +356,7 @@ export const FilesEditorPane: React.FC = () => {
         <button
           type="button"
           onClick={() => void refreshFileTree()}
+          aria-label={translate(locale, "refreshTree")}
           title={translate(locale, "refreshTree")}
           className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
@@ -477,7 +478,8 @@ export const FilesEditorPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setCollapseEpoch((c) => c + 1)}
-            title={isZh ? "折叠全部文件夹" : "Collapse all folders"}
+            aria-label={translate(locale, "a11y.collapseAllFolders")}
+            title={translate(locale, "a11y.collapseAllFolders")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <ChevronsDownUp className="h-3.5 w-3.5" />
@@ -486,7 +488,8 @@ export const FilesEditorPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowFileTree((v) => !v)}
-            title={isZh ? "显隐文件树" : "Show file tree"}
+            aria-label={translate(locale, "a11y.showFileTree")}
+            title={translate(locale, "a11y.showFileTree")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               showFileTree
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -502,7 +505,8 @@ export const FilesEditorPane: React.FC = () => {
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title={isZh ? "更多文件与编辑器选项" : "More editor options"}
+            aria-label={translate(locale, "a11y.moreEditorOptions")}
+            title={translate(locale, "a11y.moreEditorOptions")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"

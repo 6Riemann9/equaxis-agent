@@ -1,5 +1,6 @@
 import React from "react";
 import type { ChatFileTarget } from "../lib/chat-file-links";
+import { translate } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { NerdFileIcon, NerdPreviewGlobeIcon } from "./NerdIcons";
 
@@ -29,7 +30,8 @@ export const ChatFileLinkPill: React.FC<ChatFileLinkPillProps> = ({ target, labe
         <button
           type="button"
           onClick={() => void openFileEditor(target.relPath)}
-          title={isZh ? `在 Files 编辑器中打开 ${target.relPath}` : `Open ${target.relPath} in Files`}
+          aria-label={translate(locale, "a11y.openFileInFiles", { path: target.relPath })}
+          title={translate(locale, "a11y.openFileInFiles", { path: target.relPath })}
           className="inline-flex shrink-0 items-center px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <NerdFileIcon fileName={target.relPath} className="h-3 w-3" />

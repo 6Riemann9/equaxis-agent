@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
@@ -12,6 +12,7 @@ import {
   X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 
@@ -151,6 +152,8 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
   const [projectFilter, setProjectFilter] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -169,18 +172,15 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
     }
   }, [open, initialMode, cwd]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingKeyEvent(e)) return;
-      if (e.key === "Escape" && !submitting) {
-        e.stopPropagation();
+  useFocusTrap(dialogRef, {
+    active: open,
+    initialFocusRef: nameInputRef,
+    onEscape: () => {
+      if (!submitting) {
         onClose();
       }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, submitting, onClose]);
+    }
+  });
 
   // 仅保留磁盘存在的有效已注册项目，并按「置顶优先 → 最近打开时间倒序 → 名称」排序
   const existingProjects = useMemo(() => {
@@ -314,6 +314,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={isZh ? "新建或打开项目" : "New or Open Project"}
@@ -391,8 +392,8 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   {isZh ? "项目文件夹名称" : "Project folder name"}
                 </label>
                 <input
+                  ref={nameInputRef}
                   data-testid="project-create-name-input"
-                  autoFocus
                   value={folderName}
                   onChange={(e) => setFolderName(e.target.value)}
                   placeholder={isZh ? "例如：my-next-app" : "e.g. my-next-app"}

@@ -510,6 +510,10 @@ test("verify.yml configures path-filter changes, binary native cache, Windows de
   assert.ok(electronCache.with.path.includes("~/.cache/electron"));
   assert.ok(electronCache.with.path.includes("AppData/Local/electron/Cache"));
 
+  const desktopLint = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run lint"));
+  assert.ok(desktopLint, "verify.yml desktop must include ESLint lint step");
+  assert.equal(desktopLint.if, "runner.os == 'Linux'");
+
   const desktopTypecheck = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run typecheck"));
   assert.ok(desktopTypecheck, "verify.yml desktop must include typecheck");
   assert.equal(desktopTypecheck.if, "runner.os == 'Linux'");

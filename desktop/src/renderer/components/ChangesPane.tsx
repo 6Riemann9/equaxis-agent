@@ -303,6 +303,7 @@ export const ChangesPane: React.FC = () => {
             </div>
             <button
               type="button"
+              aria-label={translate(locale, "a11y.deleteComment")}
               onClick={() => removeReviewComment(c.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
             >
@@ -435,6 +436,7 @@ export const ChangesPane: React.FC = () => {
                     </button>
                     <button
                       type="button"
+                      aria-label={translate(locale, "a11y.cancelDiscard")}
                       onClick={() => setConfirmDiscardPath(null)}
                       className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     >
@@ -445,6 +447,7 @@ export const ChangesPane: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setConfirmDiscardPath(file.path)}
+                    aria-label={translate(locale, "diffDiscard")}
                     title={translate(locale, "diffDiscard")}
                     className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100"
                   >
@@ -475,7 +478,8 @@ export const ChangesPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowFiles((v) => !v)}
-            title={isZh ? "显隐变更文件列表" : "Toggle file list"}
+            aria-label={translate(locale, "a11y.toggleFileList")}
+            title={translate(locale, "a11y.toggleFileList")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               showFiles
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -508,7 +512,8 @@ export const ChangesPane: React.FC = () => {
                 return next;
               });
             }}
-            title={isZh ? "在变更中搜索" : "Find in changes"}
+            aria-label={translate(locale, "a11y.findInChanges")}
+            title={translate(locale, "a11y.findInChanges")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               findOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -554,7 +559,8 @@ export const ChangesPane: React.FC = () => {
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title={isZh ? "更多变更选项" : "More diff options"}
+            aria-label={translate(locale, "a11y.moreDiffOptions")}
+            title={translate(locale, "a11y.moreDiffOptions")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -729,6 +735,7 @@ export const ChangesPane: React.FC = () => {
           {findQuery && (
             <button
               type="button"
+              aria-label={translate(locale, "a11y.clearFilter")}
               onClick={() => setFindQuery("")}
               className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
@@ -766,6 +773,7 @@ export const ChangesPane: React.FC = () => {
           <span className="truncate">{hunkDiscardError}</span>
           <button
             type="button"
+            aria-label={translate(locale, "a11y.dismissError")}
             onClick={() => setHunkDiscardError(null)}
             className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"
           >
@@ -864,7 +872,8 @@ export const ChangesPane: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => void openFileEditor(file.path)}
-                          title={isZh ? "在编辑器中打开" : "Open in editor"}
+                          aria-label={translate(locale, "a11y.openInEditor")}
+                          title={translate(locale, "a11y.openInEditor")}
                           className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           <FilePenLine className="h-3 w-3" />
@@ -963,6 +972,7 @@ export const ChangesPane: React.FC = () => {
                                         onClick={() =>
                                           openDraftForLine(file.path, side, targetLine, line.content)
                                         }
+                                        aria-label={translate(locale, "diffAddComment")}
                                         title={translate(locale, "diffAddComment")}
                                         className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 transition-opacity hover:bg-[var(--accent-soft)] group-hover:opacity-100"
                                       >
@@ -1012,6 +1022,7 @@ export const ChangesPane: React.FC = () => {
                                               row.left?.content ?? ""
                                             )
                                           }
+                                          aria-label={translate(locale, "diffAddComment")}
                                           title={translate(locale, "diffAddComment")}
                                           className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
                                         >
@@ -1050,6 +1061,7 @@ export const ChangesPane: React.FC = () => {
                                               row.right?.content ?? ""
                                             )
                                           }
+                                          aria-label={translate(locale, "diffAddComment")}
                                           title={translate(locale, "diffAddComment")}
                                           className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
                                         >

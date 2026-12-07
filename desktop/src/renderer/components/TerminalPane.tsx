@@ -9,7 +9,7 @@ import {
   encodeUtf8ToBase64,
   getDesktopClient
 } from "../lib/client";
-import { translate } from "../lib/i18n";
+import { translate, useT } from "../lib/i18n";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import {
   TERMINAL_SHELL_OPTIONS,
@@ -483,6 +483,7 @@ const TerminalCompactPreview: React.FC<{
   onSendToAgent: () => void;
   onRestore?: () => void;
 }> = ({ cwd, tabs, activeTab, isZh, onAddTab, onSendToAgent, onRestore }) => {
+  const t = useT();
   const appendTerminalOutput = useDesktopStore((s) => s.appendTerminalOutput);
   const markTerminalTabExited = useDesktopStore((s) => s.markTerminalTabExited);
   const outputRef = useRef<HTMLDivElement>(null);
@@ -621,7 +622,8 @@ const TerminalCompactPreview: React.FC<{
             <button
               type="button"
               onClick={onSendToAgent}
-              title={isZh ? "把近期输出发给 Agent" : "Send output to Agent"}
+              aria-label={t("a11y.sendTerminalToAgent")}
+              title={t("a11y.sendTerminalToAgent")}
               className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
             >
               <Send className="h-3 w-3" />
@@ -808,12 +810,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                   <button
                     type="button"
                     onClick={() => void restartTerminalTab(tab.id)}
-                    title={isZh ? "重启终端" : "Restart terminal"}
+                    aria-label={translate(locale, "a11y.restartTerminal")}
+                    title={translate(locale, "a11y.restartTerminal")}
                     className="rounded p-0.5 text-[var(--status-warn)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
                   ><RotateCcw className="h-2.5 w-2.5" /></button>
                 )}
                 <button
                   type="button"
+                  aria-label={translate(locale, "a11y.closeTerminalTab")}
                   onClick={() => void closeTerminalTab(tab.id)}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                 >
@@ -826,6 +830,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
           <button
             type="button"
             onClick={() => addTerminalTab(cwd)}
+            aria-label={translate(locale, "terminalNewTab")}
             title={translate(locale, "terminalNewTab")}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           >
@@ -881,7 +886,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title={isZh ? "终端选项" : "Terminal options"}
+            aria-label={translate(locale, "a11y.terminalOptions")}
+            title={translate(locale, "a11y.terminalOptions")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
