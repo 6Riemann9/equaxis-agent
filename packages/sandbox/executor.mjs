@@ -1,16 +1,14 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import {
-  createEscalationRequest,
   createSandboxSpec,
   isolationTierRank,
   validateSandboxSpec
 } from "#protocol/sandbox-spec";
-import { buildProxyEnv, createNetworkFilterProxy, isLoopbackHost, isPrivateOrReservedIp } from "./network-proxy.mjs";
+import { analyzeEscalationFromResult, classifySandboxDenial, isProtectedTarget } from "./denial-classifier.mjs";
+import { buildProxyEnv, createNetworkFilterProxy } from "./network-proxy.mjs";
 import {
   buildContainerInvocation,
   buildLinuxBwrapInvocation,
@@ -21,9 +19,12 @@ import {
 } from "./os-backends.mjs";
 import { detectCurrentSandbox, probeSandboxEnvironments } from "./probe.mjs";
 import { killProcessTree, spawnTracked } from "./process-tree.mjs";
+import { createManagedStreamDecoder } from "./spawn-managed.mjs";
 import { buildSshInvocation } from "./ssh-backend.mjs";
 import { execInWindowsNativeSandbox } from "./windows-sandbox.mjs";
 import { assertPathInside } from "./workspace-guard.mjs";
+
+export { analyzeEscalationFromResult, classifySandboxDenial, isProtectedTarget };
 
 export class SandboxPolicyError extends Error {
   constructor(message, code = "SANDBOX_POLICY_DENIED") {
@@ -122,333 +123,27 @@ export function compileSandboxSpecFromPolicy({
   });
 }
 
-const FILESYSTEM_DENIAL_RE =
-  /(?:EROFS|EACCES|EPERM|Read-only file system|Permission denied|Operation not permitted|deny\(\d+\)\s+file-write|read-only filesystem|Access is denied|拒绝访问|UnauthorizedAccessException|ERROR_ACCESS_DENIED)/i;
-const NETWORK_DENIAL_RE =
-  /(?:ENETUNREACH|EAI_AGAIN|ECONNREFUSED|WSAEACCES|connect EACCES|access a socket in a way forbidden|访问套接字|SocketException|network-outbound|Operation not permitted.*(?:socket|connect)|X-Equaxis-Sandbox-Deny|403 Forbidden)/i;
-const PROXY_DENIAL_RE =
-  /(?:X-Equaxis-Sandbox-Deny|HOST_NOT_ALLOWED|PRIVATE_IP_BLOCKED|is not in sandbox allowedHosts|403 Forbidden|502 Bad Gateway|HTTP(?:\/\d(?:\.\d)?)?\s+(?:code\s+)?(?:403|502)\b|(?:proxy|CONNECT).{0,40}\b(?:403|502)\b|\b(?:403|502)\b.{0,40}proxy)/i;
-const CAPABILITY_DENIAL_RE =
-  /(?:bwrap:|sandbox-exec:|docker:|podman:|ssh:|equaxis-native:).*(?:denied|operation not permitted|read-only|capability)/i;
-
-function extractPathHint(stderr, command = "") {
-  const errMatch = /(?:open|unlink|mkdir|write|stat|rename|chmod|rmdir|create)\s+['"]?([^\s'":]+(?::\\[^\s'"]+)?)['"]?/i.exec(
-    stderr
-  );
-  if (errMatch?.[1]) return errMatch[1];
-
-  const absMatch = /(\/[^\s'":]+|[A-Za-z]:\\[^\s'"]+)/.exec(stderr);
-  if (absMatch?.[1]) return absMatch[1];
-
-  // Windows 中文/英文 "拒绝访问" / "Access is denied." 通常不附带文件名，从命令末尾重定向提取线索
-  const redirMatch = /(?:>|>>|Set-Content\s+|Out-File\s+)\s*['"]?([^\s'"]+)['"]?/i.exec(command);
-  return redirMatch?.[1];
-}
-
-function extractUrlHostHint(text) {
-  const str = String(text ?? "");
-  const re = /https?:\/\/(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?/gi;
-  let firstHost = null;
-  let match;
-  while ((match = re.exec(str)) !== null) {
-    const host = match[1]?.replace(/^\[|\]$/g, "").toLowerCase();
-    if (!host) continue;
-    if (!firstHost) firstHost = host;
-    // 若 URL 紧跟在 HTTP_PROXY= / proxy: / --proxy 等代理上下文之后且存在后续目标 URL，则优先提取真实目标主机
-    const prefix = str.slice(Math.max(0, match.index - 24), match.index);
-    if (!/(?:proxy\s*(?:=|:|\s)\s*|--proxy\s+|-x\s+)$/i.test(prefix)) {
-      return host;
-    }
-  }
-  return firstHost;
-}
-
-/**
- * 当命令行与 stderr 中未直接出现 http(s):// URL 时，尝试从代理或套接字错误文本中提取目标主机/IP。
- */
-function extractHostFromDenialText(text) {
-  const str = String(text ?? "");
-  const patterns = [
-    /\bHost\s+(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?\s+(?:is not in|blocked)/i,
-    /"target"\s*:\s*"(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?"/i,
-    /\b(?:to|for|host|connect(?:\s+to)?)\s+['"]?(\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|localhost)(?::\d+)?['"]?/i,
-    /\b(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\b/
-  ];
-  for (const re of patterns) {
-    const m = re.exec(str);
-    if (m?.[1]) {
-      return m[1].replace(/^\[|\]$/g, "").toLowerCase();
-    }
-  }
-  return null;
-}
-
-/**
- * 判断提取出的主机线索是否指向回环、内网、云元数据或非规范 IP 混淆地址（fail-closed 禁止提权）。
- */
-function isNonEscalatePrivateTarget(hostHint) {
-  if (!hostHint) return false;
-  if (isLoopbackHost(hostHint)) return true;
-  if (net.isIP(hostHint) !== 0) return isPrivateOrReservedIp(hostHint);
-  // 拦截纯十进制/十六进制/八进制 IPv4 绕过写法（如 2130706433 / 0x7f000001 / 0177.0.0.1）
-  if (/^(?:\d+|0x[0-9a-f]+)$/i.test(hostHint) || /^0[0-7]+\./.test(hostHint)) return true;
-  return false;
-}
-
-function canonicalizeProtectedCandidate(value) {
-  const normalized = String(value ?? "").replaceAll("\\", "/").toLowerCase().replace(/\/+/g, "/");
-  const stack = [];
-  for (const rawPart of normalized.split("/")) {
-    if (!rawPart) continue;
-    const trimmed = rawPart.replace(/^[a-z]:/, "").replace(/:.*$/, "").replace(/ +$/, "");
-    if (!trimmed || trimmed === ".") continue;
-    if (trimmed === "..") {
-      if (stack.length > 0 && stack[stack.length - 1] !== "..") stack.pop();
-      else stack.push("..");
-      continue;
-    }
-    const part = trimmed.replace(/\.+$/, "");
-    if (part) stack.push(part);
-  }
-  return stack;
-}
-
-function matchProtectedParts(parts, rootNorm, rawPatterns) {
-  if (parts.length === 0) return false;
-  const normalized = parts.join("/");
-  const relNorm = rootNorm && normalized.startsWith(`${rootNorm}/`)
-    ? normalized.slice(rootNorm.length + 1)
-    : normalized;
-  const baseName = parts[parts.length - 1] ?? "";
-
-  for (const raw of rawPatterns) {
-    const clean = String(raw ?? "").trim().replaceAll("\\", "/").replace(/\/+$/, "").replace(/^\.\//, "").toLowerCase();
-    if (!clean) continue;
-    if (clean.startsWith("*.")) {
-      const ext = clean.slice(1);
-      if (parts.some((p) => p !== "." && p !== ".." && p.endsWith(ext))) return true;
-      continue;
-    }
-    const pat = canonicalizeProtectedCandidate(clean).join("/");
-    if (!pat) continue;
-    if (pat === ".env") {
-      if (parts.some((p) => p === ".env" || p.startsWith(".env."))) return true;
-      continue;
-    }
-    if (pat.includes("/")) {
-      if (
-        normalized === pat ||
-        relNorm === pat ||
-        normalized.startsWith(`${pat}/`) ||
-        relNorm.startsWith(`${pat}/`) ||
-        normalized.includes(`/${pat}/`) ||
-        normalized.endsWith(`/${pat}`)
-      ) {
-        return true;
-      }
-      continue;
-    }
-    if (parts.includes(pat) || baseName === pat) return true;
-  }
-  return false;
-}
-
-/**
- * 判断被拒目标路径是否命中 spec.protectedPaths（支持相对 spec.cwd 解析、.env.*、ADS :stream 与尾部点空格）。
- */
-export function isProtectedTarget(target, spec) {
-  const patterns = Array.isArray(spec?.protectedPaths) ? spec.protectedPaths : [];
-  if (!target || patterns.length === 0) return false;
-  if (String(target).includes("\0")) return true;
-
-  const rootNorm = spec?.projectRoot
-    ? canonicalizeProtectedCandidate(spec.projectRoot).join("/")
-    : "";
-  const rawParts = canonicalizeProtectedCandidate(target);
-  if (matchProtectedParts(rawParts, rootNorm, patterns)) return true;
-
-  const baseDir = spec?.cwd || spec?.projectRoot;
-  if (baseDir && !path.isAbsolute(String(target))) {
-    const resolvedParts = canonicalizeProtectedCandidate(path.resolve(baseDir, String(target)));
-    if (matchProtectedParts(resolvedParts, rootNorm, patterns)) return true;
-  }
-  return false;
-}
-
-/**
- * 识别沙箱阻断信号并生成结构化 EscalationRequest（供上层人工审批后用 suggestedSpec 重试）。
- * 受保护路径（.env/.git）与私有 IP SSRF 阻断强制标记 `escalatable: false`。
- */
-export function classifySandboxDenial({
-  exitCode,
-  stderr = "",
-  spec,
-  command = "",
-  toolCallId,
-  proxyDenials = []
-}) {
-  if (exitCode === 0) return null;
-
-  // 1. 优先消费来自本地 NetworkFilterProxy 的精确结构化拒绝记录
-  if (Array.isArray(proxyDenials) && proxyDenials.length > 0) {
-    const ssrfBlock = proxyDenials.find((d) => d?.code === "PRIVATE_IP_BLOCKED");
-    if (ssrfBlock) {
-      return createEscalationRequest({
-        kind: "network",
-        reason: ssrfBlock.reason || `Blocked private/metadata IP target ${ssrfBlock.target}`,
-        blockedTarget: ssrfBlock.target,
-        currentTier: spec.tier,
-        requestedTier: spec.tier,
-        escalatable: false,
-        command,
-        toolCallId,
-        suggestedSpec: null
-      });
-    }
-
-    const latest = proxyDenials[proxyDenials.length - 1];
-    const blockedHost = String(latest.host ?? "").trim();
-    const nextHosts = blockedHost
-      ? [...new Set([...(spec.allowedHosts ?? []), blockedHost])]
-      : [...(spec.allowedHosts ?? [])];
-
-    return createEscalationRequest({
-      kind: "network",
-      reason: latest.reason || `Outbound connection to "${blockedHost || latest.target}" was blocked by network policy`,
-      blockedTarget: latest.target || blockedHost,
-      currentTier: spec.tier,
-      requestedTier: spec.tier,
-      escalatable: Boolean(blockedHost),
-      command,
-      toolCallId,
-      suggestedSpec: blockedHost
-        ? createSandboxSpec({
-            ...spec,
-            network: spec.network === "none" ? "allowlist" : spec.network,
-            allowedHosts: nextHosts
-          })
-        : null
-    });
-  }
-
-  const errText = String(stderr ?? "");
-  if (!errText.trim()) return null;
-
-  const isNetworkRestrictedPolicy = spec.network === "none" || spec.network === "allowlist";
-  const hasNetworkDenialSignal =
-    NETWORK_DENIAL_RE.test(errText) ||
-    (spec.network === "allowlist" && PROXY_DENIAL_RE.test(errText));
-
-  if (isNetworkRestrictedPolicy && hasNetworkDenialSignal) {
-    const hostHint =
-      extractUrlHostHint(command) ||
-      extractUrlHostHint(errText) ||
-      extractHostFromDenialText(errText) ||
-      extractHostFromDenialText(command);
-    const hasExplicitPrivateIpBlock = /\bPRIVATE_IP_BLOCKED\b/i.test(errText);
-    const blockedPrivateHint = hasExplicitPrivateIpBlock || isNonEscalatePrivateTarget(hostHint);
-    const canEscalateNet = Boolean(hostHint && !blockedPrivateHint);
-    const policyLabel = `network=${spec.network}`;
-    return createEscalationRequest({
-      kind: "network",
-      reason: blockedPrivateHint
-        ? `Outbound network access to private/reserved IP "${hostHint || "unknown"}" was blocked by sandbox ${policyLabel} policy`
-        : hostHint
-          ? `Outbound network access to "${hostHint}" was blocked by sandbox ${policyLabel} policy`
-          : `Outbound network access was blocked by sandbox ${policyLabel} policy (target host unknown)`,
-      blockedTarget: hostHint ?? undefined,
-      currentTier: spec.tier,
-      requestedTier: spec.tier,
-      escalatable: canEscalateNet,
-      command,
-      toolCallId,
-      // 无法确定目标主机或命中私有/元数据 IP 时 fail-closed，严禁默认放开 network="full"
-      suggestedSpec: canEscalateNet
-        ? createSandboxSpec({
-            ...spec,
-            network: "allowlist",
-            allowedHosts: [...new Set([...(spec.allowedHosts ?? []), hostHint])]
-          })
-        : null
-    });
-  }
-
-  if (FILESYSTEM_DENIAL_RE.test(errText)) {
-    const target = extractPathHint(errText, command);
-    if (target && isProtectedTarget(target, spec)) {
-      return createEscalationRequest({
-        kind: "filesystem",
-        reason: `Write to protected path "${target}" is blocked by policy and cannot be escalated`,
-        blockedTarget: target,
-        currentTier: spec.tier,
-        requestedTier: spec.tier,
-        escalatable: false,
-        command,
-        toolCallId,
-        suggestedSpec: null
-      });
-    }
-
-    // 无法定位具体被拒路径或 container/ssh 层拒绝时 fail-closed，禁止静默退回无隔离 host
-    if (!target || spec.tier === "container" || spec.tier === "ssh") {
-      return createEscalationRequest({
-        kind: "filesystem",
-        reason: target
-          ? `Filesystem write to "${target}" was blocked inside ${spec.tier} and cannot be escalated to host`
-          : `Filesystem operation blocked inside sandbox (${spec.tier}) without target path`,
-        blockedTarget: target,
-        currentTier: spec.tier,
-        requestedTier: spec.tier,
-        escalatable: false,
-        command,
-        toolCallId,
-        suggestedSpec: null
-      });
-    }
-
-    const nextWritable = [...(spec.writablePaths ?? [])];
-    if (!nextWritable.includes(target)) {
-      nextWritable.push(target);
-    }
-
-    return createEscalationRequest({
-      kind: "filesystem",
-      reason: `Filesystem write to "${target}" was blocked inside sandbox (${spec.tier})`,
-      blockedTarget: target,
-      currentTier: spec.tier,
-      requestedTier: spec.tier,
-      escalatable: true,
-      command,
-      toolCallId,
-      suggestedSpec: createSandboxSpec({
-        ...spec,
-        tier: spec.tier,
-        writablePaths: nextWritable
-      })
-    });
-  }
-
-  if (CAPABILITY_DENIAL_RE.test(errText)) {
-    return createEscalationRequest({
-      kind: "capability",
-      reason: `Sandbox confinement (${spec.tier}) denied required OS capability`,
-      currentTier: spec.tier,
-      requestedTier: spec.tier,
-      escalatable: false,
-      command,
-      toolCallId,
-      suggestedSpec: null
-    });
-  }
-
-  return null;
-}
-
-/**
- * `classifySandboxDenial` 的兼容导出别名：根据执行退出码、stderr 与代理阻断记录分析可审批沙箱提权请求。
- */
-export function analyzeEscalationFromResult(input) {
-  return classifySandboxDenial(input);
+function buildAbortedSandboxResult(spec, effectiveTier = spec.tier, extra = {}) {
+  return {
+    ok: false,
+    exitCode: 137,
+    signal: null,
+    timedOut: false,
+    aborted: true,
+    durationMs: 0,
+    stdout: "",
+    stderr: "",
+    requestedTier: spec.tier,
+    effectiveTier,
+    fallbackUsed: false,
+    networkEnforcedByKernel: false,
+    networkIsolationMode: "unrestricted",
+    tierRank: isolationTierRank(effectiveTier),
+    proxyDenials: [],
+    blockedBySandbox: false,
+    escalation: null,
+    ...extra
+  };
 }
 
 function buildHostFallbackEnv(baseEnv, spec, proxyPort) {
@@ -703,6 +398,7 @@ export async function executeInSandbox(
     execFileImpl,
     existsSyncImpl,
     baseEnv = process.env,
+    allowTunFakeIp,
     signal,
     toolCallId
   } = {}
@@ -714,6 +410,9 @@ export async function executeInSandbox(
   if (!String(command ?? "").trim()) {
     throw new Error("executeInSandbox: command is required");
   }
+  if (signal?.aborted) {
+    return buildAbortedSandboxResult(spec);
+  }
 
   const effectiveProbe = probe ?? await probeImpl({
     platform,
@@ -724,6 +423,9 @@ export async function executeInSandbox(
     repoRoot,
     sshConfigPath
   });
+  if (signal?.aborted) {
+    return buildAbortedSandboxResult(spec);
+  }
 
   // 按需创建临时本地代理（当外部未传入会话代理且处于 allowlist 隔离策略时）
   let ownedProxy = null;
@@ -734,9 +436,18 @@ export async function executeInSandbox(
     spec.network === "allowlist" &&
     spec.tier !== "ssh"
   ) {
+    const resolvedFakeIpOption =
+      allowTunFakeIp !== undefined
+        ? allowTunFakeIp
+        : baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP === "1"
+          ? true
+          : baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP === "dns"
+            ? "dns"
+            : false;
     ownedProxy = createNetworkFilterProxy({
       policy: spec.network,
-      allowedHosts: spec.allowedHosts
+      allowedHosts: spec.allowedHosts,
+      allowTunFakeIp: resolvedFakeIpOption
     });
     await ownedProxy.start();
     activeProxy = ownedProxy;
@@ -745,7 +456,7 @@ export async function executeInSandbox(
   const denialWindowStartMs = Date.now();
   const denialStartId = activeProxy?.lastDenialId ?? 0;
   let ownedTempDir = null;
-  if (spec.tier === "os-sandbox" && platform === "win32") {
+  if (spec.tier === "os-sandbox" && platform === "win32" && !signal?.aborted) {
     ownedTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sbx-"));
   }
 
@@ -761,6 +472,16 @@ export async function executeInSandbox(
       useNativeWindows
     });
     const { mode, invocation, effectiveTier, fallbackUsed, fallbackReason } = resolved;
+
+    if (signal?.aborted) {
+      return buildAbortedSandboxResult(spec, effectiveTier, {
+        fallbackUsed: Boolean(fallbackUsed),
+        ...(fallbackReason ? { fallbackReason } : {}),
+        ...(resolved.kernelIsolated !== undefined ? { kernelIsolated: resolved.kernelIsolated } : {}),
+        networkEnforcedByKernel: Boolean(resolved.networkEnforcedByKernel),
+        networkIsolationMode: resolved.networkIsolationMode
+      });
+    }
 
     const startMs = Date.now();
     let runOutcome;
@@ -836,19 +557,28 @@ export async function executeInSandbox(
           }
         }
 
-        const stdoutDecoder = new StringDecoder("utf8");
-        const stderrDecoder = new StringDecoder("utf8");
+        const stdoutDecoder = createManagedStreamDecoder({ platform });
+        const stderrDecoder = createManagedStreamDecoder({ platform });
+
+        const emitDecodedChunk = (decoder, rawChunk, append) => {
+          const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk));
+          const decoded = decoder.write(buf);
+          if (decoded) {
+            append(decoded);
+            if (typeof onData === "function") onData(Buffer.from(decoded, "utf8"));
+          }
+        };
 
         child.stdout?.on?.("data", (chunk) => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-          stdout += stdoutDecoder.write(buf);
-          if (typeof onData === "function") onData(buf);
+          emitDecodedChunk(stdoutDecoder, chunk, (text) => {
+            stdout += text;
+          });
         });
 
         child.stderr?.on?.("data", (chunk) => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-          stderr += stderrDecoder.write(buf);
-          if (typeof onData === "function") onData(buf);
+          emitDecodedChunk(stderrDecoder, chunk, (text) => {
+            stderr += text;
+          });
         });
 
         child.once?.("error", (err) => {
@@ -861,8 +591,16 @@ export async function executeInSandbox(
         child.once?.("close", (code, sig) => {
           if (settled) return;
           settled = true;
-          stdout += stdoutDecoder.end();
-          stderr += stderrDecoder.end();
+          const outTail = stdoutDecoder.end();
+          if (outTail) {
+            stdout += outTail;
+            if (typeof onData === "function") onData(Buffer.from(outTail, "utf8"));
+          }
+          const errTail = stderrDecoder.end();
+          if (errTail) {
+            stderr += errTail;
+            if (typeof onData === "function") onData(Buffer.from(errTail, "utf8"));
+          }
           cleanupListeners();
           resolve({
             exitCode: typeof code === "number" ? code : 1,
@@ -884,6 +622,7 @@ export async function executeInSandbox(
     const escalation = !runOutcome.timedOut && !runOutcome.aborted
       ? classifySandboxDenial({
           exitCode: runOutcome.exitCode,
+          stdout: runOutcome.stdout,
           stderr: runOutcome.stderr,
           spec,
           command: [command, ...args].join(" ").trim(),

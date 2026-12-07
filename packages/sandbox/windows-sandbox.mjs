@@ -191,6 +191,11 @@ function invokeSandboxRpc({
   onData
 }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error(`Windows native sandbox "${method}" aborted`));
+      return;
+    }
+
     let child;
     try {
       child = spawnImpl(binaryPath, [], {
@@ -262,14 +267,6 @@ function invokeSandboxRpc({
       triggerGracefulKill(new Error(`Windows native sandbox "${method}" aborted`));
     };
 
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
-
     const timer = setTimeout(() => {
       triggerGracefulKill(new Error(`Windows native sandbox RPC "${method}" timed out after ${timeoutMs}ms`));
     }, timeoutMs);
@@ -328,6 +325,16 @@ function invokeSandboxRpc({
       }
     } catch (err) {
       finish(err);
+      return;
+    }
+
+    // 在写出 sandbox.exec 之后再挂载/检查 AbortSignal，确保取消竞态时 sandbox.kill 绝不先于 sandbox.exec 写入管道
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
     }
   });
 }
@@ -449,8 +456,23 @@ export async function execInWindowsNativeSandbox(
   if (!binaryPath) {
     throw new Error("execInWindowsNativeSandbox: binaryPath is required");
   }
-  const runId = `wsbx-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const winCfg = spec.windowsSandbox ?? {};
+  if (signal?.aborted) {
+    return {
+      exitCode: 137,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      engine: winCfg.mode === "appcontainer" ? "windows-appcontainer" : "windows-restricted-token",
+      kernelIsolated: false,
+      networkEnforcedByKernel: false,
+      networkIsolationMode: "unrestricted",
+      aclCleaned: true
+    };
+  }
+  const runId = `wsbx-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const rpcTimeoutMs = Math.max(2000, Number(spec.timeoutMs ?? 60_000) + 5000);
   const protectedTargets = expandProtectedPathsForWindows(spec);
 

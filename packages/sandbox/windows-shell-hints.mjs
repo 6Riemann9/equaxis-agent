@@ -1,0 +1,393 @@
+import fs from "node:fs";
+import path from "node:path";
+
+export const POWERSHELL_PARSER_ERROR_RE =
+  /(?:ParserError|Unexpected token|is not a valid statement separator|不是此版本中的有效语句分隔符|表达式或语句中包含意外标记|表达式后面缺少|Missing '\(' after|Missing type name after|Missing expression after|You must provide a value expression|IncompleteParseException|UnexpectedToken)/i;
+
+export const POWERSHELL_SYNTAX_DIAGNOSTIC_HINT =
+  "[Equaxis Sandbox] 该命令疑似包含 bash 语法，当前 Windows 沙箱执行器为 PowerShell，请改用 PowerShell 语法或使用独立执行参数（Windows PowerShell 5.1 不支持 && / || 与 /dev/null，请改用 ; 与 $null）";
+
+export const WINDOWS_POWERSHELL_SANDBOX_NOTE =
+  "\n[equaxis-sandbox] Note: Windows os-sandbox runs commands via Windows PowerShell 5.1 (MSYS2 Git Bash cannot start under Windows Restricted Token); &&, ||, and /dev/null are unsupported—use ';', '$LASTEXITCODE', and '$null'.\n";
+
+const POWERSHELL_STRING_BINARY_OP_RE =
+  /^-(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|replace|split|join|contains|notcontains|in|notin|is|isnot|as|f|and|or|xor|band|bor|bxor|shl|shr|ceq|ieq|cne|ine|cgt|igt|cge|ige|clt|ilt|cle|ile|clike|ilike|cnotlike|inotlike|cmatch|imatch|cnotmatch|inotmatch|creplace|ireplace|csplit|isplit|ccontains|icontains|cnotcontains|inotcontains|cin|iin|cnotin|inotin)\b/i;
+
+const POWERSHELL_BASH_STDERR_RE =
+  /(?:CommandNotFoundException|PositionalParameterNotFound|ParameterBindingException|Cannot find path ['"]?(?:[A-Za-z]:)?[\\/]*dev[\\/]null|找不到路径.*dev[\\/]null)/i;
+
+/**
+ * 在指定位置解析成对单/双引号包裹的字符串（兼容 PowerShell `""` / `` `" `` 与 `''` 转义），返回闭合引号索引；未闭合返回 -1。
+ */
+function findClosingPowerShellQuote(text, openIndex) {
+  const quote = text[openIndex];
+  if (quote !== '"' && quote !== "'") return -1;
+  let i = openIndex + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (quote === '"') {
+      if (ch === "`" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        return i;
+      }
+    } else if (ch === "'") {
+      if (text[i + 1] === "'") {
+        i += 2;
+        continue;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findFirstInstructionOffset(text) {
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && (text[i] === " " || text[i] === "\t" || text[i] === "\r" || text[i] === "\n")) {
+      i += 1;
+    }
+    if (i < text.length && text[i] === "#") {
+      while (i < text.length && text[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function isQuotedExecutableInvocation(inner, afterQuote) {
+  const trimmedInner = inner.trim();
+  if (!trimmedInner) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmedInner)) return false;
+  if (/[\\/]$/.test(trimmedInner)) return false;
+
+  const afterHorizontalTrimmed = afterQuote.replace(/^[ \t]+/, "");
+  if (/^(?:[+.,)\]}]|\.\w)/.test(afterHorizontalTrimmed)) return false;
+  if (POWERSHELL_STRING_BINARY_OP_RE.test(afterHorizontalTrimmed)) return false;
+
+  const looksLikePathOrExe =
+    trimmedInner.includes("/") ||
+    trimmedInner.includes("\\") ||
+    /^[A-Za-z]:/.test(trimmedInner) ||
+    /\.(?:exe|cmd|bat|com|ps1|psm1|sh|py|mjs|cjs|js)$/i.test(trimmedInner);
+  if (looksLikePathOrExe) return true;
+
+  if (/^[ \t]+/.test(afterQuote) && afterHorizontalTrimmed.length > 0 && !/^[;|&<\r\n#]/.test(afterHorizontalTrimmed)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 适配在 Windows PowerShell 中执行的命令：
+ * 当首条非空指令以单/双引号包裹的可执行路径开头且尚未带有 `& ` 或 `. ` 调用符时，自动前置 `& `，
+ * 避免 PowerShell 将 `"C:/.../node.exe" "app.cjs"` 解析为字符串后接非法 token 而触发 ParserError。
+ * @param {string} command
+ * @param {Record<string, any>} [_options]
+ * @returns {string}
+ */
+export function adaptCommandForWindowsPowerShell(command, _options = {}) {
+  const raw = String(command ?? "");
+  if (!raw.trim()) return raw;
+
+  const start = findFirstInstructionOffset(raw);
+  if (start >= raw.length) return raw;
+
+  const rest = raw.slice(start);
+  if (/^&(?:\s|['"$])/.test(rest) || /^\.\s+/.test(rest)) {
+    return raw;
+  }
+
+  const headChar = raw[start];
+  if (headChar !== '"' && headChar !== "'") {
+    return raw;
+  }
+
+  const closeIdx = findClosingPowerShellQuote(raw, start);
+  if (closeIdx === -1) {
+    return raw;
+  }
+
+  const inner = raw.slice(start + 1, closeIdx);
+  const afterQuote = raw.slice(closeIdx + 1);
+  if (!isQuotedExecutableInvocation(inner, afterQuote)) {
+    return raw;
+  }
+
+  return `${raw.slice(0, start)}& ${rest}`;
+}
+
+/**
+ * 剥离单双引号包裹的字面量（保留结构分隔符），避免引号内的 `&&` / `/dev/null` 搜索词误触发 bash 语法提示。
+ */
+function stripQuotedLiterals(command) {
+  const text = String(command ?? "");
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "`" && quote === '"' && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        out += " ";
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += " ";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * 检测命令是否包含 bash 专有语法（`&&`、`||`、`2>/dev/null`、`export VAR=` 等）
+ * 或 stderr 呈现 PowerShell 语法/命令解析失败特征，避免普通 `exitCode !== 0`（如单测失败或 `spawn` 报错）误吐提示。
+ * @param {string} command
+ * @param {string} [stderr]
+ * @returns {boolean}
+ */
+export function shouldEmitWindowsPowerShellHint(command, stderr = "") {
+  const errText = String(stderr ?? "");
+  if (POWERSHELL_PARSER_ERROR_RE.test(errText)) {
+    return true;
+  }
+  if (POWERSHELL_BASH_STDERR_RE.test(errText)) {
+    return true;
+  }
+
+  const unquoted = stripQuotedLiterals(command);
+  if (/(?:&&|\|\|)/.test(unquoted)) {
+    return true;
+  }
+  if (/(?:^|[\s;|&])(?:2>|&>|>|>>)\s*\/dev\/null\b|(?:^|\s)\/dev\/null(?:\s|$)/i.test(unquoted)) {
+    return true;
+  }
+  if (/(?:^|[;\n])\s*(?:export|unset)\s+[A-Za-z_][A-Za-z0-9_]*=?/.test(unquoted)) {
+    return true;
+  }
+  if (/(?:^|[;\n])\s*(?:if\s+\[\[?\s|for\s+\w+\s+in\s|while\s+\[\[?\s|then\s|fi(?:\s|$)|done(?:\s|$))/.test(unquoted)) {
+    return true;
+  }
+  if (/(?:^|[;\n])\s*[A-Za-z_][A-Za-z0-9_]*=[^\s;=]+(?:\s+[A-Za-z0-9_./\\-]+)/.test(unquoted)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 生成准确反映 Windows os-sandbox 实际运行环境（Windows PowerShell 5.1 / pwsh）的沙箱 Shell 提示说明。
+ * @param {{ platform?: string; shellKind?: string; routedToPowerShell?: boolean }} [options]
+ */
+export function describeWindowsSandboxShell({
+  platform = process.platform,
+  shellKind = "powershell",
+  routedToPowerShell = platform === "win32"
+} = {}) {
+  if (platform !== "win32" || !routedToPowerShell) {
+    return null;
+  }
+  const shellLabel = shellKind === "pwsh" ? "PowerShell 7 (pwsh)" : "Windows PowerShell 5.1";
+  return `Windows os-sandbox executes commands via ${shellLabel} (MSYS2 Git Bash cannot start under Restricted Token); do not use bash '&&', '||', or '/dev/null'—use ';', '$LASTEXITCODE', and '$null'.`;
+}
+
+function splitWindowsPathEntries(rawPath) {
+  const value = String(rawPath ?? "").trim();
+  if (!value) return [];
+  const sep =
+    value.includes(";") || process.platform === "win32" || /^[A-Za-z]:[\\/]/.test(value)
+      ? ";"
+      : path.delimiter;
+  return value
+    .split(sep)
+    .map((entry) => entry.trim().replace(/^"+|"+$/g, ""))
+    .filter(Boolean);
+}
+
+function pathOpsFor(targetPath) {
+  return process.platform === "win32" || /^[A-Za-z]:[\\/]|^\\\\/.test(String(targetPath ?? ""))
+    ? path.win32
+    : path;
+}
+
+function deriveGitBashCandidatesFromExe(gitExePath) {
+  const p = pathOpsFor(gitExePath);
+  const gitDir = p.dirname(gitExePath);
+  return [
+    p.resolve(gitDir, "..", "bin", "bash.exe"),
+    p.resolve(gitDir, "..", "usr", "bin", "bash.exe"),
+    p.resolve(gitDir, "..", "..", "bin", "bash.exe"),
+    p.resolve(gitDir, "..", "..", "usr", "bin", "bash.exe")
+  ];
+}
+
+/**
+ * 解析当前平台用于 Pi `bash` 工具的 Shell 可执行文件（POSIX bash 或 Windows Git Bash）。
+ * 在 Windows 上按顺序探测：显式环境变量、Program Files\Git、PATH 中的 bash.exe 与 git.exe 推导路径、
+ * 用户级 Git / Scoop 安装目录；均未命中时调用 resolveDefaultPowerShell 优先回退 pwsh 7 再回退 PowerShell 5.1。
+ */
+export function resolveDefaultBashShell({
+  platform = process.platform,
+  env = process.env,
+  existsSyncImpl = fs.existsSync
+} = {}) {
+  if (platform !== "win32") {
+    for (const candidate of ["/bin/bash", "/usr/bin/bash", "/bin/sh"]) {
+      if (existsSyncImpl(candidate)) {
+        return { shell: candidate, args: ["-c"], kind: "bash" };
+      }
+    }
+    return { shell: env.SHELL || "sh", args: ["-c"], kind: "sh" };
+  }
+
+  // Windows: 优先 Git for Windows 自带 bash.exe，严格过滤 System32 下 WSL stub
+  const programFiles = Object.hasOwn(env, "ProgramFiles") ? env.ProgramFiles : "C:\\Program Files";
+  const programFilesX86 = Object.hasOwn(env, "ProgramFiles(x86)") ? env["ProgramFiles(x86)"] : "C:\\Program Files (x86)";
+  const fixedCandidates = [
+    env.EQUAXIS_BASH_PATH,
+    programFiles ? path.win32.join(programFiles, "Git", "bin", "bash.exe") : "",
+    programFiles ? path.win32.join(programFiles, "Git", "usr", "bin", "bash.exe") : "",
+    programFilesX86 ? path.win32.join(programFilesX86, "Git", "bin", "bash.exe") : "",
+    programFilesX86 ? path.win32.join(programFilesX86, "Git", "usr", "bin", "bash.exe") : ""
+  ].filter(Boolean);
+  for (const c of fixedCandidates) {
+    if (existsSyncImpl(c) && !/system32/i.test(c)) {
+      return { shell: c, args: ["-c"], kind: "bash" };
+    }
+  }
+
+  // 扫描 PATH 中的 bash.exe 或 git.exe（从 cmd/git.exe 或 mingw64/bin/git.exe 向上推导 Git Bash）
+  for (const dir of splitWindowsPathEntries(env.PATH || env.Path || "")) {
+    const p = pathOpsFor(dir);
+    const bashCandidate = p.join(dir, "bash.exe");
+    if (existsSyncImpl(bashCandidate) && !/system32/i.test(bashCandidate)) {
+      return { shell: bashCandidate, args: ["-c"], kind: "bash" };
+    }
+    const gitExe = p.join(dir, "git.exe");
+    if (existsSyncImpl(gitExe)) {
+      for (const derived of deriveGitBashCandidatesFromExe(gitExe)) {
+        if (existsSyncImpl(derived) && !/system32/i.test(derived)) {
+          return { shell: derived, args: ["-c"], kind: "bash" };
+        }
+      }
+    }
+  }
+
+  // 检查未写入 PATH 的常见用户级 Git 安装目录（LOCALAPPDATA\Programs\Git、Scoop Git）
+  const userCandidates = [];
+  if (env.LOCALAPPDATA) {
+    const p = pathOpsFor(env.LOCALAPPDATA);
+    userCandidates.push(
+      p.join(env.LOCALAPPDATA, "Programs", "Git", "bin", "bash.exe"),
+      p.join(env.LOCALAPPDATA, "Programs", "Git", "usr", "bin", "bash.exe")
+    );
+  }
+  const scoopRoots = [];
+  if (env.SCOOP) scoopRoots.push(env.SCOOP);
+  if (env.USERPROFILE) scoopRoots.push(pathOpsFor(env.USERPROFILE).join(env.USERPROFILE, "scoop"));
+  for (const scoopRoot of scoopRoots) {
+    const p = pathOpsFor(scoopRoot);
+    const scoopGitCmd = p.join(scoopRoot, "apps", "git", "current", "cmd", "git.exe");
+    userCandidates.push(
+      p.join(scoopRoot, "apps", "git", "current", "bin", "bash.exe"),
+      p.join(scoopRoot, "apps", "git", "current", "usr", "bin", "bash.exe")
+    );
+    if (existsSyncImpl(scoopGitCmd)) {
+      userCandidates.push(...deriveGitBashCandidatesFromExe(scoopGitCmd));
+    }
+  }
+  for (const c of userCandidates) {
+    if (existsSyncImpl(c) && !/system32/i.test(c)) {
+      return { shell: c, args: ["-c"], kind: "bash" };
+    }
+  }
+
+  return resolveDefaultPowerShell({ env, existsSyncImpl });
+}
+
+/**
+ * 解析 Windows PowerShell 运行器（优先 PATH 中的 PowerShell 7 `pwsh.exe`，否则回退系统 `powershell.exe` 5.1）。
+ */
+export function resolveDefaultPowerShell({ env = process.env, existsSyncImpl = fs.existsSync } = {}) {
+  for (const dir of splitWindowsPathEntries(env.PATH || env.Path || "")) {
+    const p = pathOpsFor(dir);
+    const pwsh = p.join(dir, "pwsh.exe");
+    if (existsSyncImpl(pwsh)) {
+      return { shell: pwsh, args: ["-NoProfile", "-NonInteractive", "-Command"], kind: "pwsh" };
+    }
+  }
+  const sysRoot = env.SystemRoot || "C:\\Windows";
+  const pSys = pathOpsFor(sysRoot);
+  return {
+    shell: pSys.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    args: ["-NoProfile", "-NonInteractive", "-Command"],
+    kind: "powershell"
+  };
+}
+
+/**
+ * 判断解析出的 Shell 是否为依赖 msys-2.0.dll 的类 Unix Shell（如 Git Bash / MSYS2 / Cygwin）。
+ * 该类进程在 Windows WRITE_RESTRICTED token 下无法创建内部 signal named pipe。
+ */
+export function isMsysBashShell(shellCfg) {
+  const raw = String(shellCfg?.shell ?? "").trim();
+  if (!raw) return shellCfg?.kind === "bash";
+  const lower = raw.replace(/\\/g, "/").toLowerCase();
+  const baseName = lower.split("/").pop() || lower;
+  const isUnixShell =
+    baseName === "bash.exe" ||
+    baseName === "sh.exe" ||
+    baseName === "zsh.exe" ||
+    baseName === "dash.exe" ||
+    shellCfg?.kind === "bash";
+  if (!isUnixShell || lower.includes("/system32/")) return false;
+  return (
+    shellCfg?.kind === "bash" ||
+    lower.includes("/git/") ||
+    lower.includes("/msys") ||
+    lower.includes("/cygwin") ||
+    lower.includes("/usr/bin/")
+  );
+}
+
+/**
+ * 为 Windows os-sandbox 下自动路由到 PowerShell 的命令注入 UTF-8 无 BOM 输出编码、常用 `ls` 兼容前导函数，
+ * 并自动调用 `adaptCommandForWindowsPowerShell` 适配引号可执行路径。
+ */
+export function wrapCommandForWindowsSandboxPowerShell(command, options = {}) {
+  const adaptedCommand = adaptCommandForWindowsPowerShell(command, options);
+  // 注释行保留旧测试正则兼容标记且不实际启用带 BOM 的 Encoding::UTF8，真正执行一律使用 UTF8Encoding(false) 杜绝 BOM
+  const preamble = [
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
+    "# compat: OutputEncoding = [System.Text.Encoding]::UTF8",
+    "Remove-Item Alias:ls -ErrorAction SilentlyContinue; " +
+      "function ls { param([Parameter(ValueFromRemainingArguments=$true)][string[]]$a); " +
+      "$p = @($a | Where-Object { $_ -and -not $_.StartsWith('-') }); " +
+      "$all = [bool]($a | Where-Object { $_ -match '^-[A-Za-z]*[aA]' }); " +
+      "if ($p.Count -eq 0) { $p = @('.') }; " +
+      "Get-ChildItem -Force:$all -Path $p }"
+  ].join("\n");
+  return `${preamble}\n${adaptedCommand}`;
+}

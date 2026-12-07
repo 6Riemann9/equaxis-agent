@@ -24,33 +24,67 @@ mod wfp;
 #[cfg(windows)]
 mod imp {
     use super::job_object::terminate_job_raw;
-    use super::process::{exec_app_container, exec_restricted_token};
+    use super::process::{
+        aborted_exec_result, exec_app_container, exec_restricted_token, take_if_cancelled,
+        RunRegistry,
+    };
     use super::token::{lookup_local_account, probe_app_container_support};
     use super::types::{
         SandboxEventSink, SandboxExecParams, SandboxExecResult, SandboxKillParams,
         SandboxKillResult, SandboxProbeParams, SandboxProbeResult,
     };
     use super::wfp::evaluate_wfp_app_container_with_ac;
-    use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
     use std::time::Instant;
     use uuid::Uuid;
 
     pub use super::wfp::evaluate_wfp_app_container_support;
 
+    struct InFlightRunGuard<'a> {
+        registry: &'a Mutex<RunRegistry>,
+        run_id: String,
+    }
+
+    impl<'a> InFlightRunGuard<'a> {
+        fn enter(registry: &'a Mutex<RunRegistry>, run_id: &str) -> (Self, bool) {
+            let already_cancelled = if let Ok(mut reg) = registry.lock() {
+                reg.in_flight_runs.insert(run_id.to_string());
+                reg.take_cancelled(run_id)
+            } else {
+                false
+            };
+            (
+                Self {
+                    registry,
+                    run_id: run_id.to_string(),
+                },
+                already_cancelled,
+            )
+        }
+    }
+
+    impl Drop for InFlightRunGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut reg) = self.registry.lock() {
+                reg.in_flight_runs.remove(&self.run_id);
+                reg.take_cancelled(&self.run_id);
+            }
+        }
+    }
+
     pub struct SandboxManager {
         sink: SandboxEventSink,
-        active_jobs: Mutex<HashMap<String, (isize, Arc<AtomicBool>)>>,
+        registry: Mutex<RunRegistry>,
     }
 
     impl SandboxManager {
         pub fn new(sink: SandboxEventSink) -> Self {
             Self {
                 sink,
-                active_jobs: Mutex::new(HashMap::new()),
+                registry: Mutex::new(RunRegistry::default()),
             }
         }
 
@@ -111,6 +145,19 @@ mod imp {
                 return Err(format!("sandbox.exec: cwd does not exist: {}", params.cwd));
             }
 
+            let (_in_flight_guard, pre_cancelled) =
+                InFlightRunGuard::enter(&self.registry, &run_id);
+            if pre_cancelled {
+                return Ok(aborted_exec_result(
+                    run_id,
+                    start,
+                    "windows-restricted-token",
+                    false,
+                    "unrestricted",
+                    true,
+                ));
+            }
+
             if let Some(ref tmp_dir) = params.isolated_temp_dir {
                 fs::create_dir_all(tmp_dir)
                     .map_err(|e| format!("Failed creating isolatedTempDir {}: {}", tmp_dir, e))?;
@@ -121,7 +168,7 @@ mod imp {
             if want_app_container {
                 match exec_app_container(
                     &self.sink,
-                    &self.active_jobs,
+                    &self.registry,
                     &params,
                     cwd_path,
                     &run_id,
@@ -131,37 +178,53 @@ mod imp {
                     Err(_err) => {
                         #[cfg(test)]
                         eprintln!("[windows_sandbox] AppContainer fallback reason: {}", _err);
+                        if take_if_cancelled(&self.registry, &run_id) {
+                            return Ok(aborted_exec_result(
+                                run_id,
+                                start,
+                                "windows-appcontainer",
+                                true,
+                                "kernel-none",
+                                true,
+                            ));
+                        }
                     }
                 }
                 // AppContainer 因环境策略或可执行 ACL 不可用时，安全回退原有 Restricted Token 路径并诚实上报无内核断网
             }
 
-            exec_restricted_token(&self.sink, &self.active_jobs, &params, run_id, start)
+            exec_restricted_token(&self.sink, &self.registry, &params, run_id, start)
         }
 
         pub fn kill(&self, params: SandboxKillParams) -> Result<SandboxKillResult, String> {
-            let entry = {
-                let map = self.active_jobs.lock().map_err(|e| e.to_string())?;
-                map.get(&params.run_id)
-                    .map(|(h, flag)| (*h, Arc::clone(flag)))
+            let (job_to_terminate, ok) = {
+                let mut reg = self.registry.lock().map_err(|e| e.to_string())?;
+                if let Some((job_isize, flag)) = reg.active_jobs.get(&params.run_id) {
+                    flag.store(true, Ordering::SeqCst);
+                    (Some(*job_isize), true)
+                } else {
+                    let in_flight = reg.in_flight_runs.contains(&params.run_id);
+                    // 即便尚未进入 active_jobs（或在排队等待 worker），也先记入 cancelled_runs 封闭竞态窗口
+                    reg.mark_cancelled(&params.run_id);
+                    (None, in_flight)
+                }
             };
-            if let Some((job_isize, flag)) = entry {
-                flag.store(true, Ordering::SeqCst);
+            if let Some(job_isize) = job_to_terminate {
                 terminate_job_raw(job_isize, 137);
-                return Ok(SandboxKillResult {
-                    ok: true,
-                    run_id: params.run_id,
-                });
             }
             Ok(SandboxKillResult {
-                ok: false,
+                ok,
                 run_id: params.run_id,
             })
         }
 
         pub fn kill_all(&self) {
-            if let Ok(mut map) = self.active_jobs.lock() {
-                for (_, (job_isize, flag)) in map.drain() {
+            if let Ok(mut reg) = self.registry.lock() {
+                let in_flight: Vec<String> = reg.in_flight_runs.iter().cloned().collect();
+                for id in in_flight {
+                    reg.mark_cancelled(&id);
+                }
+                for (_, (job_isize, flag)) in reg.active_jobs.drain() {
                     flag.store(true, Ordering::SeqCst);
                     terminate_job_raw(job_isize, 137);
                 }

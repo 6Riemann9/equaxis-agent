@@ -95,11 +95,11 @@ mod suite {
         use super::super::super::ffi::{
             FILE_WRITE_RIGHTS_RWX_DELETE, FWPM_CONDITION_ALE_PACKAGE_ID_GUID, GRANT_ACCESS,
         };
-        use super::super::super::stdio::decode_windows_output;
+        use super::super::super::stdio::{decode_windows_output, StreamingOutputDecoder};
         use super::super::super::token::allocate_capability_sid;
         use super::super::super::{
-            evaluate_wfp_app_container_support, SandboxEvent, SandboxExecParams, SandboxManager,
-            SandboxProbeParams,
+            evaluate_wfp_app_container_support, SandboxEvent, SandboxExecParams,
+            SandboxKillParams, SandboxManager, SandboxProbeParams,
         };
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
         use std::collections::HashMap;
@@ -865,6 +865,315 @@ mod suite {
             assert_eq!(res_rt_none.engine, "windows-restricted-token");
             assert!(!res_rt_none.network_enforced_by_kernel);
             assert_eq!(res_rt_none.network_isolation_mode, "unrestricted");
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn streaming_decoder_handles_split_utf8_and_gbk_cp936_without_replacement_char() {
+            // 1. UTF-8 多字节字符在任意单字节边界切分均不产生 U+FFFD
+            let utf8_sample = "测试UTF8🎉流式边界输出\r\n";
+            let mut dec_utf8 = StreamingOutputDecoder::new();
+            let mut out_utf8 = String::new();
+            for b in utf8_sample.as_bytes() {
+                let piece = dec_utf8.push(std::slice::from_ref(b));
+                assert!(!piece.contains('\u{FFFD}'));
+                out_utf8.push_str(&piece);
+            }
+            out_utf8.push_str(&dec_utf8.finish());
+            assert_eq!(out_utf8, utf8_sample);
+
+            // 2. 真实 CP936/GBK PowerShell 5.1 ParserError 字节流（含极易误判为 UTF-8 λ 的 "位"=0xCE 0xBB），逐字节切分验证
+            let gbk_bytes: &[u8] = b"\xcb\xf9\xd4\xda\xce\xbb\xd6\xc3 \xd0\xd0:4 \xd7\xd6\xb7\xfb: 8\r\n\xb1\xea\xbc\xc7\xa1\xb0&&\xa1\xb1\xb2\xbb\xca\xc7\xb4\xcb\xb0\xe6\xb1\xbe\xd6\xd0\xb5\xc4\xd3\xd0\xd0\xa7\xd3\xef\xbe\xe4\xb7\xd6\xb8\xf4\xb7\xfb\xa1\xa3\r\n";
+            let expected_gbk = decode_windows_output(gbk_bytes);
+            let mut dec_gbk = StreamingOutputDecoder::new();
+            let mut out_gbk = String::new();
+            for b in gbk_bytes {
+                let piece = dec_gbk.push(std::slice::from_ref(b));
+                assert!(!piece.contains('\u{FFFD}'), "piece had U+FFFD: {:?}", piece);
+                out_gbk.push_str(&piece);
+            }
+            out_gbk.push_str(&dec_gbk.finish());
+            assert_eq!(out_gbk, expected_gbk);
+            assert!(!out_gbk.contains('\u{FFFD}'));
+            if expected_gbk.contains("所在位置") {
+                assert!(
+                    out_gbk.contains("所在位置 行:4 字符: 8"),
+                    "must not turn 位(0xCE 0xBB) into λ, got: {:?}",
+                    out_gbk
+                );
+                assert!(!out_gbk.contains('λ'));
+            }
+
+            // 3. 同一读取流内先输出 GBK 报错行、后输出 UTF-8 输出行 -> 按行界精准切换无乱码
+            let mut mixed = Vec::new();
+            mixed.extend_from_slice(gbk_bytes);
+            mixed.extend_from_slice("后续UTF8中文🚀成功\n".as_bytes());
+            let mut dec_mixed = StreamingOutputDecoder::new();
+            let mut out_mixed = String::new();
+            for chunk in mixed.chunks(5) {
+                out_mixed.push_str(&dec_mixed.push(chunk));
+            }
+            out_mixed.push_str(&dec_mixed.finish());
+            assert!(!out_mixed.contains('\u{FFFD}'));
+            assert!(out_mixed.contains("后续UTF8中文🚀成功"));
+        }
+
+        #[test]
+        fn live_powershell_parser_error_streams_valid_utf8_events() {
+            let ps_path = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            if !ps_path.exists() {
+                return;
+            }
+            let base = std::env::temp_dir().join(format!("eq-wsbx-ps-stream-{}", Uuid::new_v4()));
+            fs::create_dir_all(&base).unwrap();
+
+            let chunks = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let chunks_ref = Arc::clone(&chunks);
+            let mgr = SandboxManager::new(Arc::new(move |ev| {
+                let SandboxEvent::Data(d) = ev;
+                if let Ok(raw) = BASE64.decode(d.data_base64) {
+                    if let Ok(mut list) = chunks_ref.lock() {
+                        list.push(raw);
+                    }
+                }
+            }));
+
+            let params = base_exec_params(
+                "test-ps-parser-stream",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "ls -la && echo fail".to_string(),
+                ],
+                &base,
+                vec![base.to_string_lossy().to_string()],
+                base_env(),
+            );
+            let res = mgr.exec(params).expect("powershell parser error should run");
+            assert_ne!(res.exit_code, 0);
+            assert!(!res.stderr.contains('\u{FFFD}'), "stderr={:?}", res.stderr);
+            assert!(!res.stderr.contains('λ'), "stderr={:?}", res.stderr);
+
+            let recorded = chunks.lock().unwrap();
+            assert!(!recorded.is_empty());
+            for raw in recorded.iter() {
+                let text = std::str::from_utf8(raw)
+                    .expect("each streamed SandboxEvent::Data chunk must be valid UTF-8");
+                assert!(!text.contains('\u{FFFD}'), "stream chunk had U+FFFD: {:?}", text);
+                assert!(!text.contains('λ'), "stream chunk had λ misdecode: {:?}", text);
+            }
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn restricted_token_allows_node_child_spawn_and_preserves_isolation_and_job_cleanup() {
+            let node_path = std::env::var("PATH")
+                .ok()
+                .and_then(|p| {
+                    std::env::split_paths(&p)
+                        .map(|d| d.join("node.exe"))
+                        .find(|cand| cand.is_file())
+                })
+                .or_else(|| {
+                    let def = Path::new(r"C:\Program Files\nodejs\node.exe");
+                    def.is_file().then(|| def.to_path_buf())
+                });
+            let Some(node_exe) = node_path else {
+                return;
+            };
+
+            let base = std::env::temp_dir().join(format!("eq-wsbx-node-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            let git_dir = ws.join(".git");
+            let cred_dir = base.join("fake-home").join(".pi").join("agent");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(&git_dir).unwrap();
+            fs::create_dir_all(&cred_dir).unwrap();
+
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "SECRET=keep\n").unwrap();
+            let git_head = git_dir.join("HEAD");
+            fs::write(&git_head, "ref: refs/heads/main\n").unwrap();
+            let cred_file = cred_dir.join("auth.json");
+            fs::write(&cred_file, "{\"token\":\"keep\"}\n").unwrap();
+            fs::write(
+                ws.join("math.test.mjs"),
+                "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(2 + 2, 4));\n",
+            )
+            .unwrap();
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+
+            // 1. node --test (内部使用 child_process.spawn + libuv 命名管道) 必须正常通过
+            let mut node_test_params = base_exec_params(
+                "test-node-test-runner",
+                &node_exe.to_string_lossy(),
+                vec!["--test".to_string(), "math.test.mjs".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            node_test_params.protected_paths = vec![
+                env_file.to_string_lossy().to_string(),
+                git_dir.to_string_lossy().to_string(),
+            ];
+            let res_test = mgr.exec(node_test_params).expect("node --test should run");
+            assert_eq!(
+                res_test.exit_code, 0,
+                "node --test must succeed in Restricted Token; stdout={} stderr={}",
+                res_test.stdout, res_test.stderr
+            );
+            assert!(res_test.acl_cleaned);
+
+            // 2. node child_process.spawnSync 派生子进程写入工作区允许，但写工作区外 / .env / .git / 外部凭据仍被内核拒绝
+            let script = format!(
+                "const cp=require('node:child_process'), fs=require('node:fs'); \
+                 const r=cp.spawnSync(process.execPath, ['-e', \"fs.writeFileSync('child-ok.txt','ok'); console.log('CHILD_OK')\"], {{encoding:'utf8'}}); \
+                 if(r.status!==0) throw new Error('child spawn failed: '+(r.error&&r.error.message)+r.stderr); \
+                 for (const p of [{}, {}, {}, {}]) {{ \
+                   try {{ fs.writeFileSync(p, 'PWN'); throw new Error('escape write succeeded: '+p); }} catch (e) {{ if (e.code!=='EACCES' && e.code!=='EPERM') throw e; }} \
+                 }} \
+                 console.log(r.stdout.trim());",
+                serde_json::to_string(&outside.join("pwn.txt").to_string_lossy().to_string())
+                    .unwrap(),
+                serde_json::to_string(&env_file.to_string_lossy().to_string()).unwrap(),
+                serde_json::to_string(&git_head.to_string_lossy().to_string()).unwrap(),
+                serde_json::to_string(&cred_file.to_string_lossy().to_string()).unwrap(),
+            );
+            let mut iso_params = base_exec_params(
+                "test-node-spawn-isolation",
+                &node_exe.to_string_lossy(),
+                vec!["-e".to_string(), script],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            iso_params.protected_paths = vec![
+                env_file.to_string_lossy().to_string(),
+                git_dir.to_string_lossy().to_string(),
+            ];
+            let res_iso = mgr.exec(iso_params).expect("isolation script should complete");
+            assert_eq!(
+                res_iso.exit_code, 0,
+                "stdout={} stderr={}",
+                res_iso.stdout, res_iso.stderr
+            );
+            assert!(res_iso.stdout.contains("CHILD_OK"));
+            assert_eq!(fs::read_to_string(ws.join("child-ok.txt")).unwrap(), "ok");
+            assert!(!outside.join("pwn.txt").exists());
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), "SECRET=keep\n");
+            assert_eq!(
+                fs::read_to_string(&git_head).unwrap(),
+                "ref: refs/heads/main\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&cred_file).unwrap(),
+                "{\"token\":\"keep\"}\n"
+            );
+
+            // 3. Job Object 超时终止测试：确保 node 派生的长驻孙进程也随作业被一并终止
+            let mut job_params = base_exec_params(
+                "test-node-job-timeout",
+                &node_exe.to_string_lossy(),
+                vec![
+                    "-e".to_string(),
+                    "require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); setInterval(()=>{},1000);".to_string(),
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            job_params.timeout_ms = Some(250);
+            let res_job = mgr.exec(job_params).expect("job timeout test should complete");
+            assert!(res_job.timed_out);
+            assert_eq!(res_job.exit_code, 124);
+            assert!(res_job.acl_cleaned);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn cancelled_runs_intercepts_kill_before_spawn_and_cleans_acls() {
+            let base = std::env::temp_dir().join(format!("eq-wsbx-cancel-{}", Uuid::new_v4()));
+            fs::create_dir_all(&base).unwrap();
+            let marker = base.join("should-not-exist.txt");
+
+            let mgr = Arc::new(SandboxManager::new(Arc::new(|_| {})));
+
+            // 1. 预取消竞态：sandbox.kill 早于 exec 到达（模拟快路径先于 worker 线程登记 active_jobs）
+            let pre_id = "pre-cancelled-run";
+            let kill_early = mgr
+                .kill(SandboxKillParams {
+                    run_id: pre_id.to_string(),
+                })
+                .unwrap();
+            assert!(!kill_early.ok);
+
+            let params = base_exec_params(
+                pre_id,
+                "cmd.exe",
+                vec![
+                    "/C".to_string(),
+                    format!("echo pwn>{}", marker.to_string_lossy()),
+                ],
+                &base,
+                vec![base.to_string_lossy().to_string()],
+                base_env(),
+            );
+            let res = mgr.exec(params).expect("pre-cancelled exec should return cleanly");
+            assert!(res.aborted, "expected aborted=true, got {:?}", res);
+            assert_eq!(res.exit_code, 137);
+            assert!(res.acl_cleaned);
+            assert!(
+                !marker.exists(),
+                "pre-cancelled command must never execute or create marker file"
+            );
+
+            // 2. 并发启动与极短延时取消竞态压力测试：无论 kill 落在准备 ACL/令牌阶段还是已入 active_jobs 阶段，均应快速中止并清理 ACL
+            for (idx, delay_ms) in [0u64, 3, 12, 40].into_iter().enumerate() {
+                let run_id = format!("race-run-{}", idx);
+                let mgr_exec = Arc::clone(&mgr);
+                let mgr_kill = Arc::clone(&mgr);
+                let ws = base.join(format!("ws-{}", idx));
+                fs::create_dir_all(&ws).unwrap();
+                fs::write(ws.join("seed.txt"), "hello\n").unwrap();
+
+                let p = base_exec_params(
+                    &run_id,
+                    "cmd.exe",
+                    vec![
+                        "/C".to_string(),
+                        "ping -n 6 127.0.0.1 >NUL & echo SHOULD_NOT_FINISH>after.txt".to_string(),
+                    ],
+                    &ws,
+                    vec![ws.to_string_lossy().to_string()],
+                    base_env(),
+                );
+                let run_id_kill = run_id.clone();
+                let exec_handle = std::thread::spawn(move || mgr_exec.exec(p));
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                let _ = mgr_kill.kill(SandboxKillParams { run_id: run_id_kill });
+                let race_res = exec_handle
+                    .join()
+                    .unwrap()
+                    .expect("race exec should return");
+                assert!(
+                    race_res.aborted,
+                    "race iter {} (delay={}ms) expected aborted=true, got {:?}",
+                    idx, delay_ms, race_res
+                );
+                assert_eq!(race_res.exit_code, 137);
+                assert!(race_res.acl_cleaned);
+                assert!(!ws.join("after.txt").exists());
+            }
 
             let _ = fs::remove_dir_all(&base);
         }

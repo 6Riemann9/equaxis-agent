@@ -18,16 +18,74 @@ use super::stdio::{
 };
 use super::token::{
     allocate_capability_sid, configure_restricted_token, create_world_sid_bytes,
-    query_logon_sid_bytes, AppContainerProfile, PrivateDesktop,
+    query_logon_sid_bytes, query_user_sid_bytes, AppContainerProfile, PrivateDesktop,
 };
 use super::types::{SandboxEventSink, SandboxExecParams, SandboxExecResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+const MAX_CANCELLED_RUN_HISTORY: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct RunRegistry {
+    pub(super) active_jobs: HashMap<String, (isize, Arc<AtomicBool>)>,
+    pub(super) in_flight_runs: HashSet<String>,
+    cancelled_runs: HashSet<String>,
+    cancelled_order: VecDeque<String>,
+}
+
+impl RunRegistry {
+    pub(super) fn mark_cancelled(&mut self, run_id: &str) {
+        if self.cancelled_runs.insert(run_id.to_string()) {
+            self.cancelled_order.push_back(run_id.to_string());
+            while self.cancelled_order.len() > MAX_CANCELLED_RUN_HISTORY {
+                if let Some(evicted) = self.cancelled_order.pop_front() {
+                    self.cancelled_runs.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_cancelled(&mut self, run_id: &str) -> bool {
+        self.cancelled_runs.remove(run_id)
+    }
+}
+
+pub(super) fn take_if_cancelled(registry: &Mutex<RunRegistry>, run_id: &str) -> bool {
+    registry
+        .lock()
+        .map(|mut reg| reg.take_cancelled(run_id))
+        .unwrap_or(false)
+}
+
+pub(super) fn aborted_exec_result(
+    run_id: String,
+    start: Instant,
+    engine: &'static str,
+    network_enforced_by_kernel: bool,
+    network_isolation_mode: &'static str,
+    acl_cleaned: bool,
+) -> SandboxExecResult {
+    SandboxExecResult {
+        run_id,
+        exit_code: 137,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: false,
+        aborted: true,
+        duration_ms: start.elapsed().as_millis() as u64,
+        engine,
+        kernel_isolated: true,
+        network_enforced_by_kernel,
+        network_isolation_mode,
+        acl_cleaned,
+    }
+}
 
 struct SpawnedProcessArgs<'a> {
     run_id: String,
@@ -46,7 +104,7 @@ struct SpawnedProcessArgs<'a> {
 
 fn run_spawned_process(
     sink: &SandboxEventSink,
-    active_jobs: &Mutex<HashMap<String, (isize, Arc<AtomicBool>)>>,
+    registry: &Mutex<RunRegistry>,
     args: SpawnedProcessArgs<'_>,
 ) -> Result<SandboxExecResult, String> {
     let SpawnedProcessArgs {
@@ -79,11 +137,40 @@ fn run_spawned_process(
     }
 
     let aborted_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = active_jobs.lock() {
-        map.insert(
-            run_id.clone(),
-            (job.raw() as isize, Arc::clone(&aborted_flag)),
-        );
+    let pre_cancelled = if let Ok(mut reg) = registry.lock() {
+        if reg.take_cancelled(&run_id) {
+            true
+        } else {
+            reg.active_jobs.insert(
+                run_id.clone(),
+                (job.raw() as isize, Arc::clone(&aborted_flag)),
+            );
+            false
+        }
+    } else {
+        false
+    };
+
+    if pre_cancelled {
+        unsafe {
+            TerminateProcess(child_proc.raw(), 137);
+            TerminateJobObject(job.raw(), 137);
+        }
+        drop(pipes.stdout_read);
+        drop(pipes.stderr_read);
+        drop(child_thread);
+        drop(child_proc);
+        drop(job);
+        drop(private_desktop);
+        let acl_cleaned = acl_guard.cleanup_now();
+        return Ok(aborted_exec_result(
+            run_id,
+            start,
+            engine,
+            network_enforced_by_kernel,
+            network_isolation_mode,
+            acl_cleaned,
+        ));
     }
 
     unsafe {
@@ -111,8 +198,8 @@ fn run_spawned_process(
         }
     }
 
-    if let Ok(mut map) = active_jobs.lock() {
-        map.remove(&run_id);
+    if let Ok(mut reg) = registry.lock() {
+        reg.active_jobs.remove(&run_id);
     }
     let aborted = aborted_flag.load(Ordering::SeqCst);
 
@@ -148,12 +235,22 @@ fn run_spawned_process(
 
 pub(super) fn exec_app_container(
     sink: &SandboxEventSink,
-    active_jobs: &Mutex<HashMap<String, (isize, Arc<AtomicBool>)>>,
+    registry: &Mutex<RunRegistry>,
     params: &SandboxExecParams,
     cwd_path: &Path,
     run_id: &str,
     start: Instant,
 ) -> Result<SandboxExecResult, String> {
+    if take_if_cancelled(registry, run_id) {
+        return Ok(aborted_exec_result(
+            run_id.to_string(),
+            start,
+            "windows-appcontainer",
+            true,
+            "kernel-none",
+            true,
+        ));
+    }
     let ac_profile = AppContainerProfile::create_unique("equaxis.sbx")?;
     let ac_sid_aligned = AlignedSid::from_raw(ac_profile.sid_raw())?;
     let cleanup_enabled = params.cleanup_acl_on_exit.unwrap_or(true);
@@ -275,6 +372,22 @@ pub(super) fn exec_app_container(
     let env_block = build_env_block(&ac_env);
     let cwd_wide = to_wide_z(&params.cwd);
 
+    if take_if_cancelled(registry, run_id) {
+        drop(attr_list);
+        drop(pipes);
+        drop(job);
+        drop(private_desktop);
+        let acl_cleaned = acl_guard.cleanup_now();
+        return Ok(aborted_exec_result(
+            run_id.to_string(),
+            start,
+            "windows-appcontainer",
+            true,
+            "kernel-none",
+            acl_cleaned,
+        ));
+    }
+
     let creation_flags = CREATE_SUSPENDED
         | CREATE_NO_WINDOW
         | CREATE_UNICODE_ENVIRONMENT
@@ -305,7 +418,7 @@ pub(super) fn exec_app_container(
 
     let res = run_spawned_process(
         sink,
-        active_jobs,
+        registry,
         SpawnedProcessArgs {
             run_id: run_id.to_string(),
             start,
@@ -328,11 +441,22 @@ pub(super) fn exec_app_container(
 
 pub(super) fn exec_restricted_token(
     sink: &SandboxEventSink,
-    active_jobs: &Mutex<HashMap<String, (isize, Arc<AtomicBool>)>>,
+    registry: &Mutex<RunRegistry>,
     params: &SandboxExecParams,
     run_id: String,
     start: Instant,
 ) -> Result<SandboxExecResult, String> {
+    if take_if_cancelled(registry, &run_id) {
+        return Ok(aborted_exec_result(
+            run_id,
+            start,
+            "windows-restricted-token",
+            false,
+            "unrestricted",
+            true,
+        ));
+    }
+
     // 1. 生成单次运行 Capability SID 并构造 Restricted Token
     let cap_sid = allocate_capability_sid()?;
     let cap_sid_aligned = AlignedSid::from_raw(cap_sid.raw())?;
@@ -359,6 +483,7 @@ pub(super) fn exec_restricted_token(
     }
     let proc_token = OwnedHandle(proc_token_raw);
 
+    let mut user_bytes = query_user_sid_bytes(proc_token.raw())?;
     let mut logon_bytes = query_logon_sid_bytes(proc_token.raw());
     let mut world_bytes = create_world_sid_bytes()?;
     let mut restrict_sids = vec![
@@ -368,6 +493,13 @@ pub(super) fn exec_restricted_token(
         },
         SidAndAttributes {
             sid: world_bytes.as_mut_ptr() as *mut c_void,
+            attributes: 0,
+        },
+        // 包含当前 TokenUser SID：Windows NPFS 默认命名管道 DACL（CreateNamedPipeW 传空 SD）仅授予
+        // SYSTEM/Administrators/TokenUser 写权限（Everyone 仅只读 FR），缺 TokenUser 会导致 Node/libuv
+        // spawn 打开 \\?\pipe\uv\... 报 ERROR_ACCESS_DENIED (EPERM -4048)；越界写仍受 Low IL 与 DENY(cap_sid) 隔离。
+        SidAndAttributes {
+            sid: user_bytes.as_mut_ptr() as *mut c_void,
             attributes: 0,
         },
     ];
@@ -398,11 +530,12 @@ pub(super) fn exec_restricted_token(
         }));
     }
     let restricted_token = OwnedHandle(restricted_token_raw);
-    let default_dacl_sid = logon_bytes
-        .as_mut()
-        .map(|v| v.as_mut_ptr() as *mut c_void)
-        .unwrap_or_else(|| world_bytes.as_mut_ptr() as *mut c_void);
-    configure_restricted_token(restricted_token.raw(), default_dacl_sid)?;
+    let mut default_dacl_sids = Vec::with_capacity(2);
+    if let Some(ref mut logon_sid) = logon_bytes {
+        default_dacl_sids.push(logon_sid.as_mut_ptr() as *mut c_void);
+    }
+    default_dacl_sids.push(user_bytes.as_mut_ptr() as *mut c_void);
+    configure_restricted_token(restricted_token.raw(), &default_dacl_sids)?;
 
     // 2-3. 授权可写目录并叠加 protected_paths DENY ACE
     let _ = apply_writable_and_protected_acls(params, &mut acl_guard)?;
@@ -482,6 +615,38 @@ pub(super) fn exec_restricted_token(
         };
     let inherit_flag = if attr_list.initialized { 1 } else { 0 };
 
+    let has_proxy_env = params.env.iter().any(|(k, v)| {
+        !v.trim().is_empty()
+            && (k.eq_ignore_ascii_case("HTTP_PROXY")
+                || k.eq_ignore_ascii_case("HTTPS_PROXY")
+                || k.eq_ignore_ascii_case("EQUAXIS_SANDBOX_PROXY"))
+    });
+    let rt_network_mode = if matches!(
+        params.network_mode.as_deref(),
+        Some("allowlist") | Some("loopback")
+    ) && has_proxy_env
+    {
+        "proxy-env"
+    } else {
+        "unrestricted"
+    };
+
+    if take_if_cancelled(registry, &run_id) {
+        drop(attr_list);
+        drop(pipes);
+        drop(job);
+        drop(private_desktop);
+        let acl_cleaned = acl_guard.cleanup_now();
+        return Ok(aborted_exec_result(
+            run_id,
+            start,
+            "windows-restricted-token",
+            false,
+            rt_network_mode,
+            acl_cleaned,
+        ));
+    }
+
     let spawn_ok = unsafe {
         CreateProcessAsUserW(
             restricted_token.raw(),
@@ -506,25 +671,9 @@ pub(super) fn exec_restricted_token(
         ));
     }
 
-    let has_proxy_env = params.env.iter().any(|(k, v)| {
-        !v.trim().is_empty()
-            && (k.eq_ignore_ascii_case("HTTP_PROXY")
-                || k.eq_ignore_ascii_case("HTTPS_PROXY")
-                || k.eq_ignore_ascii_case("EQUAXIS_SANDBOX_PROXY"))
-    });
-    let rt_network_mode = if matches!(
-        params.network_mode.as_deref(),
-        Some("allowlist") | Some("loopback")
-    ) && has_proxy_env
-    {
-        "proxy-env"
-    } else {
-        "unrestricted"
-    };
-
     run_spawned_process(
         sink,
-        active_jobs,
+        registry,
         SpawnedProcessArgs {
             run_id,
             start,

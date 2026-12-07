@@ -3,15 +3,15 @@ use super::ffi::{
     AdjustTokenPrivileges, AllocateAndInitializeSid, CloseDesktop, CopySid,
     CreateAppContainerProfile, CreateDesktopW, CreateWellKnownSid, DeleteAppContainerProfile,
     DeriveAppContainerSidFromAppContainerName, EqualSid, ExplicitAccessW, GetLastError,
-    GetSecurityInfo, GetTokenInformation, IsValidSid, LocalFree, LookupAccountNameW,
+    GetLengthSid, GetSecurityInfo, GetTokenInformation, IsValidSid, LocalFree, LookupAccountNameW,
     LookupPrivilegeValueW, Luid, LuidAndAttributes, SetEntriesInAclW, SetSecurityInfo,
     SetTokenInformation, SidAndAttributes, SidIdentifierAuthority, TokenDefaultDaclInfo,
     TokenMandatoryLabel, TokenPrivileges, TrusteeW, DACL_SECURITY_INFORMATION, DESKTOP_ALL_ACCESS,
     GENERIC_ALL, GRANT_ACCESS, HRESULT_ERROR_ALREADY_EXISTS, LABEL_SECURITY_INFORMATION,
     NO_MULTIPLE_TRUSTEE, SECURITY_MANDATORY_LOW_RID, SECURITY_NT_NON_UNIQUE, SE_GROUP_INTEGRITY,
     SE_GROUP_LOGON_ID, SE_PRIVILEGE_ENABLED, SE_WINDOW_OBJECT, TOKEN_DEFAULT_DACL_CLASS,
-    TOKEN_GROUPS_CLASS, TOKEN_INTEGRITY_LEVEL_CLASS, TOKEN_LINKED_TOKEN_CLASS, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, WIN_WORLD_SID,
+    TOKEN_GROUPS_CLASS, TOKEN_INTEGRITY_LEVEL_CLASS, TOKEN_LINKED_TOKEN_CLASS, TOKEN_USER_CLASS,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, WIN_WORLD_SID,
 };
 use super::handles::{to_wide_z, OwnedHandle, OwnedSid};
 use std::ffi::c_void;
@@ -298,6 +298,50 @@ fn scan_token_logon_sid(token: *mut c_void) -> Option<Vec<u8>> {
     None
 }
 
+pub(super) fn query_user_sid_bytes(token: *mut c_void) -> Result<Vec<u8>, String> {
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+    }
+    if needed < std::mem::size_of::<SidAndAttributes>() as u32 {
+        return Err(format!(
+            "GetTokenInformation(TokenUser) size query failed (win32={})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetTokenInformation(TokenUser) failed (win32={})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let entry = unsafe { ptr::read_unaligned(buf.as_ptr() as *const SidAndAttributes) };
+    if entry.sid.is_null() || unsafe { IsValidSid(entry.sid) } == 0 {
+        return Err("TokenUser returned invalid SID".to_string());
+    }
+    let sid_len = unsafe { GetLengthSid(entry.sid) } as usize;
+    if sid_len == 0 || sid_len > 68 {
+        return Err(format!("TokenUser returned unexpected SID length {}", sid_len));
+    }
+    let mut owned = vec![0u8; sid_len];
+    if unsafe { CopySid(sid_len as u32, owned.as_mut_ptr() as *mut c_void, entry.sid) } == 0 {
+        return Err(format!("CopySid(TokenUser) failed (win32={})", unsafe {
+            GetLastError()
+        }));
+    }
+    Ok(owned)
+}
+
 pub(super) fn query_logon_sid_bytes(token: *mut c_void) -> Option<Vec<u8>> {
     if let Some(sid) = scan_token_logon_sid(token) {
         return Some(sid);
@@ -477,56 +521,70 @@ fn set_low_integrity_level(token: *mut c_void) -> Result<(), String> {
 
 pub(super) fn configure_restricted_token(
     token: *mut c_void,
-    default_sid: *mut c_void,
+    default_sids: &[*mut c_void],
 ) -> Result<(), String> {
     set_low_integrity_level(token)?;
-    let ea = ExplicitAccessW {
-        grf_access_permissions: GENERIC_ALL,
-        grf_access_mode: GRANT_ACCESS,
-        grf_inheritance: 0,
-        trustee: TrusteeW {
-            p_multiple_trustee: ptr::null_mut(),
-            multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
-            trustee_form: TRUSTEE_IS_SID,
-            trustee_type: TRUSTEE_IS_UNKNOWN,
-            ptstr_name: default_sid as *mut u16,
-        },
-    };
-    let mut new_dacl: *mut c_void = ptr::null_mut();
-    let acl_err = unsafe { SetEntriesInAclW(1, &ea, ptr::null_mut(), &mut new_dacl) };
-    if acl_err != 0 {
-        return Err(format!(
-            "SetEntriesInAclW(TokenDefaultDacl) failed ({})",
-            acl_err
-        ));
-    }
-
-    let info = TokenDefaultDaclInfo {
-        default_dacl: new_dacl,
-    };
-    let ok = unsafe {
-        SetTokenInformation(
-            token,
-            TOKEN_DEFAULT_DACL_CLASS,
-            &info as *const _ as *const c_void,
-            std::mem::size_of::<TokenDefaultDaclInfo>() as u32,
-        )
-    };
-    let err = if ok == 0 {
-        unsafe { GetLastError() }
-    } else {
-        0
-    };
-    if !new_dacl.is_null() {
-        unsafe {
-            LocalFree(new_dacl);
+    let entries: Vec<ExplicitAccessW> = default_sids
+        .iter()
+        .copied()
+        .filter(|sid| !sid.is_null())
+        .map(|sid| ExplicitAccessW {
+            grf_access_permissions: GENERIC_ALL,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: 0,
+            trustee: TrusteeW {
+                p_multiple_trustee: ptr::null_mut(),
+                multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: sid as *mut u16,
+            },
+        })
+        .collect();
+    if !entries.is_empty() {
+        let mut new_dacl: *mut c_void = ptr::null_mut();
+        let acl_err = unsafe {
+            SetEntriesInAclW(
+                entries.len() as u32,
+                entries.as_ptr(),
+                ptr::null_mut(),
+                &mut new_dacl,
+            )
+        };
+        if acl_err != 0 {
+            return Err(format!(
+                "SetEntriesInAclW(TokenDefaultDacl) failed ({})",
+                acl_err
+            ));
         }
-    }
-    if ok == 0 {
-        return Err(format!(
-            "SetTokenInformation(TokenDefaultDacl) failed (win32={})",
-            err
-        ));
+
+        let info = TokenDefaultDaclInfo {
+            default_dacl: new_dacl,
+        };
+        let ok = unsafe {
+            SetTokenInformation(
+                token,
+                TOKEN_DEFAULT_DACL_CLASS,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<TokenDefaultDaclInfo>() as u32,
+            )
+        };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        if !new_dacl.is_null() {
+            unsafe {
+                LocalFree(new_dacl);
+            }
+        }
+        if ok == 0 {
+            return Err(format!(
+                "SetTokenInformation(TokenDefaultDacl) failed (win32={})",
+                err
+            ));
+        }
     }
 
     // 确保 SeChangeNotifyPrivilege 处于启用状态以便遍历父目录到达被授权工作区
