@@ -675,16 +675,23 @@ export function createSandboxSession(options = {}) {
 
   /**
    * 构造供 Pi `Bash` / `PowerShell` 工具复用的受控命令执行器。
-   * @param {PiBashOperationsOptions} options
+   * @param {PiBashOperationsOptions} opsOptions
    * @returns {{ exec: (command: string, cwd: string, opts?: { onData?: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; env?: NodeJS.ProcessEnv }) => Promise<{ exitCode: number | null }> }}
    */
-  function createPiBashOperations(options = /** @type {any} */ ({})) {
+  function createPiBashOperations(opsOptions = /** @type {any} */ ({})) {
+    const effectiveBaseEnv = opsOptions.baseEnv ?? options.baseEnv ?? process.env;
+    const effectiveExistsSync = opsOptions.existsSyncImpl ?? options.existsSyncImpl;
     const {
       resolveSpec,
-      resolveShell = () => resolveDefaultBashShell({ platform, env: options.baseEnv ?? process.env }),
+      resolveShell = () =>
+        resolveDefaultBashShell({
+          platform,
+          env: effectiveBaseEnv,
+          existsSyncImpl: effectiveExistsSync
+        }),
       onEscalation,
       onExecutionEvent
-    } = options;
+    } = opsOptions;
     if (typeof resolveSpec !== "function") {
       throw new Error("createPiBashOperations: resolveSpec function is required");
     }
@@ -704,13 +711,13 @@ export function createSandboxSession(options = {}) {
             : baseSpec.timeoutMs;
         const spec = timeoutMs !== baseSpec.timeoutMs ? { ...baseSpec, timeoutMs } : baseSpec;
 
-        const mergedEnv = { ...(options.baseEnv ?? process.env), ...(env ?? {}) };
+        const mergedEnv = { ...effectiveBaseEnv, ...(env ?? {}) };
         let runCommand;
         let runArgs;
         let rawCommand = false;
         let routedToSandboxPowerShell = false;
         let routedPowerShellKind = "powershell";
-        const hasCustomResolveShell = typeof options.resolveShell === "function";
+        const hasCustomResolveShell = typeof opsOptions.resolveShell === "function";
 
         if (spec.tier === "ssh") {
           runCommand = command;
@@ -732,7 +739,7 @@ export function createSandboxSession(options = {}) {
               winTier?.available &&
               (winTier?.engine === "windows-restricted-token" || winTier?.engine === "windows-appcontainer")
             ) {
-              const psCfg = resolveDefaultPowerShell({ env: mergedEnv, existsSyncImpl: options.existsSyncImpl });
+              const psCfg = resolveDefaultPowerShell({ env: mergedEnv, existsSyncImpl: effectiveExistsSync });
               runCommand = psCfg.shell;
               runArgs = [
                 ...(psCfg.args ?? ["-NoProfile", "-NonInteractive", "-Command"]),

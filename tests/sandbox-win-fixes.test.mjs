@@ -294,9 +294,11 @@ test("BUG-010: 收紧 PowerShell 语法重试提示条件并准确声明 Windows
   ];
   let callIdx = 0;
 
+  const spawnedCommands = [];
   const session = createSandboxSession({
     platform: "win32",
     baseEnv: { PATH: "", SystemRoot: "C:\\Windows" },
+    existsSyncImpl: () => false,
     probeImpl: async () => ({
       platform: "win32",
       currentlySandboxed: false,
@@ -312,7 +314,8 @@ test("BUG-010: 收紧 PowerShell 语法重试提示条件并准确声明 Windows
         }
       }
     }),
-    spawnImpl: () => {
+    spawnImpl: (command) => {
+      spawnedCommands.push(command);
       const fx = behaviors[callIdx] ?? behaviors[0];
       callIdx += 1;
       const child = new EventEmitter();
@@ -352,6 +355,72 @@ test("BUG-010: 收紧 PowerShell 语法重试提示条件并准确声明 Windows
   });
   assert.equal(bashRedirRes.exitCode, 1);
   assert.match(bashRedirChunks.join(""), /Windows PowerShell 5\.1/);
+
+  // 4. 即便宿主 process.env.PATH 存在 pwsh.exe，createPiBashOperations 也必须继承外层 options.baseEnv 与 existsSyncImpl 不被遮蔽
+  const prevPath = process.env.PATH;
+  const prevPathCap = process.env.Path;
+  process.env.PATH = "C:\\Program Files\\PowerShell\\7";
+  process.env.Path = "C:\\Program Files\\PowerShell\\7";
+  try {
+    const isolatedSpawned = [];
+    const isolatedSession = createSandboxSession({
+      platform: "win32",
+      baseEnv: { PATH: "", SystemRoot: "C:\\Windows" },
+      existsSyncImpl: (targetPath) => {
+        const norm = String(targetPath ?? "").toLowerCase();
+        return (
+          norm.endsWith("\\git\\bin\\bash.exe") ||
+          norm.endsWith("\\pwsh.exe")
+        );
+      },
+      probeImpl: async () => ({
+        platform: "win32",
+        currentlySandboxed: false,
+        tiers: [],
+        byTier: {
+          host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+          "os-sandbox": {
+            tier: "os-sandbox",
+            engine: "windows-restricted-token",
+            binary: "C:\\mock\\equaxis-native.exe",
+            available: true,
+            kernelIsolated: true
+          }
+        }
+      }),
+      spawnImpl: (command) => {
+        isolatedSpawned.push(command);
+        const child = new EventEmitter();
+        child.pid = 72099;
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        queueMicrotask(() => {
+          child.stderr.end("Get-ChildItem : Cannot find path 'C:\\dev\\null'");
+          child.emit("close", 1, null);
+        });
+        return child;
+      }
+    });
+    t.after(() => isolatedSession.dispose());
+    const isoOps = isolatedSession.createPiBashOperations({
+      resolveSpec: (cwd) =>
+        createSandboxSpec({ cwd, projectRoot: root, tier: "os-sandbox", writablePaths: [root], network: "full" })
+    });
+    const isoChunks = [];
+    await isoOps.exec("ls /missing 2>/dev/null", root, {
+      onData: (buf) => isoChunks.push(buf.toString("utf8"))
+    });
+    assert.match(isoChunks.join(""), /Windows PowerShell 5\.1/);
+    assert.ok(
+      isolatedSpawned.some((cmd) => /powershell\.exe$/i.test(String(cmd))),
+      `expected powershell.exe invocation, got: ${JSON.stringify(isolatedSpawned)}`
+    );
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevPathCap === undefined) delete process.env.Path;
+    else process.env.Path = prevPathCap;
+  }
 });
 
 test("BUG-011: Node 侧准备阶段中途触发 AbortSignal 时在 spawn 前立即拦截且写入顺序不倒挂", async (t) => {
