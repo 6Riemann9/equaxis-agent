@@ -9,7 +9,9 @@ const {
   assertValidSessionFilePath,
   deleteSessionFileSafe,
   getPiEncodedSessionDir,
+  isInternalWorktreePath,
   isRootFilesystemPath,
+  readProjectRegistry,
   readProjectRuntimeOverrides,
   reassignSessionFileSafe
 } = await loadMainModule("projects-service");
@@ -549,4 +551,57 @@ test("sessionsDelete 与 sessionsListAll / sessionsReassign / sessionsExport 高
 
   const afterList = await rt.invokeRpc("sessionsListAll", {});
   assert.equal(afterList.some((s) => s.id === sessionId), false);
+});
+
+test("worktree 隔离目录不被 readProjectRegistry 或 switchWorkspace 污染注册为顶层项目", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const wtDir = path.join(fx.projectA, ".pi", "runtime", "worktrees", "default-math-worker");
+  const dotWtDir = path.join(fx.projectA, ".worktrees", "feat-x");
+  fs.mkdirSync(wtDir, { recursive: true });
+  fs.mkdirSync(dotWtDir, { recursive: true });
+
+  assert.equal(isInternalWorktreePath(wtDir), true);
+  assert.equal(isInternalWorktreePath(dotWtDir), true);
+  assert.equal(isInternalWorktreePath(fx.projectA), false);
+
+  fs.writeFileSync(
+    fx.projectsFile,
+    JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          { id: "real-a", name: "Alpha", path: fx.projectA, pinned: false, addedAt: 1, lastOpenedAt: 1 },
+          { id: "dirty-wt", name: "default-math-worker", path: wtDir, pinned: false, addedAt: 2, lastOpenedAt: 999 },
+          { id: "dirty-wt2", name: "feat-x", path: dotWtDir, pinned: false, addedAt: 3, lastOpenedAt: 998 }
+        ]
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+
+  const loaded = readProjectRegistry(fx.projectsFile);
+  assert.deepEqual(
+    loaded.map((p) => path.resolve(p.path)),
+    [path.resolve(fx.projectA)]
+  );
+
+  const rt = fx.createRuntime();
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  await rt.switchWorkspace({ cwd: wtDir });
+  const projectsAfter = await rt.projectsList();
+  assert.equal(
+    projectsAfter.some((p) => isInternalWorktreePath(p.path)),
+    false,
+    "switchWorkspace/recordWorkspace 绝不能将 worktree 目录写入项目列表"
+  );
+  assert.equal(
+    rt.workspaceAuth.isAuthorizedPath(wtDir),
+    true,
+    "worktree 目录应保持内存读写授权（用于查看 Swarm 子对话历史）"
+  );
 });

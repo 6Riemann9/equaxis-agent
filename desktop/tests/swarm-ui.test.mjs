@@ -701,6 +701,7 @@ test("PixelBeeAvatar 差异化视觉、SwarmHiveGraph 蜂巢视图、SwarmLaunch
     SidebarSwarmBucket,
     parseSwarmWorkerSession,
     findSessionForSwarmWorker,
+    findReturnMainSession,
     buildSidebarProjectGroups
   } = uiMod;
 
@@ -852,4 +853,108 @@ test("PixelBeeAvatar 差异化视觉、SwarmHiveGraph 蜂巢视图、SwarmLaunch
   );
   assert.match(bucketOpenHtml, /data-testid="sidebar-swarm-item-swarm-default-snake-visual-2"/);
   assert.match(bucketOpenHtml, /@snake-visual-2/);
+
+  // 5. 从 Worktree 蜜蜂会话返回主对话应剥离 worktree 后缀命中主项目会话
+  const wtReturnTarget = findReturnMainSession(
+    [
+      {
+        id: "other-proj-sess",
+        path: "/other/s.jsonl",
+        cwd: "C:\\Users\\EDY\\other-repo",
+        createdAt: "2026-12-06T00:00:00Z",
+        updatedAt: "2026-12-07T12:00:00Z"
+      },
+      {
+        id: "workspace-main-sess",
+        path: "/wm/s.jsonl",
+        cwd: "C:\\Users\\EDY\\workspace-main",
+        createdAt: "2026-12-06T00:00:00Z",
+        updatedAt: "2026-12-07T08:00:00Z"
+      }
+    ],
+    {
+      id: "swarm-default-math-worker",
+      cwd: "C:\\Users\\EDY\\workspace-main\\.pi\\runtime\\worktrees\\default-math-worker"
+    }
+  );
+  assert.equal(wtReturnTarget?.id, "workspace-main-sess");
+});
+
+test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterList 防重叠与 SessionSidebar 去除侧栏 Swarm 桶", async () => {
+  const { uiMod } = await loadCompiledModules();
+  const { SwarmOverviewPane, SwarmHiveGraph, SwarmRosterList } = uiMod;
+
+  // 1. SessionSidebar 不再渲染 SidebarSwarmBucket，彻底避免蜜蜂子对话进入左侧栏
+  const sidebarSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "SessionSidebar.tsx"),
+    "utf8"
+  );
+  assert.equal(sidebarSrc.includes("SidebarSwarmBucket"), false, "SessionSidebar 不应再挂载 SidebarSwarmBucket");
+
+  // 2. <= 3 个独立命名 Worker（math-worker / greeter-worker）各自成簇，不再挤进同一「其他」六边形
+  const twoWorkersSwarm = makeSampleSwarm({
+    swarmId: "default",
+    plan: undefined,
+    workers: [
+      { name: "math-worker", state: "working", workspaceMode: "worktree" },
+      { name: "greeter-worker", state: "working", workspaceMode: "worktree" }
+    ],
+    board: []
+  });
+  const twoClustersHtml = renderToStaticMarkup(
+    React.createElement(SwarmOverviewPane, {
+      overview: twoWorkersSwarm,
+      locale: "zh",
+      initialTab: "graph"
+    })
+  );
+  assert.equal(twoClustersHtml.includes(">其他<"), false, "2 个独立 Worker 不应合并进同一「其他」簇");
+  assert.match(twoClustersHtml, />math-worker</);
+  assert.match(twoClustersHtml, />greeter-worker</);
+  const twoClusterPolygons = [...twoClustersHtml.matchAll(/<polygon points="([^"]+)" fill="var\(--bg-canvas\)"/g)].map(
+    (m) => m[1]
+  );
+  assert.equal(twoClusterPolygons.length, 3, "应渲染 2 个 Worker 簇六边形 + 1 个 Coordinator 六边形");
+  assert.equal(twoClustersHtml.includes("min-h-[290px]"), false, "蜂巢图画布不应因 min-h 造成 SVG 与 HTML 偏移");
+
+  // 3. 单簇场景下（count === 1）顶部六边形与 Coordinator 六边形严格无垂直重叠
+  const singleClusterHtml = renderToStaticMarkup(
+    React.createElement(SwarmHiveGraph, {
+      overview: makeSampleSwarm({
+        swarmId: "default",
+        plan: undefined,
+        workers: [{ name: "solo-worker", state: "working" }],
+        board: []
+      }),
+      locale: "zh"
+    })
+  );
+  const singleHexPolygons = [...singleClusterHtml.matchAll(/<polygon points="([^"]+)" fill="var\(--bg-canvas\)"/g)].map(
+    (m) =>
+      m[1]
+        .split(" ")
+        .map((pair) => pair.split(",").map(Number))
+        .map(([x, y]) => ({ x, y }))
+  );
+  assert.equal(singleHexPolygons.length, 2);
+  const clusterMaxY = Math.max(...singleHexPolygons[0].map((p) => p.y));
+  const coordMinY = Math.min(...singleHexPolygons[1].map((p) => p.y));
+  assert.ok(coordMinY > clusterMaxY, `单簇底部 (${clusterMaxY}) 必须严格高于 Coordinator 顶部 (${coordMinY})`);
+
+  // 4. SwarmRosterList 模型下拉框采用独立顶行 + 操作按钮 wrap，杜绝与「对话」按钮文字重叠
+  const rosterHtml = renderToStaticMarkup(
+    React.createElement(SwarmRosterList, {
+      workers: [{ name: "math-worker", state: "working", workspaceMode: "worktree", totalCostUsd: 0 }],
+      availableModels: [{ provider: "magpie", id: "deepseek-v4", name: "DeepSeek V4" }],
+      locale: "zh",
+      onSwitchModel: () => {},
+      onInspectDiff: () => {},
+      onKillWorker: () => {},
+      onOpenWorkerSession: () => {},
+      hasWorkerSession: () => true
+    })
+  );
+  assert.match(rosterHtml, /flex flex-col gap-2 border-t/);
+  assert.match(rosterHtml, /w-full min-w-0 flex-1/);
+  assert.match(rosterHtml, /flex flex-wrap items-center justify-end gap-1\.5/);
 });

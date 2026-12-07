@@ -255,9 +255,9 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
               )}
             </div>
 
-            {/* 模型热切换与操作按钮栏 */}
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/70 pt-2">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            {/* 模型热切换与操作按钮栏（双行排版避免窄面板下拉框与按钮重叠） */}
+            <div className="mt-2.5 flex flex-col gap-2 border-t border-[var(--border-subtle)]/70 pt-2">
+              <div className="flex min-w-0 items-center gap-1.5">
                 <EquaxisSelect
                   size="sm"
                   mono
@@ -281,12 +281,12 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                   onChange={(next) => {
                     if (next) onSwitchModel(worker.name, next);
                   }}
-                  className="min-w-[140px] max-w-full flex-1"
+                  className="w-full min-w-0 flex-1"
                 />
                 {isBusySwitch && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-primary)]" />}
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
                 {onOpenWorkerSession && (hasWorkerSession ? hasWorkerSession(worker) : Boolean(worker.sessionId)) && (
                   <button
                     type="button"

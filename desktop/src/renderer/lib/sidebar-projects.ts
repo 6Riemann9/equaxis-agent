@@ -114,6 +114,19 @@ function extractBasename(rawPath: string): string {
   return parts[parts.length - 1] ?? trimmed;
 }
 
+const INTERNAL_WORKTREE_PATH_RE =
+  /(?:^|\/)(?:\.pi\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/;
+
+/**
+ * 判断路径是否位于内部 Worktree 隔离目录（用于过滤误注册的伪项目）。
+ */
+export function isInternalWorktreePath(rawPath: string): boolean {
+  if (typeof rawPath !== "string") return false;
+  const norm = rawPath.trim().replace(/\\/g, "/").toLowerCase();
+  if (!norm) return false;
+  return INTERNAL_WORKTREE_PATH_RE.test(norm);
+}
+
 /**
  * 判断相对子路径是否属于项目内部隔离 Worktree 目录。
  */
@@ -121,7 +134,11 @@ function isWorktreeSubPath(parentNormKey: string, targetNormPath: string): boole
   const prefix = parentNormKey.endsWith("/") ? parentNormKey : `${parentNormKey}/`;
   if (!targetNormPath.startsWith(prefix)) return false;
   const rel = targetNormPath.slice(parentNormKey.length);
-  return rel.startsWith("/.worktrees/") || rel.startsWith("/.equaxis/worktrees/");
+  return (
+    rel.startsWith("/.worktrees/") ||
+    rel.startsWith("/.equaxis/worktrees/") ||
+    rel.startsWith("/.pi/runtime/worktrees/")
+  );
 }
 
 /**
@@ -224,7 +241,7 @@ export function buildSidebarProjectGroups(
   for (const project of registeredProjects) {
     if (!project || !project.exists) continue;
     const normPath = normalizeProjectPathKey(project.path);
-    if (!normPath) continue;
+    if (!normPath || isInternalWorktreePath(normPath)) continue;
 
     const existing = groupByNormPath.get(normPath);
     if (existing) {

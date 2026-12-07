@@ -23,7 +23,6 @@ import { WorktreeExitModal } from "./WorktreeExitModal";
 import { ProjectGroupMenu } from "./sidebar/ProjectGroupMenu";
 import { exportSessionHtmlAndDownload } from "./sidebar/SessionExportItem";
 import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
-import { SidebarSwarmBucket } from "./sidebar/SidebarSwarmBucket";
 
 type ActiveMenuState =
   | { kind: "view"; top: number; left: number }
@@ -713,16 +712,6 @@ export const SessionSidebar: React.FC = () => {
                               </button>
                             )}
                           </>
-                        )}
-                        {(group.swarmItems?.length ?? 0) > 0 && (
-                          <SidebarSwarmBucket
-                            groupKey={group.key}
-                            swarmItems={group.swarmItems!}
-                            activeSessionId={activeSessionId}
-                            isZh={t.locale === "zh"}
-                            autoExpand={Boolean(query.trim())}
-                            onSelectSession={(s) => void useDesktopStore.getState().selectSession(s).catch(reportActionError)}
-                          />
                         )}
                       </>
                     )}

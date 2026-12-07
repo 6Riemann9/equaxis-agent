@@ -41,7 +41,7 @@ function deriveClusterKey(worker: SwarmWorkerCard, overview: SwarmOverviewSnapsh
 
   const stripped = worker.name.replace(/-\d+$/, "");
   if (stripped && stripped !== worker.name) return stripped;
-  return t("ccs.swarm.otherCluster");
+  return overview.workers.length <= 3 ? worker.name : t("ccs.swarm.otherCluster");
 }
 
 function formatDurationLabel(board: readonly SwarmBoardMessage[], createdAt?: string): string {
@@ -129,21 +129,26 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
 
     const entries = [...grouped.entries()].slice(0, 6);
     const count = entries.length;
-    const coord = count <= 2 ? { x: 320, y: 258, r: 86 } : { x: 320, y: 204, r: 74 };
+    const coord =
+      count <= 1
+        ? { x: 320, y: 292, r: 74 }
+        : count === 2
+          ? { x: 320, y: 288, r: 76 }
+          : { x: 320, y: 204, r: 70 };
 
     const built: HiveCluster[] = entries.map(([title, list], idx) => {
       let x = 320;
-      let y = 112;
-      let r = 82;
+      let y = 98;
+      let r = 74;
       if (count === 2) {
-        x = idx === 0 ? 176 : 464;
-        y = 132;
-        r = 90;
+        x = idx === 0 ? 170 : 470;
+        y = 112;
+        r = 78;
       } else if (count >= 3) {
         const angle = ((Math.PI * 2) / count) * idx - Math.PI / 2;
         x = 320 + Math.cos(angle) * 195;
         y = 204 + Math.sin(angle) * 116;
-        r = count <= 4 ? 76 : 68;
+        r = count <= 4 ? 70 : 62;
       }
       const doneCount = list.filter((w) => w.state === "killed" || w.state === "stopped").length;
       const hasWorking = list.some((w) => w.state === "working");
@@ -335,8 +340,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
         </div>
       </div>
 
-      {/* 2. SVG 六边形蜂巢 / 提及图画布 */}
-      <div className="relative mx-auto w-full max-w-[700px] aspect-[16/10] min-h-[290px] select-none overflow-hidden p-2">
+      {/* 2. SVG 六边形蜂巢 / 提及图画布（严格锁定 16:10，确保 SVG 与绝对定位前景零偏移对齐） */}
+      <div className="relative mx-auto w-full max-w-[700px] aspect-[16/10] select-none overflow-hidden">
         <svg viewBox="0 0 640 400" className="h-full w-full">
           <defs>
             <marker
@@ -443,13 +448,13 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                   top: `${(coordPos.y / 400) * 100}%`,
                   width: `${((coordPos.r * 1.55) / 640) * 100}%`
                 }}
-                className="pointer-events-auto absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center text-center"
+                className="pointer-events-auto absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center text-center leading-tight"
               >
-                <PixelBeeAvatar name="coordinator" state="active" size={38} />
-                <span className="mt-1 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                <PixelBeeAvatar name="coordinator" state="active" size={30} />
+                <span className="mt-0.5 text-[11px] font-semibold leading-tight text-[var(--text-primary)]">
                   Coordinator
                 </span>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                <span className="font-mono text-[9.5px] leading-tight text-[var(--text-muted)]">
                   {totalDoneWorkers} of {overview.workers.length} done
                 </span>
               </div>
@@ -463,15 +468,15 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                     top: `${(cl.y / 400) * 100}%`,
                     width: `${((cl.r * 1.62) / 640) * 100}%`
                   }}
-                  className="pointer-events-auto absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center text-center"
+                  className="pointer-events-auto absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center text-center leading-tight"
                 >
-                  <div className="max-w-full truncate text-[10.5px] font-semibold text-[var(--text-primary)]">
+                  <div className="max-w-full truncate text-[10px] font-semibold leading-tight text-[var(--text-primary)]">
                     {cl.title}
                   </div>
-                  <div className="mb-1 font-mono text-[9.5px] text-[var(--text-muted)]">
+                  <div className="mb-0.5 font-mono text-[9px] leading-tight text-[var(--text-muted)]">
                     {cl.doneCount}/{cl.workers.length}
                   </div>
-                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  <div className="flex flex-wrap items-center justify-center gap-1">
                     {cl.workers.slice(0, 5).map((w) => (
                       <button
                         key={w.name}
@@ -484,14 +489,14 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                             ? t("ccs.swarm.beeOpenSession", { name: w.name, state: w.state })
                             : `@${w.name} (${w.state})`
                         }
-                        className="group flex max-w-[54px] flex-col items-center rounded p-0.5 transition-transform hover:scale-110"
+                        className="group flex max-w-[48px] flex-col items-center rounded p-0.5 leading-tight transition-transform hover:scale-110"
                       >
                         <PixelBeeAvatar
                           name={w.name}
                           state={w.state === "killed" || w.state === "stopped" ? "done" : w.state}
-                          size={24}
+                          size={20}
                         />
-                        <span className="mt-0.5 w-full truncate font-mono text-[9px] text-[var(--text-muted)] group-hover:text-[var(--text-primary)]">
+                        <span className="mt-0.5 w-full truncate font-mono text-[8.5px] leading-tight text-[var(--text-muted)] group-hover:text-[var(--text-primary)]">
                           {w.name}
                         </span>
                       </button>
